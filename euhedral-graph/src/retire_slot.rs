@@ -44,9 +44,12 @@ impl RetireSlot {
         (word & ARRIVED != 0).then_some(word as u32 as i32)
     }
 
-    /// Readies the slot for another retirement. The last one must have arrived and been settled (or none was ever
-    /// armed): an arrival still to come would mark the next retirement.
-    pub(crate) fn rearm(&self) {
+    /// Readies the slot for another retirement, clearing the arrived flag and stored status.
+    ///
+    /// Caller must ensure no prior retirement callback is still pending on this slot (either the
+    /// last one arrived and was settled, or none was ever armed): a late arrival from an earlier
+    /// retirement would falsely mark the next one. Thread safe.
+    pub fn rearm(&self) {
         self.word.store(0, Ordering::Release);
     }
 }

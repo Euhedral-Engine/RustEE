@@ -57,7 +57,7 @@ fn pool_checked<T: Send + 'static>(
     armed: Arc<AtomicBool>,
 ) -> Pool<T> {
     let check = health_check(gpu, lanes);
-    let spec = retire_pool_spec::<FakeStream, T>(lanes, 2).with_readiness(move |_, _| {
+    let spec = retire_pool_spec::<FakeStream, T>(lanes, 2).with_readiness(move |_, _, _| {
         if armed.load(Ordering::Acquire) {
             check();
         }

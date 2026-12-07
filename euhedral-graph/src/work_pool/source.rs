@@ -1,20 +1,103 @@
 //! The lattice source that serves one partition.
 
 use std::fmt;
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
 };
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
+use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
+use super::pool::{DEFAULT_CHUNK, WorkPoolError};
 use super::waiting::{Deferrable, Deferred, Wait};
 use crate::clock::Clock;
 
-/// The user's readiness check: called with the partition index once per request, it hands `emit` each frame
-/// whose work is ready. It runs on the worker's request path, so it paces itself and never blocks.
-pub type Readiness<F> = dyn Fn(usize, &mut dyn FnMut(TypedFrame<F>)) + Send + Sync;
+/// The user's readiness check: called with `(partition, limit, emit)` once per `request()` while
+/// demand remains (`limit > 0`), never on `pull()`. Must emit at most `limit` ready frames via
+/// `emit` and never block.
+pub type Readiness = dyn Fn(usize, u64, &mut dyn FnMut(FrameBox)) + Send + Sync;
+
+/// Configuration for a standalone [`WorkSource`].
+#[derive(Clone)]
+pub struct WorkSourceSpec {
+    pub(super) partition: usize,
+    pub(super) timelines: usize,
+    pub(super) clock: Clock,
+    pub(super) chunk_size: usize,
+    pub(super) readiness: Option<Arc<Readiness>>,
+    pub(super) ordered: bool,
+    pub(super) dead_letters: Option<DeadLetterHandle>,
+}
+
+impl WorkSourceSpec {
+    /// A source with `timelines` timeline heaps reading time from `clock`, partition index 0,
+    /// unordered delivery, and the default queue chunk size.
+    pub fn new(timelines: usize, clock: Clock) -> Self {
+        Self {
+            partition: 0,
+            timelines,
+            clock,
+            chunk_size: DEFAULT_CHUNK,
+            readiness: None,
+            ordered: false,
+            dead_letters: None,
+        }
+    }
+
+    /// The partition index passed to [`Readiness`] (default 0).
+    pub fn with_partition(mut self, partition: usize) -> Self {
+        self.partition = partition;
+        self
+    }
+
+    /// Frames per queue chunk, rounded up to a power of two (default 1024; 64 under Miri).
+    /// [`WorkSource::new`] refuses 0 and values above `MAX_SIZE` (2^30) with
+    /// [`WorkPoolError::ChunkSize`].
+    pub fn with_chunk_size(mut self, frames: usize) -> Self {
+        self.chunk_size = frames;
+        self
+    }
+
+    /// A readiness check called once per `request()` while demand remains; see [`Readiness`].
+    pub fn with_readiness(
+        mut self,
+        readiness: impl Fn(usize, u64, &mut dyn FnMut(FrameBox)) + Send + Sync + 'static,
+    ) -> Self {
+        self.readiness = Some(Arc::new(readiness));
+        self
+    }
+
+    /// Hands out frames in offer order: a live front that is not ready holds the frames behind it
+    /// until it is ready.
+    pub fn with_ordered(mut self) -> Self {
+        self.ordered = true;
+        self
+    }
+
+    /// Receives alive frames still held when the source closes or drops, with
+    /// [`DeadLetterReason::SourceDropped`].
+    pub fn with_dead_letters(mut self, handle: DeadLetterHandle) -> Self {
+        self.dead_letters = Some(handle);
+        self
+    }
+}
+
+impl fmt::Debug for WorkSourceSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkSourceSpec")
+            .field("partition", &self.partition)
+            .field("timelines", &self.timelines)
+            .field("chunk_size", &self.chunk_size)
+            .field("ordered", &self.ordered)
+            .field("has_readiness", &self.readiness.is_some())
+            .field("has_dead_letters", &self.dead_letters.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 /// What only the worker inside the source touches.
 struct Partition<F> {
@@ -22,52 +105,73 @@ struct Partition<F> {
     deferred: Deferred<F>,
 }
 
-/// Serves one partition of a [`WorkPool`](super::WorkPool) to the lattice, and queues the work offered to it. It stays
-/// attached for the pool's life. Once complete it lets go of the frames it still holds, as plain drops. Thread safe.
+fn give_up_frame<F: Deferrable>(mut frame: TypedFrame<F>, dead_letters: Option<&DeadLetterHandle>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        frame.stranded();
+        if let Some(handle) = dead_letters
+            && frame.is_alive()
+        {
+            drop(handle.try_send(frame.into_box(), DeadLetterReason::SourceDropped));
+        }
+    }));
+}
+
+fn drain_partition<F: Deferrable>(
+    state: &mut Partition<F>,
+    dead_letters: Option<&DeadLetterHandle>,
+) {
+    state
+        .incoming
+        .drain_all(|frame| give_up_frame(frame, dead_letters));
+    state
+        .deferred
+        .drain_all(|frame| give_up_frame(frame, dead_letters));
+}
+
+/// Serves one partition of a [`WorkPool`](super::WorkPool) (or a standalone source) to the lattice,
+/// queuing frames offered to it. Once closed or dropped, held frames are told
+/// [`Deferrable::stranded`] and released without running any frame lifecycle method (alive frames
+/// go to the optional [`DeadLetterHandle`] with [`DeadLetterReason::SourceDropped`]). Thread safe.
 pub struct WorkSource<F> {
     partition: usize,
     timelines: usize,
     downstream: DownstreamSlot,
     clock: Clock,
-    readiness: Option<Arc<Readiness<F>>>,
+    readiness: Option<Arc<Readiness>>,
     ordered: bool,
+    dead_letters: OnceLock<DeadLetterHandle>,
     producer: Producer<TypedFrame<F>, Multi>,
     state: SourceCell<Partition<F>>,
+    drain_fn: fn(&mut Partition<F>, Option<&DeadLetterHandle>),
 }
 
 impl<F: Deferrable> WorkSource<F> {
-    pub(super) fn new(
-        partition: usize,
-        chunk_size: usize,
-        timelines: usize,
-        clock: Clock,
-        readiness: Option<Arc<Readiness<F>>>,
-        ordered: bool,
-    ) -> Self {
-        let queue = MpscQueue::new(chunk_size);
-        Self {
-            partition,
-            timelines,
+    /// Builds a standalone source from `spec`. Refuses `chunk_size` outside `1..=MAX_SIZE` with
+    /// [`WorkPoolError::ChunkSize`].
+    pub fn new(spec: WorkSourceSpec) -> Result<Self, WorkPoolError> {
+        if spec.chunk_size == 0 || spec.chunk_size as u64 > MAX_SIZE {
+            return Err(WorkPoolError::ChunkSize(spec.chunk_size));
+        }
+        let dead_letters = match spec.dead_letters {
+            Some(handle) => OnceLock::from(handle),
+            None => OnceLock::new(),
+        };
+        let queue = MpscQueue::new(spec.chunk_size);
+        Ok(Self {
+            partition: spec.partition,
+            timelines: spec.timelines,
             downstream: DownstreamSlot::new(),
-            clock,
-            readiness,
-            ordered,
+            clock: spec.clock,
+            readiness: spec.readiness,
+            ordered: spec.ordered,
+            dead_letters,
             producer: queue.producer(),
             state: SourceCell::new(Partition {
                 incoming: queue.consumer(),
-                deferred: Deferred::new(timelines),
+                deferred: Deferred::new(spec.timelines),
             }),
-        }
-    }
-
-    /// Drops the frames still held, plainly: nothing runs and nothing is finalized. Call after [`close`](Self::close),
-    /// which no visit starts after. A visit in flight holds the state, so this does nothing then and that visit
-    /// does it as it leaves.
-    pub(super) fn drop_held(&self) {
-        if let Some(mut state) = self.state.try_enter() {
-            state.incoming.drain_all(|mut frame| frame.stranded());
-            state.deferred.strand();
-        }
+            drain_fn: drain_partition::<F>,
+        })
     }
 
     /// Ends a visit. A close that found the visit in flight left the held frames to it.
@@ -78,9 +182,9 @@ impl<F: Deferrable> WorkSource<F> {
         }
     }
 
-    /// Queues `frame` on this partition. Hands it back untouched when the source is complete or the frame waits on a
-    /// timeline the pool does not have.
-    pub(super) fn offer(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
+    /// Queues `frame` on this source. Hands it back untouched when the source is complete or the
+    /// frame waits on a timeline the source does not have. Thread safe.
+    pub fn offer(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
         if self.downstream.is_complete() {
             return Err(frame);
         }
@@ -97,20 +201,23 @@ impl<F: Deferrable> WorkSource<F> {
         &self,
         state: &mut Partition<F>,
         demand: u64,
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        out: &mut dyn FnMut(TypedFrame<F>),
+        mut stop: impl FnMut(&FrameBox) -> bool,
+        mut out: impl FnMut(FrameBox),
         with_readiness: bool,
     ) -> u64 {
         let now = self.clock.now();
         let Partition { incoming, deferred } = state;
-        let (mut total, stopped) = deferred.release(now, demand, stop, out);
+        let (mut total, stopped) = deferred.release(now, demand, &mut stop, &mut out);
         if stopped {
             return total;
         }
-        if let Some(readiness) = self.readiness.as_ref().filter(|_| with_readiness) {
-            readiness(self.partition, &mut |frame| {
+        if with_readiness
+            && total < demand
+            && let Some(readiness) = self.readiness.as_ref()
+        {
+            readiness(self.partition, demand - total, &mut |frame| {
                 out(frame);
-                total += 1;
+                total = total.saturating_add(1);
             });
         }
         while total < demand {
@@ -125,8 +232,8 @@ impl<F: Deferrable> WorkSource<F> {
                         deferred.defer(frame, wait);
                         return;
                     }
-                    out(frame);
-                    total += 1;
+                    out(frame.into_box());
+                    total = total.saturating_add(1);
                 },
                 |frame| {
                     // Ordered: a live front that is not ready holds its partition, and is checked before the caller's stop.
@@ -147,9 +254,42 @@ impl<F: Deferrable> WorkSource<F> {
 }
 
 impl<F> WorkSource<F> {
-    /// Refuses all further visits. Idempotent.
-    pub(super) fn close(&self) {
+    /// The partition index of this source.
+    pub fn partition(&self) -> usize {
+        self.partition
+    }
+
+    /// Sets the dead-letter handle once; returns `Err(handle)` untouched if one is already set.
+    /// Alive frames still held when the source closes or drops are sent to `handle` with
+    /// [`DeadLetterReason::SourceDropped`]. Thread safe.
+    pub fn set_dead_letters(&self, handle: DeadLetterHandle) -> Result<(), DeadLetterHandle> {
+        self.dead_letters.set(handle)
+    }
+
+    /// Closes the downstream slot without draining held frames yet.
+    pub(super) fn close_downstream(&self) {
         self.downstream.complete();
+    }
+
+    /// Releases the frames still held without running or finalizing them. Call after closing the
+    /// downstream slot; a visit in flight holds the state and drains them as it leaves.
+    pub(super) fn drop_held(&self) {
+        if let Some(mut state) = self.state.try_enter() {
+            (self.drain_fn)(&mut state, self.dead_letters.get());
+        }
+    }
+
+    /// Refuses all further offers and visits, notifies downstream completion, and releases held
+    /// frames without running or finalizing them. Idempotent and thread safe.
+    pub fn close(&self) {
+        self.close_downstream();
+        self.drop_held();
+    }
+}
+
+impl<F> Drop for WorkSource<F> {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -179,13 +319,7 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         let Some(mut state) = self.state.try_enter() else {
             return 0;
         };
-        let total = self.visit(
-            &mut state,
-            demand,
-            stop,
-            &mut |frame| consumer(frame.into_box()),
-            false,
-        );
+        let total = self.visit(&mut state, demand, stop, consumer, false);
         self.leave(state);
         total
     }
@@ -194,7 +328,7 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         if demand == 0 {
             return;
         }
-        let Some(receiver) = self.downstream.receiver() else {
+        let Some(receiver) = self.downstream.fast_receiver() else {
             return;
         };
         let Some(mut state) = self.state.try_enter() else {
@@ -203,8 +337,8 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         self.visit(
             &mut state,
             demand,
-            &mut |_| false,
-            &mut |frame| receiver.push(frame.into_box()),
+            |_| false,
+            |frame| receiver.push(frame),
             true,
         );
         self.leave(state);
@@ -212,7 +346,6 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
 
     fn complete(&self) {
         self.close();
-        self.drop_held();
     }
 
     fn is_complete(&self) -> bool {

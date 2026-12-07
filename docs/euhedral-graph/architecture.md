@@ -41,7 +41,7 @@ mechanism.
 flowchart TB
   user["Graph user<br/>(any thread)"]
   sg["StageGraph<br/>(stages, one kill<br/>flag, pool of Runs)"]
-  gwp["GraphWorkPool<br/>(live quanta count,<br/>refusing flag,<br/>optional handle<br/>for dead letters)"]
+  gwp["TrackedWorkPool<br/>(live units count,<br/>refusing flag,<br/>optional handle<br/>for dead letters)"]
   wp["WorkPool: router<br/>and frame pool<br/>(frames for reuse,<br/>the sources)"]
   ws0["WorkSource 0<br/>(MPSC queue,<br/>Deferred heaps:<br/>one per lane,<br/>one by deadline)"]
   wsn["WorkSources<br/>1 to N-1<br/>(the same each)"]
@@ -85,7 +85,7 @@ flowchart TB
   hc["HostCell<br/>(the parked frame)"]
   held["A frame held<br/>in a heap"]
   rs["RetireSlot<br/>(one status word)"]
-  gwp["GraphWorkPool"]
+  gwp["TrackedWorkPool"]
   wp["WorkPool router"]
   ws["WorkSource<br/>(MPSC queue,<br/>Deferred heaps)"]
   lp["LanePool<br/>(the lanes, their<br/>markers, the<br/>failure domain)"]
@@ -187,7 +187,7 @@ flowchart TB
   end
 
   subgraph l3["Owners: hold the work"]
-    gwpm["graph_work_pool<br/>(GraphWorkPool)"]
+    gwpm["graph_work_pool<br/>(TrackedWorkPool)"]
     wpm["work_pool/pool<br/>(WorkPool: router,<br/>frame pool)"]
     lpm["lanes<br/>(LanePool,<br/>LanePoolBuilder)"]
   end
@@ -236,13 +236,13 @@ plain and needs no lock.
 
 | Component | What it does | Who calls it | Thread safe |
 |---|---|---|---|
-| `StageGraph` | Runs each quantum through a fixed graph of stages and calls the user's `retire` once per quantum. Owns its `GraphWorkPool`. Made on a lattice with N partitions, or unattached with one partition whose source the caller drives. Sizes (reused runs and frames, queue chunk) and the health check are settings with documented defaults. | The user: `start`, `complete`, `complete_gracefully`, `kill_all_and_complete`, `set_dead_letters`. | Yes. |
+| `StageGraph` | Runs each quantum through a fixed graph of stages and calls the user's `retire` once per quantum. Owns its `TrackedWorkPool`. Made on a lattice with N partitions, or unattached with one partition whose source the caller drives. Sizes (reused runs and frames, queue chunk) and the health check are settings with documented defaults. | The user: `start`, `complete`, `complete_gracefully`, `kill_all_and_complete`, `set_dead_letters`. | Yes. |
 | `Stage` | The user's code for one stage: `run` computes or submits timeline work and says what to wait for. Optional hooks: `pass_gate`, `abandoned`, `retired`. | A worker, through a graph frame. | Must be: quanta run in parallel. |
 | `Run` | The state of one quantum: its stages' results, the lanes it used, its live count. Pooled. | Graph frames. | Yes. |
 | `GraphFrame` | The one frame type of a graph. It runs a stage, or waits for a stage's timeline or host work, an edge from another quantum, or the quantum's retirement, then carries on in place as the next piece of work (offered through the router), waits, or goes back to the pool. | The lattice. | One worker at a time. |
 | `ExternalEdge`, `QuantumRef` | Links a stage of a later quantum to a stage of an earlier one. The reference keeps the earlier quantum from retiring while a later one may link to it. | The user, at `start`. | Yes. |
 | `Gate` | A stage holds itself until something outside releases or fails the gate; the stage then runs once. | Any thread releases. | Yes. |
-| `GraphWorkPool` | The graph's `WorkPool` plus what the graph needs around it: the count of live quanta, graceful and forced completion, and the one rule for a frame the completed pool refuses (dead-letter queue if a handle is set, else let go). Private to the crate. | `StageGraph`, the graph's frames, and the resume of a host fire. | Yes. |
+| `TrackedWorkPool` | A `WorkPool` plus live-unit tracking (`admit`, `retire`, `live`), graceful and forced completion, and the stranding rule for frames refused by a completed pool (dead-letter queue if a handle is set, else leak without dropping on the calling thread). | `StageGraph`, higher layers, and host-fire resumptions. | Yes. |
 | `WorkPool` | Builds the `WorkSource`s and one pool of reusable frames, and routes a frame to the source its routing hash picks. `complete()` refuses further offers, completes the sources and drops what they hold, plainly. Generic: it knows nothing of graphs. Can also hand out each partition's frames in offer order (the graph does not use this). | Any thread offers. | Yes. |
 | `WorkSource` | One partition, attached to the lattice for the pool's life. It owns the partition's MPSC queue (both ends) and its `Deferred` as plain state. Each visit: release heap tops that are ready or killed, call the optional readiness check (on a `request`), then pop the queue (a frame that waits goes into a heap, any other goes out). | Lattice workers: `request`, `pull`. Any thread offers. | Yes: one worker at a time inside; offers from any thread. |
 | `Deferred` | The frames that wait inside one `WorkSource`: one heap per lane ordered by marker, one heap ordered by deadline. | Only its `WorkSource`. | Plain state. |

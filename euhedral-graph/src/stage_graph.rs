@@ -86,7 +86,7 @@ use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_hardware_utils::affinity;
 
 use crate::clock::Clock;
-use crate::graph_work_pool::GraphWorkPool;
+use crate::graph_work_pool::TrackedWorkPool;
 use crate::host_completion::HostCell;
 pub use crate::host_completion::{HostCompletion, HostFire};
 use crate::lanes::{LaneId, LanePool, Marker, Timeline};
@@ -1074,7 +1074,7 @@ struct Core<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> {
     /// The kill switch of every frame of every quantum; [`StageGraph::kill_all_and_complete`] sets it.
     kill: Arc<AtomicBool>,
     /// Every frame of every run is taken from it and enters through its router; it counts the live quanta.
-    pool: Arc<GraphWorkPool<Work<Q, L>, GraphFrame<Q, L>>>,
+    pool: Arc<TrackedWorkPool<Work<Q, L>, GraphFrame<Q, L>>>,
     /// Structural counter for unit tests verifying per-stage external-edge traversal complexity.
     #[cfg(test)]
     ext_visits: AtomicUsize,
@@ -1408,7 +1408,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         .with_chunk_size(spec.chunk_size);
         let pool_spec = match spec.health_check.clone() {
             Some(HealthCheck(check)) => {
-                pool_spec.with_readiness(move |partition, _| check(partition))
+                pool_spec.with_readiness(move |partition, _, _| check(partition))
             }
             None => pool_spec,
         };
@@ -1416,7 +1416,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
             Some(lattice) => WorkPool::attached(lattice, pool_spec),
             None => WorkPool::unattached(pool_spec),
         };
-        let pool = Arc::new(GraphWorkPool::new(
+        let pool = Arc::new(TrackedWorkPool::new(
             pool.map_err(|why| GraphError::Pool(why.to_string()))?,
         ));
         let source = match lattice {
@@ -3798,7 +3798,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
         work.header
     }
 
-    /// Hands a frame that waits for no host work back through the pool's router. A frame the pool refuses is stranded (`GraphWorkPool::strand`), whichever thread hands it over: nothing
+    /// Hands a frame that waits for no host work back through the pool's router. A frame the pool refuses is stranded (`TrackedWorkPool::strand`), whichever thread hands it over: nothing
     /// here ends a quantum on it.
     fn route(mut frame: TypedFrame<GraphFrame<Q, L>>) {
         let step = frame.stepper_mut();

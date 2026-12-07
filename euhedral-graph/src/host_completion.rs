@@ -83,6 +83,26 @@ impl HostCompletion {
         });
         (Self(cell.clone()), HostFire(Some(cell)))
     }
+
+    /// Parks `resume` until the paired [`HostFire`] fires or drops; runs `resume(failed)` at once
+    /// on the calling thread if already settled (`failed` is `false` when fired and `true` when
+    /// dropped unfired). Thread safe.
+    ///
+    /// When parked before settlement, `resume` runs on the thread that fires or drops the
+    /// [`HostFire`], so keep it short and non-blocking.
+    pub fn park(&self, resume: impl FnOnce(bool) + Send + 'static) {
+        self.0.park(Box::new(move |cell| resume(cell.failed())));
+    }
+
+    /// Whether the paired [`HostFire`] has fired or been dropped. Thread safe; never blocks.
+    pub fn is_done(&self) -> bool {
+        self.0.done()
+    }
+
+    /// Whether the paired [`HostFire`] was dropped without firing. Thread safe; never blocks.
+    pub fn is_failed(&self) -> bool {
+        self.0.failed()
+    }
 }
 
 impl fmt::Debug for HostCompletion {

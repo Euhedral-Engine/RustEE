@@ -382,7 +382,7 @@ pub fn work_pool<L: Lane>(count: usize, health: impl Fn() + Send + Sync + 'stati
     })
     .with_frame_capacity(0)
     .with_ordered()
-    .with_readiness(move |_, _| health());
+    .with_readiness(move |_, _, _| health());
     let work = Arc::new(WorkPool::unattached(spec).unwrap());
     for source in work.sources() {
         source.clone().add_downstream(Arc::new(Runner));

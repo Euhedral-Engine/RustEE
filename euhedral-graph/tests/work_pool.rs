@@ -17,11 +17,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::{FrameFactory, Recycler};
+use euhedral_core::generics::{
+    CloneableObject, FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal,
+};
+use euhedral_core::impls::{DefaultExecutor, FrameFactory, Recycler};
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_graph::testing::StepClock;
-use euhedral_graph::{Clock, Deferrable, Wait, WorkPool, WorkPoolError, WorkPoolSpec};
+use euhedral_graph::{
+    Clock, Deferrable, FailureDomain, HostCompletion, LanePool, QueueId, RetireSlot, Timeline,
+    TrackedWorkPool, Wait, WorkPool, WorkPoolError, WorkPoolSpec, WorkSource, WorkSourceSpec,
+};
 
 /// The frame pool is as small as the tests need: a larger one costs a lot to build under Miri.
 const FRAMES: usize = 16;
@@ -378,7 +384,7 @@ fn the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_
             kit.serials.clone(),
             kit.dropped.clone(),
         );
-        spec.with_readiness(move |partition, emit| {
+        spec.with_readiness(move |partition, _limit, emit| {
             calls.fetch_add(1, Ordering::SeqCst);
             if partition == 0 {
                 let job = Job {
@@ -391,7 +397,7 @@ fn the_readiness_check_runs_once_per_request_between_the_waiting_frames_and_the_
                     never_ready: false,
                     dropped: dropped.clone(),
                 };
-                emit(TypedFrame::new(FrameHeader::new(99), job));
+                emit(TypedFrame::new(FrameHeader::new(99), job).into_box());
             }
         })
     });
@@ -421,7 +427,7 @@ fn a_pull_never_runs_the_readiness_check() {
     let calls = Arc::new(AtomicU64::new(0));
     let rig = Rig::build(1, 0, |_, spec| {
         let calls = calls.clone();
-        spec.with_readiness(move |_, _| {
+        spec.with_readiness(move |_, _, _| {
             calls.fetch_add(1, Ordering::SeqCst);
         })
     });
@@ -940,7 +946,7 @@ fn a_frame_comes_out_of_the_partition_its_routing_hash_picks_not_its_id_hash() {
 mod lattice {
     use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
     use euhedral_core::control_plane::ControlPlaneLattice;
-    use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
+    use euhedral_core::impls::BaseCloneableObject;
     use euhedral_hardware_utils::affinity;
 
     use super::*;
@@ -1127,7 +1133,7 @@ fn an_ordered_pool_runs_the_readiness_check_while_its_front_waits() {
             kit.serials.clone(),
             kit.dropped.clone(),
         );
-        spec.with_ordered().with_readiness(move |_, emit| {
+        spec.with_ordered().with_readiness(move |_, _limit, emit| {
             calls.fetch_add(1, Ordering::SeqCst);
             let job = Job {
                 id: 99,
@@ -1139,7 +1145,7 @@ fn an_ordered_pool_runs_the_readiness_check_while_its_front_waits() {
                 never_ready: false,
                 dropped: dropped.clone(),
             };
-            emit(TypedFrame::new(FrameHeader::new(99), job));
+            emit(TypedFrame::new(FrameHeader::new(99), job).into_box());
         })
     });
     rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
@@ -1189,10 +1195,511 @@ fn an_ordered_readiness_check_that_readies_the_front_sends_it_and_the_frames_beh
     let rig = Rig::build(1, 1, |kit, spec| {
         let gauge = kit.gauge.clone();
         spec.with_ordered()
-            .with_readiness(move |_, _| gauge.store(1, Ordering::Release))
+            .with_readiness(move |_, _, _| gauge.store(1, Ordering::Release))
     });
     rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [1, 2]);
+}
+
+/// Records each pushed frame's id and whether it is `Other` (heterogeneous) vs `Job`.
+struct TypedSink {
+    pushed: Mutex<Vec<(u64, bool)>>,
+    completes: AtomicU64,
+}
+
+impl TypedSink {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pushed: Mutex::new(Vec::new()),
+            completes: AtomicU64::new(0),
+        })
+    }
+
+    fn take_pushed(&self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut *lock(&self.pushed))
+    }
+}
+
+impl LatticeTerminal for TypedSink {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for TypedSink {
+    fn push(&self, frame: FrameBox) {
+        let id = frame.header().id_hash();
+        let is_other = frame.is::<Other>();
+        lock(&self.pushed).push((id, is_other));
+    }
+
+    fn on_complete(&self) {
+        self.completes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+type DeadLetters = Arc<Mutex<Vec<(u64, DeadLetterReason)>>>;
+
+fn dead_letter_fixture() -> (Arc<QueueIngestSink>, DeadLetterHandle, DeadLetters) {
+    let sink = Arc::new(QueueIngestSink::new());
+    Arc::new(DefaultExecutor::new()).input(sink.delegate());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let log = received.clone();
+    let handle = DeadLetterHandle::new(sink.clone(), move |frame, reason| {
+        log.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((frame.header().id_hash(), reason));
+    });
+    (sink, handle, received)
+}
+
+fn drain_dead_letters(sink: &QueueIngestSink) {
+    sink.delegate().request(u64::MAX);
+}
+
+#[test]
+fn standalone_work_source_refuses_invalid_chunk_size() {
+    let clock = Clock::stepped(StepClock::new());
+    let zero = WorkSource::<Job>::new(WorkSourceSpec::new(0, clock.clone()).with_chunk_size(0));
+    assert!(matches!(zero, Err(WorkPoolError::ChunkSize(0))));
+    let too_big = MAX_SIZE as usize + 1;
+    let over = WorkSource::<Job>::new(WorkSourceSpec::new(0, clock).with_chunk_size(too_big));
+    assert!(matches!(over, Err(WorkPoolError::ChunkSize(c)) if c == too_big));
+}
+
+#[test]
+fn standalone_work_source_offer_pull_with_stop_request_and_close() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let spec = WorkSourceSpec::new(1, clock)
+        .with_partition(3)
+        .with_chunk_size(4);
+    let source = Arc::new(WorkSource::<Job>::new(spec).unwrap());
+    assert_eq!(source.partition(), 3);
+    assert!(!source.is_complete());
+
+    for id in 1..=4 {
+        source.offer(kit.frame(id, None)).unwrap();
+    }
+
+    // Zero demand is a no-op.
+    assert_eq!(
+        source.pull(&mut |_| panic!("no pull"), &mut |_| false, 0),
+        0
+    );
+
+    // Pull with stop preserves FIFO order via drain_while and leaves the stopped frame in place.
+    let mut pulled = Vec::new();
+    let taken = source.pull(
+        &mut |frame| pulled.push(frame.header().id_hash()),
+        &mut |frame| frame.header().id_hash() == 3,
+        10,
+    );
+    assert_eq!((taken, pulled), (2, vec![1, 2]));
+
+    // Attach a downstream and drive remaining frames via request().
+    let sink = Sink::new(&Trace::default());
+    source.clone().add_downstream(sink.clone());
+    source.request(1);
+    assert_eq!(sink.ids(), [3]);
+    source.request(u64::MAX);
+    assert_eq!(sink.ids(), [3, 4]);
+
+    // Close is idempotent, notifies downstream once, and refuses subsequent offers untouched.
+    source.close();
+    source.close();
+    assert!(source.is_complete());
+    assert_eq!(sink.completes.load(Ordering::SeqCst), 1);
+    let refused = source.offer(kit.frame(5, None)).unwrap_err();
+    assert_eq!(refused.id, 5);
+    assert!(kit.seen.try_recv().is_err(), "no lifecycle method ran");
+}
+
+#[test]
+fn standalone_work_source_request_pushes_via_default_executor_fast_receiver() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let source = Arc::new(WorkSource::<Job>::new(WorkSourceSpec::new(0, clock)).unwrap());
+    Arc::new(DefaultExecutor::new()).input(source.clone());
+
+    source.offer(kit.frame(10, None)).unwrap();
+    source.offer(kit.frame(11, None)).unwrap();
+    source.request(2);
+
+    let events: Vec<Ev> = kit.seen.try_iter().collect();
+    assert_eq!(
+        events,
+        vec![Ev::Ran(10), Ev::Finally(10), Ev::Ran(11), Ev::Finally(11)]
+    );
+}
+
+#[test]
+fn readiness_receives_exact_remaining_limit_emits_heterogeneous_frames_and_skips_pull() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let calls: Arc<Mutex<Vec<(usize, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    let other_finals = Arc::new(AtomicU64::new(0));
+    let other_id = Arc::new(AtomicU64::new(100));
+
+    let spec = WorkSourceSpec::new(1, clock)
+        .with_partition(2)
+        .with_readiness(move |partition, limit, emit| {
+            lock(&observed).push((partition, limit));
+            if limit > 0 {
+                let id = other_id.fetch_add(1, Ordering::SeqCst);
+                let frame = TypedFrame::new(FrameHeader::new(id), Other(other_finals.clone()));
+                emit(frame.into_box());
+            }
+        });
+    let source = Arc::new(WorkSource::<Job>::new(spec).unwrap());
+    let sink = TypedSink::new();
+    source.clone().add_downstream(sink.clone());
+
+    // Defer two frames on timeline 0 (markers 1 and 2).
+    source.offer(kit.frame(1, timeline(1))).unwrap();
+    source.offer(kit.frame(2, timeline(2))).unwrap();
+    source.request(10);
+    assert_eq!(lock(&calls).as_slice(), &[(2, 10)]);
+    assert_eq!(sink.take_pushed(), vec![(100, true)]);
+    lock(&calls).clear();
+
+    // Ready both deferred frames and request(2): deferred satisfies all demand (limit == 0), so
+    // readiness must NOT run.
+    kit.gauge.store(2, Ordering::Release);
+    source.offer(kit.frame(40, None)).unwrap();
+    source.request(2);
+    assert!(
+        lock(&calls).is_empty(),
+        "readiness must not run when deferred already met demand"
+    );
+    assert_eq!(sink.take_pushed(), vec![(1, false), (2, false)]);
+
+    // Pull must NEVER invoke readiness even with remaining demand and empty deferred heaps.
+    let mut pulled = Vec::new();
+    let taken = source.pull(
+        &mut |frame| pulled.push(frame.header().id_hash()),
+        &mut |_| false,
+        5,
+    );
+    assert_eq!((taken, pulled), (1, vec![40]));
+    assert!(lock(&calls).is_empty(), "pull must never run readiness");
+
+    // Defer two more frames (markers 3 and 4), then ready them and offer two queued frames.
+    source.offer(kit.frame(3, timeline(3))).unwrap();
+    source.offer(kit.frame(4, timeline(4))).unwrap();
+    source.request(10);
+    sink.take_pushed();
+    lock(&calls).clear();
+
+    kit.gauge.store(4, Ordering::Release);
+    source.offer(kit.frame(50, None)).unwrap();
+    source.offer(kit.frame(51, None)).unwrap();
+
+    // request(3): 2 deferred frames leave limit = 1 for readiness, which emits 1 heterogeneous
+    // `Other` FrameBox, meeting demand = 3 so queued frames (50, 51) remain queued.
+    source.request(3);
+    assert_eq!(lock(&calls).as_slice(), &[(2, 1)]);
+    assert_eq!(
+        sink.take_pushed(),
+        vec![(3, false), (4, false), (102, true)]
+    );
+    lock(&calls).clear();
+
+    // Next request(4): 0 deferred -> limit = 4 -> readiness emits 1 `Other`, then queued 50 and 51.
+    source.request(4);
+    assert_eq!(lock(&calls).as_slice(), &[(2, 4)]);
+    assert_eq!(
+        sink.take_pushed(),
+        vec![(103, true), (50, false), (51, false)]
+    );
+}
+
+#[test]
+fn work_source_close_drains_alive_frames_to_dead_letters_and_drops_dead_ones_plainly() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let (dl_sink, dl_handle, dl_received) = dead_letter_fixture();
+    let (_dl_sink2, dl_handle2, _) = dead_letter_fixture();
+
+    let source = Arc::new(WorkSource::<Job>::new(WorkSourceSpec::new(1, clock)).unwrap());
+    assert!(source.set_dead_letters(dl_handle).is_ok());
+    assert!(
+        source.set_dead_letters(dl_handle2).is_err(),
+        "second set_dead_letters must return Err(handle)"
+    );
+    let sink = Sink::new(&Trace::default());
+    source.clone().add_downstream(sink);
+
+    // Move two frames into deferred (1 stays alive, 2 is killed after deferring).
+    let (deferred_alive, _) = kit.frame_with_switch(1, timeline(5));
+    let (deferred_dead, kill_deferred) = kit.frame_with_switch(2, timeline(6));
+    source.offer(deferred_alive).unwrap();
+    source.offer(deferred_dead).unwrap();
+    source.request(10);
+    kill_deferred.store(true, Ordering::Release);
+
+    // Leave two frames queued in incoming (3 stays alive, 4 is killed before close).
+    let (queued_alive, _) = kit.frame_with_switch(3, None);
+    let (queued_dead, kill_queued) = kit.frame_with_switch(4, None);
+    source.offer(queued_alive).unwrap();
+    source.offer(queued_dead).unwrap();
+    kill_queued.store(true, Ordering::Release);
+
+    source.close();
+
+    // Stranded ran for all four; no execute/do_finally ran; dead frames dropped immediately.
+    assert_eq!(stranded_ids(&kit), [1, 2, 3, 4]);
+    assert_eq!(
+        kit.dropped.load(Ordering::SeqCst),
+        2,
+        "only the two dead frames dropped plainly on close"
+    );
+
+    drain_dead_letters(&dl_sink);
+    let mut got = lock(&dl_received).clone();
+    got.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        got,
+        vec![
+            (1, DeadLetterReason::SourceDropped),
+            (3, DeadLetterReason::SourceDropped),
+        ]
+    );
+    assert_eq!(
+        kit.dropped.load(Ordering::SeqCst),
+        4,
+        "alive frames dropped after dead-letter handler finished"
+    );
+    assert!(kit.seen.try_recv().is_err(), "no frame finalizer ran");
+}
+
+#[test]
+fn work_source_drop_without_close_drains_alive_frames_to_dead_letters() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let (dl_sink, dl_handle, dl_received) = dead_letter_fixture();
+
+    let source =
+        WorkSource::<Job>::new(WorkSourceSpec::new(0, clock).with_dead_letters(dl_handle)).unwrap();
+    let (alive, _) = kit.frame_with_switch(10, None);
+    let (dead, kill_dead) = kit.frame_with_switch(11, None);
+    kill_dead.store(true, Ordering::Release);
+    source.offer(alive).unwrap();
+    source.offer(dead).unwrap();
+
+    drop(source);
+
+    assert_eq!(stranded_ids(&kit), [10, 11]);
+    assert_eq!(kit.dropped.load(Ordering::SeqCst), 1);
+
+    drain_dead_letters(&dl_sink);
+    assert_eq!(
+        *lock(&dl_received),
+        vec![(10, DeadLetterReason::SourceDropped)]
+    );
+    assert_eq!(kit.dropped.load(Ordering::SeqCst), 2);
+    assert!(kit.seen.try_recv().is_err(), "no frame finalizer ran");
+}
+
+#[test]
+fn work_pool_spec_with_dead_letters_forwards_held_frames_from_all_partitions() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let (dl_sink, dl_handle, dl_received) = dead_letter_fixture();
+
+    let pool = WorkPool::unattached(kit.spec(2, 0, clock).with_dead_letters(dl_handle)).unwrap();
+    pool.offer(0, kit.frame(20, None)).unwrap();
+    pool.offer(1, kit.frame(21, None)).unwrap();
+    pool.complete();
+
+    drain_dead_letters(&dl_sink);
+    let mut got = lock(&dl_received).clone();
+    got.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        got,
+        vec![
+            (20, DeadLetterReason::SourceDropped),
+            (21, DeadLetterReason::SourceDropped),
+        ]
+    );
+}
+
+#[test]
+fn tracked_work_pool_admit_retire_live_complete_gracefully_and_offer() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let tracked = TrackedWorkPool::new(WorkPool::unattached(kit.spec(2, 0, clock)).unwrap());
+
+    assert_eq!(tracked.live(), 0);
+    assert!(!tracked.is_complete());
+    assert!(tracked.admit());
+    assert!(tracked.admit());
+    assert_eq!(tracked.live(), 2);
+
+    let frame_a = tracked.take_frame(1);
+    tracked.offer(0, frame_a).unwrap();
+    tracked.offer_by_hash(routed(&kit, 2, 1 << 63)).unwrap();
+    assert_eq!(tracked.sources().len(), 2);
+
+    // Graceful completion refuses new admits but keeps the pool open until live reaches 0.
+    tracked.complete_gracefully();
+    tracked.complete_gracefully();
+    assert!(!tracked.admit());
+    assert!(!tracked.is_complete());
+    assert_eq!(tracked.live(), 2);
+
+    // Existing live units can still offer frames before retiring.
+    tracked.offer(1, kit.frame(3, None)).unwrap();
+
+    tracked.retire();
+    assert_eq!(tracked.live(), 1);
+    assert!(!tracked.is_complete());
+
+    tracked.retire();
+    assert_eq!(tracked.live(), 0);
+    assert!(tracked.is_complete());
+    assert!(tracked.sources().iter().all(|s| s.is_complete()));
+
+    // Graceful completion on an idle pool completes immediately.
+    let idle = TrackedWorkPool::new(
+        WorkPool::unattached(kit.spec(1, 0, Clock::stepped(StepClock::new()))).unwrap(),
+    );
+    idle.complete_gracefully();
+    assert!(idle.is_complete());
+    assert!(!idle.admit());
+}
+
+#[test]
+fn tracked_work_pool_strand_and_frame_sink_send_refused_alive_frames_to_dead_letters() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let (dl_sink, dl_handle, dl_received) = dead_letter_fixture();
+    let (_dl_sink2, dl_handle2, _) = dead_letter_fixture();
+
+    let tracked = TrackedWorkPool::new(WorkPool::unattached(kit.spec(1, 0, clock)).unwrap());
+    assert!(tracked.set_dead_letters(dl_handle).is_ok());
+    assert!(tracked.set_dead_letters(dl_handle2).is_err());
+
+    tracked.complete();
+    assert!(!tracked.admit());
+
+    // FrameSink::offer on a completed pool strands alive frames to the dead-letter handle.
+    let sink: &dyn FrameSink = &tracked;
+    sink.offer(kit.frame(7, None).into_box()).unwrap();
+    tracked.strand(kit.frame(8, None).into_box());
+
+    // Dead frames passed to strand are leaked without dropping on the calling thread and not
+    // sent to the dead-letter handle.
+    let (dead, kill) = kit.frame_with_switch(9, None);
+    kill.store(true, Ordering::Release);
+    tracked.strand(dead.into_box());
+    assert_eq!(kit.dropped.load(Ordering::SeqCst), 0);
+
+    drain_dead_letters(&dl_sink);
+    let mut got = lock(&dl_received).clone();
+    got.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        got,
+        vec![
+            (7, DeadLetterReason::SourceCompleted),
+            (8, DeadLetterReason::SourceCompleted),
+        ]
+    );
+}
+
+#[test]
+fn host_completion_park_is_done_and_is_failed_cover_both_orders_and_drop() {
+    // Park before fire.
+    let (completion, fire) = HostCompletion::new();
+    assert!(!completion.is_done());
+    assert!(!completion.is_failed());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    completion.park(move |failed| lock(&record).push(failed));
+    assert!(lock(&seen).is_empty(), "must not run before fire");
+    fire.fire();
+    assert!(completion.is_done());
+    assert!(!completion.is_failed());
+    assert_eq!(*lock(&seen), vec![false]);
+
+    // Park after fire runs immediately with failed == false.
+    let late = Arc::new(Mutex::new(Vec::new()));
+    let record_late = late.clone();
+    completion.park(move |failed| lock(&record_late).push(failed));
+    assert_eq!(*lock(&late), vec![false]);
+
+    // Dropped HostFire signals failed == true to both pre-parked and post-parked waiters.
+    let (failed_completion, dropped_fire) = HostCompletion::new();
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    let record_pre = outcomes.clone();
+    failed_completion.park(move |failed| lock(&record_pre).push(failed));
+    assert!(lock(&outcomes).is_empty());
+    drop(dropped_fire);
+    assert!(failed_completion.is_done());
+    assert!(failed_completion.is_failed());
+    assert_eq!(*lock(&outcomes), vec![true]);
+
+    let record_post = outcomes.clone();
+    failed_completion.park(move |failed| lock(&record_post).push(failed));
+    assert_eq!(*lock(&outcomes), vec![true, true]);
+}
+
+#[test]
+fn retire_slot_rearm_public_api_resets_arrived_and_status() {
+    let slot = RetireSlot::new();
+    assert!(!slot.arrived());
+    assert_eq!(slot.status(), None);
+    slot.arrive(-5);
+    assert!(slot.arrived());
+    assert_eq!(slot.status(), Some(-5));
+    slot.rearm();
+    assert!(!slot.arrived());
+    assert_eq!(slot.status(), None);
+    slot.arrive(0);
+    assert!(slot.arrived());
+    assert_eq!(slot.status(), Some(0));
+}
+
+#[derive(Debug)]
+struct DomainTimeline {
+    id: QueueId,
+    domain: Arc<FailureDomain>,
+}
+
+impl Timeline for DomainTimeline {
+    fn id(&self) -> QueueId {
+        self.id
+    }
+
+    fn completed(&self) -> u64 {
+        0
+    }
+
+    fn name(&self) -> &str {
+        "domain-timeline"
+    }
+
+    fn failure_domain(&self) -> Option<Arc<FailureDomain>> {
+        Some(self.domain.clone())
+    }
+}
+
+#[test]
+fn failure_domain_declare_dead_and_is_dead_public_api() {
+    let domain = FailureDomain::new();
+    let pool = LanePool::new(vec![Arc::new(DomainTimeline {
+        id: QueueId::next(),
+        domain: domain.clone(),
+    })])
+    .unwrap();
+    assert!(!domain.is_dead());
+    assert!(!pool.is_dead());
+
+    domain.declare_dead();
+    domain.declare_dead();
+    assert!(domain.is_dead());
+    assert!(pool.is_dead());
 }

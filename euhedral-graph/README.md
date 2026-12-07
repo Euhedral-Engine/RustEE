@@ -10,9 +10,9 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 | Module | Types | Thread safe |
 |---|---|---|
 | [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket`, `Slot`: run in any order, conclude in offer order | Yes: any thread offers or completes |
-| [`work_pool`](src/work_pool/README.md) | `WorkPool`, `WorkPoolSpec`, `WorkSource`, `Deferrable`, `Wait`: partitions of work for a lattice; a frame that waits is held until it is ready; optionally ordered per partition | Yes: any thread offers |
-| [`lanes`](src/lanes.rs) | `LanePool`, `Marker`, `Timeline`, `FailureDomain` (a failure domain's one dead flag): timelines that are queried, never waited on | Yes |
-| [`stage_graph`](src/stage_graph.rs) | `StageGraph`, `Stage`, `StageGraphSpec`: a DAG of stages run once per quantum | Yes: start quanta from any thread |
+| [`work_pool`](src/work_pool/README.md) | `WorkPool`, `WorkPoolSpec`, `WorkSource`, `WorkSourceSpec`, `TrackedWorkPool`, `Readiness`, `Deferrable`, `Wait`: partitions of work for a lattice; standalone or pooled; optional graceful drain tracking and dead-letter drain on close/drop | Yes: any thread offers |
+| [`lanes`](src/lanes.rs) | `LanePool`, `Marker`, `Timeline`, `FailureDomain` (`declare_dead`, `is_dead`), `RetireSlot` (`arrive`, `arrived`, `status`, `rearm`): timelines and retirements that are queried, never waited on | Yes |
+| [`stage_graph`](src/stage_graph.rs) | `StageGraph`, `Stage`, `StageGraphSpec`, `HostCompletion` (`new`, `park`, `is_done`, `is_failed`), `HostFire`: a DAG of stages run once per quantum | Yes: start quanta from any thread |
 | [`testing`](src/testing.rs) | `FakeTimeline`, `StageHarness` (feature `testing`) | As the types they fake |
 
 ## Lanes

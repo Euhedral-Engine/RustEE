@@ -53,6 +53,7 @@ pub mod work_pool;
 
 pub use clock::Clock;
 pub use euhedral_hardware_utils::monitor::ThreadUsage;
+pub use graph_work_pool::TrackedWorkPool;
 pub use lanes::{
     ControlError, FailureDomain, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, QueueId,
     Timeline,
@@ -66,7 +67,7 @@ pub use stage_graph::{
 };
 
 pub use work_pool::{
-    Deferrable, Readiness, Wait, WorkPool, WorkPoolError, WorkPoolSpec, WorkSource,
+    Deferrable, Readiness, Wait, WorkPool, WorkPoolError, WorkPoolSpec, WorkSource, WorkSourceSpec,
 };
 
 /// Compiles and runs the examples in the crate README as doctests.
