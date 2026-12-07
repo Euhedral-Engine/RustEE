@@ -21,7 +21,7 @@ pub(crate) const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
 
-/// Why a [`WorkPool`] was not built.
+/// Why a [`WorkPool`] or [`WorkSource`] was not built.
 #[derive(Debug)]
 pub enum WorkPoolError {
     /// The pool needs at least one partition.
@@ -190,8 +190,9 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 ///
 /// [`offer`](Self::offer) gives a frame to the partition the caller names, from any thread. A frame that is ready
 /// runs on a lattice worker; one that waits is held until its wait is over; a killed frame is sent to a worker so its
-/// cleanup runs. [`complete`](Self::complete) refuses all further work and drops the frames still held, and nothing of
-/// them runs. Thread safe.
+/// cleanup runs. [`complete`](Self::complete) refuses all further work and releases the frames still held without
+/// running or finalizing them (sending alive frames to any [`DeadLetterHandle`] set via
+/// [`WorkPoolSpec::with_dead_letters`], or dropping them plainly). Thread safe.
 pub struct WorkPool<D, F> {
     sources: Box<[Arc<WorkSource<F>>]>,
     frames: FramePool<D, F>,
@@ -259,18 +260,25 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         }
     }
 
+    /// The partition index `hash` maps to.
+    pub(crate) fn partition_for_hash(&self, hash: u64) -> usize {
+        unsigned_multiply_high(hash, self.sources.len() as u64) as usize
+    }
+
     /// Queues `frame` on the partition its routing hash picks: the high half of the hash times N. Hands it back
     /// as [`offer`](Self::offer) does.
     pub fn offer_by_hash(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
-        let hash = frame.header().routing_hash();
-        let partition = unsigned_multiply_high(hash, self.sources.len() as u64) as usize;
+        let partition = self.partition_for_hash(frame.header().routing_hash());
         self.offer(partition, frame)
     }
 
-    /// Refuses all further offers, completes every source and drops the frames still held, plainly: nothing of them
-    /// runs and nothing is finalized. Idempotent. A frame offered while this runs may be left in its queue until
-    /// `complete` is called again; a caller racing its own `complete` manages that. Thread safe. Its owner calls this
-    /// to release the sources' held work; closing the lattice does not.
+    /// Refuses all further offers, completes every source, and releases the frames still held without running or
+    /// finalizing them: each receives [`Deferrable::stranded`], alive frames go to any [`DeadLetterHandle`] set via
+    /// [`WorkPoolSpec::with_dead_letters`] with
+    /// [`DeadLetterReason::SourceDropped`](euhedral_core::ingest::DeadLetterReason::SourceDropped), and dead frames
+    /// (or all frames without a handle) are dropped plainly. Idempotent. A frame offered while this runs may be left
+    /// in its queue until `complete` is called again; a caller racing its own `complete` manages that. Thread safe.
+    /// Its owner calls this to release the sources' held work; closing the lattice does not.
     pub fn complete(&self) {
         for source in &self.sources {
             source.close_downstream();

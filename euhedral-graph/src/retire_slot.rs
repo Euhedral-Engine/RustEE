@@ -47,8 +47,10 @@ impl RetireSlot {
     /// Readies the slot for another retirement, clearing the arrived flag and stored status.
     ///
     /// Caller must ensure no prior retirement callback is still pending on this slot (either the
-    /// last one arrived and was settled, or none was ever armed): a late arrival from an earlier
-    /// retirement would falsely mark the next one. Thread safe.
+    /// last one arrived and was settled, or none was ever armed) and no waiter is still reading
+    /// [`arrived`](Self::arrived) or [`status`](Self::status) for the previous arrival: a late
+    /// arrival from an earlier retirement would falsely mark the next one, and a live reader
+    /// could miss the previous arrival. Thread safe.
     pub fn rearm(&self) {
         self.word.store(0, Ordering::Release);
     }
