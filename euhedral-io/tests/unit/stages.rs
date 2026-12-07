@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,9 +18,9 @@ use euhedral_graph::{Clock, Gate, HostFire, Timeline};
 
 use super::{BlockingOpKind, DirectSubmitResult, FollowUpOp, IoQuantum, IoStageEngine};
 use crate::transport::{
-    BlockingStepResult, CompletionTarget, DirectCompletion, DirectKind, IoTimeline, MultiPieceKind,
-    PollEmit, PrimitiveOp, StepCompletion, StepOutcome, StepResultCell, SubmitPrimitiveError,
-    Transport, WinPoolOpKind,
+    BlockingStepResult, CancelBinder, CancelTable, CompletionTarget, DirectCompletion, DirectKind,
+    IoTimeline, MultiPieceKind, PollEmit, PrimitiveOp, StepCompletion, StepOutcome, StepResultCell,
+    SubmitPrimitiveError, Transport, WinPoolOpKind,
 };
 use crate::{
     AsyncIoOptions, Buf, Cancelled, DirEntry, DirEntryKind, IoBackend, IoBuf, IoDone,
@@ -130,6 +130,10 @@ struct FakeTransport {
     log: Mutex<Vec<String>>,
     /// Limits passed to each accepted `try_submit_primitive` call.
     submitted_limits: Mutex<Vec<Option<Duration>>>,
+    /// Transport `OpId`s assigned to each accepted `try_submit_primitive` call.
+    submitted_ids: Mutex<Vec<OpId>>,
+    /// Optional one-shot hook invoked right before `binder.bind(id)` to test concurrent cancel races.
+    on_before_bind: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Transport `OpId`s passed to `Transport::cancel`.
     cancelled: Mutex<Vec<OpId>>,
     /// Fds closed (either through `CloseFd` primitive or synchronous `execute_blocking_step`).
@@ -150,6 +154,8 @@ impl FakeTransport {
             blocking_results: Mutex::new(VecDeque::new()),
             log: Mutex::new(Vec::new()),
             submitted_limits: Mutex::new(Vec::new()),
+            submitted_ids: Mutex::new(Vec::new()),
+            on_before_bind: Mutex::new(None),
             cancelled: Mutex::new(Vec::new()),
             closed_fds: Mutex::new(Vec::new()),
             poll_calls: AtomicUsize::new(0),
@@ -158,6 +164,14 @@ impl FakeTransport {
 
     fn submitted_limits(&self) -> Vec<Option<Duration>> {
         self.submitted_limits.lock().unwrap().clone()
+    }
+
+    fn submitted_ids(&self) -> Vec<OpId> {
+        self.submitted_ids.lock().unwrap().clone()
+    }
+
+    fn set_on_before_bind(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_before_bind.lock().unwrap() = Some(Box::new(hook));
     }
 
     fn cancelled_ids(&self) -> Vec<OpId> {
@@ -330,6 +344,10 @@ impl FakeTransport {
     }
 }
 
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn op_label(op: &PrimitiveOp) -> String {
     match op {
         PrimitiveOp::ReadPiece {
@@ -350,16 +368,18 @@ fn op_label(op: &PrimitiveOp) -> String {
         PrimitiveOp::SendVectoredPiece {
             buf_offset, len, ..
         } => format!("SendVectoredPiece({buf_offset},{len})"),
-        PrimitiveOp::OpenParentDir { path } => format!("OpenParentDir({})", path.display()),
-        PrimitiveOp::Rename { from, to } => format!("Rename({}->{})", from.display(), to.display()),
+        PrimitiveOp::OpenParentDir { path } => format!("OpenParentDir({})", display_path(path)),
+        PrimitiveOp::Rename { from, to } => {
+            format!("Rename({}->{})", display_path(from), display_path(to))
+        }
         PrimitiveOp::SyncDir { dir_fd } => format!("SyncDir({dir_fd})"),
         PrimitiveOp::CloseFd { fd } => format!("CloseFd({fd})"),
-        PrimitiveOp::Mkdir { path } => format!("Mkdir({})", path.display()),
-        PrimitiveOp::OpenDir { path } => format!("OpenDir({})", path.display()),
+        PrimitiveOp::Mkdir { path } => format!("Mkdir({})", display_path(path)),
+        PrimitiveOp::OpenDir { path } => format!("OpenDir({})", display_path(path)),
         PrimitiveOp::ReadDirChunk { dir_fd } => format!("ReadDirChunk({dir_fd})"),
         PrimitiveOp::JoinHandle { handle } => format!("JoinHandle({handle})"),
         PrimitiveOp::WinPoolOp { .. } => "WinPoolOp".to_owned(),
-        PrimitiveOp::Open { path, .. } => format!("Open({})", path.display()),
+        PrimitiveOp::Open { path, .. } => format!("Open({})", display_path(path)),
         PrimitiveOp::Ftruncate { file, len } => format!("Ftruncate({file},{len})"),
         other => format!("{other:?}"),
     }
@@ -379,6 +399,7 @@ impl Transport for FakeTransport {
         op: PrimitiveOp,
         buf: Buf,
         limit: Option<Duration>,
+        binder: Option<CancelBinder>,
         target: CompletionTarget<'a>,
     ) -> Result<OpId, SubmitPrimitiveError<'a>> {
         let busy = self.busy_count.load(Ordering::Acquire);
@@ -390,6 +411,11 @@ impl Transport for FakeTransport {
         self.submitted_limits.lock().unwrap().push(limit);
         let token = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = OpId::new(1, 0, token);
+        self.submitted_ids.lock().unwrap().push(id);
+        if let Some(hook) = self.on_before_bind.lock().unwrap().take() {
+            hook();
+        }
+        let raced_cancel = binder.is_some_and(|b| b.bind(id));
         let entry = match target {
             CompletionTarget::Direct(direct) => InFlight::Direct { op, buf, direct },
             CompletionTarget::Stepped { slot, gate } => InFlight::Stepped {
@@ -406,6 +432,9 @@ impl Transport for FakeTransport {
             },
         };
         self.in_flight.lock().unwrap().push_back(entry);
+        if raced_cancel {
+            self.cancel(id);
+        }
         Ok(id)
     }
 
@@ -1913,4 +1942,215 @@ fn win_pool_unfired_host_fails_even_when_slot_was_written() {
         "caller buffer must still be recovered from slot on failure"
     );
     assert_eq!(engine.pending(), 0);
+}
+
+#[test]
+fn cancel_racing_before_and_during_bind_forwards_transport_cancel() {
+    // 1. End-to-end race: cancel arrives right before `binder.bind(tid)` inside `try_submit_primitive`.
+    let transport = FakeTransport::new();
+    transport.set_busy(1);
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let op_id = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 61 },
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| result_frame(741, done))),
+            None,
+            None,
+        )
+        .unwrap()
+        .op_id();
+
+    let engine_for_hook = engine.clone();
+    transport.set_on_before_bind(move || {
+        engine_for_hook.cancel(op_id);
+    });
+
+    // Stage 0 runs `submit_stepped`: hook triggers `engine.cancel(op_id)` strictly before `bind`,
+    // so `binder.bind(tid)` returns `true` and `FakeTransport` immediately calls `self.cancel(tid)`.
+    assert!(drive_unattached(&source, &rx, &[741]).is_empty());
+    let submitted = transport.submitted_ids();
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(
+        transport.cancelled_ids(),
+        submitted,
+        "cancel racing before bind must forward transport.cancel(tid)"
+    );
+
+    transport.complete_next_stepped(Err(Cancelled::error(0)));
+    let frames = drive_unattached(&source, &rx, &[741]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    assert!(Cancelled::is(&done.result.unwrap_err()));
+    assert_eq!(engine.pending(), 0);
+
+    // 2. Direct CancelTable check: cancel before bind makes `binder.bind(tid)` return `true`.
+    let table = CancelTable::new(16);
+    let (id, mut handle) = table.alloc().expect("alloc cancel slot");
+    let binder = handle.begin_bind();
+    table.cancel(id, &*transport);
+    assert!(
+        binder.bind(OpId::new(9, 0, 99)),
+        "binder.bind must report true when cancellation already raced"
+    );
+    drop(handle);
+}
+
+#[test]
+fn step_promotion_cancel_forwards_exact_second_step_transport_id() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let op_id = engine
+        .submit_direct(
+            PrimitiveOp::ReadPiece {
+                file: 62,
+                offset: 0,
+                buf_offset: 0,
+                len: 4,
+            },
+            IoBuf {
+                bytes: vec![0; 10],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::Transfer {
+                kind: MultiPieceKind::Read {
+                    file: 62,
+                    offset: 0,
+                },
+                total: 10,
+                piece_size: 4,
+            },
+            Then::Io(Box::new(|done| result_frame(742, done))),
+            None,
+            None,
+        )
+        .unwrap()
+        .op_id();
+
+    // Step 1 finishes short (4 bytes) and promotes to MultiPiece step 2.
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+    assert!(drive_unattached(&source, &rx, &[742]).is_empty());
+    let submitted = transport.submitted_ids();
+    assert_eq!(submitted.len(), 2, "step 1 and step 2 both submitted");
+    let tid1 = submitted[0];
+    let tid2 = submitted[1];
+    assert_ne!(tid1, tid2);
+
+    // Cancelling the stable op_id must forward specifically `tid2`, never stale `tid1`.
+    engine.cancel(op_id);
+    assert_eq!(transport.cancelled_ids(), vec![tid2]);
+
+    transport.complete_next_stepped(Err(Cancelled::error(4)));
+    let frames = drive_unattached(&source, &rx, &[742]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    let err = done.result.unwrap_err();
+    assert!(Cancelled::is(&err));
+    assert_eq!(Cancelled::moved_of(&err), Some(4));
+    assert_eq!(engine.pending(), 0);
+}
+
+#[test]
+fn kill_all_and_complete_gives_up_already_retired_frames_to_dead_letters() {
+    struct NoFinalize {
+        finalized: Arc<AtomicBool>,
+    }
+    impl Frame for NoFinalize {
+        fn do_finally(frame: TypedFrame<Self>) {
+            frame.finalized.store(true, Ordering::Release);
+        }
+        fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+            frame.finalized.store(true, Ordering::Release);
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let dl_queue = Arc::new(QueueIngestSink::new());
+    let handle = DeadLetterHandle::new(dl_queue.clone(), move |frame, reason| {
+        seen_clone
+            .lock()
+            .unwrap()
+            .push((frame.header().id_hash(), reason));
+    });
+    struct Inline;
+    impl LatticeTerminal for Inline {
+        fn add_upstream(&self, _: Arc<dyn LatticeSource>) {}
+    }
+    impl LatticeReceiver for Inline {
+        fn push(&self, frame: FrameBox) {
+            DefaultExecutor::new().run(frame);
+        }
+        fn on_complete(&self) {}
+        fn on_error(&self, _: Failure) {}
+    }
+    dl_queue.delegate().add_downstream(Arc::new(Inline));
+
+    let transport = FakeTransport::new();
+    let mut options = unpaced_options(Clock::wall());
+    options.dead_letters = Some(handle);
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+
+    let finalized = Arc::new(AtomicBool::new(false));
+    let f = finalized.clone();
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::SyncFile {
+                        file: 63,
+                        data_only: true,
+                    },
+                    fills: false,
+                },
+                None,
+                Then::Unit(Box::new(move |_| {
+                    FrameBox::new(FrameHeader::new(743), NoFinalize { finalized: f })
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+
+    // Retire the quantum into `completed` without handing the user frame out.
+    while engine.live() > 0 {
+        let mut step_frames = Vec::new();
+        source.pull(&mut |fr| step_frames.push(fr), &mut |_| false, u64::MAX);
+        for fr in step_frames {
+            DefaultExecutor::new().run(fr);
+        }
+    }
+    assert_eq!(engine.live(), 0);
+    assert_eq!(engine.pending(), 1);
+
+    // `kill_all_and_complete()` must drain `completed` to `dead_letters`, drop pending to 0, and complete.
+    engine.kill_all_and_complete();
+    assert_eq!(engine.pending(), 0);
+    assert!(engine.is_complete());
+    assert!(!finalized.load(Ordering::Acquire));
+
+    dl_queue.delegate().request(u64::MAX);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(743, DeadLetterReason::SourceDropped)]
+    );
+    assert!(!finalized.load(Ordering::Acquire));
 }

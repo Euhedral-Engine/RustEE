@@ -522,7 +522,11 @@ impl<T: Transport> StageEngineShared<T> {
                 graph.kill_all_and_complete();
             }
             if self.pending.load(Ordering::SeqCst) == 0 || graph.live() == 0 {
+                let first_close = !self.forced_closed.swap(true, Ordering::SeqCst);
                 self.graph_completed.store(true, Ordering::Release);
+                if first_close {
+                    self.drain_completed_give_up();
+                }
             }
         }
     }
@@ -610,12 +614,12 @@ impl<T: Transport> StageEngineShared<T> {
             slot: slot.clone(),
             gate: GateFactory::new(&mut make_gate),
         };
-        match self.transport.try_submit_primitive(op, buf, limit, target) {
-            Ok(transport_id) => {
+        match self
+            .transport
+            .try_submit_primitive(op, buf, limit, binder, target)
+        {
+            Ok(_transport_id) => {
                 self.note_submitted_to_transport();
-                if let Some(binder) = binder {
-                    binder.bind(transport_id, &*self.transport);
-                }
                 Ok(())
             }
             Err(SubmitPrimitiveError::Busy { op, buf, .. }) => Err((None, op, buf)),
@@ -629,14 +633,17 @@ impl<T: Transport> StageEngineShared<T> {
             self.finish_pending(1);
             return;
         }
-        if self.forced_closed.load(Ordering::Acquire) {
+        if self.forced_closed.load(Ordering::Acquire) || self.killing.load(Ordering::Acquire) {
             give_up(frame, self.dead_letters.as_ref());
             self.finish_pending(1);
             return;
         }
         let _ = self.completed_producer.offer(frame);
         fence(Ordering::SeqCst);
-        if self.forced_closed.load(Ordering::SeqCst) || self.give_up_needed.load(Ordering::SeqCst) {
+        if self.forced_closed.load(Ordering::SeqCst)
+            || self.killing.load(Ordering::SeqCst)
+            || self.give_up_needed.load(Ordering::SeqCst)
+        {
             self.drain_completed_give_up();
         }
     }
@@ -649,15 +656,23 @@ impl<T: Transport> StageEngineShared<T> {
         // Always drain completed frames produced by StageGraph::retire before checking pacing.
         if let Some(mut ready) = self.completed_consumer.try_enter() {
             let mut finished = 0usize;
-            emitted = ready.drain(
-                |frame| {
+            if self.killing.load(Ordering::Acquire) {
+                let dead_letters = self.dead_letters.as_ref();
+                ready.drain_all(|frame| {
                     finished += 1;
-                    emit(frame);
-                },
-                limit,
-            );
+                    give_up(frame, dead_letters);
+                });
+            } else {
+                emitted = ready.drain(
+                    |frame| {
+                        finished += 1;
+                        emit(frame);
+                    },
+                    limit,
+                );
+            }
             let forced = self.forced_closed.load(Ordering::SeqCst);
-            if forced {
+            if forced || self.killing.load(Ordering::SeqCst) {
                 let dead_letters = self.dead_letters.as_ref();
                 ready.drain_all(|frame| {
                     finished += 1;
@@ -668,12 +683,12 @@ impl<T: Transport> StageEngineShared<T> {
             if finished > 0 {
                 self.finish_pending(finished);
             }
-            if forced
-                || self.forced_closed.load(Ordering::SeqCst)
-                || self.give_up_needed.load(Ordering::SeqCst)
-            {
+            if forced || self.forced_closed.load(Ordering::SeqCst) {
                 self.drain_completed_give_up();
                 return;
+            }
+            if self.give_up_needed.load(Ordering::SeqCst) {
+                self.drain_completed_give_up();
             }
         }
         let remaining = limit - emitted;
@@ -1903,13 +1918,10 @@ impl<T: Transport> PrimaryStage<T> {
         match self
             .shared
             .transport
-            .try_submit_primitive(op, taken_buf, limit, target)
+            .try_submit_primitive(op, taken_buf, limit, binder, target)
         {
-            Ok(transport_id) => {
+            Ok(_transport_id) => {
                 *submitted = true;
-                if let Some(binder) = binder {
-                    binder.bind(transport_id, &*self.shared.transport);
-                }
                 Ok(Submitted {
                     marker: None,
                     completion: Some(completion),
@@ -2640,11 +2652,10 @@ impl<T: Transport> IoStageEngine<T> {
         match self
             .shared
             .transport
-            .try_submit_primitive(op, buf, limit, target)
+            .try_submit_primitive(op, buf, limit, Some(binder), target)
         {
-            Ok(transport_id) => {
+            Ok(_transport_id) => {
                 self.shared.note_submitted_to_transport();
-                binder.bind(transport_id, &*self.shared.transport);
                 Ok(DirectSubmitResult::Direct(op_id))
             }
             Err(SubmitPrimitiveError::Busy {
@@ -2652,7 +2663,6 @@ impl<T: Transport> IoStageEngine<T> {
                 buf,
                 target: CompletionTarget::Direct(direct),
             }) => {
-                drop(binder);
                 let quantum = IoQuantum::direct_retry(
                     op,
                     buf,
@@ -2689,7 +2699,6 @@ impl<T: Transport> IoStageEngine<T> {
                 target: CompletionTarget::Direct(direct),
                 ..
             }) => {
-                drop(binder);
                 self.shared.finish_direct_in_flight(1);
                 self.shared.finish_pending(1);
                 Err(SubmitRefused {
@@ -2833,13 +2842,15 @@ impl<T: Transport> IoStageEngine<T> {
 
     /// Cancels active direct operations and kills all running quanta, keeping work sources open
     /// while direct operations drain and completing the graph once every live operation finishes
-    /// (preserving DMA buffer holds until open gates or host completions release). Idempotent.
+    /// (preserving DMA buffer holds until open gates or host completions release). Any already-
+    /// retired frames still queued are given up to `dead_letters`. Idempotent.
     pub(crate) fn kill_all_and_complete(&self) {
         self.shared.closing.store(true, Ordering::SeqCst);
         self.shared.killing.store(true, Ordering::SeqCst);
         self.shared
             .cancel_table
             .cancel_all_active(&*self.shared.transport);
+        self.shared.drain_completed_give_up();
         self.shared.try_finish_kill();
     }
 }

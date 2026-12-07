@@ -18,8 +18,8 @@ use euhedral_graph::Timeline;
 
 use super::stages::{DirectSubmitResult, IoStageEngine};
 use super::transport::{
-    BlockingStepResult, CompletionTarget, DirectCompletion, DirectKind, IoTimeline, PollEmit,
-    PrimitiveOp, StepOutcome, SubmitPrimitiveError, Transport,
+    BlockingStepResult, CancelBinder, CompletionTarget, DirectCompletion, DirectKind, IoTimeline,
+    PollEmit, PrimitiveOp, StepOutcome, SubmitPrimitiveError, Transport,
 };
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, IoBackend, IoBuf, IoDone, IoDoneOwned,
@@ -185,13 +185,18 @@ impl Transport for CompletedFakeTransport {
         _op: PrimitiveOp,
         buf: Buf,
         _limit: Option<Duration>,
+        binder: Option<CancelBinder>,
         target: CompletionTarget<'a>,
     ) -> Result<OpId, SubmitPrimitiveError<'a>> {
         let CompletionTarget::Direct(direct) = target else {
             unreachable!("unit test transport only submits Direct ops");
         };
+        let id = OpId::new(1, 0, 1);
+        if let Some(b) = binder {
+            let _ = b.bind(id);
+        }
         self.completed.lock().unwrap().push_back((buf, direct));
-        Ok(OpId::new(1, 0, 1))
+        Ok(id)
     }
 
     fn cancel(&self, _id: OpId) {}

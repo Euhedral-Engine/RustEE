@@ -361,8 +361,8 @@ impl Drop for CancelHandle {
     }
 }
 
-/// Stack-held pin created by [`CancelHandle::begin_bind`] to bind a transport [`OpId`] after
-/// `try_submit_primitive` accepts a step.
+/// Pin passed into [`Transport::try_submit_primitive`] to bind a transport [`OpId`] strictly
+/// before the transport publishes the step to the kernel or poller.
 pub(crate) struct CancelBinder {
     table: Arc<CancelTable>,
     idx: u32,
@@ -370,37 +370,28 @@ pub(crate) struct CancelBinder {
 }
 
 impl CancelBinder {
-    /// Binds `transport_id` for this step; if cancellation raced before the bind and the step has
-    /// not yet finished, forwards cancellation to `transport` immediately.
-    pub(crate) fn bind<T: Transport>(self, transport_id: OpId, transport: &T) {
+    /// Binds `transport_id` for this step before the step becomes visible to the kernel or poller.
+    ///
+    /// Returns `true` if cancellation raced before or during the bind, in which case the transport
+    /// must cancel `transport_id` (or mark it cancelled). Wait-free: step `k + 1` cannot start
+    /// until step `k`'s `bind` returns, so only `cancel` / `cancel_all_active` (which set bit 0
+    /// first) can ever contend on `bound`.
+    pub(crate) fn bind(self, transport_id: OpId) -> bool {
         let slot = self
             .table
             .slot(self.idx)
             .expect("pinned CancelBinder slot is always initialized");
-        if slot.completed_step.load(Ordering::Acquire) >= self.step {
-            return;
-        }
         if (slot.state.load(Ordering::SeqCst) & 1) != 0 {
-            transport.cancel(transport_id);
-            return;
+            return true;
         }
         if let Some(mut guard) = slot.bound.try_claim() {
-            if slot.completed_step.load(Ordering::Acquire) < self.step
-                && guard.is_none_or(|(prev_step, _)| self.step > prev_step)
-            {
-                *guard = Some((self.step, transport_id));
-            }
+            *guard = Some((self.step, transport_id));
             drop(guard);
             fence(Ordering::SeqCst);
-            if (slot.state.load(Ordering::SeqCst) & 1) != 0
-                && slot.completed_step.load(Ordering::Acquire) < self.step
-            {
-                transport.cancel(transport_id);
-            }
-        } else if (slot.state.load(Ordering::SeqCst) & 1) != 0
-            && slot.completed_step.load(Ordering::Acquire) < self.step
-        {
-            transport.cancel(transport_id);
+            (slot.state.load(Ordering::SeqCst) & 1) != 0
+        } else {
+            // The only possible contender is `cancel` / `cancel_all_active`, which set bit 0 first.
+            true
         }
     }
 }
@@ -876,8 +867,11 @@ pub(crate) trait Transport: Send + Sync + 'static {
 
     /// Attempts to submit one primitive operation without blocking.
     ///
-    /// On `Err(Busy)` or `Err(Io)`, nothing was started, `GateFactory::take` was not called, and
-    /// all owned inputs come back untouched.
+    /// When `binder` is `Some`, the transport must call `binder.bind(id)` strictly before
+    /// publishing the operation to the kernel or poller; if `bind` returns `true`, the transport
+    /// cancels `id` immediately. On `Err(Busy)` or `Err(Io)`, nothing was started,
+    /// `GateFactory::take` was not called, `binder` is dropped unbound, and all owned inputs come
+    /// back untouched.
     #[allow(
         clippy::result_large_err,
         reason = "SubmitPrimitiveError returns Buf inline to avoid heap allocation on hot paths"
@@ -887,6 +881,7 @@ pub(crate) trait Transport: Send + Sync + 'static {
         op: PrimitiveOp,
         buf: Buf,
         limit: Option<Duration>,
+        binder: Option<CancelBinder>,
         target: CompletionTarget<'a>,
     ) -> Result<OpId, SubmitPrimitiveError<'a>>;
 
