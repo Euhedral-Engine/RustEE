@@ -1784,6 +1784,10 @@ impl<T: Transport> PrimaryStage<T> {
         deadline: Option<Instant>,
         final_result: &mut Option<io::Result<StepOutcome>>,
     ) -> Result<Submitted, StageError> {
+        if let Err(err) = self.shared.remaining_limit(deadline, 0) {
+            *final_result = Some(Err(err));
+            return Ok(Submitted::done());
+        }
         match self.shared.transport.execute_blocking_step(op, None) {
             BlockingStepResult::Done(outcome) => {
                 *final_result = Some(Ok(outcome));

@@ -236,23 +236,53 @@ fn poll_partition_skips_epoll_wait_when_zero_sockets_registered() {
     let _ = std::fs::remove_file(&path);
 }
 
-/// Contention on `SourceCell<EpollState>` returns `Busy` with inputs untouched and transparently
-/// promotes through `IoStageEngine` without any private MPSC queue.
+/// Contention on `SourceCell<EpollState>` returns `Busy` with inputs untouched, parks promoted
+/// `DirectRetry` ops on `StageError::Retry`, keeps `has_aux_pending() == true`, and wakes them
+/// without advancing a stepped clock. Also verifies unsupported ops still return `Io(Unsupported)`
+/// even while `EpollState` is contended.
 #[test]
 fn busy_contention_returns_inputs_untouched_and_promotes_in_stage_engine() {
+    let handle = StepClock::new();
     let options = AsyncIoOptions {
         positional_io: true,
+        clock: Clock::stepped(handle),
         poll_pacing_base: Duration::ZERO,
         poll_pacing_max: Duration::ZERO,
         ..AsyncIoOptions::default()
     };
     let transport = Arc::new(EpollTransport::new(&options).unwrap());
     let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
     let (ours, mut theirs) = UnixStream::pair().unwrap();
     theirs.write_all(b"busy-ok").unwrap();
 
-    // Hold `EpollState` so `try_submit_primitive` sees `SourceCell` contention.
+    // Hold `EpollState` across both initial submission and the first `DirectRetry` stage run so
+    // the operation genuinely parks on `StageError::Retry` (`Wait::Timeline`).
     let guard = transport.state.try_enter().expect("state free");
+
+    // Unsupported primitives must still return `Io(Unsupported)` even under contention.
+    let bad = transport.try_submit_primitive(
+        PrimitiveOp::FileLen { file: 0 },
+        IoBuf::default().into(),
+        None,
+        None,
+        CompletionTarget::Direct(DirectCompletion {
+            kind: DirectKind::SingleFills,
+            then: Then::Unit(Box::new(|_| {
+                FrameBox::new(FrameHeader::new(99), DoneFrame(()))
+            })),
+            deadline: None,
+            hash: None,
+            cancel: None,
+        }),
+    );
+    match bad {
+        Err(SubmitPrimitiveError::Io { error, .. }) => {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        _ => panic!("unsupported primitive must return Io(Unsupported) even while contended"),
+    }
+
     let res = engine
         .submit_direct(
             PrimitiveOp::Recv {
@@ -275,9 +305,22 @@ fn busy_contention_returns_inputs_untouched_and_promotes_in_stage_engine() {
         matches!(res, DirectSubmitResult::Promoted(_)),
         "contended EpollState must promote cleanly without blocking or failing"
     );
+
+    // Step the promoted `DirectRetry` stage while `guard` is still held so it parks on Retry.
+    let mut step = Vec::new();
+    source.pull(&mut |f| step.push(f), &mut |_| false, 1);
+    assert_eq!(step.len(), 1);
+    DefaultExecutor::new().run(step.pop().unwrap());
+    assert_eq!(engine.unreaped_count(), 0);
     drop(guard);
 
-    // Next poll notices `busy_seen`, advances timeline, wakes promoted DirectRetry, and finishes.
+    assert!(
+        transport.has_aux_pending(),
+        "busy contention must keep has_aux_pending true so poll_partition runs when unreaped == 0"
+    );
+
+    // Without advancing the stepped clock, `poll_partition` sees `busy_seen`, advances timeline,
+    // wakes the parked `DirectRetry`, and finishes cleanly.
     let mut frames = drive_engine_until_idle(&engine);
     assert_eq!(frames.len(), 1);
     let done = frames
@@ -290,6 +333,7 @@ fn busy_contention_returns_inputs_untouched_and_promotes_in_stage_engine() {
         .0;
     assert_eq!(done.result.unwrap(), 7);
     assert_eq!(&done.buf.bytes[..7], b"busy-ok");
+    assert!(!transport.has_aux_pending());
 }
 
 /// Cancellation while waiting in `epoll` works both uncontended (O(1) removal) and while
@@ -1127,9 +1171,15 @@ fn fifo_open_zero_backoff_yields_and_deadline_expires_with_limit_passed() {
         assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), expected);
     }
 
-    // Advance past the deadline -> open completes with `LimitPassed::error(0)`.
+    // Advance past the deadline -> open completes with `LimitPassed::error(0)` without invoking
+    // another `libc::open` step.
     handle.advance_by(Duration::from_millis(6));
     let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(
+        transport.blocking_steps.load(Ordering::Relaxed),
+        3,
+        "expired open deadline must not invoke execute_blocking_step again"
+    );
     assert_eq!(frames.len(), 1);
     let err = frames
         .pop()
@@ -1144,4 +1194,156 @@ fn fifo_open_zero_backoff_yields_and_deadline_expires_with_limit_passed() {
     assert_eq!(LimitPassed::moved_of(&err), Some(0));
 
     let _ = std::fs::remove_file(&path);
+}
+
+/// `abandon_all()` drains parked `Stepped` waiters, drops caller buffers and `Gate`s cleanly
+/// without running user continuations, and closes the Dekker race when a `SourceCell` holder
+/// exits after `abandon_all()` ran under contention.
+#[test]
+fn abandon_all_drains_waiters_and_breaks_gate_cycle_uncontended_and_contended() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // 1. Uncontended forced shutdown via `engine.complete()` drops a parked Stepped waiter's
+    //    buffer and `Gate` without calling its continuation.
+    let options = AsyncIoOptions {
+        positional_io: true,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport1 = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine1 = IoStageEngine::unattached(transport1.clone(), &options).unwrap();
+    let (ours1, _theirs1) = UnixStream::pair().unwrap();
+    let drops1 = Arc::new(AtomicUsize::new(0));
+    let called1 = Arc::new(AtomicBool::new(false));
+    let called1_c = called1.clone();
+    let token1 = DropCounter(drops1.clone());
+    engine1
+        .start_quantum(
+            IoQuantum::multi_piece(
+                crate::transport::MultiPieceKind::Read {
+                    file: ours1.as_raw_fd() as usize,
+                    offset: 0,
+                },
+                IoBuf {
+                    bytes: vec![0; 16],
+                    filled: 0,
+                }
+                .into(),
+                0,
+                16,
+                16,
+                None,
+                Then::Io(Box::new(move |_| {
+                    let _keep = &token1;
+                    called1_c.store(true, Ordering::Release);
+                    FrameBox::new(FrameHeader::new(1), DoneFrame(()))
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine1.reap(), 0);
+    assert_eq!(transport1.registered_sockets.load(Ordering::Acquire), 1);
+
+    drop(engine1);
+    assert_eq!(transport1.registered_sockets.load(Ordering::Acquire), 0);
+    assert_eq!(drops1.load(Ordering::Acquire), 1);
+    assert!(!called1.load(Ordering::Acquire));
+    assert_eq!(
+        Arc::strong_count(&transport1),
+        1,
+        "Gate -> StageGraph -> EpollTransport cycle must be broken on drop"
+    );
+
+    // 2. Contended Dekker race: `abandon_all()` runs while another holder owns `SourceCell`, then
+    //    that holder releases via `exit_state`, draining all parked waiters and rejecting further
+    //    submits untouched.
+    let transport2 = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine2 = IoStageEngine::unattached(transport2.clone(), &options).unwrap();
+    let (ours2, _theirs2) = UnixStream::pair().unwrap();
+    let drops2 = Arc::new(AtomicUsize::new(0));
+    let called2 = Arc::new(AtomicBool::new(false));
+    let called2_c = called2.clone();
+    let token2 = DropCounter(drops2.clone());
+    engine2
+        .start_quantum(
+            IoQuantum::multi_piece(
+                crate::transport::MultiPieceKind::Read {
+                    file: ours2.as_raw_fd() as usize,
+                    offset: 0,
+                },
+                IoBuf {
+                    bytes: vec![0; 16],
+                    filled: 0,
+                }
+                .into(),
+                0,
+                16,
+                16,
+                None,
+                Then::Io(Box::new(move |_| {
+                    let _keep = &token2;
+                    called2_c.store(true, Ordering::Release);
+                    FrameBox::new(FrameHeader::new(2), DoneFrame(()))
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine2.reap(), 0);
+    assert_eq!(transport2.registered_sockets.load(Ordering::Acquire), 1);
+
+    let guard = transport2.state.try_enter().expect("state free");
+    transport2.abandon_all();
+    assert_eq!(
+        transport2.registered_sockets.load(Ordering::Acquire),
+        1,
+        "contended abandon_all defers state drain to the exiting holder"
+    );
+    assert!(
+        transport2.exit_state(guard, true),
+        "exiting holder must observe abandoned and drain EpollState"
+    );
+    assert_eq!(transport2.registered_sockets.load(Ordering::Acquire), 0);
+
+    // Subsequent submissions return BrokenPipe with inputs untouched.
+    let refused = transport2.try_submit_primitive(
+        PrimitiveOp::Recv {
+            sock: ours2.as_raw_fd() as usize,
+        },
+        IoBuf {
+            bytes: vec![0xAB; 8],
+            filled: 0,
+        }
+        .into(),
+        None,
+        None,
+        CompletionTarget::Direct(DirectCompletion {
+            kind: DirectKind::SingleFills,
+            then: Then::Io(Box::new(|_| {
+                FrameBox::new(FrameHeader::new(3), DoneFrame(()))
+            })),
+            deadline: None,
+            hash: None,
+            cancel: None,
+        }),
+    );
+    match refused {
+        Err(SubmitPrimitiveError::Io { error, buf, .. }) => {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(buf.len(), 8);
+        }
+        _ => panic!("submit after abandon_all must return BrokenPipe with inputs untouched"),
+    }
+
+    drop(engine2);
+    assert_eq!(drops2.load(Ordering::Acquire), 1);
+    assert!(!called2.load(Ordering::Acquire));
+    assert_eq!(Arc::strong_count(&transport2), 1);
 }

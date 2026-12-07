@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use euhedral_core::generics::SourceCell;
+use euhedral_core::generics::{SourceCell, SourceGuard};
 use euhedral_data_structures::collections::{ListHead, ListLink, Slab};
 use euhedral_graph::{Clock, Gate, Timeline};
 
@@ -809,6 +809,21 @@ impl EpollTransport {
             .store(state.fd_table.len(), Ordering::Relaxed);
     }
 
+    /// Releases `guard` with `SeqCst` ordering, then runs Dekker-paired post-release checks:
+    /// drains any forced `abandon_all()` that raced the holder and advances `timeline` when a
+    /// contender observed `Busy` while `state` was held. Returns `true` if abandoned.
+    fn exit_state(&self, guard: SourceGuard<'_, Box<EpollState>>, advance_busy: bool) -> bool {
+        guard.release_seq_cst();
+        if self.abandoned.load(Ordering::SeqCst) {
+            self.abandon_all();
+            return true;
+        }
+        if advance_busy && self.busy_seen.swap(false, Ordering::SeqCst) {
+            self.timeline.advance(1);
+        }
+        false
+    }
+
     /// Empties all userspace waiters and buffered completions, returning owned values so the
     /// caller can drop them after releasing the `SourceCell` guard.
     fn take_all_state(&self, state: &mut EpollState) -> (Slab<Waiter>, VecDeque<ReadyCompletion>) {
@@ -1277,7 +1292,9 @@ impl Transport for EpollTransport {
     }
 
     fn has_aux_pending(&self) -> bool {
-        self.cancel_pending.load(Ordering::Acquire) || self.ready_count.load(Ordering::Acquire) > 0
+        self.cancel_pending.load(Ordering::Acquire)
+            || self.ready_count.load(Ordering::Acquire) > 0
+            || self.busy_seen.load(Ordering::Acquire)
     }
 
     fn try_submit_primitive<'a>(
@@ -1307,13 +1324,8 @@ impl Transport for EpollTransport {
                 target,
             });
         }
-        let Some(mut guard) = self.state.try_enter() else {
-            self.busy_seen.store(true, Ordering::Release);
-            return Err(SubmitPrimitiveError::Busy { op, buf, target });
-        };
-        let state = &mut **guard;
-
-        // Validate op kind before committing the slot or minting a Stepped gate.
+        // Validate op kind before entering state so unsupported ops fail deterministically even
+        // under contention and before committing a slot or minting a Stepped gate.
         let is_connect = matches!(op, PrimitiveOp::Connect { .. });
         let is_stream_write = matches!(op, PrimitiveOp::WritePiece { .. });
         let supported = matches!(
@@ -1342,9 +1354,24 @@ impl Transport for EpollTransport {
                 target,
             });
         }
+        let Some(mut guard) = self.state.try_enter() else {
+            self.busy_seen.store(true, Ordering::SeqCst);
+            return Err(SubmitPrimitiveError::Busy { op, buf, target });
+        };
+        if self.abandoned.load(Ordering::Acquire) {
+            self.exit_state(guard, false);
+            return Err(SubmitPrimitiveError::Io {
+                error: io::Error::new(io::ErrorKind::BrokenPipe, "engine closed"),
+                op,
+                buf,
+                target,
+            });
+        }
+        let state = &mut **guard;
 
         let slot = state.waiters.next_index();
         if slot >= self.max_ops {
+            self.exit_state(guard, true);
             return Err(SubmitPrimitiveError::Busy { op, buf, target });
         }
         let token = self.alloc_token_and_word(state, slot as u32);
@@ -1379,7 +1406,7 @@ impl Transport for EpollTransport {
                 target: waiter_target,
             });
             self.sync_counts(state);
-            guard.release_seq_cst();
+            self.exit_state(guard, true);
             return Ok(tid);
         }
 
@@ -1393,7 +1420,7 @@ impl Transport for EpollTransport {
                 target: waiter_target,
             });
             self.sync_counts(state);
-            guard.release_seq_cst();
+            self.exit_state(guard, true);
             return Ok(tid);
         }
 
@@ -1412,7 +1439,7 @@ impl Transport for EpollTransport {
                         target: waiter_target,
                     });
                     self.sync_counts(state);
-                    guard.release_seq_cst();
+                    self.exit_state(guard, true);
                     return Ok(tid);
                 }
                 Ok(Some(restore)) => WaiterKind::Connect {
@@ -1427,7 +1454,7 @@ impl Transport for EpollTransport {
                         target: waiter_target,
                     });
                     self.sync_counts(state);
-                    guard.release_seq_cst();
+                    self.exit_state(guard, true);
                     return Ok(tid);
                 }
             }
@@ -1506,7 +1533,7 @@ impl Transport for EpollTransport {
                         target: waiter_target,
                     });
                     self.sync_counts(state);
-                    guard.release_seq_cst();
+                    self.exit_state(guard, true);
                     return Ok(tid);
                 }
             } else if let Err(err) = flags_of(kind.fd_and_dir().0) {
@@ -1517,7 +1544,7 @@ impl Transport for EpollTransport {
                     target: waiter_target,
                 });
                 self.sync_counts(state);
-                guard.release_seq_cst();
+                self.exit_state(guard, true);
                 return Ok(tid);
             }
             kind
@@ -1533,7 +1560,7 @@ impl Transport for EpollTransport {
                 target: waiter_target,
             });
             self.sync_counts(state);
-            guard.release_seq_cst();
+            self.exit_state(guard, true);
             return Ok(tid);
         }
 
@@ -1558,10 +1585,7 @@ impl Transport for EpollTransport {
         }
         state.attach_epoll(inserted, fd, dir);
         self.sync_counts(state);
-        guard.release_seq_cst();
-        if self.abandoned.load(Ordering::SeqCst) {
-            self.abandon_all();
-        }
+        self.exit_state(guard, true);
         Ok(tid)
     }
 
@@ -1597,7 +1621,7 @@ impl Transport for EpollTransport {
                 });
                 self.sync_counts(state);
             }
-            guard.release_seq_cst();
+            self.exit_state(guard, true);
         } else {
             self.cancel_pending.store(true, Ordering::SeqCst);
         }
@@ -1615,7 +1639,7 @@ impl Transport for EpollTransport {
             && self.ready_count.load(Ordering::Acquire) == 0
             && !self.cancel_pending.load(Ordering::Acquire)
         {
-            if self.busy_seen.swap(false, Ordering::AcqRel) {
+            if self.busy_seen.swap(false, Ordering::SeqCst) {
                 self.timeline.advance(1);
             }
             return 0;
@@ -1788,9 +1812,7 @@ impl Transport for EpollTransport {
         }
 
         self.sync_counts(state);
-        guard.release_seq_cst();
-        if self.abandoned.load(Ordering::SeqCst) {
-            self.abandon_all();
+        if self.exit_state(guard, false) {
             drop(completions);
             return 0;
         }
@@ -1810,7 +1832,7 @@ impl Transport for EpollTransport {
                 }
             }
         }
-        let saw_busy = self.busy_seen.swap(false, Ordering::AcqRel);
+        let saw_busy = self.busy_seen.swap(false, Ordering::SeqCst);
         if reaped > 0 {
             self.timeline.advance(reaped as u64);
         } else if saw_busy {

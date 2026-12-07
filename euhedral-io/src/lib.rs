@@ -575,10 +575,9 @@ pub struct AsyncIoOptions {
     ///   piece is a round trip, so for a direct file a large piece (up to [`MAX_PIECE`]) is
     ///   recommended: the device works on the whole read at once.
     /// - **Positional engine** (`positional_io`, or where io_uring is refused): every piece is a
-    ///   synchronous `pread` made by the polling worker, buffered or direct, and the worker waits
-    ///   for it (the copy, or the device). A visit makes up to
-    ///   [`attempts_per_poll`](Self::attempts_per_poll) of them in a row for a lone read, so the
-    ///   worker is held for about that many pieces' time: size the piece with that in mind.
+    ///   synchronous `pread` executed on a lattice worker, buffered or direct, yielding
+    ///   cooperatively between pieces so each step bounds the worker's hold time (pipes and other
+    ///   non-seekable streams switch to non-blocking `epoll` readiness).
     /// - **Windows:** as io_uring, where the call is the submitting worker's.
     ///
     /// For a direct file the piece must be a multiple of the device's logical block size (4096
@@ -595,16 +594,12 @@ pub struct AsyncIoOptions {
     /// worker's wait; on the positional engine every `pwrite` is a worker's wait). The io_uring
     /// engine does not cut writes below [`MAX_PIECE`] and ignores it. Default [`DEFAULT_PIECE`].
     pub write_piece: usize,
-    /// Positional engine only: the most attempts one visit of the poll makes (an attempt is one
-    /// piece of a read or write, one non-blocking socket call, or a whole open, rename or length),
-    /// at least 1. It bounds the work of a reap: a lone long read moves up to this many pieces in a
-    /// visit. Default 64.
+    /// Retained for configuration compatibility (must be at least 1; default 64). On the Linux
+    /// positional engine, blocking file operations now yield cooperatively per piece on lattice
+    /// workers and socket readiness batches via [`epoll_events`](Self::epoll_events).
     pub attempts_per_poll: usize,
-    /// Positional engine only: the most pieces of one read or write a visit moves in a row before
-    /// the next operation's turn, while other operations are also due, at least 1. An operation
-    /// that is alone in a visit is held to [`attempts_per_poll`](Self::attempts_per_poll)
-    /// instead. When a visit's attempts run out inside a turn, the operation goes behind the others
-    /// due, so none moves more pieces than this in a row while another waits. Default 4.
+    /// Retained for configuration compatibility (must be at least 1; default 4). On the Linux
+    /// positional engine, blocking reads and writes now execute one piece per worker yield.
     pub pieces_per_turn: usize,
     /// Where the last drop of the [`AsyncIo`] sends the alive continuation frames it reaped and
     /// never handed out, with [`DeadLetterReason::SourceDropped`]; the handle's handler then owns

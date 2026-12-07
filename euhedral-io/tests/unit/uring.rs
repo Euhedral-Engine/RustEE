@@ -1819,10 +1819,11 @@ fn a_positional_connect_leaves_a_blocking_socket_blocking() {
     let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
     assert!(done.result.is_ok());
     assert_eq!(fd_flags(socket.as_raw_fd()), before);
-    // The handshake ran non-blocking and restored the socket's blocking flags.
-    assert!(
-        positional_of(&io).readiness_calls.load(Ordering::Relaxed) >= 1 || done.result.is_ok(),
-        "the connect finished cleanly without blocking"
+    // The handshake ran non-blocking, restored the socket's blocking flags, and left no epoll entry.
+    assert_eq!(
+        positional_of(&io).registered_fds.load(Ordering::Relaxed),
+        0,
+        "completed connect must not leave the socket registered in epoll"
     );
 }
 
