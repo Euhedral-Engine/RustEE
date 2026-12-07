@@ -10,7 +10,7 @@
 //!   writing straight into `StepResultCell` and firing `HostFire` with zero hand-off queue.
 //! - **DMA-safe slab**: [`Rec`] slots live in never-moved chunks that leak if dropped while any
 //!   slot is non-idle. A 1-word atomic `ARRIVED` bit on [`SlotCell`] bridges IOCP packets that
-//!   arrive while `Issuing` or `PIN` is still up, eliminating any poller inbox queue.
+//!   arrive while `Issuing` or `PIN` is set.
 
 #![allow(unsafe_code)]
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -897,7 +897,7 @@ impl WinTransport {
         orig_op: PrimitiveOp,
         binder: Option<CancelBinder>,
         target: CompletionTarget<'a>,
-        issue: impl FnOnce(&mut Rec, *mut Overlapped) -> io::Result<()>,
+        issue: impl FnOnce(&mut Op, *mut Overlapped) -> io::Result<()>,
     ) -> Result<OpId, SubmitPrimitiveError<'a>> {
         let Some(slot) = self.slab.alloc() else {
             if let OpKind::Accept {
@@ -930,7 +930,10 @@ impl WinTransport {
         if let Some(binder) = binder
             && binder.bind(tid)
         {
-            let _ = cell.abort_issuing();
+            if cell.abort_issuing() {
+                self.arrived_count.fetch_sub(1, Ordering::AcqRel);
+                self.strays.fetch_add(1, Ordering::Relaxed);
+            }
             // SAFETY: slot is `Busy` and never submitted to the kernel.
             let op = unsafe { (*cell.rec()).op.take().expect("slot op") };
             if let OpKind::Accept {
@@ -949,12 +952,12 @@ impl WinTransport {
         }
 
         let rec_ptr = cell.rec();
-        let ov_ptr = {
-            // SAFETY: slot is `Issuing`; poller cannot take `rec` while `Issuing`.
-            unsafe { &raw mut (*rec_ptr).ov }
-        };
-        // SAFETY: slot is `Issuing`; mutable reference ends before `arm(InFlight)`.
-        let made = unsafe { issue(&mut *rec_ptr, ov_ptr) };
+        // SAFETY: slot is `Issuing`; poller cannot access `rec` while `Issuing`. Project disjoint
+        // raw pointers to `op` and `ov` so `&mut Op` never aliases `ov_ptr`.
+        let (op_ptr, ov_ptr) = unsafe { (&raw mut (*rec_ptr).op, &raw mut (*rec_ptr).ov) };
+        // SAFETY: `op_ptr` and `ov_ptr` point to disjoint fields of `Rec`, and the `&mut Op`
+        // borrow ends before `arm(InFlight)`.
+        let made = unsafe { issue((*op_ptr).as_mut().expect("slot op"), ov_ptr) };
         match made {
             Ok(()) => {
                 let owned_target = OwnedTarget::from_target(target);
@@ -1434,15 +1437,17 @@ impl WinTransport {
             claim.unsubmitted = self.sys.ring_submit(ring.handle).is_err();
         }
         let popped = self.sys.ring_pop(ring.handle);
-        drop(claim);
         match popped {
             Ok(Some(cqe)) => {
+                drop(claim);
                 ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                 ring.timeline.advance(1);
                 Some(cqe)
             }
             Ok(None) => None,
             Err(error) => {
+                // Hold `claim` across `break_ring` so no concurrent `submit_ring_piece` can arm
+                // an operation on this ring after `drain_broken_rings` clears `broken_rings`.
                 self.break_ring(ring, error);
                 None
             }
@@ -1684,8 +1689,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let rest = &mut op.buf.bytes_mut()[buf_offset..];
                             let n = self.piece_u32(rest.len().min(len));
                             let ptr = rest.as_mut_ptr();
@@ -1724,8 +1728,7 @@ impl Transport for WinTransport {
                         Err(SubmitPrimitiveError::CompletedError { error, buf, target })
                     }
                     FileRoute::Port(Join::Ready) => {
-                        self.submit_port_op(OpKind::Write, buf, op, binder, target, |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        self.submit_port_op(OpKind::Write, buf, op, binder, target, |op, ov| {
                             let rest = &op.buf.write_bytes()[buf_offset..];
                             let n = self.piece_u32(rest.len().min(len));
                             let ptr = rest.as_ptr();
@@ -1765,8 +1768,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let rest = &op.buf.write_bytes()[buf_offset..];
                             let n = self.piece_u32(rest.len().min(len));
                             let ptr = rest.as_ptr();
@@ -1812,8 +1814,7 @@ impl Transport for WinTransport {
                             op,
                             binder,
                             target,
-                            |rec, ov| {
-                                let op = rec.op.as_mut().expect("slot op");
+                            |op, ov| {
                                 let Buf::Vectored(vbuf) = &op.buf else {
                                     unreachable!("SendVectoredPiece always carries Buf::Vectored");
                                 };
@@ -1870,8 +1871,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let bytes = op.buf.bytes_mut();
                             let n = self.piece_u32(bytes.len());
                             let ptr = bytes.as_mut_ptr();
@@ -1910,8 +1910,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let bytes = op.buf.write_bytes();
                             let n = self.piece_u32(bytes.len());
                             let ptr = bytes.as_ptr();
@@ -1955,8 +1954,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let bytes = op.buf.write_bytes();
                             let OpKind::SendUdp { meta, state, .. } = &mut op.kind else {
                                 unreachable!();
@@ -1997,8 +1995,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let bytes = op.buf.bytes_mut();
                             let OpKind::RecvUdp { state, .. } = &mut op.kind else {
                                 unreachable!();
@@ -2039,8 +2036,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let bytes = op.buf.bytes_mut();
                             let n = self.piece_u32(bytes.len());
                             let ptr = bytes.as_mut_ptr();
@@ -2083,8 +2079,7 @@ impl Transport for WinTransport {
                         op,
                         binder,
                         target,
-                        |rec, ov| {
-                            let op = rec.op.as_mut().expect("slot op");
+                        |op, ov| {
                             let bytes = op.buf.write_bytes();
                             let n = self.piece_u32(bytes.len());
                             let ptr = bytes.as_ptr();
@@ -2139,8 +2134,7 @@ impl Transport for WinTransport {
                             op,
                             binder,
                             target,
-                            |rec, ov| {
-                                let op = rec.op.as_mut().expect("slot op");
+                            |op, ov| {
                                 let OpKind::Accept { accepting, .. } = &mut op.kind else {
                                     unreachable!();
                                 };
@@ -2192,8 +2186,7 @@ impl Transport for WinTransport {
                             op,
                             binder,
                             target,
-                            |rec, ov| {
-                                let op = rec.op.as_mut().expect("slot op");
+                            |op, ov| {
                                 let OpKind::Connect { addr, .. } = &op.kind else {
                                     unreachable!();
                                 };

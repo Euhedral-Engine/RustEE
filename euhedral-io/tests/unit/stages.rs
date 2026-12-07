@@ -140,6 +140,10 @@ struct FakeTransport {
     closed_fds: Mutex<Vec<usize>>,
     /// Number of `poll_partition` invocations.
     poll_calls: AtomicUsize,
+    /// Whether `Transport::needs_host_deadlines` returns true.
+    host_deadlines: AtomicBool,
+    /// When true, a raced `binder.bind(id)` returning `true` answers `CompletedError(Cancelled)`.
+    fail_on_raced_bind: AtomicBool,
 }
 
 impl FakeTransport {
@@ -159,7 +163,17 @@ impl FakeTransport {
             cancelled: Mutex::new(Vec::new()),
             closed_fds: Mutex::new(Vec::new()),
             poll_calls: AtomicUsize::new(0),
+            host_deadlines: AtomicBool::new(false),
+            fail_on_raced_bind: AtomicBool::new(false),
         })
+    }
+
+    fn set_host_deadlines(&self, enabled: bool) {
+        self.host_deadlines.store(enabled, Ordering::Release);
+    }
+
+    fn set_fail_on_raced_bind(&self, enabled: bool) {
+        self.fail_on_raced_bind.store(enabled, Ordering::Release);
     }
 
     fn submitted_limits(&self) -> Vec<Option<Duration>> {
@@ -394,6 +408,10 @@ impl Transport for FakeTransport {
         vec![self.timeline.clone()]
     }
 
+    fn needs_host_deadlines(&self) -> bool {
+        self.host_deadlines.load(Ordering::Acquire)
+    }
+
     fn try_submit_primitive<'a>(
         &self,
         op: PrimitiveOp,
@@ -416,6 +434,13 @@ impl Transport for FakeTransport {
             hook();
         }
         let raced_cancel = binder.is_some_and(|b| b.bind(id));
+        if raced_cancel && self.fail_on_raced_bind.load(Ordering::Acquire) {
+            return Err(SubmitPrimitiveError::CompletedError {
+                error: Cancelled::error(0),
+                buf,
+                target,
+            });
+        }
         let entry = match target {
             CompletionTarget::Direct(direct) => InFlight::Direct { op, buf, direct },
             CompletionTarget::Stepped { slot, gate } => InFlight::Stepped {
@@ -2153,4 +2178,124 @@ fn kill_all_and_complete_gives_up_already_retired_frames_to_dead_letters() {
         vec![(743, DeadLetterReason::SourceDropped)]
     );
     assert!(!finalized.load(Ordering::Acquire));
+}
+
+#[test]
+fn graceful_shutdown_completes_immediately_with_long_deadline_op_finished_early() {
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    let options = unpaced_options(Clock::stepped(clock));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    // Submit a direct op with a 10-second host deadline and complete it immediately without
+    // advancing the clock, leaving an orphaned DeadlineTimer parked at +10s.
+    let submitted = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 77 },
+            IoBuf {
+                bytes: vec![0; 4],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| result_frame(801, done))),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(submitted, DirectSubmitResult::Direct(_)));
+
+    // Step once so the DeadlineTimer parks itself on RetryAt(+10s).
+    let mut step_frames = Vec::new();
+    source.pull(&mut |f| step_frames.push(f), &mut |_| false, 64);
+    for frame in step_frames {
+        DefaultExecutor::new().run(frame);
+    }
+
+    // Begin graceful shutdown while the op is in flight, then complete it early.
+    engine.complete_gracefully();
+    assert!(!engine.is_complete());
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+    let frames = drive_unattached(&source, &rx, &[801]);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        take_result::<IoDone>(frames.into_iter().next().unwrap())
+            .result
+            .unwrap(),
+        4
+    );
+
+    // Graceful shutdown must complete immediately without advancing the clock to +10s.
+    assert_eq!(engine.pending(), 0);
+    assert!(engine.is_complete());
+    assert!(rx.is_completed());
+}
+
+#[test]
+fn raced_timeout_during_multi_piece_bind_preserves_limit_passed_and_moved() {
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    transport.set_fail_on_raced_bind(true);
+    let options = unpaced_options(Clock::stepped(clock));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let DirectSubmitResult::Direct(op_id) = engine
+        .submit_direct(
+            PrimitiveOp::ReadPiece {
+                file: 88,
+                offset: 0,
+                buf_offset: 0,
+                len: 4,
+            },
+            IoBuf {
+                bytes: vec![0; 10],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::Transfer {
+                kind: MultiPieceKind::Read {
+                    file: 88,
+                    offset: 0,
+                },
+                piece_size: 4,
+                total: 10,
+            },
+            Then::Io(Box::new(|done| result_frame(802, done))),
+            Some(Duration::from_millis(50)),
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("expected direct submit");
+    };
+
+    // First piece moves 4 bytes and promotes into MultiPiece with moved = 4.
+    transport.complete_next_direct_with(
+        |buf| buf.bytes_mut()[..4].copy_from_slice(b"abcd"),
+        Ok(StepOutcome::Bytes(4)),
+    );
+
+    // Race timeout right before `binder.bind` on piece 2 so `try_submit_primitive` returns
+    // `CompletedError(Cancelled::error(0))` while `CancelHandle::end_reason()` is `TimedOut`.
+    let cancel_table = engine.shared.cancel_table.clone();
+    let t_hook = transport.clone();
+    transport.set_on_before_bind(move || {
+        cancel_table.timeout(op_id, &*t_hook);
+    });
+
+    let frames = drive_unattached(&source, &rx, &[802]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    let err = done.result.unwrap_err();
+    assert!(LimitPassed::is(&err), "expected LimitPassed, got {err:?}");
+    assert_eq!(LimitPassed::moved_of(&err), Some(4));
+    assert_eq!(engine.pending(), 0);
 }

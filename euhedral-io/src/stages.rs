@@ -611,11 +611,6 @@ impl<T: Transport> Drop for StageEngineShared<T> {
 }
 
 impl<T: Transport> StageEngineShared<T> {
-    fn note_submitted_to_transport(&self) {
-        self.unreaped.fetch_add(1, Ordering::AcqRel);
-        self.events.fetch_add(1, Ordering::Release);
-    }
-
     /// Returns remaining duration before `deadline`, or `Err(LimitPassed::error(moved))` if expired.
     fn remaining_limit(
         &self,
@@ -660,14 +655,13 @@ impl<T: Transport> StageEngineShared<T> {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if !self.graph_completed.swap(true, Ordering::AcqRel) {
+        if !self.graph_completed.swap(true, Ordering::SeqCst) {
             if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
-                if self.deadline_timers.load(Ordering::Acquire) > 0 {
+                graph.complete_gracefully();
+                if self.deadline_timers.load(Ordering::SeqCst) > 0 {
                     // Only orphaned DeadlineTimer quanta remain; complete immediately so
                     // graceful shutdown does not wait for dead timers.
                     graph.complete();
-                } else {
-                    graph.complete_gracefully();
                 }
             }
             self.compat_downstream.complete();
@@ -678,12 +672,16 @@ impl<T: Transport> StageEngineShared<T> {
         let Some(graph) = self.graph.get().and_then(Weak::upgrade) else {
             return;
         };
-        self.deadline_timers.fetch_add(1, Ordering::AcqRel);
+        self.deadline_timers.fetch_add(1, Ordering::SeqCst);
         if graph
             .start(IoQuantum::deadline_timer(deadline, op_id), [], None)
             .is_err()
         {
-            self.deadline_timers.fetch_sub(1, Ordering::AcqRel);
+            self.deadline_timers.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        if self.graph_completed.load(Ordering::SeqCst) {
+            graph.complete();
         }
     }
 
@@ -757,26 +755,34 @@ impl<T: Transport> StageEngineShared<T> {
             slot: slot.clone(),
             gate: GateFactory::new(&mut make_gate),
         };
+        if count_unreaped {
+            self.unreaped.fetch_add(1, Ordering::AcqRel);
+        }
         match self
             .transport
             .try_submit_primitive(op, buf, limit, binder, target)
         {
             Ok(_transport_id) => {
-                if count_unreaped {
-                    self.note_submitted_to_transport();
-                } else {
-                    self.events.fetch_add(1, Ordering::Release);
-                }
+                self.events.fetch_add(1, Ordering::Release);
                 Ok(())
             }
-            Err(SubmitPrimitiveError::Busy { op, buf, .. }) => Err(SteppedSubmitErr::Busy(op, buf)),
-            Err(SubmitPrimitiveError::PendingJoin {
-                handle, op, buf, ..
-            }) => Err(SteppedSubmitErr::PendingJoin { handle, op, buf }),
-            Err(
-                SubmitPrimitiveError::Io { error, buf, .. }
-                | SubmitPrimitiveError::CompletedError { error, buf, .. },
-            ) => Err(SteppedSubmitErr::Io(error, buf)),
+            Err(err) => {
+                if count_unreaped {
+                    self.unreaped.fetch_sub(1, Ordering::AcqRel);
+                }
+                match err {
+                    SubmitPrimitiveError::Busy { op, buf, .. } => {
+                        Err(SteppedSubmitErr::Busy(op, buf))
+                    }
+                    SubmitPrimitiveError::PendingJoin {
+                        handle, op, buf, ..
+                    } => Err(SteppedSubmitErr::PendingJoin { handle, op, buf }),
+                    SubmitPrimitiveError::Io { error, buf, .. }
+                    | SubmitPrimitiveError::CompletedError { error, buf, .. } => {
+                        Err(SteppedSubmitErr::Io(error, buf))
+                    }
+                }
+            }
         }
     }
 
@@ -1328,7 +1334,7 @@ impl<T: Transport> PrimaryStage<T> {
             }
             Err(SteppedSubmitErr::Io(error, back_buf)) => {
                 *buf = Some(back_buf);
-                *final_result = Some(Err(error));
+                *final_result = Some(Err(map_cancel_error(error, cancel.as_ref(), 0)));
                 Ok(Submitted::done())
             }
         }
@@ -1508,7 +1514,7 @@ impl<T: Transport> PrimaryStage<T> {
                         {
                             b.set_owned_filled(*moved);
                         }
-                        *final_result = Some(Err(error));
+                        *final_result = Some(Err(map_cancel_error(error, cancel.as_ref(), *moved)));
                         Ok(Submitted::done())
                     }
                 }
@@ -1518,7 +1524,7 @@ impl<T: Transport> PrimaryStage<T> {
                     back_buf.set_owned_filled(*moved);
                 }
                 *buf = Some(back_buf);
-                *final_result = Some(Err(error));
+                *final_result = Some(Err(map_cancel_error(error, cancel.as_ref(), *moved)));
                 Ok(Submitted::done())
             }
         }
@@ -2226,7 +2232,7 @@ impl<T: Transport> PrimaryStage<T> {
                 Err(StageError::Retry)
             }
             Err(SteppedSubmitErr::Io(err, _)) => {
-                *final_result = Some(Err(err));
+                *final_result = Some(Err(map_cancel_error(err, cancel.as_ref(), 0)));
                 Ok(Submitted::done())
             }
         }
@@ -2602,7 +2608,7 @@ fn retire_quantum<T: Transport>(
         cancel,
     } = quantum.state.into_inner();
     if matches!(workflow, Workflow::DeadlineTimer { .. }) {
-        shared.deadline_timers.fetch_sub(1, Ordering::AcqRel);
+        shared.deadline_timers.fetch_sub(1, Ordering::SeqCst);
         drop(cancel);
         return;
     }
@@ -2995,7 +3001,7 @@ impl<T: Transport> IoStageEngine<T> {
         mut quantum: IoQuantum,
         hash: Option<u64>,
     ) -> Result<OpId, IoQuantum> {
-        if self.shared.closing.load(Ordering::Acquire) {
+        if self.shared.closing.load(Ordering::Acquire) || self.is_complete() {
             return Err(quantum);
         }
         let deadline = quantum.deadline();
@@ -3004,7 +3010,7 @@ impl<T: Transport> IoStageEngine<T> {
             self.shared.finish_pending(1);
             return Err(quantum);
         };
-        if self.shared.closing.load(Ordering::SeqCst) {
+        if self.shared.closing.load(Ordering::SeqCst) || self.is_complete() {
             drop(cancel);
             self.shared.finish_pending(1);
             return Err(quantum);
@@ -3042,7 +3048,7 @@ impl<T: Transport> IoStageEngine<T> {
         limit: Option<Duration>,
         hash: Option<u64>,
     ) -> Result<DirectSubmitResult, SubmitRefused> {
-        if self.shared.closing.load(Ordering::Acquire) {
+        if self.shared.closing.load(Ordering::Acquire) || self.is_complete() {
             return Err(SubmitRefused {
                 error: io::Error::other("this AsyncIo is complete"),
                 buf,
@@ -3060,7 +3066,7 @@ impl<T: Transport> IoStageEngine<T> {
                 then,
             });
         };
-        if self.shared.closing.load(Ordering::SeqCst) {
+        if self.shared.closing.load(Ordering::SeqCst) || self.is_complete() {
             drop(cancel);
             self.shared.finish_direct_in_flight(1);
             self.shared.finish_pending(1);
@@ -3080,13 +3086,14 @@ impl<T: Transport> IoStageEngine<T> {
             hash,
             cancel: Some(cancel),
         });
+        self.shared.unreaped.fetch_add(1, Ordering::AcqRel);
         match self
             .shared
             .transport
             .try_submit_primitive(op, buf, limit, Some(binder), target)
         {
             Ok(_transport_id) => {
-                self.shared.note_submitted_to_transport();
+                self.shared.events.fetch_add(1, Ordering::Release);
                 if let Some(dl) = deadline
                     && self.shared.transport.needs_host_deadlines()
                 {
@@ -3094,143 +3101,159 @@ impl<T: Transport> IoStageEngine<T> {
                 }
                 Ok(DirectSubmitResult::Direct(op_id))
             }
-            Err(SubmitPrimitiveError::Busy {
-                op,
-                buf,
-                target: CompletionTarget::Direct(direct),
-            }) => {
-                let dl = direct.deadline;
-                let quantum =
-                    IoQuantum::direct_retry(op, buf, direct.kind, dl, direct.then, direct.cancel);
-                let started = self.graph.start(quantum, [], direct.hash);
-                self.shared.finish_direct_in_flight(1);
-                match started {
-                    Ok(_) => {
-                        if let Some(dl) = dl
-                            && self.shared.transport.needs_host_deadlines()
-                        {
-                            self.shared.spawn_deadline_timer(dl, op_id);
-                        }
-                        Ok(DirectSubmitResult::Promoted(op_id))
-                    }
-                    Err(start_err) => {
-                        self.shared.finish_pending(1);
-                        let QuantumState { workflow, then, .. } =
-                            start_err.quantum.state.into_inner();
-                        let buf = match workflow {
-                            Workflow::DirectRetry { buf, .. } => {
-                                buf.unwrap_or_else(|| IoBuf::default().into())
+            Err(err) => {
+                self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
+                match err {
+                    SubmitPrimitiveError::Busy {
+                        op,
+                        buf,
+                        target: CompletionTarget::Direct(direct),
+                    } => {
+                        let dl = direct.deadline;
+                        let quantum = IoQuantum::direct_retry(
+                            op,
+                            buf,
+                            direct.kind,
+                            dl,
+                            direct.then,
+                            direct.cancel,
+                        );
+                        let started = self.graph.start(quantum, [], direct.hash);
+                        self.shared.finish_direct_in_flight(1);
+                        match started {
+                            Ok(_) => {
+                                if let Some(dl) = dl
+                                    && self.shared.transport.needs_host_deadlines()
+                                {
+                                    self.shared.spawn_deadline_timer(dl, op_id);
+                                }
+                                Ok(DirectSubmitResult::Promoted(op_id))
                             }
-                            _ => IoBuf::default().into(),
-                        };
-                        Err(SubmitRefused {
-                            error: io::Error::other(start_err.error),
-                            buf,
-                            then: then.expect("refused quantum retains its continuation"),
-                        })
-                    }
-                }
-            }
-            Err(SubmitPrimitiveError::PendingJoin {
-                handle,
-                op,
-                buf,
-                target: CompletionTarget::Direct(direct),
-            }) => {
-                let dl = direct.deadline;
-                let follow_up = FollowUpOp {
-                    op,
-                    buf,
-                    kind: direct.kind,
-                    deadline: dl,
-                };
-                let quantum = IoQuantum::handle_join_wait_with_cancel(
-                    handle,
-                    Some(follow_up),
-                    direct.then,
-                    direct.cancel,
-                );
-                let started = self.graph.start(quantum, [], direct.hash);
-                self.shared.finish_direct_in_flight(1);
-                match started {
-                    Ok(_) => {
-                        if let Some(dl) = dl
-                            && self.shared.transport.needs_host_deadlines()
-                        {
-                            self.shared.spawn_deadline_timer(dl, op_id);
-                        }
-                        Ok(DirectSubmitResult::Promoted(op_id))
-                    }
-                    Err(start_err) => {
-                        self.shared.finish_pending(1);
-                        let QuantumState { workflow, then, .. } =
-                            start_err.quantum.state.into_inner();
-                        let buf = match workflow {
-                            Workflow::HandleJoinWait { follow_up, .. } => follow_up
-                                .map(|f| f.buf)
-                                .unwrap_or_else(|| IoBuf::default().into()),
-                            _ => IoBuf::default().into(),
-                        };
-                        Err(SubmitRefused {
-                            error: io::Error::other(start_err.error),
-                            buf,
-                            then: then.expect("refused quantum retains its continuation"),
-                        })
-                    }
-                }
-            }
-            Err(SubmitPrimitiveError::CompletedError {
-                error,
-                buf,
-                target: CompletionTarget::Direct(direct),
-            }) => {
-                let fills = matches!(
-                    direct.kind,
-                    DirectKind::SingleFills
-                        | DirectKind::Transfer {
-                            kind: MultiPieceKind::Read { .. },
-                            ..
-                        }
-                );
-                let quantum =
-                    IoQuantum::immediate_error(buf, fills, error, direct.then, direct.cancel);
-                let started = self.graph.start(quantum, [], direct.hash);
-                self.shared.finish_direct_in_flight(1);
-                match started {
-                    Ok(_) => Ok(DirectSubmitResult::Promoted(op_id)),
-                    Err(start_err) => {
-                        self.shared.finish_pending(1);
-                        let QuantumState { workflow, then, .. } =
-                            start_err.quantum.state.into_inner();
-                        let buf = match workflow {
-                            Workflow::ImmediateError { buf, .. } => {
-                                buf.unwrap_or_else(|| IoBuf::default().into())
+                            Err(start_err) => {
+                                self.shared.finish_pending(1);
+                                let QuantumState { workflow, then, .. } =
+                                    start_err.quantum.state.into_inner();
+                                let buf = match workflow {
+                                    Workflow::DirectRetry { buf, .. } => {
+                                        buf.unwrap_or_else(|| IoBuf::default().into())
+                                    }
+                                    _ => IoBuf::default().into(),
+                                };
+                                Err(SubmitRefused {
+                                    error: io::Error::other(start_err.error),
+                                    buf,
+                                    then: then.expect("refused quantum retains its continuation"),
+                                })
                             }
-                            _ => IoBuf::default().into(),
-                        };
-                        Err(SubmitRefused {
-                            error: io::Error::other(start_err.error),
+                        }
+                    }
+                    SubmitPrimitiveError::PendingJoin {
+                        handle,
+                        op,
+                        buf,
+                        target: CompletionTarget::Direct(direct),
+                    } => {
+                        let dl = direct.deadline;
+                        let follow_up = FollowUpOp {
+                            op,
                             buf,
-                            then: then.expect("refused quantum retains its continuation"),
+                            kind: direct.kind,
+                            deadline: dl,
+                        };
+                        let quantum = IoQuantum::handle_join_wait_with_cancel(
+                            handle,
+                            Some(follow_up),
+                            direct.then,
+                            direct.cancel,
+                        );
+                        let started = self.graph.start(quantum, [], direct.hash);
+                        self.shared.finish_direct_in_flight(1);
+                        match started {
+                            Ok(_) => {
+                                if let Some(dl) = dl
+                                    && self.shared.transport.needs_host_deadlines()
+                                {
+                                    self.shared.spawn_deadline_timer(dl, op_id);
+                                }
+                                Ok(DirectSubmitResult::Promoted(op_id))
+                            }
+                            Err(start_err) => {
+                                self.shared.finish_pending(1);
+                                let QuantumState { workflow, then, .. } =
+                                    start_err.quantum.state.into_inner();
+                                let buf = match workflow {
+                                    Workflow::HandleJoinWait { follow_up, .. } => follow_up
+                                        .map(|f| f.buf)
+                                        .unwrap_or_else(|| IoBuf::default().into()),
+                                    _ => IoBuf::default().into(),
+                                };
+                                Err(SubmitRefused {
+                                    error: io::Error::other(start_err.error),
+                                    buf,
+                                    then: then.expect("refused quantum retains its continuation"),
+                                })
+                            }
+                        }
+                    }
+                    SubmitPrimitiveError::CompletedError {
+                        error,
+                        buf,
+                        target: CompletionTarget::Direct(direct),
+                    } => {
+                        let fills = matches!(
+                            direct.kind,
+                            DirectKind::SingleFills
+                                | DirectKind::Transfer {
+                                    kind: MultiPieceKind::Read { .. },
+                                    ..
+                                }
+                        );
+                        let quantum = IoQuantum::immediate_error(
+                            buf,
+                            fills,
+                            error,
+                            direct.then,
+                            direct.cancel,
+                        );
+                        let started = self.graph.start(quantum, [], direct.hash);
+                        self.shared.finish_direct_in_flight(1);
+                        match started {
+                            Ok(_) => Ok(DirectSubmitResult::Promoted(op_id)),
+                            Err(start_err) => {
+                                self.shared.finish_pending(1);
+                                let QuantumState { workflow, then, .. } =
+                                    start_err.quantum.state.into_inner();
+                                let buf = match workflow {
+                                    Workflow::ImmediateError { buf, .. } => {
+                                        buf.unwrap_or_else(|| IoBuf::default().into())
+                                    }
+                                    _ => IoBuf::default().into(),
+                                };
+                                Err(SubmitRefused {
+                                    error: io::Error::other(start_err.error),
+                                    buf,
+                                    then: then.expect("refused quantum retains its continuation"),
+                                })
+                            }
+                        }
+                    }
+                    SubmitPrimitiveError::Io {
+                        error,
+                        buf,
+                        target: CompletionTarget::Direct(direct),
+                        ..
+                    } => {
+                        self.shared.finish_direct_in_flight(1);
+                        self.shared.finish_pending(1);
+                        Err(SubmitRefused {
+                            error,
+                            buf,
+                            then: direct.then,
                         })
                     }
+                    _ => unreachable!("submit_direct always passes CompletionTarget::Direct"),
                 }
             }
-            Err(SubmitPrimitiveError::Io {
-                error,
-                buf,
-                target: CompletionTarget::Direct(direct),
-                ..
-            }) => {
-                self.shared.finish_direct_in_flight(1);
-                self.shared.finish_pending(1);
-                Err(SubmitRefused {
-                    error,
-                    buf,
-                    then: direct.then,
-                })
-            }
-            Err(_) => unreachable!("submit_direct always passes CompletionTarget::Direct"),
         }
     }
 

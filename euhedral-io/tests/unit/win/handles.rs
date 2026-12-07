@@ -164,8 +164,8 @@ fn of_threads_claiming_one_handle_exactly_one_wins_each_round() {
 
 #[test]
 fn park_join_waiter_wakes_on_advance_clear_and_drop() {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
 
     use euhedral_core::frames::FrameBox;
     use euhedral_core::generics::AbstractExecutor;
@@ -182,7 +182,7 @@ fn park_join_waiter_wakes_on_advance_clear_and_drop() {
     }
 
     struct HoldStage {
-        set: Arc<HandleStates>,
+        set: Weak<HandleStates>,
         handle: Handle,
         woken: Arc<AtomicUsize>,
     }
@@ -196,6 +196,8 @@ fn park_join_waiter_wakes_on_advance_clear_and_drop() {
             if !item.held.swap(true, Ordering::AcqRel) {
                 let gate = cx.hold();
                 self.set
+                    .upgrade()
+                    .expect("HandleStates alive while staging")
                     .park_join_waiter(self.handle, item.slot.clone(), gate);
                 return Err(StageError::Held);
             }
@@ -205,7 +207,7 @@ fn park_join_waiter_wakes_on_advance_clear_and_drop() {
         }
     }
 
-    let make_graph = |set: Arc<HandleStates>, handle: Handle, woken: Arc<AtomicUsize>| {
+    let make_graph = |set: Weak<HandleStates>, handle: Handle, woken: Arc<AtomicUsize>| {
         let mut spec = StageGraphSpec::new();
         spec.stage(StageSpec {
             name: "hold",
@@ -243,7 +245,7 @@ fn park_join_waiter_wakes_on_advance_clear_and_drop() {
         panic!("claim must win");
     };
     let woken = Arc::new(AtomicUsize::new(0));
-    let graph = make_graph(set.clone(), handle, woken.clone());
+    let graph = make_graph(Arc::downgrade(&set), handle, woken.clone());
     graph
         .start(
             HoldItem {
@@ -292,7 +294,7 @@ fn park_join_waiter_wakes_on_advance_clear_and_drop() {
     let Claim::Won(token2) = set.claim(handle2, RouteState::Joining) else {
         panic!("claim must win");
     };
-    let graph2 = make_graph(set.clone(), handle2, woken.clone());
+    let graph2 = make_graph(Arc::downgrade(&set), handle2, woken.clone());
     graph2
         .start(
             HoldItem {
@@ -310,12 +312,13 @@ fn park_join_waiter_wakes_on_advance_clear_and_drop() {
     assert_eq!(woken.load(Ordering::Acquire), 4);
     graph2.complete();
 
-    // 4. Dropping `HandleStates` with a parked waiter frees it cleanly without leaking.
+    // 4. Dropping `HandleStates` with a parked waiter runs `Slot::drop` and frees it cleanly.
     let drop_set = Arc::new(HandleStates::default());
+    let weak_set = Arc::downgrade(&drop_set);
     let Claim::Won(_) = drop_set.claim(48, RouteState::Joining) else {
         panic!("claim must win");
     };
-    let graph3 = make_graph(drop_set.clone(), 48, woken);
+    let graph3 = make_graph(weak_set.clone(), 48, woken);
     graph3
         .start(
             HoldItem {
@@ -330,4 +333,5 @@ fn park_join_waiter_wakes_on_advance_clear_and_drop() {
     graph3.complete();
     drop(graph3);
     drop(drop_set);
+    assert_eq!(Weak::strong_count(&weak_set), 0);
 }
