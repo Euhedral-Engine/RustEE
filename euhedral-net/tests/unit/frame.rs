@@ -1,8 +1,10 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use euhedral_core::frames::{BenchmarkFrame, Failure, FrameBox, FrameError, FrameHeader};
+use euhedral_core::frames::{
+    BenchmarkFrame, Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame,
+};
 use euhedral_core::generics::{
     AbstractExecutor, FrameSink, LatticeReceiver, LatticeSource, LatticeTerminal,
 };
@@ -14,9 +16,10 @@ use crate::message::{HeaderList, HeaderValue, KnownHeader, Method, RequestHead, 
 use crate::piece::{Piece, PieceChain};
 
 use super::{
-    CancelHandle, ClientStreamHandle, CommunicationMethod, ControlEvent, DrainHandle, HttpFrame,
-    HttpFrameDispatch, HttpService, OutboundCmd, RouteDecision, ServerInbound, ServerResponder,
-    ShardWake, StreamCredit, StreamSourceHandle, StreamToken, checkout_http_frame,
+    CancelHandle, ClientStreamHandle, CommunicationMethod, ControlEvent, DetachedResponder,
+    DrainHandle, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd, RESPONDER_DETACHED,
+    RESPONDER_FAILED, RESPONDER_PENDING, RESPONDER_SENDING, RouteDecision, ServerInbound,
+    ServerResponder, ShardWake, StreamCredit, StreamSourceHandle, StreamToken, checkout_http_frame,
     checkout_http_frame_reuse_headers,
 };
 
@@ -939,4 +942,722 @@ fn stream_source_handle_enqueue_final_handles_full_queue_and_drains_cleanly() {
     );
     assert_eq!(pulled, vec![301, 302]);
     assert!(source.is_complete());
+}
+
+#[test]
+fn respond_marks_end_stream_true_across_all_communication_methods() {
+    let outbound = MpscQueue::<OutboundCmd>::bounded(8);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
+
+    for (idx, method) in [
+        CommunicationMethod::SingleResponse,
+        CommunicationMethod::ClientStream,
+        CommunicationMethod::ServerStream,
+        CommunicationMethod::Bidi,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let token = StreamToken::new(10, idx as u32);
+        let mut responder = make_responder(
+            token,
+            method,
+            &outbound,
+            &control,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        responder
+            .respond(
+                ResponseHead::new(200),
+                PieceChain::single(Piece::from_static(b"unary")),
+            )
+            .expect("respond succeeds");
+
+        match out_rx.poll() {
+            Some(OutboundCmd::Respond {
+                token: got_tok,
+                head,
+                body,
+                end_stream,
+            }) => {
+                assert_eq!(got_tok, token);
+                assert_eq!(head.status, 200);
+                assert_eq!(body.len_bytes(), 5);
+                assert!(
+                    end_stream,
+                    "respond must set end_stream = true for {method:?}"
+                );
+            }
+            other => panic!("expected Respond for {method:?}, got {other:?}"),
+        }
+
+        let token_det = StreamToken::new(11, idx as u32);
+        let mut r_det = make_responder(
+            token_det,
+            method,
+            &outbound,
+            &control,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let mut detached = r_det.take().expect("detach succeeds");
+        detached
+            .respond(
+                ResponseHead::new(422),
+                PieceChain::single(Piece::from_static(b"invalid")),
+            )
+            .expect("detached respond succeeds");
+
+        match out_rx.poll() {
+            Some(OutboundCmd::Respond {
+                token: got_tok,
+                head,
+                body,
+                end_stream,
+            }) => {
+                assert_eq!(got_tok, token_det);
+                assert_eq!(head.status, 422);
+                assert_eq!(body.len_bytes(), 7);
+                assert!(
+                    end_stream,
+                    "detached respond must set end_stream = true for {method:?}"
+                );
+            }
+            other => panic!("expected detached Respond for {method:?}, got {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DetachingService {
+    handoff: Arc<MpscQueue<DetachedResponder>>,
+}
+
+impl HttpService for DetachingService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::SingleResponse,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        _inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        let detached = responder.take().expect("first take succeeds");
+        assert!(responder.take().is_none(), "second take must return None");
+        assert!(responder.is_detached());
+        assert!(!responder.has_responded());
+        self.handoff
+            .producer()
+            .offer(detached)
+            .expect("handoff queue has space");
+        Ok(())
+    }
+}
+
+struct AsyncReplyFrame {
+    detached: DetachedResponder,
+    action: AsyncReplyAction,
+}
+
+enum AsyncReplyAction {
+    Respond(u16, &'static [u8]),
+    OpenStream(u16, &'static [u8]),
+    SendError(u16, &'static [u8]),
+}
+
+impl Frame for AsyncReplyFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        match self.action {
+            AsyncReplyAction::Respond(status, body) => {
+                self.detached
+                    .respond(
+                        ResponseHead::new(status),
+                        PieceChain::single(Piece::from_static(body)),
+                    )
+                    .expect("async respond succeeds");
+            }
+            AsyncReplyAction::OpenStream(status, chunk) => {
+                let sender = self
+                    .detached
+                    .open_stream(ResponseHead::new(status))
+                    .expect("async open_stream succeeds");
+                sender
+                    .send_pieces(PieceChain::single(Piece::from_static(chunk)))
+                    .expect("send_pieces succeeds");
+                sender.complete().expect("complete succeeds");
+            }
+            AsyncReplyAction::SendError(status, body) => {
+                self.detached
+                    .send_error(
+                        status,
+                        ServerErrorOrigin::ServiceUnavailable,
+                        HeaderList::new(),
+                        PieceChain::single(Piece::from_static(body)),
+                    )
+                    .expect("async send_error succeeds");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn detached_responder_single_owner_refusal_retry_and_async_frame_completion() {
+    let mut manager = FrameManager::<(), HttpFrame<DetachingService>>::with_capacity(4).unwrap();
+    let outbound = MpscQueue::<OutboundCmd>::bounded(1);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
+    let mut ctrl_rx = control.consumer();
+    let wake = Arc::new(CountingWake::default());
+    let handoff = Arc::new(MpscQueue::<DetachedResponder>::bounded(4));
+    let mut handoff_rx = handoff.consumer();
+    let svc = DetachingService {
+        handoff: Arc::clone(&handoff),
+    };
+
+    // 1. Terminal SingleResponse frame detaches responder: do_finally must NOT emit auto-500.
+    let shared_state = ServerResponder::new_shared_state();
+    let token = StreamToken::new(4, 1);
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel =
+        CancelHandle::with_control(token, Arc::clone(&kill), None, Some(wake.clone()), None);
+    let drain_h = DrainHandle::new(Arc::new(AtomicBool::new(false)), None);
+    let r1 = ServerResponder::new(
+        token,
+        CommunicationMethod::SingleResponse,
+        outbound.producer(),
+        control.producer(),
+        Some(wake.clone()),
+        cancel.clone(),
+        drain_h.clone(),
+        Arc::clone(&shared_state),
+    );
+    let f1 = checkout_http_frame(
+        &mut manager,
+        HttpFrameDispatch {
+            context: svc.clone(),
+            method: CommunicationMethod::SingleResponse,
+            stream_token: token,
+            stream_id_hash: 0x41,
+            ordered: true,
+            end_of_stream: true,
+            consumed_bytes: 0,
+            kill_switch: Some(Arc::clone(&kill)),
+            rng_seed: 1,
+            inbound: ServerInbound::Empty,
+            responder: r1,
+            credit: None,
+        },
+    );
+    DefaultExecutor::new().run(f1.into_box());
+    assert!(
+        ctrl_rx.poll().is_none() && out_rx.poll().is_none(),
+        "detached terminal frame do_finally must not emit ResponderDropped"
+    );
+
+    // Another ServerResponder sharing the same stream state must refuse take/respond/send_error.
+    let mut sibling = ServerResponder::new(
+        token,
+        CommunicationMethod::SingleResponse,
+        outbound.producer(),
+        control.producer(),
+        Some(wake.clone()),
+        cancel,
+        drain_h,
+        Arc::clone(&shared_state),
+    );
+    assert!(sibling.is_detached());
+    assert!(!sibling.has_responded());
+    assert!(sibling.take().is_none());
+    let sib_err = sibling
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"x")),
+        )
+        .expect_err("detached state refuses ServerResponder::respond");
+    assert_eq!(sib_err.reason, RefuseReason::InvalidState);
+    assert_eq!(sib_err.into_payload().1.len_bytes(), 1);
+
+    let detached = handoff_rx.poll().expect("detached responder handed off");
+    assert_eq!(detached.token(), token);
+    assert_eq!(detached.method(), CommunicationMethod::SingleResponse);
+    assert!(!detached.has_responded());
+    assert!(!detached.is_canceled());
+    assert!(!detached.is_draining());
+
+    // Run downstream TypedFrame calling DetachedResponder::respond after execute_frame returned.
+    let reply_frame = TypedFrame::new(
+        FrameHeader::new(0x42),
+        AsyncReplyFrame {
+            detached,
+            action: AsyncReplyAction::Respond(201, b"async-ok"),
+        },
+    );
+    DefaultExecutor::new().run(reply_frame.into_box());
+    assert!(sibling.has_responded());
+    assert!(ctrl_rx.poll().is_none());
+    match out_rx.poll() {
+        Some(OutboundCmd::Respond {
+            token: got_tok,
+            head,
+            body,
+            end_stream,
+        }) => {
+            assert_eq!(got_tok, token);
+            assert_eq!(head.status, 201);
+            assert_eq!(body, PieceChain::single(Piece::from_static(b"async-ok")));
+            assert!(end_stream);
+        }
+        other => panic!("expected async Respond, got {other:?}"),
+    }
+
+    // 2. QueueFull on DetachedResponder (respond, open_stream, send_error) preserves payload and
+    //    keeps RESPONDER_DETACHED intact so retry succeeds once outbound drains.
+    let mut filler = make_responder(
+        StreamToken::new(4, 99),
+        CommunicationMethod::SingleResponse,
+        &outbound,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    filler
+        .respond(ResponseHead::new(200), PieceChain::empty())
+        .expect("fill 1-slot outbound queue");
+
+    let mut r_stream = make_responder(
+        StreamToken::new(4, 2),
+        CommunicationMethod::ServerStream,
+        &outbound,
+        &control,
+        Some(wake.clone()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut d_stream = r_stream.take().expect("detach ServerStream");
+
+    let r_refused = d_stream
+        .respond(
+            ResponseHead::new(202),
+            PieceChain::single(Piece::from_static(b"keep-me")),
+        )
+        .expect_err("queue full");
+    assert_eq!(r_refused.reason, RefuseReason::QueueFull);
+    let (ret_head, ret_body) = r_refused.into_payload();
+    assert_eq!(ret_head.status, 202);
+    assert_eq!(ret_body, PieceChain::single(Piece::from_static(b"keep-me")));
+    assert!(!d_stream.has_responded());
+
+    let o_refused = d_stream
+        .open_stream(ResponseHead::new(200))
+        .expect_err("queue full");
+    assert_eq!(o_refused.reason, RefuseReason::QueueFull);
+    assert_eq!(o_refused.into_payload().status, 200);
+    assert!(!d_stream.has_responded());
+
+    let mut err_headers = HeaderList::new();
+    err_headers.push(
+        KnownHeader::RetryAfter,
+        HeaderValue::from_static("5").unwrap(),
+    );
+    let e_refused = d_stream
+        .send_error(
+            503,
+            ServerErrorOrigin::ServiceUnavailable,
+            err_headers.clone(),
+            PieceChain::single(Piece::from_static(b"busy")),
+        )
+        .expect_err("queue full");
+    assert_eq!(e_refused.reason, RefuseReason::QueueFull);
+    let (ret_headers, ret_err_body) = e_refused.into_payload();
+    assert_eq!(ret_headers, err_headers);
+    assert_eq!(
+        ret_err_body,
+        PieceChain::single(Piece::from_static(b"busy"))
+    );
+    assert!(!d_stream.has_responded());
+
+    // Drain filler slot -> open_stream via downstream frame now succeeds!
+    let _ = out_rx.poll();
+    let outbound_wide = MpscQueue::<OutboundCmd>::bounded(8);
+    let mut out_wide_rx = outbound_wide.consumer();
+    // Retry on the 1-slot queue directly first to prove retry on the exact same DetachedResponder:
+    let sender = d_stream
+        .open_stream(ResponseHead::new(200))
+        .expect("retry open_stream succeeds after drain");
+    assert!(d_stream.has_responded());
+    assert!(matches!(
+        out_rx.poll(),
+        Some(OutboundCmd::OpenStream { .. })
+    ));
+    sender.complete().expect("complete succeeds");
+    let _ = out_rx.poll();
+    drop(d_stream);
+    assert!(
+        ctrl_rx.poll().is_none(),
+        "dropping DetachedResponder after open_stream must not emit ResponderDropped"
+    );
+
+    // Verify async open_stream and async send_error inside TypedFrame execution.
+    let mut r_open = make_responder(
+        StreamToken::new(4, 3),
+        CommunicationMethod::Bidi,
+        &outbound_wide,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let d_open = r_open.take().unwrap();
+    DefaultExecutor::new().run(
+        TypedFrame::new(
+            FrameHeader::new(0x43),
+            AsyncReplyFrame {
+                detached: d_open,
+                action: AsyncReplyAction::OpenStream(200, b"part"),
+            },
+        )
+        .into_box(),
+    );
+    assert!(matches!(
+        out_wide_rx.poll(),
+        Some(OutboundCmd::OpenStream { .. })
+    ));
+    assert!(matches!(
+        out_wide_rx.poll(),
+        Some(OutboundCmd::SendPieces { .. })
+    ));
+    assert!(matches!(
+        out_wide_rx.poll(),
+        Some(OutboundCmd::Complete { .. })
+    ));
+
+    let mut r_err = make_responder(
+        StreamToken::new(4, 4),
+        CommunicationMethod::ServerStream,
+        &outbound_wide,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let d_err = r_err.take().unwrap();
+    DefaultExecutor::new().run(
+        TypedFrame::new(
+            FrameHeader::new(0x44),
+            AsyncReplyFrame {
+                detached: d_err,
+                action: AsyncReplyAction::SendError(503, b"overloaded"),
+            },
+        )
+        .into_box(),
+    );
+    assert!(matches!(
+        out_wide_rx.poll(),
+        Some(OutboundCmd::SendError { status: 503, .. })
+    ));
+
+    // 3. Subsequent Bidi inbound frame failure transitions RESPONDER_DETACHED -> RESPONDER_FAILED,
+    //    and DetachedResponder then refuses respond/open_stream with InvalidState and emits no
+    //    second failure on Drop.
+    let bidi_state = ServerResponder::new_shared_state();
+    let bidi_tok = StreamToken::new(4, 5);
+    let bidi_kill = Arc::new(AtomicBool::new(false));
+    let mut r_frame1 = ServerResponder::new(
+        bidi_tok,
+        CommunicationMethod::Bidi,
+        outbound_wide.producer(),
+        control.producer(),
+        None,
+        CancelHandle::new(Arc::clone(&bidi_kill)),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), None),
+        Arc::clone(&bidi_state),
+    );
+    let mut d_bidi = r_frame1.take().expect("detach on frame 1");
+    let mut r_frame2 = ServerResponder::new(
+        bidi_tok,
+        CommunicationMethod::Bidi,
+        outbound_wide.producer(),
+        control.producer(),
+        None,
+        CancelHandle::new(Arc::clone(&bidi_kill)),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), None),
+        Arc::clone(&bidi_state),
+    );
+    assert!(r_frame2.fail_from_frame(&FrameError::failed("stream data failed")));
+    assert_eq!(
+        ctrl_rx.poll(),
+        Some(ControlEvent::FailFromFrame {
+            token: bidi_tok,
+            origin: ServerErrorOrigin::HandlerFailed,
+        })
+    );
+    assert!(d_bidi.has_responded());
+    assert_eq!(
+        d_bidi
+            .respond(ResponseHead::new(200), PieceChain::empty())
+            .unwrap_err()
+            .reason,
+        RefuseReason::InvalidState
+    );
+    assert_eq!(
+        d_bidi
+            .open_stream(ResponseHead::new(200))
+            .unwrap_err()
+            .reason,
+        RefuseReason::InvalidState
+    );
+    drop(d_bidi);
+    assert!(ctrl_rx.poll().is_none());
+
+    // 4. Canceled responder refuses take(), and already-responded responder refuses take().
+    let canceled_kill = Arc::new(AtomicBool::new(true));
+    let mut r_canceled = make_responder(
+        StreamToken::new(4, 6),
+        CommunicationMethod::SingleResponse,
+        &outbound_wide,
+        &control,
+        None,
+        canceled_kill,
+    );
+    assert!(r_canceled.take().is_none());
+
+    let mut r_done = make_responder(
+        StreamToken::new(4, 7),
+        CommunicationMethod::SingleResponse,
+        &outbound_wide,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    r_done
+        .respond(ResponseHead::new(200), PieceChain::empty())
+        .unwrap();
+    assert!(r_done.take().is_none());
+}
+
+#[test]
+fn dropping_unanswered_detached_responder_emits_responder_dropped_across_all_methods() {
+    let outbound = MpscQueue::<OutboundCmd>::bounded(1);
+    let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
+    let mut ctrl_rx = control.consumer();
+    let wake = Arc::new(CountingWake::default());
+
+    // Fill outbound queue to prove DetachedResponder::drop still delivers via non-refusable ControlInbox.
+    let mut filler = make_responder(
+        StreamToken::new(5, 99),
+        CommunicationMethod::SingleResponse,
+        &outbound,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    filler
+        .respond(ResponseHead::new(200), PieceChain::empty())
+        .expect("fill outbound");
+
+    for (idx, method) in [
+        CommunicationMethod::SingleResponse,
+        CommunicationMethod::ClientStream,
+        CommunicationMethod::ServerStream,
+        CommunicationMethod::Bidi,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let token = StreamToken::new(5, idx as u32);
+        let mut r = make_responder(
+            token,
+            method,
+            &outbound,
+            &control,
+            Some(wake.clone()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let detached = r.take().expect("detach succeeds");
+        drop(detached);
+
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token,
+                origin: ServerErrorOrigin::ResponderDropped,
+            }),
+            "dropping unanswered DetachedResponder must emit ResponderDropped for {method:?}"
+        );
+        assert_eq!(wake.wakes.load(Ordering::Acquire), idx + 1);
+    }
+
+    // Dropping an unanswered DetachedResponder after stream cancellation emits nothing.
+    let cancel_kill = Arc::new(AtomicBool::new(false));
+    let mut r_cancel = make_responder(
+        StreamToken::new(5, 50),
+        CommunicationMethod::ServerStream,
+        &outbound,
+        &control,
+        Some(wake.clone()),
+        Arc::clone(&cancel_kill),
+    );
+    let d_cancel = r_cancel.take().expect("detach before cancel");
+    cancel_kill.store(true, Ordering::Release);
+    drop(d_cancel);
+    assert!(
+        ctrl_rx.poll().is_none(),
+        "dropping canceled DetachedResponder must not emit ResponderDropped"
+    );
+}
+
+#[test]
+fn fail_from_frame_wins_over_in_flight_sending_and_queue_full_rollback() {
+    let outbound = MpscQueue::<OutboundCmd>::bounded(1);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(8, 2);
+    let mut ctrl_rx = control.consumer();
+    let wake = Arc::new(CountingWake::default());
+
+    // Fill the 1-slot outbound queue so respond / send_error hit QueueFull.
+    let mut filler = make_responder(
+        StreamToken::new(6, 99),
+        CommunicationMethod::SingleResponse,
+        &outbound,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    filler
+        .respond(ResponseHead::new(200), PieceChain::empty())
+        .expect("fill outbound");
+
+    // 1. Sequential QueueFull refusal on respond and send_error leaves state pending/detached so
+    //    a subsequent fail_from_frame wins cleanly.
+    let shared_seq = ServerResponder::new_shared_state();
+    let tok_seq = StreamToken::new(6, 1);
+    let kill_seq = Arc::new(AtomicBool::new(false));
+    let mut r_seq = ServerResponder::new(
+        tok_seq,
+        CommunicationMethod::Bidi,
+        outbound.producer(),
+        control.producer(),
+        Some(wake.clone()),
+        CancelHandle::new(Arc::clone(&kill_seq)),
+        DrainHandle::new(Arc::new(AtomicBool::new(false)), None),
+        Arc::clone(&shared_seq),
+    );
+    let mut d_seq = r_seq.take().expect("detach");
+    assert_eq!(
+        d_seq
+            .respond(ResponseHead::new(200), PieceChain::empty())
+            .unwrap_err()
+            .reason,
+        RefuseReason::QueueFull
+    );
+    assert_eq!(
+        d_seq
+            .send_error(
+                503,
+                ServerErrorOrigin::HandlerFailed,
+                HeaderList::new(),
+                PieceChain::empty(),
+            )
+            .unwrap_err()
+            .reason,
+        RefuseReason::QueueFull
+    );
+    assert!(!d_seq.has_responded());
+    assert!(r_seq.fail_from_frame(&FrameError::failed("concurrent bidi frame failed")));
+    assert_eq!(
+        ctrl_rx.poll(),
+        Some(ControlEvent::FailFromFrame {
+            token: tok_seq,
+            origin: ServerErrorOrigin::HandlerFailed,
+        })
+    );
+
+    // 2. Interleaved mid-flight case: while respond / send_error holds RESPONDER_SENDING (before
+    //    its outbound.offer QueueFull rollback runs), fail_from_frame must NOT be suppressed and
+    //    must preserve RESPONDER_FAILED across the rollback CAS.
+    for (idx, initial_expected) in [(2u32, RESPONDER_PENDING), (3u32, RESPONDER_DETACHED)] {
+        let shared = Arc::new(AtomicU8::new(initial_expected));
+        let tok = StreamToken::new(6, idx);
+        let kill = Arc::new(AtomicBool::new(false));
+        let mut r_frame = ServerResponder::new(
+            tok,
+            CommunicationMethod::Bidi,
+            outbound.producer(),
+            control.producer(),
+            Some(wake.clone()),
+            CancelHandle::new(Arc::clone(&kill)),
+            DrainHandle::new(Arc::new(AtomicBool::new(false)), None),
+            Arc::clone(&shared),
+        );
+        // Step 1 of respond_from / send_error_from: expected_state -> RESPONDER_SENDING.
+        shared
+            .compare_exchange(
+                initial_expected,
+                RESPONDER_SENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .expect("enter RESPONDER_SENDING");
+        assert!(
+            !r_frame.has_responded(),
+            "in-flight RESPONDER_SENDING is not yet committed"
+        );
+
+        // Concurrent fail_from_frame arrives before offer() finishes / rolls back.
+        assert!(
+            r_frame.fail_from_frame(&FrameError::failed("inbound frame failed during send")),
+            "fail_from_frame must win over in-flight RESPONDER_SENDING"
+        );
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token: tok,
+                origin: ServerErrorOrigin::HandlerFailed,
+            })
+        );
+
+        // Step 2 of QueueFull rollback: compare_exchange(RESPONDER_SENDING, expected_state) fails
+        // harmlessly and leaves RESPONDER_FAILED intact.
+        assert_eq!(
+            shared.compare_exchange(
+                RESPONDER_SENDING,
+                initial_expected,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ),
+            Err(RESPONDER_FAILED)
+        );
+        assert!(r_frame.has_responded());
+    }
+
+    // Drain filler slot and ensure subsequent respond/send_error on failed responder refuses with InvalidState.
+    let _ = out_rx.poll();
+    assert_eq!(
+        d_seq
+            .respond(ResponseHead::new(200), PieceChain::empty())
+            .unwrap_err()
+            .reason,
+        RefuseReason::InvalidState
+    );
+    assert_eq!(
+        d_seq
+            .send_error(
+                503,
+                ServerErrorOrigin::HandlerFailed,
+                HeaderList::new(),
+                PieceChain::empty(),
+            )
+            .unwrap_err()
+            .reason,
+        RefuseReason::InvalidState
+    );
+    drop(d_seq);
+    assert!(ctrl_rx.poll().is_none());
 }

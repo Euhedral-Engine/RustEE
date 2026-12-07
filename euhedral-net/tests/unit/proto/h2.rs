@@ -1508,3 +1508,161 @@ fn client_rejects_enable_push_1_malformed_initial_priority_and_caps_window_updat
     let out2 = drain_wire(&mut server, 65_536);
     assert!(out2.is_empty());
 }
+
+#[test]
+fn stop_recv_after_response_ignores_raced_data_and_trailers_preserving_hpack_and_siblings() {
+    let mut server = H2Conn::new(H2Role::Server, H2Config::default()).unwrap();
+    let mut s_ev = Vec::new();
+    let mut enc = FrameEncoder::new();
+    let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+
+    // Handshake + open stream 1 (end_stream = false) and sibling stream 3 (end_stream = false).
+    let mut open_wire = PieceChain::empty();
+    enc.encode_preface(&mut open_wire);
+    enc.encode_settings(&[], &mut open_wire).unwrap();
+    enc.encode_settings_ack(&mut open_wire);
+    let h1 = hpack.encode_request(&make_request(Method::Post, "/stream-1"));
+    enc.encode_headers(1, h1, false, 16_384, &mut open_wire)
+        .unwrap();
+    let h3 = hpack.encode_request(&make_request(Method::Post, "/stream-3"));
+    enc.encode_headers(3, h3, false, 16_384, &mut open_wire)
+        .unwrap();
+    for seg in open_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let _ = drain_wire(&mut server, 65_536);
+    s_ev.clear();
+
+    // Server answers stream 1 early (500 + body + END_STREAM) and calls stop_recv_after_response.
+    server
+        .send_response(
+            1,
+            &ResponseHead::new(500).with_version(Version::Http2),
+            false,
+        )
+        .unwrap();
+    server
+        .send_data(
+            1,
+            PieceChain::single(Piece::from_static(b"early-err")),
+            true,
+        )
+        .unwrap();
+    server.stop_recv_after_response(1, H2ErrorCode::NoError);
+    let early_out = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(early_out.iter().any(|f| matches!(
+        f,
+        Frame::Data {
+            stream_id: 1,
+            end_stream: true,
+            ..
+        }
+    )));
+    assert!(early_out.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id: 1, error_code }
+        if *error_code == H2ErrorCode::NoError as u32
+    )));
+    assert_eq!(server.active_stream_ids(), vec![3]);
+
+    // Raced client DATA(end_stream = false) + trailing HEADERS(end_stream = true) on stream 1
+    // (inserting a dynamic HPACK entry) arrive before client sees RST_STREAM(NO_ERROR).
+    let mut trailers = HeaderList::new();
+    trailers.push(
+        HeaderName::from_static("x-raced-dyn").unwrap(),
+        HeaderValue::from_static("synced-across-reset").unwrap(),
+    );
+    let tblock = hpack.encode_trailers(&trailers);
+    let mut raced_wire = PieceChain::empty();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"in-flight-body")),
+        false,
+        &mut raced_wire,
+    )
+    .unwrap();
+    enc.encode_headers(1, tblock, true, 16_384, &mut raced_wire)
+        .unwrap();
+    for seg in raced_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    assert!(
+        s_ev.is_empty(),
+        "raced frames on locally reset stream must emit no events"
+    );
+    let reaction = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(
+        !reaction
+            .iter()
+            .any(|f| matches!(f, Frame::RstStream { .. } | Frame::GoAway { .. })),
+        "raced DATA and trailing HEADERS(END_STREAM) must emit neither RST_STREAM(STREAM_CLOSED) nor GOAWAY, got {reaction:?}"
+    );
+
+    // Subsequent stream 5 reuses the HPACK dynamic table entry from stream 1's raced trailers,
+    // and sibling stream 3 finishes normally.
+    let mut req5 = make_request(Method::Get, "/after-raced-trailers");
+    req5.headers.push(
+        HeaderName::from_static("x-raced-dyn").unwrap(),
+        HeaderValue::from_static("synced-across-reset").unwrap(),
+    );
+    let h5 = hpack.encode_request(&req5);
+    let mut next_wire = PieceChain::empty();
+    enc.encode_headers(5, h5, true, 16_384, &mut next_wire)
+        .unwrap();
+    enc.encode_data(
+        3,
+        PieceChain::single(Piece::from_static(b"sibling-ok")),
+        true,
+        &mut next_wire,
+    )
+    .unwrap();
+    for seg in next_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    assert!(s_ev.iter().any(|e| matches!(
+        e,
+        H2Event::RequestHeaders { stream_id: 5, head, end_stream: true }
+        if head.headers.get_str("x-raced-dyn").map(HeaderValue::as_str) == Some("synced-across-reset")
+    )));
+    assert!(s_ev.iter().any(|e| matches!(
+        e,
+        H2Event::Data { stream_id: 3, data, end_stream: true }
+        if data.as_slice() == b"sibling-ok"
+    )));
+    server
+        .send_response(
+            3,
+            &ResponseHead::new(200).with_version(Version::Http2),
+            true,
+        )
+        .unwrap();
+    server
+        .send_response(
+            5,
+            &ResponseHead::new(200).with_version(Version::Http2),
+            true,
+        )
+        .unwrap();
+    let _ = drain_wire(&mut server, 65_536);
+    assert!(server.active_stream_ids().is_empty());
+
+    // Once stream 1's END_STREAM retired it from locally_reset_peer_open, any further DATA on
+    // stream 1 is rejected with RST_STREAM(STREAM_CLOSED).
+    let mut post_eos = PieceChain::empty();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"illegal")),
+        false,
+        &mut post_eos,
+    )
+    .unwrap();
+    for seg in post_eos.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let post_eos_frames = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(post_eos_frames.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id: 1, error_code }
+        if *error_code == H2ErrorCode::StreamClosed as u32
+    )));
+}

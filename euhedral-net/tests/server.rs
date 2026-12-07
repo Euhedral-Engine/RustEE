@@ -28,10 +28,12 @@ use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
-use euhedral_net::error::{ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError};
+use euhedral_net::error::{
+    ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, ServerErrorOrigin,
+};
 use euhedral_net::frame::{
-    CommunicationMethod, HttpService, RouteDecision, ServerInbound, ServerResponder,
-    ServerStreamSender, StreamToken,
+    CommunicationMethod, DetachedResponder, HttpService, RouteDecision, ServerInbound,
+    ServerResponder, ServerStreamSender, StreamToken,
 };
 use euhedral_net::message::{HeaderList, HeaderName, HeaderValue, RequestHead, ResponseHead};
 #[cfg(any(feature = "http2", feature = "http3"))]
@@ -46,7 +48,7 @@ use euhedral_net::server::{
 use euhedral_net::proto::h2::{H2Config, H2Conn, H2Event, H2Role};
 #[cfg(feature = "http3")]
 use euhedral_net::proto::h3::{
-    H3Config, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit,
+    H3Config, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit, frame::H3ErrorCode,
 };
 #[cfg(feature = "tls")]
 use euhedral_net::tls::{
@@ -328,6 +330,7 @@ struct ClientStreamAcc {
 struct ServiceGates {
     server_stream_sender: Mutex<Option<mpsc::Sender<ServerStreamSender>>>,
     parked_sender: Mutex<Option<mpsc::Sender<ServerStreamSender>>>,
+    detached_responder: Mutex<Option<mpsc::Sender<DetachedResponder>>>,
     drain_stream_open: Mutex<Option<mpsc::Sender<()>>>,
     drain_callback_fired: Mutex<Option<mpsc::Sender<()>>>,
     hung_stream_open: Mutex<Option<mpsc::Sender<()>>>,
@@ -343,6 +346,7 @@ impl Default for ServiceGates {
         Self {
             server_stream_sender: Mutex::new(None),
             parked_sender: Mutex::new(None),
+            detached_responder: Mutex::new(None),
             drain_stream_open: Mutex::new(None),
             drain_callback_fired: Mutex::new(None),
             hung_stream_open: Mutex::new(None),
@@ -355,10 +359,69 @@ impl Default for ServiceGates {
     }
 }
 
+enum AsyncDetachedOp {
+    Respond { status: u16, body: Vec<u8> },
+    OpenStream { chunks: Vec<&'static [u8]> },
+    SendError { status: u16, body: &'static [u8] },
+    DropUnanswered,
+}
+
+struct AsyncDetachedFrame {
+    detached: Option<DetachedResponder>,
+    op: AsyncDetachedOp,
+}
+
+impl AsyncDetachedFrame {
+    fn into_box(id_hash: u64, detached: DetachedResponder, op: AsyncDetachedOp) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(id_hash),
+            Self {
+                detached: Some(detached),
+                op,
+            },
+        )
+    }
+}
+
+impl Frame for AsyncDetachedFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        let Some(mut detached) = self.detached.take() else {
+            return Ok(());
+        };
+        match &mut self.op {
+            AsyncDetachedOp::Respond { status, body } => {
+                let payload = std::mem::take(body);
+                let _ = detached.respond(ResponseHead::new(*status), piece_from_vec(payload));
+            }
+            AsyncDetachedOp::OpenStream { chunks } => {
+                if let Ok(sender) = detached.open_stream(ResponseHead::new(200)) {
+                    for chunk in chunks.iter() {
+                        let _ = sender.send_pieces(PieceChain::single(Piece::from_static(chunk)));
+                    }
+                    let _ = sender.complete();
+                }
+            }
+            AsyncDetachedOp::SendError { status, body } => {
+                let _ = detached.send_error(
+                    *status,
+                    ServerErrorOrigin::ServiceUnavailable,
+                    HeaderList::new(),
+                    PieceChain::single(Piece::from_static(body)),
+                );
+            }
+            AsyncDetachedOp::DropUnanswered => {
+                drop(detached);
+            }
+        }
+        Ok(())
+    }
+}
+
 struct TestServiceInner {
     gates: ServiceGates,
     client_streams: Mutex<HashMap<StreamToken, ClientStreamAcc>>,
     bidi_senders: Mutex<HashMap<StreamToken, ServerStreamSender>>,
+    bidi_unary: Mutex<HashMap<StreamToken, Vec<u8>>>,
 }
 
 #[derive(Clone)]
@@ -373,12 +436,36 @@ impl TestService {
                 gates: ServiceGates::default(),
                 client_streams: Mutex::new(HashMap::new()),
                 bidi_senders: Mutex::new(HashMap::new()),
+                bidi_unary: Mutex::new(HashMap::new()),
             }),
         }
     }
 
     fn set_subgraph_sink(&self, sink: Arc<QueueIngestSink>) {
         *self.inner.gates.subgraph_sink.lock().unwrap() = Some(sink);
+    }
+
+    fn set_detached_gate(&self) -> mpsc::Receiver<DetachedResponder> {
+        let (tx, rx) = mpsc::channel();
+        *self.inner.gates.detached_responder.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    fn schedule_async_detached(
+        &self,
+        id_hash: u64,
+        detached: DetachedResponder,
+        op: AsyncDetachedOp,
+    ) {
+        let sink = self
+            .inner
+            .gates
+            .subgraph_sink
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("subgraph sink configured");
+        let _ = sink.offer(AsyncDetachedFrame::into_box(id_hash, detached, op));
     }
 
     fn set_server_stream_gate(&self) -> mpsc::Receiver<ServerStreamSender> {
@@ -445,9 +532,10 @@ fn head_path(head: &RequestHead) -> &str {
 impl HttpService for TestService {
     fn classify(&self, head: &RequestHead) -> RouteDecision {
         match head_path(head) {
-            "/unary" | "/expect-accept" => RouteDecision::Handle {
+            "/unary" | "/expect-accept" | "/async-unary" | "/async-error" | "/async-drop-unary"
+            | "/gated-detached" => RouteDecision::Handle {
                 method: CommunicationMethod::SingleResponse,
-                ordered: false,
+                ordered: true,
                 max_body_bytes: None,
             },
             "/limit-body" => RouteDecision::Handle {
@@ -455,19 +543,25 @@ impl HttpService for TestService {
                 ordered: false,
                 max_body_bytes: Some(16),
             },
-            "/client-stream" => RouteDecision::Handle {
+            "/client-stream" | "/async-drop-cs" | "/async-error-cs" => RouteDecision::Handle {
                 method: CommunicationMethod::ClientStream,
                 ordered: true,
                 max_body_bytes: None,
             },
-            "/server-stream" | "/parked" | "/drain-aware" | "/hung-stream" => {
-                RouteDecision::Handle {
-                    method: CommunicationMethod::ServerStream,
-                    ordered: true,
-                    max_body_bytes: None,
-                }
-            }
-            "/bidi" | "/bidi-reset" | "/bidi-early-done" => RouteDecision::Handle {
+            "/server-stream"
+            | "/server-stream-unary"
+            | "/server-stream-reject"
+            | "/async-server-stream"
+            | "/async-drop-ss"
+            | "/parked"
+            | "/drain-aware"
+            | "/hung-stream" => RouteDecision::Handle {
+                method: CommunicationMethod::ServerStream,
+                ordered: true,
+                max_body_bytes: None,
+            },
+            "/bidi" | "/bidi-reset" | "/bidi-early-done" | "/bidi-unary" | "/bidi-unary-early"
+            | "/async-drop-bidi" | "/async-error-bidi" => RouteDecision::Handle {
                 method: CommunicationMethod::Bidi,
                 ordered: true,
                 max_body_bytes: None,
@@ -515,6 +609,52 @@ impl HttpService for TestService {
         match (method, inbound) {
             (CommunicationMethod::SingleResponse, ServerInbound::Request { head, body, .. }) => {
                 let path = head_path(head);
+                match path {
+                    "/async-unary" => {
+                        let mut out = b"async-unary:".to_vec();
+                        out.extend_from_slice(&chain_to_vec(body));
+                        let detached = responder.take().expect("detach async-unary");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::Respond {
+                                status: 200,
+                                body: out,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    "/async-error" => {
+                        let detached = responder.take().expect("detach async-error");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::SendError {
+                                status: 503,
+                                body: b"async-503",
+                            },
+                        );
+                        return Ok(());
+                    }
+                    "/async-drop-unary" => {
+                        let detached = responder.take().expect("detach async-drop-unary");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::DropUnanswered,
+                        );
+                        return Ok(());
+                    }
+                    "/gated-detached" => {
+                        let detached = responder.take().expect("detach gated-detached");
+                        if let Some(tx) = self.inner.gates.detached_responder.lock().unwrap().take()
+                        {
+                            let _ = tx.send(detached);
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 let prefix = match path {
                     "/expect-accept" => b"accepted:".as_slice(),
                     "/subgraph" => b"subgraph:".as_slice(),
@@ -536,7 +676,31 @@ impl HttpService for TestService {
                 let _ = responder.respond(resp, piece_from_vec(out));
                 Ok(())
             }
-            (CommunicationMethod::ClientStream, ServerInbound::StreamOpen { .. }) => {
+            (CommunicationMethod::ClientStream, ServerInbound::StreamOpen { head }) => {
+                match head_path(head) {
+                    "/async-drop-cs" => {
+                        let detached = responder.take().expect("detach async-drop-cs");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::DropUnanswered,
+                        );
+                        return Ok(());
+                    }
+                    "/async-error-cs" => {
+                        let detached = responder.take().expect("detach async-error-cs");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::SendError {
+                                status: 422,
+                                body: b"async-cs-422",
+                            },
+                        );
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 self.inner.client_streams.lock().unwrap().insert(
                     token,
                     ClientStreamAcc {
@@ -550,6 +714,9 @@ impl HttpService for TestService {
                 CommunicationMethod::ClientStream,
                 ServerInbound::StreamData { pieces, end_stream },
             ) => {
+                if responder.is_detached() || responder.has_responded() {
+                    return Ok(());
+                }
                 let mut map = self.inner.client_streams.lock().unwrap();
                 let acc = map.entry(token).or_insert_with(|| ClientStreamAcc {
                     body: Vec::new(),
@@ -588,8 +755,45 @@ impl HttpService for TestService {
                     responder.respond(ResponseHead::new(200), piece_from_vec(reply.into_bytes()));
                 Ok(())
             }
-            (CommunicationMethod::ServerStream, ServerInbound::Request { head, .. }) => {
+            (CommunicationMethod::ServerStream, ServerInbound::Request { head, body, .. }) => {
                 match head_path(head) {
+                    "/server-stream-unary" => {
+                        let mut out = b"ss-unary:".to_vec();
+                        out.extend_from_slice(&chain_to_vec(body));
+                        responder
+                            .respond(ResponseHead::new(200), piece_from_vec(out))
+                            .expect("respond on ServerStream");
+                        Ok(())
+                    }
+                    "/server-stream-reject" => {
+                        responder
+                            .respond(
+                                ResponseHead::new(422),
+                                PieceChain::single(Piece::from_static(b"ss-bad-body")),
+                            )
+                            .expect("respond 422 on ServerStream");
+                        Ok(())
+                    }
+                    "/async-server-stream" => {
+                        let detached = responder.take().expect("detach async-server-stream");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::OpenStream {
+                                chunks: vec![b"async-c1:", b"async-c2"],
+                            },
+                        );
+                        Ok(())
+                    }
+                    "/async-drop-ss" => {
+                        let detached = responder.take().expect("detach async-drop-ss");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::DropUnanswered,
+                        );
+                        Ok(())
+                    }
                     "/drain-aware" => {
                         let sender = responder
                             .open_stream(ResponseHead::new(200))
@@ -681,6 +885,47 @@ impl HttpService for TestService {
                 }
             }
             (CommunicationMethod::Bidi, ServerInbound::StreamOpen { head }) => {
+                match head_path(head) {
+                    "/bidi-unary" => {
+                        self.inner
+                            .bidi_unary
+                            .lock()
+                            .unwrap()
+                            .insert(token, Vec::new());
+                        return Ok(());
+                    }
+                    "/bidi-unary-early" => {
+                        responder
+                            .respond(
+                                ResponseHead::new(200),
+                                PieceChain::single(Piece::from_static(b"bidi-early-unary")),
+                            )
+                            .expect("early respond on Bidi");
+                        return Ok(());
+                    }
+                    "/async-drop-bidi" => {
+                        let detached = responder.take().expect("detach async-drop-bidi");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::DropUnanswered,
+                        );
+                        return Ok(());
+                    }
+                    "/async-error-bidi" => {
+                        let detached = responder.take().expect("detach async-error-bidi");
+                        self.schedule_async_detached(
+                            header.id_hash(),
+                            detached,
+                            AsyncDetachedOp::SendError {
+                                status: 422,
+                                body: b"async-bidi-422",
+                            },
+                        );
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 let sender = responder
                     .open_stream(ResponseHead::new(200))
                     .expect("open bidi stream");
@@ -704,6 +949,25 @@ impl HttpService for TestService {
                 Ok(())
             }
             (CommunicationMethod::Bidi, ServerInbound::StreamData { pieces, end_stream }) => {
+                let unary_done = {
+                    let mut map = self.inner.bidi_unary.lock().unwrap();
+                    if let Some(buf) = map.get_mut(&token) {
+                        buf.extend_from_slice(&chain_to_vec(pieces));
+                        if *end_stream {
+                            map.remove(&token)
+                        } else {
+                            return Ok(());
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(buf) = unary_done {
+                    let mut out = b"bidi-unary:".to_vec();
+                    out.extend_from_slice(&buf);
+                    let _ = responder.respond(ResponseHead::new(200), piece_from_vec(out));
+                    return Ok(());
+                }
                 let payload = chain_to_vec(pieces);
                 if !payload.is_empty() {
                     let mut out = Vec::with_capacity(5 + payload.len());
@@ -721,6 +985,12 @@ impl HttpService for TestService {
                 Ok(())
             }
             (CommunicationMethod::Bidi, ServerInbound::StreamTrailers { .. }) => {
+                if let Some(buf) = self.inner.bidi_unary.lock().unwrap().remove(&token) {
+                    let mut out = b"bidi-unary:".to_vec();
+                    out.extend_from_slice(&buf);
+                    let _ = responder.respond(ResponseHead::new(200), piece_from_vec(out));
+                    return Ok(());
+                }
                 if let Some(sender) = self.inner.bidi_senders.lock().unwrap().remove(&token) {
                     let _ = sender.complete();
                 }
@@ -729,6 +999,7 @@ impl HttpService for TestService {
             (_, ServerInbound::StreamAborted { .. }) => {
                 self.inner.client_streams.lock().unwrap().remove(&token);
                 self.inner.bidi_senders.lock().unwrap().remove(&token);
+                self.inner.bidi_unary.lock().unwrap().remove(&token);
                 Ok(())
             }
             _ => Ok(()),
@@ -1409,8 +1680,9 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                 break;
             }
         }
-        for piece in chain.iter() {
-            write_all_eintr(&mut self.stream, piece.as_slice()).expect("write h2 bytes");
+        if !chain.is_empty() {
+            let flat = chain_to_vec(&chain);
+            write_all_eintr(&mut self.stream, &flat).expect("write h2 bytes");
         }
     }
 
@@ -1486,7 +1758,7 @@ impl<S: Read + Write> H2LoopbackClient<S> {
         }
     }
 
-    fn send_request(&mut self, method: Method, path: &str, end_stream: bool) -> u32 {
+    fn queue_request(&mut self, method: Method, path: &str, end_stream: bool) -> u32 {
         let mut head = RequestHead::new(
             method,
             Piece::from_bytes(Bytes::copy_from_slice(path.as_bytes())),
@@ -1497,10 +1769,13 @@ impl<S: Read + Write> H2LoopbackClient<S> {
             HeaderName::Known(KnownHeader::Host),
             HeaderValue::from_bytes(b"localhost").unwrap(),
         );
-        let sid = self
-            .h2
+        self.h2
             .open_request(&head, end_stream)
-            .expect("send h2 request");
+            .expect("send h2 request")
+    }
+
+    fn send_request(&mut self, method: Method, path: &str, end_stream: bool) -> u32 {
+        let sid = self.queue_request(method, path, end_stream);
         self.flush_out();
         sid
     }
@@ -1681,13 +1956,14 @@ fn h2_tls_alpn_four_shapes_and_sibling_non_starvation() {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "http3")]
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct H3StreamState {
     status: Option<u16>,
     body: Vec<u8>,
     trailers: Option<HeaderList>,
     ended: bool,
     reset: bool,
+    send_stopped: Option<u64>,
 }
 
 #[cfg(feature = "http3")]
@@ -1802,6 +2078,7 @@ impl H3LoopbackClient {
                                 &mut sub_tx,
                             );
                             self.flush_transmits(&mut sub_tx);
+                            self.process_events(&mut sub_ev);
                         }
                     }
                     H3Event::Trailers {
@@ -1819,6 +2096,14 @@ impl H3LoopbackClient {
                         let st = self.streams.entry(stream_id).or_default();
                         st.reset = true;
                         st.ended = true;
+                    }
+                    H3Event::SendStopped {
+                        stream_id,
+                        raw_code,
+                        ..
+                    } => {
+                        let st = self.streams.entry(stream_id).or_default();
+                        st.send_stopped = Some(raw_code);
                     }
                     H3Event::GoAway { .. } => {
                         self.goaway_seen = true;
@@ -1868,7 +2153,8 @@ impl H3LoopbackClient {
         while !pred(self) {
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for H3: {what}"
+                "timed out waiting for H3: {what}; streams={:?}",
+                self.streams
             );
             self.pump_once();
         }
@@ -2624,4 +2910,725 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
     drop(occupied_udp);
     io.complete();
     lattice.close();
+}
+
+// ---------------------------------------------------------------------------
+// Regression Tests: Unary respond() on ServerStream & Bidi, DetachedResponder
+// Async Lattice Completion, and Post-Request Read Limit Disarm
+// ---------------------------------------------------------------------------
+
+#[test]
+fn h1_respond_on_server_stream_and_bidi_preserves_keep_alive_and_drains_cleanly() {
+    let service = TestService::new();
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service);
+
+    let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut buf = Vec::new();
+
+    // 1. Unary 200 reply via responder.respond() on a ServerStream route.
+    let (head1, body1) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /server-stream-unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nping",
+    );
+    assert_eq!(head1.status, 200);
+    assert_eq!(body1, b"ss-unary:ping");
+
+    // 2. Early 422 unary error via responder.respond() on a ServerStream route (same connection).
+    let (head2, body2) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /server-stream-reject HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nbad",
+    );
+    assert_eq!(head2.status, 422);
+    assert_eq!(body2, b"ss-bad-body");
+
+    // 3. Unary 200 reply via responder.respond() on a Bidi route (same keep-alive connection).
+    let (head3, body3) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /bidi-unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbidi",
+    );
+    assert_eq!(head3.status, 200);
+    assert_eq!(body3, b"bidi-unary:bidi");
+
+    // 4. Subsequent keep-alive request on the same connection proves h1_active_gen cleared cleanly.
+    let (head4, body4) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nafter",
+    );
+    assert_eq!(head4.status, 200);
+    assert_eq!(body4, b"unary:after");
+
+    // 5. Graceful drain settles while tcp remains connected with drain_limit: None.
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    recv_patience(
+        &stopped_rx,
+        "h1 graceful stop after ServerStream/Bidi respond",
+    );
+    drop(tcp);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_respond_on_server_stream_and_bidi_delivers_end_stream_and_drains() {
+    let service = TestService::new();
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service);
+
+    let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut client = H2LoopbackClient::new(tcp);
+
+    // 1. ServerStream route calling responder.respond(200, ...).
+    let s1 = client.send_request(Method::Post, "/server-stream-unary", false);
+    client
+        .h2
+        .send_data(s1, PieceChain::single(Piece::from_static(b"h2")), true)
+        .unwrap();
+    client.drive_until("h2 ServerStream unary respond END_STREAM", |c| {
+        c.streams.get(&s1).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s1].status, Some(200));
+    assert_eq!(client.streams[&s1].body, b"ss-unary:h2");
+
+    // 2. ServerStream route calling responder.respond(422, ...).
+    let s2 = client.send_request(Method::Post, "/server-stream-reject", true);
+    client.drive_until("h2 ServerStream 422 respond END_STREAM", |c| {
+        c.streams.get(&s2).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s2].status, Some(422));
+    assert_eq!(client.streams[&s2].body, b"ss-bad-body");
+
+    // 3. Bidi route calling responder.respond() both after multi-frame END_STREAM and early before END_STREAM.
+    let s3 = client.send_request(Method::Post, "/bidi-unary", false);
+    client
+        .h2
+        .send_data(s3, PieceChain::single(Piece::from_static(b"fu")), false)
+        .unwrap();
+    client.flush_out();
+    client
+        .h2
+        .send_data(s3, PieceChain::single(Piece::from_static(b"ll")), true)
+        .unwrap();
+    client.drive_until("h2 Bidi unary respond END_STREAM", |c| {
+        c.streams.get(&s3).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s3].status, Some(200));
+    assert_eq!(client.streams[&s3].body, b"bidi-unary:full");
+
+    let s4 = client.send_request(Method::Post, "/bidi-unary-early", false);
+    client.drive_until("h2 Bidi early unary respond END_STREAM", |c| {
+        c.streams.get(&s4).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s4].status, Some(200));
+    assert_eq!(client.streams[&s4].body, b"bidi-early-unary");
+    client.h2.send_data(s4, PieceChain::empty(), true).unwrap();
+    client.flush_out();
+
+    let s_sync = client.queue_request(Method::Post, "/unary", false);
+    client
+        .h2
+        .send_data(s_sync, PieceChain::single(Piece::from_static(b"ok")), true)
+        .unwrap();
+    client.flush_out();
+    client.drive_until("h2 sync unary", |c| {
+        c.streams.get(&s_sync).is_some_and(|s| s.ended)
+    });
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h2 graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(
+        &stopped_rx,
+        "h2 graceful stop after ServerStream/Bidi respond",
+    );
+    drop(client);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_respond_on_server_stream_and_bidi_delivers_fin_and_drains() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x91; 32], [0x92; 32], b"EuhedralTestCA-RespondH3");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    let s1 = client.send_request(Method::Post, "/server-stream-unary", false);
+    client.send_data(s1, b"h3", true);
+    client.drive_until("h3 ServerStream unary respond FIN", |c| {
+        c.streams.get(&s1).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s1].status, Some(200));
+    assert_eq!(client.streams[&s1].body, b"ss-unary:h3");
+
+    let s2 = client.send_request(Method::Post, "/server-stream-reject", true);
+    client.drive_until("h3 ServerStream 422 respond FIN", |c| {
+        c.streams.get(&s2).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s2].status, Some(422));
+    assert_eq!(client.streams[&s2].body, b"ss-bad-body");
+
+    let s3 = client.send_request(Method::Post, "/bidi-unary", false);
+    client.send_data(s3, b"full", true);
+    client.drive_until("h3 Bidi unary respond FIN", |c| {
+        c.streams.get(&s3).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s3].status, Some(200));
+    assert_eq!(client.streams[&s3].body, b"bidi-unary:full");
+
+    let s4 = client.send_request(Method::Post, "/bidi-unary-early", false);
+    client.drive_until("h3 Bidi early unary respond FIN", |c| {
+        c.streams.get(&s4).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s4].status, Some(200));
+    assert_eq!(client.streams[&s4].body, b"bidi-early-unary");
+    client.send_data(s4, b"", true);
+
+    let s_sync = client.send_request(Method::Post, "/unary", false);
+    client.send_data(s_sync, b"ok", true);
+    client.drive_until("h3 sync unary", |c| {
+        c.streams.get(&s_sync).is_some_and(|s| s.ended)
+    });
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h3 graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(
+        &stopped_rx,
+        "h3 graceful stop after ServerStream/Bidi respond",
+    );
+    drop(client);
+    rig.teardown_after_stopped();
+}
+
+#[test]
+fn h1_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop() {
+    let service = TestService::new();
+    let detached_rx = service.set_detached_gate();
+
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.header_read_limit = None;
+    cfg.idle_limit = None;
+    cfg.body_read_limit = Some(Duration::ZERO);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service.clone());
+
+    let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut buf = Vec::new();
+
+    // 1. Async respond, open_stream, and send_error executed on downstream lattice frames.
+    let (h1, b1) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /async-unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nwork",
+    );
+    assert_eq!(h1.status, 200);
+    assert_eq!(b1, b"async-unary:work");
+
+    write_all_eintr(
+        &mut tcp,
+        b"GET /async-server-stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    let hs = h1_read_head(&mut tcp, &mut buf);
+    assert_eq!(hs.status, 200);
+    let mut streamed = Vec::new();
+    while let (Some(chunk), _) = h1_read_next_chunk(&mut tcp, &mut buf) {
+        streamed.extend_from_slice(&chunk);
+    }
+    assert_eq!(streamed, b"async-c1:async-c2");
+
+    let (he, be) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"GET /async-error HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert_eq!(he.status, 503);
+    assert_eq!(be, b"async-503");
+
+    // 2. With body_read_limit = Duration::ZERO, once request_ended == true the server disarms
+    //    body_read_limit; completing a barrier request on a second connection proves the pending
+    //    post-request recv never aborts the active response.
+    write_all_eintr(
+        &mut tcp,
+        b"POST /gated-detached HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nslow",
+    )
+    .unwrap();
+    let detached = recv_patience(&detached_rx, "h1 gated DetachedResponder");
+    {
+        let mut barrier = TcpStream::connect(rig.tcp_addr()).unwrap();
+        barrier.set_nodelay(true).unwrap();
+        barrier.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut bbuf = Vec::new();
+        let (bh, bb) = h1_exchange_fixed(
+            &mut barrier,
+            &mut bbuf,
+            b"POST /unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok",
+        );
+        assert_eq!(bh.status, 200);
+        assert_eq!(bb, b"unary:ok");
+    }
+    assert!(
+        !detached.is_canceled(),
+        "complete request must not time out on body_read_limit while computing response"
+    );
+    service.schedule_async_detached(
+        0x1543,
+        detached,
+        AsyncDetachedOp::Respond {
+            status: 200,
+            body: b"delayed-ok".to_vec(),
+        },
+    );
+    let hd = h1_read_head(&mut tcp, &mut buf);
+    assert_eq!(hd.status, 200);
+    let cl: usize = hd
+        .headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .unwrap()
+        .1
+        .parse()
+        .unwrap();
+    let bd = h1_read_exact_body(&mut tcp, &mut buf, cl);
+    assert_eq!(bd, b"delayed-ok");
+
+    // Stalled mid-body client (!request_ended) still hits body_read_limit and aborts.
+    {
+        let mut stalled = TcpStream::connect(rig.tcp_addr()).unwrap();
+        stalled.set_nodelay(true).unwrap();
+        stalled.set_read_timeout(Some(PATIENCE)).unwrap();
+        write_all_eintr(
+            &mut stalled,
+            b"POST /client-stream HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhalf!\r\n",
+        )
+        .unwrap();
+        let mut tmp = [0u8; 64];
+        let res = read_eintr(&mut stalled, &mut tmp);
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "stalled mid-body HTTP/1.1 connection must abort on body_read_limit, got {res:?}"
+        );
+    }
+
+    // 3. Dropping an unanswered DetachedResponder emits 500 across all 4 CommunicationMethods.
+    for req in [
+        b"GET /async-drop-unary HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+        b"GET /async-drop-ss HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),
+        b"POST /async-drop-cs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\ncs"
+            .as_slice(),
+        b"POST /async-drop-bidi HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nbd"
+            .as_slice(),
+    ] {
+        let mut s = TcpStream::connect(rig.tcp_addr()).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut sbuf = Vec::new();
+        let (head, _) = h1_exchange_fixed(&mut s, &mut sbuf, req);
+        assert_eq!(head.status, 500);
+    }
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    recv_patience(
+        &stopped_rx,
+        "h1 graceful stop after detached responder tests",
+    );
+    drop(tcp);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_detached_responder_async_lattice_completion_read_limit_and_unanswered_drop() {
+    let service = TestService::new();
+    let detached_rx = service.set_detached_gate();
+
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.header_read_limit = None;
+    cfg.idle_limit = None;
+    cfg.body_read_limit = Some(Duration::ZERO);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service.clone());
+
+    let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut client = H2LoopbackClient::new(tcp);
+
+    // 1. Async respond, open_stream, and send_error on downstream lattice frames.
+    //    Queue unary request + data into one single write so request_ended == true on arrival.
+    let s1 = client.queue_request(Method::Post, "/async-unary", false);
+    client
+        .h2
+        .send_data(s1, PieceChain::single(Piece::from_static(b"h2")), true)
+        .unwrap();
+    client.flush_out();
+    let s2 = client.send_request(Method::Get, "/async-server-stream", true);
+    let s3 = client.send_request(Method::Get, "/async-error", true);
+    client.drive_until("h2 async respond/open_stream/send_error complete", |c| {
+        [s1, s2, s3]
+            .iter()
+            .all(|id| c.streams.get(id).is_some_and(|s| s.ended))
+    });
+    assert_eq!(client.streams[&s1].status, Some(200));
+    assert_eq!(client.streams[&s1].body, b"async-unary:h2");
+    assert_eq!(client.streams[&s2].status, Some(200));
+    assert_eq!(client.streams[&s2].body, b"async-c1:async-c2");
+    assert_eq!(client.streams[&s3].status, Some(503));
+    assert_eq!(client.streams[&s3].body, b"async-503");
+
+    // 2. With body_read_limit = Duration::ZERO, a complete H2 request (end_stream = true) disarms
+    //    body_read_limit while DetachedResponder holds the reply open.
+    let s_slow = client.send_request(Method::Get, "/gated-detached", true);
+    let detached = recv_patience(&detached_rx, "h2 gated DetachedResponder");
+    {
+        let btcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+        btcp.set_nodelay(true).unwrap();
+        btcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        btcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        let mut bclient = H2LoopbackClient::new(btcp);
+        let sb = bclient.send_request(Method::Get, "/async-error", true);
+        bclient.drive_until("h2 barrier request", |c| {
+            c.streams.get(&sb).is_some_and(|s| s.ended)
+        });
+    }
+    assert!(
+        !detached.is_canceled(),
+        "complete H2 request must not time out on body_read_limit while computing response"
+    );
+    service.schedule_async_detached(
+        0x2543,
+        detached,
+        AsyncDetachedOp::Respond {
+            status: 200,
+            body: b"h2-delayed-ok".to_vec(),
+        },
+    );
+    client.drive_until("h2 delayed detached response", |c| {
+        c.streams.get(&s_slow).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s_slow].status, Some(200));
+    assert_eq!(client.streams[&s_slow].body, b"h2-delayed-ok");
+
+    // Stalled mid-body H2 stream (end_stream = false) still hits body_read_limit and aborts.
+    {
+        let stcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+        stcp.set_nodelay(true).unwrap();
+        stcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        stcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        let mut sclient = H2LoopbackClient::new(stcp);
+        let _ = sclient.send_request(Method::Post, "/client-stream", false);
+        let mut raw_stream = sclient.stream;
+        let deadline = Instant::now() + PATIENCE;
+        let mut tmp = [0u8; 256];
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "stalled H2 mid-body connection never closed on body_read_limit"
+            );
+            match read_eintr(&mut raw_stream, &mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    }
+
+    // 3. Dropping an unanswered DetachedResponder emits 500 across all 4 CommunicationMethods,
+    //    including open ClientStream and Bidi streams (end_stream = false) on a connection with
+    //    body_read_limit = None so only RST_STREAM(NO_ERROR) closes the open protocol streams.
+    let mut cfg_open = tcp_config(loopback_ephemeral());
+    cfg_open.h2.enable_h2c_prior_knowledge = true;
+    cfg_open.h2.max_concurrent_streams = 2;
+    cfg_open.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig_open = ServerRig::start(cfg_open, TestService::new());
+    let tcp_open = TcpStream::connect(rig_open.tcp_addr()).unwrap();
+    tcp_open.set_nodelay(true).unwrap();
+    tcp_open.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp_open.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut client_open = H2LoopbackClient::new(tcp_open);
+
+    let d1 = client.send_request(Method::Get, "/async-drop-unary", true);
+    let d2 = client.send_request(Method::Get, "/async-drop-ss", true);
+    let d3 = client.send_request(Method::Post, "/async-drop-cs", true);
+    let d4 = client.send_request(Method::Post, "/async-drop-bidi", true);
+    client.drive_until("h2 unanswered DetachedResponder 500s", |c| {
+        [d1, d2, d3, d4]
+            .iter()
+            .all(|id| c.streams.get(id).is_some_and(|s| s.ended))
+    });
+    for id in [d1, d2, d3, d4] {
+        assert_eq!(client.streams[&id].status, Some(500));
+    }
+
+    // Open ClientStream and Bidi with end_stream = false (exceeding max_concurrent_streams = 2
+    // across responder-dropped 500s AND detached.send_error(422, ...) to prove slots are freed!)
+    // and keep client_open connected through stop().
+    for _ in 0..2 {
+        let o_cs = client_open.send_request(Method::Post, "/async-drop-cs", false);
+        let o_bd = client_open.send_request(Method::Post, "/async-drop-bidi", false);
+        client_open.drive_until(
+            "h2 open end_stream=false /async-drop-cs and /async-drop-bidi 500 + RST_STREAM",
+            |c| {
+                [o_cs, o_bd].iter().all(|id| {
+                    c.streams
+                        .get(id)
+                        .is_some_and(|s| s.status == Some(500) && s.ended && s.reset)
+                })
+            },
+        );
+    }
+
+    let e_cs = client_open.queue_request(Method::Post, "/async-error-cs", false);
+    client_open
+        .h2
+        .send_data(
+            e_cs,
+            PieceChain::single(Piece::from_static(b"partial-cs")),
+            false,
+        )
+        .unwrap();
+    let e_bd = client_open.queue_request(Method::Post, "/async-error-bidi", false);
+    client_open
+        .h2
+        .send_data(
+            e_bd,
+            PieceChain::single(Piece::from_static(b"partial-bidi")),
+            false,
+        )
+        .unwrap();
+    client_open.flush_out();
+    client_open.drive_until(
+        "h2 open end_stream=false /async-error-cs and /async-error-bidi 422 + RST_STREAM",
+        |c| {
+            [e_cs, e_bd].iter().all(|id| {
+                c.streams
+                    .get(id)
+                    .is_some_and(|s| s.status == Some(422) && s.ended && s.reset)
+            })
+        },
+    );
+    assert_eq!(client_open.streams[&e_cs].body, b"async-cs-422");
+    assert_eq!(client_open.streams[&e_bd].body, b"async-bidi-422");
+
+    let (stopped_open_frame, stopped_open_rx) = SignalFrame::pair();
+    rig_open.handle.stop(stopped_open_frame);
+    client_open.drive_until("h2 open-stream graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(
+        &stopped_open_rx,
+        "h2 graceful stop while client_open remains connected",
+    );
+    drop(client_open);
+    rig_open.teardown_after_stopped();
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h2 graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(
+        &stopped_rx,
+        "h2 graceful stop while client remains connected",
+    );
+    drop(client);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_detached_responder_async_lattice_completion_and_unanswered_drop() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x93; 32], [0x94; 32], b"EuhedralTestCA-DetachedH3");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start(cfg, service);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    let s1 = client.send_request(Method::Post, "/async-unary", false);
+    client.send_data(s1, b"h3", true);
+    let s2 = client.send_request(Method::Get, "/async-server-stream", true);
+    let s3 = client.send_request(Method::Get, "/async-error", true);
+    client.drive_until("h3 async respond/open_stream/send_error complete", |c| {
+        [s1, s2, s3]
+            .iter()
+            .all(|id| c.streams.get(id).is_some_and(|s| s.ended))
+    });
+    assert_eq!(client.streams[&s1].status, Some(200));
+    assert_eq!(client.streams[&s1].body, b"async-unary:h3");
+    assert_eq!(client.streams[&s2].status, Some(200));
+    assert_eq!(client.streams[&s2].body, b"async-c1:async-c2");
+    assert_eq!(client.streams[&s3].status, Some(503));
+    assert_eq!(client.streams[&s3].body, b"async-503");
+
+    let d1 = client.send_request(Method::Get, "/async-drop-unary", true);
+    let d2 = client.send_request(Method::Get, "/async-drop-ss", true);
+    let d3 = client.send_request(Method::Post, "/async-drop-cs", true);
+    let d4 = client.send_request(Method::Post, "/async-drop-bidi", true);
+    client.drive_until("h3 unanswered DetachedResponder 500s", |c| {
+        [d1, d2, d3, d4]
+            .iter()
+            .all(|id| c.streams.get(id).is_some_and(|s| s.ended))
+    });
+    for id in [d1, d2, d3, d4] {
+        assert_eq!(client.streams[&id].status, Some(500));
+    }
+
+    // Open ClientStream and Bidi with end_stream = false (no client FIN) and verify both
+    // ResponderDropped (500) and detached.send_error(422, ...) deliver FIN + STOP_SENDING
+    // (H3_NO_ERROR, raw code 0x0100), plus graceful drain while connected.
+    let o_cs = client.send_request(Method::Post, "/async-drop-cs", false);
+    client.send_data(o_cs, b"partial-cs", false);
+    let o_bd = client.send_request(Method::Post, "/async-drop-bidi", false);
+    client.send_data(o_bd, b"partial-bidi", false);
+    let e_cs = client.send_request(Method::Post, "/async-error-cs", false);
+    client.send_data(e_cs, b"partial-err-cs", false);
+    let e_bd = client.send_request(Method::Post, "/async-error-bidi", false);
+    client.send_data(e_bd, b"partial-err-bidi", false);
+    client.drive_until("h3 open end_stream=false 500 and 422 + STOP_SENDING", |c| {
+        [o_cs, o_bd].iter().all(|id| {
+            c.streams.get(id).is_some_and(|s| {
+                s.status == Some(500)
+                    && s.ended
+                    && s.send_stopped == Some(H3ErrorCode::NoError as u64)
+            })
+        }) && [e_cs, e_bd].iter().all(|id| {
+            c.streams.get(id).is_some_and(|s| {
+                s.status == Some(422)
+                    && s.ended
+                    && s.send_stopped == Some(H3ErrorCode::NoError as u64)
+            })
+        })
+    });
+    assert_eq!(client.streams[&e_cs].body, b"async-cs-422");
+    assert_eq!(client.streams[&e_bd].body, b"async-bidi-422");
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h3 graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(
+        &stopped_rx,
+        "h3 graceful stop while client remains connected",
+    );
+    drop(client);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn tls_userspace_and_ktls_post_request_disarm_and_rearm_rx_read_limit() {
+    for offload in [TlsOffloadMode::UserspaceOnly, TlsOffloadMode::Auto] {
+        let (ca, leaf, key) =
+            make_test_ca_and_leaf_cert([0x95; 32], [0x96; 32], b"EuhedralTestCA-TlsRearm");
+        let server_tls =
+            make_tcp_tls_server_config(ca.clone(), leaf, key, vec![AlpnProtocol::Http11], offload);
+        let service = TestService::new();
+        let detached_rx = service.set_detached_gate();
+
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.tls = Some(server_tls);
+        cfg.header_read_limit = None;
+        cfg.body_read_limit = Some(Duration::ZERO);
+        cfg.idle_limit = None;
+        cfg.stop_policy = StopPolicy {
+            drain_limit: None,
+            goaway_rtt_grace: Duration::ZERO,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        let rig = ServerRig::start(cfg, service.clone());
+        let client_cfg = make_rustls_client_config(ca, &[b"http/1.1"]);
+        let mut tls_stream = connect_tls(rig.tcp_addr(), client_cfg).expect("connect tls");
+
+        // Pipeline a complete request 1 followed by an incomplete mid-body request 2 in one write:
+        // request 1 parks TLS/kTLS recv with limit: None; once request 1's DetachedResponder
+        // responds (with no further client write), rx_leftover activates request 2 (!request_ended),
+        // canceling limit: None and re-arming body_read_limit = Duration::ZERO on TLS/kTLS.
+        write_all_eintr(
+            &mut tls_stream,
+            b"POST /gated-detached HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ntls!\
+              POST /client-stream HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhalf!\r\n",
+        )
+        .unwrap();
+        let detached = recv_patience(&detached_rx, "tls gated DetachedResponder");
+        assert!(!detached.is_canceled());
+        service.schedule_async_detached(
+            0x3543,
+            detached,
+            AsyncDetachedOp::Respond {
+                status: 200,
+                body: b"tls-delayed-ok".to_vec(),
+            },
+        );
+        let mut buf = Vec::new();
+        let head = h1_read_head(&mut tls_stream, &mut buf);
+        assert_eq!(head.status, 200);
+        let bd = h1_read_exact_body(&mut tls_stream, &mut buf, 14);
+        assert_eq!(bd, b"tls-delayed-ok");
+
+        // Now request 2 (!request_ended) must time out via the re-armed TLS/kTLS recv and close.
+        let mut tmp = [0u8; 64];
+        let res = read_eintr(&mut tls_stream, &mut tmp);
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "pipelined stalled TLS/kTLS mid-body request must close on re-armed body_read_limit, got {res:?}"
+        );
+        drop(tls_stream);
+        rig.stop_now_and_verify();
+    }
 }
