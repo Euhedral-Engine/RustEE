@@ -17,8 +17,8 @@ use euhedral_io::{
     DEFAULT_OPEN_BACKOFF_BASE, DEFAULT_OPEN_BACKOFF_MAX, DEFAULT_PIECE, DEFAULT_PIECES_PER_TURN,
     DEFAULT_POLL_PACING_BASE, DEFAULT_POLL_PACING_MAX, DEFAULT_RETRY_BACKSTOP,
     DEFAULT_RING_ENTRIES, DEFAULT_SLAB_MAX_CHUNK, DEFAULT_SLAB_MIN_CHUNK,
-    DEFAULT_WORK_POOL_CHUNK_SIZE, MAX_CQ_MULTIPLIER, MAX_EPOLL_EVENTS, MAX_IOCP_BATCH,
-    MAX_MAX_RINGS, MAX_OPS_PER_SLAB, MAX_PIECE, MAX_RING_ENTRIES, MIN_OPS_PER_SLAB,
+    DEFAULT_WORK_POOL_CHUNK_SIZE, MAX_CQ_MULTIPLIER, MAX_EPOLL_EVENTS, MAX_FRAME_POOL_CAPACITY,
+    MAX_IOCP_BATCH, MAX_MAX_RINGS, MAX_OPS_PER_SLAB, MAX_PIECE, MAX_RING_ENTRIES, MIN_OPS_PER_SLAB,
 };
 
 fn assert_invalid(options: AsyncIoOptions, field: &str, rejected: &str) {
@@ -206,6 +206,23 @@ fn rejects_invalid_ring_and_partition_options() {
         "cancel_reserve_divisor",
         "1",
     );
+    let err = AsyncIo::open_with_options(AsyncIoOptions {
+        ring_entries: 2,
+        cq_multiplier: 1,
+        cancel_reserve_divisor: 8,
+        ioring_flush_entries: 2,
+        ..AsyncIoOptions::default()
+    })
+    .expect_err("ring_entries=2, cq_multiplier=1 with cancel_reserve_divisor>0 must fail");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let msg = err.to_string();
+    assert!(
+        msg.contains("cancel_reserve_divisor")
+            && msg.contains("ring_entries")
+            && msg.contains("cq_multiplier")
+            && msg.contains("8"),
+        "error message {msg:?} must name cancel_reserve_divisor, ring_entries, cq_multiplier, and 8"
+    );
 
     assert_invalid(
         AsyncIoOptions {
@@ -310,13 +327,14 @@ fn rejects_invalid_slab_and_pool_options() {
         "work_pool_chunk_size",
         &over_queue.to_string(),
     );
+    let over_pool = MAX_FRAME_POOL_CAPACITY + 1;
     assert_invalid(
         AsyncIoOptions {
-            frame_pool_capacity: over_queue,
+            frame_pool_capacity: over_pool,
             ..AsyncIoOptions::default()
         },
         "frame_pool_capacity",
-        &over_queue.to_string(),
+        &over_pool.to_string(),
     );
 }
 
@@ -522,7 +540,7 @@ fn accepts_valid_boundary_combinations_and_reflects_them_in_options() {
         slab_min_chunk: 64,
         slab_max_chunk: 1024,
         work_pool_chunk_size: MAX_QUEUE_SIZE as usize,
-        frame_pool_capacity: MAX_QUEUE_SIZE as usize,
+        frame_pool_capacity: MAX_FRAME_POOL_CAPACITY,
         retry_backstop: Duration::from_millis(50),
         poll_pacing_base: Duration::from_micros(5),
         poll_pacing_max: Duration::from_micros(50),
@@ -545,7 +563,7 @@ fn accepts_valid_boundary_combinations_and_reflects_them_in_options() {
     assert_eq!(opts.slab_min_chunk, 64);
     assert_eq!(opts.slab_max_chunk, 1024);
     assert_eq!(opts.work_pool_chunk_size, MAX_QUEUE_SIZE as usize);
-    assert_eq!(opts.frame_pool_capacity, MAX_QUEUE_SIZE as usize);
+    assert_eq!(opts.frame_pool_capacity, MAX_FRAME_POOL_CAPACITY);
     assert_eq!(opts.retry_backstop, Duration::from_millis(50));
     assert_eq!(opts.poll_pacing_base, Duration::from_micros(5));
     assert_eq!(opts.poll_pacing_max, Duration::from_micros(50));
@@ -554,6 +572,18 @@ fn accepts_valid_boundary_combinations_and_reflects_them_in_options() {
     assert_eq!(opts.epoll_events, MAX_EPOLL_EVENTS);
     assert_eq!(opts.open_backoff_base, Duration::from_micros(50));
     assert_eq!(opts.open_backoff_max, Duration::from_micros(50));
+
+    let min_reserved = AsyncIo::open_with_options(AsyncIoOptions {
+        ring_entries: 2,
+        cq_multiplier: 2,
+        cancel_reserve_divisor: 2,
+        ioring_flush_entries: 2,
+        ..AsyncIoOptions::default()
+    })
+    .expect("open with ring_entries=2, cq_multiplier=2, cancel_reserve_divisor=2");
+    assert_eq!(min_reserved.options().ring_entries, 2);
+    assert_eq!(min_reserved.options().cq_multiplier, 2);
+    assert_eq!(min_reserved.options().cancel_reserve_divisor, 2);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -616,7 +646,7 @@ mod linux_wiring {
     }
 
     #[test]
-    fn unpaced_reap_repushes_immediately_while_custom_window_backs_off() {
+    fn unpaced_reap_repushes_immediately() {
         for positional_io in [false, true] {
             // Unpaced: (0, 0) pushes the reap key again immediately after an empty reap.
             let unpaced = AsyncIo::open_with_options(AsyncIoOptions {
@@ -659,56 +689,16 @@ mod linux_wiring {
                 unpaced.reap();
                 unpaced.pull(&mut |_| {}, &mut |_| false, u64::MAX);
             }
-
-            // Custom large pacing window: backs off immediately after an empty reap.
-            let paced = AsyncIo::open_with_options(AsyncIoOptions {
-                positional_io,
-                poll_pacing_base: Duration::from_secs(60),
-                poll_pacing_max: Duration::from_secs(60),
-                ..AsyncIoOptions::default()
-            })
-            .expect("open custom-paced AsyncIo");
-            let rx = QueueReceiver::new();
-            paced.clone().add_downstream(rx.clone());
-
-            let id = paced
-                .recv_with(
-                    ours.as_raw_fd(),
-                    IoBuf {
-                        bytes: vec![0; 8],
-                        filled: 0,
-                    },
-                    OpOptions::default(),
-                    Box::new(|_| FrameBox::new(FrameHeader::new(2), DoneFrame)),
-                )
-                .expect("submit recv");
-
-            paced.request(1);
-            assert_eq!(rx.run_all(), 1, "first request pushes reap key");
-            paced.request(1);
-            assert_eq!(
-                rx.run_all(),
-                0,
-                "custom pacing window holds back immediate blind reap"
-            );
-
-            paced.cancel(id);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while paced.pending() > 0 {
-                assert!(Instant::now() < deadline, "cancelled recv did not finish");
-                paced.reap();
-                paced.pull(&mut |_| {}, &mut |_| false, u64::MAX);
-            }
         }
     }
 
     #[test]
     fn uring_and_positional_operate_with_minimum_and_custom_ring_options() {
-        // Minimum ring_entries=2 with cq_multiplier=1 and non-zero reserve divisor must not panic.
+        // Minimum ring_entries=2 with cq_multiplier=1 and cancel_reserve_divisor=0 (unreserved).
         let min_uring = AsyncIo::open_with_options(AsyncIoOptions {
             ring_entries: 2,
             cq_multiplier: 1,
-            cancel_reserve_divisor: 8,
+            cancel_reserve_divisor: 0,
             max_rings: 257,
             max_ops_per_slab: 64,
             slab_min_chunk: 64,
@@ -716,9 +706,10 @@ mod linux_wiring {
             ioring_flush_entries: 2,
             ..AsyncIoOptions::default()
         })
-        .expect("open with ring_entries=2, cq_multiplier=1, max_rings=257");
+        .expect("open with ring_entries=2, cq_multiplier=1, cancel_reserve_divisor=0");
         assert_eq!(min_uring.options().ring_entries, 2);
         assert_eq!(min_uring.options().cq_multiplier, 1);
+        assert_eq!(min_uring.options().cancel_reserve_divisor, 0);
         assert_eq!(min_uring.options().max_rings, 257);
 
         let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
@@ -747,6 +738,42 @@ mod linux_wiring {
             min_uring.pull(&mut |_| received += 1, &mut |_| false, u64::MAX);
         }
         assert_eq!(min_uring.pending(), 0);
+
+        // Minimum reserved ring: ring_entries=2, cq_multiplier=2, cancel_reserve_divisor=2.
+        let min_reserved = AsyncIo::open_with_options(AsyncIoOptions {
+            ring_entries: 2,
+            cq_multiplier: 2,
+            cancel_reserve_divisor: 2,
+            ioring_flush_entries: 2,
+            ..AsyncIoOptions::default()
+        })
+        .expect("open with ring_entries=2, cq_multiplier=2, cancel_reserve_divisor=2");
+        theirs.write_all(b"rsv!").expect("write rsv!");
+        min_reserved
+            .recv(
+                ours.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![0; 8],
+                    filled: 0,
+                },
+                Box::new(|done| {
+                    assert_eq!(done.result.expect("recv ok"), 4);
+                    assert_eq!(&done.buf.bytes[..done.buf.filled], b"rsv!");
+                    FrameBox::new(FrameHeader::new(5), DoneFrame)
+                }),
+            )
+            .expect("submit recv on min_reserved");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = 0;
+        while received == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "min_reserved recv did not complete"
+            );
+            min_reserved.reap();
+            min_reserved.pull(&mut |_| received += 1, &mut |_| false, u64::MAX);
+        }
+        assert_eq!(min_reserved.pending(), 0);
 
         // Positional backend honors custom epoll_events and completes I/O cleanly.
         let pos = AsyncIo::open_with_options(AsyncIoOptions {

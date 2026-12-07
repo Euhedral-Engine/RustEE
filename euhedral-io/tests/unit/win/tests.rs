@@ -887,7 +887,7 @@ fn completed_simulated_async_io_refuses_sync_truncate_and_unlink() {
     let file = sim.file(b"abc");
     let options = AsyncIoOptions::default();
     let engine = Engine::new(sim, &options, MAX_PIECE).unwrap();
-    let io = crate::AsyncIo::from_engine_with(engine, &options);
+    let io = crate::AsyncIo::from_engine_with(engine, options);
     io.complete();
 
     let raw = file as crate::RawFile;

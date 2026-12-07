@@ -51,6 +51,7 @@ use euhedral_core::generics::{
     DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
+use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
 use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
 use euhedral_data_structures::sync::HotScope;
@@ -609,10 +610,12 @@ pub struct AsyncIoOptions {
     /// `u32`. Default [`DEFAULT_RING_ENTRIES`] (`256`).
     pub ring_entries: u32,
     /// Completion-queue size multiplier relative to [`ring_entries`](Self::ring_entries). Must be
-    /// in `1..=8`. Default [`DEFAULT_CQ_MULTIPLIER`] (`2`).
+    /// in `1..=8`. Linux io_uring only; ignored on other engines. Default
+    /// [`DEFAULT_CQ_MULTIPLIER`] (`2`).
     pub cq_multiplier: u32,
     /// Fraction divisor of completion-queue capacity reserved for kernel cancellations (`0`
-    /// disables the reserve; otherwise must be at least `2`). Default
+    /// disables the reserve; otherwise must be at least `2`, and `ring_entries * cq_multiplier`
+    /// must be at least `3`). Linux io_uring only; ignored on other engines. Default
     /// [`DEFAULT_CANCEL_RESERVE_DIVISOR`] (`8`).
     pub cancel_reserve_divisor: u32,
     /// Maximum number of per-thread kernel rings. Must be in `1..=u16::MAX as usize` (Windows
@@ -632,7 +635,7 @@ pub struct AsyncIoOptions {
     /// [`DEFAULT_WORK_POOL_CHUNK_SIZE`] (`1024`, or `64` under Miri).
     pub work_pool_chunk_size: usize,
     /// Maximum number of pooled frames retained for reuse (`0` disables reuse). Must be in
-    /// `0..=MAX_SIZE`. Default [`DEFAULT_FRAME_POOL_CAPACITY`] (`8192`).
+    /// `0..=MAX_FRAME_POOL_CAPACITY`. Default [`DEFAULT_FRAME_POOL_CAPACITY`] (`8192`).
     pub frame_pool_capacity: usize,
     /// Backstop duration between retries when no progress event wakes a waiting operation. Must be
     /// greater than `Duration::ZERO`. Default [`DEFAULT_RETRY_BACKSTOP`] (`20 ms`).
@@ -746,6 +749,17 @@ impl AsyncIoOptions {
                 ),
             ));
         }
+        if self.cancel_reserve_divisor != 0
+            && self.ring_entries.saturating_mul(self.cq_multiplier) < 3
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cancel_reserve_divisor is {} with ring_entries ({}) * cq_multiplier ({}) < 3: requires at least 3 completion-queue entries or cancel_reserve_divisor == 0",
+                    self.cancel_reserve_divisor, self.ring_entries, self.cq_multiplier
+                ),
+            ));
+        }
         check_range_u32(
             "max_ops_per_slab",
             self.max_ops_per_slab,
@@ -778,11 +792,11 @@ impl AsyncIoOptions {
             1,
             MAX_QUEUE_SIZE as usize,
         )?;
-        if self.frame_pool_capacity > MAX_QUEUE_SIZE as usize {
+        if self.frame_pool_capacity > MAX_FRAME_POOL_CAPACITY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "frame_pool_capacity is {}: must be in 0..={MAX_QUEUE_SIZE}",
+                    "frame_pool_capacity is {}: must be in 0..={MAX_FRAME_POOL_CAPACITY}",
                     self.frame_pool_capacity
                 ),
             ));
@@ -940,6 +954,8 @@ pub const DEFAULT_SLAB_MAX_CHUNK: u32 = 4096;
 pub const DEFAULT_WORK_POOL_CHUNK_SIZE: usize = if cfg!(miri) { 64 } else { 1024 };
 /// The default of [`AsyncIoOptions::frame_pool_capacity`].
 pub const DEFAULT_FRAME_POOL_CAPACITY: usize = 8192;
+/// The maximum allowed value of [`AsyncIoOptions::frame_pool_capacity`].
+pub const MAX_FRAME_POOL_CAPACITY: usize = MAX_POOL_CAPACITY;
 /// The default of [`AsyncIoOptions::retry_backstop`].
 pub const DEFAULT_RETRY_BACKSTOP: Duration = Duration::from_millis(20);
 /// The default of [`AsyncIoOptions::poll_pacing_base`].
@@ -1873,7 +1889,9 @@ type Platform = win::Engine;
 /// submissions, and `request` and `pull` strictly enforce `demand` and `stop` at hand-out.
 /// A worker runs the key frame as it runs any frame, so its cost is measured like any other frame's; its
 /// recycle sends the key home. At most one reap runs at a time. A reap that found nothing is followed by a window of
-/// time (16 us, doubling to 100 us: `KeyPacing`) in which a visit pushes the key again only for something new (a
+/// time (defaulting to [`DEFAULT_POLL_PACING_BASE`] doubling to [`DEFAULT_POLL_PACING_MAX`] via `KeyPacing`,
+/// configurable through [`AsyncIoOptions::poll_pacing_base`] and [`AsyncIoOptions::poll_pacing_max`], or disabled
+/// when both are `Duration::ZERO`) in which a visit pushes the key again only for something new (a
 /// submission), so that a source that only waits reads unproductive and the worker parks; a find ends the window. A continuation that
 /// panics loses its operation (counted, [`panicked`](AsyncIo::panicked)) and the panic does not unwind out of the
 /// reap.
