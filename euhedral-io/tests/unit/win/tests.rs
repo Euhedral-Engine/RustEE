@@ -2,12 +2,13 @@
 //! short transfers, the ring and its fallbacks, a full submission queue, held-back frames.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,9 +23,76 @@ use super::sys::{
 use super::{Engine, Join, JoinClaim, MAX_PIECE};
 use crate::DEFAULT_PIECE;
 use crate::{
-    AsyncIoOptions, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine as EngineTrait, Front,
+    AsyncIoOptions, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine as EngineTrait,
     IoBackend, IoBuf, IoDone, IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, Then,
+    is_lost,
 };
+
+/// Minimal hand-driven front used by simulated Windows engine unit tests.
+struct TestFront {
+    pending: AtomicUsize,
+    held: Mutex<VecDeque<FrameBox>>,
+}
+
+impl TestFront {
+    fn new() -> Self {
+        Self {
+            pending: AtomicUsize::new(0),
+            held: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    fn reap(
+        &self,
+        engine: &dyn EngineTrait,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || self.pending() == 0 {
+            return 0;
+        }
+        let mut handed = 0u64;
+        {
+            let mut held = self.held.lock().unwrap();
+            while handed < demand {
+                let Some(frame) = held.pop_front() else {
+                    break;
+                };
+                if stop(&frame) {
+                    held.push_front(frame);
+                    return handed;
+                }
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                consumer(frame);
+                handed += 1;
+            }
+            if handed >= demand || !held.is_empty() {
+                return handed;
+            }
+        }
+        let handed = Cell::new(handed);
+        engine.poll(&mut || handed.get() < demand, &mut |frame| {
+            if is_lost(&frame) {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                return true;
+            }
+            if stop(&frame) {
+                self.held.lock().unwrap().push_back(frame);
+                return false;
+            }
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            consumer(frame);
+            handed.set(handed.get() + 1);
+            true
+        });
+        handed.get()
+    }
+}
 
 /// A completion frame: carries what the operation ended with.
 struct Done {
@@ -94,7 +162,7 @@ fn full_probe() -> RingProbe {
 struct Harness {
     sim: Arc<Sim>,
     engine: Arc<Engine>,
-    front: Arc<Front>,
+    front: Arc<TestFront>,
 }
 
 impl Harness {
@@ -117,7 +185,7 @@ impl Harness {
         Self {
             sim,
             engine: Arc::new(engine),
-            front: Arc::new(Front::new(None)),
+            front: Arc::new(TestFront::new()),
         }
     }
 
@@ -881,8 +949,6 @@ fn unlink_removes_file_reports_missing_and_refuses_nul_paths() {
 #[cfg(windows)]
 #[test]
 fn completed_simulated_async_io_refuses_sync_truncate_and_unlink() {
-    use euhedral_core::generics::LatticeSource;
-
     let sim = Arc::new(Sim::new());
     let file = sim.file(b"abc");
     let options = AsyncIoOptions::default();
@@ -1917,7 +1983,7 @@ fn an_inbox_of_packets_for_returning_calls_does_not_stall_the_other_completions(
     // While A's call returns: a poll sees A's packet (and sets it aside), B completes, and a
     // second poll must still end B.
     h.sim.on_read(Arc::new(move || {
-        let count = |front: &Front| {
+        let count = |front: &TestFront| {
             let mut got = 0;
             front.reap(&*engine, &mut |_| got += 1, &mut |_| false, u64::MAX);
             got

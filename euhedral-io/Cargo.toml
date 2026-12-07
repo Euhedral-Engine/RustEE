@@ -20,8 +20,9 @@ euhedral-core = { path = "../euhedral-core" }
 euhedral-data-structures = { path = "../euhedral-data-structures" }
 # `Clock` and graph scheduling primitives.
 euhedral-graph = { path = "../euhedral-graph", default-features = false }
-# Per-source key-frame routing hashes.
-euhedral-hashing = { path = "../euhedral-hashing" }
+
+[dev-dependencies]
+euhedral-graph = { path = "../euhedral-graph", default-features = false, features = ["testing"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2.174"

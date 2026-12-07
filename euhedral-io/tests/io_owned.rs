@@ -930,77 +930,55 @@ fn write_from_error_returns_memory_intact() {
     }
 }
 
-/// The key frames a source pushes for `PUSHES` reads, each read followed by one request, a run of what the request
-/// pushed and a drain of the read.
-fn key_frames_pushed_by_requests<const PUSHES: usize>(
+/// Submits `ROUNDS` `read_into` ops on `io` and collects the frame id hashes delivered directly
+/// through `request(1)` without any intermediate reap key frame.
+fn direct_frames_pushed_by_requests<const ROUNDS: usize>(
     io: &Arc<AsyncIo>,
     file: &OwnedFile,
-) -> Vec<(u64, u64, bool)> {
+    tag: u64,
+) -> Vec<u64> {
     let keep = Arc::new(Keep::default());
     io.clone().add_downstream(keep.clone());
-    let mut pushed = Vec::with_capacity(PUSHES);
-    for _ in 0..PUSHES {
-        // A new submission is something new for the key to look at, and nothing reaps it before the key does.
+    let mut pushed = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
         io.read_into(
             raw(file),
             0,
             vec![SENTINEL; 16],
-            Box::new(|_| Ended::frame(2)),
+            Box::new(move |_| Ended::frame(tag)),
         )
         .unwrap();
-        io.request(1);
-        let frames = keep.run_noting();
-        assert_eq!(frames.len(), 1, "a request pushes the key and nothing else");
-        pushed.extend(frames);
-        drain(io);
-        // The read's own frame went to the receiver: run it, so the next request pushes the key alone.
-        keep.run_noting();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pushed.len() < ROUNDS {
+            assert!(Instant::now() < deadline, "read_into did not complete");
+            io.request(1);
+            let frames = keep.run_noting();
+            if !frames.is_empty() {
+                assert_eq!(frames.len(), 1, "request(1) emits the user frame directly");
+                pushed.push(frames[0].0);
+                break;
+            }
+        }
+        assert_eq!(io.pending(), 0);
     }
     pushed
 }
 
-fn two_sources_spread_their_key_frames_on(open: fn() -> Arc<AsyncIo>) {
-    const PUSHES: usize = 8;
+fn two_sources_emit_user_frames_directly_on(open: fn() -> Arc<AsyncIo>) {
+    const ROUNDS: usize = 8;
     let (a, b) = (open(), open());
     let (_scratch_a, file_a) = open_file(&a, "spread-a", &content(64));
     let (_scratch_b, file_b) = open_file(&b, "spread-b", &content(64));
-    let from_a = key_frames_pushed_by_requests::<PUSHES>(&a, &file_a);
-    let from_b = key_frames_pushed_by_requests::<PUSHES>(&b, &file_b);
+    let from_a = direct_frames_pushed_by_requests::<ROUNDS>(&a, &file_a, 101);
+    let from_b = direct_frames_pushed_by_requests::<ROUNDS>(&b, &file_b, 202);
 
-    assert_ne!(
-        from_a[0].0, from_b[0].0,
-        "distinct sources must not share a key frame id hash"
-    );
-    for (source, pushed) in [("A", &from_a), ("B", &from_b)] {
-        assert!(
-            pushed.iter().all(|(id, ..)| *id == pushed[0].0),
-            "source {source} pushes one key frame"
-        );
-        assert!(
-            pushed.iter().all(|(_, _, ordered)| !ordered),
-            "source {source}'s key frame is unordered"
-        );
-        for k in 1..PUSHES {
-            assert_ne!(
-                pushed[k - 1].1,
-                pushed[k].1,
-                "source {source} must advance its routing hash"
-            );
-        }
-    }
-    for k in 0..PUSHES {
-        assert_ne!(from_a[k].1, from_b[k].1, "two sources collided on push {k}");
-    }
-    let first_xor = from_a[0].1 ^ from_b[0].1;
-    assert!(
-        (1..PUSHES).any(|k| (from_a[k].1 ^ from_b[k].1) != first_xor),
-        "routing hashes across sources must not differ only by a constant XOR"
-    );
+    assert_eq!(from_a, vec![101; ROUNDS]);
+    assert_eq!(from_b, vec![202; ROUNDS]);
 }
 
 #[test]
-fn two_sources_spread_their_key_frames_across_workers() {
+fn two_sources_emit_user_frames_directly() {
     for open in common::engines() {
-        two_sources_spread_their_key_frames_on(open);
+        two_sources_emit_user_frames_directly_on(open);
     }
 }

@@ -55,6 +55,7 @@ rust_library(
             "tests/unit/lib.rs",
             "tests/unit/linux.rs",
             "tests/unit/positional.rs",
+            "tests/unit/stages.rs",
             "tests/unit/udp.rs",
             "tests/unit/uring.rs",
             "tests/unit/uring/backlog.rs",
@@ -79,7 +80,6 @@ rust_library(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph",
-        "//euhedral-hashing:euhedral_hashing",
         "@crates//:bytes",
     ] + select({
         "@platforms//os:linux": [
@@ -108,6 +108,7 @@ rust_library(
             "tests/unit/lib.rs",
             "tests/unit/linux.rs",
             "tests/unit/positional.rs",
+            "tests/unit/stages.rs",
             "tests/unit/udp.rs",
             "tests/unit/uring.rs",
             "tests/unit/uring/backlog.rs",
@@ -132,7 +133,6 @@ rust_library(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         "@crates//:bytes",
     ] + select({
         "@platforms//os:linux": [
@@ -199,7 +199,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({
@@ -245,7 +244,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({
@@ -291,7 +289,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({
@@ -337,7 +334,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({
@@ -383,7 +379,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({
@@ -429,7 +424,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({
@@ -475,7 +469,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({
@@ -494,6 +487,51 @@ rust_test(
     srcs = glob(
         [
             "tests/socket_limits.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "stage_graph_io_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "async-io",
+        "default",
+    ],
+    crate_name = "stage_graph_io",
+    crate_root = "tests/stage_graph_io.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        ":euhedral_io_testing",
+        "@crates//:bytes",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring",
+            "@crates//:libc",
+        ],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/stage_graph_io.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -521,7 +559,6 @@ rust_test(
         "//euhedral-core:euhedral_core",
         "//euhedral-data-structures:euhedral_data_structures",
         "//euhedral-graph:euhedral_graph_testing",
-        "//euhedral-hashing:euhedral_hashing",
         ":euhedral_io_testing",
         "@crates//:bytes",
     ] + select({

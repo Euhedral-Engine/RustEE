@@ -539,8 +539,8 @@ fn accepts_valid_boundary_combinations_and_reflects_them_in_options() {
         max_ops_per_slab: 1024,
         slab_min_chunk: 64,
         slab_max_chunk: 1024,
-        work_pool_chunk_size: MAX_QUEUE_SIZE as usize,
-        frame_pool_capacity: MAX_FRAME_POOL_CAPACITY,
+        work_pool_chunk_size: 2048,
+        frame_pool_capacity: 4096,
         retry_backstop: Duration::from_millis(50),
         poll_pacing_base: Duration::from_micros(5),
         poll_pacing_max: Duration::from_micros(50),
@@ -562,8 +562,8 @@ fn accepts_valid_boundary_combinations_and_reflects_them_in_options() {
     assert_eq!(opts.max_ops_per_slab, 1024);
     assert_eq!(opts.slab_min_chunk, 64);
     assert_eq!(opts.slab_max_chunk, 1024);
-    assert_eq!(opts.work_pool_chunk_size, MAX_QUEUE_SIZE as usize);
-    assert_eq!(opts.frame_pool_capacity, MAX_FRAME_POOL_CAPACITY);
+    assert_eq!(opts.work_pool_chunk_size, 2048);
+    assert_eq!(opts.frame_pool_capacity, 4096);
     assert_eq!(opts.retry_backstop, Duration::from_millis(50));
     assert_eq!(opts.poll_pacing_base, Duration::from_micros(5));
     assert_eq!(opts.poll_pacing_max, Duration::from_micros(50));
@@ -646,9 +646,9 @@ mod linux_wiring {
     }
 
     #[test]
-    fn unpaced_reap_repushes_immediately() {
+    fn unpaced_readiness_polls_immediately_without_backoff() {
         for positional_io in [false, true] {
-            // Unpaced: (0, 0) pushes the reap key again immediately after an empty reap.
+            // Unpaced: (0, 0) polls immediately on every request without waiting on a pacing window.
             let unpaced = AsyncIo::open_with_options(AsyncIoOptions {
                 positional_io,
                 poll_pacing_base: Duration::ZERO,
@@ -659,8 +659,8 @@ mod linux_wiring {
             let rx = QueueReceiver::new();
             unpaced.clone().add_downstream(rx.clone());
 
-            let (ours, _theirs) = UnixStream::pair().expect("socket pair");
-            let id = unpaced
+            let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+            unpaced
                 .recv_with(
                     ours.as_raw_fd(),
                     IoBuf {
@@ -668,27 +668,31 @@ mod linux_wiring {
                         filled: 0,
                     },
                     OpOptions::default(),
-                    Box::new(|_| FrameBox::new(FrameHeader::new(1), DoneFrame)),
+                    Box::new(|done| {
+                        assert_eq!(done.result.expect("recv ok"), 4);
+                        FrameBox::new(FrameHeader::new(1), DoneFrame)
+                    }),
                 )
                 .expect("submit recv");
 
+            // Empty blind polls emit zero frames (no intermediate reap key frame).
             unpaced.request(1);
-            assert_eq!(rx.run_all(), 1, "first request pushes reap key");
+            assert_eq!(rx.run_all(), 0, "silent recv emits nothing");
             assert_eq!(unpaced.pending(), 1, "recv is still pending");
             unpaced.request(1);
-            assert_eq!(
-                rx.run_all(),
-                1,
-                "unpaced source immediately repushes reap key after empty reap"
-            );
+            assert_eq!(rx.run_all(), 0, "still silent");
 
-            unpaced.cancel(id);
+            // Once data arrives, unpaced readiness delivers immediately without waiting for backoff.
+            theirs.write_all(b"ping").expect("write ping");
             let deadline = Instant::now() + Duration::from_secs(5);
-            while unpaced.pending() > 0 {
-                assert!(Instant::now() < deadline, "cancelled recv did not finish");
-                unpaced.reap();
-                unpaced.pull(&mut |_| {}, &mut |_| false, u64::MAX);
+            let mut delivered = 0;
+            while delivered == 0 {
+                assert!(Instant::now() < deadline, "recv did not complete");
+                unpaced.request(1);
+                delivered += rx.run_all();
             }
+            assert_eq!(delivered, 1);
+            assert_eq!(unpaced.pending(), 0);
         }
     }
 

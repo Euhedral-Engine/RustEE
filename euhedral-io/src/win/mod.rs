@@ -63,8 +63,8 @@ use self::sys::{
 };
 use super::udp::{UDP_CMSG_BYTES, UDP_CMSG_WORDS};
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, INLINE_IO_SLICES,
-    IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, TlsRecordType,
+    AsyncIoOptions, Buf, Cancelled, DirEntry, Engine as EngineTrait, INLINE_IO_SLICES, IoBackend,
+    LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, TlsRecordType,
     UdpCapabilities, UdpGsoRejected, UdpSendMeta, UdpSocketOptions, VectoredCursor, check_path,
     conclude as conclude_io, conclude_dir_list, conclude_tls_recv, conclude_udp_recv, invalid,
     path_has_nul,
@@ -75,7 +75,7 @@ mod handles;
 #[path = "../../tests/unit/win/live.rs"]
 mod live;
 #[cfg(windows)]
-mod real;
+pub(super) mod real;
 #[cfg(test)]
 #[path = "../../tests/unit/win/sim.rs"]
 mod sim;
@@ -2733,23 +2733,5 @@ impl EngineTrait for Engine {
         } else {
             IoBackend::Iocp
         }
-    }
-}
-
-impl AsyncIo {
-    /// Asynchronous I/O on this machine: IoRing for file reads and writes where the OS has a
-    /// kernel ring, and completion ports for the rest.
-    #[cfg(windows)]
-    pub fn open() -> io::Result<Arc<Self>> {
-        Self::open_with_options(AsyncIoOptions::default())
-    }
-
-    /// As [`open`](Self::open), with options.
-    #[cfg(windows)]
-    pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
-        options.check()?;
-        let sys: Arc<dyn Sys> = Arc::new(real::RealSys::new());
-        let engine = Engine::new(sys, &options, MAX_PIECE)?;
-        Ok(Self::from_engine_with(engine, options))
     }
 }

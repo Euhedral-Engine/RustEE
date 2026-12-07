@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::io;
@@ -7,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
 use std::path::Path;
 #[cfg(windows)]
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,11 +14,17 @@ use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, T
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
+use euhedral_graph::Timeline;
 
+use super::stages::{DirectSubmitResult, IoStageEngine};
+use super::transport::{
+    BlockingStepResult, CompletionTarget, DirectCompletion, DirectKind, IoTimeline, PollEmit,
+    PrimitiveOp, StepOutcome, SubmitPrimitiveError, Transport,
+};
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, Engine, Front, IoBackend, IoBuf, IoDone,
-    IoDoneOwned, IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock, ReadOptions,
-    Refused, Region, Request, SubmitRefused, Then,
+    AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, IoBackend, IoBuf, IoDone, IoDoneOwned,
+    IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock, ReadOptions, Refused, Region,
+    Then,
 };
 
 #[derive(Default)]
@@ -146,113 +151,89 @@ impl Frame for TrackedFrame {
     }
 }
 
-#[derive(Default)]
-struct FakeEngine {
-    completed: Mutex<VecDeque<FrameBox>>,
-    room_checks: AtomicUsize,
+struct CompletedFakeTransport {
+    timeline: Arc<IoTimeline>,
+    completed: Mutex<VecDeque<(Buf, DirectCompletion)>>,
 }
 
-impl FakeEngine {
+impl Default for CompletedFakeTransport {
+    fn default() -> Self {
+        Self {
+            timeline: Arc::new(IoTimeline::new("fake")),
+            completed: Mutex::new(VecDeque::new()),
+        }
+    }
+}
+
+impl CompletedFakeTransport {
     fn remaining(&self) -> usize {
         self.completed.lock().unwrap().len()
     }
-
-    fn room_checks(&self) -> usize {
-        self.room_checks.load(Ordering::Relaxed)
-    }
 }
 
-impl Engine for FakeEngine {
-    fn submit(
+impl Transport for CompletedFakeTransport {
+    fn backend(&self) -> IoBackend {
+        IoBackend::IoUring
+    }
+
+    fn timelines(&self) -> Vec<Arc<dyn Timeline>> {
+        vec![self.timeline.clone()]
+    }
+
+    fn try_submit_primitive<'a>(
         &self,
-        _request: Request,
+        _op: PrimitiveOp,
         buf: Buf,
-        then: Then,
         _limit: Option<Duration>,
-        _taken: &Cell<bool>,
-    ) -> Result<OpId, SubmitRefused> {
-        Err(SubmitRefused {
-            error: io::Error::other("fake engine refused submission"),
-            buf,
-            then,
-        })
+        target: CompletionTarget<'a>,
+    ) -> Result<OpId, SubmitPrimitiveError<'a>> {
+        let CompletionTarget::Direct(direct) = target else {
+            unreachable!("unit test transport only submits Direct ops");
+        };
+        self.completed.lock().unwrap().push_back((buf, direct));
+        Ok(OpId::new(1, 0, 1))
     }
 
     fn cancel(&self, _id: OpId) {}
 
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool) {
-        let mut completed = self.completed.lock().unwrap();
-        while {
-            self.room_checks.fetch_add(1, Ordering::Relaxed);
-            room()
-        } {
-            let Some(frame) = completed.pop_front() else {
+    fn poll_partition(&self, _partition: usize, limit: u64, sink: &mut dyn PollEmit) -> usize {
+        let mut reaped = 0usize;
+        let mut queue = self.completed.lock().unwrap();
+        while (reaped as u64) < limit {
+            let Some((buf, direct)) = queue.pop_front() else {
                 break;
             };
-            if !offer(frame) {
-                break;
-            }
+            reaped += 1;
+            direct.finish(buf, Ok(StepOutcome::Unit), sink);
         }
+        reaped
     }
 
-    fn backend(&self) -> IoBackend {
-        IoBackend::IoUring
-    }
-}
-
-struct FakeSource {
-    front: Front,
-}
-
-impl FakeSource {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            front: Front::new(None),
-        })
-    }
-
-    fn with_dead_letters(handle: DeadLetterHandle) -> Arc<Self> {
-        Arc::new(Self {
-            front: Front::new(Some(handle)),
-        })
-    }
-
-    fn enqueue_completed(&self, engine: &FakeEngine, frame: FrameBox) {
-        self.front.pending.fetch_add(1, Ordering::AcqRel);
-        engine.completed.lock().unwrap().push_back(frame);
-    }
-}
-
-impl LatticeSource for FakeSource {
-    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        self.front.downstream.attach(self.clone(), downstream);
-    }
-
-    fn pull(
+    fn execute_blocking_step(
         &self,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        self.front.pull(consumer, stop, demand)
+        _op: &PrimitiveOp,
+        _buf: Option<&mut Buf>,
+    ) -> BlockingStepResult {
+        BlockingStepResult::Done(StepOutcome::Unit)
     }
+}
 
-    fn request(&self, demand: u64) {
-        if demand == 0 || self.front.is_complete() || self.front.downstream.receiver().is_none() {
-            return;
-        }
-        self.front.add_demand(demand);
-        self.front.request_pending.store(true, Ordering::SeqCst);
-        self.front.serve_requests();
-    }
-
-    fn complete(&self) {
-        self.front.downstream.complete();
-    }
-
-    fn is_complete(&self) -> bool {
-        self.front.is_complete()
-    }
+fn new_stage_engine(
+    dead_letters: Option<DeadLetterHandle>,
+) -> (
+    Arc<CompletedFakeTransport>,
+    Arc<IoStageEngine<CompletedFakeTransport>>,
+) {
+    let transport = Arc::new(CompletedFakeTransport::default());
+    let options = AsyncIoOptions {
+        dead_letters,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &options).expect("build stage engine");
+    (transport, engine)
 }
 
 #[derive(Default)]
@@ -321,26 +302,47 @@ fn recording_queue() -> (Arc<QueueIngestSink>, DeadLetterHandle, Seen) {
     (queue, handle, seen)
 }
 
-fn enqueue_and_reap(source: &FakeSource, engine: &FakeEngine, frames: Vec<FrameBox>) {
-    let count = frames.len();
+/// Enqueues `frames` as completed `BlockingOp` quanta and runs their stages through the unattached
+/// source so every frame sits in `IoStageEngine`'s completed queue ready for `pull` or `request`.
+fn enqueue_completed_frames(engine: &IoStageEngine<CompletedFakeTransport>, frames: Vec<FrameBox>) {
     for frame in frames {
-        source.enqueue_completed(engine, frame);
+        let quantum = super::stages::IoQuantum::blocking(
+            super::stages::BlockingOpKind::Single {
+                op: PrimitiveOp::SyncFile {
+                    file: 0,
+                    data_only: true,
+                },
+                fills: false,
+            },
+            None,
+            Then::Unit(Box::new(move |_| frame)),
+        );
+        engine.start_quantum(quantum, None).expect("start quantum");
     }
-    assert_eq!(source.front.reap_ready(engine), count);
+    let source = engine.source().expect("unattached source");
+    while engine.live() > 0 {
+        let mut step_frames = Vec::new();
+        source.pull(&mut |f| step_frames.push(f), &mut |_| false, u64::MAX);
+        assert!(
+            !step_frames.is_empty(),
+            "live quanta must produce step frames"
+        );
+        for frame in step_frames {
+            DefaultExecutor::new().run(frame);
+        }
+    }
 }
 
 #[test]
-fn dropping_front_without_a_queue_drops_held_and_ready_frames_plainly_in_hand_out_order() {
+fn dropping_engine_without_a_queue_drops_queued_frames_plainly_in_hand_out_order() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
-    let source = FakeSource::new();
+    let (_transport, engine) = new_stage_engine(None);
     let frames = [1, 2, 3, 4].map(|id| TrackedFrame::boxed(id, &record));
-    enqueue_and_reap(&source, &engine, frames.into());
+    enqueue_completed_frames(&engine, frames.into());
 
-    // Pull frame 1 and stop on frame 2: frame 2 moves into `out.held`, while 3 and 4 stay in
-    // `out.ready`.
+    // Pull frame 1 and stop on frame 2: `drain_while` leaves 2, 3, and 4 queued in order.
     let mut handed = Vec::new();
-    let pulled = source.pull(
+    let pulled = engine.pull(
         &mut |frame| handed.push(frame),
         &mut |frame| frame.header().id_hash() == 2,
         8,
@@ -349,26 +351,25 @@ fn dropping_front_without_a_queue_drops_held_and_ready_frames_plainly_in_hand_ou
     assert_eq!(handed[0].header().id_hash(), 1);
     assert!(record.dropped().is_empty());
 
-    drop(source);
+    drop(engine);
 
     assert_eq!(
         record.dropped(),
         vec![2, 3, 4],
-        "Front::drop must drop held then ready frames in hand-out order"
+        "dropping engine must drop queued frames in hand-out order"
     );
     record.assert_no_lifecycle_call();
 }
 
 #[test]
-fn dropping_front_sends_alive_ready_frames_to_the_queue_when_none_are_held() {
+fn dropping_engine_sends_alive_ready_frames_to_the_queue() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
     let (queue, handle, seen) = recording_queue();
-    let source = FakeSource::with_dead_letters(handle);
+    let (_transport, engine) = new_stage_engine(Some(handle));
     let frames = [10, 20, 30].map(|id| TrackedFrame::boxed(id, &record));
-    enqueue_and_reap(&source, &engine, frames.into());
+    enqueue_completed_frames(&engine, frames.into());
 
-    drop(source);
+    drop(engine);
 
     assert!(record.dropped().is_empty(), "the frames wait for a worker");
     queue.delegate().request(u64::MAX);
@@ -382,14 +383,13 @@ fn dropping_front_sends_alive_ready_frames_to_the_queue_when_none_are_held() {
 }
 
 #[test]
-fn dropping_front_sends_an_alive_held_frame_to_the_queue_when_ready_is_empty() {
+fn dropping_engine_sends_a_stopped_front_frame_to_the_queue() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
     let (queue, handle, seen) = recording_queue();
-    let source = FakeSource::with_dead_letters(handle);
-    enqueue_and_reap(&source, &engine, vec![TrackedFrame::boxed(42, &record)]);
+    let (_transport, engine) = new_stage_engine(Some(handle));
+    enqueue_completed_frames(&engine, vec![TrackedFrame::boxed(42, &record)]);
 
-    let pulled = source.pull(
+    let pulled = engine.pull(
         &mut |_| panic!("stop matched the only frame"),
         &mut |_| true,
         8,
@@ -397,7 +397,7 @@ fn dropping_front_sends_an_alive_held_frame_to_the_queue_when_ready_is_empty() {
     assert_eq!(pulled, 0);
     assert!(seen.lock().unwrap().is_empty());
 
-    drop(source);
+    drop(engine);
 
     queue.delegate().request(u64::MAX);
     assert_eq!(
@@ -408,17 +408,16 @@ fn dropping_front_sends_an_alive_held_frame_to_the_queue_when_ready_is_empty() {
 }
 
 #[test]
-fn dropping_front_sends_held_then_ready_alive_frames_once_each_in_hand_out_order() {
+fn dropping_engine_sends_all_stopped_and_ready_alive_frames_once_each_in_order() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
     let (queue, handle, seen) = recording_queue();
-    let source = FakeSource::with_dead_letters(handle);
+    let (_transport, engine) = new_stage_engine(Some(handle));
     let frames = [1, 2, 3, 4].map(|id| TrackedFrame::boxed(id, &record));
-    enqueue_and_reap(&source, &engine, frames.into());
-    let pulled = source.pull(&mut |_| {}, &mut |frame| frame.header().id_hash() == 1, 8);
+    enqueue_completed_frames(&engine, frames.into());
+    let pulled = engine.pull(&mut |_| {}, &mut |frame| frame.header().id_hash() == 1, 8);
     assert_eq!(pulled, 0);
 
-    drop(source);
+    drop(engine);
     queue.delegate().request(u64::MAX);
     queue.delegate().request(u64::MAX);
 
@@ -431,18 +430,17 @@ fn dropping_front_sends_held_then_ready_alive_frames_once_each_in_hand_out_order
 }
 
 #[test]
-fn dropping_front_drops_a_killed_frame_plainly_without_reaching_the_queue() {
+fn dropping_engine_drops_a_killed_frame_plainly_without_reaching_the_queue() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
     let (queue, handle, seen) = recording_queue();
-    let source = FakeSource::with_dead_letters(handle);
+    let (_transport, engine) = new_stage_engine(Some(handle));
     let frames = vec![
         TrackedFrame::killed(1, &record),
         TrackedFrame::boxed(2, &record),
     ];
-    enqueue_and_reap(&source, &engine, frames);
+    enqueue_completed_frames(&engine, frames);
 
-    drop(source);
+    drop(engine);
 
     assert_eq!(record.dropped(), vec![1], "the dead frame drops at once");
     queue.delegate().request(u64::MAX);
@@ -454,15 +452,14 @@ fn dropping_front_drops_a_killed_frame_plainly_without_reaching_the_queue() {
 }
 
 #[test]
-fn dropping_front_drops_alive_frames_plainly_once_the_queue_is_complete() {
+fn dropping_engine_drops_alive_frames_plainly_once_the_queue_is_complete() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
     let (queue, handle, seen) = recording_queue();
-    let source = FakeSource::with_dead_letters(handle);
-    enqueue_and_reap(&source, &engine, vec![TrackedFrame::boxed(5, &record)]);
+    let (_transport, engine) = new_stage_engine(Some(handle));
+    enqueue_completed_frames(&engine, vec![TrackedFrame::boxed(5, &record)]);
     queue.complete();
 
-    drop(source);
+    drop(engine);
 
     assert_eq!(record.dropped(), vec![5]);
     assert!(seen.lock().unwrap().is_empty());
@@ -470,90 +467,78 @@ fn dropping_front_drops_alive_frames_plainly_once_the_queue_is_complete() {
 }
 
 #[test]
-fn reap_ready_drains_engine_regardless_of_demand_while_hand_out_caps_delivery() {
+fn readiness_emits_direct_completions_within_demand_and_pull_does_not_poll_transport() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
-    let source = FakeSource::new();
+    let (transport, engine) = new_stage_engine(None);
+    let source = engine.source().expect("unattached source");
     let downstream = Arc::new(CollectReceiver::default());
     source.clone().add_downstream(downstream.clone());
 
-    for id in [1, 2, 3, 4, 5] {
-        source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
+    for id in [1_u64, 2, 3, 4, 5] {
+        let frame = TrackedFrame::boxed(id, &record);
+        let res = engine
+            .submit_direct(
+                PrimitiveOp::SyncFile {
+                    file: 0,
+                    data_only: true,
+                },
+                IoBuf::default().into(),
+                DirectKind::Single,
+                Then::Unit(Box::new(move |_| frame)),
+                None,
+                None,
+            )
+            .expect("submit direct");
+        assert!(matches!(res, DirectSubmitResult::Direct(_)));
     }
+    assert_eq!(engine.pending(), 5);
+    assert_eq!(transport.remaining(), 5);
 
-    // With zero banked demand, reaping still drains every completed operation from the engine
-    // into `ready`, and pushes nothing downstream.
-    assert_eq!(source.front.reap_ready(&engine), 5);
-    assert_eq!(engine.remaining(), 0);
-    assert!(engine.room_checks() >= 5);
-    assert!(downstream.ids().is_empty());
-    assert_eq!(source.front.pending(), 5);
-
-    // Requesting 2 pushes only 2 frames downstream, leaving 3, 4, and 5 queued.
-    source.request(2);
-    assert_eq!(downstream.ids(), vec![1, 2]);
-    assert_eq!(source.front.pending(), 3);
-
-    // A pull that stops on frame 3 holds frame 3 in `out.held` without banking demand.
+    // `pull()` never polls the transport.
     assert_eq!(
-        source.pull(
-            &mut |_| panic!("stop matched frame 3"),
-            &mut |frame| frame.header().id_hash() == 3,
-            4,
+        engine.pull(
+            &mut |_| panic!("pull must not poll transport"),
+            &mut |_| false,
+            8
         ),
         0
     );
+    assert_eq!(transport.remaining(), 5);
 
-    // More completions arriving while banked demand is 0 and frames wait in `held` and `ready`
-    // are still drained from the engine on the next reap.
-    for id in [6, 7] {
-        source.enqueue_completed(&engine, TrackedFrame::boxed(id, &record));
-    }
-    assert_eq!(source.front.reap_ready(&engine), 2);
-    assert_eq!(engine.remaining(), 0);
-    assert_eq!(source.front.pending(), 5);
+    // `request(2)` polls at most 2 and emits them straight to downstream in one hop.
+    source.request(2);
+    assert_eq!(downstream.ids(), vec![1, 2]);
+    assert_eq!(engine.pending(), 3);
+    assert_eq!(transport.remaining(), 3);
 
-    // Pulling with demand 2 delivers `held` first (3), then `ready` (4), never exceeding demand.
-    let mut pulled_ids = Vec::new();
-    let pulled = source.pull(
-        &mut |frame| pulled_ids.push(frame.header().id_hash()),
-        &mut |_| false,
-        2,
-    );
-    assert_eq!(pulled, 2);
-    assert_eq!(pulled_ids, vec![3, 4]);
-    assert_eq!(source.front.pending(), 3);
-
-    // The pulled frames (3, 4) were dropped by the consumer; dropping the source drops the
-    // remaining reaped frames (5, 6, 7) plainly after them.
-    assert_eq!(record.dropped(), vec![3, 4]);
-    drop(source);
-    assert_eq!(record.dropped(), vec![3, 4, 5, 6, 7]);
+    // `request(3)` drains the remaining 3 directly.
+    source.request(3);
+    assert_eq!(downstream.ids(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(engine.pending(), 0);
+    assert_eq!(transport.remaining(), 0);
     record.assert_no_lifecycle_call();
 }
 
 #[test]
-fn dropping_front_contains_frame_drop_panics_across_held_and_ready() {
+fn dropping_engine_contains_frame_drop_panics_across_queued_frames() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
-    let source = FakeSource::new();
+    let (_transport, engine) = new_stage_engine(None);
     let frames = vec![
         TrackedFrame::panicking_on_drop(1, &record),
         TrackedFrame::boxed(2, &record),
         TrackedFrame::panicking_payload_on_drop(3, &record),
         TrackedFrame::boxed(4, &record),
     ];
-    enqueue_and_reap(&source, &engine, frames);
+    enqueue_completed_frames(&engine, frames);
 
-    // Hold frame 1 in `out.held` while frames 2, 3, and 4 wait in `out.ready`.
-    let pulled = source.pull(
+    let pulled = engine.pull(
         &mut |_| panic!("stop matched frame 1"),
         &mut |frame| frame.header().id_hash() == 1,
         8,
     );
     assert_eq!(pulled, 0);
 
-    drop(source);
+    drop(engine);
 
     assert_eq!(
         record.dropped(),
@@ -564,19 +549,18 @@ fn dropping_front_contains_frame_drop_panics_across_held_and_ready() {
 }
 
 #[test]
-fn dropping_front_during_unwind_contains_frame_drop_panics_without_aborting() {
+fn dropping_engine_during_unwind_contains_frame_drop_panics_without_aborting() {
     let record = Arc::new(Record::default());
-    let engine = FakeEngine::default();
-    let source = FakeSource::new();
+    let (_transport, engine) = new_stage_engine(None);
     let frames = vec![
         TrackedFrame::panicking_on_drop(10, &record),
         TrackedFrame::boxed(20, &record),
         TrackedFrame::panicking_payload_on_drop(30, &record),
         TrackedFrame::boxed(40, &record),
     ];
-    enqueue_and_reap(&source, &engine, frames);
+    enqueue_completed_frames(&engine, frames);
 
-    let pulled = source.pull(
+    let pulled = engine.pull(
         &mut |_| panic!("stop matched frame 10"),
         &mut |frame| frame.header().id_hash() == 10,
         8,
@@ -584,15 +568,15 @@ fn dropping_front_during_unwind_contains_frame_drop_panics_without_aborting() {
     assert_eq!(pulled, 0);
 
     let outer = catch_unwind(AssertUnwindSafe(move || {
-        let _guard = source;
+        let _guard = engine;
         panic!("outer unwind");
     }));
-    let err = outer.expect_err("outer panic should unwind past Front::drop");
+    let err = outer.expect_err("outer panic should unwind past engine drop");
     assert_eq!(err.downcast_ref::<&str>().copied(), Some("outer unwind"));
     assert_eq!(
         record.dropped(),
         vec![10, 20, 30, 40],
-        "dropping Front during unwind must drop every held and ready frame in order"
+        "dropping engine during unwind must drop every queued frame in order"
     );
     record.assert_no_lifecycle_call();
 }
@@ -889,24 +873,47 @@ fn refused_error_conversions_and_formatting_preserve_error() {
 
 #[test]
 fn fake_engine_refusal_hands_back_continuation_and_buffer_without_dropping() {
-    let engine = FakeEngine::default();
-    let taken = Cell::new(false);
+    struct RefusingEngine;
+    impl super::Engine for RefusingEngine {
+        fn submit(
+            &self,
+            _request: super::Request,
+            buf: Buf,
+            then: Then,
+            _limit: Option<Duration>,
+            _taken: &std::cell::Cell<bool>,
+        ) -> Result<OpId, super::SubmitRefused> {
+            Err(super::SubmitRefused {
+                error: io::Error::other("fake engine refused submission"),
+                buf,
+                then,
+            })
+        }
+        fn cancel(&self, _id: OpId) {}
+        fn poll(&self, _room: &mut dyn FnMut() -> bool, _offer: &mut dyn FnMut(FrameBox) -> bool) {}
+        fn backend(&self) -> IoBackend {
+            IoBackend::IoUring
+        }
+    }
+
+    let engine = RefusingEngine;
+    let taken = std::cell::Cell::new(false);
 
     // `Then::Io` + `IoBuf`.
     let (then, dropped) = tracked_io_then(11);
-    let refused = engine
-        .submit(
-            Request::Recv { sock: 0 },
-            IoBuf {
-                bytes: vec![9, 8, 7],
-                filled: 0,
-            }
-            .into(),
-            Then::Io(then),
-            None,
-            &taken,
-        )
-        .unwrap_err();
+    let refused = super::Engine::submit(
+        &engine,
+        super::Request::Recv { sock: 0 },
+        IoBuf {
+            bytes: vec![9, 8, 7],
+            filled: 0,
+        }
+        .into(),
+        Then::Io(then),
+        None,
+        &taken,
+    )
+    .unwrap_err();
     assert!(!taken.get());
     assert!(!dropped.load(Ordering::Acquire));
     let refused = super::refused_io(refused);
@@ -924,19 +931,19 @@ fn fake_engine_refusal_hands_back_continuation_and_buffer_without_dropping() {
     let (mut mem, mem_dropped) = OwnedMemory::new(55, vec![4, 5, 6]);
     let region = Region::of(&mut mem);
     let (then, then_dropped) = tracked_owned_then(12);
-    let refused = engine
-        .submit(
-            Request::Read {
-                file: 0,
-                offset: 0,
-                piece: 64,
-            },
-            Buf::Region(region),
-            Then::owned(mem, then),
-            None,
-            &taken,
-        )
-        .unwrap_err();
+    let refused = super::Engine::submit(
+        &engine,
+        super::Request::Read {
+            file: 0,
+            offset: 0,
+            piece: 64,
+        },
+        Buf::Region(region),
+        Then::owned(mem, then),
+        None,
+        &taken,
+    )
+    .unwrap_err();
     assert!(!taken.get());
     assert!(!mem_dropped.load(Ordering::Acquire));
     assert!(!then_dropped.load(Ordering::Acquire));
@@ -973,7 +980,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(refused.error.kind(), io::ErrorKind::Other);
         assert!(refused.error.to_string().contains("complete"));
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         let frame = downcast_recovered((refused.then)(IoDone {
             buf: refused.buf,
             result: Err(refused.error),
@@ -997,7 +1004,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.buf.bytes, vec![5; 8]);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         drop(refused);
         assert!(dropped.load(Ordering::Acquire));
 
@@ -1010,7 +1017,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(refused.buf.tag, 201);
         assert_eq!(refused.buf.bytes, vec![7; 16]);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         drop(refused);
         assert!(mem_dropped.load(Ordering::Acquire));
         assert!(then_dropped.load(Ordering::Acquire));
@@ -1042,7 +1049,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(refused.buf.tag, 202);
         assert_eq!(refused.buf.bytes, vec![9; 16]);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         drop(refused);
         assert!(mem_dropped.load(Ordering::Acquire));
         assert!(then_dropped.load(Ordering::Acquire));
@@ -1218,7 +1225,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(frame.guard_id, 21);
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
     }
 }
 
@@ -1442,7 +1449,7 @@ fn validation_refusals_return_continuation_and_buffer_without_dropping() {
         assert!(dropped.load(Ordering::Acquire));
     }
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1457,7 +1464,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         let frame = downcast_recovered((refused.then)(Err(refused.error)));
         assert_eq!(frame.guard_id, 50);
         assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
@@ -1469,7 +1476,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         drop(refused);
 
         let (then, dropped) = tracked_res_then(52);
@@ -1479,7 +1486,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         drop(refused);
 
         let (then, dropped) = tracked_res_then(53);
@@ -1487,7 +1494,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
         drop(refused);
     }
 }
@@ -1540,7 +1547,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert!(msg.contains(&len.to_string()), "msg={msg}");
             assert_eq!(refused.buf.bytes, vec![0x5A; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
             let frame = downcast_recovered((refused.then)(IoDone {
                 buf: refused.buf,
                 result: Err(refused.error),
@@ -1569,7 +1576,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert!(msg.contains(&len.to_string()), "msg={msg}");
             assert_eq!(refused.buf.bytes, vec![0x6B; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
             drop(refused);
             assert!(dropped.load(Ordering::Acquire));
 
@@ -1586,7 +1593,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert_eq!(refused.buf.tag, 102);
             assert_eq!(refused.buf.bytes, vec![0x7C; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
             drop(refused);
             assert!(mem_dropped.load(Ordering::Acquire));
             assert!(then_dropped.load(Ordering::Acquire));
@@ -1606,7 +1613,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert_eq!(refused.buf.tag, 103);
             assert_eq!(refused.buf.bytes, vec![0x8D; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
             drop(refused);
             assert!(mem_dropped.load(Ordering::Acquire));
             assert!(then_dropped.load(Ordering::Acquire));
@@ -1632,7 +1639,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert_eq!(refused.buf.bytes, vec![0x9E; len]);
             assert_eq!(refused.buf.filled, len);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
             drop(refused);
             assert!(dropped.load(Ordering::Acquire));
         }
@@ -1785,7 +1792,7 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
 
         // A completed AsyncIo refuses all three methods with `then` untouched.
         io.complete();
@@ -1809,7 +1816,7 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         assert_eq!(frame.guard_id, 75);
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
     }
 }
 
@@ -2146,7 +2153,7 @@ fn io_frame_and_vectored_refusals_return_exact_frame_and_buf_untouched() {
         assert!(!fcalled.load(Ordering::Acquire));
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
     }
 }
 
@@ -2156,6 +2163,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
 
     let default_io = AsyncIo::open().expect("open default AsyncIo");
     let default_pacing = default_io
+        .shared
         .pacing
         .as_ref()
         .expect("default AsyncIo uses KeyPacing");
@@ -2168,7 +2176,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
         ..AsyncIoOptions::default()
     })
     .expect("open unpaced AsyncIo");
-    assert!(unpaced_io.pacing.is_none());
+    assert!(unpaced_io.shared.pacing.is_none());
 
     let custom_base = Duration::from_micros(7);
     let custom_max = Duration::from_micros(77);
@@ -2179,6 +2187,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     })
     .expect("open custom-paced AsyncIo");
     let custom_pacing = custom_io
+        .shared
         .pacing
         .as_ref()
         .expect("custom non-zero windows enable KeyPacing");
@@ -2193,6 +2202,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     })
     .expect("open equal-window AsyncIo");
     let equal_pacing = equal_io
+        .shared
         .pacing
         .as_ref()
         .expect("equal non-zero windows enable KeyPacing");
