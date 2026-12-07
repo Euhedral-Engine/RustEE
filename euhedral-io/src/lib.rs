@@ -32,6 +32,7 @@
 ))]
 
 use std::any::Any;
+#[cfg(any(debug_assertions, target_os = "linux", target_os = "android"))]
 use std::cell::Cell;
 use std::error::Error;
 use std::ffi::OsString;
@@ -39,26 +40,33 @@ use std::fmt;
 use std::io;
 use std::mem::forget;
 use std::net::SocketAddr;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, OnceLock, Weak};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::{
-    AlreadyAttached, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
-};
+use euhedral_core::generics::{AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use euhedral_core::generics::{DownstreamSlot, SourceCell};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
-use euhedral_graph::{
-    Clock, GraphError, GraphRuntime, LanePool, RetryCounts, StageGraph, StageGraphSpec, Timeline,
-};
+use euhedral_graph::{Clock, GraphError};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use euhedral_graph::{GraphRuntime, LanePool, RetryCounts, StageGraph, StageGraphSpec, Timeline};
+#[cfg(windows)]
+use transport::Transport as _;
 
 /// What turns a completed operation's result into the frame that continues the work.
 pub type Continuation<T> = Box<dyn FnOnce(T) -> FrameBox + Send>;
@@ -1619,7 +1627,7 @@ thread_local! {
 
 /// Records a completion that belongs to no operation. The reap that ran the poll raises it once its counts are
 /// done (in a debug build), so that no unwind skips them or holds an engine's lock.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
 #[cfg_attr(not(debug_assertions), allow(unused_variables))]
 pub(crate) fn note_stray(what: &'static str, user_data: u64) {
     #[cfg(debug_assertions)]
@@ -1628,6 +1636,16 @@ pub(crate) fn note_stray(what: &'static str, user_data: u64) {
             stray.set(Some((what, user_data)));
         }
     });
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn take_stray() -> Option<(&'static str, u64)> {
+    STRAY.with(Cell::take)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn replace_stray(previous: Option<(&'static str, u64)>) -> Option<(&'static str, u64)> {
+    STRAY.with(|stray| stray.replace(previous))
 }
 
 /// How many continuations panicked on this thread since the last call.
@@ -1780,6 +1798,7 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
 }
 
 /// The platform's half of [`AsyncIo`]: it starts operations and finds their ends.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) trait Engine: Send + Sync {
     /// Starts the operation and returns at once, with the id that cancels it. On `Err`, nothing
     /// was started: `buf` and `then` are returned intact without running or dropping `then`. With
@@ -1813,9 +1832,6 @@ pub(crate) trait Engine: Send + Sync {
     /// The backend this engine runs on.
     fn backend(&self) -> IoBackend;
 }
-
-#[cfg(windows)]
-type Platform = win::Engine;
 
 /// File and socket I/O that holds no worker: a submission returns at once, and the operation's
 /// completion is the frame its continuation builds, emitted when the lattice's workers poll this
@@ -1894,8 +1910,12 @@ type Platform = win::Engine;
 ///
 /// [`open_path`]: AsyncIo::open_path
 pub struct AsyncIo {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     shared: Arc<IoShared>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     graph: Arc<StageGraph<(), dyn Timeline>>,
+    #[cfg(windows)]
+    engine: Arc<stages::IoStageEngine<win::WinTransport>>,
     /// Validated configuration active for this `AsyncIo`.
     options: AsyncIoOptions,
     /// Whether this `AsyncIo` was constructed attached to a `ControlPlaneLattice`.
@@ -1903,6 +1923,7 @@ pub struct AsyncIo {
 }
 
 /// Shared state owned by [`AsyncIo`] and its `StageGraph` readiness callback.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct IoShared {
     engine: Platform,
     /// Operations submitted and not yet handed out (or lost to a panicking continuation).
@@ -1939,6 +1960,7 @@ struct IoShared {
     graph: OnceLock<Weak<StageGraph<(), dyn Timeline>>>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for IoShared {
     fn drop(&mut self) {
         let ready = self.completed_consumer.get_mut();
@@ -1955,12 +1977,14 @@ impl Drop for AsyncIo {
 
 /// The counts of an operation the engine has not accepted: taken back when it drops, which is when the engine
 /// refuses the operation (returning or unwinding), and forgotten once the engine has it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct Uncount<'a> {
     shared: &'a IoShared,
     /// Set by the engine once it holds the operation.
     taken: Cell<bool>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Drop for Uncount<'_> {
     fn drop(&mut self) {
         // The engine holds the operation (a panic came after it did): it will be reaped and counts itself.
@@ -1989,6 +2013,7 @@ pub(crate) fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) 
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl IoShared {
     fn try_finish_graceful(&self) {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
@@ -2510,16 +2535,15 @@ pub(crate) fn map_graph_error(error: GraphError) -> io::Error {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_platform(options: &AsyncIoOptions) -> io::Result<Platform> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        Platform::choose(options, || uring::Uring::native(options))
-    }
-    #[cfg(windows)]
-    {
-        let sys: Arc<dyn win::sys::Sys> = Arc::new(win::real::RealSys::new());
-        win::Engine::new(sys, options, MAX_PIECE)
-    }
+    Platform::choose(options, || uring::Uring::native(options))
+}
+
+#[cfg(windows)]
+fn open_win_transport(options: &AsyncIoOptions) -> io::Result<Arc<win::WinTransport>> {
+    let sys: Arc<dyn win::sys::Sys> = Arc::new(win::real::RealSys::new());
+    Ok(Arc::new(win::WinTransport::new(sys, options, MAX_PIECE)?))
 }
 
 impl AsyncIo {
@@ -2533,13 +2557,26 @@ impl AsyncIo {
         options: AsyncIoOptions,
     ) -> io::Result<Arc<Self>> {
         options.check()?;
-        let partitions = options
-            .partitions
-            .unwrap_or_else(|| lattice.active_workers().max(1).min(options.max_rings));
-        let partitions =
-            NonZeroUsize::new(partitions).expect("validated partitions is always at least 1");
-        let engine = open_platform(&options)?;
-        Self::build_with(engine, options, Some((lattice, partitions)))
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let partitions = options
+                .partitions
+                .unwrap_or_else(|| lattice.active_workers().max(1).min(options.max_rings));
+            let partitions =
+                NonZeroUsize::new(partitions).expect("validated partitions is always at least 1");
+            let engine = open_platform(&options)?;
+            Self::build_with(engine, options, Some((lattice, partitions)))
+        }
+        #[cfg(windows)]
+        {
+            let transport = open_win_transport(&options)?;
+            let engine = stages::IoStageEngine::attached(transport, lattice, &options)?;
+            Ok(Arc::new(Self {
+                engine,
+                options,
+                attached: true,
+            }))
+        }
     }
 
     /// Opens an unattached [`AsyncIo`] with one partition, driven through [`source`](Self::source),
@@ -2547,8 +2584,21 @@ impl AsyncIo {
     /// Thread safe.
     pub fn unattached(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
         options.check()?;
-        let engine = open_platform(&options)?;
-        Self::build_with(engine, options, None)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let engine = open_platform(&options)?;
+            Self::build_with(engine, options, None)
+        }
+        #[cfg(windows)]
+        {
+            let transport = open_win_transport(&options)?;
+            let engine = stages::IoStageEngine::unattached(transport, &options)?;
+            Ok(Arc::new(Self {
+                engine,
+                options,
+                attached: false,
+            }))
+        }
     }
 
     /// Opens an unattached [`AsyncIo`] with default [`AsyncIoOptions`]. Thread safe.
@@ -2564,15 +2614,29 @@ impl AsyncIo {
     /// Returns the single [`LatticeSource`] for an unattached instance, or `None` when built with
     /// [`attached`](Self::attached). Thread safe.
     pub fn source(&self) -> Option<Arc<dyn LatticeSource>> {
-        self.graph.source()
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.graph.source()
+        }
+        #[cfg(windows)]
+        {
+            self.engine.source()
+        }
     }
 
     /// Stops accepting new submissions and keeps work sources open until [`pending`](Self::pending)
     /// reaches zero, then completes the underlying `StageGraph` gracefully. Idempotent and thread
     /// safe.
     pub fn complete_gracefully(&self) {
-        self.shared.closing.store(true, Ordering::SeqCst);
-        self.shared.try_finish_graceful();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.closing.store(true, Ordering::SeqCst);
+            self.shared.try_finish_graceful();
+        }
+        #[cfg(windows)]
+        {
+            self.engine.complete_gracefully();
+        }
     }
 
     /// Forced immediate shutdown: refuses new submissions, completes the underlying `StageGraph`,
@@ -2580,12 +2644,19 @@ impl AsyncIo {
     /// [`AsyncIoOptions::dead_letters`] with [`DeadLetterReason::SourceDropped`] and dropping dead
     /// frames plainly without calling any frame lifecycle method). Idempotent and thread safe.
     pub fn complete(&self) {
-        self.shared.closing.store(true, Ordering::SeqCst);
-        self.shared.forced_closed.store(true, Ordering::SeqCst);
-        self.shared.graph_completed.store(true, Ordering::Release);
-        self.graph.complete();
-        self.shared.compat_downstream.complete();
-        self.shared.drain_completed_give_up();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.closing.store(true, Ordering::SeqCst);
+            self.shared.forced_closed.store(true, Ordering::SeqCst);
+            self.shared.graph_completed.store(true, Ordering::Release);
+            self.graph.complete();
+            self.shared.compat_downstream.complete();
+            self.shared.drain_completed_give_up();
+        }
+        #[cfg(windows)]
+        {
+            self.engine.complete();
+        }
     }
 
     #[cfg(all(test, unix))]
@@ -2594,11 +2665,53 @@ impl AsyncIo {
     }
 
     /// Builds an unattached `AsyncIo` around `engine` with validated `options` (tests).
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     fn from_engine_with(engine: Platform, options: AsyncIoOptions) -> Arc<Self> {
         Self::build_with(engine, options, None).expect("validated test options")
     }
 
+    /// Builds an unattached `AsyncIo` around `transport` with validated `options` (tests).
+    #[cfg(all(test, windows))]
+    fn from_transport_with(
+        transport: Arc<win::WinTransport>,
+        options: AsyncIoOptions,
+    ) -> Arc<Self> {
+        let engine =
+            stages::IoStageEngine::unattached(transport, &options).expect("validated test options");
+        Arc::new(Self {
+            engine,
+            options,
+            attached: false,
+        })
+    }
+
+    /// Unreaped transport submissions (test introspection).
+    #[cfg(test)]
+    fn unreaped_count(&self) -> usize {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.unreaped.load(Ordering::Acquire)
+        }
+        #[cfg(windows)]
+        {
+            self.engine.unreaped_count()
+        }
+    }
+
+    /// First partition's readiness pacing state, if enabled (test introspection).
+    #[cfg(test)]
+    fn first_pacing(&self) -> Option<&KeyPacing> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.pacing.as_ref()
+        }
+        #[cfg(windows)]
+        {
+            self.engine.first_pacing()
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn build_with(
         engine: Platform,
         options: AsyncIoOptions,
@@ -2684,80 +2797,94 @@ impl AsyncIo {
     /// them). Returns 0 at once if another reap or readiness poll is inside. In a debug build it
     /// panics, after its counts are done, on a completion that belongs to no operation.
     pub fn reap(&self) -> usize {
-        if self.shared.unreaped.load(Ordering::Acquire) == 0
-            || self.shared.forced_closed.load(Ordering::Acquire)
+        #[cfg(windows)]
         {
-            return 0;
+            self.engine.reap()
         }
-        let Some(_poll_guard) = self.shared.poll_gate.try_enter() else {
-            return 0;
-        };
-        if self.shared.unreaped.load(Ordering::Acquire) == 0
-            || self.shared.forced_closed.load(Ordering::Acquire)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            return 0;
-        }
-        // Continuations that panicked on this thread before this reap are none of its business.
-        take_lost();
-        // A stray an enclosing reap of this thread noted (this reap may run inside its continuation) is not this
-        // reap's: it is put back at the end.
-        #[cfg(debug_assertions)]
-        let enclosing = STRAY.with(Cell::take);
+            if self.shared.unreaped.load(Ordering::Acquire) == 0
+                || self.shared.forced_closed.load(Ordering::Acquire)
+            {
+                return 0;
+            }
+            let Some(_poll_guard) = self.shared.poll_gate.try_enter() else {
+                return 0;
+            };
+            if self.shared.unreaped.load(Ordering::Acquire) == 0
+                || self.shared.forced_closed.load(Ordering::Acquire)
+            {
+                return 0;
+            }
+            // Continuations that panicked on this thread before this reap are none of its business.
+            take_lost();
+            // A stray an enclosing reap of this thread noted (this reap may run inside its continuation) is not this
+            // reap's: it is put back at the end.
+            #[cfg(debug_assertions)]
+            let enclosing = STRAY.with(Cell::take);
 
-        let mut reaped = 0usize;
-        let mut lost_pending = 0usize;
-        self.shared.engine.poll(&mut || true, &mut |frame| {
-            reaped += 1;
-            if is_lost(&frame) {
-                lost_pending += 1;
-                return true;
+            let mut reaped = 0usize;
+            let mut lost_pending = 0usize;
+            self.shared.engine.poll(&mut || true, &mut |frame| {
+                reaped += 1;
+                if is_lost(&frame) {
+                    lost_pending += 1;
+                    return true;
+                }
+                if self.shared.forced_closed.load(Ordering::Acquire) {
+                    lost_pending += 1;
+                    give_up(frame, self.shared.dead_letters.as_ref());
+                    return true;
+                }
+                // The queue is unbounded: an offer is never refused.
+                let _ = self.shared.completed_producer.offer(frame);
+                true
+            });
+            let lost = take_lost();
+            if lost > 0 {
+                self.shared.panicked.fetch_add(lost, Ordering::Relaxed);
             }
-            if self.shared.forced_closed.load(Ordering::Acquire) {
-                lost_pending += 1;
-                give_up(frame, self.shared.dead_letters.as_ref());
-                return true;
+            if reaped > 0 {
+                self.shared.unreaped.fetch_sub(reaped, Ordering::AcqRel);
             }
-            // The queue is unbounded: an offer is never refused.
-            let _ = self.shared.completed_producer.offer(frame);
-            true
-        });
-        let lost = take_lost();
-        if lost > 0 {
-            self.shared.panicked.fetch_add(lost, Ordering::Relaxed);
-        }
-        if reaped > 0 {
-            self.shared.unreaped.fetch_sub(reaped, Ordering::AcqRel);
-        }
-        if lost_pending > 0 {
-            let prev = self
-                .shared
-                .pending
-                .fetch_sub(lost_pending, Ordering::SeqCst);
-            if prev == lost_pending && self.shared.closing.load(Ordering::SeqCst) {
-                self.shared.try_finish_graceful();
+            if lost_pending > 0 {
+                let prev = self
+                    .shared
+                    .pending
+                    .fetch_sub(lost_pending, Ordering::SeqCst);
+                if prev == lost_pending && self.shared.closing.load(Ordering::SeqCst) {
+                    self.shared.try_finish_graceful();
+                }
             }
+            fence(Ordering::SeqCst);
+            if self.shared.forced_closed.load(Ordering::SeqCst)
+                || self.shared.give_up_needed.load(Ordering::SeqCst)
+            {
+                self.shared.drain_completed_give_up();
+            }
+            // The counts are done: a completion of no operation fails here, in a debug build, and leaves them right.
+            #[cfg(debug_assertions)]
+            let stray = STRAY.with(|stray| stray.replace(enclosing));
+            #[cfg(debug_assertions)]
+            if let Some((what, user_data)) = stray {
+                debug_assert!(false, "{what} ({user_data:#x}) of no operation");
+            }
+            reaped
         }
-        fence(Ordering::SeqCst);
-        if self.shared.forced_closed.load(Ordering::SeqCst)
-            || self.shared.give_up_needed.load(Ordering::SeqCst)
-        {
-            self.shared.drain_completed_give_up();
-        }
-        // The counts are done: a completion of no operation fails here, in a debug build, and leaves them right.
-        #[cfg(debug_assertions)]
-        let stray = STRAY.with(|stray| stray.replace(enclosing));
-        #[cfg(debug_assertions)]
-        if let Some((what, user_data)) = stray {
-            debug_assert!(false, "{what} ({user_data:#x}) of no operation");
-        }
-        reaped
     }
 
     /// Operations whose continuation panicked while the engine reaped them: the panic was caught where the operation
     /// had already left the engine (it did not unwind through it), the operation's frame is dropped by the reap (no consumer sees
     /// it), and the operations behind it were reaped all the same.
     pub fn panicked(&self) -> usize {
-        self.shared.panicked.load(Ordering::Relaxed)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.panicked.load(Ordering::Relaxed)
+        }
+        #[cfg(windows)]
+        {
+            self.engine.panicked()
+        }
     }
 
     #[allow(
@@ -2780,39 +2907,46 @@ impl AsyncIo {
         limit: Option<Duration>,
     ) -> Result<OpId, SubmitRefused> {
         let _hot = HotScope::enter();
-        if self.shared.closing.load(Ordering::Acquire) || self.is_complete() {
-            return Err(SubmitRefused {
-                error: io::Error::other("this AsyncIo is complete"),
-                buf,
-                then,
-            });
+        #[cfg(windows)]
+        {
+            win::submit_request(&self.engine, request, buf, then, limit)
         }
-        // Counted before re-checking `closing` (Dekker ordering with `complete_gracefully`) and
-        // before the engine sees the operation, so a poll never finds an end that is not pending.
-        self.shared.pending.fetch_add(1, Ordering::SeqCst);
-        self.shared.unreaped.fetch_add(1, Ordering::AcqRel);
-        // Undoes the counts if closing raced, or if the engine refuses or unwinds before taking ownership.
-        let counted = Uncount {
-            shared: &self.shared,
-            taken: Cell::new(false),
-        };
-        if self.shared.closing.load(Ordering::SeqCst) || self.is_complete() {
-            return Err(SubmitRefused {
-                error: io::Error::other("this AsyncIo is complete"),
-                buf,
-                then,
-            });
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if self.shared.closing.load(Ordering::Acquire) || self.is_complete() {
+                return Err(SubmitRefused {
+                    error: io::Error::other("this AsyncIo is complete"),
+                    buf,
+                    then,
+                });
+            }
+            // Counted before re-checking `closing` (Dekker ordering with `complete_gracefully`) and
+            // before the engine sees the operation, so a poll never finds an end that is not pending.
+            self.shared.pending.fetch_add(1, Ordering::SeqCst);
+            self.shared.unreaped.fetch_add(1, Ordering::AcqRel);
+            // Undoes the counts if closing raced, or if the engine refuses or unwinds before taking ownership.
+            let counted = Uncount {
+                shared: &self.shared,
+                taken: Cell::new(false),
+            };
+            if self.shared.closing.load(Ordering::SeqCst) || self.is_complete() {
+                return Err(SubmitRefused {
+                    error: io::Error::other("this AsyncIo is complete"),
+                    buf,
+                    then,
+                });
+            }
+            let started = self
+                .shared
+                .engine
+                .submit(request, buf, then, limit, &counted.taken);
+            if started.is_ok() {
+                std::mem::forget(counted);
+                // Something new for pacing to observe, counted after the engine holds the operation.
+                self.shared.events.fetch_add(1, Ordering::Release);
+            }
+            started
         }
-        let started = self
-            .shared
-            .engine
-            .submit(request, buf, then, limit, &counted.taken);
-        if started.is_ok() {
-            std::mem::forget(counted);
-            // Something new for pacing to observe, counted after the engine holds the operation.
-            self.shared.events.fetch_add(1, Ordering::Release);
-        }
-        started
     }
 
     /// Reads up to `buf.bytes.len()` bytes at `offset` of `file`.
@@ -3334,7 +3468,14 @@ impl AsyncIo {
     /// finished first. Cancelling an operation that has already ended does nothing, and never
     /// reaches a later operation that took its place. An id of another `AsyncIo` does nothing.
     pub fn cancel(&self, id: OpId) {
-        self.shared.engine.cancel(id);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.engine.cancel(id);
+        }
+        #[cfg(windows)]
+        {
+            self.engine.cancel(id);
+        }
     }
 
     /// Accepts one connection on a listening socket.
@@ -3735,7 +3876,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.engine.new_socket(to).map(owned_sock)
+            self.engine.transport().new_socket(to).map(owned_sock)
         }
     }
 
@@ -3759,7 +3900,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            let (raw, caps) = self.shared.engine.udp_socket_bind(bind, opts)?;
+            let (raw, caps) = self.engine.transport().udp_socket_bind(bind, opts)?;
             Ok((owned_sock(raw), caps))
         }
     }
@@ -3905,8 +4046,8 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared
-                .engine
+            self.engine
+                .transport()
                 .set_tcp_nodelay(raw_sock(socket), nodelay)
         }
     }
@@ -4111,7 +4252,7 @@ impl AsyncIo {
     /// another completion port"); none hangs. Does nothing off Windows.
     pub fn forget_socket(&self, socket: RawSock) {
         #[cfg(windows)]
-        self.shared.engine.forget(raw_sock(socket));
+        self.engine.transport().forget(raw_sock(socket));
         #[cfg(not(windows))]
         let _ = socket;
     }
@@ -4120,14 +4261,21 @@ impl AsyncIo {
     /// opened) and is about to close.
     pub fn forget_file(&self, file: RawFile) {
         #[cfg(windows)]
-        self.shared.engine.forget(raw_file(file));
+        self.engine.transport().forget(raw_file(file));
         #[cfg(not(windows))]
         let _ = file;
     }
 
     /// Operations in flight.
     pub fn pending(&self) -> usize {
-        self.shared.pending.load(Ordering::Acquire)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.pending.load(Ordering::Acquire)
+        }
+        #[cfg(windows)]
+        {
+            self.engine.pending()
+        }
     }
 
     /// The backend this `AsyncIo` runs on.
@@ -4136,7 +4284,14 @@ impl AsyncIo {
     /// Windows it is [`IoBackend::IoRing`] when kernel IoRing is active for file reads and writes,
     /// or [`IoBackend::Iocp`] when completion ports serve all operations.
     pub fn backend(&self) -> IoBackend {
-        self.shared.engine.backend()
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.engine.backend()
+        }
+        #[cfg(windows)]
+        {
+            self.engine.transport().backend()
+        }
     }
 
     /// The active validated options for this `AsyncIo`.
@@ -4151,9 +4306,16 @@ impl LatticeSource for AsyncIo {
             downstream.on_error(Failure::from(AlreadyAttached));
             return;
         }
-        self.shared
-            .compat_downstream
-            .attach(self.clone(), downstream);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared
+                .compat_downstream
+                .attach(self.clone(), downstream);
+        }
+        #[cfg(windows)]
+        {
+            self.engine.add_compat_downstream(self.clone(), downstream);
+        }
     }
 
     /// Hands up to `demand` already-reaped frames to `consumer`, stopping before the first frame
@@ -4165,107 +4327,121 @@ impl LatticeSource for AsyncIo {
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
-            return 0;
-        }
-        let mut handed = 0u64;
-        let mut stopped = false;
-        if let Some(mut ready) = self.shared.completed_consumer.try_enter() {
-            struct PullGracefulGuard<'a> {
-                shared: &'a IoShared,
-                armed: bool,
-            }
-            impl Drop for PullGracefulGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.shared.try_finish_graceful();
-                    }
-                }
-            }
-            let mut need_graceful = false;
-            let mut graceful_guard = PullGracefulGuard {
-                shared: &self.shared,
-                armed: false,
-            };
-            handed = ready.drain_while(
-                |frame| {
-                    let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
-                    if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
-                        need_graceful = true;
-                        graceful_guard.armed = true;
-                    }
-                    consumer(frame);
-                },
-                |frame| {
-                    if stop(frame) {
-                        stopped = true;
-                        true
-                    } else {
-                        false
-                    }
-                },
-                demand,
-            );
-            let forced = self.shared.forced_closed.load(Ordering::SeqCst);
-            let mut given_up = 0usize;
-            if forced {
-                let dead_letters = self.shared.dead_letters.as_ref();
-                ready.drain_all(|frame| {
-                    given_up += 1;
-                    give_up(frame, dead_letters);
-                });
-            }
-            ready.release_seq_cst();
-            if given_up > 0 {
-                let prev = self.shared.pending.fetch_sub(given_up, Ordering::SeqCst);
-                if prev == given_up && self.shared.closing.load(Ordering::SeqCst) {
-                    need_graceful = true;
-                }
-            }
-            graceful_guard.armed = false;
-            if need_graceful {
-                self.shared.try_finish_graceful();
-            }
-            if forced
-                || self.shared.forced_closed.load(Ordering::SeqCst)
-                || self.shared.give_up_needed.load(Ordering::SeqCst)
-            {
-                self.shared.drain_completed_give_up();
-                return handed;
-            }
-        }
-        if !stopped
-            && handed < demand
-            && let Some(source) = self.source()
+        #[cfg(windows)]
         {
-            handed += source.pull(consumer, stop, demand - handed);
+            self.engine.pull(consumer, stop, demand)
         }
-        handed
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
+                return 0;
+            }
+            let mut handed = 0u64;
+            let mut stopped = false;
+            if let Some(mut ready) = self.shared.completed_consumer.try_enter() {
+                struct PullGracefulGuard<'a> {
+                    shared: &'a IoShared,
+                    armed: bool,
+                }
+                impl Drop for PullGracefulGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            self.shared.try_finish_graceful();
+                        }
+                    }
+                }
+                let mut need_graceful = false;
+                let mut graceful_guard = PullGracefulGuard {
+                    shared: &self.shared,
+                    armed: false,
+                };
+                handed = ready.drain_while(
+                    |frame| {
+                        let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
+                        if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
+                            need_graceful = true;
+                            graceful_guard.armed = true;
+                        }
+                        consumer(frame);
+                    },
+                    |frame| {
+                        if stop(frame) {
+                            stopped = true;
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    demand,
+                );
+                let forced = self.shared.forced_closed.load(Ordering::SeqCst);
+                let mut given_up = 0usize;
+                if forced {
+                    let dead_letters = self.shared.dead_letters.as_ref();
+                    ready.drain_all(|frame| {
+                        given_up += 1;
+                        give_up(frame, dead_letters);
+                    });
+                }
+                ready.release_seq_cst();
+                if given_up > 0 {
+                    let prev = self.shared.pending.fetch_sub(given_up, Ordering::SeqCst);
+                    if prev == given_up && self.shared.closing.load(Ordering::SeqCst) {
+                        need_graceful = true;
+                    }
+                }
+                graceful_guard.armed = false;
+                if need_graceful {
+                    self.shared.try_finish_graceful();
+                }
+                if forced
+                    || self.shared.forced_closed.load(Ordering::SeqCst)
+                    || self.shared.give_up_needed.load(Ordering::SeqCst)
+                {
+                    self.shared.drain_completed_give_up();
+                    return handed;
+                }
+            }
+            if !stopped
+                && handed < demand
+                && let Some(source) = self.source()
+            {
+                handed += source.pull(consumer, stop, demand - handed);
+            }
+            handed
+        }
     }
 
     /// Polls completions within `demand` and pushes ready frames directly downstream. No-op when
     /// constructed with [`attached`](Self::attached).
     fn request(&self, demand: u64) {
-        if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
-            return;
+        #[cfg(windows)]
+        {
+            self.engine.request(demand);
         }
-        if let Some(receiver) = self.shared.compat_downstream.fast_receiver() {
-            let mut delivered = 0u64;
-            self.shared.run_readiness(demand, &mut |frame| {
-                delivered += 1;
-                receiver.push(frame);
-            });
-            if delivered < demand
-                && let Some(source) = self.source()
-            {
-                source.pull(
-                    &mut |frame| receiver.push(frame),
-                    &mut |_| false,
-                    demand - delivered,
-                );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
+                return;
             }
-        } else if let Some(source) = self.source() {
-            source.request(demand);
+            if let Some(receiver) = self.shared.compat_downstream.fast_receiver() {
+                let mut delivered = 0u64;
+                self.shared.run_readiness(demand, &mut |frame| {
+                    delivered += 1;
+                    receiver.push(frame);
+                });
+                if delivered < demand
+                    && let Some(source) = self.source()
+                {
+                    source.pull(
+                        &mut |frame| receiver.push(frame),
+                        &mut |_| false,
+                        demand - delivered,
+                    );
+                }
+            } else if let Some(source) = self.source() {
+                source.request(demand);
+            }
         }
     }
 
@@ -4275,9 +4451,16 @@ impl LatticeSource for AsyncIo {
     }
 
     fn is_complete(&self) -> bool {
-        self.shared.graph_completed.load(Ordering::Acquire)
-            || self.shared.compat_downstream.is_complete()
-            || self.source().is_some_and(|source| source.is_complete())
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            self.shared.graph_completed.load(Ordering::Acquire)
+                || self.shared.compat_downstream.is_complete()
+                || self.source().is_some_and(|source| source.is_complete())
+        }
+        #[cfg(windows)]
+        {
+            self.engine.is_complete()
+        }
     }
 }
 

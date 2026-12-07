@@ -64,10 +64,11 @@ const ROUTE_SHIFT: u32 = 6;
 const ROUTE_MASK: u64 = 0b11 << ROUTE_SHIFT;
 const RING_SHIFT: u32 = 8;
 const RING_MASK: u64 = 0xff << RING_SHIFT;
+const ARRIVED: u64 = 1 << 16;
 const GENERATION_SHIFT: u32 = 32;
 
-/// A slot's state word: generation (32 bits), ring index (8), route (2), cancellable (1), pin (1),
-/// end (2), state (2).
+/// A slot's state word: generation (32 bits), arrived (1), ring index (8), route (2),
+/// cancellable (1), pin (1), end (2), state (2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Word(u64);
 
@@ -108,6 +109,11 @@ impl Word {
         ((self.0 & RING_MASK) >> RING_SHIFT) as usize
     }
 
+    /// Whether an IOCP packet arrived while the slot was `Issuing` or `PIN`-guarded.
+    pub(super) fn arrived(self) -> bool {
+        self.0 & ARRIVED != 0
+    }
+
     pub(super) fn generation(self) -> u32 {
         (self.0 >> GENERATION_SHIFT) as u32
     }
@@ -120,6 +126,19 @@ impl Word {
         let generation = self.generation().wrapping_add(1);
         Self((self.0 & u64::from(u32::MAX)) | (u64::from(generation) << GENERATION_SHIFT))
     }
+}
+
+/// Outcome of recording an IOCP packet on a slot that may be `Issuing` or `PIN`-guarded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RecordArrived {
+    /// Stored `bytes` and set `ARRIVED` atomically while `Issuing` or `PIN` held the slot.
+    Recorded,
+    /// Slot is already `InFlight` with no `PIN` or `ARRIVED`; caller may take it now.
+    ReadyNow,
+    /// `ARRIVED` was already set for this slot (duplicate packet).
+    AlreadySet,
+    /// Slot is `Idle`, `Busy`, or not on `RouteTag::Port`.
+    Stray,
 }
 
 /// What a thread that asks an operation to end finds.
@@ -143,6 +162,8 @@ pub(super) struct SlotCell<T> {
     /// Names the operation in the slot: it stays the same through the operation's pieces (the
     /// generation changes at each), and is new for each operation.
     serial: AtomicU64,
+    /// Transfer byte count saved when an IOCP packet arrives while `Issuing` or `PIN` is set.
+    arrived_bytes: AtomicU32,
 }
 
 // SAFETY: the record is touched by one thread at a time, as the word says: the issuer while
@@ -156,6 +177,7 @@ impl<T: Default> SlotCell<T> {
             rec: UnsafeCell::new(T::default()),
             word: AtomicU64::new(Word(0).with_state(State::Idle).0),
             serial: AtomicU64::new(0),
+            arrived_bytes: AtomicU32::new(0),
         }
     }
 }
@@ -192,7 +214,7 @@ impl<T> SlotCell<T> {
     ) -> u32 {
         let old = self.load();
         debug_assert_eq!(old.state(), State::Idle);
-        let mut word = old.next_generation().with_state(state).0 & !(END_MASK | PIN);
+        let mut word = old.next_generation().with_state(state).0 & !(END_MASK | PIN | ARRIVED);
         word &= !(CANCELLABLE | ROUTE_MASK | RING_MASK);
         word |= (route as u64) << ROUTE_SHIFT;
         word |= (ring as u64 & 0xff) << RING_SHIFT;
@@ -207,6 +229,7 @@ impl<T> SlotCell<T> {
 
     /// The holder of a `Busy` slot issues its next piece: a new generation in `state`. Not if it
     /// was asked to end meanwhile: that is the reason, and the slot stays as it was.
+    #[cfg(test)]
     pub(super) fn reissue(&self, state: State) -> Result<u32, End> {
         loop {
             let seen = self.load();
@@ -238,6 +261,79 @@ impl<T> SlotCell<T> {
         }
     }
 
+    /// Aborts an `Issuing` slot after a synchronous OS submission error, moving it to `Busy` and
+    /// clearing `ARRIVED`. Returns `true` if a packet had already recorded `ARRIVED`.
+    pub(super) fn abort_issuing(&self) -> bool {
+        loop {
+            let seen = self.load();
+            debug_assert_eq!(seen.state(), State::Issuing);
+            let new = Word(seen.0 & !ARRIVED).with_state(State::Busy);
+            if self.swap(seen, new) {
+                return seen.arrived();
+            }
+        }
+    }
+
+    /// Records a port completion packet that arrived while `Issuing` or `PIN` prevented taking the
+    /// slot immediately. Only the single poller inside `SourceCell<Poller>` calls this.
+    pub(super) fn record_arrived(&self, bytes: u32) -> RecordArrived {
+        loop {
+            let seen = self.load();
+            if seen.route() != RouteTag::Port {
+                return RecordArrived::Stray;
+            }
+            match seen.state() {
+                State::Issuing => {
+                    if seen.arrived() {
+                        return RecordArrived::AlreadySet;
+                    }
+                    self.arrived_bytes.store(bytes, Ordering::Release);
+                    if self.swap(seen, Word(seen.0 | ARRIVED)) {
+                        return RecordArrived::Recorded;
+                    }
+                }
+                State::InFlight if seen.pinned() => {
+                    if seen.arrived() {
+                        return RecordArrived::AlreadySet;
+                    }
+                    self.arrived_bytes.store(bytes, Ordering::Release);
+                    if self.swap(seen, Word(seen.0 | ARRIVED)) {
+                        return RecordArrived::Recorded;
+                    }
+                }
+                State::InFlight => {
+                    return if seen.arrived() {
+                        RecordArrived::AlreadySet
+                    } else {
+                        RecordArrived::ReadyNow
+                    };
+                }
+                State::Idle | State::Busy => return RecordArrived::Stray,
+            }
+        }
+    }
+
+    /// Takes an `InFlight | ARRIVED` slot (`Busy`, clearing `ARRIVED`) when `decide` accepts it.
+    pub(super) fn take_arrived<R>(
+        &self,
+        mut decide: impl FnMut(Word, u32) -> Result<(), R>,
+    ) -> Result<(Word, u32), R> {
+        loop {
+            let seen = self.load();
+            let bytes = self.arrived_bytes.load(Ordering::Acquire);
+            decide(seen, bytes)?;
+            let new = Word(seen.0 & !ARRIVED).with_state(State::Busy);
+            if self.swap(seen, new) {
+                return Ok((seen, bytes));
+            }
+        }
+    }
+
+    /// Clears `ARRIVED` on a slot whose deferred packet was stale; returns `true` if cleared.
+    pub(super) fn clear_arrived(&self) -> bool {
+        (self.word.fetch_and(!ARRIVED, Ordering::AcqRel) & ARRIVED) != 0
+    }
+
     /// The cancel is made: the slot can be taken.
     pub(super) fn unpin(&self) {
         self.word.fetch_and(!PIN, Ordering::AcqRel);
@@ -247,7 +343,7 @@ impl<T> SlotCell<T> {
     pub(super) fn release(&self) {
         let seen = self.load();
         debug_assert_eq!(seen.state(), State::Busy);
-        let idle = Word(seen.0 & !(END_MASK | PIN | STATE_MASK));
+        let idle = Word(seen.0 & !(END_MASK | PIN | ARRIVED | STATE_MASK));
         self.word.store(idle.0, Ordering::Release);
     }
 

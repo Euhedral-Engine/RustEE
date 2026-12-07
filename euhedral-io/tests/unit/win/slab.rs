@@ -395,3 +395,87 @@ fn concurrent_alloc_and_slot_at_across_chunks_is_linearizable() {
         assert_eq!(seen.len(), total);
     });
 }
+
+#[test]
+fn record_arrived_bridges_issuing_and_pin_in_one_word() {
+    let slab: Slab<Rec> = Slab::new(64);
+    let slot = slab.alloc().unwrap();
+    let cell = slab.cell(slot).unwrap();
+
+    // Arriving while Issuing sets ARRIVED and survives arm(InFlight).
+    cell.open(State::Issuing, RouteTag::Port, 0, true, 1);
+    assert_eq!(cell.record_arrived(42), RecordArrived::Recorded);
+    assert!(cell.load().arrived());
+    assert_eq!(cell.record_arrived(99), RecordArrived::AlreadySet);
+    assert!(!cell.arm(State::InFlight));
+    assert!(cell.load().arrived());
+    let (word, bytes) = cell
+        .take_arrived(|w, b| {
+            assert_eq!(b, 42);
+            if w.state() == State::InFlight && w.arrived() && !w.pinned() {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+        .unwrap();
+    assert_eq!(bytes, 42);
+    assert!(word.arrived());
+    assert_eq!(cell.load().state(), State::Busy);
+    assert!(!cell.load().arrived());
+    cell.release();
+    slab.free(slot);
+
+    // Arriving while PIN is set waits until unpin(), then take_arrived succeeds.
+    let slot = slab.alloc().unwrap();
+    let cell = slab.cell(slot).unwrap();
+    cell.open(State::Issuing, RouteTag::Port, 0, true, 2);
+    assert!(!cell.arm(State::InFlight));
+    assert_eq!(cell.ask_to_end(2, End::Cancelled), Asked::Cancel);
+    assert_eq!(cell.record_arrived(17), RecordArrived::Recorded);
+    assert!(cell.load().pinned());
+    assert!(cell.load().arrived());
+    assert_eq!(
+        cell.take_arrived(|w, _| if w.pinned() { Err(()) } else { Ok(()) }),
+        Err(())
+    );
+    cell.unpin();
+    let (_, bytes) = cell
+        .take_arrived(|w, _| {
+            if w.state() == State::InFlight && w.arrived() && !w.pinned() {
+                Ok(())
+            } else {
+                Err(())
+            }
+        })
+        .unwrap();
+    assert_eq!(bytes, 17);
+    cell.release();
+    slab.free(slot);
+
+    // abort_issuing clears ARRIVED and reports whether a packet had already arrived.
+    let slot = slab.alloc().unwrap();
+    let cell = slab.cell(slot).unwrap();
+    cell.open(State::Issuing, RouteTag::Port, 0, false, 3);
+    assert_eq!(cell.record_arrived(5), RecordArrived::Recorded);
+    assert!(cell.abort_issuing());
+    assert_eq!(cell.load().state(), State::Busy);
+    assert!(!cell.load().arrived());
+    cell.release();
+    slab.free(slot);
+
+    // clear_arrived rejects a stale deferred packet while leaving InFlight intact.
+    let slot = slab.alloc().unwrap();
+    let cell = slab.cell(slot).unwrap();
+    cell.open(State::Issuing, RouteTag::Port, 0, false, 4);
+    assert_eq!(cell.record_arrived(0), RecordArrived::Recorded);
+    assert!(!cell.arm(State::InFlight));
+    assert!(cell.clear_arrived());
+    assert!(!cell.clear_arrived());
+    assert_eq!(cell.load().state(), State::InFlight);
+    assert!(!cell.load().arrived());
+    assert_eq!(cell.record_arrived(12), RecordArrived::ReadyNow);
+    cell.arm(State::Busy);
+    cell.release();
+    slab.free(slot);
+}

@@ -749,8 +749,6 @@ pub(crate) trait Sys: Send + Sync + 'static {
     /// # Safety
     /// `ov` is valid.
     unsafe fn cancel_io(&self, handle: Handle, ov: *mut Overlapped);
-    /// The engine's clock: nanoseconds from some fixed point, never going back.
-    fn now_ns(&self) -> u64;
     // ---- sockets
     /// A new overlapped, non-inheritable stream socket of `listener`'s family.
     fn accept_socket(&self, listener: Handle) -> io::Result<Handle>;

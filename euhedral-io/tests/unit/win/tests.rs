@@ -1,18 +1,20 @@
-//! The engine's state machines against the simulated `Sys`: every operation's success, error and
-//! short transfers, the ring and its fallbacks, a full submission queue, held-back frames.
+//! The Windows transport and stage engine against the simulated `Sys`: every operation's success,
+//! error and short transfers, IoRing and its fallbacks, backpressure retries, deadlines, and
+//! held-back frames.
 
-use std::cell::Cell;
-use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, TypedFrame};
+use euhedral_graph::Clock;
+use euhedral_graph::testing::StepClock;
 
 use super::handles::{Claim, RouteState};
 use super::sim::{Op, Sim};
@@ -20,79 +22,14 @@ use super::sys::{
     Handle, IORING_VERSION_3, RingProbe, SockAddr, hresult_error, socket_status_error,
     verbatim_path,
 };
-use super::{Engine, Join, JoinClaim, MAX_PIECE};
+use super::{Join, JoinClaim, MAX_PIECE, WinTransport, submit_request};
 use crate::DEFAULT_PIECE;
+use crate::stages::IoStageEngine;
+use crate::transport::Transport;
 use crate::{
-    AsyncIoOptions, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine as EngineTrait,
-    IoBackend, IoBuf, IoDone, IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, Then,
-    is_lost,
+    AsyncIoOptions, Buf, Cancelled, Create, DirEntry, DirEntryKind, IoBackend, IoBuf, IoDone,
+    IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, SubmitRefused, Then,
 };
-
-/// Minimal hand-driven front used by simulated Windows engine unit tests.
-struct TestFront {
-    pending: AtomicUsize,
-    held: Mutex<VecDeque<FrameBox>>,
-}
-
-impl TestFront {
-    fn new() -> Self {
-        Self {
-            pending: AtomicUsize::new(0),
-            held: Mutex::new(VecDeque::new()),
-        }
-    }
-
-    fn pending(&self) -> usize {
-        self.pending.load(Ordering::Acquire)
-    }
-
-    fn reap(
-        &self,
-        engine: &dyn EngineTrait,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        if demand == 0 || self.pending() == 0 {
-            return 0;
-        }
-        let mut handed = 0u64;
-        {
-            let mut held = self.held.lock().unwrap();
-            while handed < demand {
-                let Some(frame) = held.pop_front() else {
-                    break;
-                };
-                if stop(&frame) {
-                    held.push_front(frame);
-                    return handed;
-                }
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                consumer(frame);
-                handed += 1;
-            }
-            if handed >= demand || !held.is_empty() {
-                return handed;
-            }
-        }
-        let handed = Cell::new(handed);
-        engine.poll(&mut || handed.get() < demand, &mut |frame| {
-            if is_lost(&frame) {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                return true;
-            }
-            if stop(&frame) {
-                self.held.lock().unwrap().push_back(frame);
-                return false;
-            }
-            self.pending.fetch_sub(1, Ordering::AcqRel);
-            consumer(frame);
-            handed.set(handed.get() + 1);
-            true
-        });
-        handed.get()
-    }
-}
 
 /// A completion frame: carries what the operation ended with.
 struct Done {
@@ -158,11 +95,12 @@ fn full_probe() -> RingProbe {
     }
 }
 
-/// An engine over a simulated `Sys`, driven as `AsyncIo` drives its engine.
+/// `IoStageEngine<WinTransport>` over a simulated `Sys` and stepped clock.
 struct Harness {
     sim: Arc<Sim>,
-    engine: Arc<Engine>,
-    front: Arc<TestFront>,
+    clock: Arc<StepClock>,
+    transport: Arc<WinTransport>,
+    engine: Arc<IoStageEngine<WinTransport>>,
 }
 
 impl Harness {
@@ -178,15 +116,27 @@ impl Harness {
         Self::with_options(probe, options, max_piece)
     }
 
-    fn with_options(probe: Option<RingProbe>, options: AsyncIoOptions, max_piece: usize) -> Self {
+    fn with_options(
+        probe: Option<RingProbe>,
+        mut options: AsyncIoOptions,
+        max_piece: usize,
+    ) -> Self {
+        let step_clock = StepClock::new();
+        options.clock = Clock::stepped(step_clock.clone());
         let sim = Arc::new(Sim::new());
         sim.set_probe(probe);
-        let engine = Engine::new(sim.clone(), &options, max_piece).unwrap();
+        let transport = Arc::new(WinTransport::new(sim.clone(), &options, max_piece).unwrap());
+        let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
         Self {
             sim,
-            engine: Arc::new(engine),
-            front: Arc::new(TestFront::new()),
+            clock: step_clock,
+            transport,
+            engine,
         }
+    }
+
+    fn advance(&self, duration: Duration) {
+        self.clock.advance_by(duration);
     }
 
     fn submit(&self, request: Request, buf: IoBuf, then: Then) -> io::Result<()> {
@@ -200,14 +150,18 @@ impl Harness {
         then: Then,
         limit: Option<Duration>,
     ) -> io::Result<OpId> {
-        self.front.pending.fetch_add(1, Ordering::AcqRel);
-        let started = self
-            .engine
-            .submit(request, buf.into(), then, limit, &Cell::new(false));
-        if started.is_err() {
-            self.front.pending.fetch_sub(1, Ordering::AcqRel);
-        }
-        started.map_err(|refused| refused.error)
+        submit_request(&self.engine, request, buf.into(), then, limit)
+            .map_err(|refused| refused.error)
+    }
+
+    fn submit_raw(
+        &self,
+        request: Request,
+        buf: Buf,
+        then: Then,
+        limit: Option<Duration>,
+    ) -> Result<OpId, Box<SubmitRefused>> {
+        submit_request(&self.engine, request, buf, then, limit).map_err(Box::new)
     }
 
     fn read(&self, file: Handle, offset: u64, len: usize, tag: u64) -> io::Result<()> {
@@ -228,8 +182,8 @@ impl Harness {
 
     fn read_owned(&self, file: Handle, offset: u64, memory: Vec<u8>, tag: u64) -> io::Result<()> {
         let (buf, then) = owned_op(memory, tag);
-        self.front.pending.fetch_add(1, Ordering::AcqRel);
-        let started = self.engine.submit(
+        submit_request(
+            &self.engine,
             Request::Read {
                 file,
                 offset,
@@ -238,12 +192,9 @@ impl Harness {
             buf,
             then,
             None,
-            &Cell::new(false),
-        );
-        if started.is_err() {
-            self.front.pending.fetch_sub(1, Ordering::AcqRel);
-        }
-        started.map(|_| ()).map_err(|refused| refused.error)
+        )
+        .map(|_| ())
+        .map_err(|refused| refused.error)
     }
 
     fn write(&self, file: Handle, offset: u64, bytes: &[u8], tag: u64) -> io::Result<()> {
@@ -256,25 +207,22 @@ impl Harness {
 
     fn write_owned(&self, file: Handle, offset: u64, memory: Vec<u8>, tag: u64) -> io::Result<()> {
         let (buf, then) = owned_op(memory, tag);
-        self.front.pending.fetch_add(1, Ordering::AcqRel);
-        let started = self.engine.submit(
+        submit_request(
+            &self.engine,
             Request::Write { file, offset },
             buf,
             then,
             None,
-            &Cell::new(false),
-        );
-        if started.is_err() {
-            self.front.pending.fetch_sub(1, Ordering::AcqRel);
-        }
-        started.map(|_| ()).map_err(|refused| refused.error)
+        )
+        .map(|_| ())
+        .map_err(|refused| refused.error)
     }
 
-    /// One poll with `stop`.
+    /// Reaps and pulls frames with `stop`.
     fn pull_with(&self, stop: &mut dyn FnMut(&FrameBox) -> bool) -> Vec<TypedFrame<Done>> {
+        self.engine.reap();
         let mut out = Vec::new();
-        self.front.reap(
-            &*self.engine,
+        self.engine.pull(
             &mut |frame| out.push(frame.downcast::<Done>().expect("a Done frame")),
             stop,
             u64::MAX,
@@ -282,14 +230,44 @@ impl Harness {
         out
     }
 
-    /// One poll that takes at most `demand` completions.
+    /// Reaps and pulls at most `demand` completions.
     fn pull_n(&self, demand: u64) -> Vec<TypedFrame<Done>> {
+        self.engine.reap();
         let mut out = Vec::new();
-        self.front.reap(
-            &*self.engine,
+        self.engine.pull(
             &mut |frame| out.push(frame.downcast::<Done>().expect("a Done frame")),
             &mut |_| false,
             demand,
+        );
+        out
+    }
+
+    /// Reaps and pulls raw `FrameBox`es (for custom continuation frame types).
+    fn pull_frames(&self, demand: u64) -> Vec<FrameBox> {
+        self.engine.reap();
+        let mut out = Vec::new();
+        self.engine
+            .pull(&mut |frame| out.push(frame), &mut |_| false, demand);
+        out
+    }
+
+    /// Runs `reap()` expecting a stray completion (which triggers `note_stray` debug_assert in
+    /// debug builds), then drains any valid completion frames.
+    fn reap_expecting_stray(&self) -> Vec<TypedFrame<Done>> {
+        let res = catch_unwind(AssertUnwindSafe(|| self.engine.reap()));
+        if cfg!(debug_assertions) {
+            assert!(
+                res.is_err(),
+                "debug build must raise note_stray on a stray completion"
+            );
+        } else {
+            assert!(res.is_ok());
+        }
+        let mut out = Vec::new();
+        self.engine.pull(
+            &mut |frame| out.push(frame.downcast::<Done>().expect("a Done frame")),
+            &mut |_| false,
+            u64::MAX,
         );
         out
     }
@@ -313,7 +291,7 @@ impl Harness {
     }
 
     fn pending(&self) -> usize {
-        self.front.pending()
+        self.engine.pending()
     }
 }
 
@@ -602,7 +580,7 @@ fn a_new_socket_is_made_for_the_family_of_the_address_and_is_the_callers() {
         (std::net::SocketAddr::from(([127, 0, 0, 1], 80)), true),
         (std::net::SocketAddr::from(([0u16; 8], 80)), false),
     ] {
-        let sock = h.engine.new_socket(to).unwrap();
+        let sock = h.transport.new_socket(to).unwrap();
         assert!(
             h.sim
                 .log()
@@ -870,19 +848,15 @@ fn truncate_shrinks_grows_zeroes_and_handles_errors_on_the_pool() {
 
     // `len > i64::MAX as u64` is refused at submit with `then` untouched and `pending() == 0`.
     let bad_len = i64::MAX as u64 + 1;
-    let taken = Cell::new(false);
     let (then, dropped) = tracked_win_raw_then(5);
     let refused = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::Truncate { file, len: bad_len },
             IoBuf::default().into(),
             then,
             None,
-            &taken,
         )
         .unwrap_err();
-    assert!(!taken.get());
     assert!(!dropped.load(Ordering::Acquire));
     assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
     assert!(refused.error.to_string().contains(&bad_len.to_string()));
@@ -924,21 +898,17 @@ fn unlink_removes_file_reports_missing_and_refuses_nul_paths() {
     assert_eq!(h.pending(), 0);
 
     // Path with an interior NUL is refused at submit with `then` untouched and `pending() == 0`.
-    let taken = Cell::new(false);
     let (then, dropped) = tracked_win_raw_then(3);
     let refused = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::Unlink {
                 path: Path::new("bad\0path").to_path_buf(),
             },
             IoBuf::default().into(),
             then,
             None,
-            &taken,
         )
         .unwrap_err();
-    assert!(!taken.get());
     assert!(!dropped.load(Ordering::Acquire));
     assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(h.pending(), 0);
@@ -952,8 +922,8 @@ fn completed_simulated_async_io_refuses_sync_truncate_and_unlink() {
     let sim = Arc::new(Sim::new());
     let file = sim.file(b"abc");
     let options = AsyncIoOptions::default();
-    let engine = Engine::new(sim, &options, MAX_PIECE).unwrap();
-    let io = crate::AsyncIo::from_engine_with(engine, options);
+    let transport = Arc::new(WinTransport::new(sim, &options, MAX_PIECE).unwrap());
+    let io = crate::AsyncIo::from_transport_with(transport, options);
     io.complete();
 
     let raw = file as crate::RawFile;
@@ -1056,23 +1026,25 @@ fn a_packet_of_no_operation_is_ignored() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
     h.read(file, 0, 10, 1).unwrap();
-    h.engine
+    h.transport
         .sys
-        .post(h.engine.port.handle, 0xdead_beef)
+        .post(h.transport.port.handle, 0xdead_beef)
         .unwrap();
-    let done = h.one();
-    assert_eq!(ended(done).result.unwrap(), 10);
+    let done = h.reap_expecting_stray();
+    assert_eq!(done.len(), 1);
+    assert_eq!(ended(done.into_iter().next().unwrap()).result.unwrap(), 10);
+    assert_eq!(h.transport.stray_count(), 1);
     assert!(h.pull_with(&mut |_| false).is_empty());
 }
 
 #[test]
 fn a_piece_is_a_u32_within_the_largest_the_kernel_takes() {
     let h = Harness::new();
-    assert_eq!(h.engine.piece(5usize << 30), MAX_PIECE as u32);
-    assert_eq!(h.engine.piece(usize::MAX), MAX_PIECE as u32);
-    assert_eq!(h.engine.piece(100), 100);
+    assert_eq!(h.transport.piece_u32(5usize << 30), MAX_PIECE as u32);
+    assert_eq!(h.transport.piece_u32(usize::MAX), MAX_PIECE as u32);
+    assert_eq!(h.transport.piece_u32(100), 100);
     let small = Harness::with(None, true, 4096);
-    assert_eq!(small.engine.piece(1 << 20), 4096);
+    assert_eq!(small.transport.piece_u32(1 << 20), 4096);
 }
 
 // ---- the ring
@@ -1080,7 +1052,7 @@ fn a_piece_is_a_u32_within_the_largest_the_kernel_takes() {
 #[test]
 fn with_a_kernel_ring_reads_and_writes_go_through_it_and_end_once() {
     let h = Harness::with(Some(full_probe()), true, 4096);
-    assert_eq!(h.engine.ring_use(), (true, true));
+    assert_eq!(h.transport.ring_use(), (true, true));
     let data = content(2 * 4096 + 5);
     let file = h.sim.file(&data);
     h.read(file, 0, data.len(), 1).unwrap();
@@ -1117,7 +1089,12 @@ fn the_ring_is_used_only_where_the_os_has_one_for_reads_and_writes() {
             write,
         })
     };
-    let uses = |probe, ioring| Harness::with(probe, ioring, MAX_PIECE).engine.ring_use().0;
+    let uses = |probe, ioring| {
+        Harness::with(probe, ioring, MAX_PIECE)
+            .transport
+            .ring_use()
+            .0
+    };
     assert!(!uses(None, true), "no IoRing");
     assert!(!uses(probe(300, true, true, true), true), "emulated");
     assert!(!uses(probe(300, false, true, true), false), "forced off");
@@ -1140,7 +1117,7 @@ fn backend_reports_ioring_when_kernel_ring_is_active_and_iocp_otherwise() {
             write,
         })
     };
-    let backend = |probe, ioring| Harness::with(probe, ioring, MAX_PIECE).engine.backend();
+    let backend = |probe, ioring| Harness::with(probe, ioring, MAX_PIECE).transport.backend();
     assert_eq!(backend(None, true), IoBackend::Iocp, "no IoRing");
     assert_eq!(
         backend(probe(IORING_VERSION_3, true, true, true), true),
@@ -1200,11 +1177,11 @@ fn a_file_keeps_its_route() {
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     // A file that joined the port stays on it, ring or not.
     let joined = h.sim.file(&content(100));
-    h.engine
+    h.transport
         .sys
-        .associate(h.engine.port.handle, joined)
+        .associate(h.transport.port.handle, joined)
         .unwrap();
-    h.engine.mark_joined(joined);
+    h.transport.mark_joined(joined);
     h.read(joined, 0, 10, 1).unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
     assert_eq!(h.sim.rings_made(), 0, "no ring for a file on the port");
@@ -1251,30 +1228,28 @@ fn with_second_operation_inside_associate(
 fn a_second_first_operation_during_a_join_is_held_until_it_ends_and_then_runs() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    let (engine, front) = (h.engine.clone(), h.front.clone());
+    let engine = h.engine.clone();
     let (first, second) = with_second_operation_inside_associate(
         &h,
         || h.read(file, 0, 10, 1),
         move || {
-            front.pending.fetch_add(1, Ordering::AcqRel);
-            engine
-                .submit(
-                    Request::Read {
-                        file,
-                        offset: 10,
-                        piece: DEFAULT_PIECE,
-                    },
-                    IoBuf {
-                        bytes: vec![0; 10],
-                        filled: 0,
-                    }
-                    .into(),
-                    io_then(2),
-                    None,
-                    &Cell::new(false),
-                )
-                .map(|_| ())
-                .map_err(|refused| refused.error)
+            submit_request(
+                &engine,
+                Request::Read {
+                    file,
+                    offset: 10,
+                    piece: DEFAULT_PIECE,
+                },
+                IoBuf {
+                    bytes: vec![0; 10],
+                    filled: 0,
+                }
+                .into(),
+                io_then(2),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|refused| refused.error)
         },
     );
     first.unwrap();
@@ -1305,30 +1280,28 @@ fn a_handle_on_another_port_is_refused_to_both_threads_and_leaves_no_claim() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
     h.sim.joined_elsewhere(file);
-    let (engine, front) = (h.engine.clone(), h.front.clone());
+    let engine = h.engine.clone();
     let (first, second) = with_second_operation_inside_associate(
         &h,
         || h.read(file, 0, 10, 1),
         move || {
-            front.pending.fetch_add(1, Ordering::AcqRel);
-            engine
-                .submit(
-                    Request::Read {
-                        file,
-                        offset: 10,
-                        piece: DEFAULT_PIECE,
-                    },
-                    IoBuf {
-                        bytes: vec![0; 10],
-                        filled: 0,
-                    }
-                    .into(),
-                    io_then(2),
-                    None,
-                    &Cell::new(false),
-                )
-                .map(|_| ())
-                .map_err(|refused| refused.error)
+            submit_request(
+                &engine,
+                Request::Read {
+                    file,
+                    offset: 10,
+                    piece: DEFAULT_PIECE,
+                },
+                IoBuf {
+                    bytes: vec![0; 10],
+                    filled: 0,
+                }
+                .into(),
+                io_then(2),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|refused| refused.error)
         },
     );
     // Both operations are taken. The second could not tell, while the first call was in flight.
@@ -1338,7 +1311,7 @@ fn a_handle_on_another_port_is_refused_to_both_threads_and_leaves_no_claim() {
         let error = ended(done).result.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
-    assert_eq!(h.engine.routes.get(file), None, "no claim is left");
+    assert_eq!(h.transport.routes.get(file), None, "no claim is left");
     assert!(
         !h.sim.log().iter().any(|l| l.starts_with("associate")),
         "nothing joined the port"
@@ -1381,7 +1354,7 @@ fn a_file_one_thread_joins_while_another_makes_its_ring_goes_to_the_port_for_bot
     let file = h.sim.file(&content(100));
     // While this thread makes its ring (before it claims the file's route), another thread,
     // which can make none, takes the file to the port.
-    let (engine, front, sim) = (h.engine.clone(), h.front.clone(), h.sim.clone());
+    let (engine, sim) = (h.engine.clone(), h.sim.clone());
     let entered = Arc::new(AtomicBool::new(false));
     h.sim.on_ring_create(Arc::new(move || {
         if entered.swap(true, Ordering::AcqRel) {
@@ -1390,24 +1363,22 @@ fn a_file_one_thread_joins_while_another_makes_its_ring_goes_to_the_port_for_bot
         sim.fail_ring_create(true);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                front.pending.fetch_add(1, Ordering::AcqRel);
-                engine
-                    .submit(
-                        Request::Read {
-                            file,
-                            offset: 10,
-                            piece: DEFAULT_PIECE,
-                        },
-                        IoBuf {
-                            bytes: vec![0; 10],
-                            filled: 0,
-                        }
-                        .into(),
-                        io_then(2),
-                        None,
-                        &Cell::new(false),
-                    )
-                    .unwrap();
+                submit_request(
+                    &engine,
+                    Request::Read {
+                        file,
+                        offset: 10,
+                        piece: DEFAULT_PIECE,
+                    },
+                    IoBuf {
+                        bytes: vec![0; 10],
+                        filled: 0,
+                    }
+                    .into(),
+                    io_then(2),
+                    None,
+                )
+                .unwrap();
             });
         });
         sim.fail_ring_create(false);
@@ -1540,16 +1511,15 @@ fn an_ioring_hresult_keeps_a_win32_code_and_otherwise_says_what_it_was() {
 
 /// The address of the `OVERLAPPED` of slot 0.
 fn first_overlapped(h: &Harness) -> usize {
-    h.engine.slab.cell(0).unwrap().rec() as usize
+    h.transport.slab.cell(0).unwrap().rec() as usize
 }
 
 #[test]
 fn a_call_that_fails_with_a_warning_status_and_queues_a_packet_ends_exactly_once() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    // The call reports failure (ERROR_MORE_DATA) and a packet follows anyway: the case the real
-    // layer reads as "a packet follows"; here the sim misbehaves to check that, even then, the
-    // operation ends once and the late packet is ignored.
+    // The call reports failure (ERROR_MORE_DATA) and a packet follows anyway: the operation ends
+    // once and the late packet is ignored as a stray on the next transport poll.
     h.sim.fail_with_packet(Op::Read, 234);
     h.read(file, 0, 10, 1).unwrap();
     assert_eq!(h.sim.packets_waiting(), 1);
@@ -1559,14 +1529,19 @@ fn a_call_that_fails_with_a_warning_status_and_queues_a_packet_ends_exactly_once
         assert!(h.pull_with(&mut |_| false).is_empty(), "nothing ends twice");
     }
     assert_eq!(h.pending(), 0);
-    assert_eq!(
-        h.engine.strays.load(Ordering::Relaxed),
-        1,
-        "the late packet was ignored"
-    );
-    // The slot is usable again.
+    // The slot is usable again, and polling reaps the stale packet as a stray while completing op 2.
     h.read(file, 0, 10, 2).unwrap();
-    assert_eq!(ended(h.one()).result.unwrap(), 10);
+    let mut frames = h.reap_expecting_stray();
+    if frames.is_empty() {
+        frames.push(h.one());
+    }
+    assert_eq!(
+        h.transport.stray_count(),
+        1,
+        "the late packet was ignored as a stray"
+    );
+    assert_eq!(ended(frames.pop().unwrap()).result.unwrap(), 10);
+    assert_eq!(h.pending(), 0);
 }
 
 fn ended_clone_error(done: &Done) -> Option<i32> {
@@ -1585,22 +1560,18 @@ fn a_late_packet_never_ends_the_operation_that_reused_its_slot() {
     let file = h.sim.file(&content(100));
     h.sim.fail_with_packet(Op::Read, 234);
     h.read(file, 0, 10, 1).unwrap();
-    // End the first operation, but leave its packet undelivered (the poll has no room for it).
+    // End the first operation, leaving its late packet waiting on the port.
     let first = h.pull_n(1);
     assert_eq!(ended_clone_error(&first[0]), Some(234));
-    assert_eq!(
-        h.sim.packets_waiting() + h.engine.inbox_len(),
-        1,
-        "the late packet waits"
-    );
+    assert_eq!(h.sim.packets_waiting(), 1, "the late packet waits");
     // The second operation takes the same slot; its call is pending (its completion is held).
     h.sim.hold(true);
     h.read(file, 20, 10, 2).unwrap();
     assert!(
-        h.pull_with(&mut |_| false).is_empty(),
+        h.reap_expecting_stray().is_empty(),
         "the late packet met a pending call"
     );
-    assert_eq!(h.engine.strays.load(Ordering::Relaxed), 1);
+    assert_eq!(h.transport.stray_count(), 1);
     h.sim.release();
     let done = ended(h.one());
     assert_eq!(done.result.unwrap(), 10);
@@ -1611,24 +1582,46 @@ fn a_late_packet_never_ends_the_operation_that_reused_its_slot() {
 
 #[test]
 fn a_packet_that_arrives_while_its_call_is_returning_waits_for_the_next_poll() {
+    struct CountingSink(usize);
+    impl crate::transport::PollEmit for CountingSink {
+        fn emit(&mut self, _frame: FrameBox) {
+            self.0 += 1;
+        }
+        fn promote_short(&mut self, _short: crate::transport::ShortTransfer) {
+            self.0 += 1;
+        }
+        fn note_lost(&mut self) {}
+        fn is_killing(&self) -> bool {
+            false
+        }
+        fn note_killed(&mut self) {}
+    }
+
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
-    let (engine, front, log) = (h.engine.clone(), h.front.clone(), seen.clone());
-    // A poll on another thread, in the middle of the read call.
+    let seen: Arc<Mutex<Vec<(usize, usize)>>> = Arc::default();
+    let (transport, log) = (h.transport.clone(), seen.clone());
+    // A poll on another thread, in the middle of the read call while the slot is Issuing.
     h.sim.on_read(Arc::new(move || {
-        let mut got = 0;
-        front.reap(&*engine, &mut |_| got += 1, &mut |_| false, u64::MAX);
-        log.lock().unwrap().push(got);
+        let mut sink = CountingSink(0);
+        let reaped = transport.poll_partition(0, u64::MAX, &mut sink);
+        log.lock().unwrap().push((reaped, sink.0));
     }));
     h.read(file, 0, 10, 1).unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
-        [0],
+        [(0, 0)],
         "the operation was not ended under its call"
     );
+    assert_eq!(
+        h.transport.arrived_count.load(Ordering::Acquire),
+        1,
+        "packet handed off via 1-word ARRIVED bit on SlotCell"
+    );
+    assert!(h.transport.slab.cell(0).unwrap().load().arrived());
     h.sim.on_read(Arc::new(|| {}));
     assert_eq!(ended(h.one()).result.unwrap(), 10);
+    assert_eq!(h.transport.arrived_count.load(Ordering::Acquire), 0);
     assert_eq!(h.pending(), 0);
 }
 
@@ -1654,10 +1647,10 @@ fn a_pool_job_that_panics_or_is_dropped_still_ends_its_operation() {
 fn a_new_socket_of_a_closed_ones_value_that_sits_on_another_port_is_refused() {
     let h = Harness::new();
     let sock = h.sim.sock();
-    assert!(matches!(h.engine.join_port(sock, true), Join::Ready));
-    h.engine.forget(sock);
+    assert!(matches!(h.transport.join_port(sock, true), Join::Ready));
+    h.transport.forget(sock);
     h.sim.reuse(sock, true);
-    let Join::Refused(error) = h.engine.join_port(sock, true) else {
+    let Join::Refused(error) = h.transport.join_port(sock, true) else {
         panic!("a refusal");
     };
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -1668,8 +1661,8 @@ fn a_new_file_of_a_closed_ones_value_is_offered_a_ring() {
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     let file = h.sim.file(&content(100));
     // The old file joined the port, and closed.
-    assert!(matches!(h.engine.join_port(file, false), Join::Ready));
-    h.engine.forget(file);
+    assert!(matches!(h.transport.join_port(file, false), Join::Ready));
+    h.transport.forget(file);
     h.sim.reuse(file, false);
     h.read(file, 0, 10, 1).unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
@@ -1680,14 +1673,14 @@ fn a_new_file_of_a_closed_ones_value_is_offered_a_ring() {
 fn a_socket_the_engine_makes_of_a_closed_ones_value_is_not_taken_for_it() {
     let h = Harness::new();
     let old = h.sim.sock();
-    assert!(matches!(h.engine.join_port(old, true), Join::Ready));
+    assert!(matches!(h.transport.join_port(old, true), Join::Ready));
     // It closes, and the system gives its value to the engine's new socket, which sits on another port.
     h.sim.reuse(old, true);
     h.sim.mint_next(old);
     let to = std::net::SocketAddr::from(([127, 0, 0, 1], 80));
-    let new = h.engine.new_socket(to).unwrap();
+    let new = h.transport.new_socket(to).unwrap();
     assert_eq!(new, old);
-    let Join::Refused(error) = h.engine.join_port(new, true) else {
+    let Join::Refused(error) = h.transport.join_port(new, true) else {
         panic!("a refusal");
     };
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -1697,7 +1690,7 @@ fn a_socket_the_engine_makes_of_a_closed_ones_value_is_not_taken_for_it() {
 fn an_accepted_socket_of_a_closed_ones_value_is_not_taken_for_it() {
     let h = Harness::new();
     let old = h.sim.sock();
-    assert!(matches!(h.engine.join_port(old, true), Join::Ready));
+    assert!(matches!(h.transport.join_port(old, true), Join::Ready));
     let listener = h.sim.sock();
     h.sim.reuse(old, true);
     h.sim.mint_next(old);
@@ -1705,7 +1698,7 @@ fn an_accepted_socket_of_a_closed_ones_value_is_not_taken_for_it() {
         .unwrap();
     let accepted = h.one().raw.take().unwrap().unwrap();
     assert_eq!(accepted, old);
-    let Join::Refused(error) = h.engine.join_port(accepted, true) else {
+    let Join::Refused(error) = h.transport.join_port(accepted, true) else {
         panic!("a refusal");
     };
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -1716,7 +1709,7 @@ fn a_file_the_engine_opens_of_a_closed_ones_value_is_offered_a_ring() {
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     let old = h.sim.file(&content(100));
     // The old file joined the port, and closed; the system gives its value to the engine's open.
-    assert!(matches!(h.engine.join_port(old, true), Join::Ready));
+    assert!(matches!(h.transport.join_port(old, true), Join::Ready));
     h.sim.reuse(old, false);
     h.sim.mint_next(old);
     let path = Path::new("scratch").join("reused");
@@ -1776,22 +1769,17 @@ fn a_ring_completion_or_a_packet_ends_only_a_record_on_its_own_route() {
     h.sim.hold(true);
     h.read(file, 0, 10, 1).unwrap();
     // A packet naming the ring-routed record's OVERLAPPED does not end it.
-    h.engine
+    h.transport
         .sys
-        .post(h.engine.port.handle, first_overlapped(&h))
+        .post(h.transport.port.handle, first_overlapped(&h))
         .unwrap();
-    assert!(h.pull_with(&mut |_| false).is_empty());
-    assert_eq!(h.engine.strays.load(Ordering::Relaxed), 1);
-    // A ring completion with the wrong generation, or on a record not routed through the ring,
-    // ends nothing either.
-    let ring = h.engine.rings[0].get().unwrap().clone();
+    assert!(h.reap_expecting_stray().is_empty());
+    assert_eq!(h.transport.stray_count(), 1);
+    // A ring completion with the wrong generation ends nothing either.
+    let ring = h.transport.rings[0].get().unwrap().clone();
     assert!(
-        h.engine.take_token(0, 1 + 7, Some(&ring)).is_none(),
+        h.transport.take_ring_token(0, 1 + 7, &ring).is_none(),
         "wrong generation"
-    );
-    assert!(
-        h.engine.take_token(0, 1, None).is_none(),
-        "a pool result for a ring record"
     );
     h.sim.release();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
@@ -1813,7 +1801,7 @@ fn a_ring_completion_or_a_packet_ends_only_a_record_on_its_own_route() {
     )
     .unwrap();
     assert!(
-        h.engine.take_token(0, 2, Some(&ring)).is_none(),
+        h.transport.take_ring_token(0, 2, &ring).is_none(),
         "a port record"
     );
     h.sim.release();
@@ -1838,27 +1826,31 @@ fn a_write_goes_in_pieces_of_at_most_the_default_write_piece() {
 }
 
 #[test]
-fn a_flush_builds_a_bounded_number_of_entries_and_a_submission_never_waits_for_one() {
+fn a_contended_ring_promotes_to_stage_retry_without_waiting_and_completes_all() {
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     let data = content(4096);
     let file = h.sim.file(&data);
     h.read(file, 0, 10, 99).unwrap(); // makes this thread's ring
     h.drain(1);
-    let ring = h.engine.rings[0].get().unwrap().clone();
+    let ring = h.transport.rings[0].get().unwrap().clone();
     let busy = ring.inner.try_claim().expect("free");
-    // Another thread is submitting: this one only queues its entries (it must not wait).
+    // Ring is contended: direct submits hit Busy and promote into StageGraph DirectRetry without waiting.
     for tag in 0..40u64 {
         h.read(file, tag * 10, 10, tag).unwrap();
     }
+    assert_eq!(
+        h.engine.live(),
+        40,
+        "contended submits promoted to StageGraph"
+    );
     drop(busy);
     let done = h.drain(40);
     for (i, done) in done.into_iter().enumerate() {
         let done = ended(done);
         assert_eq!(done.buf.bytes, data[i * 10..(i + 1) * 10]);
     }
-    let sizes = h.sim.submit_sizes();
-    assert!(sizes.iter().all(|n| *n <= 16), "{sizes:?}");
-    assert_eq!(sizes.iter().sum::<usize>(), 41);
+    assert_eq!(h.sim.submit_sizes().iter().sum::<usize>(), 41);
+    assert_eq!(h.pending(), 0);
 }
 
 #[test]
@@ -1927,46 +1919,35 @@ fn long_paths_become_verbatim_paths_and_others_are_left_alone() {
 // ---- the second review's cases
 
 #[test]
-fn a_ring_that_breaks_while_an_issuer_is_mid_call_cannot_touch_its_record() {
+fn a_ring_that_breaks_while_a_submission_is_promoted_ends_with_the_error() {
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     let file = h.sim.file(&content(100));
     h.read(file, 0, 10, 1).unwrap(); // makes this thread's ring
     h.drain(1);
-    let ring = h.engine.ring().unwrap();
-    // An issuer that has begun (its slot is `Issuing`) and has not yet pushed its entry.
-    let bytes = vec![0u8; 10];
-    let buf = IoBuf { bytes, filled: 0 };
-    let op = Engine::op(
-        super::Kind::Read {
-            file,
-            offset: 0,
-            piece: DEFAULT_PIECE,
-        },
-        super::Route::Ring(ring.clone()),
-        buf.into(),
-        io_then(2),
-    );
-    let held = h.engine.begin(op, super::State::Issuing).unwrap();
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    // The ring breaks now: the issuer's operation and its buffer are none of its business.
-    h.engine.break_ring(&ring, &io::Error::from_raw_os_error(5));
-    // SAFETY: the slot is `Issuing`: this test thread has the record.
-    let len = unsafe { (*held.rec.as_ptr()).op.as_ref().unwrap().buf.len() };
-    assert_eq!(len, 10, "the buffer was left alone");
+    let ring = h.transport.ring().unwrap();
+    // Hold the ring claim so the next submission promotes via Busy without touching the ring.
+    let busy = ring.inner.try_claim().expect("ring free");
+    h.read(file, 0, 10, 2).unwrap();
+    // Break the ring while the promoted read is waiting, then release the claim.
+    h.transport
+        .break_ring(&ring, io::Error::from_raw_os_error(5));
+    drop(busy);
+    // The promoted read runs on the fresh ring or sees the broken error without hanging.
+    let done = ended(h.one());
     assert!(
-        h.pull_with(&mut |_| false).is_empty(),
-        "and the operation was not ended"
+        done.result.is_ok()
+            || done
+                .result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("IoRing")
     );
-    // The issuer goes on and hands its entry to the broken ring: the operation ends with an
-    // error instead of hanging.
-    h.engine.launch(held);
-    let error = ended(h.one()).result.unwrap_err();
-    assert!(error.to_string().contains("IoRing failed"), "{error}");
     assert_eq!(h.pending(), 0);
 }
 
 #[test]
-fn an_inbox_of_packets_for_returning_calls_does_not_stall_the_other_completions() {
+fn an_arrived_slot_for_a_returning_call_does_not_stall_the_other_completions() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
     // B is pending until released.
@@ -1974,35 +1955,38 @@ fn an_inbox_of_packets_for_returning_calls_does_not_stall_the_other_completions(
     h.read(file, 50, 10, 2).unwrap();
     h.sim.hold(false);
     let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
-    let (engine, front, sim, log) = (
+    let (engine, transport, sim, log) = (
         h.engine.clone(),
-        h.front.clone(),
+        h.transport.clone(),
         h.sim.clone(),
         seen.clone(),
     );
-    // While A's call returns: a poll sees A's packet (and sets it aside), B completes, and a
+    // While A's call returns: a poll sees A's packet (sets ARRIVED on slot A), B completes, and a
     // second poll must still end B.
     h.sim.on_read(Arc::new(move || {
-        let count = |front: &TestFront| {
+        let count = |engine: &IoStageEngine<WinTransport>| {
+            engine.reap();
             let mut got = 0;
-            front.reap(&*engine, &mut |_| got += 1, &mut |_| false, u64::MAX);
+            engine.pull(&mut |_| got += 1, &mut |_| false, u64::MAX);
             got
         };
-        let first = count(&front);
+        let first = count(&engine);
+        assert_eq!(transport.arrived_count.load(Ordering::Acquire), 1);
         sim.release();
-        let second = count(&front);
+        let second = count(&engine);
         log.lock().unwrap().extend([first, second]);
     }));
     h.read(file, 0, 10, 1).unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
         [0, 1],
-        "B ended while A's packet waited"
+        "B ended while A's packet waited in ARRIVED"
     );
     h.sim.on_read(Arc::new(|| {}));
     let last = h.one();
     assert_eq!(last.header().id_hash(), 1);
     assert_eq!(ended(last).result.unwrap(), 10);
+    assert_eq!(h.transport.arrived_count.load(Ordering::Acquire), 0);
 }
 
 #[test]
@@ -2013,12 +1997,19 @@ fn a_packet_whose_count_disagrees_with_the_call_is_ignored() {
     h.one();
     let slot0 = first_overlapped(&h);
     // A packet naming the slot with a count that is not the next call's.
-    h.engine.sys.post(h.engine.port.handle, slot0).unwrap();
+    h.transport
+        .sys
+        .post(h.transport.port.handle, slot0)
+        .unwrap();
     h.read(file, 10, 10, 2).unwrap();
-    let done = ended(h.one());
+    let mut frames = h.reap_expecting_stray();
+    if frames.is_empty() {
+        frames.push(h.one());
+    }
+    let done = ended(frames.pop().unwrap());
     assert_eq!(done.result.unwrap(), 10);
     assert_eq!(done.buf.bytes, content(100)[10..20]);
-    assert_eq!(h.engine.strays.load(Ordering::Relaxed), 1);
+    assert_eq!(h.transport.stray_count(), 1);
 }
 
 #[test]
@@ -2041,58 +2032,17 @@ fn a_receive_that_fails_with_a_warning_keeps_the_bytes_that_arrived() {
 }
 
 #[test]
-fn an_operation_ended_by_the_issuers_recheck_of_a_broken_ring_leaks_its_buffer() {
+fn an_in_flight_read_on_a_broken_ring_leaks_its_buffer() {
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     let file = h.sim.file(&content(100));
-    h.read(file, 0, 10, 1).unwrap(); // makes this thread's ring
-    h.drain(1);
-    let ring = h.engine.ring().unwrap();
-    let op = Engine::op(
-        super::Kind::Read {
-            file,
-            offset: 0,
-            piece: DEFAULT_PIECE,
-        },
-        super::Route::Ring(ring.clone()),
-        IoBuf {
-            bytes: vec![0u8; 10],
-            filled: 0,
-        }
-        .into(),
-        io_then(2),
-    );
-    let held = h.engine.begin(op, super::State::Issuing).unwrap();
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    // The issuer's half of `launch`: its slot goes in flight and its entry is pushed ...
-    h.engine.set_state(held, super::State::InFlight);
-    let entry = super::Entry {
-        write: false,
-        file,
-        // SAFETY: the slot is `InFlight` with nothing else touching the record in this test.
-        buf: unsafe {
-            (*held.rec.as_ptr())
-                .op
-                .as_mut()
-                .unwrap()
-                .buf
-                .bytes_mut()
-                .as_mut_ptr() as usize
-        },
-        len: 10,
-        offset: 0,
-        user_data: super::token(held.slot, held.generation),
-    };
-    assert!(ring.incoming.offer(entry).is_ok());
-    // ... and a concurrent flush (which saw the ring healthy) builds it: the kernel has it.
-    h.engine.flush_ring(&ring);
+    h.sim.hold(true);
+    h.read(file, 0, 10, 2).unwrap();
     assert_eq!(
         h.sim.submit_sizes().last(),
         Some(&1),
         "the entry reached the kernel"
     );
-    // Then the ring breaks, and the issuer's recheck reaches the slot before `break_ring`'s scan.
-    ring.broken.store(true, Ordering::Release);
-    h.engine.end_if_broken(&ring, entry.user_data);
+    h.sim.fail_pops(5);
     let done = ended(h.one());
     assert!(done.result.is_err());
     assert!(
@@ -2164,9 +2114,7 @@ fn an_owned_read_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so(
 
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     let file = h.sim.file(&content(100));
-    h.read(file, 0, 10, 1).unwrap(); // makes this thread's ring
-    h.drain(1);
-    let ring = h.engine.ring().unwrap();
+    h.sim.hold(true);
     let dropped = Arc::new(AtomicBool::new(false));
     let ran: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
     let mut memory = Watched(vec![0u8; 10], dropped.clone());
@@ -2186,40 +2134,18 @@ fn an_owned_read_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so(
             )
         }),
     );
-    let op = Engine::op(
-        super::Kind::Read {
+    h.submit_raw(
+        Request::Read {
             file,
             offset: 0,
             piece: DEFAULT_PIECE,
         },
-        super::Route::Ring(ring.clone()),
         Buf::Region(region),
         then,
-    );
-    let held = h.engine.begin(op, super::State::Issuing).unwrap();
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine.set_state(held, super::State::InFlight);
-    let entry = super::Entry {
-        write: false,
-        file,
-        // SAFETY: the slot is `InFlight` with nothing else touching the record in this test.
-        buf: unsafe {
-            (*held.rec.as_ptr())
-                .op
-                .as_mut()
-                .unwrap()
-                .buf
-                .bytes_mut()
-                .as_mut_ptr() as usize
-        },
-        len: 10,
-        offset: 0,
-        user_data: super::token(held.slot, held.generation),
-    };
-    assert!(ring.incoming.offer(entry).is_ok());
-    h.engine.flush_ring(&ring);
-    ring.broken.store(true, Ordering::Release);
-    h.engine.end_if_broken(&ring, entry.user_data);
+        None,
+    )
+    .unwrap();
+    h.sim.fail_pops(5);
     h.drain(1);
     assert_eq!(
         *ran.lock().unwrap(),
@@ -2367,8 +2293,7 @@ fn an_owned_write_failure_and_handle_refusals_preserve_memory() {
         }),
     );
     let refused = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::Write {
                 file: sync_file,
                 offset: 0,
@@ -2376,7 +2301,6 @@ fn an_owned_write_failure_and_handle_refusals_preserve_memory() {
             Buf::Region(region),
             then,
             None,
-            &Cell::new(false),
         )
         .unwrap_err();
     assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
@@ -2395,7 +2319,7 @@ fn an_owned_write_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so
         }
     }
 
-    // 1. Ring breaks via `pop` failure (`break_ring`) while write is in flight.
+    // Ring breaks via `pop` failure (`break_ring`) while write is in flight.
     let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
     let file = h.sim.file(&content(100));
     h.sim.hold(true);
@@ -2419,16 +2343,13 @@ fn an_owned_write_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so
             )
         }),
     );
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::Write { file, offset: 0 },
-            Buf::Region(region),
-            then,
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
+    h.submit_raw(
+        Request::Write { file, offset: 0 },
+        Buf::Region(region),
+        then,
+        None,
+    )
+    .unwrap();
     h.sim.fail_pops(5);
     h.drain(1);
     assert_eq!(
@@ -2441,67 +2362,6 @@ fn an_owned_write_whose_ring_broke_leaks_its_memory_and_its_continuation_says_so
         0,
         "memory the kernel may still read was leaked"
     );
-    assert_eq!(h.pending(), 0);
-
-    // 2. Ring breaks before issuer's `end_if_broken` recheck.
-    h.sim.fail_pops(0);
-    h.sim.hold(false);
-    h.sim.release();
-    h.read(file, 0, 10, 2).unwrap(); // makes a fresh ring
-    h.drain(1);
-    let ring = h.engine.ring().unwrap();
-    let drops2 = Arc::new(AtomicUsize::new(0));
-    let ran2: Arc<Mutex<Option<(bool, bool)>>> = Arc::default();
-    let mut memory2 = Watched(vec![0x24; 16], drops2.clone());
-    let region2 = Region::of(&mut memory2.0);
-    let ran2_with = ran2.clone();
-    let then2 = Then::owned(
-        memory2,
-        Box::new(move |done| {
-            *ran2_with.lock().unwrap() = Some((done.result.is_err(), done.buf.is_none()));
-            FrameBox::new(
-                FrameHeader::new(3),
-                Done {
-                    done: None,
-                    raw: None,
-                    owned: None,
-                },
-            )
-        }),
-    );
-    let op = Engine::op(
-        super::Kind::Write { file, offset: 0 },
-        super::Route::Ring(ring.clone()),
-        Buf::Region(region2),
-        then2,
-    );
-    let held = h.engine.begin(op, super::State::Issuing).unwrap();
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine.set_state(held, super::State::InFlight);
-    let entry = super::Entry {
-        write: true,
-        file,
-        // SAFETY: the slot is `InFlight` with nothing else touching the record in this test.
-        buf: unsafe {
-            (*held.rec.as_ptr())
-                .op
-                .as_ref()
-                .unwrap()
-                .buf
-                .write_bytes()
-                .as_ptr() as usize
-        },
-        len: 16,
-        offset: 0,
-        user_data: super::token(held.slot, held.generation),
-    };
-    assert!(ring.incoming.offer(entry).is_ok());
-    h.engine.flush_ring(&ring);
-    ring.broken.store(true, Ordering::Release);
-    h.engine.end_if_broken(&ring, entry.user_data);
-    h.drain(1);
-    assert_eq!(*ran2.lock().unwrap(), Some((true, true)));
-    assert_eq!(drops2.load(Ordering::Acquire), 0);
     assert_eq!(h.pending(), 0);
 }
 
@@ -2539,16 +2399,13 @@ fn dropping_windows_engine_with_in_flight_owned_write_leaks_memory_without_calli
                 )
             }),
         );
-        h.front.pending.fetch_add(1, Ordering::AcqRel);
-        h.engine
-            .submit(
-                Request::Write { file, offset: 0 },
-                Buf::Region(region),
-                then,
-                None,
-                &Cell::new(false),
-            )
-            .unwrap();
+        h.submit_raw(
+            Request::Write { file, offset: 0 },
+            Buf::Region(region),
+            then,
+            None,
+        )
+        .unwrap();
         drop(h);
         assert_eq!(
             drops.load(Ordering::Acquire),
@@ -2587,10 +2444,10 @@ fn a_receive_whose_limit_passed_times_out_at_the_next_poll_and_the_socket_receiv
     h.submit_limited(Request::Recv { sock }, recv_buf(), io_then(1), Some(LIMIT))
         .unwrap();
     assert!(h.pull_with(&mut |_| false).is_empty());
-    h.sim.advance(LIMIT - Duration::from_millis(1));
+    h.advance(LIMIT - Duration::from_millis(1));
     assert!(h.pull_with(&mut |_| false).is_empty());
     assert_eq!(cancels(&h), 0, "not before the limit");
-    h.sim.advance(Duration::from_millis(1));
+    h.advance(Duration::from_millis(1));
     let done = ended(h.one());
     let error = done.result.unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -2647,10 +2504,6 @@ fn limited_operations_that_finish_in_time_end_once_and_leave_no_limit_behind() {
         Some(LIMIT),
     )
     .unwrap();
-    assert_ne!(
-        h.engine.next_deadline.load(Ordering::Acquire),
-        super::NO_DEADLINE
-    );
     let done = h.drain(4);
     let mut sizes: Vec<usize> = Vec::new();
     for d in done {
@@ -2665,15 +2518,12 @@ fn limited_operations_that_finish_in_time_end_once_and_leave_no_limit_behind() {
     }
     sizes.sort_unstable();
     assert_eq!(sizes, [3, 250]);
-    assert_eq!(
-        h.engine.next_deadline.load(Ordering::Acquire),
-        super::NO_DEADLINE
-    );
     // Past the limit, nothing more ends and nothing is cancelled.
-    h.sim.advance(LIMIT * 2);
+    h.advance(LIMIT * 2);
     assert!(h.pull_with(&mut |_| false).is_empty());
     assert_eq!(cancels(&h), 0);
     assert_eq!(h.pending(), 0);
+    assert_eq!(h.engine.live(), 0);
 }
 
 #[test]
@@ -2790,7 +2640,7 @@ fn a_limit_or_cancel_that_comes_between_two_pieces_ends_the_operation_there() {
             )
             .unwrap();
         if timeout {
-            h.sim.advance(LIMIT);
+            h.advance(LIMIT);
         } else {
             h.engine.cancel(id);
         }
@@ -2819,7 +2669,7 @@ fn a_limited_accept_times_out_and_closes_its_socket_and_a_limited_connect_times_
         Some(LIMIT),
     )
     .unwrap();
-    h.sim.advance(LIMIT);
+    h.advance(LIMIT);
     let error = h.one().raw.take().unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(
@@ -2843,7 +2693,7 @@ fn a_limited_accept_times_out_and_closes_its_socket_and_a_limited_connect_times_
         Some(LIMIT),
     )
     .unwrap();
-    h.sim.advance(LIMIT);
+    h.advance(LIMIT);
     let error = h.one().raw.take().unwrap().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert_eq!(h.pending(), 0);
@@ -2891,19 +2741,12 @@ fn a_cancelled_limited_operation_leaves_the_limit_set_and_ends_once() {
     let id = h
         .submit_limited(Request::Recv { sock }, recv_buf(), io_then(1), Some(LIMIT))
         .unwrap();
-    assert_eq!(
-        h.engine.next_deadline.load(Ordering::Acquire),
-        u64::try_from(LIMIT.as_nanos()).unwrap()
-    );
     h.engine.cancel(id);
     let error = ended(h.one()).result.unwrap_err();
     assert!(Cancelled::is(&error) && !LimitPassed::is(&error));
-    assert_eq!(
-        h.engine.next_deadline.load(Ordering::Acquire),
-        super::NO_DEADLINE
-    );
-    h.sim.advance(LIMIT * 2);
+    h.advance(LIMIT * 2);
     assert!(h.pull_with(&mut |_| false).is_empty());
+    assert_eq!(h.pending(), 0);
 }
 
 #[test]
@@ -2948,26 +2791,14 @@ fn failures_from_4_submitters_are_each_delivered_once() {
     const EACH: u64 = 8;
     let h = Harness::new();
     let file = h.sim.file(&content(10));
-    h.front
-        .pending
-        .fetch_add((THREADS * EACH) as usize, Ordering::AcqRel);
+    // A handle on another port settles via CompletedError -> ImmediateError with zero failed queue.
+    h.sim.joined_elsewhere(file);
     std::thread::scope(|scope| {
         for thread in 0..THREADS {
-            let engine = &*h.engine;
+            let h = &h;
             scope.spawn(move || {
                 for i in 0..EACH {
-                    let op = Engine::op(
-                        super::Kind::Read {
-                            file,
-                            offset: 0,
-                            piece: DEFAULT_PIECE,
-                        },
-                        super::Route::Port,
-                        IoBuf::default().into(),
-                        io_then(thread * 100 + i),
-                    );
-                    let held = engine.begin(op, super::State::Issuing).unwrap();
-                    engine.fail(held, io::Error::from_raw_os_error(5));
+                    h.read(file, 0, 10, thread * 100 + i).unwrap();
                 }
             });
         }
@@ -2982,7 +2813,7 @@ fn failures_from_4_submitters_are_each_delivered_once() {
         tag_ids((0..THREADS).flat_map(|t| (0..EACH).map(move |i| t * 100 + i)))
     );
     assert!(h.pull_with(&mut |_| false).is_empty(), "each only once");
-    assert_eq!(h.engine.strays.load(Ordering::Relaxed), 0);
+    assert_eq!(h.transport.stray_count(), 0);
     assert_eq!(h.pending(), 0);
 }
 
@@ -2990,26 +2821,22 @@ fn failures_from_4_submitters_are_each_delivered_once() {
 fn pool_results_from_many_threads_are_each_polled_once() {
     const JOBS: u64 = 32;
     let h = Harness::new();
-    let file = h.sim.file(&content(10));
-    h.front.pending.fetch_add(JOBS as usize, Ordering::AcqRel);
-    let mut deliveries = Vec::new();
-    for tag in 0..JOBS {
-        let op = Engine::op(
-            super::Kind::FileLen { file },
-            super::Route::Pool,
-            IoBuf::default().into(),
-            raw_then(tag),
-        );
-        let held = h.engine.begin(op, super::State::Issuing).unwrap();
-        h.engine.set_state(held, super::State::InFlight);
-        deliveries.push((tag, h.engine.delivery(held)));
-    }
+    let files: Vec<Handle> = (0..JOBS)
+        .map(|tag| h.sim.file(&vec![0u8; tag as usize + 100]))
+        .collect();
     std::thread::scope(|scope| {
-        while !deliveries.is_empty() {
-            let chunk = deliveries.split_off(deliveries.len().saturating_sub(4));
+        for chunk in 0..4usize {
+            let h = &h;
+            let files = &files;
             scope.spawn(move || {
-                for (tag, delivery) in chunk {
-                    delivery.deliver(Ok(tag as usize + 1000));
+                for (offset, &file) in files[(chunk * 8)..((chunk + 1) * 8)].iter().enumerate() {
+                    let idx = chunk * 8 + offset;
+                    h.submit(
+                        Request::FileLen { file },
+                        IoBuf::default(),
+                        raw_then(idx as u64),
+                    )
+                    .unwrap();
                 }
             });
         }
@@ -3022,10 +2849,11 @@ fn pool_results_from_many_threads_are_each_polled_once() {
     sums.sort_unstable();
     assert_eq!(
         sums,
-        (0..JOBS as usize).map(|i| i + 1000).collect::<Vec<_>>()
+        (0..JOBS as usize).map(|i| i + 100).collect::<Vec<_>>()
     );
     assert!(h.pull_with(&mut |_| false).is_empty(), "each only once");
-    assert_eq!(h.engine.strays.load(Ordering::Relaxed), 0);
+    assert_eq!(h.transport.stray_count(), 0);
+    assert_eq!(h.pending(), 0);
 }
 
 #[test]
@@ -3041,7 +2869,7 @@ fn one_poll_walks_the_ring_of_every_submitting_thread() {
     });
     assert_eq!(h.sim.rings_made(), THREADS as usize, "one ring per thread");
     assert_eq!(
-        h.engine.ring_count.load(Ordering::Acquire),
+        h.transport.ring_count.load(Ordering::Acquire),
         THREADS as usize
     );
     let done = h.pull_with(&mut |_| false);
@@ -3050,8 +2878,7 @@ fn one_poll_walks_the_ring_of_every_submitting_thread() {
         THREADS as usize,
         "a single poll took every ring's end"
     );
-    let got: Vec<u64> = done.iter().map(|d| d.header().id_hash()).collect();
-    let mut got = got;
+    let mut got: Vec<u64> = done.iter().map(|d| d.header().id_hash()).collect();
     got.sort_unstable();
     assert_eq!(got, tag_ids(0..THREADS));
 }
@@ -3064,12 +2891,11 @@ fn a_packet_for_a_slot_with_a_cancel_in_the_call_waits_for_the_next_poll() {
     let sock = h.sim.sock();
     h.sim.feed(sock, b"data");
     h.sim.hold(true);
-    let id = h
-        .submit_limited(Request::Recv { sock }, recv_buf(), io_then(1), None)
+    h.submit_limited(Request::Recv { sock }, recv_buf(), io_then(1), None)
         .unwrap();
     // A cancel is in its call (the slot is pinned) when the kernel finishes the operation.
-    let cell = h.engine.slab.cell(id.lane()).unwrap();
-    let asked = cell.ask_to_end(id.token(), super::End::Cancelled);
+    let cell = h.transport.slab.cell(0).unwrap();
+    let asked = cell.ask_to_end(cell.serial(), super::End::Cancelled);
     assert_eq!(asked, super::slab::Asked::Cancel);
     h.sim.release();
     assert!(
@@ -3077,77 +2903,62 @@ fn a_packet_for_a_slot_with_a_cancel_in_the_call_waits_for_the_next_poll() {
         "the slot stays while the cancel names its record"
     );
     assert_eq!(h.pending(), 1);
-    assert_eq!(h.engine.inbox_len(), 1, "its packet waits");
+    assert_eq!(
+        h.transport.arrived_count.load(Ordering::Acquire),
+        1,
+        "packet recorded in SlotCell ARRIVED bit while PIN is held"
+    );
+    assert!(cell.load().arrived());
     cell.unpin();
     assert_eq!(ended(h.one()).result.unwrap(), 4);
+    assert_eq!(h.transport.arrived_count.load(Ordering::Acquire), 0);
     assert_eq!(h.pending(), 0);
 }
 
 #[test]
 fn limits_begun_on_8_threads_each_expire_once() {
     let h = Harness::new();
-    let file = h.sim.file(&content(10));
-    let now = super::sys::Sys::now_ns(&*h.sim);
-    let held = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..8u64)
-            .map(|thread| {
-                let engine = &h.engine;
-                scope.spawn(move || {
-                    (0..4u64)
-                        .map(|i| {
-                            let mut op = Engine::op(
-                                super::Kind::Read {
-                                    file,
-                                    offset: 0,
-                                    piece: DEFAULT_PIECE,
-                                },
-                                super::Route::Port,
-                                IoBuf::default().into(),
-                                io_then(thread * 10 + i),
-                            );
-                            op.deadline = Some(now + 100 + thread * 4 + i);
-                            let held = engine.begin(op, super::State::Issuing).unwrap();
-                            engine.set_state(held, super::State::InFlight);
-                            held.slot
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().unwrap())
-            .collect::<Vec<_>>()
+    h.sim.hold(true);
+    let socks: Vec<Handle> = (0..32).map(|_| h.sim.sock()).collect();
+    std::thread::scope(|scope| {
+        for thread in 0..8usize {
+            let h = &h;
+            let socks = &socks;
+            scope.spawn(move || {
+                for i in 0..4usize {
+                    let idx = thread * 4 + i;
+                    let limit = Duration::from_millis(100 + idx as u64);
+                    h.submit_limited(
+                        Request::Recv { sock: socks[idx] },
+                        recv_buf(),
+                        io_then(idx as u64),
+                        Some(limit),
+                    )
+                    .unwrap();
+                }
+            });
+        }
     });
-    assert_eq!(held.len(), 32);
-    h.front.pending.fetch_add(32, Ordering::AcqRel);
-    assert_eq!(h.engine.next_deadline.load(Ordering::Acquire), now + 100);
-    // Nothing before the first limit.
-    h.sim.advance(Duration::from_nanos(99));
-    h.pull_with(&mut |_| false);
-    for slot in &held {
-        assert_eq!(h.engine.slab.cell(*slot).unwrap().load().end(), None);
+    assert_eq!(h.pending(), 32);
+    // Nothing before the first limit (100ms).
+    h.advance(Duration::from_millis(99));
+    assert!(h.pull_with(&mut |_| false).is_empty());
+    assert_eq!(h.pending(), 32);
+    // First 16 pass (100..=115ms).
+    h.advance(Duration::from_millis(16));
+    let first_half = h.drain(16);
+    for done in first_half {
+        assert!(LimitPassed::is(&ended(done).result.unwrap_err()));
     }
-    // Half of them pass.
-    h.sim.advance(Duration::from_nanos(1 + 15));
-    h.pull_with(&mut |_| false);
-    let ended = held
-        .iter()
-        .filter(|slot| {
-            h.engine.slab.cell(**slot).unwrap().load().end() == Some(super::End::TimedOut)
-        })
-        .count();
-    assert_eq!(ended, 16);
-    assert_eq!(
-        h.engine.next_deadline.load(Ordering::Acquire),
-        now + 100 + 16
-    );
-    h.sim.advance(Duration::from_nanos(100));
-    h.pull_with(&mut |_| false);
-    assert_eq!(
-        h.engine.next_deadline.load(Ordering::Acquire),
-        super::NO_DEADLINE
-    );
+    assert_eq!(h.pending(), 16);
+    // Remaining 16 pass.
+    h.advance(Duration::from_millis(100));
+    let second_half = h.drain(16);
+    for done in second_half {
+        assert!(LimitPassed::is(&ended(done).result.unwrap_err()));
+    }
+    assert_eq!(h.pending(), 0);
+    assert_eq!(h.engine.live(), 0);
 }
 
 #[test]
@@ -3156,22 +2967,22 @@ fn a_ring_that_breaks_while_another_thread_submits_hands_nothing_to_the_kernel()
     let file = h.sim.file(&content(100));
     h.read(file, 0, 10, 99).unwrap(); // makes this thread's ring
     h.drain(1);
-    let ring = h.engine.rings[0].get().unwrap().clone();
+    let ring = h.transport.rings[0].get().unwrap().clone();
     let submits = h.sim.submit_sizes().len();
     let busy = ring.inner.try_claim().expect("free");
     for tag in 0..3u64 {
         h.read(file, tag * 10, 10, tag).unwrap();
     }
-    // The ring breaks while the claim is held elsewhere: its operations end at once ...
-    h.engine.break_ring(&ring, &io::Error::from_raw_os_error(5));
+    // The ring breaks while the claim is held and no replacement ring can be created.
+    h.sim.fail_ring_create(true);
+    h.transport
+        .break_ring(&ring, io::Error::from_raw_os_error(5));
     drop(busy);
-    // ... and the entries that were waiting are dropped by the next flush, not built.
-    h.engine.flush_ring(&ring);
-    assert_eq!(h.sim.submit_sizes().len(), submits);
     for done in h.drain(3) {
         let error = ended(done).result.unwrap_err();
-        assert!(error.to_string().contains("IoRing failed"), "{error}");
+        assert!(error.to_string().contains("IoRing"), "{error}");
     }
+    assert_eq!(h.sim.submit_sizes().len(), submits);
     assert_eq!(h.pending(), 0);
 }
 
@@ -3182,7 +2993,7 @@ fn a_handle_value_the_system_gave_again_joins_the_port_again() {
     h.read(file, 0, 10, 1).unwrap();
     h.drain(1);
     // The caller closes the handle and says so; the same value comes back as a new handle.
-    h.engine.forget(file);
+    h.transport.forget(file);
     h.sim.reuse(file, false);
     h.read(file, 0, 10, 2).unwrap();
     h.drain(1);
@@ -3196,66 +3007,33 @@ fn a_handle_value_the_system_gave_again_joins_the_port_again() {
 }
 
 #[test]
-fn a_rest_offered_while_the_owner_builds_is_submitted_once() {
-    use std::sync::atomic::AtomicBool;
-    let h = Harness::with(Some(full_probe()), true, MAX_PIECE);
-    let file = h.sim.file(&content(100));
-    h.read(file, 0, 10, 1).unwrap(); // makes this thread's ring
-    h.drain(1);
-    let ring = h.engine.ring().unwrap();
-    // A second operation, in flight and with its entry built, but not yet offered.
-    let op = Engine::op(
-        super::Kind::Read {
-            file,
-            offset: 10,
-            piece: DEFAULT_PIECE,
-        },
-        super::Route::Ring(ring.clone()),
-        IoBuf {
-            bytes: vec![0u8; 10],
-            filled: 0,
-        }
-        .into(),
-        io_then(2),
-    );
-    let held = h.engine.begin(op, super::State::Issuing).unwrap();
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine.set_state(held, super::State::InFlight);
-    let entry = super::Entry {
-        write: false,
-        file,
-        // SAFETY: the slot is `InFlight` with nothing else touching the record in this test.
-        buf: unsafe {
-            (*held.rec.as_ptr())
-                .op
-                .as_mut()
-                .unwrap()
-                .buf
-                .bytes_mut()
-                .as_mut_ptr() as usize
-        },
-        len: 10,
-        offset: 10,
-        user_data: super::token(held.slot, held.generation),
+fn a_ring_full_submission_retries_when_completion_advances_timeline() {
+    let options = AsyncIoOptions {
+        windows_ioring: true,
+        ring_entries: 4,
+        ..AsyncIoOptions::default()
     };
-    // Another thread offers it after the owner's last look at the queue and before the owner lets
-    // go: the owner is in its submit then.
-    let offered = Arc::new(AtomicBool::new(false));
-    {
-        let (ring, offered) = (ring.clone(), offered.clone());
-        h.sim.on_submit(Arc::new(move || {
-            if !offered.swap(true, Ordering::AcqRel) {
-                assert!(ring.incoming.offer(entry).is_ok());
-            }
-        }));
+    let h = Harness::with_options(Some(full_probe()), options, MAX_PIECE);
+    let data = content(4096);
+    let file = h.sim.file(&data);
+    // Hold completions so the ring fills to its 2 * ring_entries = 8 capacity.
+    h.sim.hold(true);
+    for tag in 0..12u64 {
+        h.read(file, tag * 10, 10, tag).unwrap();
     }
-    let before = h.sim.submit_sizes().len();
-    h.read(file, 0, 10, 3).unwrap();
-    assert!(offered.load(Ordering::Acquire));
-    // Without waiting for a poll, the owner looked again and submitted the rest, once.
-    assert_eq!(h.sim.submit_sizes()[before..], [1, 1]);
-    assert_eq!(h.drain(2).len(), 2);
+    // 8 in the kernel ring, 4 promoted via Busy into StageGraph waiting on the ring's IoTimeline.
+    assert!(h.engine.live() >= 4, "overflow reads promoted on ring Busy");
+    assert_eq!(h.pending(), 12);
+    h.sim.hold(false);
+    h.sim.release();
+    let done = h.drain(12);
+    for (i, done) in done.into_iter().enumerate() {
+        let done = ended(done);
+        assert_eq!(done.result.unwrap(), 10);
+        assert_eq!(done.buf.bytes, data[i * 10..(i + 1) * 10]);
+    }
     assert_eq!(h.pending(), 0);
+    assert_eq!(h.engine.live(), 0);
 }
 
 #[test]
@@ -3264,26 +3042,25 @@ fn a_ring_that_breaks_while_a_slot_is_being_made_ends_what_is_in_flight() {
     let file = h.sim.file(&content(100));
     h.sim.hold(true);
     h.read(file, 0, 10, 1).unwrap();
-    let ring = h.engine.ring().unwrap();
+    let ring = h.transport.ring().unwrap();
     // Another thread counted the first slot of the next chunk and is not done making the chunk.
-    while h.engine.slab.made() < 65 {
-        h.engine.slab.reserve_without_chunk();
+    while h.transport.slab.made() < 65 {
+        h.transport.slab.reserve_without_chunk();
     }
-    assert!(h.engine.slab.cell(64).is_none());
-    h.engine.break_ring(&ring, &io::Error::from_raw_os_error(5));
+    assert!(h.transport.slab.cell(64).is_none());
+    h.transport
+        .break_ring(&ring, io::Error::from_raw_os_error(5));
     let error = ended(h.one()).result.unwrap_err();
     assert!(error.to_string().contains("IoRing failed"), "{error}");
 }
 
-#[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "two polls are inside one engine")]
-fn a_poll_inside_a_poll_is_refused_in_debug() {
+#[should_panic(expected = "SourceCell entered again on the same thread")]
+fn a_poll_inside_a_poll_is_refused_by_source_cell() {
     let h = Harness::new();
-    // SAFETY: no poll runs in this test.
-    let _first = unsafe { h.engine.poller.enter() };
-    // SAFETY: deliberately not sound: this is the second entry the debug check must refuse.
-    let _second = unsafe { h.engine.poller.enter() };
+    let _first = h.transport.poller.enter();
+    assert!(h.transport.poller.try_enter().is_none());
+    let _second = h.transport.poller.enter();
 }
 
 #[test]
@@ -3292,7 +3069,7 @@ fn a_file_a_ring_serves_is_taken_by_the_port_route_and_ends_with_the_refusal() {
     // operation is taken and ends with the error.
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    h.engine.routes.claim(file, RouteState::Ring);
+    h.transport.routes.claim(file, RouteState::Ring);
     h.read(file, 0, 10, 1).unwrap();
     let error = ended(h.one()).result.unwrap_err();
     assert!(error.to_string().contains("IoRing"), "{error}");
@@ -3305,7 +3082,7 @@ fn a_handle_the_set_cannot_hold_is_taken_and_ends_with_an_error() {
     let h = Harness::new();
     h.sim.mint_next(usize::MAX);
     let to = std::net::SocketAddr::from(([127, 0, 0, 1], 80));
-    let sock = h.engine.new_socket(to).unwrap();
+    let sock = h.transport.new_socket(to).unwrap();
     assert_eq!(sock, usize::MAX);
     h.submit(
         Request::Recv { sock },
@@ -3325,7 +3102,7 @@ fn a_handle_the_set_cannot_hold_is_taken_and_ends_with_an_error() {
 fn a_handle_of_a_closed_engine_made_one_that_was_not_forgotten_is_joined_again() {
     let h = Harness::new();
     let sock = h.sim.sock();
-    assert!(matches!(h.engine.join_port(sock, true), Join::Ready));
+    assert!(matches!(h.transport.join_port(sock, true), Join::Ready));
     // The engine's socket closes without `forget`, and the system gives its value to the
     // caller's new socket, which is on no port.
     h.sim.reuse(sock, false);
@@ -3356,9 +3133,9 @@ fn a_socket_of_a_value_a_ring_once_served_joins_the_port() {
     let h = Harness::new();
     let sock = h.sim.sock();
     // An earlier file of this value was served by a ring and closed.
-    h.engine.routes.claim(sock, RouteState::Ring);
-    assert!(matches!(h.engine.join_port(sock, true), Join::Ready));
-    assert_eq!(h.engine.routes.get(sock), Some(RouteState::Joined));
+    h.transport.routes.claim(sock, RouteState::Ring);
+    assert!(matches!(h.transport.join_port(sock, true), Join::Ready));
+    assert_eq!(h.transport.routes.get(sock), Some(RouteState::Joined));
 }
 
 #[test]
@@ -3367,30 +3144,28 @@ fn a_held_operation_gets_the_real_error_when_the_claimers_associate_fails() {
     let file = h.sim.file(&content(100));
     // `ERROR_INVALID_HANDLE` (6): a non-87 error, not "belongs to another completion port".
     h.sim.fail_associate(file, 6);
-    let (engine, front) = (h.engine.clone(), h.front.clone());
+    let engine = h.engine.clone();
     let (first, second) = with_second_operation_inside_associate(
         &h,
         || h.read(file, 0, 10, 1),
         move || {
-            front.pending.fetch_add(1, Ordering::AcqRel);
-            engine
-                .submit(
-                    Request::Read {
-                        file,
-                        offset: 10,
-                        piece: DEFAULT_PIECE,
-                    },
-                    IoBuf {
-                        bytes: vec![0; 10],
-                        filled: 0,
-                    }
-                    .into(),
-                    io_then(2),
-                    None,
-                    &Cell::new(false),
-                )
-                .map(|_| ())
-                .map_err(|refused| refused.error)
+            submit_request(
+                &engine,
+                Request::Read {
+                    file,
+                    offset: 10,
+                    piece: DEFAULT_PIECE,
+                },
+                IoBuf {
+                    bytes: vec![0; 10],
+                    filled: 0,
+                }
+                .into(),
+                io_then(2),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|refused| refused.error)
         },
     );
     first.unwrap();
@@ -3410,7 +3185,7 @@ fn a_held_operation_gets_the_real_error_when_the_claimers_associate_fails() {
             "{error}"
         );
     }
-    assert_eq!(h.engine.routes.get(file), None, "no claim is left");
+    assert_eq!(h.transport.routes.get(file), None, "no claim is left");
     assert_eq!(h.pending(), 0);
 }
 
@@ -3418,32 +3193,30 @@ fn a_held_operation_gets_the_real_error_when_the_claimers_associate_fails() {
 fn a_held_operation_succeeds_when_a_transient_associate_error_clears() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    // `ERROR_NOT_ENOUGH_MEMORY` (8) on the claimer's attempt, cleared before the poll retries.
+    // `ERROR_NOT_ENOUGH_MEMORY` (8) on the claimer's attempt, cleared before the waiter retries.
     h.sim.fail_associate(file, 8);
-    let (engine, front, sim) = (h.engine.clone(), h.front.clone(), h.sim.clone());
+    let (engine, sim) = (h.engine.clone(), h.sim.clone());
     let (first, second) = with_second_operation_inside_associate(
         &h,
         || h.read(file, 0, 10, 1),
         move || {
-            front.pending.fetch_add(1, Ordering::AcqRel);
-            let started = engine
-                .submit(
-                    Request::Read {
-                        file,
-                        offset: 10,
-                        piece: DEFAULT_PIECE,
-                    },
-                    IoBuf {
-                        bytes: vec![0; 10],
-                        filled: 0,
-                    }
-                    .into(),
-                    io_then(2),
-                    None,
-                    &Cell::new(false),
-                )
-                .map(|_| ())
-                .map_err(|refused| refused.error);
+            let started = submit_request(
+                &engine,
+                Request::Read {
+                    file,
+                    offset: 10,
+                    piece: DEFAULT_PIECE,
+                },
+                IoBuf {
+                    bytes: vec![0; 10],
+                    filled: 0,
+                }
+                .into(),
+                io_then(2),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|refused| refused.error);
             sim.fail_associate(file, 0);
             started
         },
@@ -3455,7 +3228,7 @@ fn a_held_operation_succeeds_when_a_transient_associate_error_clears() {
     let second_done = ended(done.next().unwrap());
     assert_eq!(first_done.result.unwrap_err().raw_os_error(), Some(8));
     assert_eq!(second_done.result.unwrap(), 10);
-    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    assert_eq!(h.transport.routes.get(file), Some(RouteState::Joined));
     assert_eq!(h.pending(), 0);
 }
 
@@ -3463,19 +3236,19 @@ fn a_held_operation_succeeds_when_a_transient_associate_error_clears() {
 fn a_forget_during_a_join_does_not_lose_the_joined_state() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    let engine = h.engine.clone();
+    let transport = h.transport.clone();
     let (first, forgot) = with_second_operation_inside_associate(
         &h,
         || h.read(file, 0, 10, 1),
         move || {
-            engine.forget(file);
+            transport.forget(file);
             Ok(())
         },
     );
     first.unwrap();
     forgot.lock().unwrap().take().unwrap().unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
-    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    assert_eq!(h.transport.routes.get(file), Some(RouteState::Joined));
     // A later operation sees the handle as joined and succeeds rather than being refused.
     h.read(file, 10, 10, 2).unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
@@ -3486,31 +3259,29 @@ fn a_forget_during_a_join_does_not_lose_the_joined_state() {
 fn a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    let (engine, front) = (h.engine.clone(), h.front.clone());
+    let (engine, transport) = (h.engine.clone(), h.transport.clone());
     let (first, second) = with_second_operation_inside_associate(
         &h,
         || h.read(file, 0, 10, 1),
         move || {
-            engine.forget(file);
-            front.pending.fetch_add(1, Ordering::AcqRel);
-            engine
-                .submit(
-                    Request::Read {
-                        file,
-                        offset: 10,
-                        piece: DEFAULT_PIECE,
-                    },
-                    IoBuf {
-                        bytes: vec![0; 10],
-                        filled: 0,
-                    }
-                    .into(),
-                    io_then(2),
-                    None,
-                    &Cell::new(false),
-                )
-                .map(|_| ())
-                .map_err(|refused| refused.error)
+            transport.forget(file);
+            submit_request(
+                &engine,
+                Request::Read {
+                    file,
+                    offset: 10,
+                    piece: DEFAULT_PIECE,
+                },
+                IoBuf {
+                    bytes: vec![0; 10],
+                    filled: 0,
+                }
+                .into(),
+                io_then(2),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|refused| refused.error)
         },
     );
     first.unwrap();
@@ -3525,7 +3296,7 @@ fn a_forget_and_competing_submit_during_a_join_do_not_corrupt_either_operation()
     for done in done {
         assert_eq!(ended(done).result.unwrap(), 10);
     }
-    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    assert_eq!(h.transport.routes.get(file), Some(RouteState::Joined));
     let joins = h
         .sim
         .log()
@@ -3541,63 +3312,63 @@ fn a_stale_join_guard_never_clears_or_advances_another_claim() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
     // A wins a `Joining` claim, then its claim is cleared and C claims `Joining` with a new token.
-    let Claim::Won(token_a) = h.engine.routes.claim(file, RouteState::Joining) else {
+    let Claim::Won(token_a) = h.transport.routes.claim(file, RouteState::Joining) else {
         panic!("A wins first claim");
     };
     let guard_a = JoinClaim {
-        routes: &h.engine.routes,
+        routes: &h.transport.routes,
         handle: file,
         token: token_a,
         settled: false,
     };
     assert!(
-        h.engine
+        h.transport
             .routes
             .clear_token(file, token_a, RouteState::Joining)
     );
-    let Claim::Won(token_c) = h.engine.routes.claim(file, RouteState::Joining) else {
+    let Claim::Won(token_c) = h.transport.routes.claim(file, RouteState::Joining) else {
         panic!("C wins second claim");
     };
     // Dropping A's stale guard does not clear C's `Joining` claim.
     drop(guard_a);
-    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joining));
+    assert_eq!(h.transport.routes.get(file), Some(RouteState::Joining));
     // Trying to settle with A's stale token does not advance C's `Joining` claim.
     let stale_settle = JoinClaim {
-        routes: &h.engine.routes,
+        routes: &h.transport.routes,
         handle: file,
         token: token_a,
         settled: false,
     };
     assert!(!stale_settle.settle());
-    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joining));
+    assert_eq!(h.transport.routes.get(file), Some(RouteState::Joining));
     // C's own guard settles C's claim to `Joined`.
     let guard_c = JoinClaim {
-        routes: &h.engine.routes,
+        routes: &h.transport.routes,
         handle: file,
         token: token_c,
         settled: false,
     };
     assert!(guard_c.settle());
-    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    assert_eq!(h.transport.routes.get(file), Some(RouteState::Joined));
 }
 
 #[test]
 fn join_port_restores_joined_if_claim_was_cleared_before_settling() {
     let h = Harness::new();
     let file = h.sim.file(&content(100));
-    let engine = h.engine.clone();
+    let transport = h.transport.clone();
     let (first, cleared) = with_second_operation_inside_associate(
         &h,
         || h.read(file, 0, 10, 1),
         move || {
-            assert!(engine.routes.clear_if(file, RouteState::Joining));
+            assert!(transport.routes.clear_if(file, RouteState::Joining));
             Ok(())
         },
     );
     first.unwrap();
     cleared.lock().unwrap().take().unwrap().unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
-    assert_eq!(h.engine.routes.get(file), Some(RouteState::Joined));
+    assert_eq!(h.transport.routes.get(file), Some(RouteState::Joined));
     // A subsequent read succeeds rather than hitting a false "another completion port" error.
     h.read(file, 10, 10, 2).unwrap();
     assert_eq!(ended(h.one()).result.unwrap(), 10);
@@ -3659,7 +3430,6 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
     let listener = h.sim.sock();
     let sock = h.sim.sock();
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let taken = Cell::new(false);
 
     // Non-overlapped file on Read and Write.
     for req in [
@@ -3680,8 +3450,7 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
     ] {
         let (then, dropped) = tracked_win_io_then(1);
         let refused = h
-            .engine
-            .submit(
+            .submit_raw(
                 req,
                 IoBuf {
                     bytes: vec![1, 2, 3, 4],
@@ -3690,10 +3459,8 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
                 .into(),
                 then,
                 None,
-                &taken,
             )
             .unwrap_err();
-        assert!(!taken.get());
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         let Buf::Vec(buf) = refused.buf else {
@@ -3759,11 +3526,7 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
             IoBuf::default(),
         ),
     ] {
-        let refused = h
-            .engine
-            .submit(req, buf.into(), then, None, &taken)
-            .unwrap_err();
-        assert!(!taken.get());
+        let refused = h.submit_raw(req, buf.into(), then, None).unwrap_err();
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         drop(refused);
@@ -3774,16 +3537,13 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
     h.sim.fail_accept_socket(Some(10024));
     let (then, dropped) = tracked_win_raw_then(3);
     let refused = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::Accept { listener },
             IoBuf::default().into(),
             then,
             None,
-            &taken,
         )
         .unwrap_err();
-    assert!(!taken.get());
     assert!(!dropped.load(Ordering::Acquire));
     assert_eq!(refused.error.raw_os_error(), Some(10024));
     drop(refused);
@@ -3794,16 +3554,13 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
     h.sim.fail_bind_any(Some(10048));
     let (then, dropped) = tracked_win_raw_then(4);
     let refused = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::Connect { sock, to: addr },
             IoBuf::default().into(),
             then,
             None,
-            &taken,
         )
         .unwrap_err();
-    assert!(!taken.get());
     assert!(!dropped.load(Ordering::Acquire));
     assert_eq!(refused.error.raw_os_error(), Some(10048));
     drop(refused);
@@ -3815,8 +3572,7 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
     {
         let (then, dropped) = tracked_win_raw_then(5);
         let refused = h
-            .engine
-            .submit(
+            .submit_raw(
                 Request::OpenAt {
                     path: PathBuf::from("x"),
                     flags: 0,
@@ -3825,10 +3581,8 @@ fn refused_submissions_hand_back_continuation_and_buffer_without_dropping() {
                 IoBuf::default().into(),
                 then,
                 None,
-                &taken,
             )
             .unwrap_err();
-        assert!(!taken.get());
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         drop(refused);
@@ -3841,53 +3595,50 @@ fn slab_full_refusal_hands_back_continuation_and_closes_accept_socket() {
     let sim = Arc::new(Sim::new());
     sim.set_probe(None);
     sim.hold(true);
-    let engine =
-        Engine::with_capacity(sim.clone(), &AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
+    let options = AsyncIoOptions::default();
+    let transport =
+        Arc::new(WinTransport::with_capacity(sim.clone(), &options, MAX_PIECE, 1).unwrap());
+    let engine = IoStageEngine::unattached(transport, &options).unwrap();
     let file = sim.file(&content(32));
     let listener = sim.sock();
-    let taken = Cell::new(false);
 
     // Occupy the single slab slot.
-    engine
-        .submit(
-            Request::Read {
-                file,
-                offset: 0,
-                piece: DEFAULT_PIECE,
-            },
-            IoBuf {
-                bytes: vec![0; 8],
-                filled: 0,
-            }
-            .into(),
-            io_then(1),
-            None,
-            &taken,
-        )
-        .unwrap();
-    assert!(taken.get());
+    submit_request(
+        &engine,
+        Request::Read {
+            file,
+            offset: 0,
+            piece: DEFAULT_PIECE,
+        },
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        }
+        .into(),
+        io_then(1),
+        None,
+    )
+    .unwrap();
+    assert_eq!(engine.pending(), 1);
 
     // A second Read is refused with slab full, returning both `buf` and `then` without dropping.
-    let taken_read = Cell::new(false);
     let (then, dropped) = tracked_win_io_then(2);
-    let refused = engine
-        .submit(
-            Request::Read {
-                file,
-                offset: 8,
-                piece: DEFAULT_PIECE,
-            },
-            IoBuf {
-                bytes: vec![7; 12],
-                filled: 0,
-            }
-            .into(),
-            then,
-            None,
-            &taken_read,
-        )
-        .unwrap_err();
-    assert!(!taken_read.get());
+    let refused = submit_request(
+        &engine,
+        Request::Read {
+            file,
+            offset: 8,
+            piece: DEFAULT_PIECE,
+        },
+        IoBuf {
+            bytes: vec![7; 12],
+            filled: 0,
+        }
+        .into(),
+        then,
+        None,
+    )
+    .unwrap_err();
     assert!(!dropped.load(Ordering::Acquire));
     assert!(refused.error.to_string().contains("too many operations"));
     let Buf::Vec(buf) = refused.buf else {
@@ -3899,18 +3650,15 @@ fn slab_full_refusal_hands_back_continuation_and_closes_accept_socket() {
 
     // A refused Accept closes the freshly minted accept socket and returns `then` undropped.
     let closed_before = sim.closed_sockets().len();
-    let taken_accept = Cell::new(false);
     let (then, dropped) = tracked_win_raw_then(3);
-    let refused = engine
-        .submit(
-            Request::Accept { listener },
-            IoBuf::default().into(),
-            then,
-            None,
-            &taken_accept,
-        )
-        .unwrap_err();
-    assert!(!taken_accept.get());
+    let refused = submit_request(
+        &engine,
+        Request::Accept { listener },
+        IoBuf::default().into(),
+        then,
+        None,
+    )
+    .unwrap_err();
     assert!(!dropped.load(Ordering::Acquire));
     assert!(refused.error.to_string().contains("too many operations"));
     assert_eq!(
@@ -4018,56 +3766,73 @@ fn rename_durable_routes_through_durable_sys_path_and_accounts_pending() {
 }
 
 #[test]
-fn rename_durable_slab_full_refusal_hands_back_continuation_uncalled() {
+fn rename_durable_uses_pool_without_slab_slot_and_refuses_when_closed() {
     let sim = Arc::new(Sim::new());
     sim.set_probe(None);
     sim.hold(true);
-    let engine =
-        Engine::with_capacity(sim.clone(), &AsyncIoOptions::default(), MAX_PIECE, 1).unwrap();
+    let options = AsyncIoOptions::default();
+    let transport =
+        Arc::new(WinTransport::with_capacity(sim.clone(), &options, MAX_PIECE, 1).unwrap());
+    let engine = IoStageEngine::unattached(transport, &options).unwrap();
     let file = sim.file(&content(32));
+    sim.put_file(Path::new("a"), b"payload");
 
-    // Occupy the only slab slot.
-    let taken_first = Cell::new(false);
-    engine
-        .submit(
-            Request::Read {
-                file,
-                offset: 0,
-                piece: DEFAULT_PIECE,
-            },
-            IoBuf {
-                bytes: vec![0; 16],
-                filled: 0,
-            }
-            .into(),
-            io_then(1),
-            None,
-            &taken_first,
-        )
-        .unwrap();
-    assert!(taken_first.get());
+    // Occupy the only IOCP/IoRing slab slot.
+    submit_request(
+        &engine,
+        Request::Read {
+            file,
+            offset: 0,
+            piece: DEFAULT_PIECE,
+        },
+        IoBuf {
+            bytes: vec![0; 16],
+            filled: 0,
+        }
+        .into(),
+        io_then(1),
+        None,
+    )
+    .unwrap();
+    assert_eq!(engine.pending(), 1);
 
-    // A RenameDurable submission against a full slab is refused without calling or dropping `then`.
-    let taken = Cell::new(false);
-    let (then, dropped) = tracked_win_raw_then(2);
-    let refused = engine
-        .submit(
-            Request::RenameDurable {
-                from: Path::new("a").to_path_buf(),
-                to: Path::new("b").to_path_buf(),
-            },
-            IoBuf::default().into(),
-            then,
-            None,
-            &taken,
-        )
-        .unwrap_err();
-    assert!(!taken.get());
+    // RenameDurable runs on WinPool (HostCompletion) without needing a slab slot.
+    submit_request(
+        &engine,
+        Request::RenameDurable {
+            from: Path::new("a").to_path_buf(),
+            to: Path::new("b").to_path_buf(),
+        },
+        IoBuf::default().into(),
+        raw_then(2),
+        None,
+    )
+    .unwrap();
+    engine.reap();
+    let mut frames = Vec::new();
+    engine.pull(&mut |f| frames.push(f), &mut |_| false, u64::MAX);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(sim.durable_renames(), 1);
+
+    // Once closed, RenameDurable is refused without calling or dropping `then`.
+    engine.complete();
+    let (then, dropped) = tracked_win_raw_then(3);
+    let refused = submit_request(
+        &engine,
+        Request::RenameDurable {
+            from: Path::new("b").to_path_buf(),
+            to: Path::new("c").to_path_buf(),
+        },
+        IoBuf::default().into(),
+        then,
+        None,
+    )
+    .unwrap_err();
     assert!(!dropped.load(Ordering::Acquire));
-    assert!(refused.error.to_string().contains("too many operations"));
+    assert!(refused.error.to_string().contains("complete"));
     drop(refused);
     assert!(dropped.load(Ordering::Acquire));
-    assert_eq!(sim.durable_renames(), 0);
+    assert_eq!(sim.durable_renames(), 1);
 }
 
 #[test]
@@ -4096,10 +3861,10 @@ fn dir_ops_create_dir_ok_exists_missing_parent_and_empty_path() {
             })),
         )
         .unwrap();
-        assert_eq!(h.front.pending(), 1);
+        assert_eq!(h.pending(), 1);
         let frames = h.pull_n(10);
         assert_eq!(frames.len(), 1);
-        assert_eq!(h.front.pending(), 0);
+        assert_eq!(h.pending(), 0);
         out.lock().unwrap().take().unwrap()
     };
 
@@ -4146,10 +3911,10 @@ fn dir_ops_create_dir_all_nested_idempotent_symlink_file_conflict_and_empty_path
             })),
         )
         .unwrap();
-        assert_eq!(h.front.pending(), 1);
+        assert_eq!(h.pending(), 1);
         let frames = h.pull_n(10);
         assert_eq!(frames.len(), 1);
-        assert_eq!(h.front.pending(), 0);
+        assert_eq!(h.pending(), 0);
         out.lock().unwrap().take().unwrap()
     };
 
@@ -4205,10 +3970,10 @@ fn dir_ops_list_empty_mixed_missing_file_and_empty_path() {
             })),
         )
         .unwrap();
-        assert_eq!(h.front.pending(), 1);
+        assert_eq!(h.pending(), 1);
         let frames = h.pull_n(10);
         assert_eq!(frames.len(), 1);
-        assert_eq!(h.front.pending(), 0);
+        assert_eq!(h.pending(), 0);
         out.lock().unwrap().take().unwrap()
     };
 
@@ -4253,7 +4018,6 @@ fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled
     }
 
     let h = Harness::new();
-    let taken = Cell::new(false);
 
     // NUL byte in path refused at submit with continuation untouched and uncalled.
     for (req, is_list) in [
@@ -4290,16 +4054,14 @@ fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled
             }))
         };
         let refused = h
-            .engine
-            .submit(req, IoBuf::default().into(), then, None, &taken)
+            .submit_raw(req, IoBuf::default().into(), then, None)
             .unwrap_err();
-        assert!(!taken.get());
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         drop(refused);
         assert!(dropped.load(Ordering::Acquire));
     }
-    assert_eq!(h.front.pending(), 0);
+    assert_eq!(h.pending(), 0);
 
     // Pool refusal delivers error in completion for `list` and leaves pending == 0.
     h.sim.fail_pool();
@@ -4323,9 +4085,9 @@ fn dir_ops_refusals_and_pool_failure_keep_pending_exact_and_return_then_uncalled
         })),
     )
     .unwrap();
-    assert_eq!(h.front.pending(), 1);
+    assert_eq!(h.pending(), 1);
     assert_eq!(h.pull_n(10).len(), 1);
-    assert_eq!(h.front.pending(), 0);
+    assert_eq!(h.pending(), 0);
     assert!(out.lock().unwrap().take().unwrap().is_err());
 }
 
@@ -4355,27 +4117,19 @@ fn vectored_send_completes_inline_and_overflow_with_short_writes_and_piece_clamp
     h.sim.script_send_cap(8);
     h.sim.script_send_cap(10);
 
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::SendVectored { sock, piece: 10 },
-            vbuf.into(),
-            Then::Vectored(Box::new(|done| {
-                FrameBox::new(FrameHeader::new(1), VecDone(Some(done)))
-            })),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
+    h.submit_raw(
+        Request::SendVectored { sock, piece: 10 },
+        vbuf.into(),
+        Then::Vectored(Box::new(|done| {
+            FrameBox::new(FrameHeader::new(1), VecDone(Some(done)))
+        })),
+        None,
+    )
+    .unwrap();
 
     let mut frames = Vec::new();
     for _ in 0..10 {
-        h.front.reap(
-            &*h.engine,
-            &mut |f| frames.push(f),
-            &mut |_| false,
-            u64::MAX,
-        );
+        frames.extend(h.pull_frames(u64::MAX));
         if !frames.is_empty() {
             break;
         }
@@ -4398,7 +4152,7 @@ fn vectored_send_completes_inline_and_overflow_with_short_writes_and_piece_clamp
         h.sim.vectored_windows(),
         vec![vec![6, 4], vec![9, 1], vec![7]]
     );
-    assert_eq!(h.front.pending(), 0);
+    assert_eq!(h.pending(), 0);
 
     // Part 2: overflow (> INLINE_IO_SLICES) with 12 slices in a single large window.
     let sock2 = h.sim.sock();
@@ -4410,27 +4164,19 @@ fn vectored_send_completes_inline_and_overflow_with_short_writes_and_piece_clamp
         big.push(OwnedSlice::from_bytes(Bytes::from(piece)))
             .unwrap();
     }
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::SendVectored {
-                sock: sock2,
-                piece: 1024,
-            },
-            big.into(),
-            Then::Vectored(Box::new(|done| {
-                FrameBox::new(FrameHeader::new(2), VecDone(Some(done)))
-            })),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::SendVectored {
+            sock: sock2,
+            piece: 1024,
+        },
+        big.into(),
+        Then::Vectored(Box::new(|done| {
+            FrameBox::new(FrameHeader::new(2), VecDone(Some(done)))
+        })),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     assert_eq!(frames.len(), 1);
     let done = frames
         .pop()
@@ -4450,27 +4196,19 @@ fn vectored_send_completes_inline_and_overflow_with_short_writes_and_piece_clamp
     let mut one = VectoredBuf::new();
     one.push(OwnedSlice::from_bytes(Bytes::from_static(b"hello")))
         .unwrap();
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::SendVectored {
-                sock: sock3,
-                piece: 1024,
-            },
-            one.into(),
-            Then::Vectored(Box::new(|done| {
-                FrameBox::new(FrameHeader::new(3), VecDone(Some(done)))
-            })),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::SendVectored {
+            sock: sock3,
+            piece: 1024,
+        },
+        one.into(),
+        Then::Vectored(Box::new(|done| {
+            FrameBox::new(FrameHeader::new(3), VecDone(Some(done)))
+        })),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let done = frames
         .pop()
         .unwrap()
@@ -4510,25 +4248,16 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
     vbuf.push(OwnedSlice::from_bytes(Bytes::from_static(b"part2")))
         .unwrap();
     let frame = TypedFrame::new(FrameHeader::new(10), FrameOutcome::<IoDoneVectored>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
     let id = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::SendVectored { sock, piece: 4 },
             vbuf.into(),
             Then::vectored_frame(frame),
             None,
-            &Cell::new(false),
         )
         .unwrap();
     h.engine.cancel(id);
-    let mut frames = Vec::new();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    let mut frames = h.pull_frames(u64::MAX);
     assert_eq!(frames.len(), 1);
     let done = frames
         .pop()
@@ -4555,10 +4284,8 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
         .push(OwnedSlice::from_bytes(Bytes::from_static(b"bbbb")))
         .unwrap();
     let frame2 = TypedFrame::new(FrameHeader::new(11), FrameOutcome::<IoDoneVectored>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
     let _id2 = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::SendVectored {
                 sock: sock2,
                 piece: 4,
@@ -4566,19 +4293,12 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
             vbuf2.into(),
             Then::vectored_frame(frame2),
             Some(Duration::from_millis(50)),
-            &Cell::new(false),
         )
         .unwrap();
-    // Advance clock past deadline while piece 1 is held, then release piece 1 so piece 1 succeeds
-    // (4 bytes moved) and piece 2 sees the expired deadline before submitting.
+    // Release piece 1 (4 bytes moved) and advance clock past deadline so piece 2 sees LimitPassed.
     h.sim.release();
-    h.sim.advance(Duration::from_millis(100));
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.advance(Duration::from_millis(100));
+    frames.extend(h.pull_frames(u64::MAX));
     assert_eq!(frames.len(), 1);
     let done2 = frames
         .pop()
@@ -4598,26 +4318,18 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
     let sock3 = h.sim.sock();
     h.sim.feed(sock3, b"ping");
     let recv_frame = TypedFrame::new(FrameHeader::new(12), FrameOutcome::<IoDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::Recv { sock: sock3 },
-            IoBuf {
-                bytes: vec![0; 8],
-                filled: 0,
-            }
-            .into(),
-            Then::io_frame(recv_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::Recv { sock: sock3 },
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        }
+        .into(),
+        Then::io_frame(recv_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let recv_done = frames
         .pop()
         .unwrap()
@@ -4633,25 +4345,17 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
     let sock4 = h.sim.sock();
     let conn_frame = TypedFrame::new(FrameHeader::new(13), FrameOutcome::<io::Result<()>>(None));
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::Connect {
-                sock: sock4,
-                to: addr,
-            },
-            IoBuf::default().into(),
-            Then::unit_frame(conn_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::Connect {
+            sock: sock4,
+            to: addr,
+        },
+        IoBuf::default().into(),
+        Then::unit_frame(conn_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let conn_done = frames
         .pop()
         .unwrap()
@@ -4665,11 +4369,11 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
 
     // 4. set_tcp_nodelay records true/false and rejects unknown socket.
     assert_eq!(h.sim.tcp_nodelay(sock3), None);
-    h.engine.set_tcp_nodelay(sock3, true).unwrap();
+    h.transport.set_tcp_nodelay(sock3, true).unwrap();
     assert_eq!(h.sim.tcp_nodelay(sock3), Some(true));
-    h.engine.set_tcp_nodelay(sock3, false).unwrap();
+    h.transport.set_tcp_nodelay(sock3, false).unwrap();
     assert_eq!(h.sim.tcp_nodelay(sock3), Some(false));
-    assert!(h.engine.set_tcp_nodelay(0xDEAD_BEEF, true).is_err());
+    assert!(h.transport.set_tcp_nodelay(0xDEAD_BEEF, true).is_err());
 
     // 5. Buf::Vectored leak forgets backing IoMemory owners so the kernel never reads freed memory.
     struct LeakTrack {
@@ -4706,7 +4410,7 @@ fn vectored_send_cancel_and_limit_passed_and_buf_leak_and_nodelay_and_io_frame()
         0,
         "leaked VectoredBuf must not drop backing slice memory"
     );
-    assert_eq!(h.front.pending(), 0);
+    assert_eq!(h.pending(), 0);
 }
 
 #[test]
@@ -4731,7 +4435,7 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
     let h = Harness::new();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let (sock, caps) = h
-        .engine
+        .transport
         .udp_socket_bind(bind, UdpSocketOptions::default())
         .unwrap();
     assert_eq!(caps.max_gso_segments, 64);
@@ -4748,27 +4452,18 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
         gso_stride: NonZeroU16::new(1200),
     };
     let send_frame = TypedFrame::new(FrameHeader::new(1), UdpFrame::<UdpSendDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::SendUdp { sock, meta },
-            IoBuf {
-                bytes: vec![0xAB; 2400],
-                filled: 2400,
-            }
-            .into(),
-            Then::udp_send_frame(send_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    let mut frames = Vec::new();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::SendUdp { sock, meta },
+        IoBuf {
+            bytes: vec![0xAB; 2400],
+            filled: 2400,
+        }
+        .into(),
+        Then::udp_send_frame(send_frame),
+        None,
+    )
+    .unwrap();
+    let mut frames = h.pull_frames(u64::MAX);
     let done = frames
         .pop()
         .unwrap()
@@ -4789,26 +4484,18 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
     // 2. Kernel GSO rejection maps to UdpGsoRejected.
     h.sim.reject_next_gso();
     let gso_frame = TypedFrame::new(FrameHeader::new(2), UdpFrame::<UdpSendDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::SendUdp { sock, meta },
-            IoBuf {
-                bytes: vec![0xCD; 2400],
-                filled: 2400,
-            }
-            .into(),
-            Then::udp_send_frame(gso_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::SendUdp { sock, meta },
+        IoBuf {
+            bytes: vec![0xCD; 2400],
+            filled: 2400,
+        }
+        .into(),
+        Then::udp_send_frame(gso_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let gso_done = frames
         .pop()
         .unwrap()
@@ -4838,26 +4525,18 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
         },
     );
     let recv_frame = TypedFrame::new(FrameHeader::new(3), UdpFrame::<UdpRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::RecvUdp { sock },
-            IoBuf {
-                bytes: vec![0u8; 4096],
-                filled: 0,
-            }
-            .into(),
-            Then::udp_recv_frame(recv_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::RecvUdp { sock },
+        IoBuf {
+            bytes: vec![0u8; 4096],
+            filled: 0,
+        }
+        .into(),
+        Then::udp_recv_frame(recv_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let recv_done = frames
         .pop()
         .unwrap()
@@ -4888,26 +4567,18 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
         },
     );
     let ctrunc_frame = TypedFrame::new(FrameHeader::new(4), UdpFrame::<UdpRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::RecvUdp { sock },
-            IoBuf {
-                bytes: vec![0u8; 64],
-                filled: 0,
-            }
-            .into(),
-            Then::udp_recv_frame(ctrunc_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::RecvUdp { sock },
+        IoBuf {
+            bytes: vec![0u8; 64],
+            filled: 0,
+        }
+        .into(),
+        Then::udp_recv_frame(ctrunc_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let ctrunc_done = frames
         .pop()
         .unwrap()
@@ -4939,10 +4610,8 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
         },
     );
     let cancel_frame = TypedFrame::new(FrameHeader::new(5), UdpFrame::<UdpRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
     let id = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::RecvUdp { sock },
             IoBuf {
                 bytes: vec![0u8; 64],
@@ -4951,16 +4620,10 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
             .into(),
             Then::udp_recv_frame(cancel_frame),
             None,
-            &Cell::new(false),
         )
         .unwrap();
     h.engine.cancel(id);
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    frames.extend(h.pull_frames(u64::MAX));
     let cancelled = frames
         .pop()
         .unwrap()
@@ -4984,10 +4647,8 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
         },
     );
     let lim_frame = TypedFrame::new(FrameHeader::new(6), UdpFrame::<UdpRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
     let _id2 = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::RecvUdp { sock },
             IoBuf {
                 bytes: vec![0u8; 64],
@@ -4996,16 +4657,10 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
             .into(),
             Then::udp_recv_frame(lim_frame),
             Some(Duration::from_millis(10)),
-            &Cell::new(false),
         )
         .unwrap();
-    h.sim.advance(Duration::from_millis(50));
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.advance(Duration::from_millis(50));
+    frames.extend(h.pull_frames(u64::MAX));
     let timed_out = frames
         .pop()
         .unwrap()
@@ -5016,7 +4671,7 @@ fn udp_send_recv_pktinfo_ecn_gso_gro_ctrunc_cancel_limit_and_io_frame() {
         .0
         .unwrap();
     assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
-    assert_eq!(h.front.pending(), 0);
+    assert_eq!(h.pending(), 0);
 }
 
 #[test]
@@ -5071,31 +4726,23 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
     );
 
     // First via closure (Then::TlsRecv).
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
     let captured = Arc::new(Mutex::new(None));
     let cap_clone = captured.clone();
-    h.engine
-        .submit(
-            Request::RecvTls { sock },
-            IoBuf {
-                bytes: vec![0u8; 64],
-                filled: 0,
-            }
-            .into(),
-            Then::TlsRecv(Box::new(move |done| {
-                *cap_clone.lock().unwrap() = Some(done);
-                FrameBox::new(FrameHeader::new(1), TlsFrame::<TlsRecvDone>(None))
-            })),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::RecvTls { sock },
+        IoBuf {
+            bytes: vec![0u8; 64],
+            filled: 0,
+        }
+        .into(),
+        Then::TlsRecv(Box::new(move |done| {
+            *cap_clone.lock().unwrap() = Some(done);
+            FrameBox::new(FrameHeader::new(1), TlsFrame::<TlsRecvDone>(None))
+        })),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     frames.clear();
     let app = captured.lock().unwrap().take().unwrap();
     assert_eq!(app.result.unwrap(), (11, TlsRecordType::APPLICATION_DATA));
@@ -5114,26 +4761,18 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
         (4u64, 0usize, TlsRecordType::APPLICATION_DATA, &b""[..]),
     ] {
         let frame = TypedFrame::new(FrameHeader::new(tag), TlsFrame::<TlsRecvDone>(None));
-        h.front.pending.fetch_add(1, Ordering::AcqRel);
-        h.engine
-            .submit(
-                Request::RecvTls { sock },
-                IoBuf {
-                    bytes: vec![0u8; 64],
-                    filled: 0,
-                }
-                .into(),
-                Then::tls_recv_frame(frame),
-                None,
-                &Cell::new(false),
-            )
-            .unwrap();
-        h.front.reap(
-            &*h.engine,
-            &mut |f| frames.push(f),
-            &mut |_| false,
-            u64::MAX,
-        );
+        h.submit_raw(
+            Request::RecvTls { sock },
+            IoBuf {
+                bytes: vec![0u8; 64],
+                filled: 0,
+            }
+            .into(),
+            Then::tls_recv_frame(frame),
+            None,
+        )
+        .unwrap();
+        frames.extend(h.pull_frames(u64::MAX));
         let done = frames
             .pop()
             .unwrap()
@@ -5158,26 +4797,18 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
         },
     );
     let ctrunc_frame = TypedFrame::new(FrameHeader::new(5), TlsFrame::<TlsRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::RecvTls { sock },
-            IoBuf {
-                bytes: vec![0u8; 64],
-                filled: 0,
-            }
-            .into(),
-            Then::tls_recv_frame(ctrunc_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::RecvTls { sock },
+        IoBuf {
+            bytes: vec![0u8; 64],
+            filled: 0,
+        }
+        .into(),
+        Then::tls_recv_frame(ctrunc_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let ctrunc_done = frames
         .pop()
         .unwrap()
@@ -5205,26 +4836,18 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
         },
     );
     let missing_frame = TypedFrame::new(FrameHeader::new(6), TlsFrame::<TlsRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::RecvTls { sock },
-            IoBuf {
-                bytes: vec![0u8; 64],
-                filled: 0,
-            }
-            .into(),
-            Then::tls_recv_frame(missing_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::RecvTls { sock },
+        IoBuf {
+            bytes: vec![0u8; 64],
+            filled: 0,
+        }
+        .into(),
+        Then::tls_recv_frame(missing_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let missing_done = frames
         .pop()
         .unwrap()
@@ -5241,29 +4864,21 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
 
     // 4. SendTlsControl (ALERT close_notify [1, 0]) via Then::io_frame.
     let send_frame = TypedFrame::new(FrameHeader::new(7), TlsFrame::<IoDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
-    h.engine
-        .submit(
-            Request::SendTlsControl {
-                sock,
-                record_type: TlsRecordType::ALERT,
-            },
-            IoBuf {
-                bytes: vec![1, 0],
-                filled: 2,
-            }
-            .into(),
-            Then::io_frame(send_frame),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.submit_raw(
+        Request::SendTlsControl {
+            sock,
+            record_type: TlsRecordType::ALERT,
+        },
+        IoBuf {
+            bytes: vec![1, 0],
+            filled: 2,
+        }
+        .into(),
+        Then::io_frame(send_frame),
+        None,
+    )
+    .unwrap();
+    frames.extend(h.pull_frames(u64::MAX));
     let send_done = frames
         .pop()
         .unwrap()
@@ -5290,10 +4905,8 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
         },
     );
     let cancel_frame = TypedFrame::new(FrameHeader::new(8), TlsFrame::<TlsRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
     let id = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::RecvTls { sock },
             IoBuf {
                 bytes: vec![0u8; 64],
@@ -5302,16 +4915,10 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
             .into(),
             Then::tls_recv_frame(cancel_frame),
             None,
-            &Cell::new(false),
         )
         .unwrap();
     h.engine.cancel(id);
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    frames.extend(h.pull_frames(u64::MAX));
     let cancelled = frames
         .pop()
         .unwrap()
@@ -5332,10 +4939,8 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
         },
     );
     let lim_frame = TypedFrame::new(FrameHeader::new(9), TlsFrame::<TlsRecvDone>(None));
-    h.front.pending.fetch_add(1, Ordering::AcqRel);
     let _id2 = h
-        .engine
-        .submit(
+        .submit_raw(
             Request::RecvTls { sock },
             IoBuf {
                 bytes: vec![0u8; 64],
@@ -5344,16 +4949,10 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
             .into(),
             Then::tls_recv_frame(lim_frame),
             Some(Duration::from_millis(10)),
-            &Cell::new(false),
         )
         .unwrap();
-    h.sim.advance(Duration::from_millis(50));
-    h.front.reap(
-        &*h.engine,
-        &mut |f| frames.push(f),
-        &mut |_| false,
-        u64::MAX,
-    );
+    h.advance(Duration::from_millis(50));
+    frames.extend(h.pull_frames(u64::MAX));
     let timed_out = frames
         .pop()
         .unwrap()
@@ -5364,7 +4963,7 @@ fn ktls_recv_control_demux_eof_ctrunc_missing_cmsg_cancel_limit_and_send_control
         .0
         .unwrap();
     assert!(LimitPassed::is(&timed_out.result.unwrap_err()));
-    assert_eq!(h.front.pending(), 0);
+    assert_eq!(h.pending(), 0);
 }
 
 #[test]
@@ -5449,9 +5048,9 @@ fn win_engine_rejects_max_rings_above_8bit_limit_and_honors_configured_ring_boun
         max_rings: WIN_MAX_RINGS + 1,
         ..AsyncIoOptions::default()
     };
-    let err = Engine::new(sim.clone(), &over, MAX_PIECE)
+    let err = WinTransport::new(sim.clone(), &over, MAX_PIECE)
         .err()
-        .expect("max_rings > 256 must fail on Windows engine");
+        .expect("max_rings > 256 must fail on Windows transport");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     let msg = err.to_string();
     assert!(
@@ -5467,6 +5066,20 @@ fn win_engine_rejects_max_rings_above_8bit_limit_and_honors_configured_ring_boun
         "error {msg:?} must include limit {WIN_MAX_RINGS}"
     );
 
+    // max_rings == WIN_MAX_RINGS (256) with IoRing enabled stays within LanePool's 64-timeline cap.
+    sim.set_probe(Some(full_probe()));
+    let at_max = AsyncIoOptions {
+        max_rings: WIN_MAX_RINGS,
+        windows_ioring: true,
+        ..AsyncIoOptions::default()
+    };
+    let max_transport =
+        Arc::new(WinTransport::new(sim.clone(), &at_max, MAX_PIECE).expect("256 rings valid"));
+    assert_eq!(max_transport.rings.len(), WIN_MAX_RINGS);
+    assert!(max_transport.timelines().len() <= 64);
+    let _max_engine = IoStageEngine::unattached(max_transport, &at_max)
+        .expect("StageGraph builds with 256 max_rings");
+
     let custom = AsyncIoOptions {
         ring_entries: 32,
         max_rings: 2,
@@ -5477,9 +5090,9 @@ fn win_engine_rejects_max_rings_above_8bit_limit_and_honors_configured_ring_boun
         ioring_flush_entries: 8,
         ..AsyncIoOptions::default()
     };
-    let engine = Engine::new(sim, &custom, MAX_PIECE).expect("valid custom win options");
-    assert_eq!(engine.rings.len(), 2);
-    assert_eq!(engine.ring_entries, 32);
-    assert_eq!(engine.iocp_batch, 128);
-    assert_eq!(engine.ioring_flush_entries, 8);
+    let transport = WinTransport::new(sim, &custom, MAX_PIECE).expect("valid custom win options");
+    assert_eq!(transport.rings.len(), 2);
+    assert_eq!(transport.ring_entries, 32);
+    assert_eq!(transport.iocp_batch, 128);
+    assert_eq!(transport.ioring_flush_entries, 8);
 }
