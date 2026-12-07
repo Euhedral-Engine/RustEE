@@ -2,25 +2,24 @@
 
 Each `AsyncIo` instance delegates OS operations to one internal `Engine` implementation chosen at `AsyncIo::open_with_options`.
 
-## 1. Linux & Android `io_uring` Engine ([`src/uring.rs`](../../../../euhedral-io/src/uring.rs))
+## 1. Linux & Android `io_uring` Transport ([`src/uring.rs`](../../../../euhedral-io/src/uring.rs))
 
 ### Per-Thread Rings, `ClaimCell` Submission, and Cancel Reserve
 
-- **Lock-free ring table:** `Uring::rings` is a fixed `Box<[OnceLock<Arc<Ring>>]>` of `MAX_RINGS` (`256`) slots indexed by `ring_count: AtomicUsize` (cached per thread in `thread_local! static MINE`). Each `Ring` opens `RING_ENTRIES` (`256`) SQEs and `512` CQEs.
-- **Contention-free SQ handoff (`Ring::sq`, `incoming`, `Backlog`):**
-  - Any submitter, cross-thread `cancel(OpId)`, or short-piece reap resumption offers its `Item` (`One`, `Linked(Box<[squeue::Entry; 2]>, deadline_ns)`, or `Cancel(user_data)`) to `Ring::incoming` (`MpscQueue`), sets `needs_flush = true` (`SeqCst`), and tries `sq.try_claim()` (`ClaimCell<Queue>`).
-  - If `sq` is held by another thread, the caller returns immediately; the holder releases via `release_seq_cst()` and re-drains whenever `needs_flush` is set.
-  - [`uring/backlog.rs`](../../../../euhedral-io/src/uring/backlog.rs) buffers items waiting for `in_kernel < capacity - reserve` in a FIFO + `IndexedHeap` of deadlines: an operation canceled or expiring while still in `Backlog` finishes directly into `Queue::ended` without ever entering the kernel!
+- **Lock-free ring table:** `UringTransport::rings` is a fixed `Box<[OnceLock<Arc<Ring>>]>` sized by `AsyncIoOptions::max_rings` (default `256`) indexed by `ring_count: AtomicUsize` (cached per thread in `thread_local! static MINE`). Each `Ring` opens `ring_entries` (default `256`) SQEs and `ring_entries * cq_multiplier` (default `512`) CQEs, and advances its `IoTimeline` on every CQE reaped so parked `StageError::Retry` work wakes automatically.
+- **Direct SQ submission and `StageGraph` backpressure ([`src/stages.rs`](../../../../euhedral-io/src/stages.rs), [`src/transport.rs`](../../../../euhedral-io/src/transport.rs)):**
+  - Single-shot operations claim the thread's `Ring` via `sq.try_claim()` (`ClaimCell`), allocate an `OpSlab` slot, bind `CancelBinder` strictly before pushing the SQE, and submit directly to the kernel ring.
+  - If `sq` is contended or SQ/CQ room is full (respecting `Ring::reserve`), `try_submit_primitive` returns `Busy` with all inputs untouched so `IoStageEngine` promotes the operation into `StageGraph` (`StageError::Retry`) with no private backlog queue.
+  - Cross-thread `cancel(OpId)` marks `CANCELLED | CANCEL_NEEDED` atomically in `OpSlab`; if `sq` is free it submits `IORING_OP_ASYNC_CANCEL` directly using the CQ cancel reserve, otherwise it sets `has_pending_cancels` (`SeqCst`) so the active `sq` holder or poller drains `CANCEL_NEEDED` slots directly from `OpSlab`.
   - **CQ cancel reserve (`Ring::reserve`):** Normal operations stop submitting at `capacity - reserve`, reserving CQE headroom exclusively for `IORING_OP_ASYNC_CANCEL` so cancellations complete promptly even when all normal operations stall waiting on silent peers. Linked timeouts use `IORING_OP_LINK_TIMEOUT` (`ABS` on `CLOCK_MONOTONIC`, user data `IGNORED = u64::MAX`).
 - **Generation-tagged `OpSlab` & mandatory drop order ([`uring/ops.rs`](../../../../euhedral-io/src/uring/ops.rs)):**
-  - Coordinates `submit`, `cancel`, short-piece `begin_resubmit`, and `reap_one` through a single atomic state word per slot, building `msghdr`/`iovec` pointers **in place** only after `Op` rests at its pinned `OpCell` address.
-  - **Drop order invariant on `struct Ring`:** `uring: IoUring` is declared **before** `ops: OpSlab<Op>`, so closing the kernel ring fd runs first, and `OpSlab::drop` calls `mem::forget` on every slot still active in the kernel so DMA never touches freed memory.
+  - Coordinates `open`, `finish_issue`, `request_cancel`, `drain_cancel_needed`, and `take_busy`/`complete` through a single atomic state word per slot, building `msghdr`/`iovec` pointers **in place** only after `Op` rests at its pinned `OpCell` address. Chunk growth respects `slab_min_chunk` and `slab_max_chunk`.
+  - **Drop order invariant on `struct Ring`:** `uring: IoUring` is declared **before** `ops: OpSlab<Op>`, so closing the kernel ring fd runs first, and `OpSlab::drop` leaks any chunk containing a non-idle cell so kernel DMA never touches freed memory.
 
-### Multi-Step Kernel State Machines on `uring`
+### Capability Probes and Shared Multi-Step Workflows
 
-- **Capability probes:** At open, `Uring` enters a ring with `IORING_OP_NOP` (catching seccomp filters that allow `io_uring_setup` yet block `io_uring_enter` with `EPERM`/`EACCES`/`ENOSYS`, while still failing hard on `< 5.12` memlock `ENOMEM`) and probes `IORING_OP_FTRUNCATE` via `IORING_REGISTER_PROBE` (using native `Ftruncate` on Linux `6.9+` and a `NOP` SQE + `ftruncate64(2)` reap fallback on older kernels).
-- **`rename_durable`:** Runs a 4-phase state machine (`renameat` -> `openat` destination parent with `O_RDONLY | O_DIRECTORY | O_CLOEXEC` -> full `fsync` -> `close`), retrying `EINTR` on phases 1-3, **never** retrying `close(2)` on `EINTR` (POSIX fd table already closed it), and always closing the parent fd even if `fsync` fails.
-- **Directory `list` & `create_dir_all`:** `list` runs `IORING_OP_OPENAT` -> bounded `32 KiB` `getdents64` chunks separated by `IORING_OP_NOP` yields (resolving `DT_UNKNOWN` entries via `IORING_OP_STATX` with `AT_SYMLINK_NOFOLLOW`) -> `IORING_OP_CLOSE`. `create_dir_all` steps an iterative parent path stack (`linux::CreateDirAllStack`) through `IORING_OP_MKDIRAT` and `IORING_OP_STATX`.
+- **Capability probes:** At open, `UringTransport` enters a ring with `IORING_OP_NOP` (catching seccomp filters that allow `io_uring_setup` yet block `io_uring_enter` with `EPERM`/`EACCES`/`ENOSYS`, while still failing hard on `< 5.12` memlock `ENOMEM`) and probes `IORING_OP_FTRUNCATE` via `IORING_REGISTER_PROBE` (using native `IORING_OP_FTRUNCATE` on Linux `6.9+` and `execute_blocking_step` `ftruncate64(2)` on older kernels).
+- **Shared multi-step workflows (`IoStageEngine`):** Short-piece `Read`/`Write`/`Send`/`SendVectored` continuations, `rename_durable` (`renameat` -> `openat` parent -> `fsync` -> `close`, retrying `EINTR` on phases 1-3 and never retrying `close(2)`), `create_dir_all`, and directory `list` (`OpenDir` -> `32 KiB` `getdents64` chunks via `execute_blocking_step` -> `CloseFd`) all run through the portable `StageGraph` workflows in [`src/stages.rs`](../../../../euhedral-io/src/stages.rs).
 
 ---
 

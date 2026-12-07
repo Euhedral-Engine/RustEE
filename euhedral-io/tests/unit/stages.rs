@@ -2154,3 +2154,214 @@ fn kill_all_and_complete_gives_up_already_retired_frames_to_dead_letters() {
     );
     assert!(!finalized.load(Ordering::Acquire));
 }
+
+#[test]
+fn eintr_retries_write_rename_durable_list_dir_and_create_dir_all_without_retrying_close() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let eintr = || io::Error::from(io::ErrorKind::Interrupted);
+
+    // 1. Direct Write returning EINTR promotes at moved = 0, handles short write (3), retries
+    //    EINTR at moved = 3 preserving moved, and finishes the remaining 5 bytes.
+    let write_buf = IoBuf {
+        bytes: vec![0x5Au8; 8],
+        filled: 8,
+    };
+    engine
+        .submit_direct(
+            PrimitiveOp::WritePiece {
+                file: 11,
+                offset: 100,
+                buf_offset: 0,
+                len: 8,
+            },
+            write_buf.into(),
+            DirectKind::Transfer {
+                kind: MultiPieceKind::Write {
+                    file: 11,
+                    offset: 100,
+                },
+                total: 8,
+                piece_size: 8,
+            },
+            Then::Io(Box::new(|done| result_frame(801, done))),
+            None,
+            None,
+        )
+        .unwrap();
+    transport.complete_next_direct(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[801]).is_empty());
+    // Retry at offset 100 -> short write of 3 bytes.
+    transport.complete_next_stepped(Ok(StepOutcome::Bytes(3)));
+    assert!(drive_unattached(&source, &rx, &[801]).is_empty());
+    // Piece at offset 103 hits EINTR -> retries at offset 103 without losing moved = 3.
+    transport.complete_next_stepped(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[801]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Bytes(5)));
+    let frames = drive_unattached(&source, &rx, &[801]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    assert_eq!(done.result.unwrap(), 8);
+
+    // 2. RenameDurable retries EINTR on OpenParentDir, Rename, and SyncDir, and never retries
+    //    EINTR on CloseFd.
+    engine
+        .start_quantum(
+            IoQuantum::rename_durable(
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/b"),
+                Then::Unit(Box::new(|res| result_frame(802, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(drive_unattached(&source, &rx, &[802]).is_empty());
+    // OpenParentDir: EINTR -> Handle(55)
+    transport.complete_next_stepped(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[802]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Handle(55)));
+    assert!(drive_unattached(&source, &rx, &[802]).is_empty());
+    // Rename: EINTR -> Unit
+    transport.complete_next_stepped(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[802]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Unit));
+    assert!(drive_unattached(&source, &rx, &[802]).is_empty());
+    // SyncDir: EINTR -> Unit
+    transport.complete_next_stepped(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[802]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Unit));
+    assert!(drive_unattached(&source, &rx, &[802]).is_empty());
+    // CloseFd: EINTR must finish immediately without retrying.
+    transport.complete_next_stepped(Err(eintr()));
+    let frames = drive_unattached(&source, &rx, &[802]);
+    assert_eq!(frames.len(), 1);
+    take_result::<io::Result<()>>(frames.into_iter().next().unwrap()).unwrap();
+
+    // 3. ListDir retries EINTR on OpenDir and completes.
+    engine
+        .start_quantum(
+            IoQuantum::list_dir(
+                PathBuf::from("/tmp/dir"),
+                Then::DirList(Box::new(|res| result_frame(803, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(drive_unattached(&source, &rx, &[803]).is_empty());
+    transport.complete_next_stepped(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[803]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Handle(66)));
+    assert!(drive_unattached(&source, &rx, &[803]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::DirChunk {
+        entries: vec![DirEntry {
+            name: OsString::from("file.txt"),
+            kind: DirEntryKind::File,
+        }],
+        done: true,
+    }));
+    assert!(drive_unattached(&source, &rx, &[803]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Unit));
+    let frames = drive_unattached(&source, &rx, &[803]);
+    assert_eq!(frames.len(), 1);
+    let listed =
+        take_result::<io::Result<Vec<DirEntry>>>(frames.into_iter().next().unwrap()).unwrap();
+    assert_eq!(listed.len(), 1);
+
+    // 4. CreateDirAll retries EINTR on Mkdir and VerifyDir, and cancellation during leaf VerifyDir
+    //    reports Cancelled rather than AlreadyExists.
+    engine
+        .start_quantum(
+            IoQuantum::create_dir_all(
+                PathBuf::from("/tmp/leaf"),
+                Then::Unit(Box::new(|res| result_frame(804, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(drive_unattached(&source, &rx, &[804]).is_empty());
+    // Mkdir: EINTR -> AlreadyExists (enters VerifyDir).
+    transport.complete_next_stepped(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[804]).is_empty());
+    transport.complete_next_stepped(Err(io::Error::from(io::ErrorKind::AlreadyExists)));
+    assert!(drive_unattached(&source, &rx, &[804]).is_empty());
+    // VerifyDir: EINTR -> Handle(77) -> CloseVerify.
+    transport.complete_next_stepped(Err(eintr()));
+    assert!(drive_unattached(&source, &rx, &[804]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Handle(77)));
+    assert!(drive_unattached(&source, &rx, &[804]).is_empty());
+    transport.complete_next_stepped(Ok(StepOutcome::Unit));
+    let frames = drive_unattached(&source, &rx, &[804]);
+    assert_eq!(frames.len(), 1);
+    take_result::<io::Result<()>>(frames.into_iter().next().unwrap()).unwrap();
+
+    // Leaf VerifyDir cancellation reports Cancelled, never AlreadyExists.
+    let cancel_id = engine
+        .start_quantum(
+            IoQuantum::create_dir_all(
+                PathBuf::from("/tmp/cancel-leaf"),
+                Then::Unit(Box::new(|res| result_frame(805, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    assert!(drive_unattached(&source, &rx, &[805]).is_empty());
+    transport.complete_next_stepped(Err(io::Error::from(io::ErrorKind::AlreadyExists)));
+    assert!(drive_unattached(&source, &rx, &[805]).is_empty());
+    engine.cancel(cancel_id);
+    transport.complete_next_stepped(Err(Cancelled::error(0)));
+    let frames = drive_unattached(&source, &rx, &[805]);
+    assert_eq!(frames.len(), 1);
+    let err = take_result::<io::Result<()>>(frames.into_iter().next().unwrap()).unwrap_err();
+    assert!(Cancelled::is(&err), "expected Cancelled, got {err:?}");
+    assert_eq!(engine.pending(), 0);
+}
+
+#[test]
+fn reap_gate_returns_zero_when_contended_and_counts_only_local_retirements() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::SyncFile {
+                        file: 91,
+                        data_only: false,
+                    },
+                    fills: false,
+                },
+                None,
+                Then::Unit(Box::new(|res| result_frame(810, res))),
+            ),
+            None,
+        )
+        .unwrap();
+
+    // While `reap_gate` is held, a concurrent `reap()` returns 0 immediately without stepping.
+    {
+        let _held = engine.shared.reap_gate.try_enter().expect("reap_gate free");
+        assert_eq!(engine.reap(), 0);
+        assert_eq!(engine.live(), 1);
+    }
+
+    // Releasing `reap_gate` lets `reap()` drive the quantum to retirement and report exact local
+    // retirement count (1 across the graph's stages, never double-counted).
+    let mut total_reaped = 0usize;
+    while engine.live() > 0 {
+        total_reaped += engine.reap();
+    }
+    assert_eq!(total_reaped, 1);
+    assert_eq!(engine.live(), 0);
+    let mut pulled = Vec::new();
+    engine.pull(&mut |fr| pulled.push(fr), &mut |_| false, u64::MAX);
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(engine.pending(), 0);
+}

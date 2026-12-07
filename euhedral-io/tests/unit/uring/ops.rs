@@ -27,7 +27,7 @@ fn word_state_discriminants_and_fields_round_trip() {
         assert_eq!(w.generation(), 0xDEAD_BEEF);
     }
 
-    // Piece counter wraps cleanly within 29 bits without touching state, cancelled, or gen.
+    // Piece counter wraps cleanly within 27 bits without touching state, flags, or gen.
     let max_piece = Word::issuing(0xABCD_1234)
         .with_piece(PIECE_VALUE_MASK)
         .with_cancelled();

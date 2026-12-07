@@ -22,8 +22,9 @@ use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Gate, HostFire, QueueId, Timeline};
 
 use crate::{
-    Buf, DirEntry, IoBackend, OpId, OpenSpec, Then, TlsRecordType, UdpRecvMeta, UdpSendMeta,
-    conclude, conclude_dir_list, conclude_tls_recv, conclude_udp_recv, is_lost,
+    Buf, Cancelled, DirEntry, IoBackend, LimitPassed, OpId, OpenSpec, Then, TlsRecordType,
+    UdpRecvMeta, UdpSendMeta, conclude, conclude_dir_list, conclude_tls_recv, conclude_udp_recv,
+    is_lost,
 };
 
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -767,6 +768,25 @@ impl DirectCompletion {
                         Ok(n)
                     }
                     Ok(_) => Err(io::Error::other("unexpected outcome for transfer")),
+                    Err(err)
+                        if matches!(mp_kind, MultiPieceKind::Write { .. })
+                            && err.kind() == io::ErrorKind::Interrupted
+                            && !Cancelled::is(&err)
+                            && !LimitPassed::is(&err) =>
+                    {
+                        sink.promote_short(ShortTransfer {
+                            kind: mp_kind,
+                            moved: 0,
+                            total,
+                            piece_size,
+                            buf,
+                            then,
+                            deadline,
+                            hash,
+                            cancel,
+                        });
+                        return;
+                    }
                     Err(err) => Err(err),
                 };
                 drop(cancel);
@@ -897,6 +917,12 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// Polls completions for `partition`, emitting at most `limit` ready direct frames through
     /// `sink` and releasing gates for completed stepped operations. Returns total completions reaped.
     fn poll_partition(&self, partition: usize, limit: u64, sink: &mut dyn PollEmit) -> usize;
+
+    /// Whether auxiliary transport entries (such as linked timeouts, async cancels, or
+    /// unsubmitted ring entries) are still pending even when no user operation is unreaped.
+    fn has_aux_pending(&self) -> bool {
+        false
+    }
 
     /// Executes one synchronous blocking step directly on the calling worker (positional file
     /// pieces, fallback `ftruncate`, contended opens, or synchronous cleanup closes).

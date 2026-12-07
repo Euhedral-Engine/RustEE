@@ -70,6 +70,9 @@ pub(crate) struct UringTransport {
     ring_count: AtomicUsize,
     /// Monotonic CQE completion counters shared with `StageGraph`'s `LanePool` (`len >= 1`).
     timelines: Box<[Arc<IoTimeline>]>,
+    /// Auxiliary kernel entries (`IGNORED` CQEs from `LinkTimeout` and `AsyncCancel`) currently in
+    /// flight across all rings.
+    aux_in_kernel: AtomicUsize,
     enter: Box<Enter>,
     ring_entries: u32,
     cq_multiplier: u32,
@@ -867,12 +870,16 @@ impl Ring {
 
     /// Drains `CANCEL_NEEDED` slots from `self.ops` into `sq` while room exists.
     ///
-    /// Caller holds `self.sq`. Returns `(pushed_any, hit_full)`.
-    fn drain_cancels_locked(&self, sq: &mut squeue::SubmissionQueue<'_>) -> (bool, bool) {
+    /// Caller holds `self.sq`. Returns whether any cancel SQEs were pushed.
+    fn drain_cancels_locked(
+        &self,
+        sq: &mut squeue::SubmissionQueue<'_>,
+        aux_in_kernel: &AtomicUsize,
+    ) -> bool {
         let sq_cap = sq.capacity();
         if !self.has_cancel_room(sq.len(), sq_cap) {
             self.has_pending_cancels.store(true, Ordering::SeqCst);
-            return (false, true);
+            return false;
         }
         self.has_pending_cancels.store(false, Ordering::SeqCst);
         let mut pushed = false;
@@ -885,23 +892,31 @@ impl Ring {
                 let ok = unsafe { sq.push(&cancel) }.is_ok();
                 debug_assert!(ok, "cancel SQ push failed after room check");
                 self.in_kernel.fetch_add(1, Ordering::AcqRel);
+                aux_in_kernel.fetch_add(1, Ordering::AcqRel);
                 pushed = true;
             },
         );
         if hit_full {
             self.has_pending_cancels.store(true, Ordering::SeqCst);
         }
-        (pushed, hit_full)
+        pushed
+    }
+
+    /// Whether pending cancels can make immediate forward progress after releasing `self.sq`
+    /// (SQ submission succeeded and CQ still has cancel headroom).
+    fn can_retry_cancel_drain(&self) -> bool {
+        self.has_pending_cancels.load(Ordering::SeqCst)
+            && !self.unsubmitted.load(Ordering::Acquire)
+            && self.in_kernel.load(Ordering::Acquire) < self.capacity
     }
 
     /// Claims `sq` without blocking to flush unsubmitted SQEs and drain pending kernel cancels,
-    /// re-checking `has_pending_cancels` after `release_seq_cst` unless SQ/CQ was full.
-    fn flush_cancels_and_unsubmitted(&self, enter: &Enter) {
+    /// re-checking after `release_seq_cst` whenever cancels remain and both SQ and CQ have room.
+    fn flush_cancels_and_unsubmitted(&self, enter: &Enter, aux_in_kernel: &AtomicUsize) {
         loop {
             let Some(guard) = self.sq.try_claim() else {
                 return;
             };
-            let mut hit_full = false;
             let mut pushed = false;
             if self.has_pending_cancels.load(Ordering::Acquire) {
                 let was_unsubmitted = self.unsubmitted.load(Ordering::Acquire);
@@ -913,9 +928,7 @@ impl Ring {
                     // SAFETY: `guard` still holds exclusive access to `self.sq`.
                     sq = unsafe { self.uring.submission_shared() };
                 }
-                let (p, full) = self.drain_cancels_locked(&mut sq);
-                pushed = p;
-                hit_full = full;
+                pushed = self.drain_cancels_locked(&mut sq, aux_in_kernel);
                 if pushed {
                     sq.sync();
                 }
@@ -924,7 +937,7 @@ impl Ring {
                 self.submit_sq(enter);
             }
             guard.release_seq_cst();
-            if hit_full || !self.has_pending_cancels.load(Ordering::SeqCst) {
+            if !self.can_retry_cancel_drain() {
                 return;
             }
         }
@@ -1125,6 +1138,7 @@ impl UringTransport {
             rings: (0..options.max_rings).map(|_| OnceLock::new()).collect(),
             ring_count: AtomicUsize::new(0),
             timelines,
+            aux_in_kernel: AtomicUsize::new(0),
             enter,
             ring_entries: options.ring_entries,
             cq_multiplier: options.cq_multiplier,
@@ -1389,15 +1403,20 @@ impl Transport for UringTransport {
         };
 
         let needed = if limit.is_some() { 2 } else { 1 };
-        let mut hit_cancel_full = false;
         let mut pushed_cancel = false;
         let has_room = {
             // SAFETY: `guard` holds exclusive access to `ring.sq`.
             let mut sq = unsafe { ring.uring.submission_shared() };
             if ring.has_pending_cancels.load(Ordering::Acquire) {
-                let (p, full) = ring.drain_cancels_locked(&mut sq);
-                pushed_cancel = p;
-                hit_cancel_full = full;
+                if ring.unsubmitted.load(Ordering::Acquire)
+                    && !ring.has_cancel_room(sq.len(), sq.capacity())
+                {
+                    drop(sq);
+                    ring.submit_sq(&*self.enter);
+                    // SAFETY: `guard` still holds exclusive access to `ring.sq`.
+                    sq = unsafe { ring.uring.submission_shared() };
+                }
+                pushed_cancel = ring.drain_cancels_locked(&mut sq, &self.aux_in_kernel);
                 if pushed_cancel {
                     sq.sync();
                 }
@@ -1417,8 +1436,8 @@ impl Transport for UringTransport {
                 ring.submit_sq(&*self.enter);
             }
             guard.release_seq_cst();
-            if !hit_cancel_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
-                ring.flush_cancels_and_unsubmitted(&*self.enter);
+            if ring.can_retry_cancel_drain() {
+                ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
             return Err(SubmitPrimitiveError::Busy { op, buf, target });
         }
@@ -1428,8 +1447,8 @@ impl Transport for UringTransport {
                 ring.submit_sq(&*self.enter);
             }
             guard.release_seq_cst();
-            if !hit_cancel_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
-                ring.flush_cancels_and_unsubmitted(&*self.enter);
+            if ring.can_retry_cancel_drain() {
+                ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
             return Err(SubmitPrimitiveError::Busy { op, buf, target });
         };
@@ -1483,6 +1502,9 @@ impl Transport for UringTransport {
                 };
                 debug_assert!(ok, "SQ push failed after room check");
                 ring.in_kernel.fetch_add(needed, Ordering::AcqRel);
+                if needed == 2 {
+                    self.aux_in_kernel.fetch_add(1, Ordering::AcqRel);
+                }
                 if ring.ops.finish_issue(slot, generation, 0) {
                     if ring.has_cancel_room(sq.len(), sq.capacity())
                         && ring.ops.clear_cancel_needed(user_data)
@@ -1494,9 +1516,9 @@ impl Transport for UringTransport {
                         let pushed = unsafe { sq.push(&cancel) }.is_ok();
                         debug_assert!(pushed, "raced cancel SQ push failed after room check");
                         ring.in_kernel.fetch_add(1, Ordering::AcqRel);
+                        self.aux_in_kernel.fetch_add(1, Ordering::AcqRel);
                     } else {
                         ring.has_pending_cancels.store(true, Ordering::SeqCst);
-                        hit_cancel_full = true;
                     }
                 }
             }
@@ -1505,8 +1527,8 @@ impl Transport for UringTransport {
 
         ring.submit_sq(&*self.enter);
         guard.release_seq_cst();
-        if !hit_cancel_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
-            ring.flush_cancels_and_unsubmitted(&*self.enter);
+        if ring.can_retry_cancel_drain() {
+            ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
         }
         Ok(tid)
     }
@@ -1524,10 +1546,17 @@ impl Transport for UringTransport {
         }
         if let Some(guard) = ring.sq.try_claim() {
             let mut pushed = false;
-            let mut hit_full = false;
             {
                 // SAFETY: `guard` holds exclusive access to `ring.sq`.
                 let mut sq = unsafe { ring.uring.submission_shared() };
+                if ring.unsubmitted.load(Ordering::Acquire)
+                    && !ring.has_cancel_room(sq.len(), sq.capacity())
+                {
+                    drop(sq);
+                    ring.submit_sq(&*self.enter);
+                    // SAFETY: `guard` still holds exclusive access to `ring.sq`.
+                    sq = unsafe { ring.uring.submission_shared() };
+                }
                 if ring.has_cancel_room(sq.len(), sq.capacity()) {
                     if ring.ops.clear_cancel_needed(target) {
                         let cancel = opcode::AsyncCancel::new(target).build().user_data(IGNORED);
@@ -1535,16 +1564,14 @@ impl Transport for UringTransport {
                         let ok = unsafe { sq.push(&cancel) }.is_ok();
                         debug_assert!(ok, "cancel SQ push failed after room check");
                         ring.in_kernel.fetch_add(1, Ordering::AcqRel);
+                        self.aux_in_kernel.fetch_add(1, Ordering::AcqRel);
                         pushed = true;
                     }
                 } else {
                     ring.has_pending_cancels.store(true, Ordering::SeqCst);
-                    hit_full = true;
                 }
-                if !hit_full && ring.has_pending_cancels.load(Ordering::Acquire) {
-                    let (p, full) = ring.drain_cancels_locked(&mut sq);
-                    pushed |= p;
-                    hit_full = full;
+                if ring.has_pending_cancels.load(Ordering::Acquire) {
+                    pushed |= ring.drain_cancels_locked(&mut sq, &self.aux_in_kernel);
                 }
                 if pushed {
                     sq.sync();
@@ -1554,13 +1581,32 @@ impl Transport for UringTransport {
                 ring.submit_sq(&*self.enter);
             }
             guard.release_seq_cst();
-            if !hit_full && ring.has_pending_cancels.load(Ordering::SeqCst) {
-                ring.flush_cancels_and_unsubmitted(&*self.enter);
+            if ring.can_retry_cancel_drain() {
+                ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
         } else {
             ring.has_pending_cancels.store(true, Ordering::SeqCst);
-            ring.flush_cancels_and_unsubmitted(&*self.enter);
+            ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
         }
+    }
+
+    fn has_aux_pending(&self) -> bool {
+        if self.aux_in_kernel.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let count = self
+            .ring_count
+            .load(Ordering::Acquire)
+            .min(self.rings.len());
+        for slot in &self.rings[..count] {
+            if let Some(ring) = slot.get()
+                && (ring.unsubmitted.load(Ordering::Acquire)
+                    || ring.has_pending_cancels.load(Ordering::Acquire))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn poll_partition(&self, partition: usize, limit: u64, sink: &mut dyn PollEmit) -> usize {
@@ -1587,7 +1633,7 @@ impl Transport for UringTransport {
             if ring.unsubmitted.load(Ordering::Acquire)
                 || ring.has_pending_cancels.load(Ordering::Acquire)
             {
-                ring.flush_cancels_and_unsubmitted(&*self.enter);
+                ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
             }
             let Some(_reaping) = ring.cq.try_enter() else {
                 continue;
@@ -1607,6 +1653,7 @@ impl Transport for UringTransport {
                 ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
                 cqe_count += 1;
                 if user_data == IGNORED {
+                    self.aux_in_kernel.fetch_sub(1, Ordering::AcqRel);
                     continue;
                 }
                 let Some((slot, _generation, cell)) = ring.ops.take_busy(user_data) else {
@@ -1640,7 +1687,7 @@ impl Transport for UringTransport {
                 if ring.has_pending_cancels.load(Ordering::Acquire)
                     || ring.unsubmitted.load(Ordering::Acquire)
                 {
-                    ring.flush_cancels_and_unsubmitted(&*self.enter);
+                    ring.flush_cancels_and_unsubmitted(&*self.enter, &self.aux_in_kernel);
                 }
             }
         }

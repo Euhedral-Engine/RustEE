@@ -2587,8 +2587,8 @@ fn submit_uring(
     let start_staged = |quantum: IoQuantum| -> Result<OpId, SubmitRefused> {
         engine
             .start_quantum(quantum, None)
-            .map_err(|q| SubmitRefused {
-                error: io::Error::other("this AsyncIo is complete"),
+            .map_err(|(error, q)| SubmitRefused {
+                error,
                 buf: IoBuf::default().into(),
                 then: q.into_then(),
             })

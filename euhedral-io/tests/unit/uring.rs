@@ -3639,6 +3639,7 @@ fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
         rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
         ring_count: AtomicUsize::new(0),
         timelines: vec![Arc::new(IoTimeline::new("test-fail"))].into_boxed_slice(),
+        aux_in_kernel: AtomicUsize::new(0),
         enter: Box::new(|submitter: &Submitter<'_>| submitter.submit()),
         ring_entries: 0,
         cq_multiplier: DEFAULT_CQ_MULTIPLIER,
@@ -4674,8 +4675,121 @@ fn uring_list_drop_mid_flight_cleans_up_without_panicking() {
         Box::new(|_| unreachable!("dropped before completion")),
     )
     .unwrap();
+    // Drive the ListDir stage once so `OpenDir` actually submits into the `EBUSY` ring.
+    assert_eq!(io.reap(), 0);
     assert_eq!(io.pending(), 1);
+    assert_eq!(io.unreaped_count(), 1);
     drop(io);
+}
+
+/// When `limit = 1` polling reaps a timed operation's user CQE before its paired `IGNORED`
+/// `IORING_OP_LINK_TIMEOUT` CQE, `unreaped` drops to `0` while `ring.in_kernel == 1`. On a tight
+/// ring (`ring_entries = 2, cq_multiplier = 2, cancel_reserve_divisor = 2`, so `op_limit = 2`),
+/// a second timed operation promotes to `DirectRetry` and must still wake when `has_aux_pending`
+/// drives polling to reap the stranded `IGNORED` CQE.
+#[test]
+fn aux_ignored_cqe_drains_when_unreaped_is_zero_and_unblocks_next_timed_op() {
+    use euhedral_core::frames::Failure;
+    use euhedral_core::generics::LatticeTerminal;
+
+    #[derive(Default)]
+    struct CollectReceiver {
+        frames: Mutex<Vec<u64>>,
+    }
+    impl LatticeTerminal for CollectReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+    impl LatticeReceiver for CollectReceiver {
+        fn push(&self, frame: FrameBox) {
+            if frame.header().id_hash() == 1 || frame.header().id_hash() == 2 {
+                lock_test(&self.frames).push(frame.header().id_hash());
+            } else {
+                DefaultExecutor::new().run(frame);
+            }
+        }
+        fn on_complete(&self) {}
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    theirs.write_all(&[0x11u8; 32]).unwrap();
+    let io = AsyncIo::open_with_options(AsyncIoOptions {
+        ring_entries: 2,
+        cq_multiplier: 2,
+        cancel_reserve_divisor: 2,
+        ioring_flush_entries: 2,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    assert_eq!(io.backend(), IoBackend::IoUring);
+
+    let rx = Arc::new(CollectReceiver::default());
+    io.clone().add_downstream(rx.clone());
+
+    // Op 1 takes 2 SQ/CQ slots (Recv + LinkTimeout) on a ring with op_limit = 2.
+    io.recv_with(
+        ours.as_raw_fd(),
+        buf(16),
+        OpOptions {
+            limit: Some(Duration::from_secs(5)),
+        },
+        then(1),
+    )
+    .unwrap();
+
+    // Poll with demand = 1: reaps op 1's user CQE and stops before reaping its paired IGNORED CQE.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lock_test(&rx.frames).is_empty() {
+        assert!(Instant::now() < deadline, "timed op 1 did not complete");
+        io.request(1);
+    }
+    assert_eq!(io.unreaped_count(), 0);
+    let uring = uring_of(&io);
+    let ring = uring.rings[0].get().expect("ring 0");
+    assert_eq!(
+        uring.aux_in_kernel.load(Ordering::Acquire),
+        1,
+        "paired LinkTimeout IGNORED CQE must still be unreaped after limit = 1 poll"
+    );
+    assert!(uring.has_aux_pending());
+
+    // Op 2 also needs 2 slots, so with `in_kernel == 1` (`1 + 2 > 2`) it hits `Busy` and
+    // promotes into `DirectRetry` while `unreaped_count() == 0`.
+    io.recv_with(
+        ours.as_raw_fd(),
+        buf(16),
+        OpOptions {
+            limit: Some(Duration::from_secs(5)),
+        },
+        then(2),
+    )
+    .unwrap();
+    assert_eq!(io.unreaped_count(), 0);
+
+    // Driving `request(1)` must poll via `has_aux_pending()`, reap the IGNORED CQE, advance the
+    // ring timeline to wake `DirectRetry`, and complete op 2.
+    while lock_test(&rx.frames).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed op 2 deadlocked behind unreaped IGNORED CQE"
+        );
+        io.request(1);
+    }
+    assert_eq!(*lock_test(&rx.frames), vec![1, 2]);
+
+    // Draining op 2's trailing IGNORED CQE via `io.reap()` while `unreaped == 0` must reach 0.
+    while ring.in_kernel.load(Ordering::Acquire) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "trailing IGNORED CQE never drained via io.reap()"
+        );
+        io.reap();
+    }
+    assert_eq!(uring.aux_in_kernel.load(Ordering::Acquire), 0);
+    assert!(!uring.has_aux_pending());
+    assert_eq!(io.pending(), 0);
 }
 
 #[test]

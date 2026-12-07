@@ -168,8 +168,8 @@ pub(super) enum CancelAction {
     /// `CANCELLED` was recorded while the slot was `Issuing` or `Busy`; the current state holder
     /// will either queue the cancel behind its piece or end the operation before resubmitting.
     Deferred,
-    /// `CANCELLED` was recorded while the slot was `InFlight`; the caller must offer
-    /// `Item::Cancel(user_data)` and flush the ring.
+    /// `CANCELLED | CANCEL_NEEDED` was recorded while the slot was `InFlight`; the caller must
+    /// submit `IORING_OP_ASYNC_CANCEL` or mark the ring for cancel draining.
     OfferCancel,
 }
 
