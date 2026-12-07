@@ -52,9 +52,9 @@ started after it still start, and each one that waits for the timeline ends `Tim
 these waits: a quantum waiting for the timeline may never retire. A kill alone does not end a wait on a live timeline: the
 quantum keeps what the timeline may still use until the timeline answers.
 
-`StageGraphSpec::with_readiness` attaches a partition-level `Readiness` callback (`(partition, limit, emit)`) called on
+`StageGraphSpec::set_readiness` attaches a partition-level `Readiness` callback (`(partition, limit, emit)`) called on
 `request()` while remaining demand `limit > 0` (never on `pull()`) to emit ready `FrameBox` values directly; when both
-`set_health_check` and `with_readiness` are set, the health check runs before the readiness callback. Both callbacks
+`set_health_check` and `set_readiness` are set, the health check runs before the readiness callback. Both callbacks
 must be `Send + Sync` and never block.
 
 ## Work pool

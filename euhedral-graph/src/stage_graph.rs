@@ -235,7 +235,7 @@ impl StageGraphSpec {
     /// `emit` and must never block. Composes with [`set_health_check`](Self::set_health_check)
     /// when both are set (the health check runs first). Thread safe: partitions call it in
     /// parallel, so it must be `Send + Sync`.
-    pub fn with_readiness(
+    pub fn set_readiness(
         &mut self,
         readiness: impl Fn(usize, u64, &mut dyn FnMut(FrameBox)) + Send + Sync + 'static,
     ) -> &mut Self {
@@ -380,10 +380,11 @@ pub enum StageError {
     /// [`GraphRuntime::retry_backstop`], [`RetryCounts`] untouched). Not a failure: respects kill
     /// and stop, and never ends the quantum on its own.
     Yield,
-    /// The stage re-runs once the graph's clock reaches `Instant` (`Wait::Until`), without moving
-    /// [`RetryCounts`] or waking early on lane progress. Not a failure: respects kill and stop
-    /// (use short deadlines: a killed frame waiting behind an earlier live deadline leaves the
-    /// heap when that deadline is reached).
+    /// The stage re-runs once the graph's clock reaches `Instant`, without moving [`RetryCounts`]
+    /// or waking early on lane progress. Not a failure: [`StageGraph::kill_all_and_complete`]
+    /// releases parked `RetryAt` stages without waiting for their deadline, while a stage stopped
+    /// by a sibling failure behind an earlier live `RetryAt` deadline waits until that earlier
+    /// deadline is reached, so use short deadlines.
     RetryAt(Instant),
     /// The stage found, while running, that what it needs does not exist yet, and holds itself at a [`Gate`] it took with
     /// [`StageCx::hold`]: it runs again, once, when the gate is released. Not a failure: answered without a gate taken,
@@ -1439,9 +1440,11 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
             }
         }
         let compute = compute_lanes(&spec.reserved_lanes, runtime.lanes.len())?;
+        // Reserve timeline index `runtime.lanes.len()` for `Waiting::Retry` so `StageError::Retry`
+        // lane-progress wakeups stay separate from `StageError::RetryAt` deadlines.
         let pool_spec = WorkPoolSpec::new(
             partitions.get(),
-            runtime.lanes.len(),
+            runtime.lanes.len() + 1,
             runtime.clock.clone(),
             frame_factory,
         )
@@ -3710,7 +3713,8 @@ impl Kind {
 enum Waiting {
     /// A marker is reached (the lane heap).
     Marker(Marker),
-    /// A retried stage: any lane past where it was at the retry, or the backstop (the deadline heap).
+    /// A retried stage: any lane past where it was at the retry, or the backstop (dedicated retry
+    /// timeline heap at index `runtime.lanes.len()`).
     Retry,
     /// A stage waiting until a deadline (the deadline heap, without lane-progress wakeups).
     Until(Instant),
@@ -3750,6 +3754,16 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Deferrable for Gr
                 timeline: usize::from(marker.lane.0),
                 marker: marker.value,
             }),
+            (None, Some(_)) if step.retried => {
+                let timeline = step
+                    .run
+                    .as_ref()
+                    .map_or(0, |run| run.core.runtime.lanes.len());
+                Some(PoolWait::Timeline {
+                    timeline,
+                    marker: step.retry_seq,
+                })
+            }
             (None, Some(at)) => Some(PoolWait::Until(at)),
             (None, None) => None,
         }
@@ -3798,6 +3812,8 @@ struct GraphStep<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> {
     seen: Vec<u64>,
     /// Whether the stage was retried and has not run again.
     retried: bool,
+    /// Monotonic sequence ordering retried stages in the dedicated retry heap.
+    retry_seq: u64,
     result: Option<Result<Submitted, StageError>>,
     /// Whether the stage's run took a gate (`StageCx::hold`): its count is then the gate's.
     held: AtomicBool,
@@ -3856,6 +3872,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
             not_before: None,
             seen: Vec::new(),
             retried: false,
+            retry_seq: 0,
             result: None,
             held: AtomicBool::new(false),
             inputs: Vec::new(),
@@ -3873,6 +3890,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
         self.marker = None;
         self.not_before = None;
         self.retried = false;
+        self.retry_seq = 0;
         match work.wait {
             Some(Waiting::Retired(slot, marker)) => {
                 self.retirement = Some(slot);
@@ -3912,6 +3930,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> GraphStep<Q, L> {
         self.seen
             .extend((0..lanes.len()).map(|i| lanes.lane_unchecked(LaneId(i as u16)).completed()));
         self.not_before = Some(runtime.clock.now() + runtime.retry_backstop);
+        self.retry_seq = run.core.next_seed();
         self.retried = true;
     }
 
@@ -4072,6 +4091,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Stepper for Graph
         self.marker = None;
         self.not_before = None;
         self.retried = false;
+        self.retry_seq = 0;
         self.result = None;
         self.holds = None;
         self.host = None;
