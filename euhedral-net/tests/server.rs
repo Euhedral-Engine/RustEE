@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 #[cfg(feature = "http3")]
 use std::net::UdpSocket;
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -29,7 +29,8 @@ use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::AsyncIo;
 use euhedral_net::error::{
-    ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, ServerErrorOrigin,
+    ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, RefuseReason,
+    ServerErrorOrigin,
 };
 use euhedral_net::frame::{
     CommunicationMethod, DetachedResponder, HttpService, RouteDecision, ServerInbound,
@@ -41,7 +42,8 @@ use euhedral_net::message::{KnownHeader, Method, Scheme, Version};
 use euhedral_net::piece::{Piece, PieceChain};
 use euhedral_net::proto::h1::{H1Limits, TrailerPolicy};
 use euhedral_net::server::{
-    ConnectionSharding, EuhedralHttpServer, HttpServerConfig, HttpServerHandle, StopPolicy,
+    ConnectionSharding, EuhedralHttpServer, HttpServerConfig, HttpServerConfigError,
+    HttpServerHandle, StopPolicy,
 };
 
 #[cfg(feature = "http2")]
@@ -3631,4 +3633,813 @@ fn tls_userspace_and_ktls_post_request_disarm_and_rearm_rx_read_limit() {
         drop(tls_stream);
         rig.stop_now_and_verify();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-bound TcpListener, Peer-EOF Notification, and Per-Stream TX Backpressure
+// ---------------------------------------------------------------------------
+
+#[test]
+fn serve_with_listener_validates_config_serves_h1_h2_ipv6_and_rolls_back_on_error() {
+    // 1. Config validation refuses max_stream_tx_bytes == Some(0).
+    let zero_tx_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        max_stream_tx_bytes: Some(0),
+        ..HttpServerConfig::default()
+    };
+    assert_eq!(
+        zero_tx_cfg.validate(),
+        Err(HttpServerConfigError::ZeroMaxStreamTxBytes)
+    );
+
+    let lattice = start_lattice();
+    let io = AsyncIo::open().expect("open AsyncIo");
+    lattice.add_upstream(io.clone()).unwrap();
+
+    // 2. serve_with_listener refuses conflicting tcp_bind == Some(_) with InvalidInput.
+    let prebound_conflict = TcpListener::bind(loopback_ephemeral()).expect("bind conflict");
+    let conflict_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let err = EuhedralHttpServer::serve_with_listener(
+        conflict_cfg,
+        prebound_conflict,
+        &lattice,
+        &io,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .expect_err("conflicting tcp_bind must be refused");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        err.into_inner()
+            .and_then(|e| e.downcast::<HttpServerConfigError>().ok())
+            .map(|e| *e),
+        Some(HttpServerConfigError::ConflictingTcpBind)
+    );
+    assert_eq!(
+        io.pending(),
+        0,
+        "refused startup must leak zero AsyncIo ops"
+    );
+
+    // 3. serve_with_listener refuses ZeroMaxStreamTxBytes cleanly without touching sockets.
+    let prebound_zero = TcpListener::bind(loopback_ephemeral()).expect("bind zero");
+    let zero_cfg = HttpServerConfig {
+        max_stream_tx_bytes: Some(0),
+        ..HttpServerConfig::default()
+    };
+    let err_zero = EuhedralHttpServer::serve_with_listener(
+        zero_cfg,
+        prebound_zero,
+        &lattice,
+        &io,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .expect_err("ZeroMaxStreamTxBytes must be refused");
+    assert_eq!(err_zero.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(io.pending(), 0);
+
+    // 4. Startup failure after adopting pre-bound TCP listener (e.g. UDP bind conflict) leaks 0 ops.
+    #[cfg(feature = "http3")]
+    {
+        let occupied_udp = UdpSocket::bind(loopback_ephemeral()).expect("occupy udp port");
+        let occupied_addr = occupied_udp.local_addr().unwrap();
+        let (ca, leaf, key) =
+            make_test_ca_and_leaf_cert([0xA1; 32], [0xA2; 32], b"EuhedralTestCA-PreboundErr");
+        let quic_tls = make_quic_tls_server_config(ca, leaf, key);
+        let prebound_ok = TcpListener::bind(loopback_ephemeral()).expect("bind tcp");
+        let bad_udp_cfg = HttpServerConfig {
+            udp_bind: Some(occupied_addr),
+            quic_tls: Some(quic_tls),
+            ..HttpServerConfig::default()
+        };
+        let err_udp = EuhedralHttpServer::serve_with_listener(
+            bad_udp_cfg,
+            prebound_ok,
+            &lattice,
+            &io,
+            Clock::wall(),
+            TestService::new(),
+        )
+        .expect_err("occupied UDP port must fail startup");
+        assert!(
+            matches!(
+                err_udp.kind(),
+                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+            ),
+            "unexpected UDP bind error: {err_udp:?}"
+        );
+        assert_eq!(
+            io.pending(),
+            0,
+            "UDP bind failure must leak zero AsyncIo ops"
+        );
+        drop(occupied_udp);
+    }
+
+    // 5. Serve HTTP/1.1 and HTTP/2 over a caller-bound IPv4 TcpListener with graceful stop.
+    let prebound_v4 = TcpListener::bind(loopback_ephemeral()).expect("bind v4");
+    let expected_v4 = prebound_v4.local_addr().expect("v4 local_addr");
+    #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
+    let mut cfg_v4 = HttpServerConfig {
+        stop_policy: StopPolicy {
+            drain_limit: None,
+            goaway_rtt_grace: Duration::ZERO,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        },
+        ..HttpServerConfig::default()
+    };
+    #[cfg(feature = "http2")]
+    {
+        cfg_v4.h2.enable_h2c_prior_knowledge = true;
+    }
+    let handle_v4 = EuhedralHttpServer::serve_with_listener(
+        cfg_v4,
+        prebound_v4,
+        &lattice,
+        &io,
+        Clock::wall(),
+        TestService::new(),
+    )
+    .expect("serve_with_listener v4");
+    assert_eq!(handle_v4.tcp_addr(), Some(expected_v4));
+
+    let mut tcp = TcpStream::connect(expected_v4).expect("connect v4");
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut buf = Vec::new();
+    let (head, body) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /unary HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\nConnection: close\r\n\r\nprebound",
+    );
+    assert_eq!(head.status, 200);
+    assert_eq!(body, b"unary:prebound");
+    drop(tcp);
+
+    #[cfg(feature = "http2")]
+    {
+        let tcp_h2 = TcpStream::connect(expected_v4).expect("connect h2 v4");
+        tcp_h2.set_nodelay(true).unwrap();
+        tcp_h2.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp_h2.set_write_timeout(Some(PATIENCE)).unwrap();
+        let mut h2 = H2LoopbackClient::new(tcp_h2);
+        let sid = h2.send_request(Method::Post, "/unary", false);
+        h2.h2
+            .send_data(
+                sid,
+                PieceChain::single(Piece::from_static(b"h2-prebound")),
+                true,
+            )
+            .expect("h2 send_data");
+        h2.flush_out();
+        h2.drive_until("h2 prebound unary reply", |c| {
+            c.streams.get(&sid).is_some_and(|s| s.ended)
+        });
+        assert_eq!(h2.streams[&sid].status, Some(200));
+        assert_eq!(h2.streams[&sid].body, b"unary:h2-prebound");
+        drop(h2);
+    }
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle_v4.stop(stopped_frame);
+    recv_patience(&stopped_rx, "v4 graceful stop");
+    assert_eq!(io.pending(), 0);
+    drop(handle_v4);
+
+    // 6. Serve HTTP/1.1 over a caller-bound IPv6 TcpListener if IPv6 loopback is available.
+    if let Ok(prebound_v6) = TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0))
+    {
+        let expected_v6 = prebound_v6.local_addr().expect("v6 local_addr");
+        let cfg_v6 = HttpServerConfig {
+            stop_policy: StopPolicy {
+                drain_limit: None,
+                goaway_rtt_grace: Duration::ZERO,
+                stop_linger_limit: Duration::ZERO,
+                signal_active_streams: true,
+            },
+            ..HttpServerConfig::default()
+        };
+        let handle_v6 = EuhedralHttpServer::serve_with_listener(
+            cfg_v6,
+            prebound_v6,
+            &lattice,
+            &io,
+            Clock::wall(),
+            TestService::new(),
+        )
+        .expect("serve_with_listener v6");
+        assert_eq!(handle_v6.tcp_addr(), Some(expected_v6));
+
+        let mut tcp6 = TcpStream::connect(expected_v6).expect("connect v6");
+        tcp6.set_nodelay(true).unwrap();
+        tcp6.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp6.set_write_timeout(Some(PATIENCE)).unwrap();
+        let mut buf6 = Vec::new();
+        let (head6, body6) = h1_exchange_fixed(
+            &mut tcp6,
+            &mut buf6,
+            b"GET /unary HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(head6.status, 200);
+        assert_eq!(body6, b"unary:");
+        drop(tcp6);
+
+        let (stopped_v6, stopped_v6_rx) = SignalFrame::pair();
+        handle_v6.stop(stopped_v6);
+        recv_patience(&stopped_v6_rx, "v6 graceful stop");
+        assert_eq!(io.pending(), 0);
+        drop(handle_v6);
+    }
+
+    io.complete();
+    lattice.close();
+}
+
+#[derive(Clone)]
+struct PeerEofTestService {
+    detached_tx: Arc<Mutex<mpsc::Sender<DetachedResponder>>>,
+    stream_tx: Arc<Mutex<mpsc::Sender<DetachedResponder>>>,
+}
+
+impl HttpService for PeerEofTestService {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        let method = if head.target.as_slice() == b"/stream" {
+            CommunicationMethod::ServerStream
+        } else {
+            CommunicationMethod::SingleResponse
+        };
+        RouteDecision::Handle {
+            method,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if let ServerInbound::Request { head, .. } = inbound {
+            match head.target.as_slice() {
+                b"/detached" => {
+                    if let Some(d) = responder.take() {
+                        let _ = self.detached_tx.lock().unwrap().send(d);
+                    }
+                }
+                b"/stream" => {
+                    if let Some(d) = responder.take() {
+                        let _ = self.stream_tx.lock().unwrap().send(d);
+                    }
+                }
+                b"/pipe" => {
+                    let body = if responder.is_peer_eof() {
+                        Piece::from_static(b"eof=true")
+                    } else {
+                        Piece::from_static(b"eof=false")
+                    };
+                    let _ = responder.respond(ResponseHead::new(200), PieceChain::single(body));
+                }
+                _ => {
+                    let _ = responder.respond(ResponseHead::new(404), PieceChain::empty());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn h1_peer_eof_notifies_detached_preserves_half_closed_stream_and_fires_on_pipelined() {
+    let (detached_tx, detached_rx) = mpsc::channel();
+    let (stream_tx, stream_rx) = mpsc::channel();
+    let service = PeerEofTestService {
+        detached_tx: Arc::new(Mutex::new(detached_tx)),
+        stream_tx: Arc::new(Mutex::new(stream_tx)),
+    };
+
+    let lattice = start_lattice();
+    let io = AsyncIo::open().expect("open AsyncIo");
+    lattice.add_upstream(io.clone()).unwrap();
+    let handle = EuhedralHttpServer::serve(
+        tcp_config(loopback_ephemeral()),
+        &lattice,
+        &io,
+        Clock::wall(),
+        service,
+    )
+    .expect("serve PeerEofTestService");
+    let addr = handle.tcp_addr().unwrap();
+
+    // (a) DetachedResponder: client shutdown(Write) after request_ended fires on_peer_eof and
+    //     sets is_peer_eof() == true WITHOUT canceling is_canceled().
+    {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        write_all_eintr(
+            &mut tcp,
+            b"GET /detached HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .unwrap();
+
+        let mut detached = recv_patience(&detached_rx, "detached responder (a)");
+        assert!(!detached.is_peer_eof());
+        assert!(!detached.is_canceled());
+        let (eof_frame, eof_rx) = SignalFrame::pair();
+        detached
+            .on_peer_eof(eof_frame)
+            .expect("register on_peer_eof");
+
+        tcp.shutdown(Shutdown::Write).expect("client half-close");
+        recv_patience(&eof_rx, "on_peer_eof wakeup on detached responder");
+        assert!(detached.is_peer_eof());
+        assert!(!detached.is_canceled());
+
+        detached
+            .respond(
+                ResponseHead::new(200),
+                PieceChain::single(Piece::from_static(b"after-eof")),
+            )
+            .expect("respond after peer EOF");
+
+        let mut buf = Vec::new();
+        let head = h1_read_head(&mut tcp, &mut buf);
+        assert_eq!(head.status, 200);
+        let cl: usize = head.header("content-length").unwrap().parse().unwrap();
+        assert_eq!(h1_read_exact_body(&mut tcp, &mut buf, cl), b"after-eof");
+        let mut eof = [0u8; 8];
+        assert_eq!(read_eintr(&mut tcp, &mut eof).unwrap(), 0);
+    }
+
+    // (b) Half-closed ServerStream: client half-closes after request, server observes
+    //     is_peer_eof() == true on ServerStreamSender and still streams all chunks cleanly.
+    {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        write_all_eintr(&mut tcp, b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        tcp.shutdown(Shutdown::Write).expect("client half-close");
+
+        let mut detached = recv_patience(&stream_rx, "stream responder (b)");
+        let sender = detached
+            .open_stream(ResponseHead::new(200))
+            .expect("open ServerStream");
+        let (eof_frame, eof_rx) = SignalFrame::pair();
+        sender.on_peer_eof(eof_frame).expect("register on_peer_eof");
+        recv_patience(&eof_rx, "on_peer_eof wakeup on ServerStreamSender");
+        assert!(sender.is_peer_eof());
+        assert!(!sender.is_canceled());
+
+        sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"chunk-1|")))
+            .expect("chunk 1");
+        sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"chunk-2|")))
+            .expect("chunk 2");
+        sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"chunk-3")))
+            .expect("chunk 3");
+        sender.complete().expect("complete stream");
+
+        let mut buf = Vec::new();
+        let head = h1_read_head(&mut tcp, &mut buf);
+        assert_eq!(head.status, 200);
+        let mut body = Vec::new();
+        loop {
+            let (chunk, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+            match chunk {
+                Some(c) => body.extend_from_slice(&c),
+                None => break,
+            }
+        }
+        assert_eq!(body, b"chunk-1|chunk-2|chunk-3");
+        let mut eof = [0u8; 8];
+        assert_eq!(read_eintr(&mut tcp, &mut eof).unwrap(), 0);
+    }
+
+    // (c) Pipelined request parsed from rx_leftover after FIN sees is_peer_eof() == true immediately.
+    {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        write_all_eintr(
+            &mut tcp,
+            b"GET /detached HTTP/1.1\r\nHost: localhost\r\n\r\n\
+              GET /pipe HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .unwrap();
+        tcp.shutdown(Shutdown::Write).expect("client half-close");
+
+        let mut first = recv_patience(&detached_rx, "first pipelined request");
+        let (eof_frame, eof_rx) = SignalFrame::pair();
+        first.on_peer_eof(eof_frame).expect("register on_peer_eof");
+        recv_patience(&eof_rx, "peer EOF observed before responding to request 1");
+        assert!(first.is_peer_eof());
+        assert!(!first.is_canceled());
+
+        // Responding to request 1 triggers pump_h1_rx on /pipe while conn.peer_eof is already true.
+        first
+            .respond(
+                ResponseHead::new(200),
+                PieceChain::single(Piece::from_static(b"first-ok")),
+            )
+            .expect("respond request 1");
+
+        let mut buf = Vec::new();
+        let head1 = h1_read_head(&mut tcp, &mut buf);
+        assert_eq!(head1.status, 200);
+        let cl1: usize = head1.header("content-length").unwrap().parse().unwrap();
+        assert_eq!(h1_read_exact_body(&mut tcp, &mut buf, cl1), b"first-ok");
+
+        let head2 = h1_read_head(&mut tcp, &mut buf);
+        assert_eq!(head2.status, 200);
+        let cl2: usize = head2.header("content-length").unwrap().parse().unwrap();
+        assert_eq!(
+            h1_read_exact_body(&mut tcp, &mut buf, cl2),
+            b"eof=true",
+            "pipelined request after FIN must observe is_peer_eof() == true immediately"
+        );
+        let mut eof = [0u8; 8];
+        assert_eq!(read_eintr(&mut tcp, &mut eof).unwrap(), 0);
+    }
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop_now(stopped_frame);
+    recv_patience(&stopped_rx, "peer-eof server stop");
+    assert_eq!(io.pending(), 0);
+    drop(handle);
+    io.complete();
+    lattice.close();
+}
+
+#[derive(Clone)]
+struct BackpressureStreamService {
+    tx: Arc<Mutex<mpsc::Sender<DetachedResponder>>>,
+}
+
+impl HttpService for BackpressureStreamService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::ServerStream,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if matches!(inbound, ServerInbound::Request { .. })
+            && let Some(d) = responder.take()
+        {
+            let _ = self.tx.lock().unwrap().send(d);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable() {
+    let (stream_tx, stream_rx) = mpsc::channel();
+    let service = BackpressureStreamService {
+        tx: Arc::new(Mutex::new(stream_tx)),
+    };
+
+    let lattice = start_lattice();
+    let io = AsyncIo::open().expect("open AsyncIo");
+    lattice.add_upstream(io.clone()).unwrap();
+
+    const CAP: usize = 8 * 1024;
+    #[cfg_attr(not(any(feature = "http2", feature = "http3")), allow(unused_mut))]
+    let mut cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        max_stream_tx_bytes: Some(CAP),
+        ..HttpServerConfig::default()
+    };
+    #[cfg(feature = "http2")]
+    {
+        cfg.h2.enable_h2c_prior_knowledge = true;
+    }
+    #[cfg(feature = "http3")]
+    let h3_ca = {
+        let (ca, leaf, key) =
+            make_test_ca_and_leaf_cert([0xB1; 32], [0xB2; 32], b"EuhedralTestCA-H3Backpressure");
+        cfg.udp_bind = Some(loopback_ephemeral());
+        cfg.quic_tls = Some(make_quic_tls_server_config(ca.clone(), leaf, key));
+        ca
+    };
+
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+        .expect("serve BackpressureStreamService");
+    let tcp_addr = handle.tcp_addr().unwrap();
+
+    // 1. HTTP/1.1 slow reader: stop reading until kernel TCP buffers + max_stream_tx_bytes fill.
+    {
+        let mut tcp = TcpStream::connect(tcp_addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        write_all_eintr(&mut tcp, b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+
+        let mut detached = recv_patience(&stream_rx, "h1 backpressure responder");
+        let sender = detached
+            .open_stream(ResponseHead::new(200))
+            .expect("open h1 stream");
+        assert_eq!(sender.max_tx_bytes(), Some(CAP));
+
+        let mut expected_total: usize = 0;
+        let mut refused_piece: Option<PieceChain> = None;
+        for i in 0u32..4096 {
+            let chunk = vec![(i & 0xFF) as u8; 4096];
+            match sender.send_pieces(PieceChain::single(Piece::from(chunk))) {
+                Ok(()) => {
+                    expected_total += 4096;
+                    assert!(sender.unsent_bytes() <= CAP);
+                }
+                Err(refused) => {
+                    assert_eq!(refused.reason, RefuseReason::QueueFull);
+                    assert_eq!(refused.payload.len_bytes(), 4096);
+                    assert!(sender.unsent_bytes() <= CAP);
+                    refused_piece = Some(refused.payload);
+                    break;
+                }
+            }
+        }
+        let refused_piece = refused_piece.expect("stalled H1 reader must trigger QueueFull");
+        let (wake_frame, wake_rx) = SignalFrame::pair();
+        sender
+            .on_writable(4096 + 6, wake_frame)
+            .expect("arm h1 on_writable");
+
+        // Resume reading on client socket until on_writable fires.
+        let mut buf = Vec::new();
+        let head = h1_read_head(&mut tcp, &mut buf);
+        assert_eq!(head.status, 200);
+        let mut received_total: usize = 0;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if wake_rx.try_recv().is_ok() {
+                break;
+            }
+            if received_total >= expected_total {
+                recv_patience(&wake_rx, "h1 on_writable after draining client");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for h1 on_writable"
+            );
+            let (chunk, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+            let data = chunk.expect("stream not completed yet");
+            received_total += data.len();
+        }
+
+        // Send the previously refused chunk + final marker and complete cleanly.
+        sender
+            .send_pieces(refused_piece)
+            .expect("resend refused chunk after on_writable");
+        expected_total += 4096;
+        sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"h1-end")))
+            .expect("final chunk");
+        expected_total += 6;
+        sender.complete().expect("complete h1 stream");
+
+        let mut tail = Vec::new();
+        loop {
+            let (chunk, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+            match chunk {
+                Some(data) => {
+                    received_total += data.len();
+                    tail = data;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(received_total, expected_total);
+        assert!(tail.ends_with(b"h1-end"));
+        drop(tcp);
+    }
+
+    // 2. HTTP/2 slow reader: tiny initial_stream_window_bytes stalls H2Conn deterministically.
+    #[cfg(feature = "http2")]
+    {
+        let tcp_h2 = TcpStream::connect(tcp_addr).unwrap();
+        tcp_h2.set_nodelay(true).unwrap();
+        tcp_h2.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp_h2.set_write_timeout(Some(PATIENCE)).unwrap();
+        let h2_cfg = H2Config {
+            initial_stream_window_bytes: 4096,
+            stream_window_update_threshold: 2048,
+            ..H2Config::default()
+        };
+        let mut h2 = H2LoopbackClient {
+            stream: tcp_h2,
+            h2: H2Conn::new(H2Role::Client, h2_cfg).expect("h2 client"),
+            events: Vec::new(),
+            streams: HashMap::new(),
+            goaway_seen: false,
+        };
+        h2.flush_out();
+        let sid = h2.send_request(Method::Get, "/stream", true);
+
+        let mut detached = recv_patience(&stream_rx, "h2 backpressure responder");
+        let sender = detached
+            .open_stream(ResponseHead::new(200))
+            .expect("open h2 stream");
+
+        let mut expected_total: usize = 0;
+        let mut refused_piece: Option<PieceChain> = None;
+        for i in 0u32..512 {
+            let chunk = vec![(i & 0xFF) as u8; 2048];
+            match sender.send_pieces(PieceChain::single(Piece::from(chunk))) {
+                Ok(()) => {
+                    expected_total += 2048;
+                    assert!(sender.unsent_bytes() <= CAP);
+                }
+                Err(refused) => {
+                    assert_eq!(refused.reason, RefuseReason::QueueFull);
+                    assert_eq!(refused.payload.len_bytes(), 2048);
+                    assert!(sender.unsent_bytes() <= CAP);
+                    refused_piece = Some(refused.payload);
+                    break;
+                }
+            }
+        }
+        let refused_piece = refused_piece.expect("stalled H2 reader must trigger QueueFull");
+        let (wake_frame, wake_rx) = SignalFrame::pair();
+        sender
+            .on_writable(2048 + 6, wake_frame)
+            .expect("arm h2 on_writable");
+
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if wake_rx.try_recv().is_ok() {
+                break;
+            }
+            if h2.streams.get(&sid).map_or(0, |s| s.body.len()) >= expected_total {
+                recv_patience(&wake_rx, "h2 on_writable after draining client");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for h2 on_writable"
+            );
+            h2.pump_once();
+        }
+
+        sender
+            .send_pieces(refused_piece)
+            .expect("resend refused h2 chunk");
+        expected_total += 2048;
+        sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"h2-end")))
+            .expect("final h2 chunk");
+        expected_total += 6;
+        sender.complete().expect("complete h2 stream");
+
+        h2.drive_until("h2 backpressure stream completes", |c| {
+            c.streams.get(&sid).is_some_and(|s| s.ended)
+        });
+        assert_eq!(h2.streams[&sid].body.len(), expected_total);
+        assert!(h2.streams[&sid].body.ends_with(b"h2-end"));
+        drop(h2);
+    }
+
+    // 3. HTTP/3 slow reader: small QUIC stream_receive_window stalls H3Conn deterministically.
+    #[cfg(feature = "http3")]
+    {
+        let udp_addr = handle.udp_addr().unwrap();
+        let sock = UdpSocket::bind(loopback_ephemeral()).expect("bind client udp");
+        sock.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("udp read timeout");
+        let client_tls = make_rustls_client_config(h3_ca, &[b"h3"]);
+        let quic_crypto = QuicClientConfig::try_from(client_tls).expect("QuicClientConfig");
+        let mut quinn_client = QuinnClientConfig::new(Arc::new(quic_crypto));
+        let mut transport = TransportConfig::default();
+        transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+        transport.stream_receive_window(4096u32.into());
+        transport.receive_window(8192u32.into());
+        quinn_client.transport_config(Arc::new(transport));
+
+        let mut core = H3EndpointCore::new(
+            H3Role::Client,
+            Arc::new(EndpointConfig::default()),
+            None,
+            H3Config::default(),
+            false,
+            None,
+        )
+        .expect("client H3EndpointCore");
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        let c_handle = core
+            .connect(
+                Instant::now(),
+                quinn_client,
+                udp_addr,
+                "localhost",
+                &mut events,
+                &mut transmits,
+            )
+            .expect("h3 connect");
+        let mut h3 = H3LoopbackClient {
+            sock,
+            core,
+            handle: c_handle,
+            connected: false,
+            goaway_seen: false,
+            streams: HashMap::new(),
+        };
+        h3.flush_transmits(&mut transmits);
+        h3.process_events(&mut events);
+        h3.drive_until("h3 backpressure connected", |c| c.connected);
+
+        let sid = h3.send_request(Method::Get, "/stream", true);
+        let mut detached = recv_patience(&stream_rx, "h3 backpressure responder");
+        let sender = detached
+            .open_stream(ResponseHead::new(200))
+            .expect("open h3 stream");
+
+        let mut expected_total: usize = 0;
+        let mut refused_piece: Option<PieceChain> = None;
+        for i in 0u32..512 {
+            let chunk = vec![(i & 0xFF) as u8; 2048];
+            match sender.send_pieces(PieceChain::single(Piece::from(chunk))) {
+                Ok(()) => {
+                    expected_total += 2048;
+                    assert!(sender.unsent_bytes() <= CAP);
+                }
+                Err(refused) => {
+                    assert_eq!(refused.reason, RefuseReason::QueueFull);
+                    assert_eq!(refused.payload.len_bytes(), 2048);
+                    assert!(sender.unsent_bytes() <= CAP);
+                    refused_piece = Some(refused.payload);
+                    break;
+                }
+            }
+        }
+        let refused_piece = refused_piece.expect("stalled H3 reader must trigger QueueFull");
+        let (wake_frame, wake_rx) = SignalFrame::pair();
+        sender
+            .on_writable(2048 + 6, wake_frame)
+            .expect("arm h3 on_writable");
+
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if wake_rx.try_recv().is_ok() {
+                break;
+            }
+            if h3.streams.get(&sid).map_or(0, |s| s.body.len()) >= expected_total {
+                recv_patience(&wake_rx, "h3 on_writable after draining client");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for h3 on_writable"
+            );
+            h3.pump_once();
+        }
+
+        sender
+            .send_pieces(refused_piece)
+            .expect("resend refused h3 chunk");
+        expected_total += 2048;
+        sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"h3-end")))
+            .expect("final h3 chunk");
+        expected_total += 6;
+        sender.complete().expect("complete h3 stream");
+
+        h3.drive_until("h3 backpressure stream completes", |c| {
+            c.streams.get(&sid).is_some_and(|s| s.ended)
+        });
+        assert_eq!(h3.streams[&sid].body.len(), expected_total);
+        assert!(h3.streams[&sid].body.ends_with(b"h3-end"));
+        drop(h3);
+    }
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop_now(stopped_frame);
+    recv_patience(&stopped_rx, "backpressure server stop");
+    assert_eq!(io.pending(), 0);
+    drop(handle);
+    io.complete();
+    lattice.close();
 }

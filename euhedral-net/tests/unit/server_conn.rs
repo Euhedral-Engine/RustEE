@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU32;
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::QueueIngestSink;
+use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::StepClock;
 
 use crate::frame::{
@@ -43,6 +43,8 @@ struct Rig<S: HttpService = NoService> {
     source: Arc<ConnGroupSource<S>>,
     barrier: Arc<StopBarrier>,
     frames: Consumer<FrameBox, Single>,
+    notify_sink: Arc<QueueIngestSink>,
+    notify_frames: Consumer<FrameBox, Single>,
     clock: Arc<StepClock>,
 }
 
@@ -64,6 +66,11 @@ impl<S: HttpService> Rig<S> {
     fn with_config(service: S, io: Weak<AsyncIo>, config: HttpServerConfig) -> Self {
         let clock = StepClock::new();
         let sink = Arc::new(QueueIngestSink::new());
+        let notify_queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+        let notify_frames = notify_queue.consumer();
+        sink.delegate().add_downstream(Arc::new(Capture {
+            producer: notify_queue.producer(),
+        }));
         let barrier = StopBarrier::new(1, sink.clone());
         let source = ConnGroupSource::new(
             0,
@@ -72,7 +79,7 @@ impl<S: HttpService> Rig<S> {
             service,
             io,
             Clock::stepped(Arc::clone(&clock)),
-            Arc::new(QueueFrameSink(sink)),
+            Arc::new(QueueFrameSink(sink.clone())),
             Arc::new(HttpServerCounters::new()),
             Arc::clone(&barrier),
         );
@@ -85,8 +92,15 @@ impl<S: HttpService> Rig<S> {
             source,
             barrier,
             frames,
+            notify_sink: sink,
+            notify_frames,
             clock,
         }
+    }
+
+    fn poll_notify_frame(&mut self) -> Option<FrameBox> {
+        self.notify_sink.delegate().request(16);
+        self.notify_frames.poll()
     }
 }
 
@@ -1425,4 +1439,408 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
             }
         }
     }
+}
+
+#[derive(Clone)]
+struct StreamDetachService {
+    detached: Arc<MpscQueue<DetachedResponder>>,
+}
+
+impl HttpService for StreamDetachService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::ServerStream,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if matches!(inbound, ServerInbound::Request { .. })
+            && let Some(d) = responder.take()
+        {
+            let _ = self.detached.producer().offer(d);
+        }
+        Ok(())
+    }
+}
+
+struct WakeupTagFrame;
+impl Frame for WakeupTagFrame {}
+
+#[test]
+fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
+    use crate::error::RefuseReason;
+    use std::io::Read;
+
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
+    let mut detached_rx = detached_q.consumer();
+    let cfg = HttpServerConfig {
+        max_stream_tx_bytes: Some(16),
+        ..HttpServerConfig::default()
+    };
+    let mut rig = Rig::with_config(
+        StreamDetachService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        cfg,
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let _client1 = std::net::TcpStream::connect(addr).expect("connect c1");
+    let (acc1, _) = listener.accept().expect("accept c1");
+    let mut client2 = std::net::TcpStream::connect(addr).expect("connect c2");
+    client2
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (acc2, _) = listener.accept().expect("accept c2");
+
+    let (c1, c2) = {
+        let mut state = rig.source.state.enter();
+        let slot1 = rig
+            .source
+            .on_accept_socket(&mut state, acc1.into())
+            .expect("accept c1");
+        let slot2 = rig
+            .source
+            .on_accept_socket(&mut state, acc2.into())
+            .expect("accept c2");
+        (
+            (slot1, state.conns.get(slot1).unwrap().conn_gen),
+            (slot2, state.conns.get(slot2).unwrap().conn_gen),
+        )
+    };
+
+    let req = b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    post_bytes(&rig.source, c1, req);
+    post_bytes(&rig.source, c2, req);
+    run_visit_and_ready_frames(&mut rig);
+
+    let mut d1 = detached_rx.poll().expect("detached c1");
+    let mut d2 = detached_rx.poll().expect("detached c2");
+    let s1 = d1.open_stream(ResponseHead::new(200)).expect("open s1");
+    let s2 = d2.open_stream(ResponseHead::new(200)).expect("open s2");
+    assert_eq!(s1.max_tx_bytes(), Some(16));
+    assert_eq!(s2.max_tx_bytes(), Some(16));
+
+    // Submit chunked headers on c1 and capture its real OpId, then let the header send reap.
+    run_visit_and_ready_frames(&mut rig);
+    let held_op = {
+        let st = rig.source.state.enter();
+        st.conns
+            .get(c1.0)
+            .expect("c1 active")
+            .in_flight_tx
+            .expect("c1 header send in flight")
+    };
+    reap_io_until(&io, &mut rig, "c1 header send completes", |r| {
+        let st = r.source.state.enter();
+        st.conns
+            .get(c1.0)
+            .is_some_and(|c| c.in_flight_tx.is_none() && c.tx_wire.is_empty())
+    });
+
+    // Mark c1's in_flight_tx occupied so subsequent wire bytes stay buffered in tx_wire.
+    {
+        let mut st = rig.source.state.enter();
+        let conn1 = st.conns.get_mut(c1.0).expect("c1 active");
+        conn1.in_flight_tx = Some(held_op);
+    }
+
+    // Send 12 bytes on c1 -> accepted, then 8 more -> QueueFull (12 + 8 > 16).
+    s1.send_pieces(PieceChain::single(Piece::from_static(b"0123456789ab")))
+        .expect("send 12 bytes on c1");
+    assert_eq!(s1.unsent_bytes(), 12);
+    let refused = s1
+        .send_pieces(PieceChain::single(Piece::from_static(b"abcdefgh")))
+        .expect_err("exceeding max_stream_tx_bytes must refuse");
+    assert_eq!(refused.reason, RefuseReason::QueueFull);
+    assert_eq!(refused.payload.len_bytes(), 8);
+    assert_eq!(s1.unsent_bytes(), 12);
+
+    // Arm on_writable requiring 12 free bytes (target unsent <= 4).
+    s1.on_writable(
+        12,
+        FrameBox::new(FrameHeader::new(0xBEEF_0001), WakeupTagFrame),
+    )
+    .expect("arm on_writable");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(
+        s1.unsent_bytes(),
+        12,
+        "stalled c1 must keep unsent_bytes pinned while in_flight_tx is busy"
+    );
+    assert!(
+        rig.poll_notify_frame().is_none(),
+        "must not wake while stalled"
+    );
+
+    // Healthy sibling c2 on the SAME shard streams and finishes cleanly with zero HOL blocking.
+    s2.send_pieces(PieceChain::single(Piece::from_static(b"sibling-ok!")))
+        .expect("send on sibling c2");
+    s2.complete().expect("complete sibling c2");
+    reap_io_until(&io, &mut rig, "sibling c2 finishes TX", |r| {
+        let st = r.source.state.enter();
+        st.conns.get(c2.0).is_some_and(|c| {
+            c.in_flight_tx.is_none() && c.tx_wire.is_empty() && c.streams.is_empty()
+        })
+    });
+
+    let mut c2_wire = Vec::new();
+    let mut tmp = [0u8; 512];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !c2_wire.windows(11).any(|w| w == b"sibling-ok!") {
+        assert!(
+            Instant::now() < deadline,
+            "timed out reading sibling c2 response"
+        );
+        reap_io_into_shard(&io, &mut rig);
+        let n = client2.read(&mut tmp).expect("read sibling c2");
+        c2_wire.extend_from_slice(&tmp[..n]);
+    }
+    // c1 is still stalled and pinned at 12 bytes.
+    assert_eq!(s1.unsent_bytes(), 12);
+    assert!(rig.poll_notify_frame().is_none());
+
+    // Now complete c1's queued wire bytes via SendVecDone.
+    let wire_len = {
+        let mut st = rig.source.state.enter();
+        let conn1 = st.conns.get_mut(c1.0).expect("c1");
+        let len = conn1.tx_wire.len_bytes();
+        conn1.tx_wire = PieceChain::empty();
+        conn1.tx_wire_submitted = conn1.tx_wire_submitted.saturating_add(len as u64);
+        len
+    };
+    assert!(wire_len > 12);
+    rig.source.post_control(ShardControl::SendDone {
+        conn_slot: c1.0,
+        conn_gen: c1.1,
+        done: Box::new(IoDoneVectored {
+            buf: VectoredBuf::new(),
+            result: Ok(wire_len),
+        }),
+    });
+    run_visit_and_ready_frames(&mut rig);
+
+    assert_eq!(s1.unsent_bytes(), 0);
+    let woke = rig
+        .poll_notify_frame()
+        .expect("on_writable must fire once wire bytes drain");
+    assert_eq!(woke.header().id_hash(), 0xBEEF_0001);
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() {
+    use crate::error::RefuseReason;
+    use crate::message::{Authority, Method, Scheme};
+    use crate::proto::h2::H2Config;
+    use std::io::Read;
+
+    let io = AsyncIo::open().expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
+    let mut detached_rx = detached_q.consumer();
+    let mut cfg = HttpServerConfig {
+        max_stream_tx_bytes: Some(16),
+        ..HttpServerConfig::default()
+    };
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let mut rig = Rig::with_config(
+        StreamDetachService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        cfg,
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (accepted, _) = listener.accept().expect("accept");
+    let c = {
+        let mut state = rig.source.state.enter();
+        let slot = rig
+            .source
+            .on_accept_socket(&mut state, accepted.into())
+            .expect("accept");
+        (slot, state.conns.get(slot).unwrap().conn_gen)
+    };
+
+    let drain_h2 = |h2: &mut H2Conn| -> Vec<u8> {
+        let mut chain = PieceChain::empty();
+        while h2.has_pending_write() {
+            if h2.poll_write(&mut chain, 64 * 1024) == 0 {
+                break;
+            }
+        }
+        chain
+            .iter()
+            .flat_map(|p| p.as_slice().iter().copied())
+            .collect()
+    };
+
+    let h2_client_cfg = H2Config {
+        initial_stream_window_bytes: 1,
+        stream_window_update_threshold: 1,
+        ..H2Config::default()
+    };
+    let mut h2_client = H2Conn::new(H2Role::Client, h2_client_cfg).unwrap();
+    let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/s1"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let req3 = RequestHead::new(Method::Get, Piece::from_static(b"/s3"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let sid1 = h2_client.open_request(&req1, true).unwrap();
+    let sid3 = h2_client.open_request(&req3, true).unwrap();
+    let wire = drain_h2(&mut h2_client);
+    post_bytes(&rig.source, c, &wire);
+    run_visit_and_ready_frames(&mut rig);
+    h2_client.credit_stream_recv(sid3, 4096);
+    let wu3 = drain_h2(&mut h2_client);
+    post_bytes(&rig.source, c, &wu3);
+    run_visit_and_ready_frames(&mut rig);
+
+    let mut d1 = detached_rx.poll().expect("detached s1");
+    let mut d3 = detached_rx.poll().expect("detached s3");
+    let s1 = d1.open_stream(ResponseHead::new(200)).expect("open s1");
+    let s3 = d3.open_stream(ResponseHead::new(200)).expect("open s3");
+
+    // Exhaust stream 1's 1-byte send window and wait for wire send to release it.
+    s1.send_pieces(PieceChain::single(Piece::from_static(b"X")))
+        .expect("exhaust 1-byte window");
+    reap_io_until(&io, &mut rig, "s1 1-byte chunk flushed", |r| {
+        s1.unsent_bytes() == 0
+            && r.source
+                .state
+                .enter()
+                .conns
+                .get(c.0)
+                .unwrap()
+                .in_flight_tx
+                .is_none()
+    });
+
+    // Now stream 1's H2 send_window == 0: 16 bytes stay buffered inside H2Conn.
+    s1.send_pieces(PieceChain::single(Piece::from_static(b"0123456789abcdef")))
+        .expect("queue 16 bytes into H2Conn");
+    reap_io_into_shard(&io, &mut rig);
+    assert_eq!(
+        s1.unsent_bytes(),
+        16,
+        "H2 flow-control blocked stream must keep unsent_bytes pinned at 16"
+    );
+
+    let refused = s1
+        .send_pieces(PieceChain::single(Piece::from_static(b"!")))
+        .expect_err("16 + 1 > 16 must refuse");
+    assert_eq!(refused.reason, RefuseReason::QueueFull);
+    assert_eq!(refused.payload.len_bytes(), 1);
+
+    s1.on_writable(
+        16,
+        FrameBox::new(FrameHeader::new(0xBEEF_0002), WakeupTagFrame),
+    )
+    .expect("arm s1 on_writable");
+    assert!(rig.poll_notify_frame().is_none());
+
+    // Sibling stream 3 on the SAME H2 connection streams and completes without blocking.
+    s3.send_pieces(PieceChain::single(Piece::from_static(b"h2-sibling-ok")))
+        .expect("send on s3");
+    s3.complete().expect("complete s3");
+    reap_io_until(&io, &mut rig, "s3 completes TX", |r| {
+        let st = r.source.state.enter();
+        st.conns.get(c.0).is_some_and(|conn| {
+            conn.in_flight_tx.is_none()
+                && conn.tx_wire.is_empty()
+                && !conn.h2_id_to_gen.contains_key(&sid3)
+        })
+    });
+
+    let mut events = Vec::new();
+    let mut s1_body = Vec::new();
+    let mut s3_body = Vec::new();
+    let mut s3_done = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !s3_done {
+        assert!(Instant::now() < deadline, "timed out reading s3");
+        reap_io_into_shard(&io, &mut rig);
+        let mut buf = [0u8; 4096];
+        let n = client.read(&mut buf).expect("read h2 wire");
+        h2_client
+            .feed(Piece::from(buf[..n].to_vec()), &mut events)
+            .expect("feed h2 wire");
+        for ev in events.drain(..) {
+            if let H2Event::Data {
+                stream_id,
+                data,
+                end_stream,
+            } = ev
+            {
+                if stream_id == sid1 {
+                    s1_body.extend_from_slice(data.as_slice());
+                } else if stream_id == sid3 {
+                    s3_body.extend_from_slice(data.as_slice());
+                    if end_stream {
+                        s3_done = true;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(s3_body, b"h2-sibling-ok");
+    assert_eq!(s1_body, b"X");
+    assert_eq!(s1.unsent_bytes(), 16);
+    assert!(rig.poll_notify_frame().is_none());
+
+    // Send WINDOW_UPDATE for stream 1 -> H2Conn drains 16 bytes -> on_send_done releases -> wakes.
+    h2_client.credit_stream_recv(sid1, 1024);
+    let wu_wire = drain_h2(&mut h2_client);
+    post_bytes(&rig.source, c, &wu_wire);
+    reap_io_until(&io, &mut rig, "s1 drains after WINDOW_UPDATE", |_| {
+        s1.unsent_bytes() == 0
+    });
+
+    let woke = rig
+        .poll_notify_frame()
+        .expect("on_writable must fire after H2 WINDOW_UPDATE drains stream 1");
+    assert_eq!(woke.header().id_hash(), 0xBEEF_0002);
+
+    s1.complete().expect("complete s1");
+    let mut s1_done = false;
+    while !s1_done {
+        assert!(Instant::now() < deadline, "timed out reading s1 completion");
+        reap_io_into_shard(&io, &mut rig);
+        let mut buf = [0u8; 4096];
+        let n = client.read(&mut buf).expect("read s1 wire");
+        h2_client
+            .feed(Piece::from(buf[..n].to_vec()), &mut events)
+            .expect("feed s1 wire");
+        for ev in events.drain(..) {
+            if let H2Event::Data {
+                stream_id,
+                data,
+                end_stream,
+            } = ev
+                && stream_id == sid1
+            {
+                s1_body.extend_from_slice(data.as_slice());
+                if end_stream {
+                    s1_done = true;
+                }
+            }
+        }
+    }
+    assert_eq!(s1_body, b"X0123456789abcdef");
 }

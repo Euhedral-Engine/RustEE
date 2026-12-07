@@ -16,7 +16,7 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
@@ -63,6 +63,10 @@ pub const DEFAULT_MAX_OUTBOUND_CMDS: usize = 1024;
 
 /// Default read chunk size in bytes for TCP `recv_frame_with` / `recv_tls_frame_with`.
 pub const DEFAULT_READ_CHUNK: usize = 16 * 1024;
+
+/// Default per-stream cap in bytes on unsent outbound response body data on
+/// [`ServerStreamSender`](crate::ServerStreamSender).
+pub const DEFAULT_MAX_STREAM_TX_BYTES: usize = 1024 * 1024;
 
 /// How accepted TCP connections are mapped onto `LatticeSource` shards.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -122,6 +126,9 @@ impl StopPolicy {
 pub enum HttpServerConfigError {
     /// Neither `tcp_bind` nor `udp_bind` was provided.
     NoBindAddress,
+    /// `tcp_bind` was set while also supplying a pre-bound `TcpListener` to
+    /// [`EuhedralHttpServer::serve_with_listener`].
+    ConflictingTcpBind,
     /// `max_connections` was zero.
     ZeroMaxConnections,
     /// `read_chunk` was zero.
@@ -130,6 +137,8 @@ pub enum HttpServerConfigError {
     ZeroOutboundDrainBatch,
     /// `max_outbound_cmds` was zero.
     ZeroMaxOutboundCmds,
+    /// `max_stream_tx_bytes` was set to `Some(0)`.
+    ZeroMaxStreamTxBytes,
     /// `accept_backoff` was zero.
     ZeroAcceptBackoff,
     /// Invalid HTTP/1.1 parser limits.
@@ -156,12 +165,18 @@ impl fmt::Display for HttpServerConfigError {
             Self::NoBindAddress => {
                 f.write_str("at least one of tcp_bind or udp_bind must be configured")
             }
+            Self::ConflictingTcpBind => {
+                f.write_str("tcp_bind must be None when supplying a pre-bound TcpListener")
+            }
             Self::ZeroMaxConnections => f.write_str("max_connections must be at least 1, got 0"),
             Self::ZeroReadChunk => f.write_str("read_chunk must be at least 1, got 0"),
             Self::ZeroOutboundDrainBatch => {
                 f.write_str("outbound_drain_batch must be at least 1, got 0")
             }
             Self::ZeroMaxOutboundCmds => f.write_str("max_outbound_cmds must be at least 1, got 0"),
+            Self::ZeroMaxStreamTxBytes => {
+                f.write_str("max_stream_tx_bytes must be at least 1 when set, got 0")
+            }
             Self::ZeroAcceptBackoff => f.write_str("accept_backoff must be greater than zero"),
             Self::InvalidH1Limits(err) => write!(f, "invalid H1Limits: {err}"),
             #[cfg(feature = "http2")]
@@ -203,6 +218,8 @@ pub struct HttpServerConfig {
     pub outbound_drain_batch: usize,
     /// Bounded capacity of each shard/endpoint `OutboundCmd` queue.
     pub max_outbound_cmds: usize,
+    /// Per-stream cap in bytes on unsent outbound response body data (`None` disables the cap).
+    pub max_stream_tx_bytes: Option<usize>,
     /// Set `TCP_NODELAY` on accepted TCP sockets (default `true`).
     pub tcp_nodelay: bool,
     /// Back-off duration after a transient `accept` error.
@@ -249,6 +266,7 @@ impl Default for HttpServerConfig {
             read_chunk: DEFAULT_READ_CHUNK,
             outbound_drain_batch: DEFAULT_OUTBOUND_DRAIN_BATCH,
             max_outbound_cmds: DEFAULT_MAX_OUTBOUND_CMDS,
+            max_stream_tx_bytes: Some(DEFAULT_MAX_STREAM_TX_BYTES),
             tcp_nodelay: true,
             accept_backoff: Duration::from_millis(100),
             header_read_limit: Some(Duration::from_secs(30)),
@@ -275,7 +293,18 @@ impl Default for HttpServerConfig {
 impl HttpServerConfig {
     /// Validates every configuration bound at entry (`ES-5`, `ES-11`).
     pub fn validate(&self) -> Result<(), HttpServerConfigError> {
-        if self.tcp_bind.is_none() && self.udp_bind.is_none() {
+        self.validate_with_listener(false)
+    }
+
+    pub(crate) fn validate_with_listener(
+        &self,
+        has_tcp_listener: bool,
+    ) -> Result<(), HttpServerConfigError> {
+        if has_tcp_listener {
+            if self.tcp_bind.is_some() {
+                return Err(HttpServerConfigError::ConflictingTcpBind);
+            }
+        } else if self.tcp_bind.is_none() && self.udp_bind.is_none() {
             return Err(HttpServerConfigError::NoBindAddress);
         }
         if self.max_connections == 0 {
@@ -289,6 +318,9 @@ impl HttpServerConfig {
         }
         if self.max_outbound_cmds == 0 {
             return Err(HttpServerConfigError::ZeroMaxOutboundCmds);
+        }
+        if self.max_stream_tx_bytes == Some(0) {
+            return Err(HttpServerConfigError::ZeroMaxStreamTxBytes);
         }
         if self.accept_backoff.is_zero() {
             return Err(HttpServerConfigError::ZeroAcceptBackoff);
@@ -335,6 +367,7 @@ impl fmt::Debug for HttpServerConfig {
             .field("read_chunk", &self.read_chunk)
             .field("outbound_drain_batch", &self.outbound_drain_batch)
             .field("max_outbound_cmds", &self.max_outbound_cmds)
+            .field("max_stream_tx_bytes", &self.max_stream_tx_bytes)
             .field("tcp_nodelay", &self.tcp_nodelay)
             .field("stop_policy", &self.stop_policy);
         #[cfg(feature = "tls")]
@@ -820,8 +853,38 @@ impl EuhedralHttpServer {
         clock: Clock,
         service: H,
     ) -> io::Result<HttpServerHandle> {
+        Self::serve_inner(config, None, lattice, io, clock, service)
+    }
+
+    /// Validates `config`, adopts a caller-supplied pre-bound TCP `listener` (along with any
+    /// configured `udp_bind`), attaches all server `LatticeSource`s to `lattice`, and returns an
+    /// [`HttpServerHandle`].
+    ///
+    /// Refuses with `ErrorKind::InvalidInput` ([`HttpServerConfigError::ConflictingTcpBind`]) if
+    /// `config.tcp_bind` is `Some(_)`. On Windows, `listener` must be an overlapped socket (which
+    /// `std::net::TcpListener::bind` produces by default).
+    pub fn serve_with_listener<H: HttpService>(
+        config: HttpServerConfig,
+        listener: TcpListener,
+        lattice: &Arc<ControlPlaneLattice>,
+        io: &Arc<AsyncIo>,
+        clock: Clock,
+        service: H,
+    ) -> io::Result<HttpServerHandle> {
+        Self::serve_inner(config, Some(listener), lattice, io, clock, service)
+    }
+
+    fn serve_inner<H: HttpService>(
+        config: HttpServerConfig,
+        prebound_listener: Option<TcpListener>,
+        lattice: &Arc<ControlPlaneLattice>,
+        io: &Arc<AsyncIo>,
+        clock: Clock,
+        service: H,
+    ) -> io::Result<HttpServerHandle> {
+        let has_prebound = prebound_listener.is_some();
         config
-            .validate()
+            .validate_with_listener(has_prebound)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
         let notify_sink = Arc::new(QueueIngestSink::new());
@@ -830,7 +893,8 @@ impl EuhedralHttpServer {
         let counters = Arc::new(HttpServerCounters::new());
         let shared_config = Arc::new(config);
 
-        let tcp_shard_count = if shared_config.tcp_bind.is_some() {
+        let has_tcp = has_prebound || shared_config.tcp_bind.is_some();
+        let tcp_shard_count = if has_tcp {
             match shared_config.sharding {
                 ConnectionSharding::PerWorker => {
                     let live = lattice.active_workers();
@@ -847,7 +911,6 @@ impl EuhedralHttpServer {
             0
         };
 
-        let has_tcp = shared_config.tcp_bind.is_some();
         #[cfg(feature = "http3")]
         let has_udp = shared_config.udp_bind.is_some();
         #[cfg(not(feature = "http3"))]
@@ -856,7 +919,7 @@ impl EuhedralHttpServer {
         let initial_components = usize::from(has_tcp) + tcp_shard_count + usize::from(has_udp);
         let barrier = StopBarrier::new(initial_components, Arc::clone(&notify_sink));
 
-        // 1. Construct TCP shards and bind ALL sockets (TCP + UDP) BEFORE attaching any source to
+        // 1. Construct TCP shards and prepare ALL sockets (TCP + UDP) BEFORE attaching any source to
         //    the lattice or starting AsyncIo operations, so a bind failure leaks zero resources.
         let mut tcp_shards = Vec::with_capacity(tcp_shard_count);
         for shard_idx in 0..tcp_shard_count {
@@ -873,7 +936,21 @@ impl EuhedralHttpServer {
             ));
         }
 
-        let (listener, tcp_addr) = if let Some(bind_addr) = shared_config.tcp_bind {
+        let (listener, tcp_addr) = if let Some(std_listener) = prebound_listener {
+            let (src, local_addr) = TcpListenerSource::from_listener(
+                std_listener,
+                Arc::clone(&shared_config),
+                service.clone(),
+                Arc::downgrade(lattice),
+                Arc::downgrade(io),
+                clock.clone(),
+                Arc::clone(&frame_sink),
+                Arc::clone(&counters),
+                Arc::clone(&barrier),
+                tcp_shards.clone(),
+            )?;
+            (Some(src), Some(local_addr))
+        } else if let Some(bind_addr) = shared_config.tcp_bind {
             let (src, local_addr) = TcpListenerSource::bind_and_start(
                 bind_addr,
                 Arc::clone(&shared_config),

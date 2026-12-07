@@ -167,6 +167,33 @@ impl<H: HttpService> TcpListenerSource<H> {
         shards: Vec<Arc<ConnGroupSource<H>>>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
         let listener = TcpListener::bind(bind_addr)?;
+        Self::from_listener(
+            listener,
+            config,
+            service,
+            lattice,
+            io,
+            clock,
+            notify_sink,
+            counters,
+            barrier,
+            shards,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_listener(
+        listener: TcpListener,
+        config: Arc<HttpServerConfig>,
+        service: H,
+        lattice: Weak<ControlPlaneLattice>,
+        io: Weak<AsyncIo>,
+        clock: Clock,
+        notify_sink: Arc<dyn FrameSink>,
+        counters: Arc<HttpServerCounters>,
+        barrier: Arc<StopBarrier>,
+        shards: Vec<Arc<ConnGroupSource<H>>>,
+    ) -> io::Result<(Arc<Self>, SocketAddr)> {
         let local_addr = listener.local_addr()?;
         #[cfg(feature = "tls")]
         let current_tls = config.tls.clone();
