@@ -1,11 +1,6 @@
 //! The workspace's crates form layers, and a crate depends only on lower layers: no cycles, not through a
 //! dev-dependency, a build dependency, a target table or a feature.
 
-#![allow(
-    clippy::disallowed_methods,
-    reason = "the test reads the workspace's manifests"
-)]
-
 use std::path::PathBuf;
 
 /// Layer 0 holds hashing (`euhedral-hashing`, zero workspace dependencies); layer 1 holds the
@@ -18,10 +13,10 @@ const LAYERS: &[(&str, u8)] = &[
     ("euhedral-hardware-utils", 2),
     ("euhedral-core", 3),
     ("euhedral-graph", 4),
-    ("euhedral-io", 5),
-    ("euhedral-memory", 6),
-    ("euhedral-net", 6),
-    ("euhedral-gpu", 7),
+    ("euhedral-memory", 5),
+    ("euhedral-io", 6),
+    ("euhedral-gpu", 6),
+    ("euhedral-net", 7),
     ("euhedral-benchmarks", 8),
 ];
 

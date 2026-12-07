@@ -1,6 +1,6 @@
-# `euhedral-net` (Layer 5)
+# `euhedral-net` (Layer 7)
 
-[`euhedral-net`](../../../../euhedral-net/src/lib.rs) sits at Layer 5 with `#![forbid(unsafe_code)]` (`unsafe_code = "deny"` in `Cargo.toml` and `#![forbid(unsafe_code)]` in `src/lib.rs`), building on `euhedral-io`, `euhedral-graph`, `euhedral-core`, `euhedral-data-structures`, `euhedral-hashing`, `bytes`, `rustls` + `aws-lc-rs` (feature `tls`), and `quinn-proto` (feature `http3`). All OS `unsafe` socket, vectored, UDP, and Linux `SOL_TLS` operations live down in Layer 4 (`euhedral-io`), while `euhedral-net` implements pure sans-IO HTTP/1.1, HTTP/2 (HPACK), HTTP/3 (QPACK), and RFC 1035/EDNS0 DNS codecs plus lock-free server and client runtimes.
+[`euhedral-net`](../../../../euhedral-net/src/lib.rs) sits at Layer 7 with `#![forbid(unsafe_code)]` (`unsafe_code = "deny"` in `Cargo.toml` and `#![forbid(unsafe_code)]` in `src/lib.rs`), building on `euhedral-io`, `euhedral-graph`, `euhedral-core`, `euhedral-data-structures`, `euhedral-hashing`, `bytes`, `rustls` + `aws-lc-rs` (feature `tls`), and `quinn-proto` (feature `http3`). All OS `unsafe` socket, vectored, UDP, and Linux `SOL_TLS` operations live down in Layer 6 (`euhedral-io`), while `euhedral-net` implements pure sans-IO HTTP/1.1, HTTP/2 (HPACK), HTTP/3 (QPACK), and RFC 1035/EDNS0 DNS codecs plus lock-free server and client runtimes.
 
 ## Sub-pages
 

@@ -1,6 +1,6 @@
-# `euhedral-io` (Layer 4)
+# `euhedral-io` (Layer 6)
 
-[`euhedral-io`](../../../../euhedral-io/src/lib.rs) sits at Layer 4 alongside `euhedral-graph`, building on `euhedral-core`, `euhedral-data-structures`, `euhedral-hashing`, and `bytes`, plus `libc` and `io-uring` (`=0.7.15`) on Linux/Android or `windows-sys` on Windows (feature `async-io`, on by default; empty on macOS where no engine exists yet). It owns **all** OS file, directory, socket, vectored I/O, UDP offload, and Linux `SOL_TLS` kernel-TLS `unsafe` code so higher-layer crates such as `euhedral-net` remain `#![forbid(unsafe_code)]`.
+[`euhedral-io`](../../../../euhedral-io/src/lib.rs) sits at Layer 6 alongside `euhedral-gpu`, building on `euhedral-core`, `euhedral-data-structures`, `euhedral-graph`, `euhedral-memory`, and `bytes`, plus `libc` and `io-uring` (`=0.7.15`) on Linux/Android or `windows-sys` on Windows (feature `async-io`, on by default; empty on macOS where no engine exists yet). It owns **all** OS file, directory, socket, vectored I/O, UDP offload, and Linux `SOL_TLS` kernel-TLS `unsafe` code so higher-layer crates such as `euhedral-net` remain `#![forbid(unsafe_code)]`.
 
 ## Sub-pages
 

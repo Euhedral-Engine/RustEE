@@ -23,20 +23,20 @@ arm64 (Linux, macOS and Windows back ends) and is untested on mobile.
 | [`euhedral-gpu`](euhedral-gpu/README.md) | Asynchronous, backend-neutral GPU access: streams as device lanes, markers, retirement as frames, kernels loaded at run time, graph record and replay (CUDA backend, feature `cuda`). |
 | [`euhedral-benchmarks`](euhedral-benchmarks/README.md) | End-to-end benchmarks of the control plane: the high-contention throughput benchmark. |
 
-The crates form layers, and a crate builds only on lower ones. No cycles: nothing below `euhedral-gpu` depends on it,
-not even through a dev-dependency or a feature (`euhedral-gpu/tests/layering.rs` checks every manifest).
+The crates form layers, and a crate builds only on lower ones. No cycles: nothing may depend on a crate in its own or a higher layer,
+not even through a dev-dependency or a feature (`tests/layering.rs` checks every manifest).
 
 0. `euhedral-hashing` (zero workspace dependencies).
 1. `euhedral-data-structures`, on `euhedral-hashing`.
 2. `euhedral-hardware-utils`, on `euhedral-data-structures` (its lifecycle locks).
 3. `euhedral-core`, on the lower utility layers.
 4. `euhedral-graph`, on `euhedral-core` (and the utilities it uses).
-5. `euhedral-io`, on `euhedral-core`, `euhedral-graph` and the utilities it uses.
-6. `euhedral-memory`, on `euhedral-core`, `euhedral-graph` and the utilities; and `euhedral-net`, which sits on `euhedral-io` and `euhedral-graph`.
-7. `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and `euhedral-hashing`.
+5. `euhedral-memory`, on `euhedral-core`, `euhedral-graph` and the utilities it uses.
+6. `euhedral-io`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and the utilities it uses; and `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and the utilities it uses.
+7. `euhedral-net`, on `euhedral-io`, `euhedral-graph`, `euhedral-core` and the utilities it uses.
 8. `euhedral-benchmarks`, on `euhedral-core` and the utilities.
 
-The numbers are the layers `euhedral-gpu/tests/layering.rs` enforces. Execution-model and API history is tracked in [`CHANGELOG.md`](CHANGELOG.md), newest first.
+The numbers are the layers `tests/layering.rs` enforces. Execution-model and API history is tracked in [`CHANGELOG.md`](CHANGELOG.md), newest first.
 
 ## Documentation
 

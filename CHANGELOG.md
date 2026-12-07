@@ -118,6 +118,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-07 | memory, io | `api` | Additive | Move `IoMemory` unconditionally into `euhedral-memory` (Layer 5), layer `euhedral-io` on `euhedral-memory` (Layer 6 alongside `euhedral-gpu`, re-exporting `IoMemory`), and move the workspace layering test to root `tests/layering.rs` | [Details](docs/changelog/2026-12.md#layer-euhedral-io-on-euhedral-memory-and-move-iomemory-into-euhedral-memory-euhedral-memory-euhedral-io-2026-12-07) |
 | 2026-12-07 | io | `fix` | None | Run Windows `AsyncIo` on the shared asynchronous I/O engine with `AsyncIoOptions::clock` deadlines and debug-build stray completion checks | [Details](docs/changelog/2026-12.md#windows-asyncio-runs-on-the-shared-asynchronous-io-engine-euhedral-io-2026-12-07) |
 | 2026-12-07 | io | `api` | Behavior | Add `AsyncIo::{attached, unattached, source, complete_gracefully, complete}` and poll/deliver completions directly on `request()` | [Details](docs/changelog/2026-12.md#top-down-lifecycle-on-asyncio-euhedral-io-2026-12-07) |
 | 2026-12-07 | io | `api` | Breaking | Move `euhedral-io` to Layer 5 (depending on `euhedral-graph`), expand `AsyncIoOptions` with validated sizing/batching/pacing/backoff/`clock` fields, and expose `AsyncIo::options()` | [Details](docs/changelog/2026-12.md#move-euhedral-io-to-layer-5-and-expand-asynciooptions-euhedral-io-2026-12-07) |

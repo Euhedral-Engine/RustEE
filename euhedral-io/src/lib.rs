@@ -101,6 +101,7 @@ mod test_scratch;
 #[cfg(any(windows, test))]
 mod win;
 
+pub use euhedral_memory::IoMemory;
 pub use ktls::{AsTxSock, KtlsCipherInfo, KtlsProbe, KtlsSock, TlsRecordType, TlsRecvDone};
 pub use udp::{
     EcnCodepoint, UdpCapabilities, UdpGsoRejected, UdpRecvDone, UdpRecvMeta, UdpSendDone,
@@ -383,59 +384,6 @@ impl fmt::Display for LimitPassed {
 }
 
 impl std::error::Error for LimitPassed {}
-
-/// Memory the caller owns, that [`AsyncIo::read_into`] reads into or [`AsyncIo::write_from`] writes
-/// from: a pinned host arena, a mapped region, or any block the kernel may fill or read from. The
-/// operation owns the value until it ends, and its continuation gets it back in an [`IoDoneOwned`].
-///
-/// # Safety
-///
-/// The engine hands the region to the kernel, which writes it (for `read_into`) or reads it (for
-/// `write_from`) while the operation runs, at times the program cannot observe. So the implementor
-/// promises, for the whole time from the call of [`as_mut_ptr`](Self::as_mut_ptr) until the value
-/// is dropped or handed back in [`IoDoneOwned::buf`]:
-///
-/// - the pointer addresses [`len`](Self::len) bytes that are allocated, **initialized**, valid for
-///   reads and writes, and not freed, remapped or reused;
-/// - **moving the value does not move the region, and does not assert unique ownership of it**
-///   (the pointer stays valid after the value moved into the operation): a value that owns its
-///   memory through a heap block or a mapping behind a raw pointer, such as `Vec<u8>`, qualifies;
-///   a value that holds the bytes inline does not, and neither does one whose move is a unique
-///   retag of the region, such as `Box<[u8]>` (under Stacked Borrows a move of a `Box` invalidates
-///   the raw pointers derived from it), unless the region is reached through a raw-pointer wrapper;
-/// - the region is exclusively the operation's: nothing else, in this process or another, reads or
-///   writes it (so a region of a shared arena must be one no other value refers to), and the value
-///   itself touches it only through the pointer;
-/// - `len` returns the same value on every call.
-///
-/// The engine calls `as_mut_ptr` and `len` once, when the operation is submitted, and promises that
-/// the value is dropped or returned only after the kernel can no longer touch the region. When it
-/// cannot tell (a ring that broke), it **leaks** the value instead: the value is never dropped, the
-/// continuation still runs, and its [`IoDoneOwned::buf`] is `None`.
-pub unsafe trait IoMemory: Send + 'static {
-    /// The start of the region.
-    fn as_mut_ptr(&mut self) -> *mut u8;
-
-    /// The region's length in bytes.
-    fn len(&self) -> usize;
-
-    /// Whether the region has no bytes (a read into or write from an empty region is refused).
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-// SAFETY: a `Vec`'s elements live in one heap block that stays where it is when the `Vec` moves;
-// `len` initialized bytes are valid for reads and writes; the `Vec` owns the block exclusively.
-unsafe impl IoMemory for Vec<u8> {
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        Vec::as_mut_ptr(self)
-    }
-
-    fn len(&self) -> usize {
-        Vec::len(self)
-    }
-}
 
 /// A finished operation on caller-owned memory ([`AsyncIo::read_into`] or [`AsyncIo::write_from`]):
 /// the memory back, and the bytes moved or the error.

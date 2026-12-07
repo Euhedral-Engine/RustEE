@@ -47,7 +47,7 @@ Within any Bazel target's dependency graph, every workspace crate must come from
 | World | Feature Resolution | Generated Library Target | Test / Example Targets & Tags |
 |---|---|---|---|
 | **Production** | Each crate's own `default` features; zero dev-dependencies | `//<crate>:<crate>` | Binaries whose `required-features` are met; guarded against dead-code warnings by `cargo clippy --workspace --lib -- -D warnings`. |
-| **Testing** | `cargo test --workspace` union (defaults + all workspace dev-dependency features: `euhedral-graph/testing`, `euhedral-memory/{fake,io}`, `euhedral-gpu/{fake,test-hooks}`) | `//<crate>:<crate>_testing` (or `alias` when identical to production) | `unit_test`, `doc_test`, `<name>_test`, `<bin>_bin_test`. Run by `bazel test //...`. |
+| **Testing** | `cargo test --workspace` union (defaults + all workspace dev-dependency features: `euhedral-graph/testing`, `euhedral-memory/fake`, `euhedral-gpu/{fake,test-hooks}`) | `//<crate>:<crate>_testing` (or `alias` when identical to production) | `unit_test`, `doc_test`, `<name>_test`, `<bin>_bin_test`. Run by `bazel test //...`. |
 | **CUDA Testing** | Testing world + `cuda` on every crate declaring it (`euhedral-memory`, `euhedral-gpu`) | `//<crate>:<crate>_cuda_testing` | `unit_cuda_test`, `doc_cuda_test`, `<name>_cuda_test`, and `required-features = ["cuda"]` examples (`graph_replay`, `alloc_sweep`, `copy_rate`). Compiled by `bazel build //...`; every test resolving `euhedral-memory/cuda` is automatically tagged `gpu` and `external`. |
 
 `rules_rust` `rust_test(crate = ...)` and `rust_doc_test` do **not** inherit `crate_features` from their library target, and any `check-cfg` lint enables strict cfg checking; `bazel-gen` therefore emits explicit `crate_features` and a complete `rust_lint_config` (`feature`, `test`, `docsrs`, `loom`) on every target.
@@ -56,7 +56,7 @@ Within any Bazel target's dependency graph, every workspace crate must come from
 
 Cargo ignores `[package.metadata.bazel]`, which supplies Bazel-specific target attributes:
 
-- `workspace_sources = true` (used on `euhedral-core`'s `lock_scanner` and `euhedral-gpu`'s `layering`): attaches `data = ["//:workspace_sources"]` and sets `rustc_env = {"CARGO_MANIFEST_DIR": "<package>"}` relative to the Bazel runfiles root.
+- `workspace_sources = true` (used on `euhedral-core`'s `lock_scanner` and `euhedral-hashing`'s `layering`, which includes root `tests/layering.rs`): attaches `data = ["//:workspace_sources"]` and sets `rustc_env = {"CARGO_MANIFEST_DIR": "<package>"}` relative to the Bazel runfiles root.
 - `data = ["//:..."]` (used on `lock_scanner` for the audit spec and `toolchain_pin` for root pin files): attaches exported root files and sets relative `CARGO_MANIFEST_DIR`.
 - `cpus = 4` (used on `euhedral-graph`'s `credit_graph`): emits `tags = ["cpu:4"]` so Bazel's scheduler reserves four cores when running tests in parallel.
 

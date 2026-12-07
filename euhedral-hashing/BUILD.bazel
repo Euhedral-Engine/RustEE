@@ -49,7 +49,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     lint_config = ":lints",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = ["//:tests/layering.rs"] + glob(["src/**/*.rs"]),
     version = "0.1.0",
     visibility = ["//visibility:public"],
 )
@@ -101,7 +101,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/hasher_api.rs",
             "tests/*/**/*.rs",
@@ -129,9 +129,39 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/hasher_api_vector.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "layering_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "layering",
+    crate_root = "tests/layering.rs",
+    data = ["//:workspace_sources"],
+    deps = [":euhedral_hashing"],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_MANIFEST_DIR": "euhedral-hashing",
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = ["//:tests/layering.rs"] + glob(
+        [
+            "tests/layering.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -163,7 +193,7 @@ rust_test(
         "CARGO_MANIFEST_DIR": "euhedral-hashing",
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/toolchain_pin.rs",
             "tests/*/**/*.rs",
