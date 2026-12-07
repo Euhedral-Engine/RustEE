@@ -11,6 +11,7 @@
     reason = "test fixtures lock their records and wait on a channel under a hang deadline"
 )]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1702,4 +1703,217 @@ fn failure_domain_declare_dead_and_is_dead_public_api() {
     domain.declare_dead();
     assert!(domain.is_dead());
     assert!(pool.is_dead());
+}
+
+#[test]
+fn tracked_work_pool_frame_sink_refuses_wrong_type_and_bad_timeline_untouched_and_strands_only_completed_partition()
+ {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let (dl_sink, dl_handle, dl_received) = dead_letter_fixture();
+    let tracked = TrackedWorkPool::new(WorkPool::unattached(kit.spec(2, 1, clock)).unwrap());
+    tracked.set_dead_letters(dl_handle).unwrap();
+    let sink: &dyn FrameSink = &tracked;
+
+    // Wrong frame type on an open pool returns Err untouched without stranding or leaking.
+    let other_finals = Arc::new(AtomicU64::new(0));
+    let other = TypedFrame::new(FrameHeader::new(9), Other(other_finals.clone())).into_box();
+    let back = sink.offer(other).unwrap_err();
+    assert!(back.is::<Other>());
+    assert_eq!(other_finals.load(Ordering::SeqCst), 0);
+    drop(back);
+
+    // Out-of-range timeline on an open pool returns Err untouched without stranding or leaking.
+    let bad_wait = Some(Wait::Timeline {
+        timeline: 1,
+        marker: 0,
+    });
+    let mut bad_frame = kit.frame(11, bad_wait);
+    *bad_frame.header_mut() = FrameHeader::new(0);
+    let back = sink.offer(bad_frame.into_box()).unwrap_err();
+    assert_eq!(back.downcast_ref::<Job>().unwrap().id, 11);
+    assert_eq!(kit.dropped.load(Ordering::SeqCst), 0);
+    drop(back);
+    assert_eq!(kit.dropped.load(Ordering::SeqCst), 1);
+
+    drain_dead_letters(&dl_sink);
+    assert!(
+        lock(&dl_received).is_empty(),
+        "nothing stranded on open pool"
+    );
+
+    // Partial completion: close partition 0 only while partition 1 stays open.
+    tracked.sources()[0].close();
+    assert!(!tracked.is_complete(), "partition 1 is still open");
+
+    // Frame routed to closed partition 0 is stranded even though the pool is only half-complete.
+    let mut to_closed = kit.frame(20, None);
+    *to_closed.header_mut() = FrameHeader::new(0);
+    sink.offer(to_closed.into_box()).unwrap();
+
+    // Frame routed to open partition 1 is accepted normally.
+    let mut to_open = kit.frame(21, None);
+    *to_open.header_mut() = FrameHeader::new(u64::MAX);
+    sink.offer(to_open.into_box()).unwrap();
+
+    // Bad-timeline frame routed to open partition 1 is still refused untouched.
+    let mut bad_on_open = kit.frame(22, bad_wait);
+    *bad_on_open.header_mut() = FrameHeader::new(u64::MAX);
+    let back = sink.offer(bad_on_open.into_box()).unwrap_err();
+    assert_eq!(back.downcast_ref::<Job>().unwrap().id, 22);
+    drop(back);
+
+    // Wrong frame type even when targeting a closed partition returns Err untouched.
+    let other_closed = TypedFrame::new(FrameHeader::new(0), Other(other_finals.clone())).into_box();
+    let back = sink.offer(other_closed).unwrap_err();
+    assert!(back.is::<Other>());
+    drop(back);
+
+    drain_dead_letters(&dl_sink);
+    assert_eq!(
+        *lock(&dl_received),
+        vec![(0, DeadLetterReason::SourceCompleted)]
+    );
+
+    let mut pulled_open = Vec::new();
+    tracked.sources()[1].pull(
+        &mut |frame| pulled_open.push(frame.downcast_ref::<Job>().unwrap().id),
+        &mut |_| false,
+        10,
+    );
+    assert_eq!(pulled_open, vec![21]);
+}
+
+#[test]
+fn tracked_work_pool_unmatched_retire_panics_without_corrupting_state() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let tracked = TrackedWorkPool::new(WorkPool::unattached(kit.spec(1, 0, clock)).unwrap());
+
+    // Open pool with live == 0: unmatched retire panics without mutating live or REFUSING.
+    let res = catch_unwind(AssertUnwindSafe(|| tracked.retire()));
+    assert!(res.is_err(), "unmatched retire must panic");
+    assert_eq!(tracked.live(), 0);
+    assert!(!tracked.is_complete());
+    assert!(tracked.admit(), "pool must still accept admits");
+    assert_eq!(tracked.live(), 1);
+    tracked.retire();
+    assert_eq!(tracked.live(), 0);
+
+    // Gracefully completed pool with REFUSING set and live == 0: unmatched retire must not flip
+    // REFUSING or wrap live().
+    tracked.complete_gracefully();
+    assert!(tracked.is_complete());
+    assert!(!tracked.admit());
+    let res = catch_unwind(AssertUnwindSafe(|| tracked.retire()));
+    assert!(res.is_err(), "unmatched retire after complete must panic");
+    assert_eq!(tracked.live(), 0);
+    assert!(tracked.is_complete());
+    assert!(!tracked.admit(), "REFUSING bit must remain set");
+}
+
+struct DropCount(Arc<AtomicU64>);
+
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn host_completion_panicking_park_callback_wakes_other_waiters_frees_nodes_and_never_aborts_on_drop()
+ {
+    // 1. Panicking callback on fire(): remaining waiters still run and all closures drop.
+    let (completion, fire) = HostCompletion::new();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicU64::new(0));
+    {
+        let (r, g) = (ran.clone(), DropCount(drops.clone()));
+        completion.park(move |failed| {
+            let _guard = g;
+            lock(&r).push((1u32, failed));
+        });
+    }
+    {
+        let g = DropCount(drops.clone());
+        completion.park(move |_failed| {
+            let _guard = g;
+            panic!("waiter 2 panicked on fire");
+        });
+    }
+    {
+        let (r, g) = (ran.clone(), DropCount(drops.clone()));
+        completion.park(move |failed| {
+            let _guard = g;
+            lock(&r).push((3u32, failed));
+        });
+    }
+    fire.fire();
+    assert!(completion.is_done());
+    assert!(!completion.is_failed());
+    let mut got = lock(&ran).clone();
+    got.sort_by_key(|(id, _)| *id);
+    assert_eq!(got, vec![(1, false), (3, false)]);
+    assert_eq!(drops.load(Ordering::SeqCst), 3, "every parked node freed");
+
+    // 2. Panicking callback on drop(fire): remaining waiters still run and all closures drop.
+    let (completion, fire) = HostCompletion::new();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicU64::new(0));
+    {
+        let (r, g) = (ran.clone(), DropCount(drops.clone()));
+        completion.park(move |failed| {
+            let _guard = g;
+            lock(&r).push((1u32, failed));
+        });
+    }
+    {
+        let g = DropCount(drops.clone());
+        completion.park(move |_failed| {
+            let _guard = g;
+            panic!("waiter 2 panicked on drop");
+        });
+    }
+    {
+        let (r, g) = (ran.clone(), DropCount(drops.clone()));
+        completion.park(move |failed| {
+            let _guard = g;
+            lock(&r).push((3u32, failed));
+        });
+    }
+    drop(fire);
+    assert!(completion.is_done());
+    assert!(completion.is_failed());
+    let mut got = lock(&ran).clone();
+    got.sort_by_key(|(id, _)| *id);
+    assert_eq!(got, vec![(1, true), (3, true)]);
+    assert_eq!(drops.load(Ordering::SeqCst), 3, "every parked node freed");
+
+    // 3. Panicking callback during drop(fire) while already unwinding must not abort the process.
+    let (completion, fire) = HostCompletion::new();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicU64::new(0));
+    {
+        let (r, g) = (ran.clone(), DropCount(drops.clone()));
+        completion.park(move |failed| {
+            let _guard = g;
+            lock(&r).push((1u32, failed));
+        });
+    }
+    {
+        let g = DropCount(drops.clone());
+        completion.park(move |_failed| {
+            let _guard = g;
+            panic!("waiter 2 panicked during unwind drop");
+        });
+    }
+    let unwound = catch_unwind(AssertUnwindSafe(move || {
+        let _held = fire;
+        panic!("outer unwind");
+    }));
+    assert!(unwound.is_err());
+    assert!(completion.is_done());
+    assert!(completion.is_failed());
+    assert_eq!(*lock(&ran), vec![(1, true)]);
+    assert_eq!(drops.load(Ordering::SeqCst), 2, "every parked node freed");
 }

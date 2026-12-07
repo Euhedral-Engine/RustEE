@@ -5,7 +5,7 @@ use std::mem;
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
-use euhedral_core::generics::FrameSink;
+use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 
 use crate::sync::{AtomicUsize, Ordering};
@@ -86,15 +86,30 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     /// the underlying pool when the last admitted unit retires after
     /// [`complete_gracefully`](Self::complete_gracefully).
     ///
-    /// Caller must pair each `retire` with a prior successful [`admit`](Self::admit). Thread safe.
+    /// Panics without mutating the count if called with no matching [`admit`](Self::admit). Thread
+    /// safe.
     pub fn retire(&self) {
-        let prev = self.live.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(
-            prev & !REFUSING > 0,
-            "TrackedWorkPool::retire called without a matching admit"
-        );
-        if prev == REFUSING | 1 {
-            self.pool.complete();
+        let mut current = self.live.load(Ordering::Acquire);
+        loop {
+            let count = current & !REFUSING;
+            assert!(
+                count > 0,
+                "TrackedWorkPool::retire called without a matching admit"
+            );
+            match self.live.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if current == REFUSING | 1 {
+                        self.pool.complete();
+                    }
+                    return;
+                }
+                Err(now) => current = now,
+            }
         }
     }
 
@@ -155,12 +170,23 @@ impl<D, F> fmt::Debug for TrackedWorkPool<D, F> {
 }
 
 impl<D: 'static, F: Deferrable> FrameSink for TrackedWorkPool<D, F> {
-    /// Routes a frame of the pool's type by its routing hash. A frame refused by the completed
-    /// pool is stranded via [`strand`](Self::strand), so every offer returns `Ok(())`.
+    /// Routes a frame of the pool's type by its routing hash. A frame of another type, or a frame
+    /// refused by an open target partition (for example, an out-of-range timeline), is returned
+    /// untouched in `Err(frame)`. A frame refused because its target partition is complete is
+    /// stranded via [`strand`](Self::strand) and returns `Ok(())`.
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        if let Err(frame) = FrameSink::offer(&self.pool, frame) {
-            self.strand(frame);
+        let frame = frame.downcast::<F>()?;
+        let partition = self.pool.partition_for_hash(frame.header().routing_hash());
+        match self.pool.offer(partition, frame) {
+            Ok(()) => Ok(()),
+            Err(frame) => {
+                if self.pool.sources()[partition].is_complete() {
+                    self.strand(frame.into_box());
+                    Ok(())
+                } else {
+                    Err(frame.into_box())
+                }
+            }
         }
-        Ok(())
     }
 }
