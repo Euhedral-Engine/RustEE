@@ -10,7 +10,7 @@ use euhedral_core::generics::{
     LatticeTerminal,
 };
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_hardware_utils::topology::Topology;
+use euhedral_hardware_utils::affinity::base_mask;
 use euhedral_hardware_utils::util::CpuSet;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -217,10 +217,9 @@ fn fast_receiver_upstream_interceptor_routes_frames_to_downstream() {
 
 #[test]
 fn fast_receiver_control_plane_lattice_executes_pushed_frames() {
-    let first_cpu = Topology::system()
-        .cpu_set()
+    let first_cpu = base_mask()
         .first()
-        .expect("host has at least one CPU");
+        .expect("process has at least one allowed CPU");
     let mut config = LatticeConfig::with_executor(DefaultExecutor::new());
     config.name = "fast-receiver-test".into();
     config.allowed_cpus = [first_cpu].into_iter().collect();
@@ -245,6 +244,7 @@ fn fast_receiver_control_plane_lattice_executes_pushed_frames() {
             },
         ));
     }
+    drop(tx);
 
     let mut finished = BTreeSet::new();
     for _ in 0..2 {
