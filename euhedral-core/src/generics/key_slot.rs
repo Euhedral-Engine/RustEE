@@ -29,6 +29,8 @@
 
 use crate::frames::{Frame, FrameBox, FrameHead, TypedFrame};
 use euhedral_data_structures::queues::CompactPointer;
+use std::error::Error;
+use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -105,16 +107,69 @@ impl<K: Frame> KeySlot<K> {
     }
 }
 
+/// Error returned when [`KeyPacing::with_windows`] receives invalid backoff windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyPacingError {
+    base_window: Duration,
+    max_window: Duration,
+}
+
+impl KeyPacingError {
+    /// The `base_window` argument passed to [`KeyPacing::with_windows`].
+    pub const fn base_window(&self) -> Duration {
+        self.base_window
+    }
+
+    /// The `max_window` argument passed to [`KeyPacing::with_windows`].
+    pub const fn max_window(&self) -> Duration {
+        self.max_window
+    }
+}
+
+impl fmt::Display for KeyPacingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.base_window.is_zero() && self.max_window.is_zero() {
+            write!(
+                f,
+                "key pacing base_window ({:?}) and max_window ({:?}) must be non-zero",
+                self.base_window, self.max_window
+            )
+        } else if self.base_window.is_zero() {
+            write!(
+                f,
+                "key pacing base_window must be non-zero, got {:?}",
+                self.base_window
+            )
+        } else if self.max_window.is_zero() {
+            write!(
+                f,
+                "key pacing max_window must be non-zero, got {:?}",
+                self.max_window
+            )
+        } else {
+            write!(
+                f,
+                "key pacing base_window ({:?}) must not exceed max_window ({:?})",
+                self.base_window, self.max_window
+            )
+        }
+    }
+}
+
+impl Error for KeyPacingError {}
+
 /// The back-off of a key that polls blind: one that asks a device or the operating system whether something ended, with
 /// nothing to say when it does.
 ///
 /// A key pushed at every visit while nothing ends would keep a worker busy for ever. After a poll that found nothing the
-/// source pushes the key again only after a **time** window: [`BASE_WINDOW`](Self::BASE_WINDOW), twice as long after each
-/// further empty poll, up to [`MAX_WINDOW`](Self::MAX_WINDOW). Between pushes a visit pushes nothing, so the request
+/// source pushes the key again only after a **time** window: [`base_window`](Self::base_window) (default
+/// [`BASE_WINDOW`](Self::BASE_WINDOW)), twice as long after each further empty poll, up to
+/// [`max_window`](Self::max_window) (default [`MAX_WINDOW`](Self::MAX_WINDOW)), configurable via
+/// [`with_windows`](Self::with_windows). Between pushes a visit pushes nothing, so the request
 /// issued no frame and the handle reads unproductive (a request that issues no frame shows its handle empty, as a pull
 /// that finds none does), and the worker parks. The window is time, not a count of visits, because a visit's interval varies by
-/// two orders of magnitude with the load: the latency a poll adds stays within the window, whatever the load. It is
-/// small on purpose (tens of microseconds).
+/// two orders of magnitude with the load: the latency a poll adds stays within the window, whatever the load. The
+/// default window is small on purpose (tens of microseconds).
 ///
 /// Two things end the wait at once, and a source must not leave them to the window:
 /// - **Events.** The source keeps a counter of the things that give the key something new to look at (a registration, a
@@ -132,6 +187,8 @@ impl<K: Frame> KeySlot<K> {
 #[derive(Debug)]
 pub struct KeyPacing {
     epoch: Instant,
+    base_window: Duration,
+    max_window: Duration,
     /// Nanoseconds since `epoch`, plus one, before which a blind poll is not due; 0 when none is waited for.
     not_before: AtomicU64,
     /// Empty polls in a row, capped where the window reaches the maximum.
@@ -141,22 +198,56 @@ pub struct KeyPacing {
 }
 
 impl KeyPacing {
-    /// The wait after the first empty poll.
+    /// Default wait after the first empty poll (`16 us`).
     pub const BASE_WINDOW: Duration = Duration::from_micros(16);
-    /// The longest wait between two blind polls.
+    /// Default longest wait between two blind polls (`100 us`).
     pub const MAX_WINDOW: Duration = Duration::from_micros(100);
 
+    /// Creates pacing with the default [`BASE_WINDOW`](Self::BASE_WINDOW) and
+    /// [`MAX_WINDOW`](Self::MAX_WINDOW) backoff bounds.
     pub fn new() -> Self {
-        Self {
+        Self::with_windows(Self::BASE_WINDOW, Self::MAX_WINDOW)
+            .expect("BASE_WINDOW and MAX_WINDOW are valid non-zero bounds")
+    }
+
+    /// Creates pacing with caller-supplied backoff bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KeyPacingError`] if `base_window` is zero, `max_window` is zero, or
+    /// `base_window > max_window`.
+    pub fn with_windows(
+        base_window: Duration,
+        max_window: Duration,
+    ) -> Result<Self, KeyPacingError> {
+        if base_window.is_zero() || max_window.is_zero() || base_window > max_window {
+            return Err(KeyPacingError {
+                base_window,
+                max_window,
+            });
+        }
+        Ok(Self {
             epoch: Instant::now(),
+            base_window,
+            max_window,
             not_before: AtomicU64::new(0),
             step: AtomicU32::new(0),
             polled: AtomicU64::new(0),
-        }
+        })
+    }
+
+    /// The wait after the first empty poll.
+    pub const fn base_window(&self) -> Duration {
+        self.base_window
+    }
+
+    /// The longest wait between two blind polls.
+    pub const fn max_window(&self) -> Duration {
+        self.max_window
     }
 
     fn nanos(&self, at: Instant) -> u64 {
-        u64::try_from(at.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX - 1)
+        u64::try_from(at.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// The key starts a poll that will have seen `events`.
@@ -177,7 +268,7 @@ impl KeyPacing {
     /// [`ready`](Self::ready) at `now`.
     pub fn ready_at(&self, now: Instant) -> bool {
         let not_before = self.not_before.load(Ordering::Relaxed);
-        not_before == 0 || self.nanos(now) + 1 >= not_before
+        not_before == 0 || self.nanos(now).saturating_add(1) >= not_before
     }
 
     /// Whether a blind poll is due: something new, or the window is over.
@@ -206,13 +297,20 @@ impl KeyPacing {
             return;
         }
         let step = self.step.load(Ordering::Relaxed);
-        let window = Self::BASE_WINDOW
-            .saturating_mul(1u32.checked_shl(step).unwrap_or(u32::MAX))
-            .min(Self::MAX_WINDOW);
-        if window < Self::MAX_WINDOW {
+        let base_ns = self.base_window.as_nanos();
+        let max_ns = self.max_window.as_nanos();
+        // `Duration::MAX.as_nanos() < 2^94 < 2^127`, so shifting by `>= leading_zeros()` always
+        // exceeds `max_ns` and caps cleanly without overflow.
+        let window_ns = if step < base_ns.leading_zeros() {
+            (base_ns << step).min(max_ns)
+        } else {
+            max_ns
+        };
+        if window_ns < max_ns {
             self.step.store(step + 1, Ordering::Relaxed);
         }
-        let until = self.nanos(now) + u64::try_from(window.as_nanos()).unwrap_or(u64::MAX / 2) + 1;
+        let wait_ns = u64::try_from(window_ns).unwrap_or(u64::MAX);
+        let until = self.nanos(now).saturating_add(wait_ns).saturating_add(1);
         self.not_before.store(until, Ordering::Relaxed);
     }
 }
