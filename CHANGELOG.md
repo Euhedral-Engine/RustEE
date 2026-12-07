@@ -118,6 +118,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-07 | io | `perf` | None | Run Linux `positional` fallback on shared `AsyncIo` execution and thin `epoll` socket readiness, wiring `open_backoff_base`/`open_backoff_max` and skipping idle `epoll_wait` | [Details](docs/changelog/2026-12.md#linux-positional-fallback-backend-runs-on-shared-execution-and-epoll-socket-readiness-euhedral-io-2026-12-07) |
 | 2026-12-07 | io | `perf` | None | Run Linux `io_uring` on shared `AsyncIo` execution without private backlogs and wire `slab_min_chunk` / `slab_max_chunk` options | [Details](docs/changelog/2026-12.md#linux-io_uring-backend-uses-shared-execution-and-slab-chunk-options-euhedral-io-2026-12-07) |
 | 2026-12-07 | io | `api` | Behavior | Add `AsyncIo::{attached, unattached, source, complete_gracefully, complete}` and poll/deliver completions directly on `request()` | [Details](docs/changelog/2026-12.md#top-down-lifecycle-on-asyncio-euhedral-io-2026-12-07) |
 | 2026-12-07 | io | `api` | Breaking | Move `euhedral-io` to Layer 5 (depending on `euhedral-graph`), expand `AsyncIoOptions` with validated sizing/batching/pacing/backoff/`clock` fields, and expose `AsyncIo::options()` | [Details](docs/changelog/2026-12.md#move-euhedral-io-to-layer-5-and-expand-asynciooptions-euhedral-io-2026-12-07) |

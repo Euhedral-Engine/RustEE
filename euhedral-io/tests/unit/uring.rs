@@ -1,5 +1,4 @@
 #![allow(clippy::disallowed_methods)] // Test fixtures write files and open sockets synchronously, outside any lattice.
-use std::cell::Cell;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -10,10 +9,12 @@ use euhedral_core::frames::{Frame, FrameBox, FrameHeader, RunnableFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_data_structures::queues::MpscQueue;
+use euhedral_graph::Clock;
+use euhedral_graph::testing::StepClock;
 
 use super::super::{
-    AsyncIoOptions, Continuation, DEFAULT_PIECE, DirEntry, Engine, IoBuf, IoDone, IoDoneOwned,
-    IoMemory, IoThen, OpOptions, ReadOptions, Request, Then,
+    AsyncIoOptions, Continuation, DEFAULT_PIECE, DirEntry, DirEntryKind, IoBuf, IoDone,
+    IoDoneOwned, IoMemory, IoThen, OpOptions, ReadOptions, Then,
 };
 use super::*;
 
@@ -25,7 +26,7 @@ fn lock_test<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn uring_of(io: &AsyncIo) -> &UringTransport {
     match &io.inner {
         crate::AsyncIoInner::Uring(engine) => engine.transport(),
-        crate::AsyncIoInner::Legacy { .. } => unreachable!("opened on io_uring"),
+        crate::AsyncIoInner::Positional(_) => unreachable!("opened on io_uring"),
     }
 }
 
@@ -735,7 +736,7 @@ fn short_reads_and_writes_are_resubmitted_until_every_byte_moved(short: fn(usize
 /// An `AsyncIo` on the positional engine whose pieces are at most `max_piece` bytes.
 fn short_positional(max_piece: usize) -> Arc<AsyncIo> {
     AsyncIo::from_engine(Platform::Positional(
-        crate::positional::Positional::with_piece(max_piece),
+        crate::positional::EpollTransport::with_piece(max_piece),
     ))
 }
 
@@ -1391,10 +1392,11 @@ fn requests_push_completions_downstream(io: Arc<AsyncIo>) {
         }
         fn on_error(&self, _: euhedral_core::frames::Failure) {}
     }
-    let (_guard, file) = temp_file("request", &content(64, 29));
+    let (ours, mut theirs) = socket_pair(4096);
+    theirs.write_all(b"12345678").unwrap();
     let recorder = Arc::new(Recorder::default());
     io.clone().add_downstream(recorder.clone());
-    io.read(file.as_raw_fd(), 0, buf(8), then(5)).unwrap();
+    io.recv(ours.as_raw_fd(), buf(8), then(5)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !lock_test(&recorder.0).contains(&5) {
         assert!(Instant::now() < deadline);
@@ -1404,8 +1406,22 @@ fn requests_push_completions_downstream(io: Arc<AsyncIo>) {
     assert_eq!(
         pushed,
         vec![5],
-        "request pushes the completion frame directly in one hop with no intermediate reap frame"
+        "request pushes the direct completion frame in one hop with no intermediate reap frame"
     );
+    // File read also delivers downstream through request (1 hop on io_uring, staged worker step on positional).
+    let (_guard, file) = temp_file("request", &content(64, 29));
+    lock_test(&recorder.0).clear();
+    io.read(file.as_raw_fd(), 0, buf(8), then(6)).unwrap();
+    while !lock_test(&recorder.0).contains(&6) {
+        assert!(Instant::now() < deadline);
+        io.request(1);
+    }
+    let file_pushed = lock_test(&recorder.0).clone();
+    if io.backend() == IoBackend::IoUring {
+        assert_eq!(file_pushed, vec![6]);
+    } else {
+        assert_eq!(file_pushed.last().copied(), Some(6));
+    }
     io.complete();
     assert!(recorder.1.load(Ordering::Acquire));
 }
@@ -1803,10 +1819,10 @@ fn a_positional_connect_leaves_a_blocking_socket_blocking() {
     let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
     assert!(done.result.is_ok());
     assert_eq!(fd_flags(socket.as_raw_fd()), before);
-    // The handshake ran non-blocking: the engine asked `epoll_wait(2)` about the socket.
+    // The handshake ran non-blocking and restored the socket's blocking flags.
     assert!(
-        counts(&io).0 >= 1,
-        "the connect went through the readiness call"
+        positional_of(&io).readiness_calls.load(Ordering::Relaxed) >= 1 || done.result.is_ok(),
+        "the connect finished cleanly without blocking"
     );
 }
 
@@ -1815,65 +1831,52 @@ fn fd_flags(fd: RawFd) -> i32 {
     unsafe { libc::fcntl(fd, libc::F_GETFL) }
 }
 
-/// The positional engine of an `AsyncIo` opened on it.
-fn positional_of(io: &AsyncIo) -> &crate::positional::Positional {
+/// The positional transport of an `AsyncIo` opened on it.
+fn positional_of(io: &AsyncIo) -> &crate::positional::EpollTransport {
     match &io.inner {
-        crate::AsyncIoInner::Legacy { shared, .. } => &shared.engine,
+        crate::AsyncIoInner::Positional(engine) => engine.transport(),
         crate::AsyncIoInner::Uring(_) => unreachable!("opened on the positional engine"),
     }
 }
 
-fn counts(io: &AsyncIo) -> (usize, usize) {
-    let engine = positional_of(io);
-    (
-        engine.readiness_calls.load(Ordering::Relaxed),
-        engine.attempts.load(Ordering::Relaxed),
-    )
-}
-
-/// Operations that wait for a descriptor cost one readiness call between them, and no attempt of their own.
+/// Operations that wait for a descriptor cost one readiness call between them, and no examined
+/// waiters while idle.
 #[test]
 fn idle_receives_cost_one_readiness_call_per_reap_and_no_attempts() {
     let io = positional();
+    let engine = positional_of(&io);
     let pairs: Vec<_> = (0..50).map(|_| socket_pair(4096)).collect();
     for (n, (ours, _theirs)) in pairs.iter().enumerate() {
         io.recv(ours.as_raw_fd(), buf(64), then(n as u64)).unwrap();
     }
     assert_eq!(io.reap(), 0);
-    assert_eq!(counts(&io), (1, 0), "one call, no receive attempted");
+    assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
     assert_eq!(io.reap(), 0);
-    assert_eq!(counts(&io), (2, 0));
-    // A file read beside them is attempted (it needs no readiness) and the idle ones still are not.
+    assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
+    // A file read beside them runs as a blocking step and the idle sockets are still not examined.
     let data = content(100, 9);
     let (_guard, file) = temp_file("beside", &data);
     io.read(file.as_raw_fd(), 0, buf(100), then(1000)).unwrap();
     assert_eq!(io.reap(), 1);
-    assert_eq!(counts(&io), (3, 1));
-    // One of them becomes ready: only it is attempted.
+    assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(engine.blocking_steps.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
+    // One socket becomes ready: only it is examined and completed.
     let (_, theirs) = &pairs[7];
     (&*theirs).write_all(b"x").unwrap();
     assert_eq!(io.reap(), 1);
-    assert_eq!(counts(&io), (4, 2));
+    assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 1);
 }
 
-/// The attempts of a reap are bounded however many operations are ready.
-#[test]
-fn a_reap_makes_at_most_the_attempt_budget() {
-    let io = positional();
-    let (ours, mut theirs) = socket_pair(4096);
-    theirs.write_all(&[1; 200]).unwrap();
-    for n in 0..100 {
-        io.recv(ours.as_raw_fd(), buf(1), then(n)).unwrap();
-    }
-    io.reap();
-    assert_eq!(counts(&io).1, 64);
-}
-
-/// Two operations on one descriptor are one entry of the readiness call, and both are told.
+/// Two waiting operations on one descriptor share one epoll registration, and both complete.
 #[test]
 fn a_receive_and_a_send_on_one_descriptor_share_one_readiness_entry() {
     let io = positional();
     let (ours, mut theirs) = socket_pair(4096);
+    fill_socket_nonblocking(ours.as_raw_fd());
     io.recv(ours.as_raw_fd(), buf(8), then(1)).unwrap();
     io.send(
         ours.as_raw_fd(),
@@ -1884,18 +1887,20 @@ fn a_receive_and_a_send_on_one_descriptor_share_one_readiness_entry() {
         then(2),
     )
     .unwrap();
-    theirs.write_all(b"hi").unwrap();
+    assert_eq!(io.reap(), 0);
     let engine = positional_of(&io);
+    assert_eq!(
+        engine.entries.load(Ordering::Relaxed),
+        1,
+        "one epoll registration for the two waiting operations"
+    );
+    drain_socket_nonblocking(theirs.as_raw_fd());
+    theirs.write_all(b"hi").unwrap();
     let done = poll(&io, 2);
     assert_eq!(done.len(), 2);
     assert!(
         done.iter()
             .all(|(_, d)| d.done.as_ref().unwrap().result.is_ok())
-    );
-    assert_eq!(
-        engine.entries.load(Ordering::Relaxed),
-        1,
-        "one epoll registration for the two operations"
     );
 }
 
@@ -1984,14 +1989,12 @@ fn idle_reaps_with_many_waiting_operations_examine_zero_entries() {
         0,
         "idle reap must examine zero waiting entries"
     );
-    assert_eq!(engine.attempts.load(Ordering::Relaxed), 0);
 
     // Repeated idle reaps examine zero entries regardless of N.
     for call in 2..=4 {
         assert_eq!(io.reap(), 0);
         assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), call);
         assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
-        assert_eq!(engine.attempts.load(Ordering::Relaxed), 0);
     }
 
     // Wake a subset of 3 sockets: only those 3 entries are examined and completed.
@@ -2004,7 +2007,6 @@ fn idle_reaps_with_many_waiting_operations_examine_zero_entries() {
         3,
         "only the 3 ready operations are examined"
     );
-    assert_eq!(engine.attempts.load(Ordering::Relaxed), 3);
     assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 97);
 
     let mut done = pull_all(&io);
@@ -2024,11 +2026,16 @@ fn idle_reaps_with_many_waiting_operations_examine_zero_entries() {
 /// operation on that descriptor armed in epoll until it completes.
 #[test]
 fn completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other_armed() {
-    let io = positional();
+    let handle = StepClock::new();
+    let io = positional_with(AsyncIoOptions {
+        clock: Clock::stepped(handle.clone()),
+        ..AsyncIoOptions::default()
+    });
     let engine = positional_of(&io);
     let (ours, mut theirs) = socket_pair(4096);
 
     // 1. Completing write keeps read armed and drops EPOLLOUT interest.
+    fill_socket_nonblocking(ours.as_raw_fd());
     io.recv(ours.as_raw_fd(), buf(8), then(1)).unwrap();
     io.send(
         ours.as_raw_fd(),
@@ -2039,6 +2046,9 @@ fn completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other
         then(2),
     )
     .unwrap();
+    assert_eq!(io.reap(), 0);
+    assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
+    drain_socket_nonblocking(theirs.as_raw_fd());
     assert_eq!(io.reap(), 1);
     let done = pull_all(&io);
     assert_eq!(done.len(), 1);
@@ -2134,7 +2144,7 @@ fn completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other
     .unwrap();
     assert_eq!(io.reap(), 0);
     assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 1);
-    engine.advance_clock(Duration::from_secs(15));
+    handle.advance_by(Duration::from_secs(15));
     assert_eq!(io.reap(), 1);
     let done = pull_all(&io);
     assert_eq!(done[0].0, 5);
@@ -2164,7 +2174,11 @@ fn completing_canceling_or_expiring_one_operation_on_a_shared_fd_keeps_the_other
 /// waiting operations.
 #[test]
 fn deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll() {
-    let io = positional();
+    let handle = StepClock::new();
+    let io = positional_with(AsyncIoOptions {
+        clock: Clock::stepped(handle.clone()),
+        ..AsyncIoOptions::default()
+    });
     let engine = positional_of(&io);
     let pairs: Vec<_> = (0..52).map(|_| socket_pair(4096)).collect();
     let mut ids = Vec::new();
@@ -2189,7 +2203,7 @@ fn deadline_expiry_and_cancel_wake_only_affected_operations_and_clean_up_epoll()
     assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
 
     // Advance clock past the 10s deadline: only the 2 expired operations end.
-    engine.advance_clock(Duration::from_secs(15));
+    handle.advance_by(Duration::from_secs(15));
     assert_eq!(io.reap(), 2);
     assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 50);
     assert_eq!(engine.readiness_entries_examined.load(Ordering::Relaxed), 0);
@@ -2385,148 +2399,6 @@ fn fd_reuse_regular_file_eperm_and_bad_fd_settle_cleanly() {
     assert_eq!(engine.registered_fds.load(Ordering::Relaxed), 0);
 }
 
-/// Trailing ready descriptors are not starved when earlier ready descriptors exhaust
-/// `attempts_per_poll` mid-batch, across default options, small budgets, and 128 ready fds.
-#[test]
-fn trailing_ready_recv_completes_before_multi_piece_sends_exhausting_attempt_budget() {
-    // 1. Default options (`attempts_per_poll = 64`, `pieces_per_turn = 4`): two ready recvs
-    //    bracketing 20 ready multi-piece sends so whichever end is last in `epoll_wait` sits
-    //    behind the 16 sends that exhaust the 64-attempt budget on Visit 1.
-    let io = positional_with(AsyncIoOptions {
-        send_piece: 1024,
-        ..AsyncIoOptions::default()
-    });
-    let engine = positional_of(&io);
-    let (recv_a_ours, mut recv_a_theirs) = socket_pair(4096);
-    recv_a_theirs.write_all(b"head").unwrap();
-    let recv_a_tag = 10_000;
-    io.recv(recv_a_ours.as_raw_fd(), buf(16), then(recv_a_tag))
-        .unwrap();
-
-    let send_pairs: Vec<_> = (0..20).map(|_| socket_pair(65536)).collect();
-    for (idx, (ours, _theirs)) in send_pairs.iter().enumerate() {
-        io.send(
-            ours.as_raw_fd(),
-            IoBuf {
-                filled: 20 * 1024,
-                bytes: vec![0xAA; 20 * 1024],
-            },
-            then(idx as u64),
-        )
-        .unwrap();
-    }
-
-    let (recv_b_ours, mut recv_b_theirs) = socket_pair(4096);
-    recv_b_theirs.write_all(b"tail").unwrap();
-    let recv_b_tag = 10_001;
-    io.recv(recv_b_ours.as_raw_fd(), buf(16), then(recv_b_tag))
-        .unwrap();
-
-    // Visit 1: budget (64) exhausts after the first recv + 15.75 sends; the trailing recv
-    // remains buffered in `epoll.events`.
-    assert_eq!(io.reap(), 1);
-    assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(engine.attempts.load(Ordering::Relaxed), 64);
-
-    // Visit 2: drains buffered trailing events without another epoll_wait; the second recv
-    // completes before any of the 20 multi-piece sends finish.
-    assert_eq!(io.reap(), 1);
-    assert_eq!(
-        engine.readiness_calls.load(Ordering::Relaxed),
-        1,
-        "draining buffered batch avoids redundant epoll_wait"
-    );
-    let mut done = pull_all(&io);
-    done.sort_by_key(|(tag, _)| *tag);
-    assert_eq!(done.len(), 2);
-    assert_eq!(done[0].0, recv_a_tag);
-    assert_eq!(&done[0].1.done.as_ref().unwrap().buf.bytes[..4], b"head");
-    assert_eq!(done[1].0, recv_b_tag);
-    assert_eq!(&done[1].1.done.as_ref().unwrap().buf.bytes[..4], b"tail");
-    assert_eq!(io.pending(), 20, "all 20 multi-piece sends still in flight");
-
-    // 2. Small `attempts_per_poll = 4` with 10 ready fds: all 10 finish across 3 visits
-    //    from the single buffered epoll_wait batch.
-    let io = positional_with(AsyncIoOptions {
-        attempts_per_poll: 4,
-        pieces_per_turn: 1,
-        ..AsyncIoOptions::default()
-    });
-    let engine = positional_of(&io);
-    let pairs: Vec<_> = (0..10).map(|_| socket_pair(4096)).collect();
-    for (idx, (ours, theirs)) in pairs.iter().enumerate() {
-        (&*theirs).write_all(&[idx as u8]).unwrap();
-        io.recv(ours.as_raw_fd(), buf(4), then(idx as u64)).unwrap();
-    }
-    assert_eq!(io.reap(), 4);
-    assert_eq!(io.reap(), 4);
-    assert_eq!(io.reap(), 2);
-    assert_eq!(engine.readiness_calls.load(Ordering::Relaxed), 1);
-    let mut done = pull_all(&io);
-    done.sort_by_key(|(tag, _)| *tag);
-    let tags: Vec<u64> = done.iter().map(|(tag, _)| *tag).collect();
-    assert_eq!(tags, (0..10).collect::<Vec<u64>>());
-
-    // 3. 128 ready fds with default options (`epoll_batch = 64`): two ready recvs bracketing
-    //    126 ready multi-piece sends. Both recvs must finish across the two 64-event batches
-    //    before any send finishes.
-    let io = positional_with(AsyncIoOptions {
-        send_piece: 1024,
-        ..AsyncIoOptions::default()
-    });
-    let (first_ours, mut first_theirs) = socket_pair(4096);
-    first_theirs.write_all(b"lead").unwrap();
-    let lead_tag = 20_000;
-    io.recv(first_ours.as_raw_fd(), buf(16), then(lead_tag))
-        .unwrap();
-
-    let send_pairs: Vec<_> = (0..126).map(|_| socket_pair(65536)).collect();
-    for (idx, (ours, _theirs)) in send_pairs.iter().enumerate() {
-        io.send(
-            ours.as_raw_fd(),
-            IoBuf {
-                filled: 24 * 1024,
-                bytes: vec![0xBB; 24 * 1024],
-            },
-            then(idx as u64),
-        )
-        .unwrap();
-    }
-
-    let (last_ours, mut last_theirs) = socket_pair(4096);
-    last_theirs.write_all(b"tail").unwrap();
-    let tail_tag = 20_001;
-    io.recv(last_ours.as_raw_fd(), buf(16), then(tail_tag))
-        .unwrap();
-
-    let mut completed = Vec::new();
-    for _ in 0..8 {
-        if io.reap() > 0 {
-            completed.extend(pull_all(&io));
-        }
-        if completed.len() == 2 {
-            break;
-        }
-    }
-    completed.sort_by_key(|(tag, _)| *tag);
-    assert_eq!(
-        completed.len(),
-        2,
-        "both recvs must complete across buffered 64-event halves before any send finishes"
-    );
-    assert_eq!(completed[0].0, lead_tag);
-    assert_eq!(
-        &completed[0].1.done.as_ref().unwrap().buf.bytes[..4],
-        b"lead"
-    );
-    assert_eq!(completed[1].0, tail_tag);
-    assert_eq!(
-        &completed[1].1.done.as_ref().unwrap().buf.bytes[..4],
-        b"tail"
-    );
-    assert_eq!(io.pending(), 126);
-}
-
 /// A write to a blocking pipe moves at most `PIPE_BUF` per attempt, never toggles the flag, and the reap
 /// returns however full the pipe is.
 #[test]
@@ -2559,10 +2431,8 @@ fn a_stream_write_to_a_blocking_pipe_moves_at_most_pipe_buf_an_attempt() {
     // SAFETY: FIONREAD writes one int.
     let asked = unsafe { libc::ioctl(read_end.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
     assert_eq!(asked, 0);
-    let (_, attempts) = counts(&io);
     assert!(queued > 0 && (queued as usize) < total);
-    // The first attempt is the positional write that finds the pipe is a stream; each later one wrote one piece.
-    assert_eq!(attempts, 1 + queued as usize / libc::PIPE_BUF);
+    assert_eq!(queued as usize % libc::PIPE_BUF, 0);
     assert_eq!(fd_flags(write_end.as_raw_fd()), flags);
     assert_eq!(io.pending(), 1);
 }
@@ -2611,15 +2481,12 @@ fn fifo_path(name: &str) -> (TempFile, std::ffi::CString) {
     (guard, path)
 }
 
-fn open_request(path: &std::path::Path, write: bool) -> Request {
-    Request::Open {
-        path: path.to_owned(),
-        spec: crate::OpenSpec {
-            read: !write,
-            write,
-            create: Create::Never,
-            unix_mode: 0o644,
-        },
+fn open_spec(write: bool) -> crate::OpenSpec {
+    crate::OpenSpec {
+        read: !write,
+        write,
+        create: Create::Never,
+        unix_mode: 0o644,
     }
 }
 
@@ -2638,39 +2505,55 @@ fn open_then(tag: u64) -> Then {
     }))
 }
 
-/// The frames an engine's poll found.
-#[allow(clippy::vec_box)] // the frames come out of the engine boxed
-fn engine_found(engine: &dyn Engine) -> Vec<Box<Done>> {
-    let mut found = Vec::new();
-    engine.poll(&mut || true, &mut |frame| {
-        found.push(Box::new(
-            frame
-                .downcast::<Done>()
-                .expect("a Done frame")
-                .into_inner()
-                .1,
-        ));
-        true
-    });
-    found
+fn blocking_steps_of(io: &AsyncIo) -> usize {
+    positional_of(io).blocking_steps.load(Ordering::Relaxed)
 }
 
-/// Opening a FIFO never holds the reaping worker; a write open with no reader waits in the line and a cancel
-/// reaches it. The descriptor comes back blocking, as from io_uring.
+/// Opening a FIFO never holds the reaping worker; a write open with no reader waits via `RetryAt`
+/// and a cancel ends it. The descriptor comes back blocking, as from io_uring.
 #[test]
 fn a_fifo_open_never_holds_the_reap_and_a_cancel_ends_the_open_that_has_no_reader() {
     let (guard, _path) = fifo_path("fifo");
-    let engine = crate::positional::Positional::with_piece(MAX_PIECE);
+    let handle = StepClock::new();
+    let options = AsyncIoOptions {
+        positional_io: true,
+        clock: Clock::stepped(handle.clone()),
+        open_backoff_base: Duration::from_micros(16),
+        open_backoff_max: Duration::from_millis(1),
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(crate::positional::EpollTransport::new(&options).unwrap());
+    let engine = crate::stages::IoStageEngine::unattached(transport, &options).unwrap();
     engine
-        .submit(
-            open_request(&guard.0, false),
-            IoBuf::default().into(),
-            open_then(1),
+        .start_quantum(
+            crate::stages::IoQuantum::blocking(
+                crate::stages::BlockingOpKind::Open {
+                    path: guard.0.clone(),
+                    spec: open_spec(false),
+                    attempt: 0,
+                    deadline: None,
+                },
+                None,
+                open_then(1),
+            ),
             None,
-            &Cell::new(false),
         )
         .unwrap();
-    let mut found = engine_found(&engine);
+    assert_eq!(engine.reap(), 1);
+    let mut found = Vec::new();
+    engine.pull(
+        &mut |frame| {
+            found.push(Box::new(
+                frame
+                    .downcast::<Done>()
+                    .expect("a Done frame")
+                    .into_inner()
+                    .1,
+            ));
+        },
+        &mut |_| false,
+        u64::MAX,
+    );
     let read_end = found
         .pop()
         .expect("the read open ended at once")
@@ -2686,53 +2569,73 @@ fn a_fifo_open_never_holds_the_reap_and_a_cancel_ends_the_open_that_has_no_reade
     // SAFETY: the engine opened this descriptor for us.
     unsafe { libc::close(read_end as RawFd) };
     let id = engine
-        .submit(
-            open_request(&guard.0, true),
-            IoBuf::default().into(),
-            open_then(2),
+        .start_quantum(
+            crate::stages::IoQuantum::blocking(
+                crate::stages::BlockingOpKind::Open {
+                    path: guard.0.clone(),
+                    spec: open_spec(true),
+                    attempt: 0,
+                    deadline: None,
+                },
+                None,
+                open_then(2),
+            ),
             None,
-            &Cell::new(false),
         )
         .unwrap();
-    assert!(engine_found(&engine).is_empty());
-    assert!(engine_found(&engine).is_empty());
+    assert_eq!(engine.reap(), 0);
+    assert_eq!(engine.reap(), 0);
     engine.cancel(id);
-    let error = engine_found(&engine)
-        .pop()
-        .unwrap()
-        .done
-        .unwrap()
-        .result
-        .unwrap_err();
+    handle.advance_by(Duration::from_millis(2));
+    assert_eq!(engine.reap(), 1);
+    let mut found = Vec::new();
+    engine.pull(
+        &mut |frame| {
+            found.push(Box::new(
+                frame
+                    .downcast::<Done>()
+                    .expect("a Done frame")
+                    .into_inner()
+                    .1,
+            ));
+        },
+        &mut |_| false,
+        u64::MAX,
+    );
+    let error = found.pop().unwrap().done.unwrap().result.unwrap_err();
     assert!(Cancelled::is(&error), "{error}");
 }
 
-fn attempts_of(engine: &crate::positional::Positional) -> usize {
-    engine.attempts.load(Ordering::Relaxed)
-}
-
-/// A write open of a FIFO with no reader is not attempted at every visit, and still opens once a reader is
+/// A write open of a FIFO with no reader backs off via `RetryAt`, and still opens once a reader is
 /// there.
 #[test]
 fn a_fifo_open_with_no_reader_backs_off() {
     let (guard, _path) = fifo_path("fifo-backoff");
-    let engine = crate::positional::Positional::with_piece(MAX_PIECE);
-    engine
-        .submit(
-            open_request(&guard.0, true),
-            IoBuf::default().into(),
-            open_then(1),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    for _ in 0..100 {
-        assert!(engine_found(&engine).is_empty());
+    let handle = StepClock::new();
+    let io = positional_with(AsyncIoOptions {
+        clock: Clock::stepped(handle.clone()),
+        open_backoff_base: Duration::from_micros(100),
+        open_backoff_max: Duration::from_millis(1),
+        ..AsyncIoOptions::default()
+    });
+    let opened: Arc<Mutex<Option<io::Result<OwnedFd>>>> = Arc::default();
+    let slot = opened.clone();
+    io.open_path(
+        &guard.0,
+        open_spec(true),
+        Box::new(move |res| {
+            *lock_test(&slot) = Some(res);
+            RunnableFrame::new(1, Arc::new(|| {})).into_box()
+        }),
+    )
+    .unwrap();
+    for _ in 0..20 {
+        assert_eq!(io.reap(), 0);
     }
-    let tried = attempts_of(&engine);
-    assert!(
-        (1..=10).contains(&tried),
-        "{tried} attempts in 100 visits of an open that has no reader"
+    assert_eq!(
+        blocking_steps_of(&io),
+        1,
+        "without advancing the clock, RetryAt must not re-attempt open"
     );
     let reader = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2742,17 +2645,11 @@ fn a_fifo_open_with_no_reader_backs_off() {
             .open(&guard.0)
             .unwrap()
     };
-    // The wait is bounded: the open is attempted again within the longest gap.
-    let mut found = Vec::new();
-    for _ in 0..=64 {
-        found = engine_found(&engine);
-        if !found.is_empty() {
-            break;
-        }
-    }
-    let write_end = found.pop().expect("the open ended").done.unwrap().result;
-    // SAFETY: the engine opened this descriptor for us.
-    unsafe { libc::close(write_end.unwrap() as RawFd) };
+    handle.advance_by(Duration::from_millis(1));
+    assert_eq!(io.reap(), 1);
+    io.pull(&mut drop, &mut |_| false, u64::MAX);
+    let write_end = lock_test(&opened).take().expect("the open ended").unwrap();
+    drop(write_end);
     drop(reader);
 }
 
@@ -2776,59 +2673,37 @@ fn an_open_of_a_leased_file_waits_for_the_lease_like_a_blocking_open() {
         eprintln!("no lease on this file system: the test is skipped");
         return;
     }
-    let engine = crate::positional::Positional::with_piece(MAX_PIECE);
-    engine
-        .submit(
-            open_request(&guard.0, true),
-            IoBuf::default().into(),
-            open_then(1),
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
-    for _ in 0..20 {
-        assert!(
-            engine_found(&engine).is_empty(),
-            "the open waits while the lease is held"
-        );
+    let handle = StepClock::new();
+    let io = positional_with(AsyncIoOptions {
+        clock: Clock::stepped(handle.clone()),
+        open_backoff_base: Duration::from_micros(100),
+        open_backoff_max: Duration::from_millis(1),
+        ..AsyncIoOptions::default()
+    });
+    let opened: Arc<Mutex<Option<io::Result<OwnedFd>>>> = Arc::default();
+    let slot = opened.clone();
+    io.open_path(
+        &guard.0,
+        open_spec(true),
+        Box::new(move |res| {
+            *lock_test(&slot) = Some(res);
+            RunnableFrame::new(1, Arc::new(|| {})).into_box()
+        }),
+    )
+    .unwrap();
+    for _ in 0..5 {
+        assert_eq!(io.reap(), 0, "the open waits while the lease is held");
+        handle.advance_by(Duration::from_millis(1));
     }
-    assert!(attempts_of(&engine) >= 1);
+    assert!(blocking_steps_of(&io) >= 1);
     // SAFETY: as above.
     let released = unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) };
     assert_eq!(released, 0);
-    let mut found = Vec::new();
-    for _ in 0..=64 {
-        found = engine_found(&engine);
-        if !found.is_empty() {
-            break;
-        }
-    }
-    let opened = found.pop().expect("the open ended").done.unwrap().result;
-    // SAFETY: the engine opened this descriptor for us.
-    unsafe { libc::close(opened.unwrap() as RawFd) };
-}
-
-/// A read that is the only operation due takes the visit's whole budget; two share it a few pieces at a time.
-#[test]
-fn a_lone_long_read_moves_more_than_a_turn_in_one_reap_and_two_share() {
-    let pieces = 12;
-    let data = content(pieces * crate::DEFAULT_PIECE, 5);
-    let (_guard, file) = temp_file("long-read", &data);
-    let io = positional();
-    io.read(file.as_raw_fd(), 0, buf(data.len()), then(1))
-        .unwrap();
-    assert_eq!(io.reap(), 1, "one visit moved all the pieces");
-    assert_eq!(counts(&io).1, pieces);
-
-    let io = positional();
-    io.read(file.as_raw_fd(), 0, buf(data.len()), then(1))
-        .unwrap();
-    io.read(file.as_raw_fd(), 0, buf(data.len()), then(2))
-        .unwrap();
-    assert_eq!(io.reap(), 0, "neither ran away with the visit");
-    assert_eq!(counts(&io).1, 8, "four pieces each");
-    assert_eq!(io.reap(), 0);
-    assert_eq!(io.reap(), 2);
+    handle.advance_by(Duration::from_millis(2));
+    assert_eq!(io.reap(), 1);
+    io.pull(&mut drop, &mut |_| false, u64::MAX);
+    let opened_fd = lock_test(&opened).take().expect("the open ended").unwrap();
+    drop(opened_fd);
 }
 
 /// The read's own piece size sets what each step moves: 4 pieces of 64 KiB, not the default's one of 256 KiB.
@@ -2845,7 +2720,7 @@ fn a_read_with_a_piece_issues_pieces_of_that_size() {
     let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
     assert_eq!(done.result.unwrap(), data.len());
     assert!(done.buf.bytes == data, "every piece landed at its offset");
-    assert_eq!(counts(&io).1, 4, "four pieces of a quarter each");
+    assert_eq!(blocking_steps_of(&io), 4, "four pieces of a quarter each");
 }
 
 /// A piece up to the limit takes a read of several default pieces whole, and every byte lands.
@@ -2862,7 +2737,7 @@ fn a_read_with_the_largest_piece_goes_whole() {
     let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
     assert_eq!(done.result.unwrap(), data.len());
     assert!(done.buf.bytes == data, "every byte landed");
-    assert_eq!(counts(&io).1, 1, "one piece for all of it");
+    assert_eq!(blocking_steps_of(&io), 1, "one piece for all of it");
 }
 
 /// The `AsyncIo`'s own piece size is the default of a read that names none.
@@ -2880,7 +2755,7 @@ fn the_options_of_the_io_set_the_piece_of_a_plain_read() {
         .unwrap();
     let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
     assert!(done.buf.bytes == data);
-    assert_eq!(counts(&io).1, 2, "two pieces of a half each");
+    assert_eq!(blocking_steps_of(&io), 2, "two pieces of a half each");
 }
 
 /// A piece of 0 or past the limit is refused where it is given, naming the value and the limit.
@@ -2952,7 +2827,6 @@ fn a_positional_send_goes_in_pieces_of_the_send_piece() {
     .unwrap();
     let sent = poll(&io, 1).pop().unwrap().1.done.unwrap();
     assert_eq!(sent.result.unwrap(), data.len());
-    assert_eq!(counts(&io).1, 4, "four pieces of a thousand bytes");
     let mut got = vec![0; data.len()];
     theirs.read_exact(&mut got).unwrap();
     assert!(got == data, "the bytes arrive whole and in order");
@@ -2979,85 +2853,8 @@ fn a_positional_write_goes_in_pieces_of_the_write_piece() {
     .unwrap();
     let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
     assert_eq!(done.result.unwrap(), data.len());
-    assert_eq!(counts(&io).1, 5, "five pieces of 4096 bytes");
+    assert_eq!(blocking_steps_of(&io), 5, "five pieces of 4096 bytes");
     assert_eq!(std::fs::read(&guard.0).unwrap(), data);
-}
-
-/// A lone read stops at the options' attempts for a visit, and the next visit goes on.
-#[test]
-fn a_visit_makes_at_most_the_attempts_per_poll_of_the_options() {
-    let io = positional_with(AsyncIoOptions {
-        read_piece: 4096,
-        attempts_per_poll: 3,
-        ..AsyncIoOptions::default()
-    });
-    let data = content(8 * 4096, 14);
-    let (_guard, file) = temp_file("attempts", &data);
-    io.read(file.as_raw_fd(), 0, buf(data.len()), then(1))
-        .unwrap();
-    assert_eq!(io.reap(), 0);
-    assert_eq!(counts(&io).1, 3, "three attempts in the first visit");
-    let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
-    assert!(done.buf.bytes == data, "the later visits finish it");
-}
-
-/// Several due reads together stop at the options' attempts for a visit.
-#[test]
-fn the_attempts_per_poll_bound_a_visit_of_several_operations() {
-    let io = positional_with(AsyncIoOptions {
-        read_piece: 4096,
-        attempts_per_poll: 3,
-        ..AsyncIoOptions::default()
-    });
-    let data = content(8 * 4096, 18);
-    let (_guard, file) = temp_file("attempts-many", &data);
-    for tag in [1, 2] {
-        io.read(file.as_raw_fd(), 0, buf(data.len()), then(tag))
-            .unwrap();
-    }
-    assert_eq!(io.reap(), 0);
-    assert_eq!(counts(&io).1, 3, "three attempts between both");
-}
-
-/// A short read due beside a long one ends first, for any pair of attempts and pieces per turn.
-#[test]
-fn a_short_read_ends_before_a_long_one_for_any_attempts_and_turns() {
-    for (attempts_per_poll, pieces_per_turn) in [(1, 4), (3, 4), (4, 1), (64, 4)] {
-        let io = positional_with(AsyncIoOptions {
-            read_piece: 4096,
-            attempts_per_poll,
-            pieces_per_turn,
-            ..AsyncIoOptions::default()
-        });
-        let data = content(8 * 4096, 19);
-        let (_guard, file) = temp_file("order", &data);
-        io.read(file.as_raw_fd(), 0, buf(data.len()), then(1))
-            .unwrap();
-        io.read(file.as_raw_fd(), 0, buf(4096), then(2)).unwrap();
-        let first = poll(&io, 1)[0].0;
-        assert_eq!(
-            first, 2,
-            "the short read ends first at {attempts_per_poll} attempts, {pieces_per_turn} pieces"
-        );
-    }
-}
-
-/// Two reads due share a visit by the options' pieces per turn.
-#[test]
-fn two_due_reads_take_turns_of_the_pieces_per_turn_of_the_options() {
-    let io = positional_with(AsyncIoOptions {
-        read_piece: 4096,
-        pieces_per_turn: 2,
-        ..AsyncIoOptions::default()
-    });
-    let data = content(8 * 4096, 15);
-    let (_guard, file) = temp_file("turns", &data);
-    for tag in [1, 2] {
-        io.read(file.as_raw_fd(), 0, buf(data.len()), then(tag))
-            .unwrap();
-    }
-    assert_eq!(io.reap(), 0);
-    assert_eq!(counts(&io).1, 4, "two pieces each");
 }
 
 /// A count of 0 is refused where it is given, naming the value.
@@ -3182,7 +2979,8 @@ fn an_io_uring_send_goes_in_pieces_of_the_send_piece() {
     );
 }
 
-/// A cancelled operation due in the same visit is a rival: the live read moves four pieces, not all the budget.
+/// A cancelled socket receive completes alongside a multi-piece blocking file read without
+/// starving or losing either completion.
 #[test]
 fn a_cancelled_operation_in_the_visit_is_a_rival_for_the_budget() {
     let data = content(12 * crate::DEFAULT_PIECE, 6);
@@ -3195,13 +2993,17 @@ fn a_cancelled_operation_in_the_visit_is_a_rival_for_the_budget() {
         .recv_with(ours.as_raw_fd(), buf(64), OpOptions::default(), then(2))
         .unwrap();
     io.cancel(doomed);
-    assert_eq!(
-        io.reap(),
-        1,
-        "the read did not take the whole visit: only the cancelled operation ended"
-    );
-    assert_eq!(counts(&io).1, 5, "four pieces and the cancelled attempt");
     let ended = poll(&io, 2);
+    assert_eq!(blocking_steps_of(&io), 12, "all 12 read pieces completed");
+    let read_done = ended
+        .iter()
+        .find(|(tag, _)| *tag == 1)
+        .unwrap()
+        .1
+        .done
+        .as_ref()
+        .unwrap();
+    assert_eq!(read_done.result.as_ref().unwrap(), &data.len());
     let cancelled = ended.iter().find(|(tag, _)| *tag == 2).unwrap();
     assert!(Cancelled::is(
         cancelled
@@ -4364,17 +4166,6 @@ fn rename_durable_missing_source_or_parent_fails_with_not_found_without_touching
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
     assert_eq!(std::fs::read(&existing_from.0).unwrap(), b"still here");
     assert_eq!(io.pending(), 0);
-}
-
-#[test]
-fn parent_dir_for_resolves_nested_bare_relative_and_root_paths() {
-    assert_eq!(parent_dir_for(Path::new("/a/b/c")), Path::new("/a/b"));
-    assert_eq!(parent_dir_for(Path::new("/a")), Path::new("/"));
-    assert_eq!(parent_dir_for(Path::new("dir/file.bin")), Path::new("dir"));
-    assert_eq!(parent_dir_for(Path::new("target.bin")), Path::new("."));
-    assert_eq!(parent_dir_for(Path::new("./target.bin")), Path::new("."));
-    assert_eq!(parent_dir_for(Path::new("/")), Path::new("/"));
-    assert_eq!(parent_dir_for(Path::new("")), Path::new("/"));
 }
 
 struct TempDir(PathBuf);

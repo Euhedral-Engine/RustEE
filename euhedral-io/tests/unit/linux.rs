@@ -137,26 +137,3 @@ fn parse_getdents64_rejects_truncated_and_malformed_records() {
         .copy_from_slice(&24u16.to_ne_bytes());
     assert!(parse_getdents64(&bad_nul, &mut entries, &mut unknown).is_err());
 }
-
-#[test]
-fn create_dir_all_stack_normalizes_and_walks_parents() {
-    let mut empty = CreateDirAllStack::new(Path::new("")).unwrap();
-    assert_eq!(empty.current_cstr().as_bytes(), b"");
-    assert!(!empty.push_parent());
-
-    let mut stack = CreateDirAllStack::new(Path::new("/a/./b/c/")).unwrap();
-    assert_eq!(stack.current_cstr().as_bytes(), b"/a/b/c");
-    assert!(stack.is_final());
-    assert!(stack.push_parent());
-    assert_eq!(stack.current_cstr().as_bytes(), b"/a/b");
-    assert!(!stack.is_final());
-    assert!(stack.push_parent());
-    assert_eq!(stack.current_cstr().as_bytes(), b"/a");
-    assert!(stack.push_parent());
-    assert_eq!(stack.current_cstr().as_bytes(), b"/");
-    assert!(!stack.push_parent());
-    assert!(!stack.pop());
-    assert!(!stack.pop());
-    assert!(!stack.pop());
-    assert!(stack.pop());
-}

@@ -15,7 +15,6 @@
 mod ops;
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::io;
@@ -32,9 +31,7 @@ use io_uring::{IoUring, Probe, Submitter, opcode, squeue, types};
 
 use self::ops::{CancelAction, OpSlab};
 use super::ktls::{self, TLS_CMSG_BYTES, TLS_CMSG_WORDS, TlsRecordType};
-use super::linux::{
-    GETDENTS_BUF_LEN, dir_entry_kind_from_mode, getdents64_chunk, parse_getdents64,
-};
+use super::linux::read_dir_chunk_linux;
 use super::transport::{
     BlockingStepResult, CancelBinder, CompletionTarget, DirectCompletion, IoTimeline, PollEmit,
     PrimitiveOp, StepCompletion, StepOutcome, StepResultCell, SubmitPrimitiveError, Transport,
@@ -46,8 +43,8 @@ use super::{
     DEFAULT_SLAB_MAX_CHUNK, DEFAULT_SLAB_MIN_CHUNK,
 };
 use super::{
-    AsyncIoOptions, Buf, Cancelled, Create, DEFAULT_CQ_MULTIPLIER, DirEntryKind, INLINE_IO_SLICES,
-    IoBackend, LimitPassed, MAX_PIECE, OpId, OpenSpec, VectoredBuf, VectoredCursor, note_stray,
+    AsyncIoOptions, Buf, Cancelled, Create, DEFAULT_CQ_MULTIPLIER, INLINE_IO_SLICES, IoBackend,
+    LimitPassed, MAX_PIECE, OpId, OpenSpec, VectoredBuf, VectoredCursor, note_stray,
 };
 
 #[cfg(test)]
@@ -733,54 +730,6 @@ impl Op {
     }
 }
 
-/// Reads one `getdents64` chunk from `fd` and resolves any `DT_UNKNOWN` entries via `fstatat`.
-fn read_dir_chunk_linux(fd: RawFd) -> io::Result<StepOutcome> {
-    let mut scratch = vec![0u8; GETDENTS_BUF_LEN];
-    let n = loop {
-        match getdents64_chunk(fd, &mut scratch) {
-            Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
-            other => break other?,
-        }
-    };
-    if n == 0 {
-        return Ok(StepOutcome::DirChunk {
-            entries: Vec::new(),
-            done: true,
-        });
-    }
-    let mut entries = Vec::new();
-    let mut unknown = VecDeque::new();
-    parse_getdents64(&scratch[..n], &mut entries, &mut unknown)?;
-    for (index, c_name) in unknown {
-        // SAFETY: `libc::stat` is a C POD struct; all zeros is valid before `fstatat` fills it.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let rc = loop {
-            // SAFETY: `c_name` is a NUL-terminated path and `st` is valid writable storage.
-            let rc = unsafe {
-                libc::fstatat(fd, c_name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW)
-            };
-            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break rc;
-        };
-        if rc == 0 {
-            entries[index].kind = dir_entry_kind_from_mode(st.st_mode);
-        } else {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ENOENT) {
-                entries[index].kind = DirEntryKind::Other;
-            } else {
-                return Err(err);
-            }
-        }
-    }
-    Ok(StepOutcome::DirChunk {
-        entries,
-        done: false,
-    })
-}
-
 /// Builds a kernel `IoUring` with `ring_entries` SQ entries and `cq_multiplier` CQ sizing.
 fn build_uring(ring_entries: u32, cq_multiplier: u32) -> io::Result<IoUring> {
     let mut builder = IoUring::builder();
@@ -964,15 +913,6 @@ pub(super) fn c_path(path: &Path) -> io::Result<CString> {
     use std::os::unix::ffi::OsStrExt;
     CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL byte"))
-}
-
-/// Parent directory of `path` to open and `fsync` after renaming to `path`.
-pub(super) fn parent_dir_for(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        Some(_) => Path::new("."),
-        None => Path::new("/"),
-    }
 }
 
 pub(super) fn socket_address(

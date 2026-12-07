@@ -140,6 +140,8 @@ struct FakeTransport {
     closed_fds: Mutex<Vec<usize>>,
     /// Number of `poll_partition` invocations.
     poll_calls: AtomicUsize,
+    /// Whether this fake uses `execute_blocking_step` for multi-step filesystem workflows.
+    blocking_fs: AtomicBool,
 }
 
 impl FakeTransport {
@@ -159,6 +161,7 @@ impl FakeTransport {
             cancelled: Mutex::new(Vec::new()),
             closed_fds: Mutex::new(Vec::new()),
             poll_calls: AtomicUsize::new(0),
+            blocking_fs: AtomicBool::new(false),
         })
     }
 
@@ -392,6 +395,10 @@ impl Transport for FakeTransport {
 
     fn timelines(&self) -> Vec<Arc<dyn Timeline>> {
         vec![self.timeline.clone()]
+    }
+
+    fn uses_blocking_fs(&self) -> bool {
+        self.blocking_fs.load(Ordering::Acquire)
     }
 
     fn try_submit_primitive<'a>(
@@ -1127,6 +1134,7 @@ fn blocking_op_yields_between_pieces_and_retries_contended_open_with_stepped_bac
             piece_size: 4,
             total: 10,
             moved: 0,
+            deadline: None,
         },
         Some(
             IoBuf {
@@ -1874,6 +1882,7 @@ fn zero_byte_direct_retry_and_blocking_reads_and_writes_succeed() {
                     piece_size: 4096,
                     total: 0,
                     moved: 0,
+                    deadline: None,
                 },
                 Some(IoBuf::default().into()),
                 Then::Io(Box::new(|done| result_frame(723, done))),
@@ -1890,6 +1899,7 @@ fn zero_byte_direct_retry_and_blocking_reads_and_writes_succeed() {
                     piece_size: 4096,
                     total: 0,
                     moved: 0,
+                    deadline: None,
                 },
                 Some(IoBuf::default().into()),
                 Then::Io(Box::new(|done| result_frame(724, done))),
@@ -2364,4 +2374,120 @@ fn reap_gate_returns_zero_when_contended_and_counts_only_local_retirements() {
     engine.pull(&mut |fr| pulled.push(fr), &mut |_| false, u64::MAX);
     assert_eq!(pulled.len(), 1);
     assert_eq!(engine.pending(), 0);
+}
+
+#[test]
+fn blocking_fs_eintr_retries_blocking_ops_and_workflows_without_retrying_close() {
+    let transport = FakeTransport::new();
+    transport.blocking_fs.store(true, Ordering::Release);
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let eintr = || io::Error::from(io::ErrorKind::Interrupted);
+
+    // 1. BlockingOp::Read retries EINTR without losing moved bytes.
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Bytes(3)));
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Bytes(5)));
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Read {
+                    file: 10,
+                    offset: 0,
+                    piece_size: 4,
+                    total: 8,
+                    moved: 0,
+                    deadline: None,
+                },
+                Some(
+                    IoBuf {
+                        bytes: vec![0; 8],
+                        filled: 0,
+                    }
+                    .into(),
+                ),
+                Then::Io(Box::new(|done| result_frame(820, done))),
+            ),
+            None,
+        )
+        .unwrap();
+    let mut frames = drive_unattached(&source, &rx, &[820]);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<ResultFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .value
+        .unwrap();
+    assert_eq!(done.result.unwrap(), 8);
+
+    // 2. RenameDurable in blocking-fs mode retries EINTR on open/rename/fsync, never on close.
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Handle(55)));
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    engine
+        .start_quantum(
+            IoQuantum::rename_durable(
+                PathBuf::from("/tmp/a"),
+                PathBuf::from("/tmp/b"),
+                Then::Unit(Box::new(|res| result_frame(821, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    let mut frames = drive_unattached(&source, &rx, &[821]);
+    frames
+        .pop()
+        .unwrap()
+        .downcast::<ResultFrame<io::Result<()>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .value
+        .unwrap()
+        .unwrap();
+    assert_eq!(transport.closed_fds(), vec![55]);
+
+    // 3. ListDir in blocking-fs mode retries EINTR on open/chunk, never on close.
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Handle(66)));
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::DirChunk {
+        entries: Vec::new(),
+        done: true,
+    }));
+    transport.push_blocking(BlockingStepResult::Error(eintr()));
+    engine
+        .start_quantum(
+            IoQuantum::list_dir(
+                PathBuf::from("/tmp/dir"),
+                Then::DirList(Box::new(|res| result_frame(822, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    let mut frames = drive_unattached(&source, &rx, &[822]);
+    let entries = frames
+        .pop()
+        .unwrap()
+        .downcast::<ResultFrame<io::Result<Vec<DirEntry>>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .value
+        .unwrap()
+        .unwrap();
+    assert!(entries.is_empty());
+    assert_eq!(transport.closed_fds(), vec![55, 66]);
 }

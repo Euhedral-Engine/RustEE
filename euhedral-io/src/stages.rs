@@ -76,6 +76,7 @@ pub(crate) enum BlockingOpKind {
         piece_size: usize,
         total: usize,
         moved: usize,
+        deadline: Option<Instant>,
     },
     Write {
         file: usize,
@@ -83,10 +84,19 @@ pub(crate) enum BlockingOpKind {
         piece_size: usize,
         total: usize,
         moved: usize,
+        deadline: Option<Instant>,
     },
     Open {
         path: PathBuf,
         spec: OpenSpec,
+        attempt: u32,
+        deadline: Option<Instant>,
+    },
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    OpenRaw {
+        path: PathBuf,
+        flags: i32,
+        mode: u32,
         attempt: u32,
         deadline: Option<Instant>,
     },
@@ -245,12 +255,30 @@ impl IoQuantum {
         self.state.get_mut().cancel = None;
     }
 
+    /// Extracts the caller's continuation and buffer from a refused quantum without running it.
+    pub(crate) fn into_parts(self) -> (Then, Buf) {
+        let QuantumState { workflow, then, .. } = self.state.into_inner();
+        let buf = match workflow {
+            Workflow::DirectRetry { buf, .. }
+            | Workflow::MultiPiece { buf, .. }
+            | Workflow::BlockingOp { buf, .. }
+            | Workflow::WinPool { buf, .. } => buf.unwrap_or_else(|| IoBuf::default().into()),
+            Workflow::HandleJoinWait { follow_up, .. } => follow_up
+                .map(|f| f.buf)
+                .unwrap_or_else(|| IoBuf::default().into()),
+            Workflow::RenameDurable { .. }
+            | Workflow::CreateDirAll { .. }
+            | Workflow::ListDir { .. } => IoBuf::default().into(),
+        };
+        (
+            then.expect("refused IoQuantum retains its continuation"),
+            buf,
+        )
+    }
+
     /// Extracts the caller's continuation from a refused quantum without running it.
     pub(crate) fn into_then(self) -> Then {
-        self.state
-            .into_inner()
-            .then
-            .expect("refused IoQuantum retains its continuation")
+        self.into_parts().0
     }
 
     /// Creates a promoted single-shot retry quantum.
@@ -476,6 +504,18 @@ thread_local! {
 
 fn is_retryable_eintr(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Interrupted && !Cancelled::is(err) && !LimitPassed::is(err)
+}
+
+fn is_espipe(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ESPIPE)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 /// Shared state referenced by [`IoStageEngine`], stages, `retire`, and `WorkSource::readiness`.
@@ -868,7 +908,7 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for PrimaryStage<T> {
             Workflow::RenameDurable { .. } => self.run_open_parent(workflow, cancel, cx),
             Workflow::CreateDirAll { .. } => self.run_create_dir_all(workflow, cancel, cx),
             Workflow::ListDir { .. } => self.run_list_dir(workflow, cancel, cx),
-            Workflow::BlockingOp { .. } => self.run_blocking(workflow, cancel),
+            Workflow::BlockingOp { .. } => self.run_blocking(workflow, cancel, cx),
             Workflow::HandleJoinWait { .. } => self.run_handle_join(workflow, cancel, cx),
             Workflow::WinPool { .. } => self.run_win_pool(workflow, cancel),
         }
@@ -1294,6 +1334,26 @@ impl<T: Transport> PrimaryStage<T> {
         let op = PrimitiveOp::OpenParentDir {
             path: parent.clone(),
         };
+        if self.shared.transport.uses_blocking_fs() {
+            return match self.shared.transport.execute_blocking_step(&op, None) {
+                BlockingStepResult::Done(StepOutcome::Handle(fd)) => {
+                    *parent_fd = Some(fd);
+                    Ok(Submitted::done())
+                }
+                BlockingStepResult::Done(_) => Err(StageError::Fatal(
+                    "OpenParentDir returned unexpected outcome".into(),
+                )),
+                BlockingStepResult::WouldBlock => Err(StageError::Yield),
+                BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
+                    Err(StageError::Yield)
+                }
+                BlockingStepResult::Error(err) => {
+                    let msg = err.to_string();
+                    *error = Some(err);
+                    Err(StageError::Fatal(msg))
+                }
+            };
+        }
         match self.shared.submit_stepped(
             op,
             IoBuf::default().into(),
@@ -1314,6 +1374,107 @@ impl<T: Transport> PrimaryStage<T> {
                 Err(StageError::Fatal(msg))
             }
         }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared transition helper between async stepped and blocking fs CreateDirAll steps"
+    )]
+    fn apply_create_dir_all_result(
+        result: io::Result<StepOutcome>,
+        stack: &mut Vec<PathBuf>,
+        parent_pushes_left: &mut usize,
+        phase: &mut CreateDirPhase,
+        verify_fd: &mut Option<usize>,
+        pending_exists_err: &mut Option<io::Error>,
+        final_result: &mut Option<io::Result<()>>,
+    ) -> Result<Option<Submitted>, StageError> {
+        match phase {
+            CreateDirPhase::Mkdir => match result {
+                Ok(StepOutcome::Unit) => {
+                    stack.pop();
+                    if stack.is_empty() {
+                        *final_result = Some(Ok(()));
+                        return Ok(Some(Submitted::done()));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let pushed = if *parent_pushes_left > 0 {
+                        let current = stack.last().expect("non-empty stack");
+                        match current.parent() {
+                            Some(parent)
+                                if !parent.as_os_str().is_empty()
+                                    && parent != current.as_path() =>
+                            {
+                                *parent_pushes_left -= 1;
+                                stack.push(parent.to_path_buf());
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !pushed {
+                        *final_result = Some(Err(err));
+                        return Ok(Some(Submitted::done()));
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
+                    ) =>
+                {
+                    *pending_exists_err = Some(err);
+                    *phase = CreateDirPhase::VerifyDir;
+                }
+                Err(err) if is_retryable_eintr(&err) => {}
+                Err(err) => {
+                    *final_result = Some(Err(err));
+                    return Ok(Some(Submitted::done()));
+                }
+                Ok(_) => {
+                    return Err(StageError::Fatal(
+                        "Mkdir returned unexpected StepOutcome".into(),
+                    ));
+                }
+            },
+            CreateDirPhase::VerifyDir => match result {
+                Ok(StepOutcome::Handle(fd)) => {
+                    *pending_exists_err = None;
+                    *verify_fd = Some(fd);
+                    *phase = CreateDirPhase::CloseVerify(fd);
+                }
+                Err(open_err) if is_retryable_eintr(&open_err) => {}
+                Err(open_err) => {
+                    let err = if stack.len() > 1 || Cancelled::is(&open_err) {
+                        open_err
+                    } else {
+                        pending_exists_err
+                            .take()
+                            .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))
+                    };
+                    *final_result = Some(Err(err));
+                    return Ok(Some(Submitted::done()));
+                }
+                Ok(_) => {
+                    return Err(StageError::Fatal(
+                        "OpenDir returned unexpected StepOutcome".into(),
+                    ));
+                }
+            },
+            CreateDirPhase::CloseVerify(_) => {
+                *verify_fd = None;
+                stack.pop();
+                if stack.is_empty() {
+                    *final_result = Some(Ok(()));
+                    return Ok(Some(Submitted::done()));
+                }
+                *phase = CreateDirPhase::Mkdir;
+            }
+        }
+        Ok(None)
     }
 
     fn run_create_dir_all(
@@ -1346,90 +1507,16 @@ impl<T: Transport> PrimaryStage<T> {
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
-            match phase {
-                CreateDirPhase::Mkdir => match result {
-                    Ok(StepOutcome::Unit) => {
-                        stack.pop();
-                        if stack.is_empty() {
-                            *final_result = Some(Ok(()));
-                            return Ok(Submitted::done());
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        let pushed = if *parent_pushes_left > 0 {
-                            let current = stack.last().expect("non-empty stack");
-                            match current.parent() {
-                                Some(parent)
-                                    if !parent.as_os_str().is_empty()
-                                        && parent != current.as_path() =>
-                                {
-                                    *parent_pushes_left -= 1;
-                                    stack.push(parent.to_path_buf());
-                                    true
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        };
-                        if !pushed {
-                            *final_result = Some(Err(err));
-                            return Ok(Submitted::done());
-                        }
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
-                        ) =>
-                    {
-                        *pending_exists_err = Some(err);
-                        *phase = CreateDirPhase::VerifyDir;
-                    }
-                    Err(err) if is_retryable_eintr(&err) => {}
-                    Err(err) => {
-                        *final_result = Some(Err(err));
-                        return Ok(Submitted::done());
-                    }
-                    Ok(_) => {
-                        return Err(StageError::Fatal(
-                            "Mkdir returned unexpected StepOutcome".into(),
-                        ));
-                    }
-                },
-                CreateDirPhase::VerifyDir => match result {
-                    Ok(StepOutcome::Handle(fd)) => {
-                        *pending_exists_err = None;
-                        *verify_fd = Some(fd);
-                        *phase = CreateDirPhase::CloseVerify(fd);
-                    }
-                    Err(open_err) if is_retryable_eintr(&open_err) => {}
-                    Err(open_err) => {
-                        let err = if stack.len() > 1 || Cancelled::is(&open_err) {
-                            open_err
-                        } else {
-                            pending_exists_err
-                                .take()
-                                .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))
-                        };
-                        *final_result = Some(Err(err));
-                        return Ok(Submitted::done());
-                    }
-                    Ok(_) => {
-                        return Err(StageError::Fatal(
-                            "OpenDir returned unexpected StepOutcome".into(),
-                        ));
-                    }
-                },
-                CreateDirPhase::CloseVerify(_) => {
-                    *verify_fd = None;
-                    stack.pop();
-                    if stack.is_empty() {
-                        *final_result = Some(Ok(()));
-                        return Ok(Submitted::done());
-                    }
-                    *phase = CreateDirPhase::Mkdir;
-                }
+            if let Some(done) = Self::apply_create_dir_all_result(
+                result,
+                stack,
+                parent_pushes_left,
+                phase,
+                verify_fd,
+                pending_exists_err,
+                final_result,
+            )? {
+                return Ok(done);
             }
         }
 
@@ -1466,6 +1553,30 @@ impl<T: Transport> PrimaryStage<T> {
                 PrimitiveOp::CloseFd { fd: taken }
             }
         };
+        if self.shared.transport.uses_blocking_fs() {
+            let result = match self.shared.transport.execute_blocking_step(&op, None) {
+                BlockingStepResult::Done(outcome) => Ok(outcome),
+                BlockingStepResult::WouldBlock => {
+                    if let Some(fd) = closing_verify_fd {
+                        *verify_fd = Some(fd);
+                    }
+                    return Err(StageError::Yield);
+                }
+                BlockingStepResult::Error(err) => Err(err),
+            };
+            return match Self::apply_create_dir_all_result(
+                result,
+                stack,
+                parent_pushes_left,
+                phase,
+                verify_fd,
+                pending_exists_err,
+                final_result,
+            )? {
+                Some(done) => Ok(done),
+                None => Err(StageError::Yield),
+            };
+        }
         let is_verify_open = matches!(phase, CreateDirPhase::VerifyDir);
         let step_cancel = if matches!(phase, CreateDirPhase::CloseVerify(_)) {
             None
@@ -1497,6 +1608,62 @@ impl<T: Transport> PrimaryStage<T> {
         }
     }
 
+    fn apply_list_dir_result(
+        result: io::Result<StepOutcome>,
+        dir_fd: &mut Option<usize>,
+        entries: &mut Vec<DirEntry>,
+        phase: &mut ListDirPhase,
+        final_result: &mut Option<io::Result<Vec<DirEntry>>>,
+    ) -> Result<Option<Submitted>, StageError> {
+        match phase {
+            ListDirPhase::OpenDir => match result {
+                Ok(StepOutcome::Handle(fd)) => {
+                    *dir_fd = Some(fd);
+                    *phase = ListDirPhase::ReadChunk;
+                }
+                Err(err) if is_retryable_eintr(&err) => {}
+                Err(err) => {
+                    *final_result = Some(Err(err));
+                    return Ok(Some(Submitted::done()));
+                }
+                Ok(_) => {
+                    return Err(StageError::Fatal(
+                        "OpenDir returned unexpected StepOutcome".into(),
+                    ));
+                }
+            },
+            ListDirPhase::ReadChunk => match result {
+                Ok(StepOutcome::DirChunk {
+                    entries: mut chunk,
+                    done,
+                }) => {
+                    entries.append(&mut chunk);
+                    if done {
+                        *phase = ListDirPhase::CloseDir;
+                    }
+                }
+                Err(err) if is_retryable_eintr(&err) => {}
+                Err(err) => {
+                    *final_result = Some(Err(err));
+                    *phase = ListDirPhase::CloseDir;
+                }
+                Ok(_) => {
+                    return Err(StageError::Fatal(
+                        "ReadDirChunk returned unexpected StepOutcome".into(),
+                    ));
+                }
+            },
+            ListDirPhase::CloseDir => {
+                *dir_fd = None;
+                if final_result.is_none() {
+                    *final_result = Some(Ok(mem::take(entries)));
+                }
+                return Ok(Some(Submitted::done()));
+            }
+        }
+        Ok(None)
+    }
+
     fn run_list_dir(
         &self,
         workflow: &mut Workflow,
@@ -1526,50 +1693,10 @@ impl<T: Transport> PrimaryStage<T> {
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
-            match phase {
-                ListDirPhase::OpenDir => match result {
-                    Ok(StepOutcome::Handle(fd)) => {
-                        *dir_fd = Some(fd);
-                        *phase = ListDirPhase::ReadChunk;
-                    }
-                    Err(err) if is_retryable_eintr(&err) => {}
-                    Err(err) => {
-                        *final_result = Some(Err(err));
-                        return Ok(Submitted::done());
-                    }
-                    Ok(_) => {
-                        return Err(StageError::Fatal(
-                            "OpenDir returned unexpected StepOutcome".into(),
-                        ));
-                    }
-                },
-                ListDirPhase::ReadChunk => match result {
-                    Ok(StepOutcome::DirChunk {
-                        entries: mut chunk,
-                        done,
-                    }) => {
-                        entries.append(&mut chunk);
-                        if done {
-                            *phase = ListDirPhase::CloseDir;
-                        }
-                    }
-                    Err(err) => {
-                        *final_result = Some(Err(err));
-                        *phase = ListDirPhase::CloseDir;
-                    }
-                    Ok(_) => {
-                        return Err(StageError::Fatal(
-                            "ReadDirChunk returned unexpected StepOutcome".into(),
-                        ));
-                    }
-                },
-                ListDirPhase::CloseDir => {
-                    *dir_fd = None;
-                    if final_result.is_none() {
-                        *final_result = Some(Ok(mem::take(entries)));
-                    }
-                    return Ok(Submitted::done());
-                }
+            if let Some(done) =
+                Self::apply_list_dir_result(result, dir_fd, entries, phase, final_result)?
+            {
+                return Ok(done);
             }
         }
 
@@ -1600,6 +1727,23 @@ impl<T: Transport> PrimaryStage<T> {
                 PrimitiveOp::CloseFd { fd }
             }
         };
+        if self.shared.transport.uses_blocking_fs() {
+            let result = match self.shared.transport.execute_blocking_step(&op, None) {
+                BlockingStepResult::Done(outcome) => Ok(outcome),
+                BlockingStepResult::WouldBlock => {
+                    if let Some(fd) = closing_dir_fd {
+                        *dir_fd = Some(fd);
+                    }
+                    return Err(StageError::Yield);
+                }
+                BlockingStepResult::Error(err) => Err(err),
+            };
+            return match Self::apply_list_dir_result(result, dir_fd, entries, phase, final_result)?
+            {
+                Some(done) => Ok(done),
+                None => Err(StageError::Yield),
+            };
+        }
         let is_open_dir = matches!(phase, ListDirPhase::OpenDir);
         let step_cancel = if matches!(phase, ListDirPhase::CloseDir) {
             None
@@ -1633,10 +1777,54 @@ impl<T: Transport> PrimaryStage<T> {
         }
     }
 
+    fn run_blocking_open(
+        &self,
+        op: &PrimitiveOp,
+        attempt: &mut u32,
+        deadline: Option<Instant>,
+        final_result: &mut Option<io::Result<StepOutcome>>,
+    ) -> Result<Submitted, StageError> {
+        match self.shared.transport.execute_blocking_step(op, None) {
+            BlockingStepResult::Done(outcome) => {
+                *final_result = Some(Ok(outcome));
+                Ok(Submitted::done())
+            }
+            BlockingStepResult::Error(err) if is_retryable_eintr(&err) => Err(StageError::Yield),
+            BlockingStepResult::Error(err) => {
+                *final_result = Some(Err(err));
+                Ok(Submitted::done())
+            }
+            BlockingStepResult::WouldBlock => {
+                let now = self.shared.clock.now();
+                if let Some(dl) = deadline
+                    && now >= dl
+                {
+                    *final_result = Some(Err(LimitPassed::error(0)));
+                    return Ok(Submitted::done());
+                }
+                if self.shared.open_backoff_max.is_zero() {
+                    return Err(StageError::Yield);
+                }
+                let shift = (*attempt).min(31);
+                let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+                let delay = self
+                    .shared
+                    .open_backoff_base
+                    .saturating_mul(mult)
+                    .clamp(self.shared.open_backoff_base, self.shared.open_backoff_max);
+                *attempt = attempt.saturating_add(1);
+                let wake = now + delay;
+                let wake = deadline.map_or(wake, |dl| wake.min(dl));
+                Err(StageError::RetryAt(wake))
+            }
+        }
+    }
+
     fn run_blocking(
         &self,
         workflow: &mut Workflow,
         cancel: &mut Option<CancelHandle>,
+        cx: &StageCx<'_, dyn Timeline>,
     ) -> Result<Submitted, StageError> {
         let Workflow::BlockingOp {
             kind,
@@ -1662,6 +1850,8 @@ impl<T: Transport> PrimaryStage<T> {
                 BlockingOpKind::Open { .. }
                 | BlockingOpKind::Ftruncate { .. }
                 | BlockingOpKind::Single { .. } => 0,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                BlockingOpKind::OpenRaw { .. } => 0,
             };
             *final_result = Some(Err(Cancelled::error(moved)));
             return Ok(Submitted::done());
@@ -1674,9 +1864,14 @@ impl<T: Transport> PrimaryStage<T> {
                 piece_size,
                 total,
                 moved,
+                deadline,
             } => {
                 if *moved >= *total {
                     *final_result = Some(Ok(StepOutcome::Bytes(*moved)));
+                    return Ok(Submitted::done());
+                }
+                if let Err(err) = self.shared.remaining_limit(*deadline, *moved) {
+                    *final_result = Some(Err(err));
                     return Ok(Submitted::done());
                 }
                 let len = (*total - *moved).min(*piece_size);
@@ -1709,6 +1904,32 @@ impl<T: Transport> PrimaryStage<T> {
                         }
                     }
                     BlockingStepResult::WouldBlock => Err(StageError::Yield),
+                    BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
+                        Err(StageError::Yield)
+                    }
+                    BlockingStepResult::Error(err) if is_espipe(&err) => {
+                        let stream_kind = MultiPieceKind::Read {
+                            file: *file,
+                            offset: *offset,
+                        };
+                        let stream_piece = *piece_size;
+                        let stream_total = *total;
+                        let stream_moved = *moved;
+                        let stream_deadline = *deadline;
+                        let stream_buf = buf.take();
+                        *workflow = Workflow::MultiPiece {
+                            kind: stream_kind,
+                            buf: stream_buf,
+                            piece_size: stream_piece,
+                            total: stream_total,
+                            moved: stream_moved,
+                            deadline: stream_deadline,
+                            slot: StepResultCell::new(),
+                            in_flight: false,
+                            final_result: None,
+                        };
+                        self.run_multi_piece(workflow, cancel, cx)
+                    }
                     BlockingStepResult::Error(err) => {
                         *final_result = Some(Err(err));
                         Ok(Submitted::done())
@@ -1724,12 +1945,20 @@ impl<T: Transport> PrimaryStage<T> {
                 piece_size,
                 total,
                 moved,
+                deadline,
             } => {
                 if *moved >= *total {
                     if let Some(b) = buf.as_mut() {
                         b.set_owned_filled(*moved);
                     }
                     *final_result = Some(Ok(StepOutcome::Bytes(*moved)));
+                    return Ok(Submitted::done());
+                }
+                if let Err(err) = self.shared.remaining_limit(*deadline, *moved) {
+                    if let Some(b) = buf.as_mut() {
+                        b.set_owned_filled(*moved);
+                    }
+                    *final_result = Some(Err(err));
                     return Ok(Submitted::done());
                 }
                 let len = (*total - *moved).min(*piece_size);
@@ -1770,6 +1999,29 @@ impl<T: Transport> PrimaryStage<T> {
                     BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
                         Err(StageError::Yield)
                     }
+                    BlockingStepResult::Error(err) if is_espipe(&err) => {
+                        let stream_kind = MultiPieceKind::Write {
+                            file: *file,
+                            offset: *offset,
+                        };
+                        let stream_piece = *piece_size;
+                        let stream_total = *total;
+                        let stream_moved = *moved;
+                        let stream_deadline = *deadline;
+                        let stream_buf = buf.take();
+                        *workflow = Workflow::MultiPiece {
+                            kind: stream_kind,
+                            buf: stream_buf,
+                            piece_size: stream_piece,
+                            total: stream_total,
+                            moved: stream_moved,
+                            deadline: stream_deadline,
+                            slot: StepResultCell::new(),
+                            in_flight: false,
+                            final_result: None,
+                        };
+                        self.run_multi_piece(workflow, cancel, cx)
+                    }
                     BlockingStepResult::Error(err) => {
                         if let Some(b) = buf.as_mut() {
                             b.set_owned_filled(*moved);
@@ -1792,39 +2044,22 @@ impl<T: Transport> PrimaryStage<T> {
                     path: path.clone(),
                     spec: *spec,
                 };
-                match self.shared.transport.execute_blocking_step(&op, None) {
-                    BlockingStepResult::Done(outcome) => {
-                        *final_result = Some(Ok(outcome));
-                        Ok(Submitted::done())
-                    }
-                    BlockingStepResult::Error(err) => {
-                        *final_result = Some(Err(err));
-                        Ok(Submitted::done())
-                    }
-                    BlockingStepResult::WouldBlock => {
-                        let now = self.shared.clock.now();
-                        if let Some(dl) = *deadline
-                            && now >= dl
-                        {
-                            *final_result = Some(Err(LimitPassed::error(0)));
-                            return Ok(Submitted::done());
-                        }
-                        if self.shared.open_backoff_max.is_zero() {
-                            return Err(StageError::Yield);
-                        }
-                        let shift = (*attempt).min(31);
-                        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-                        let delay = self
-                            .shared
-                            .open_backoff_base
-                            .saturating_mul(mult)
-                            .clamp(self.shared.open_backoff_base, self.shared.open_backoff_max);
-                        *attempt = attempt.saturating_add(1);
-                        let wake = now + delay;
-                        let wake = deadline.map_or(wake, |dl| wake.min(dl));
-                        Err(StageError::RetryAt(wake))
-                    }
-                }
+                self.run_blocking_open(&op, attempt, *deadline, final_result)
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            BlockingOpKind::OpenRaw {
+                path,
+                flags,
+                mode,
+                attempt,
+                deadline,
+            } => {
+                let op = PrimitiveOp::OpenRaw {
+                    path: path.clone(),
+                    flags: *flags,
+                    mode: *mode,
+                };
+                self.run_blocking_open(&op, attempt, *deadline, final_result)
             }
             BlockingOpKind::Ftruncate { file, len } => {
                 let op = PrimitiveOp::Ftruncate {
@@ -1857,6 +2092,9 @@ impl<T: Transport> PrimaryStage<T> {
                         Ok(Submitted::done())
                     }
                     BlockingStepResult::WouldBlock => Err(StageError::Yield),
+                    BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
+                        Err(StageError::Yield)
+                    }
                     BlockingStepResult::Error(err) => {
                         *final_result = Some(Err(err));
                         Ok(Submitted::done())
@@ -2094,6 +2332,23 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for RenameStage<T> {
             from: from.clone(),
             to: to.clone(),
         };
+        if self.shared.transport.uses_blocking_fs() {
+            return match self.shared.transport.execute_blocking_step(&op, None) {
+                BlockingStepResult::Done(StepOutcome::Unit) => Ok(Submitted::done()),
+                BlockingStepResult::Done(_) => Err(StageError::Fatal(
+                    "Rename returned unexpected StepOutcome".into(),
+                )),
+                BlockingStepResult::WouldBlock => Err(StageError::Yield),
+                BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
+                    Err(StageError::Yield)
+                }
+                BlockingStepResult::Error(err) => {
+                    let msg = err.to_string();
+                    *error = Some(err);
+                    Err(StageError::Fatal(msg))
+                }
+            };
+        }
         match self.shared.submit_stepped(
             op,
             IoBuf::default().into(),
@@ -2178,6 +2433,23 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for SyncParentStage<T> {
 
         let dir_fd = parent_fd.expect("OpenParent succeeded before SyncParent");
         let op = PrimitiveOp::SyncDir { dir_fd };
+        if self.shared.transport.uses_blocking_fs() {
+            return match self.shared.transport.execute_blocking_step(&op, None) {
+                BlockingStepResult::Done(StepOutcome::Unit) => Ok(Submitted::done()),
+                BlockingStepResult::Done(_) => Err(StageError::Fatal(
+                    "SyncDir returned unexpected StepOutcome".into(),
+                )),
+                BlockingStepResult::WouldBlock => Err(StageError::Yield),
+                BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
+                    Err(StageError::Yield)
+                }
+                BlockingStepResult::Error(err) => {
+                    let msg = err.to_string();
+                    *error = Some(err);
+                    Err(StageError::Fatal(msg))
+                }
+            };
+        }
         match self.shared.submit_stepped(
             op,
             IoBuf::default().into(),
@@ -2250,6 +2522,23 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for CloseParentStage<T> {
             return Ok(Submitted::done());
         };
         let op = PrimitiveOp::CloseFd { fd };
+        if self.shared.transport.uses_blocking_fs() {
+            return match self.shared.transport.execute_blocking_step(&op, None) {
+                BlockingStepResult::Done(StepOutcome::Unit) => Ok(Submitted::done()),
+                BlockingStepResult::Error(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    Ok(Submitted::done())
+                }
+                BlockingStepResult::Done(_) => Err(StageError::Fatal(
+                    "CloseFd returned unexpected StepOutcome".into(),
+                )),
+                BlockingStepResult::WouldBlock => Ok(Submitted::done()),
+                BlockingStepResult::Error(err) => {
+                    let msg = err.to_string();
+                    *error = Some(err);
+                    Err(StageError::Fatal(msg))
+                }
+            };
+        }
         match self
             .shared
             .submit_stepped(op, IoBuf::default().into(), None, slot, None, cx)
@@ -2316,7 +2605,10 @@ fn retire_quantum<T: Transport>(
         _ => {}
     }
 
-    if matches!(outcome, QuantumOutcome::Killed) || shared.killing.load(Ordering::Acquire) {
+    if matches!(outcome, QuantumOutcome::Killed)
+        || shared.killing.load(Ordering::Acquire)
+        || shared.forced_closed.load(Ordering::Acquire)
+    {
         drop(then);
         drop(workflow);
         shared.finish_pending(1);
@@ -2934,7 +3226,7 @@ impl<T: Transport> IoStageEngine<T> {
             }
             let saved = REAP_RETIRED.with(|count| count.replace(0));
             let _restore = RestoreRetired(saved);
-            let step_budget = self.graph.live().clamp(1, 256) as u64;
+            let step_budget = self.graph.live().saturating_mul(16).clamp(16, 1024) as u64;
             let executor = DefaultExecutor::new();
             source.pull(
                 &mut |frame| {
@@ -3095,6 +3387,7 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.closing.store(true, Ordering::SeqCst);
         self.shared.forced_closed.store(true, Ordering::SeqCst);
         self.shared.graph_completed.store(true, Ordering::Release);
+        self.shared.transport.abandon_all();
         self.graph.complete();
         self.shared.compat_downstream.complete();
         self.shared.drain_completed_give_up();

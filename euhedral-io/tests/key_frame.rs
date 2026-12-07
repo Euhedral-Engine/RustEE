@@ -56,17 +56,19 @@ fn temp_file(name: &str, content: &[u8]) -> (TempFile, std::fs::File) {
 }
 
 fn pull_never_polls_engine_and_request_emits_directly_on(open: fn() -> Arc<AsyncIo>) {
+    use std::io::Write;
     use std::os::fd::AsRawFd;
-    let (_guard, file) = temp_file("readiness-direct", &[7; 4096]);
+    use std::os::unix::net::UnixStream;
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    theirs.write_all(&[7; 64]).unwrap();
     let io = open();
     let keep = Arc::new(Keep::default());
     io.clone().add_downstream(keep.clone());
 
     let continued = Arc::new(AtomicUsize::new(0));
     let c = continued.clone();
-    io.read(
-        file.as_raw_fd(),
-        0,
+    io.recv(
+        ours.as_raw_fd(),
         IoBuf {
             bytes: vec![0; 64],
             filled: 0,
@@ -97,7 +99,7 @@ fn pull_never_polls_engine_and_request_emits_directly_on(open: fn() -> Arc<Async
     // `request` polls through `WorkSource::readiness` and emits the user frame directly in 1 hop.
     let deadline = Instant::now() + Duration::from_secs(10);
     while keep.kept() == 0 {
-        assert!(Instant::now() < deadline, "the read did not complete");
+        assert!(Instant::now() < deadline, "the recv did not complete");
         io.request(8);
     }
     let frames = keep.take();
@@ -185,16 +187,19 @@ fn a_continuation_that_panics_loses_its_operation_and_not_the_others() {
 }
 
 fn request_respects_demand_limit_directly_on(open: fn() -> Arc<AsyncIo>) {
+    use std::io::Write;
     use std::os::fd::AsRawFd;
-    let (_guard, file) = temp_file("demand-cap", &[5; 4096]);
+    use std::os::unix::net::UnixStream;
     let io = open();
     let keep = Arc::new(Keep::default());
     io.clone().add_downstream(keep.clone());
 
+    let mut pairs = Vec::new();
     for id in [1_u64, 2, 3] {
-        io.read(
-            file.as_raw_fd(),
-            0,
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(&[5; 64]).unwrap();
+        io.recv(
+            ours.as_raw_fd(),
             IoBuf {
                 bytes: vec![0; 64],
                 filled: 0,
@@ -202,13 +207,14 @@ fn request_respects_demand_limit_directly_on(open: fn() -> Arc<AsyncIo>) {
             Box::new(move |_| FrameBox::new(FrameHeader::new(id), Ended)),
         )
         .unwrap();
+        pairs.push((ours, theirs));
     }
 
     // Request 1 frame at a time: each request emits at most 1 user frame directly.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut received = Vec::new();
     while received.len() < 3 {
-        assert!(Instant::now() < deadline, "reads did not complete");
+        assert!(Instant::now() < deadline, "recvs did not complete");
         io.request(1);
         let batch = keep.take();
         assert!(
@@ -223,6 +229,7 @@ fn request_respects_demand_limit_directly_on(open: fn() -> Arc<AsyncIo>) {
     received.sort();
     assert_eq!(received, vec![1, 2, 3]);
     assert_eq!(io.pending(), 0);
+    drop(pairs);
 }
 
 #[test]
