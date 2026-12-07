@@ -168,8 +168,8 @@ impl Error for KeyPacingError {}
 /// [`with_windows`](Self::with_windows). Between pushes a visit pushes nothing, so the request
 /// issued no frame and the handle reads unproductive (a request that issues no frame shows its handle empty, as a pull
 /// that finds none does), and the worker parks. The window is time, not a count of visits, because a visit's interval varies by
-/// two orders of magnitude with the load: the latency a poll adds stays within the window, whatever the load. It is
-/// small on purpose (tens of microseconds).
+/// two orders of magnitude with the load: the latency a poll adds stays within the window, whatever the load. The
+/// default window is small on purpose (tens of microseconds).
 ///
 /// Two things end the wait at once, and a source must not leave them to the window:
 /// - **Events.** The source keeps a counter of the things that give the key something new to look at (a registration, a
@@ -247,7 +247,7 @@ impl KeyPacing {
     }
 
     fn nanos(&self, at: Instant) -> u64 {
-        u64::try_from(at.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX - 1)
+        u64::try_from(at.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX)
     }
 
     /// The key starts a poll that will have seen `events`.
@@ -268,7 +268,7 @@ impl KeyPacing {
     /// [`ready`](Self::ready) at `now`.
     pub fn ready_at(&self, now: Instant) -> bool {
         let not_before = self.not_before.load(Ordering::Relaxed);
-        not_before == 0 || self.nanos(now) + 1 >= not_before
+        not_before == 0 || self.nanos(now).saturating_add(1) >= not_before
     }
 
     /// Whether a blind poll is due: something new, or the window is over.

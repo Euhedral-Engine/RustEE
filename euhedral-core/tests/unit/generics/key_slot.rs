@@ -370,6 +370,46 @@ fn with_windows_handles_wide_ratio_and_large_cap_without_overflow() {
 }
 
 #[test]
+fn empty_at_and_ready_at_saturate_at_u64_max_nanoseconds_without_overflow() {
+    let pacing = KeyPacing::with_windows(Duration::from_micros(5), Duration::from_micros(25))
+        .expect("valid custom windows");
+    let epoch = pacing.epoch;
+    let max_dur = Duration::from_nanos(u64::MAX);
+
+    pacing.polling(0);
+    pacing.empty_at(0, epoch);
+    assert!(!pacing.ready_at(epoch));
+
+    if let Some(at_max_minus_1) = epoch.checked_add(Duration::from_nanos(u64::MAX - 1)) {
+        assert_eq!(pacing.nanos(at_max_minus_1), u64::MAX - 1);
+        assert!(pacing.ready_at(at_max_minus_1));
+        pacing.empty_at(0, at_max_minus_1);
+        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert!(pacing.ready_at(at_max_minus_1));
+    }
+
+    pacing.found();
+    pacing.polling(0);
+    pacing.empty_at(0, epoch);
+
+    if let Some(at_max) = epoch.checked_add(max_dur) {
+        assert_eq!(pacing.nanos(at_max), u64::MAX);
+        assert!(pacing.ready_at(at_max));
+        pacing.empty_at(0, at_max);
+        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert!(pacing.ready_at(at_max));
+    }
+
+    if let Some(at_max_plus_1) = epoch.checked_add(max_dur + Duration::from_nanos(1)) {
+        assert_eq!(pacing.nanos(at_max_plus_1), u64::MAX);
+        assert!(pacing.ready_at(at_max_plus_1));
+        pacing.empty_at(0, at_max_plus_1);
+        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert!(pacing.ready_at(at_max_plus_1));
+    }
+}
+
+#[test]
 #[cfg(not(debug_assertions))]
 fn a_second_key_is_dropped_not_leaked_in_a_release_build() {
     let drops = Arc::new(AtomicUsize::new(0));
