@@ -1,5 +1,5 @@
 use std::sync::atomic::AtomicU32;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_data_structures::sync::LifecycleMutex;
 
@@ -371,7 +371,8 @@ mod hot {
 
 /// Answers as its quantum says: 0 `Held` with no gate, 1 `Held` with a gate, 2 `Ok` with a gate, 3 `Retry` with a
 /// gate, 4 `Retry` with none, 5 `Ok` with a marker of another pool, 6 `Ok` with a marker of the pool, 7 an error
-/// with a gate taken, 8 `Ok` with a marker of another pool and a gate taken.
+/// with a gate taken, 8 `Ok` with a marker of another pool and a gate taken, 9 `Yield` with a gate, 10 `Yield` with
+/// none, 11 `RetryAt` with a gate, 12 `RetryAt` with none.
 struct Answers {
     own: Arc<FakeTimeline>,
     other: Arc<FakeTimeline>,
@@ -380,7 +381,7 @@ struct Answers {
 
 impl Stage<u64> for Answers {
     fn run(&self, q: &u64, cx: &StageCx<'_>) -> Result<Submitted, StageError> {
-        if matches!(*q, 1..=3 | 7 | 8) {
+        if matches!(*q, 1..=3 | 7..=9 | 11) {
             *self.gate.lock().unwrap() = Some(cx.hold());
         }
         match *q {
@@ -388,6 +389,8 @@ impl Stage<u64> for Answers {
             2 | 6 => Ok(Submitted::marker(self.own.submit(Duration::ZERO, &[]))),
             3 | 4 => Err(StageError::Retry),
             5 | 8 => Ok(Submitted::marker(self.other.submit(Duration::ZERO, &[]))),
+            9 | 10 => Err(StageError::Yield),
+            11 | 12 => Err(StageError::RetryAt(Instant::now())),
             _ => Err(StageError::Corrupt("mine".into())),
         }
     }
@@ -446,6 +449,16 @@ fn the_run_says_what_a_graph_makes_of_the_answer() {
         breach(8),
         fatal("a stage that took a gate in run did not answer Held")
     );
+    assert_eq!(
+        breach(9),
+        fatal("a stage that took a gate in run did not answer Held")
+    );
+    assert_eq!(breach(10), None);
+    assert_eq!(
+        breach(11),
+        fatal("a stage that took a gate in run did not answer Held")
+    );
+    assert_eq!(breach(12), None);
 }
 
 #[test]
