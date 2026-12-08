@@ -45,7 +45,7 @@ fn drive_engine_until_idle<T: Transport>(engine: &IoStageEngine<T>) -> Vec<Frame
     let mut out = Vec::new();
     for _ in 0..512 {
         engine.reap();
-        engine.pull_compat(&mut |f| out.push(f), &mut |_| false, u64::MAX);
+        engine.pull(&mut |f| out.push(f), &mut |_| false, u64::MAX);
         if engine.pending() == 0 {
             break;
         }
@@ -57,7 +57,7 @@ fn drive_engine_until_idle<T: Transport>(engine: &IoStageEngine<T>) -> Vec<Frame
 fn drive_engine_once<T: Transport>(engine: &IoStageEngine<T>) -> Vec<FrameBox> {
     let mut out = Vec::new();
     engine.reap();
-    engine.pull_compat(&mut |f| out.push(f), &mut |_| false, u64::MAX);
+    engine.pull(&mut |f| out.push(f), &mut |_| false, u64::MAX);
     out
 }
 

@@ -1,22 +1,22 @@
 //! Asynchronous I/O whose completions are frames.
 //!
-//! [`AsyncIo`] is the one entry point, and this file is its portable half: the public API, the
-//! buffer and continuation types, and the `LatticeSource` behaviour (`pending`, demand, the
-//! downstream, `complete`, and the frames a pull's `stop` holds back). The platform's engine only
-//! submits an operation and reports its end:
+//! [`AsyncIo`] is the one entry point: construct with [`AsyncIo::attached`] to attach directly to
+//! a [`ControlPlaneLattice`], or [`AsyncIo::unattached`] (or [`AsyncIo::open`] /
+//! [`AsyncIo::open_with_options`]) to drive via [`AsyncIo::source`], [`LatticeSource`], or
+//! hand-driven [`AsyncIo::reap`] + `pull`. Call [`AsyncIo::complete_gracefully`] to drain
+//! in-flight operations cleanly, or [`AsyncIo::complete`] for immediate shutdown.
 //!
-//! | Platform | Engine | Module |
+//! | Platform | Backend | Module |
 //! |---|---|---|
 //! | Linux, Android | io_uring | `uring` |
-//! | Linux, Android, where the system refuses io_uring | positional calls (`pread`, `pwrite`, ...) run on a worker | `positional` |
+//! | Linux, Android, where the system refuses io_uring | epoll socket readiness with worker-executed file calls | `positional` |
 //! | Windows | IoRing for file reads and writes where the OS has a kernel ring, I/O completion ports for everything else | `win` |
 //!
 //! The feature `async-io` (default) builds the crate's contents; without it, or on a platform with no
-//! engine (macOS yet), the crate is empty.
+//! backend (macOS yet), the crate is empty.
 //!
-//! Unsafe code lives here and in the engines, nowhere else in the crate: the handle conversions, and
-//! the [`IoMemory`] contract that lets an operation read into or write from memory the caller owns
-//! (`// SAFETY:` on every block).
+//! Unsafe code lives in the platform backends and FFI handle conversions (`// SAFETY:` on every
+//! block); [`IoMemory`] is re-exported from `euhedral-memory`.
 #![allow(unsafe_code)]
 #![cfg_attr(
     test,
@@ -39,30 +39,21 @@ use std::fmt;
 use std::io;
 use std::mem::forget;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
-#[cfg(windows)]
-use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource};
-#[cfg(windows)]
-use euhedral_core::generics::{DownstreamSlot, SourceCell};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
-#[cfg(windows)]
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
 use euhedral_graph::{Clock, GraphError};
 #[cfg(windows)]
-use euhedral_graph::{GraphRuntime, LanePool, RetryCounts, StageGraph, StageGraphSpec, Timeline};
+use transport::Transport as _;
 
 /// What turns a completed operation's result into the frame that continues the work.
 pub type Continuation<T> = Box<dyn FnOnce(T) -> FrameBox + Send>;
@@ -97,6 +88,7 @@ mod test_scratch;
 #[cfg(any(windows, test))]
 mod win;
 
+pub use euhedral_memory::IoMemory;
 pub use ktls::{AsTxSock, KtlsCipherInfo, KtlsProbe, KtlsSock, TlsRecordType, TlsRecvDone};
 pub use udp::{
     EcnCodepoint, UdpCapabilities, UdpGsoRejected, UdpRecvDone, UdpRecvMeta, UdpSendDone,
@@ -379,59 +371,6 @@ impl fmt::Display for LimitPassed {
 }
 
 impl std::error::Error for LimitPassed {}
-
-/// Memory the caller owns, that [`AsyncIo::read_into`] reads into or [`AsyncIo::write_from`] writes
-/// from: a pinned host arena, a mapped region, or any block the kernel may fill or read from. The
-/// operation owns the value until it ends, and its continuation gets it back in an [`IoDoneOwned`].
-///
-/// # Safety
-///
-/// The engine hands the region to the kernel, which writes it (for `read_into`) or reads it (for
-/// `write_from`) while the operation runs, at times the program cannot observe. So the implementor
-/// promises, for the whole time from the call of [`as_mut_ptr`](Self::as_mut_ptr) until the value
-/// is dropped or handed back in [`IoDoneOwned::buf`]:
-///
-/// - the pointer addresses [`len`](Self::len) bytes that are allocated, **initialized**, valid for
-///   reads and writes, and not freed, remapped or reused;
-/// - **moving the value does not move the region, and does not assert unique ownership of it**
-///   (the pointer stays valid after the value moved into the operation): a value that owns its
-///   memory through a heap block or a mapping behind a raw pointer, such as `Vec<u8>`, qualifies;
-///   a value that holds the bytes inline does not, and neither does one whose move is a unique
-///   retag of the region, such as `Box<[u8]>` (under Stacked Borrows a move of a `Box` invalidates
-///   the raw pointers derived from it), unless the region is reached through a raw-pointer wrapper;
-/// - the region is exclusively the operation's: nothing else, in this process or another, reads or
-///   writes it (so a region of a shared arena must be one no other value refers to), and the value
-///   itself touches it only through the pointer;
-/// - `len` returns the same value on every call.
-///
-/// The engine calls `as_mut_ptr` and `len` once, when the operation is submitted, and promises that
-/// the value is dropped or returned only after the kernel can no longer touch the region. When it
-/// cannot tell (a ring that broke), it **leaks** the value instead: the value is never dropped, the
-/// continuation still runs, and its [`IoDoneOwned::buf`] is `None`.
-pub unsafe trait IoMemory: Send + 'static {
-    /// The start of the region.
-    fn as_mut_ptr(&mut self) -> *mut u8;
-
-    /// The region's length in bytes.
-    fn len(&self) -> usize;
-
-    /// Whether the region has no bytes (a read into or write from an empty region is refused).
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-// SAFETY: a `Vec`'s elements live in one heap block that stays where it is when the `Vec` moves;
-// `len` initialized bytes are valid for reads and writes; the `Vec` owns the block exclusively.
-unsafe impl IoMemory for Vec<u8> {
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        Vec::as_mut_ptr(self)
-    }
-
-    fn len(&self) -> usize {
-        Vec::len(self)
-    }
-}
 
 /// A finished operation on caller-owned memory ([`AsyncIo::read_into`] or [`AsyncIo::write_from`]):
 /// the memory back, and the bytes moved or the error.
@@ -1361,8 +1300,8 @@ impl<B: Send + 'static> OwnedEnd for OwnedParts<B> {
     }
 }
 
-/// Why [`Engine::submit`] refused an operation without starting anything, handing `buf` and `then`
-/// back uncalled.
+/// Why an I/O submission was refused without starting anything, handing `buf` and `then` back
+/// uncalled.
 pub(crate) struct SubmitRefused {
     pub(crate) error: io::Error,
     pub(crate) buf: Buf,
@@ -1618,7 +1557,7 @@ thread_local! {
 
 /// Records a completion that belongs to no operation. The reap that ran the poll raises it once its counts are
 /// done (in a debug build), so that no unwind skips them or holds an engine's lock.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
 #[cfg_attr(not(debug_assertions), allow(unused_variables))]
 pub(crate) fn note_stray(what: &'static str, user_data: u64) {
     #[cfg(debug_assertions)]
@@ -1629,28 +1568,14 @@ pub(crate) fn note_stray(what: &'static str, user_data: u64) {
     });
 }
 
-/// Saves and clears any stray marker from an enclosing poll on this thread.
-pub(crate) fn save_stray() -> Option<(&'static str, u64)> {
-    #[cfg(debug_assertions)]
-    {
-        STRAY.with(Cell::take)
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        None
-    }
+#[cfg(debug_assertions)]
+pub(crate) fn take_stray() -> Option<(&'static str, u64)> {
+    STRAY.with(Cell::take)
 }
 
-/// Restores an enclosing poll's stray marker and fails in debug builds if this poll recorded one.
-#[cfg_attr(not(debug_assertions), allow(unused_variables))]
-pub(crate) fn check_stray(enclosing: Option<(&'static str, u64)>) {
-    #[cfg(debug_assertions)]
-    {
-        let stray = STRAY.with(|stray| stray.replace(enclosing));
-        if let Some((what, user_data)) = stray {
-            debug_assert!(false, "{what} ({user_data:#x}) of no operation");
-        }
-    }
+#[cfg(debug_assertions)]
+pub(crate) fn replace_stray(previous: Option<(&'static str, u64)>) -> Option<(&'static str, u64)> {
+    STRAY.with(|stray| stray.replace(previous))
 }
 
 /// How many continuations panicked on this thread since the last call.
@@ -1802,75 +1727,32 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
     }
 }
 
-/// The platform's half of [`AsyncIo`]: it starts operations and finds their ends.
-#[cfg(any(windows, test))]
-pub(crate) trait Engine: Send + Sync {
-    /// Starts the operation and returns at once, with the id that cancels it. On `Err`, nothing
-    /// was started: `buf` and `then` are returned intact without running or dropping `then`. With
-    /// a `limit`, the operation ends with a [`LimitPassed`] error if it is still in flight when
-    /// the limit has passed.
-    ///
-    /// `taken` is set the moment the engine holds the operation (it will be reaped): an unwind after that is not a
-    /// refusal, and the caller keeps the operation's counts.
-    #[allow(
-        clippy::result_large_err,
-        reason = "SubmitRefused returns Buf inline so both hot-path submissions and refusals avoid heap allocation"
-    )]
-    fn submit(
-        &self,
-        request: Request,
-        buf: Buf,
-        then: Then,
-        limit: Option<Duration>,
-        taken: &Cell<bool>,
-    ) -> Result<OpId, SubmitRefused>;
-
-    /// Asks for the operation to end early, with [`Cancelled`] (or its real result, if that came
-    /// first). Never waits. An id whose operation ended is ignored.
-    fn cancel(&self, id: OpId);
-
-    /// Finds ended operations. Each is given to `offer` as its continuation's frame while `room`
-    /// says the caller can take more; once `offer` returns `false` (it kept the frame), the engine
-    /// stops without reaping anything else.
-    fn poll(&self, room: &mut dyn FnMut() -> bool, offer: &mut dyn FnMut(FrameBox) -> bool);
-
-    /// The backend this engine runs on.
-    fn backend(&self) -> IoBackend;
-}
-
-#[cfg(windows)]
-type Platform = win::Engine;
-#[cfg(windows)]
-type LegacyEngine = win::Engine;
-
 #[cfg(any(target_os = "linux", target_os = "android"))]
 enum AsyncIoInner {
     Uring(Arc<stages::IoStageEngine<uring::UringTransport>>),
     Positional(Arc<stages::IoStageEngine<positional::EpollTransport>>),
 }
-
 /// File and socket I/O that holds no worker: a submission returns at once, and the operation's
 /// completion is the frame its continuation builds, emitted when the lattice's workers poll this
 /// source.
 ///
-/// The engine is io_uring on Linux and Android, or, where the system refuses io_uring (or
-/// [`AsyncIoOptions::positional_io`] asks for it), positional calls run on a worker. On
-/// Windows it is IoRing for file reads and writes where the OS has a kernel ring, and I/O
-/// completion ports for everything else (sockets, accept, connect, and files without a ring); open
-/// and rename run on the OS thread pool, the one place this crate uses threads it did not create,
-/// and post their result to the completion port. [`backend`](AsyncIo::backend) reports which
-/// [`IoBackend`] was selected on every platform. Every
-/// submitting worker has its own submission queue where the engine has queues (it is the queue's
-/// only submitter); completions are reaped by the lattice's polls, one poll at a time. A read or
-/// write is complete when all its bytes moved (a short one is resubmitted for the rest by the poll
-/// that reaped it) or it failed. One send per connection is in flight at a time (the caller's
-/// ordered stream ensures it), so bytes keep their order.
+/// The backend is io_uring on Linux and Android, or, where the system refuses io_uring (or
+/// [`AsyncIoOptions::positional_io`] asks for it), epoll socket readiness with worker-executed
+/// file calls. On Windows it is IoRing for file reads and writes where the OS has a kernel ring,
+/// and I/O completion ports for everything else (sockets, accept, connect, and files without a
+/// ring); synchronous file and directory metadata operations (`open_path`, `rename`,
+/// `rename_durable`, `file_len`, `sync_data`, `sync_all`, `truncate`, `unlink`, `list`,
+/// `create_dir`, and `create_dir_all`) run on the OS thread pool and deliver their completions
+/// directly without posting through the completion port. [`backend`](AsyncIo::backend) reports
+/// which [`IoBackend`] was selected on every platform. A read or write is complete when all its
+/// bytes moved (short transfers continue until complete) or it failed. One send per connection is
+/// in flight at a time (the caller's ordered stream ensures it), so bytes keep their order.
 ///
 /// - **A read** completes with `Ok(n)`: `n` is the buffer's length, or less if the file ended
 ///   after some bytes (`filled` = `n`); a read that finds no bytes at all (at or past the end)
 ///   fails with `UnexpectedEof`.
 /// - **A write** completes with `Ok(filled)`, or fails (`WriteZero` if the kernel wrote nothing).
-/// - **A send** behaves like a write: a short send is resubmitted for the rest, and it completes
+/// - **A send** behaves like a write: a short send continues for the rest, and it completes
 ///   with `Ok(filled)` once every byte is in the kernel, or with the error that stopped it (bytes
 ///   sent before the error are not reported). On Linux it never raises `SIGPIPE`: a closed peer is
 ///   an `EPIPE` or `ECONNRESET` error.
@@ -1880,8 +1762,8 @@ enum AsyncIoInner {
 /// - **A submission** returns `Err(Refused { error, then, buf })` only when nothing was submitted
 ///   (an empty read or write, a completed source, too many submitting threads, a handle that would
 ///   block the worker); `then` and any buffer are returned uncalled instead of dropped. When the
-///   kernel's queue is full or the kernel refuses an enter for a while, the operation stays queued
-///   and is handed over by a later submission or poll: it still completes, once.
+///   kernel ring is momentarily full or contended, the operation is accepted and retried
+///   automatically until it completes once.
 /// - **An operation belongs to the thread that submitted it:** io_uring cancels it (`ECANCELED`, or
 ///   `EINTR`) if that thread exits first. Lattice workers live as long as the lattice. On
 ///   Windows an operation is not cancelled when its thread exits (a ring is not tied to a thread,
@@ -1891,127 +1773,55 @@ enum AsyncIoInner {
 ///   (`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`): a handle of either kind is refused with
 ///   `InvalidInput`, since its operations would block the worker or never complete. A handle joins
 ///   this source's completion port when its first operation on the port is submitted, and a handle
-///   can belong to one port only: **it can serve one `AsyncIo`, ever**, and a handle that already
-///   belongs to another port is refused. File reads and writes through IoRing need no port.
+///   can belong to one port only: **it can serve one `AsyncIo`, ever**; an operation on a handle
+///   bound to another port ends in its completion with `InvalidInput`. File reads and writes
+///   through IoRing need no port.
 /// - **Sockets on Windows** must belong to a provider that fills `OVERLAPPED`'s `Internal` and
 ///   `InternalHigh` on completion, as the system's own TCP and UDP do; a socket of a legacy,
 ///   non-IFS layered provider may not, and is not supported.
 /// - **Writes that extend a file** are synchronous on NTFS (the call returns when the data is
-///   written). On Windows every write goes in pieces of at most 256 KiB, so that one piece is a
-///   bounded wait for the worker that submits it.
-/// - **Dropping** an `AsyncIo` with unreaped operations still in flight in the engine leaks their
-///   buffers (the kernel may still write them) and runs no continuation; the positional engine has
-///   nothing in a kernel, so it frees them. Every continuation frame that was already reaped and
-///   not yet handed out (held back by a pull's `stop` or waiting in the ready queue) is given up in
-///   hand-out order when the last reference to the `AsyncIo` drops: an alive one goes to the
-///   [`AsyncIoOptions::dead_letters`] handle if one is set (its handler runs on a lattice worker, with
-///   [`DeadLetterReason::SourceDropped`]), and any other is dropped plainly. No `execute`, `do_finally`,
-///   `do_finally_with_error` or `recycle` runs on the dropping thread, so a finalizer that does forward
-///   work when alive never runs at teardown. A panic in a frame's `Drop` (or in dropping its panic
-///   payload) is contained so remaining frames still drain and unwinding drops do not abort.
+///   written). On Windows every write goes in pieces of at most [`AsyncIoOptions::write_piece`]
+///   (256 KiB by default), so that one piece is a bounded wait for the worker that submits it.
+/// - **Dropping** an `AsyncIo` with unreaped operations still in flight in a kernel ring leaks
+///   their buffers (the kernel may still write them) and runs no continuation; the positional
+///   backend has nothing in a kernel, so it frees them. Every continuation frame that was already
+///   reaped and not yet handed out is given up in hand-out order when the last reference to the
+///   `AsyncIo` drops: an alive one goes to the [`AsyncIoOptions::dead_letters`] handle if one is
+///   set (its handler runs on a lattice worker, with [`DeadLetterReason::SourceDropped`]), and any
+///   other is dropped plainly. No `execute`, `do_finally`, `do_finally_with_error` or `recycle`
+///   runs on the dropping thread, so a finalizer that does forward work when alive never runs at
+///   teardown. A panic in a frame's `Drop` (or in dropping its panic payload) is contained so
+///   remaining frames still drain and unwinding drops do not abort.
 ///
 /// **Lifecycle and thread safety.** `AsyncIo` is `Send + Sync`: submissions, cancellations, and
 /// lifecycle calls may run from any thread. Construct with [`attached`](Self::attached) to attach
 /// directly to a [`ControlPlaneLattice`] (`source()` returns `None`), or with
-/// [`unattached`](Self::unattached) / [`open`](Self::open) /
-/// [`open_with_options`](Self::open_with_options) to drive through [`source`](Self::source) or
+/// [`unattached`](Self::unattached) (or the convenience wrappers [`open`](Self::open) /
+/// [`open_with_options`](Self::open_with_options)) to drive through [`source`](Self::source) or
 /// [`LatticeSource`]. Call [`complete_gracefully`](Self::complete_gracefully) to refuse new work
 /// while draining in-flight operations to completion, or [`complete`](Self::complete) for immediate
 /// shutdown.
 ///
 /// **Driving it by hand** (tests, or any caller outside a lattice): call [`reap`](AsyncIo::reap),
 /// then `pull(consumer, &mut |_| false, u64::MAX)` to drain reaped frames. `pull` never polls the
-/// engine; `request` polls within the requested demand and emits ready frames directly. A pull
-/// stops before the first frame `stop` matches, leaving it and later frames queued in order.
+/// backend; `request` polls within the requested demand and emits ready frames directly. A pull
+/// stops before the first frame `stop` matches, leaving it and later frames in order.
 ///
 /// [`open_path`]: AsyncIo::open_path
 pub struct AsyncIo {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     inner: AsyncIoInner,
     #[cfg(windows)]
-    shared: Arc<IoShared>,
-    #[cfg(windows)]
-    graph: Arc<StageGraph<(), dyn Timeline>>,
+    engine: Arc<stages::IoStageEngine<win::WinTransport>>,
     /// Validated configuration active for this `AsyncIo`.
     options: AsyncIoOptions,
     /// Whether this `AsyncIo` was constructed attached to a `ControlPlaneLattice`.
     attached: bool,
 }
 
-/// Shared state owned by [`AsyncIo`] and its `StageGraph` readiness callback for legacy engines.
-#[cfg(windows)]
-struct IoShared {
-    engine: LegacyEngine,
-    /// Operations submitted and not yet handed out (or lost to a panicking continuation).
-    pending: AtomicUsize,
-    /// Operations submitted to `engine` and not yet reaped.
-    unreaped: AtomicUsize,
-    /// Monotonic counter of submissions accepted by `engine`, used by `KeyPacing`.
-    events: AtomicU64,
-    /// Operations whose continuation panicked during reap or readiness polling.
-    panicked: AtomicUsize,
-    /// Set by `complete_gracefully()`, `complete()`, or `Drop`: refuses all new submissions.
-    closing: AtomicBool,
-    /// Set by `complete()` or `Drop` (forced shutdown): suppresses further delivery.
-    forced_closed: AtomicBool,
-    /// Dekker re-drain flag so a frame offered concurrently with `complete()` is never stranded.
-    give_up_needed: AtomicBool,
-    /// Set once the underlying `StageGraph` has been completed.
-    graph_completed: AtomicBool,
-    /// Optional blind-poll pacing (`None` when both poll pacing windows are zero).
-    pacing: Option<KeyPacing>,
-    /// Serializes engine polling so at most one thread polls `engine` at a time.
-    poll_gate: SourceCell<()>,
-    /// Pooled MPSC queue for frames reaped by hand-driven `reap()` until `pull()`/`request()`
-    /// drains them.
-    completed_producer: Producer<FrameBox, Multi>,
-    completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
-    /// Compatibility downstream slot for unattached `AsyncIo` registered directly via
-    /// `LatticeSource` (`lattice.add_upstream(io.clone())`).
-    compat_downstream: DownstreamSlot,
-    /// Where forced `complete()` or `Drop` sends alive frames not yet handed out.
-    dead_letters: Option<DeadLetterHandle>,
-    /// Weak reference to the owning `StageGraph` so graceful completion closes work sources once
-    /// `closing && pending == 0`.
-    graph: OnceLock<Weak<StageGraph<(), dyn Timeline>>>,
-}
-
-#[cfg(windows)]
-impl Drop for IoShared {
-    fn drop(&mut self) {
-        let ready = self.completed_consumer.get_mut();
-        let dead_letters = self.dead_letters.as_ref();
-        ready.drain_all(|frame| give_up(frame, dead_letters));
-    }
-}
-
 impl Drop for AsyncIo {
     fn drop(&mut self) {
         self.complete();
-    }
-}
-
-/// The counts of an operation the engine has not accepted: taken back when it drops, which is when the engine
-/// refuses the operation (returning or unwinding), and forgotten once the engine has it.
-#[cfg(windows)]
-struct Uncount<'a> {
-    shared: &'a IoShared,
-    /// Set by the engine once it holds the operation.
-    taken: Cell<bool>,
-}
-
-#[cfg(windows)]
-impl Drop for Uncount<'_> {
-    fn drop(&mut self) {
-        // The engine holds the operation (a panic came after it did): it will be reaped and counts itself.
-        if self.taken.get() {
-            return;
-        }
-        self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
-        let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
-            self.shared.try_finish_graceful();
-        }
     }
 }
 
@@ -2026,156 +1836,6 @@ pub(crate) fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) 
     }));
     if let Err(panic) = result {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
-    }
-}
-
-#[cfg(windows)]
-impl IoShared {
-    fn try_finish_graceful(&self) {
-        if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
-            return;
-        }
-        if !self.graph_completed.swap(true, Ordering::AcqRel) {
-            if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
-                graph.complete_gracefully();
-            }
-            self.compat_downstream.complete();
-        }
-    }
-
-    fn drain_completed_give_up(&self) {
-        self.give_up_needed.store(true, Ordering::SeqCst);
-        loop {
-            let Some(mut ready) = self.completed_consumer.try_enter() else {
-                return;
-            };
-            self.give_up_needed.store(false, Ordering::SeqCst);
-            let dead_letters = self.dead_letters.as_ref();
-            let mut drained = 0usize;
-            ready.drain_all(|frame| {
-                drained += 1;
-                give_up(frame, dead_letters);
-            });
-            ready.release_seq_cst();
-            if drained > 0 {
-                self.pending.fetch_sub(drained, Ordering::SeqCst);
-            }
-            if !self.give_up_needed.load(Ordering::SeqCst) {
-                return;
-            }
-        }
-    }
-
-    fn run_readiness(&self, limit: u64, emit: &mut dyn FnMut(FrameBox)) {
-        if limit == 0 || self.forced_closed.load(Ordering::Acquire) {
-            return;
-        }
-        let mut emitted = 0u64;
-        // Drain any already-completed frames first, never delayed by blind-poll pacing.
-        if let Some(mut ready) = self.completed_consumer.try_enter() {
-            let mut finished = 0usize;
-            emitted = ready.drain(
-                |frame| {
-                    finished += 1;
-                    emit(frame);
-                },
-                limit,
-            );
-            let forced = self.forced_closed.load(Ordering::SeqCst);
-            if forced {
-                let dead_letters = self.dead_letters.as_ref();
-                ready.drain_all(|frame| {
-                    finished += 1;
-                    give_up(frame, dead_letters);
-                });
-            }
-            ready.release_seq_cst();
-            if finished > 0 {
-                let prev = self.pending.fetch_sub(finished, Ordering::SeqCst);
-                if prev == finished && self.closing.load(Ordering::SeqCst) {
-                    self.try_finish_graceful();
-                }
-            }
-            if forced
-                || self.forced_closed.load(Ordering::SeqCst)
-                || self.give_up_needed.load(Ordering::SeqCst)
-            {
-                self.drain_completed_give_up();
-                return;
-            }
-        }
-        let remaining = limit - emitted;
-        if remaining == 0 || self.unreaped.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let events = self.events.load(Ordering::Acquire);
-        if let Some(pacing) = &self.pacing
-            && !pacing.due(events)
-        {
-            return;
-        }
-        let Some(_poll_guard) = self.poll_gate.try_enter() else {
-            return;
-        };
-        if self.unreaped.load(Ordering::Acquire) == 0 || self.forced_closed.load(Ordering::Acquire)
-        {
-            return;
-        }
-        if let Some(pacing) = &self.pacing {
-            pacing.polling(self.events.load(Ordering::Acquire));
-        }
-        take_lost();
-        #[cfg(debug_assertions)]
-        let enclosing = STRAY.with(Cell::take);
-
-        let mut reaped = 0usize;
-        let poll_emitted = Cell::new(0u64);
-        let mut finished_pending = 0usize;
-        self.engine.poll(
-            &mut || poll_emitted.get() < remaining && !self.forced_closed.load(Ordering::Relaxed),
-            &mut |frame| {
-                reaped += 1;
-                if is_lost(&frame) {
-                    finished_pending += 1;
-                    return true;
-                }
-                if self.forced_closed.load(Ordering::Acquire) {
-                    finished_pending += 1;
-                    give_up(frame, self.dead_letters.as_ref());
-                    return false;
-                }
-                poll_emitted.set(poll_emitted.get() + 1);
-                finished_pending += 1;
-                emit(frame);
-                true
-            },
-        );
-        let lost = take_lost();
-        if lost > 0 {
-            self.panicked.fetch_add(lost, Ordering::Relaxed);
-        }
-        if reaped > 0 {
-            self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
-        }
-        if finished_pending > 0 {
-            let prev = self.pending.fetch_sub(finished_pending, Ordering::SeqCst);
-            if prev == finished_pending && self.closing.load(Ordering::SeqCst) {
-                self.try_finish_graceful();
-            }
-        }
-        if let Some(pacing) = &self.pacing {
-            if reaped > 0 {
-                pacing.found();
-            } else {
-                pacing.empty(self.events.load(Ordering::Acquire));
-            }
-        }
-        #[cfg(debug_assertions)]
-        let stray = STRAY.with(|stray| stray.replace(enclosing));
-        #[cfg(debug_assertions)]
-        if let Some((what, user_data)) = stray {
-            debug_assert!(false, "{what} ({user_data:#x}) of no operation");
-        }
     }
 }
 
@@ -2551,22 +2211,17 @@ pub(crate) fn map_graph_error(error: GraphError) -> io::Error {
     }
 }
 
-#[cfg(windows)]
-type LegacyParts = (Arc<IoShared>, Arc<StageGraph<(), dyn Timeline>>);
-
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn open_platform(options: &AsyncIoOptions, partitions: usize) -> io::Result<Platform> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        Platform::choose(options, || {
-            uring::UringTransport::native(options, partitions)
-        })
-    }
-    #[cfg(windows)]
-    {
-        let _ = partitions;
-        let sys: Arc<dyn win::sys::Sys> = Arc::new(win::real::RealSys::new());
-        win::Engine::new(sys, options, MAX_PIECE)
-    }
+    Platform::choose(options, || {
+        uring::UringTransport::native(options, partitions)
+    })
+}
+
+#[cfg(windows)]
+fn open_win_transport(options: &AsyncIoOptions) -> io::Result<Arc<win::WinTransport>> {
+    let sys: Arc<dyn win::sys::Sys> = Arc::new(win::real::RealSys::new());
+    Ok(Arc::new(win::WinTransport::new(sys, options, MAX_PIECE)?))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -2587,7 +2242,7 @@ fn submit_uring(
     let _hot = HotScope::enter();
     let start_staged = |quantum: IoQuantum| -> Result<OpId, SubmitRefused> {
         engine.start_quantum(quantum, None).map_err(|(error, q)| {
-            let (then, buf) = q.into_parts();
+            let (buf, then) = q.into_refused_parts();
             SubmitRefused { error, buf, then }
         })
     };
@@ -2738,7 +2393,7 @@ fn submit_positional(
     let _hot = HotScope::enter();
     let start_staged = |quantum: IoQuantum| -> Result<OpId, SubmitRefused> {
         engine.start_quantum(quantum, None).map_err(|(error, q)| {
-            let (then, buf) = q.into_parts();
+            let (buf, then) = q.into_refused_parts();
             SubmitRefused { error, buf, then }
         })
     };
@@ -2968,23 +2623,34 @@ fn submit_positional(
 }
 
 impl AsyncIo {
-    /// Opens an [`AsyncIo`] whose internal `StageGraph` work-pool partitions attach directly to
-    /// `lattice`. Thread safe.
+    /// Opens an [`AsyncIo`] attached directly to `lattice`. Thread safe.
     ///
     /// Partition count uses `options.partitions` when set, otherwise
-    /// `lattice.active_workers().max(1).min(options.max_rings)`.
+    /// `lattice.active_workers().max(1).min(options.max_rings)`. Call
+    /// [`complete_gracefully`](Self::complete_gracefully) on clean teardown.
     pub fn attached(
         lattice: &ControlPlaneLattice,
         options: AsyncIoOptions,
     ) -> io::Result<Arc<Self>> {
         options.check()?;
-        let partitions = options
-            .partitions
-            .unwrap_or_else(|| lattice.active_workers().max(1).min(options.max_rings));
-        let partitions =
-            NonZeroUsize::new(partitions).expect("validated partitions is always at least 1");
-        let engine = open_platform(&options, partitions.get())?;
-        Self::build_with(engine, options, Some((lattice, partitions)))
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let partitions = options
+                .partitions
+                .unwrap_or_else(|| lattice.active_workers().max(1).min(options.max_rings));
+            let engine = open_platform(&options, partitions)?;
+            Self::build_with(engine, options, Some(lattice))
+        }
+        #[cfg(windows)]
+        {
+            let transport = open_win_transport(&options)?;
+            let engine = stages::IoStageEngine::attached(transport, lattice, &options)?;
+            Ok(Arc::new(Self {
+                engine,
+                options,
+                attached: true,
+            }))
+        }
     }
 
     /// Opens an unattached [`AsyncIo`] with one partition, driven through [`source`](Self::source),
@@ -2992,16 +2658,35 @@ impl AsyncIo {
     /// Thread safe.
     pub fn unattached(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
         options.check()?;
-        let engine = open_platform(&options, 1)?;
-        Self::build_with(engine, options, None)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let engine = open_platform(&options, 1)?;
+            Self::build_with(engine, options, None)
+        }
+        #[cfg(windows)]
+        {
+            let transport = open_win_transport(&options)?;
+            let engine = stages::IoStageEngine::unattached(transport, &options)?;
+            Ok(Arc::new(Self {
+                engine,
+                options,
+                attached: false,
+            }))
+        }
     }
 
     /// Opens an unattached [`AsyncIo`] with default [`AsyncIoOptions`]. Thread safe.
+    ///
+    /// Convenience wrapper over [`unattached`](Self::unattached). Prefer
+    /// [`attached`](Self::attached) when running inside a [`ControlPlaneLattice`].
     pub fn open() -> io::Result<Arc<Self>> {
         Self::unattached(AsyncIoOptions::default())
     }
 
     /// Opens an unattached [`AsyncIo`] with caller-supplied [`AsyncIoOptions`]. Thread safe.
+    ///
+    /// Convenience wrapper over [`unattached`](Self::unattached). Prefer
+    /// [`attached`](Self::attached) when running inside a [`ControlPlaneLattice`].
     pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
         Self::unattached(options)
     }
@@ -3016,13 +2701,12 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.graph.source()
+            self.engine.source()
         }
     }
 
     /// Stops accepting new submissions and keeps work sources open until [`pending`](Self::pending)
-    /// reaches zero, then completes the underlying `StageGraph` gracefully. Idempotent and thread
-    /// safe.
+    /// reaches zero, then completes gracefully. Idempotent and thread safe.
     pub fn complete_gracefully(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
@@ -3031,15 +2715,14 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.closing.store(true, Ordering::SeqCst);
-            self.shared.try_finish_graceful();
+            self.engine.complete_gracefully();
         }
     }
 
-    /// Forced immediate shutdown: refuses new submissions, completes the underlying `StageGraph`,
-    /// and gives up any un-handed-out ready frames (sending alive frames to
-    /// [`AsyncIoOptions::dead_letters`] with [`DeadLetterReason::SourceDropped`] and dropping dead
-    /// frames plainly without calling any frame lifecycle method). Idempotent and thread safe.
+    /// Forced immediate shutdown: refuses new submissions, completes at once, and gives up any
+    /// un-handed-out ready frames (sending alive frames to [`AsyncIoOptions::dead_letters`] with
+    /// [`DeadLetterReason::SourceDropped`] and dropping dead frames plainly without calling any
+    /// frame lifecycle method). Idempotent and thread safe.
     pub fn complete(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
@@ -3048,140 +2731,69 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.closing.store(true, Ordering::SeqCst);
-            self.shared.forced_closed.store(true, Ordering::SeqCst);
-            self.shared.graph_completed.store(true, Ordering::Release);
-            self.graph.complete();
-            self.shared.compat_downstream.complete();
-            self.shared.drain_completed_give_up();
+            self.engine.complete();
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     fn from_engine(engine: Platform) -> Arc<Self> {
         Self::from_engine_with(engine, AsyncIoOptions::default())
     }
 
     /// Builds an unattached `AsyncIo` around `engine` with validated `options` (tests).
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
     fn from_engine_with(engine: Platform, options: AsyncIoOptions) -> Arc<Self> {
         Self::build_with(engine, options, None).expect("validated test options")
     }
 
-    #[cfg(windows)]
-    fn build_legacy(
-        engine: LegacyEngine,
-        options: &AsyncIoOptions,
-        attached: Option<(&ControlPlaneLattice, NonZeroUsize)>,
-    ) -> io::Result<LegacyParts> {
-        let pacing = if options.poll_pacing_base.is_zero() && options.poll_pacing_max.is_zero() {
-            None
-        } else {
-            Some(
-                KeyPacing::with_windows(options.poll_pacing_base, options.poll_pacing_max)
-                    .expect("validated poll pacing windows"),
-            )
-        };
-        let queue = MpscQueue::<FrameBox>::with_pool(options.work_pool_chunk_size, 2);
-        let shared = Arc::new(IoShared {
+    /// Builds an unattached `AsyncIo` around `transport` with validated `options` (tests).
+    #[cfg(all(test, windows))]
+    fn from_transport_with(
+        transport: Arc<win::WinTransport>,
+        options: AsyncIoOptions,
+    ) -> Arc<Self> {
+        let engine =
+            stages::IoStageEngine::unattached(transport, &options).expect("validated test options");
+        Arc::new(Self {
             engine,
-            pending: AtomicUsize::new(0),
-            unreaped: AtomicUsize::new(0),
-            events: AtomicU64::new(0),
-            panicked: AtomicUsize::new(0),
-            closing: AtomicBool::new(false),
-            forced_closed: AtomicBool::new(false),
-            give_up_needed: AtomicBool::new(false),
-            graph_completed: AtomicBool::new(false),
-            pacing,
-            poll_gate: SourceCell::new(()),
-            completed_producer: queue.producer(),
-            completed_consumer: SourceCell::new(queue.consumer()),
-            compat_downstream: DownstreamSlot::new(),
-            dead_letters: options.dead_letters.clone(),
-            graph: OnceLock::new(),
-        });
-
-        let lanes = Arc::new(
-            LanePool::new(vec![Arc::new(transport::IoTimeline::new("io"))])
-                .expect("single timeline lane pool is always valid"),
-        );
-        let mut spec = StageGraphSpec::new();
-        spec.set_chunk_size(options.work_pool_chunk_size)
-            .set_pooled_frames(options.frame_pool_capacity)
-            .set_pooled_runs(options.frame_pool_capacity);
-        let readiness_shared = shared.clone();
-        spec.set_readiness(move |_partition, limit, emit| {
-            readiness_shared.run_readiness(limit, emit);
-        });
-        let runtime = GraphRuntime {
-            lanes,
-            clock: options.clock.clone(),
-            retries: Arc::new(RetryCounts::default()),
-            retry_backstop: options.retry_backstop,
-        };
-        let graph = match attached {
-            Some((lattice, partitions)) => {
-                StageGraph::new(spec, Vec::new(), runtime, lattice, partitions, |(), _| {})
-            }
-            None => StageGraph::new_unattached(spec, Vec::new(), runtime, |(), _| {}),
-        }
-        .map_err(map_graph_error)?;
-        if let Some(handle) = options.dead_letters.clone() {
-            let _ = graph.set_dead_letters(handle);
-        }
-        let _ = shared.graph.set(Arc::downgrade(&graph));
-        Ok((shared, graph))
+            options,
+            attached: false,
+        })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn build_with(
         engine: Platform,
         options: AsyncIoOptions,
-        attached: Option<(&ControlPlaneLattice, NonZeroUsize)>,
+        attached: Option<&ControlPlaneLattice>,
     ) -> io::Result<Arc<Self>> {
         let is_attached = attached.is_some();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            let inner = match engine {
-                Platform::Uring(transport) => {
-                    let transport = Arc::new(transport);
-                    let stage_engine = match attached {
-                        Some((lattice, _partitions)) => {
-                            stages::IoStageEngine::attached(transport, lattice, &options)?
-                        }
-                        None => stages::IoStageEngine::unattached(transport, &options)?,
-                    };
-                    AsyncIoInner::Uring(stage_engine)
-                }
-                Platform::Positional(transport) => {
-                    let transport = Arc::new(transport);
-                    let stage_engine = match attached {
-                        Some((lattice, _partitions)) => {
-                            stages::IoStageEngine::attached(transport, lattice, &options)?
-                        }
-                        None => stages::IoStageEngine::unattached(transport, &options)?,
-                    };
-                    AsyncIoInner::Positional(stage_engine)
-                }
-            };
-            Ok(Arc::new(Self {
-                inner,
-                options,
-                attached: is_attached,
-            }))
-        }
-        #[cfg(windows)]
-        {
-            let (shared, graph) = Self::build_legacy(engine, &options, attached)?;
-            Ok(Arc::new(Self {
-                shared,
-                graph,
-                options,
-                attached: is_attached,
-            }))
-        }
+        let inner = match engine {
+            Platform::Uring(transport) => {
+                let transport = Arc::new(transport);
+                let stage_engine = match attached {
+                    Some(lattice) => stages::IoStageEngine::attached(transport, lattice, &options)?,
+                    None => stages::IoStageEngine::unattached(transport, &options)?,
+                };
+                AsyncIoInner::Uring(stage_engine)
+            }
+            Platform::Positional(transport) => {
+                let transport = Arc::new(transport);
+                let stage_engine = match attached {
+                    Some(lattice) => stages::IoStageEngine::attached(transport, lattice, &options)?,
+                    None => stages::IoStageEngine::unattached(transport, &options)?,
+                };
+                AsyncIoInner::Positional(stage_engine)
+            }
+        };
+        Ok(Arc::new(Self {
+            inner,
+            options,
+            attached: is_attached,
+        }))
     }
 
+    /// Unreaped transport submissions (test introspection).
     #[cfg(test)]
     pub(crate) fn unreaped_count(&self) -> usize {
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3191,20 +2803,21 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.unreaped.load(Ordering::Acquire)
+            self.engine.unreaped_count()
         }
     }
 
+    /// First partition's readiness pacing state, if enabled (test introspection).
     #[cfg(test)]
-    pub(crate) fn pacing(&self) -> Option<&KeyPacing> {
+    pub(crate) fn first_pacing(&self) -> Option<&KeyPacing> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
-            AsyncIoInner::Uring(engine) => engine.pacing(),
-            AsyncIoInner::Positional(engine) => engine.pacing(),
+            AsyncIoInner::Uring(engine) => engine.first_pacing(),
+            AsyncIoInner::Positional(engine) => engine.first_pacing(),
         }
         #[cfg(windows)]
         {
-            self.shared.pacing.as_ref()
+            self.engine.first_pacing()
         }
     }
 
@@ -3213,63 +2826,6 @@ impl AsyncIo {
         options.piece.map_or(Ok(self.options.read_piece), |piece| {
             check_piece("ReadOptions::piece", piece).map(|()| piece)
         })
-    }
-
-    #[cfg(windows)]
-    fn reap_legacy(shared: &IoShared) -> usize {
-        if shared.unreaped.load(Ordering::Acquire) == 0
-            || shared.forced_closed.load(Ordering::Acquire)
-        {
-            return 0;
-        }
-        let Some(_poll_guard) = shared.poll_gate.try_enter() else {
-            return 0;
-        };
-        if shared.unreaped.load(Ordering::Acquire) == 0
-            || shared.forced_closed.load(Ordering::Acquire)
-        {
-            return 0;
-        }
-        take_lost();
-        let enclosing = save_stray();
-
-        let mut reaped = 0usize;
-        let mut lost_pending = 0usize;
-        shared.engine.poll(&mut || true, &mut |frame| {
-            reaped += 1;
-            if is_lost(&frame) {
-                lost_pending += 1;
-                return true;
-            }
-            if shared.forced_closed.load(Ordering::Acquire) {
-                lost_pending += 1;
-                give_up(frame, shared.dead_letters.as_ref());
-                return true;
-            }
-            let _ = shared.completed_producer.offer(frame);
-            true
-        });
-        let lost = take_lost();
-        if lost > 0 {
-            shared.panicked.fetch_add(lost, Ordering::Relaxed);
-        }
-        if reaped > 0 {
-            shared.unreaped.fetch_sub(reaped, Ordering::AcqRel);
-        }
-        if lost_pending > 0 {
-            let prev = shared.pending.fetch_sub(lost_pending, Ordering::SeqCst);
-            if prev == lost_pending && shared.closing.load(Ordering::SeqCst) {
-                shared.try_finish_graceful();
-            }
-        }
-        fence(Ordering::SeqCst);
-        if shared.forced_closed.load(Ordering::SeqCst)
-            || shared.give_up_needed.load(Ordering::SeqCst)
-        {
-            shared.drain_completed_give_up();
-        }
-        check_stray(enclosing);
-        reaped
     }
 
     /// Reaps once, by the caller: drains every ended operation from the engine and queues its
@@ -3285,7 +2841,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            Self::reap_legacy(&self.shared)
+            self.engine.reap()
         }
     }
 
@@ -3300,7 +2856,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.panicked.load(Ordering::Relaxed)
+            self.engine.panicked()
         }
     }
 
@@ -3310,54 +2866,6 @@ impl AsyncIo {
     )]
     fn submit(&self, request: Request, buf: Buf, then: Then) -> Result<(), SubmitRefused> {
         self.submit_with(request, buf, then, None).map(|_| ())
-    }
-
-    #[cfg(windows)]
-    #[allow(
-        clippy::result_large_err,
-        reason = "SubmitRefused returns Buf inline so both hot-path submissions and refusals avoid heap allocation"
-    )]
-    fn submit_legacy(
-        &self,
-        shared: &IoShared,
-        request: Request,
-        buf: Buf,
-        then: Then,
-        limit: Option<Duration>,
-    ) -> Result<OpId, SubmitRefused> {
-        let _hot = HotScope::enter();
-        if shared.closing.load(Ordering::Acquire) || self.is_complete() {
-            return Err(SubmitRefused {
-                error: io::Error::other("this AsyncIo is complete"),
-                buf,
-                then,
-            });
-        }
-        // Counted before re-checking `closing` (Dekker ordering with `complete_gracefully`) and
-        // before the engine sees the operation, so a poll never finds an end that is not pending.
-        shared.pending.fetch_add(1, Ordering::SeqCst);
-        shared.unreaped.fetch_add(1, Ordering::AcqRel);
-        // Undoes the counts if closing raced, or if the engine refuses or unwinds before taking ownership.
-        let counted = Uncount {
-            shared,
-            taken: Cell::new(false),
-        };
-        if shared.closing.load(Ordering::SeqCst) || self.is_complete() {
-            return Err(SubmitRefused {
-                error: io::Error::other("this AsyncIo is complete"),
-                buf,
-                then,
-            });
-        }
-        let started = shared
-            .engine
-            .submit(request, buf, then, limit, &counted.taken);
-        if started.is_ok() {
-            std::mem::forget(counted);
-            // Something new for pacing to observe, counted after the engine holds the operation.
-            shared.events.fetch_add(1, Ordering::Release);
-        }
-        started
     }
 
     #[allow(
@@ -3371,6 +2879,7 @@ impl AsyncIo {
         then: Then,
         limit: Option<Duration>,
     ) -> Result<OpId, SubmitRefused> {
+        let _hot = HotScope::enter();
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => submit_uring(engine, request, buf, then, limit),
@@ -3380,7 +2889,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.submit_legacy(&self.shared, request, buf, then, limit)
+            win::submit_request(&self.engine, request, buf, then, limit)
         }
     }
 
@@ -3910,7 +3419,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.engine.cancel(id);
+            self.engine.cancel(id);
         }
     }
 
@@ -4312,7 +3821,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.engine.new_socket(to).map(owned_sock)
+            self.engine.transport().new_socket(to).map(owned_sock)
         }
     }
 
@@ -4336,7 +3845,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            let (raw, caps) = self.shared.engine.udp_socket_bind(bind, opts)?;
+            let (raw, caps) = self.engine.transport().udp_socket_bind(bind, opts)?;
             Ok((owned_sock(raw), caps))
         }
     }
@@ -4482,8 +3991,8 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared
-                .engine
+            self.engine
+                .transport()
                 .set_tcp_nodelay(raw_sock(socket), nodelay)
         }
     }
@@ -4688,7 +4197,7 @@ impl AsyncIo {
     /// another completion port"); none hangs. Does nothing off Windows.
     pub fn forget_socket(&self, socket: RawSock) {
         #[cfg(windows)]
-        self.shared.engine.forget(raw_sock(socket));
+        self.engine.transport().forget(raw_sock(socket));
         #[cfg(not(windows))]
         let _ = socket;
     }
@@ -4697,7 +4206,7 @@ impl AsyncIo {
     /// opened) and is about to close.
     pub fn forget_file(&self, file: RawFile) {
         #[cfg(windows)]
-        self.shared.engine.forget(raw_file(file));
+        self.engine.transport().forget(raw_file(file));
         #[cfg(not(windows))]
         let _ = file;
     }
@@ -4711,7 +4220,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.pending.load(Ordering::Acquire)
+            self.engine.pending()
         }
     }
 
@@ -4728,124 +4237,13 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.engine.backend()
+            self.engine.transport().backend()
         }
     }
 
     /// The active validated options for this `AsyncIo`.
     pub fn options(&self) -> &AsyncIoOptions {
         &self.options
-    }
-
-    #[cfg(windows)]
-    fn pull_legacy(
-        &self,
-        shared: &IoShared,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        if self.attached || demand == 0 || shared.forced_closed.load(Ordering::Acquire) {
-            return 0;
-        }
-        let mut handed = 0u64;
-        let mut stopped = false;
-        if let Some(mut ready) = shared.completed_consumer.try_enter() {
-            struct PullGracefulGuard<'a> {
-                shared: &'a IoShared,
-                armed: bool,
-            }
-            impl Drop for PullGracefulGuard<'_> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.shared.try_finish_graceful();
-                    }
-                }
-            }
-            let mut need_graceful = false;
-            let mut graceful_guard = PullGracefulGuard {
-                shared,
-                armed: false,
-            };
-            handed = ready.drain_while(
-                |frame| {
-                    let prev = shared.pending.fetch_sub(1, Ordering::SeqCst);
-                    if prev == 1 && shared.closing.load(Ordering::SeqCst) {
-                        need_graceful = true;
-                        graceful_guard.armed = true;
-                    }
-                    consumer(frame);
-                },
-                |frame| {
-                    if stop(frame) {
-                        stopped = true;
-                        true
-                    } else {
-                        false
-                    }
-                },
-                demand,
-            );
-            let forced = shared.forced_closed.load(Ordering::SeqCst);
-            let mut given_up = 0usize;
-            if forced {
-                let dead_letters = shared.dead_letters.as_ref();
-                ready.drain_all(|frame| {
-                    given_up += 1;
-                    give_up(frame, dead_letters);
-                });
-            }
-            ready.release_seq_cst();
-            if given_up > 0 {
-                let prev = shared.pending.fetch_sub(given_up, Ordering::SeqCst);
-                if prev == given_up && shared.closing.load(Ordering::SeqCst) {
-                    need_graceful = true;
-                }
-            }
-            graceful_guard.armed = false;
-            if need_graceful {
-                shared.try_finish_graceful();
-            }
-            if forced
-                || shared.forced_closed.load(Ordering::SeqCst)
-                || shared.give_up_needed.load(Ordering::SeqCst)
-            {
-                shared.drain_completed_give_up();
-                return handed;
-            }
-        }
-        if !stopped
-            && handed < demand
-            && let Some(source) = self.source()
-        {
-            handed += source.pull(consumer, stop, demand - handed);
-        }
-        handed
-    }
-
-    #[cfg(windows)]
-    fn request_legacy(&self, shared: &IoShared, demand: u64) {
-        if self.attached || demand == 0 || shared.forced_closed.load(Ordering::Acquire) {
-            return;
-        }
-        if let Some(receiver) = shared.compat_downstream.fast_receiver() {
-            let mut delivered = 0u64;
-            shared.run_readiness(demand, &mut |frame| {
-                delivered += 1;
-                receiver.push(frame);
-            });
-            if delivered < demand
-                && let Some(source) = self.source()
-            {
-                source.pull(
-                    &mut |frame| receiver.push(frame),
-                    &mut |_| false,
-                    demand - delivered,
-                );
-            }
-        } else if let Some(source) = self.source() {
-            source.request(demand);
-        }
     }
 }
 
@@ -4864,9 +4262,7 @@ impl LatticeSource for AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared
-                .compat_downstream
-                .attach(self.clone(), downstream);
+            self.engine.add_compat_downstream(self.clone(), downstream);
         }
     }
 
@@ -4881,12 +4277,12 @@ impl LatticeSource for AsyncIo {
     ) -> u64 {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
-            AsyncIoInner::Uring(engine) => engine.pull_compat(consumer, stop, demand),
-            AsyncIoInner::Positional(engine) => engine.pull_compat(consumer, stop, demand),
+            AsyncIoInner::Uring(engine) => engine.pull(consumer, stop, demand),
+            AsyncIoInner::Positional(engine) => engine.pull(consumer, stop, demand),
         }
         #[cfg(windows)]
         {
-            self.pull_legacy(&self.shared, consumer, stop, demand)
+            self.engine.pull(consumer, stop, demand)
         }
     }
 
@@ -4895,12 +4291,12 @@ impl LatticeSource for AsyncIo {
     fn request(&self, demand: u64) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
-            AsyncIoInner::Uring(engine) => engine.request_compat(demand),
-            AsyncIoInner::Positional(engine) => engine.request_compat(demand),
+            AsyncIoInner::Uring(engine) => engine.request(demand),
+            AsyncIoInner::Positional(engine) => engine.request(demand),
         }
         #[cfg(windows)]
         {
-            self.request_legacy(&self.shared, demand);
+            self.engine.request(demand);
         }
     }
 
@@ -4917,9 +4313,7 @@ impl LatticeSource for AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.shared.graph_completed.load(Ordering::Acquire)
-                || self.shared.compat_downstream.is_complete()
-                || self.source().is_some_and(|source| source.is_complete())
+            self.engine.is_complete()
         }
     }
 }

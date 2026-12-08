@@ -12,7 +12,7 @@ RustEE is a lock-free asynchronous scheduler and dataflow runtime for Rust, comb
 
 ## Workspace Crate Layers
 
-Crates form a strict acyclic dependency hierarchy enforced across all manifests by [`euhedral-gpu/tests/layering.rs`](../euhedral-gpu/tests/layering.rs). Higher layers depend only on lower layers.
+Crates form a strict acyclic dependency hierarchy enforced across all manifests by [`tests/layering.rs`](../tests/layering.rs). Higher layers depend only on lower layers.
 
 | Layer | Crate | Role | Entry Point |
 |---:|---|---|---|
@@ -21,11 +21,11 @@ Crates form a strict acyclic dependency hierarchy enforced across all manifests 
 | 2 | `euhedral-hardware-utils` | Host CPU/cache/NUMA topology, `CpuSet`, thread pinning (`PinnedThreadExecutor`), and cgroup-aware `ResourceMonitor` pressure sampling. | [`src/lib.rs`](../euhedral-hardware-utils/src/lib.rs) |
 | 3 | `euhedral-core` | `Frame`, `LatticeSource`, ingest sinks, `ControlPlaneLattice` (socket shards, core fragments, partitioned caches), routing, and lock-free metrics. | [`src/lib.rs`](../euhedral-core/src/lib.rs) |
 | 4 | `euhedral-graph` | No-wait dataflow: `Sequencer`, `WorkPool`, `LanePool`, and pooled per-quantum `StageGraph` execution. | [`src/lib.rs`](../euhedral-graph/src/lib.rs) |
-| 4 | `euhedral-io` | Non-blocking file, directory, TCP, UDP (`PKTINFO`/ECN/GSO/GRO), and Linux `SOL_TLS` kTLS operations (`io_uring`, positional fallback, Windows `IoRing`/IOCP). | [`src/lib.rs`](../euhedral-io/src/lib.rs) |
-| 5 | `euhedral-net` | `#![forbid(unsafe_code)]` HTTP/1.1, HTTP/2, and HTTP/3 server (`EuhedralHttpServer`), client (`EuhedralHttpClient`), TLS 1.2/1.3, `AsyncDnsResolver`, and zero-copy `PieceChain`. | [`src/lib.rs`](../euhedral-net/src/lib.rs) |
-| 5 | `euhedral-memory` | Location-agnostic memory budgets, admission planning, `SlotArena` / `ScratchArena`, multi-tier DMA `Mover`, `DeferredCalls`, and runtime-loaded CUDA backends. | [`src/lib.rs`](../euhedral-memory/src/lib.rs) |
+| 5 | `euhedral-memory` | Location-agnostic memory budgets, admission planning, `SlotArena` / `ScratchArena`, `IoMemory` host loans, multi-tier DMA `Mover`, `DeferredCalls`, and runtime-loaded CUDA backends. | [`src/lib.rs`](../euhedral-memory/src/lib.rs) |
+| 6 | `euhedral-io` | Non-blocking file, directory, TCP, UDP (`PKTINFO`/ECN/GSO/GRO), and Linux `SOL_TLS` kTLS operations (`io_uring`, positional fallback, Windows `IoRing`/IOCP). | [`src/lib.rs`](../euhedral-io/src/lib.rs) |
 | 6 | `euhedral-gpu` | Backend-neutral asynchronous GPU streams, shared lanes, cross-stream markers, frame retirements, runtime kernel compilation (`Module`), and CUDA Graph capture/replay. | [`src/lib.rs`](../euhedral-gpu/src/lib.rs) |
-| 7 | `euhedral-benchmarks` | End-to-end control-plane throughput (`high_contention_throughput`), routing microbenchmarks (`push_path`), and idle worker/poll cost (`idle_polls`). | [`src/lib.rs`](../euhedral-benchmarks/src/lib.rs) |
+| 7 | `euhedral-net` | `#![forbid(unsafe_code)]` HTTP/1.1, HTTP/2, and HTTP/3 server (`EuhedralHttpServer`), client (`EuhedralHttpClient`), TLS 1.2/1.3, `AsyncDnsResolver`, and zero-copy `PieceChain`. | [`src/lib.rs`](../euhedral-net/src/lib.rs) |
+| 8 | `euhedral-benchmarks` | End-to-end control-plane throughput (`high_contention_throughput`), routing microbenchmarks (`push_path`), and idle worker/poll cost (`idle_polls`). | [`src/lib.rs`](../euhedral-benchmarks/src/lib.rs) |
 
 ## API Reference (`rustdoc`)
 

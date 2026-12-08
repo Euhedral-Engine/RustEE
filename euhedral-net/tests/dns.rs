@@ -26,7 +26,7 @@ use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::clock::Clock;
 use euhedral_hardware_utils::affinity;
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::dns::{
     AsyncDnsResolver, DnsConfigSnapshot, DnsError, DnsResolver, DnsResolverConfig,
     IpFamilyPreference, RecordType, decode_name,
@@ -88,9 +88,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let lattice = start_lattice();
-        let io = AsyncIo::open().unwrap();
+        let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).unwrap();
         let sink = Arc::new(QueueIngestSink::new());
-        lattice.add_upstream(io.clone()).unwrap();
         lattice.add_upstream(sink.delegate()).unwrap();
         Self { lattice, io, sink }
     }
@@ -145,7 +144,7 @@ impl Fixture {
             0,
             "no AsyncIo operations left pending after resolver stop"
         );
-        self.io.complete();
+        self.io.complete_gracefully();
         self.sink.complete_gracefully();
         self.lattice.close();
     }

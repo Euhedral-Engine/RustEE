@@ -161,3 +161,177 @@ fn of_threads_claiming_one_handle_exactly_one_wins_each_round() {
         assert_eq!(won, usize::from(!was_held), "round {round}");
     }
 }
+
+#[test]
+fn park_join_waiter_wakes_on_advance_clear_and_drop() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
+
+    use euhedral_core::frames::FrameBox;
+    use euhedral_core::generics::AbstractExecutor;
+    use euhedral_core::impls::DefaultExecutor;
+    use euhedral_graph::testing::StepClock;
+    use euhedral_graph::{
+        Clock, GraphRuntime, LanePool, RetryCounts, Stage, StageCx, StageError, StageGraph,
+        StageGraphSpec, StageSpec, Submitted, Timeline,
+    };
+
+    struct HoldItem {
+        held: AtomicBool,
+        slot: Arc<StepResultCell>,
+    }
+
+    struct HoldStage {
+        set: Weak<HandleStates>,
+        handle: Handle,
+        woken: Arc<AtomicUsize>,
+    }
+
+    impl Stage<HoldItem, dyn Timeline> for HoldStage {
+        fn run(
+            &self,
+            item: &HoldItem,
+            cx: &StageCx<'_, dyn Timeline>,
+        ) -> Result<Submitted, StageError> {
+            if !item.held.swap(true, Ordering::AcqRel) {
+                let gate = cx.hold();
+                self.set
+                    .upgrade()
+                    .expect("HandleStates alive while staging")
+                    .park_join_waiter(self.handle, item.slot.clone(), gate);
+                return Err(StageError::Held);
+            }
+            assert!(item.slot.take().is_some());
+            self.woken.fetch_add(1, Ordering::AcqRel);
+            Ok(Submitted::done())
+        }
+    }
+
+    let make_graph = |set: Weak<HandleStates>, handle: Handle, woken: Arc<AtomicUsize>| {
+        let mut spec = StageGraphSpec::new();
+        spec.stage(StageSpec {
+            name: "hold",
+            lanes: Vec::new(),
+        });
+        let timeline: Arc<dyn Timeline> = Arc::new(crate::transport::IoTimeline::new("handles"));
+        let runtime = GraphRuntime {
+            lanes: Arc::new(LanePool::new(vec![timeline]).unwrap()),
+            clock: Clock::stepped(StepClock::new()),
+            retries: Arc::new(RetryCounts::default()),
+            retry_backstop: std::time::Duration::from_secs(1),
+        };
+        let stages: Vec<Arc<dyn Stage<HoldItem, dyn Timeline>>> =
+            vec![Arc::new(HoldStage { set, handle, woken })];
+        StageGraph::new_unattached(spec, stages, runtime, |_, _| {}).unwrap()
+    };
+
+    let step_graph = |graph: &StageGraph<HoldItem, dyn Timeline>| {
+        let mut ready: Vec<FrameBox> = Vec::new();
+        graph.source().expect("unattached graph has a source").pull(
+            &mut |f| ready.push(f),
+            &mut |_| false,
+            64,
+        );
+        let exec = DefaultExecutor::new();
+        for frame in ready {
+            exec.run(frame);
+        }
+    };
+
+    // 1. Two waiters parked on a Joining handle wake together on `advance`.
+    let set = Arc::new(HandleStates::default());
+    let handle = 40usize;
+    let Claim::Won(token) = set.claim(handle, RouteState::Joining) else {
+        panic!("claim must win");
+    };
+    let woken = Arc::new(AtomicUsize::new(0));
+    let graph = make_graph(Arc::downgrade(&set), handle, woken.clone());
+    graph
+        .start(
+            HoldItem {
+                held: AtomicBool::new(false),
+                slot: StepResultCell::new(),
+            },
+            [],
+            None,
+        )
+        .unwrap();
+    graph
+        .start(
+            HoldItem {
+                held: AtomicBool::new(false),
+                slot: StepResultCell::new(),
+            },
+            [],
+            None,
+        )
+        .unwrap();
+    step_graph(&graph);
+    assert_eq!(woken.load(Ordering::Acquire), 0);
+
+    assert!(set.advance(handle, token, RouteState::Joining, RouteState::Joined));
+    step_graph(&graph);
+    assert_eq!(woken.load(Ordering::Acquire), 2);
+
+    // 2. Waiter parked when handle is not Joining wakes immediately.
+    graph
+        .start(
+            HoldItem {
+                held: AtomicBool::new(false),
+                slot: StepResultCell::new(),
+            },
+            [],
+            None,
+        )
+        .unwrap();
+    step_graph(&graph);
+    step_graph(&graph);
+    assert_eq!(woken.load(Ordering::Acquire), 3);
+    graph.complete();
+
+    // 3. Waiter parked on a Joining handle wakes on `clear_token`.
+    let handle2 = 44usize;
+    let Claim::Won(token2) = set.claim(handle2, RouteState::Joining) else {
+        panic!("claim must win");
+    };
+    let graph2 = make_graph(Arc::downgrade(&set), handle2, woken.clone());
+    graph2
+        .start(
+            HoldItem {
+                held: AtomicBool::new(false),
+                slot: StepResultCell::new(),
+            },
+            [],
+            None,
+        )
+        .unwrap();
+    step_graph(&graph2);
+    assert_eq!(woken.load(Ordering::Acquire), 3);
+    assert!(set.clear_token(handle2, token2, RouteState::Joining));
+    step_graph(&graph2);
+    assert_eq!(woken.load(Ordering::Acquire), 4);
+    graph2.complete();
+
+    // 4. Dropping `HandleStates` with a parked waiter runs `Slot::drop` and frees it cleanly.
+    let drop_set = Arc::new(HandleStates::default());
+    let weak_set = Arc::downgrade(&drop_set);
+    let Claim::Won(_) = drop_set.claim(48, RouteState::Joining) else {
+        panic!("claim must win");
+    };
+    let graph3 = make_graph(weak_set.clone(), 48, woken);
+    graph3
+        .start(
+            HoldItem {
+                held: AtomicBool::new(false),
+                slot: StepResultCell::new(),
+            },
+            [],
+            None,
+        )
+        .unwrap();
+    step_graph(&graph3);
+    graph3.complete();
+    drop(graph3);
+    drop(drop_set);
+    assert_eq!(Weak::strong_count(&weak_set), 0);
+}

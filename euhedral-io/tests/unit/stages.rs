@@ -142,6 +142,14 @@ struct FakeTransport {
     poll_calls: AtomicUsize,
     /// Whether this fake uses `execute_blocking_step` for multi-step filesystem workflows.
     blocking_fs: AtomicBool,
+    /// Whether `Transport::needs_host_deadlines` returns true.
+    host_deadlines: AtomicBool,
+    /// When true, a raced `binder.bind(id)` returning `true` answers `CompletedError(Cancelled)`.
+    fail_on_raced_bind: AtomicBool,
+    /// Optional per-call direct completion batch cap in `poll_partition` (simulates IOCP/epoll batches).
+    poll_batch_cap: AtomicU64,
+    /// When true, `cancel(id)` immediately finishes the matching in-flight op with `Cancelled`.
+    complete_on_cancel: AtomicBool,
 }
 
 impl FakeTransport {
@@ -162,7 +170,27 @@ impl FakeTransport {
             closed_fds: Mutex::new(Vec::new()),
             poll_calls: AtomicUsize::new(0),
             blocking_fs: AtomicBool::new(false),
+            host_deadlines: AtomicBool::new(false),
+            fail_on_raced_bind: AtomicBool::new(false),
+            poll_batch_cap: AtomicU64::new(u64::MAX),
+            complete_on_cancel: AtomicBool::new(false),
         })
+    }
+
+    fn set_poll_batch_cap(&self, cap: u64) {
+        self.poll_batch_cap.store(cap, Ordering::Release);
+    }
+
+    fn set_complete_on_cancel(&self, enabled: bool) {
+        self.complete_on_cancel.store(enabled, Ordering::Release);
+    }
+
+    fn set_host_deadlines(&self, enabled: bool) {
+        self.host_deadlines.store(enabled, Ordering::Release);
+    }
+
+    fn set_fail_on_raced_bind(&self, enabled: bool) {
+        self.fail_on_raced_bind.store(enabled, Ordering::Release);
     }
 
     fn submitted_limits(&self) -> Vec<Option<Duration>> {
@@ -401,6 +429,10 @@ impl Transport for FakeTransport {
         self.blocking_fs.load(Ordering::Acquire)
     }
 
+    fn needs_host_deadlines(&self) -> bool {
+        self.host_deadlines.load(Ordering::Acquire)
+    }
+
     fn try_submit_primitive<'a>(
         &self,
         op: PrimitiveOp,
@@ -423,6 +455,13 @@ impl Transport for FakeTransport {
             hook();
         }
         let raced_cancel = binder.is_some_and(|b| b.bind(id));
+        if raced_cancel && self.fail_on_raced_bind.load(Ordering::Acquire) {
+            return Err(SubmitPrimitiveError::CompletedError {
+                error: Cancelled::error(0),
+                buf,
+                target,
+            });
+        }
         let entry = match target {
             CompletionTarget::Direct(direct) => InFlight::Direct { op, buf, direct },
             CompletionTarget::Stepped { slot, gate } => InFlight::Stepped {
@@ -447,6 +486,40 @@ impl Transport for FakeTransport {
 
     fn cancel(&self, id: OpId) {
         self.cancelled.lock().unwrap().push(id);
+        if self.complete_on_cancel.load(Ordering::Acquire)
+            && let Some(item) = self.in_flight.lock().unwrap().pop_front()
+        {
+            match item {
+                InFlight::Direct { buf, direct, .. } => {
+                    self.ready_direct.lock().unwrap().push_back((
+                        buf,
+                        direct,
+                        Err(Cancelled::error(0)),
+                    ));
+                }
+                InFlight::Stepped {
+                    buf, slot, gate, ..
+                } => {
+                    self.ready_stepped.lock().unwrap().push_back((
+                        slot,
+                        gate,
+                        StepCompletion {
+                            buf: Some(buf),
+                            result: Err(Cancelled::error(0)),
+                        },
+                    ));
+                }
+                InFlight::Host {
+                    buf, slot, fire, ..
+                } => {
+                    slot.write(StepCompletion {
+                        buf: Some(buf),
+                        result: Err(Cancelled::error(0)),
+                    });
+                    fire.fire();
+                }
+            }
+        }
     }
 
     fn poll_partition(&self, _partition: usize, limit: u64, sink: &mut dyn PollEmit) -> usize {
@@ -461,9 +534,10 @@ impl Transport for FakeTransport {
             gate.release();
         }
 
-        // Emit ready direct completions up to `limit`.
+        // Emit ready direct completions up to `min(limit, poll_batch_cap)`.
+        let effective_limit = limit.min(self.poll_batch_cap.load(Ordering::Acquire));
         let mut emitted = 0u64;
-        while emitted < limit {
+        while emitted < effective_limit {
             let next = self.ready_direct.lock().unwrap().pop_front();
             let Some((buf, direct, result)) = next else {
                 break;
@@ -2490,4 +2564,239 @@ fn blocking_fs_eintr_retries_blocking_ops_and_workflows_without_retrying_close()
         .unwrap();
     assert!(entries.is_empty());
     assert_eq!(transport.closed_fds(), vec![55, 66]);
+}
+
+#[test]
+fn graceful_shutdown_completes_immediately_with_long_deadline_op_finished_early() {
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    let options = unpaced_options(Clock::stepped(clock));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    // Submit a direct op with a 10-second host deadline and complete it immediately without
+    // advancing the clock, leaving an orphaned DeadlineTimer parked at +10s.
+    let submitted = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 77 },
+            IoBuf {
+                bytes: vec![0; 4],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| result_frame(801, done))),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(submitted, DirectSubmitResult::Direct(_)));
+
+    // Step once so the DeadlineTimer parks itself on RetryAt(+10s).
+    let mut step_frames = Vec::new();
+    source.pull(&mut |f| step_frames.push(f), &mut |_| false, 64);
+    for frame in step_frames {
+        DefaultExecutor::new().run(frame);
+    }
+
+    // Begin graceful shutdown while the op is in flight, then complete it early.
+    engine.complete_gracefully();
+    assert!(!engine.is_complete());
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+    let frames = drive_unattached(&source, &rx, &[801]);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        take_result::<IoDone>(frames.into_iter().next().unwrap())
+            .result
+            .unwrap(),
+        4
+    );
+
+    // Graceful shutdown must complete immediately without advancing the clock to +10s.
+    assert_eq!(engine.pending(), 0);
+    assert!(engine.is_complete());
+    assert!(rx.is_completed());
+}
+
+#[test]
+fn raced_timeout_during_multi_piece_bind_preserves_limit_passed_and_moved() {
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    transport.set_fail_on_raced_bind(true);
+    let options = unpaced_options(Clock::stepped(clock));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let DirectSubmitResult::Direct(op_id) = engine
+        .submit_direct(
+            PrimitiveOp::ReadPiece {
+                file: 88,
+                offset: 0,
+                buf_offset: 0,
+                len: 4,
+            },
+            IoBuf {
+                bytes: vec![0; 10],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::Transfer {
+                kind: MultiPieceKind::Read {
+                    file: 88,
+                    offset: 0,
+                },
+                piece_size: 4,
+                total: 10,
+            },
+            Then::Io(Box::new(|done| result_frame(802, done))),
+            Some(Duration::from_millis(50)),
+            None,
+        )
+        .unwrap()
+    else {
+        panic!("expected direct submit");
+    };
+
+    // First piece moves 4 bytes and promotes into MultiPiece with moved = 4.
+    transport.complete_next_direct_with(
+        |buf| buf.bytes_mut()[..4].copy_from_slice(b"abcd"),
+        Ok(StepOutcome::Bytes(4)),
+    );
+
+    // Race timeout right before `binder.bind` on piece 2 so `try_submit_primitive` returns
+    // `CompletedError(Cancelled::error(0))` while `CancelHandle::end_reason()` is `TimedOut`.
+    let cancel_table = engine.shared.cancel_table.clone();
+    let t_hook = transport.clone();
+    transport.set_on_before_bind(move || {
+        cancel_table.timeout(op_id, &*t_hook);
+    });
+
+    let frames = drive_unattached(&source, &rx, &[802]);
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.into_iter().next().unwrap());
+    let err = done.result.unwrap_err();
+    assert!(LimitPassed::is(&err), "expected LimitPassed, got {err:?}");
+    assert_eq!(LimitPassed::moved_of(&err), Some(4));
+    assert_eq!(engine.pending(), 0);
+}
+
+#[test]
+fn reap_drains_bounded_batches_without_redundant_idle_polls_and_wakes_on_deadline_timeout() {
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    transport.set_complete_on_cancel(true);
+    transport.set_poll_batch_cap(2);
+
+    let options = unpaced_options(Clock::stepped(clock.clone()));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
+    // 1. Five ready direct completions with a batch cap of 2 must all drain in a single `reap()`.
+    for id in 901u64..=905 {
+        engine
+            .submit_direct(
+                PrimitiveOp::Recv { sock: id as usize },
+                IoBuf {
+                    bytes: vec![0; 4],
+                    filled: 0,
+                }
+                .into(),
+                DirectKind::SingleFills,
+                Then::Io(Box::new(move |done| result_frame(id, done))),
+                None,
+                None,
+            )
+            .unwrap();
+        transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+    }
+
+    assert_eq!(engine.reap(), 5);
+    let mut pulled = Vec::new();
+    engine.pull(&mut |f| pulled.push(f), &mut |_| false, u64::MAX);
+    assert_eq!(pulled.len(), 5);
+    assert_eq!(engine.pending(), 0);
+    assert_eq!(transport.poll_calls.load(Ordering::Relaxed), 3);
+
+    // 2. An idle direct op alongside a multi-piece yielding BlockingOp must poll the transport
+    //    only once during the `reap()` that drives all yielding pieces to completion.
+    let idle_id = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 99 },
+            IoBuf {
+                bytes: vec![0; 4],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| result_frame(910, done))),
+            Some(Duration::from_millis(50)),
+            None,
+        )
+        .unwrap()
+        .op_id();
+
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Bytes(4)));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Bytes(4)));
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Bytes(4)));
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Read {
+                    file: 12,
+                    offset: 0,
+                    piece_size: 4,
+                    total: 12,
+                    moved: 0,
+                    deadline: None,
+                },
+                Some(
+                    IoBuf {
+                        bytes: vec![0; 12],
+                        filled: 0,
+                    }
+                    .into(),
+                ),
+                Then::Io(Box::new(|done| result_frame(911, done))),
+            ),
+            None,
+        )
+        .unwrap();
+
+    let polls_before = transport.poll_calls.load(Ordering::Relaxed);
+    assert_eq!(engine.reap(), 1);
+    assert_eq!(
+        transport.poll_calls.load(Ordering::Relaxed) - polls_before,
+        1,
+        "yielding BlockingOp rounds must not trigger redundant idle transport polls"
+    );
+    let mut read_frames = Vec::new();
+    engine.pull(&mut |f| read_frames.push(f), &mut |_| false, u64::MAX);
+    assert_eq!(read_frames.len(), 1);
+    assert_eq!(
+        take_result::<IoDone>(read_frames.pop().unwrap())
+            .result
+            .unwrap(),
+        12
+    );
+
+    // 3. Advancing the stepped clock past the idle op's deadline makes `DeadlineTimer` fire
+    //    `timeout()` and bump `events`, so a single `reap()` cancels and reaps `LimitPassed`.
+    clock.advance_by(Duration::from_millis(50));
+    assert_eq!(engine.reap(), 1);
+    assert_eq!(transport.cancelled_ids().len(), 1);
+    assert!(!engine.shared.cancel_table.is_live(idle_id));
+    let mut timed_out = Vec::new();
+    engine.pull(&mut |f| timed_out.push(f), &mut |_| false, u64::MAX);
+    assert_eq!(timed_out.len(), 1);
+    let err = take_result::<IoDone>(timed_out.pop().unwrap())
+        .result
+        .unwrap_err();
+    assert!(LimitPassed::is(&err), "expected LimitPassed, got {err:?}");
+    assert_eq!(engine.pending(), 0);
 }

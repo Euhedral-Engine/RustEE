@@ -30,6 +30,27 @@ use crate::{
 static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
 const CANCEL_CHUNK_LEN: usize = 256;
+const CANCELLED_BIT: u64 = 1;
+const TIMED_OUT_BIT: u64 = 2;
+const END_BITS_MASK: u64 = CANCELLED_BIT | TIMED_OUT_BIT;
+
+/// Why a tracked operation was asked to end early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum EndReason {
+    Cancelled = 1,
+    TimedOut = 2,
+}
+
+impl EndReason {
+    /// Builds the caller-visible error reporting `moved` bytes moved before ending.
+    pub(crate) fn error(self, moved: usize) -> io::Error {
+        match self {
+            Self::Cancelled => Cancelled::error(moved),
+            Self::TimedOut => LimitPassed::error(moved),
+        }
+    }
+}
 
 /// Monotonic completion counter implementing [`Timeline`] for an I/O ring or partition.
 ///
@@ -79,7 +100,7 @@ struct CancelSlot {
     /// Active reference count (`CancelHandle` + transient `CancelBinder` / `cancel()` pins).
     /// When this reaches 0 the slot returns to the free list.
     refs: AtomicU32,
-    /// `0` when unused; even non-zero generation token while live; bit 0 set when cancelled.
+    /// `0` when unused; multiple-of-4 non-zero generation token while live; bit 0 cancelled, bit 1 timed out.
     state: AtomicU64,
     /// Highest step number already finished (`u32::MAX` once the handle drops).
     completed_step: AtomicU32,
@@ -214,12 +235,12 @@ impl CancelTable {
         let mut token = self
             .next_token
             .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(2);
+            .wrapping_mul(4);
         if token == 0 {
             token = self
                 .next_token
                 .fetch_add(1, Ordering::Relaxed)
-                .wrapping_mul(2);
+                .wrapping_mul(4);
         }
         let slot = self.slot_or_init(idx);
         slot.completed_step.store(0, Ordering::Relaxed);
@@ -240,9 +261,8 @@ impl CancelTable {
         ))
     }
 
-    /// Requests cancellation of `id`. Never blocks; ignores stale or foreign ids.
-    pub(crate) fn cancel<T: Transport>(&self, id: OpId, transport: &T) {
-        if id.engine() != self.engine_id || id.token() == 0 || (id.token() & 1) != 0 {
+    fn end_op<T: Transport>(&self, id: OpId, bit: u64, transport: &T) {
+        if id.engine() != self.engine_id || id.token() == 0 || (id.token() & END_BITS_MASK) != 0 {
             return;
         }
         let Some(pin) = self.try_pin(id.lane()) else {
@@ -252,7 +272,12 @@ impl CancelTable {
         if pin
             .slot
             .state
-            .compare_exchange(expected, expected | 1, Ordering::SeqCst, Ordering::Acquire)
+            .compare_exchange(
+                expected,
+                expected | bit,
+                Ordering::SeqCst,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return;
@@ -268,6 +293,28 @@ impl CancelTable {
         }
     }
 
+    /// Requests cancellation of `id`. Never blocks; ignores stale or foreign ids.
+    pub(crate) fn cancel<T: Transport>(&self, id: OpId, transport: &T) {
+        self.end_op(id, CANCELLED_BIT, transport);
+    }
+
+    /// Marks `id` timed out and cancels any in-flight transport step. Never blocks; ignores
+    /// operations that already ended or were already cancelled.
+    pub(crate) fn timeout<T: Transport>(&self, id: OpId, transport: &T) {
+        self.end_op(id, TIMED_OUT_BIT, transport);
+    }
+
+    /// Whether `id` is still live and has neither been cancelled nor timed out.
+    pub(crate) fn is_live(&self, id: OpId) -> bool {
+        if id.engine() != self.engine_id || id.token() == 0 || (id.token() & END_BITS_MASK) != 0 {
+            return false;
+        }
+        let Some(pin) = self.try_pin(id.lane()) else {
+            return false;
+        };
+        pin.slot.state.load(Ordering::Acquire) == id.token()
+    }
+
     /// Cancels every currently live operation in this table (used by `kill_all_and_complete`).
     pub(crate) fn cancel_all_active<T: Transport>(&self, transport: &T) {
         let count = self.next_new.load(Ordering::Acquire).min(self.max_slots);
@@ -276,13 +323,18 @@ impl CancelTable {
                 continue;
             };
             let state = pin.slot.state.load(Ordering::Acquire);
-            if state == 0 || (state & 1) != 0 {
+            if state == 0 || (state & END_BITS_MASK) != 0 {
                 continue;
             }
             if pin
                 .slot
                 .state
-                .compare_exchange(state, state | 1, Ordering::SeqCst, Ordering::Acquire)
+                .compare_exchange(
+                    state,
+                    state | CANCELLED_BIT,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                )
                 .is_err()
             {
                 continue;
@@ -326,9 +378,18 @@ impl CancelHandle {
             .expect("live CancelHandle slot is always initialized")
     }
 
-    /// Whether cancellation was requested for this operation.
+    /// Why this operation was asked to end early, if it was cancelled or timed out.
+    pub(crate) fn end_reason(&self) -> Option<EndReason> {
+        match self.slot().state.load(Ordering::Acquire) & END_BITS_MASK {
+            CANCELLED_BIT => Some(EndReason::Cancelled),
+            TIMED_OUT_BIT => Some(EndReason::TimedOut),
+            _ => None,
+        }
+    }
+
+    /// Whether cancellation or timeout was requested for this operation.
     pub(crate) fn is_cancelled(&self) -> bool {
-        (self.slot().state.load(Ordering::Acquire) & 1) != 0
+        self.end_reason().is_some()
     }
 
     /// Pins this slot for a single primitive submission so the caller can bind the transport
@@ -382,16 +443,16 @@ impl CancelBinder {
             .table
             .slot(self.idx)
             .expect("pinned CancelBinder slot is always initialized");
-        if (slot.state.load(Ordering::SeqCst) & 1) != 0 {
+        if (slot.state.load(Ordering::SeqCst) & END_BITS_MASK) != 0 {
             return true;
         }
         if let Some(mut guard) = slot.bound.try_claim() {
             *guard = Some((self.step, transport_id));
             drop(guard);
             fence(Ordering::SeqCst);
-            (slot.state.load(Ordering::SeqCst) & 1) != 0
+            (slot.state.load(Ordering::SeqCst) & END_BITS_MASK) != 0
         } else {
-            // The only possible contender is `cancel` / `cancel_all_active`, which set bit 0 first.
+            // The only possible contender is `cancel` / `timeout` / `cancel_all_active`, which set an end bit first.
             true
         }
     }
@@ -698,6 +759,21 @@ pub(crate) trait PollEmit {
     fn note_killed(&mut self);
 }
 
+/// Translates a transport-synthesized `Cancelled` error into `Cancelled` or `LimitPassed` with
+/// `moved` bytes when `cancel` recorded why the operation ended early.
+pub(crate) fn map_cancel_error(
+    err: io::Error,
+    cancel: Option<&CancelHandle>,
+    moved: usize,
+) -> io::Error {
+    if Cancelled::is(&err)
+        && let Some(reason) = cancel.and_then(CancelHandle::end_reason)
+    {
+        return reason.error(moved);
+    }
+    err
+}
+
 impl DirectCompletion {
     /// Finishes a direct operation: emits its user frame directly to `sink`, notes a panicking
     /// continuation via `sink.note_lost()`, drops cleanly if killing, or promotes a short transfer
@@ -726,6 +802,7 @@ impl DirectCompletion {
             sink.note_killed();
             return;
         }
+        let result = result.map_err(|err| map_cancel_error(err, cancel.as_ref(), 0));
 
         match kind {
             DirectKind::Transfer {
@@ -859,7 +936,8 @@ pub(crate) enum CompletionTarget<'a> {
     },
 }
 
-/// Refusal from [`Transport::try_submit_primitive`], returning all owned inputs untouched.
+/// Refusal or promotion signal from [`Transport::try_submit_primitive`], returning all owned inputs
+/// untouched.
 #[allow(
     clippy::large_enum_variant,
     reason = "returns Buf inline to avoid allocation on Busy or refused submissions"
@@ -868,6 +946,19 @@ pub(crate) enum SubmitPrimitiveError<'a> {
     /// Kernel submission or completion queue is momentarily full or contended.
     Busy {
         op: PrimitiveOp,
+        buf: Buf,
+        target: CompletionTarget<'a>,
+    },
+    /// Handle is being joined to the completion port by another thread; promote to `HandleJoinWait`.
+    PendingJoin {
+        handle: usize,
+        op: PrimitiveOp,
+        buf: Buf,
+        target: CompletionTarget<'a>,
+    },
+    /// Post-acceptance handle or OS error that must settle in completion rather than refuse submit.
+    CompletedError {
+        error: io::Error,
         buf: Buf,
         target: CompletionTarget<'a>,
     },
@@ -891,11 +982,23 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// Per-ring or per-partition monotonic completion counters used for `StageError::Retry` wakeups.
     fn timelines(&self) -> Vec<Arc<dyn Timeline>>;
 
+    /// Whether the transport relies on `StageGraph` `Wait::Until` deadlines rather than kernel
+    /// linked timeouts (`true` on Windows).
+    fn needs_host_deadlines(&self) -> bool {
+        false
+    }
+
+    /// Whether `PrimitiveOp::JoinHandle` releases its gate directly outside `poll_partition`
+    /// (`true` on Windows, where `HandleStates` wakes waiters on join completion).
+    fn join_completes_outside_poll(&self) -> bool {
+        false
+    }
+
     /// Attempts to submit one primitive operation without blocking.
     ///
     /// When `binder` is `Some`, the transport must call `binder.bind(id)` strictly before
     /// publishing the operation to the kernel or poller; if `bind` returns `true`, the transport
-    /// cancels `id` immediately. On `Err(Busy)` or `Err(Io)`, nothing was started,
+    /// cancels `id` immediately. On any `Err`, nothing was started in the kernel,
     /// `GateFactory::take` was not called, `binder` is dropped unbound, and all owned inputs come
     /// back untouched.
     #[allow(
@@ -922,6 +1025,16 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// unsubmitted ring entries) are still pending even when no user operation is unreaped.
     fn has_aux_pending(&self) -> bool {
         false
+    }
+
+    /// Whether a `poll_partition` call that returned `reaped` may still have more ready
+    /// completions waiting in a bounded kernel batch (for example IOCP or `epoll_wait`).
+    ///
+    /// Defaults to `reaped > 0` so bounded-batch transports drain completely in one `reap()`;
+    /// transports that observe a partial kernel batch may return `false` to skip a redundant
+    /// empty poll.
+    fn poll_has_more(&self, reaped: usize) -> bool {
+        reaped > 0
     }
 
     /// Whether this transport executes filesystem operations synchronously via

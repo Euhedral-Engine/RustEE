@@ -5,7 +5,7 @@
 - **[`Backend`](../../../../euhedral-memory/src/backend.rs) & [`Reaper`](../../../../euhedral-memory/src/backend.rs):** `Backend` allocates and frees raw `Block { addr, size }` regions (`Allocation` pairs a `Block`, `Arc<dyn Backend>`, and `Claim`). Because freeing memory while a GPU stream still reads/writes it corrupts memory, callers push `(Allocation, Box<dyn Retired>)` onto `Reaper` (`push` never waits). `Reaper::reap()` claims its single-consumer queue via try-claim (a second concurrent caller returns `0` immediately), frees the contiguous retired prefix on the calling worker, and stops at the first unretired entry (preserving stream FIFO order with zero temporary `Vec` allocations).
 - **`HostMemory` ([`src/host.rs`](../../../../euhedral-memory/src/host.rs)):** `probe_host_memory()` queries effective physical/cgroup memory limits and availability via `euhedral-hardware-utils` without imposing a hardcoded reserve policy.
 - **`FakePinnedHost` ([`src/fake.rs`](../../../../euhedral-memory/src/fake.rs), feature `fake`):** Real-host-memory test double using power-of-two size classes (`PINNED_MIN_CLASS = 64 KiB`), tracking live/held/peak bytes, enforcing optional capacity caps and OOM fault injection, and panicking on mismatched free address/size.
-- **`HostSlotLease` & `HostAllocation` ([`src/io.rs`](../../../../euhedral-memory/src/io.rs), feature `io`):** Validate host pointer residency and implement `unsafe trait euhedral_io::IoMemory` so `AsyncIo::read_into` / `write_from` and `euhedral-net` `Piece::from_owned_memory` DMA directly into/out of pinned host arenas with zero copies.
+- **`IoMemory`, `HostSlotLease`, & `HostAllocation` ([`src/io.rs`](../../../../euhedral-memory/src/io.rs)):** Defines `unsafe trait IoMemory` (implemented unconditionally for `Vec<u8>`, `HostSlotLease`, and `HostAllocation`) and validates host pointer residency at entry so direct host DMA and I/O engines can read into or write from pinned host arenas with zero copies and leak safely on transport fault.
 
 ---
 
@@ -14,7 +14,7 @@
 Under feature `cuda`, [`src/cuda/loader.rs`](../../../../euhedral-memory/src/cuda/loader.rs) dynamically loads `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) at run time with **zero** build-time CUDA toolkit or linker dependencies:
 
 - **One `Driver` and one primary context per GPU (`src/cuda/mod.rs`):**
-  - `Driver::shared()` loads the driver table once for the process and exposes `Driver::symbol` so `euhedral-gpu` resolves additional CUDA 13+ entry points against the **exact same** library handle.
+  - `Driver::shared()` loads the driver table once for the process and exposes `Driver::symbol` so callers can resolve additional CUDA 13+ entry points against the **exact same** library handle.
   - `Driver::primary_context_active(ordinal)` queries `cuDevicePrimaryCtxGetState` without retaining or creating a context -- the authoritative test for complete context teardown.
   - `Device::open(ordinal)` calls `cuDevicePrimaryCtxRetain`, and `Device::drop` calls `cuDevicePrimaryCtxRelease`: the primary context lives iff at least one `Arc<Device>` exists in the process. `Device::enter(&self)` pushes/sets the primary context on the calling thread for a driver call.
 - **Four CUDA `Backend` implementations ([`src/cuda/backends.rs`](../../../../euhedral-memory/src/cuda/backends.rs)):**
@@ -29,7 +29,7 @@ Under feature `cuda`, [`src/cuda/loader.rs`](../../../../euhedral-memory/src/cud
 
 ### Empirical Driver Stall Measurements
 
-On NVIDIA's CUDA driver, four calls synchronize running kernels across the primary context and block **every other thread's `cuEventRecord`** (marker recording) on unrelated streams for the duration of the longest running kernel (reproduced by `euhedral-gpu/tests/cuda_marker_ring.rs`):
+On NVIDIA's CUDA driver, four calls synchronize running kernels across the primary context and block **every other thread's `cuEventRecord`** (marker recording) on unrelated streams for the duration of the longest running kernel:
 
 | Driver Call Category | Examples | Stalls Other Streams' `cuEventRecord`? | Required Placement |
 |---|---|---|---|
@@ -44,7 +44,7 @@ Because the stall is inside the CUDA context rather than on the calling OS threa
 
 `Device::attach_deferral(&deferred)` stores a `WeakDeferral` on `Device`, and `DeferredCalls` stores `OnceLock<Weak<LanePool>>`, avoiding `Arc` cycles (queued closures hold strong `Arc<Device>` until executed, while dropping the owner's `Arc<DeferredCalls>` drains everything synchronously):
 
-1. **Single-consumer `SourceCell<Drain>` + blocking key frame:** `DeviceMemory::free`, `PinnedHost::trim`, `Imported::drop`, and `euhedral-gpu` module unloads call `defer(place, bytes, fn) -> Ticket`, incrementing `queued` *before* offering onto the `MpscQueue`. Neither `defer` nor `drain_soon` ever pushes a frame; `pull` always returns `0`.
+1. **Single-consumer `SourceCell<Drain>` + blocking key frame:** `DeviceMemory::free`, `PinnedHost::trim`, `Imported::drop`, and caller-deferred driver calls (such as module unloads) call `defer(place, bytes, fn) -> Ticket`, incrementing `queued` *before* offering onto the `MpscQueue`. Neither `defer` nor `drain_soon` ever pushes a frame; `pull` always returns `0`.
 2. **When `DeferredCalls::request` pushes its drain key frame:** Only when `queued > completed`, `!frame_out`, `demand > 0`, and **any** of:
    - The attached `LanePool` is completely idle (`LanePool::idle()`),
    - Queued `Place::Device` bytes reach `Bounds::max_bytes` (`512 MiB` default),

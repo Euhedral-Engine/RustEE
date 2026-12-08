@@ -147,8 +147,6 @@ struct State {
     panic_next_open: bool,
     fail_accept_socket: Option<i32>,
     fail_bind_any: Option<i32>,
-    /// The clock of [`Sys::now_ns`].
-    clock: u64,
     /// Number of `Sys::rename_durable` calls observed.
     durable_renames: usize,
     /// Rejects the next UDP send carrying a GSO stride with `WSAEINVAL` (10022).
@@ -162,8 +160,6 @@ pub(super) struct Sim {
     /// Runs in the middle of an asynchronous call, after the kernel finished it and before the
     /// call returns (the moment a poll on another thread could see its packet).
     hook: Mutex<Option<Hook>>,
-    /// Runs at the start of every ring submit (before the entries are taken).
-    submit_hook: Mutex<Option<Hook>>,
     /// Runs at the end of every `associate`, after its result was decided (the moment another
     /// thread's `associate` of the same handle is refused, and has not yet seen this one's end).
     associate_hook: Mutex<Option<Hook>>,
@@ -187,7 +183,6 @@ impl Sim {
                 ..State::default()
             }),
             hook: Mutex::new(None),
-            submit_hook: Mutex::new(None),
             associate_hook: Mutex::new(None),
             ring_hook: Mutex::new(None),
         }
@@ -313,11 +308,6 @@ impl Sim {
         self.s().fail_ring_create = fail;
     }
 
-    /// `hook` runs at the start of every ring submit.
-    pub(super) fn on_submit(&self, hook: Hook) {
-        *self.submit_hook.lock().unwrap() = Some(hook);
-    }
-
     /// Packets queued and not yet dequeued, plus held ones.
     pub(super) fn packets_waiting(&self) -> usize {
         let s = self.s();
@@ -441,12 +431,6 @@ impl Sim {
     /// Completions wait until [`release`](Self::release).
     pub(super) fn hold(&self, hold: bool) {
         self.s().hold = hold;
-    }
-
-    /// Moves the clock on.
-    pub(super) fn advance(&self, by: std::time::Duration) {
-        let mut s = self.s();
-        s.clock += u64::try_from(by.as_nanos()).unwrap();
     }
 
     pub(super) fn release(&self) {
@@ -751,10 +735,6 @@ impl Sys for Sim {
             unsafe { Self::complete_overlapped(&packet, STATUS_CANCELLED) };
             s.port.push_back(packet);
         }
-    }
-
-    fn now_ns(&self) -> u64 {
-        self.s().clock
     }
 
     fn post(&self, _port: Handle, overlapped: usize) -> io::Result<()> {
@@ -1660,10 +1640,6 @@ impl Sys for Sim {
     }
 
     fn ring_submit(&self, ring: Handle) -> io::Result<()> {
-        let hook = self.submit_hook.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
         let mut s = self.s();
         if s.fail_submits > 0 {
             s.fail_submits -= 1;

@@ -7,7 +7,7 @@ use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::testing::StepClock;
-use euhedral_io::UdpRecvMeta;
+use euhedral_io::{AsyncIoOptions, UdpRecvMeta};
 use quinn_proto::crypto::rustls::QuicClientConfig;
 use quinn_proto::{ClientConfig as QuinnClientConfig, EndpointConfig};
 use rustls::RootCertStore;
@@ -128,7 +128,7 @@ impl Rig {
             ..config
         };
 
-        let io = AsyncIo::open().expect("open AsyncIo");
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
         let clock = StepClock::new();
         let sink = Arc::new(QueueIngestSink::new());
         let barrier = StopBarrier::new(1, sink.clone());

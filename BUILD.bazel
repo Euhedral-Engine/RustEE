@@ -43,9 +43,13 @@ filegroup(
         "//euhedral-memory:sources",
         "//euhedral-net:sources",
         "clippy.toml",
+        "tests/layering.rs",
         "//euhedral-gpu:clippy.toml",
         "//euhedral-graph:clippy.toml",
         "//euhedral-io:clippy.toml",
     ],
     visibility = ["//visibility:public"],
 )
+
+# Named by a `#[path]` in another package.
+exports_files(["tests/layering.rs"], visibility = ["//euhedral-hashing:__pkg__"])

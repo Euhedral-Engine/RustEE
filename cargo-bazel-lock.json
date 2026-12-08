@@ -1,5 +1,5 @@
 {
-  "checksum": "041399da926bd91f8854ccf510fee14860d14f0fdbf57bef0b821040df09e13f",
+  "checksum": "072c97c9bf0291990ff084e2007f62f40c7af710450f11dc08017056fce6e7f1",
   "conditions": {
     "aarch64-pc-windows-gnullvm": [],
     "cfg(all(all(target_arch = \"aarch64\", target_endian = \"little\"), target_os = \"windows\"))": [],
@@ -914,8 +914,7 @@
       "common_attrs": {
         "crate_features": [
           "default",
-          "fake",
-          "io"
+          "fake"
         ],
         "deps_dev": {
           "common": [

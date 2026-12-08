@@ -48,14 +48,14 @@ impl<O: Send + 'static> IoFrame<O> for OutcomeFrame<O> {
 
 fn backends_with(send_piece: usize) -> Vec<Arc<AsyncIo>> {
     let mut out = Vec::new();
-    let default_io = AsyncIo::open_with_options(AsyncIoOptions {
+    let default_io = AsyncIo::unattached(AsyncIoOptions {
         send_piece,
         ..AsyncIoOptions::default()
     })
     .expect("open default AsyncIo");
     out.push(default_io);
 
-    let positional_io = AsyncIo::open_with_options(AsyncIoOptions {
+    let positional_io = AsyncIo::unattached(AsyncIoOptions {
         positional_io: true,
         send_piece,
         ..AsyncIoOptions::default()
@@ -829,8 +829,8 @@ fn udp_bind_send_recv_pktinfo_ecn_gso_and_refusals_over_loopback() {
 
 #[test]
 fn ktls_probe_attach_refusals_and_live_loopback_roundtrip_on_uring_and_positional() {
-    let io_uring = AsyncIo::open_with_options(AsyncIoOptions::default()).expect("open default");
-    let io_pos = AsyncIo::open_with_options(AsyncIoOptions {
+    let io_uring = AsyncIo::unattached(AsyncIoOptions::default()).expect("open default");
+    let io_pos = AsyncIo::unattached(AsyncIoOptions {
         positional_io: true,
         ..AsyncIoOptions::default()
     })

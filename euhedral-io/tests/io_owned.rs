@@ -514,7 +514,7 @@ fn a_direct_read_with_the_largest_piece_lands_every_byte() {
 
 #[test]
 fn backend_is_queryable_portably() {
-    let io = AsyncIo::open().unwrap();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
     let backend = io.backend();
     assert!(matches!(
         backend,
@@ -523,6 +523,7 @@ fn backend_is_queryable_portably() {
     assert_eq!(IoBackend::from_u8(backend.as_u8()), Some(backend));
     assert_eq!(u8::from(backend), backend.as_u8());
     assert!(!backend.to_string().is_empty());
+    io.complete_gracefully();
 }
 
 /// Opens a scratch file with `spec` through `io`, returning its scratch guard, path, and handle.
@@ -734,7 +735,7 @@ fn read_into_offset_overflow_refused_and_boundary_accepted() {
 
 fn write_from_multi_piece_preserves_offsets_with_small_write_piece_on(positional_io: bool) {
     let small_piece = 4096;
-    let io = AsyncIo::open_with_options(AsyncIoOptions {
+    let io = AsyncIo::unattached(AsyncIoOptions {
         positional_io,
         write_piece: small_piece,
         ..AsyncIoOptions::default()

@@ -8,19 +8,17 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_io::AsyncIo;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use euhedral_io::AsyncIoOptions;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 
-/// Opens an `AsyncIo` on the platform's default engine.
+/// Opens an unattached `AsyncIo` on the platform's default engine.
 pub fn open_default() -> Arc<AsyncIo> {
-    AsyncIo::open().unwrap()
+    AsyncIo::unattached(AsyncIoOptions::default()).unwrap()
 }
 
-/// Opens an `AsyncIo` on the positional engine (Linux and Android).
+/// Opens an unattached `AsyncIo` on the positional engine (Linux and Android).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn open_positional() -> Arc<AsyncIo> {
-    AsyncIo::open_with_options(AsyncIoOptions {
+    AsyncIo::unattached(AsyncIoOptions {
         positional_io: true,
         ..AsyncIoOptions::default()
     })

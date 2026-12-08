@@ -27,7 +27,7 @@ use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::error::{
     ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, RefuseReason,
     ServerErrorOrigin,
@@ -234,9 +234,8 @@ impl ServerRig {
 
     fn start_with_clock(config: HttpServerConfig, service: TestService, clock: Clock) -> Self {
         let lattice = start_lattice();
-        let io = AsyncIo::open().expect("open AsyncIo");
+        let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
         let subgraph_sink = Arc::new(QueueIngestSink::new());
-        lattice.add_upstream(io.clone()).unwrap();
         lattice.add_upstream(subgraph_sink.delegate()).unwrap();
         service.set_subgraph_sink(Arc::clone(&subgraph_sink));
         let handle = EuhedralHttpServer::serve(config, &lattice, &io, clock, service)
@@ -272,7 +271,7 @@ impl ServerRig {
             "AsyncIo must have zero pending operations after stopped fires"
         );
         drop(self.handle);
-        self.io.complete();
+        self.io.complete_gracefully();
         self.subgraph_sink.complete_gracefully();
         self.lattice.close();
     }
@@ -2807,7 +2806,7 @@ fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     );
     assert_eq!(io.pending(), 0);
     drop(tcp);
-    io.complete();
+    io.complete_gracefully();
     subgraph_sink.complete_gracefully();
     lattice.close();
 }
@@ -2889,8 +2888,7 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
     let quic_tls = make_quic_tls_server_config(ca, leaf, key);
 
     let lattice = start_lattice();
-    let io = AsyncIo::open().expect("open AsyncIo");
-    lattice.add_upstream(io.clone()).unwrap();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
 
     let cfg = HttpServerConfig {
         tcp_bind: Some(loopback_ephemeral()),
@@ -2910,7 +2908,7 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
     );
 
     drop(occupied_udp);
-    io.complete();
+    io.complete_gracefully();
     lattice.close();
 }
 
@@ -3653,8 +3651,7 @@ fn serve_with_listener_validates_config_serves_h1_h2_ipv6_and_rolls_back_on_erro
     );
 
     let lattice = start_lattice();
-    let io = AsyncIo::open().expect("open AsyncIo");
-    lattice.add_upstream(io.clone()).unwrap();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
 
     // 2. serve_with_listener refuses conflicting tcp_bind == Some(_) with InvalidInput.
     let prebound_conflict = TcpListener::bind(loopback_ephemeral()).expect("bind conflict");
@@ -3857,7 +3854,7 @@ fn serve_with_listener_validates_config_serves_h1_h2_ipv6_and_rolls_back_on_erro
         drop(handle_v6);
     }
 
-    io.complete();
+    io.complete_gracefully();
     lattice.close();
 }
 
@@ -3927,8 +3924,7 @@ fn h1_peer_eof_notifies_detached_preserves_half_closed_stream_and_fires_on_pipel
     };
 
     let lattice = start_lattice();
-    let io = AsyncIo::open().expect("open AsyncIo");
-    lattice.add_upstream(io.clone()).unwrap();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
     let handle = EuhedralHttpServer::serve(
         tcp_config(loopback_ephemeral()),
         &lattice,
@@ -4080,7 +4076,7 @@ fn h1_peer_eof_notifies_detached_preserves_half_closed_stream_and_fires_on_pipel
     recv_patience(&stopped_rx, "peer-eof server stop");
     assert_eq!(io.pending(), 0);
     drop(handle);
-    io.complete();
+    io.complete_gracefully();
     lattice.close();
 }
 
@@ -4122,8 +4118,7 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
     };
 
     let lattice = start_lattice();
-    let io = AsyncIo::open().expect("open AsyncIo");
-    lattice.add_upstream(io.clone()).unwrap();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
 
     const CAP: usize = 8 * 1024;
     #[cfg_attr(not(any(feature = "http2", feature = "http3")), allow(unused_mut))]
@@ -4440,6 +4435,6 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
     recv_patience(&stopped_rx, "backpressure server stop");
     assert_eq!(io.pending(), 0);
     drop(handle);
-    io.complete();
+    io.complete_gracefully();
     lattice.close();
 }

@@ -9,7 +9,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 
 **Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for this crate's implementation internals.
 
-It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`Timeline`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It is the top layer of the workspace (see the [workspace README](../README.md#crates)).
+It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`Timeline`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It sits at Layer 6 of the workspace alongside [`euhedral-io`](../euhedral-io) (see the [workspace README](../README.md#crates)).
 
 ## Modules
 

@@ -5,12 +5,15 @@ edition = "2024"
 description = "xxHash64-based hashing for Euhedral routing keys and vectors"
 readme = "README.md"
 license = "Apache-2.0"
-# The test checks the workspace's pin files, so it is not shipped with the crate.
-exclude = ["tests/toolchain_pin.rs"]
+# Workspace-level tests check the workspace's pin files and crate layering, so they are not shipped with the crate.
+exclude = ["tests/toolchain_pin.rs", "tests/layering.rs"]
 
 [dependencies]
 
-# Bazel-only settings, which Cargo ignores (docs/bazel/architecture.md): the toolchain pin test reads the files that pin the
-# Rust version. It lives here, in a crate with no dependencies, because the shared generator has no test for it.
+# Bazel-only settings, which Cargo ignores (docs/bazel/architecture.md): these workspace-level tests live here, in a
+# crate with no dependencies, because the virtual workspace root has no [package] target.
 [package.metadata.bazel.test.toolchain_pin]
 data = ["//:MODULE.bazel", "//:mise.toml", "//:rust-toolchain.toml"]
+
+[package.metadata.bazel.test.layering]
+workspace_sources = true

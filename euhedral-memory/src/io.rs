@@ -1,14 +1,18 @@
-//! Host-backed memory loans usable as `euhedral_io::IoMemory` (feature `io`).
+//! Host-accessible memory regions for direct DMA and asynchronous I/O.
 //!
-//! A [`SlotLease`] or [`Allocation`] is location-agnostic and may back device VRAM, which is not
+//! [`IoMemory`] defines the contract for caller-owned, host-accessible memory regions with a
+//! stable raw pointer and byte length that may be handed to a kernel or device engine and leaked
+//! (`mem::forget`) on an unrecoverable transport fault.
+//!
+//! A [`SlotLease`] or [`Allocation`] is location-agnostic and may back device memory that is not
 //! host-accessible. [`HostSlotLease`] and [`HostAllocation`] wrap a [`SlotLease`] or
 //! [`Allocation`] whose backing is verified by the caller to be host-accessible, initialized
 //! memory (such as pinned host memory from `cuda::PinnedHost` or `fake::FakePinnedHost`),
-//! validating the byte range at entry and implementing `euhedral_io::IoMemory` so
-//! `AsyncIo::read_into` can read directly into the loan without an intermediate copy.
+//! validating the byte range at entry and implementing [`IoMemory`] so direct reads and writes can
+//! target the loan without an intermediate copy.
 //!
-//! If an I/O engine leaks a wrapper (`mem::forget`) because a ring broke and it cannot tell
-//! whether the kernel is still writing the region, neither `SlotLease::drop` nor
+//! If an engine leaks a wrapper (`mem::forget`) because a ring or transport broke and it cannot
+//! tell whether the kernel is still accessing the region, neither `SlotLease::drop` nor
 //! `Allocation::free_now` runs, so the memory stays pinned and is never reused while in flight.
 
 use std::error::Error;
@@ -16,11 +20,64 @@ use std::fmt;
 use std::ptr::{with_exposed_provenance, with_exposed_provenance_mut};
 use std::slice;
 
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-use euhedral_io::IoMemory;
-
 use crate::arena::SlotLease;
 use crate::backend::Allocation;
+
+/// Caller-owned, host-accessible memory suitable for direct DMA or asynchronous I/O: a pinned host
+/// arena slot, a mapped region, or any initialized block a kernel or engine may read from or write
+/// into directly.
+///
+/// The engine takes ownership of the value until the operation finishes and returns it on
+/// completion, or leaks it if a transport fault prevents observing completion.
+///
+/// # Safety
+///
+/// A consumer hands the region to the kernel or DMA engine, which writes or reads it while the
+/// operation runs, at times the program cannot observe. So the implementor promises, for the whole
+/// time from the call of [`as_mut_ptr`](Self::as_mut_ptr) until the value is dropped or returned
+/// after the operation completes:
+///
+/// - the pointer addresses [`len`](Self::len) bytes that are allocated, **initialized**, valid for
+///   reads and writes, and not freed, remapped or reused;
+/// - **moving the value does not move the region, and does not assert unique ownership of it**
+///   (the pointer stays valid after the value moves into an operation): a value that owns its
+///   memory through a heap block or a mapping behind a raw pointer, such as `Vec<u8>`, qualifies;
+///   a value that holds the bytes inline does not, and neither does one whose move is a unique
+///   retag of the region, such as `Box<[u8]>` (under Stacked Borrows a move of a `Box` invalidates
+///   the raw pointers derived from it), unless the region is reached through a raw-pointer wrapper;
+/// - the region is exclusively owned while in flight: nothing else, in this process or another,
+///   reads or writes it (so a region of a shared arena must be one no other value refers to), and
+///   the value itself touches it only through the pointer;
+/// - `len` returns the same value on every call.
+///
+/// An engine calls `as_mut_ptr` and `len` once when submitting an operation, and drops or returns
+/// the value only after external writes and reads can no longer touch the region. When it cannot
+/// tell (for example, a broken kernel ring), it **leaks** the value (`mem::forget`) instead so the
+/// backing allocation is never freed or reused while in flight.
+pub unsafe trait IoMemory: Send + 'static {
+    /// The start of the region.
+    fn as_mut_ptr(&mut self) -> *mut u8;
+
+    /// The region's length in bytes.
+    fn len(&self) -> usize;
+
+    /// Whether the region has no bytes (an operation on an empty region is refused).
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+// SAFETY: a `Vec`'s elements live in one heap block that stays where it is when the `Vec` moves;
+// `len` initialized bytes are valid for reads and writes; the `Vec` owns the block exclusively.
+unsafe impl IoMemory for Vec<u8> {
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        Vec::as_mut_ptr(self)
+    }
+
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+}
 
 /// Why a host memory loan was refused for I/O.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +134,7 @@ fn validate_region(addr: u64, len: usize, capacity: u64) -> Result<(), IoLoanErr
     Ok(())
 }
 
-/// A [`SlotLease`] backed by host-accessible memory, usable as `euhedral_io::IoMemory`.
+/// A [`SlotLease`] backed by host-accessible memory, implementing [`IoMemory`].
 ///
 /// Wraps a leased slot from a host-backed [`SlotArena`](crate::SlotArena) together with the
 /// byte length of the I/O region starting at `lease.address()`. Dropping `HostSlotLease` drops
@@ -188,7 +245,6 @@ impl HostSlotLease {
 // - Moving `HostSlotLease` moves only the `Arc<SlotArena>`, slot index, and `len`; it neither
 //   moves the host memory region nor retags it.
 // - `len` is immutable after construction and `address()` is deterministic for the slot.
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
 unsafe impl IoMemory for HostSlotLease {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         HostSlotLease::as_mut_ptr(self)
@@ -199,7 +255,7 @@ unsafe impl IoMemory for HostSlotLease {
     }
 }
 
-/// An [`Allocation`] backed by host-accessible memory, usable as `euhedral_io::IoMemory`.
+/// An [`Allocation`] backed by host-accessible memory, implementing [`IoMemory`].
 ///
 /// Wraps a host-backed [`Allocation`] together with the byte length of the I/O region starting
 /// at `allocation.block.addr`. Unwrap with [`into_inner`](Self::into_inner) to free the
@@ -311,7 +367,6 @@ impl HostAllocation {
 // - Moving `HostAllocation` moves only `Block` (integers), `Claim`, and `len`; it neither moves
 //   the host memory region nor retags it.
 // - `len` and `allocation.block.addr` are immutable after construction.
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
 unsafe impl IoMemory for HostAllocation {
     fn as_mut_ptr(&mut self) -> *mut u8 {
         HostAllocation::as_mut_ptr(self)

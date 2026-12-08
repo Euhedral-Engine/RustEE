@@ -22,7 +22,7 @@ use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
-use euhedral_io::AsyncIo;
+use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::client::{
     AlpnPreference, CallOptions, ClientConfig, ClientResponseEvent, ClientResponseFrame,
     ClientResponseHandler, CredentialStripRule, EuhedralHttpClient, NetError, NoRetryPolicy,
@@ -630,8 +630,7 @@ impl<P: RetryPolicy> Rig<P> {
         clock: Clock,
     ) -> Self {
         let lattice = start_lattice();
-        let io = AsyncIo::open().expect("open AsyncIo");
-        lattice.add_upstream(io.clone()).unwrap();
+        let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
         let mut servers = Vec::with_capacity(server_cfgs.len());
         for (cfg, svc) in server_cfgs {
             let h = EuhedralHttpServer::serve(cfg, &lattice, &io, clock.clone(), svc)
@@ -666,7 +665,7 @@ impl<P: RetryPolicy> Rig<P> {
         );
         drop(self.client);
         drop(self.servers);
-        self.io.complete();
+        self.io.complete_gracefully();
         self.lattice.close();
     }
 }
@@ -1834,7 +1833,7 @@ fn stopped_client_refuses_calls_returning_caller_inputs_untouched() {
 
     assert_eq!(rig.io.pending(), 0);
     drop(rig.client);
-    rig.io.complete();
+    rig.io.complete_gracefully();
     rig.lattice.close();
 }
 
@@ -2160,7 +2159,7 @@ fn client_stop_then_drop_with_in_flight_call_delivers_error_and_stop_waiter() {
         recv_patience(&srv_rx, "server stopped");
     }
     assert_eq!(rig.io.pending(), 0);
-    rig.io.complete();
+    rig.io.complete_gracefully();
     rig.lattice.close();
 }
 
@@ -2185,6 +2184,6 @@ fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
 
     assert_eq!(rig.io.pending(), 0);
     drop(rig.client);
-    rig.io.complete();
+    rig.io.complete_gracefully();
     rig.lattice.close();
 }

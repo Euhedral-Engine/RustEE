@@ -1,7 +1,7 @@
 //! The dynamic loader behind the CUDA backend: open a library by name, look up a symbol, find the file a loaded
 //! address came from. `dlopen`, `dlsym` and `dladdr` on Unix; `LoadLibraryExW`, `GetProcAddress` and
-//! `GetModuleHandleExW` with `GetModuleFileNameW` on Windows. The driver ([`Driver`](super::Driver)) and the
-//! run-time compiler of `euhedral-gpu` use this one type, so the two platforms differ only here.
+//! `GetModuleHandleExW` with `GetModuleFileNameW` on Windows. The driver ([`Driver`](super::Driver)) and any
+//! runtime-loaded companion libraries use this one type, so the two platforms differ only here.
 
 use std::ffi::{CStr, c_void};
 use std::path::PathBuf;

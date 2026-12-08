@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::LatticeSource;
-use euhedral_io::{AsyncIo, Cancelled, IoBackend, IoBuf, IoThen, OpId, OpOptions};
+use euhedral_io::{AsyncIo, AsyncIoOptions, Cancelled, IoBackend, IoBuf, IoThen, OpId, OpOptions};
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,7 +72,7 @@ fn polling_multiple_rings_allocates_nothing() {
         "the counting allocator is live"
     );
 
-    let io = AsyncIo::open().expect("open AsyncIo");
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     if io.backend() != IoBackend::IoUring {
         return;
     }
@@ -199,6 +199,7 @@ fn polling_multiple_rings_allocates_nothing() {
             );
         }
         assert_eq!(io.pending(), 0);
+        io.complete_gracefully();
 
         drop(unpark);
         for handle in handles {

@@ -19,9 +19,13 @@
 //! one slot per handle value ever seen: the OS reuses the values of closed handles.
 
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
+
+use euhedral_graph::Gate;
 
 use super::sys::Handle;
+use crate::transport::{StepCompletion, StepOutcome, StepResultCell};
 
 const EMPTY: usize = 0;
 const STATE_BITS: u32 = 2;
@@ -76,11 +80,47 @@ pub(super) struct HandleStates {
     levels: [AtomicPtr<Level>; LEVELS],
 }
 
+struct JoinWaiter {
+    next: *mut JoinWaiter,
+    slot: Arc<StepResultCell>,
+    gate: Gate,
+}
+
 struct Slot {
     /// `EMPTY` until claimed once for a handle value (`handle + 1`), then immutable.
     owner: AtomicUsize,
     /// Upper 62 bits: monotonic claim generation; low 2 bits: [`RouteState`] (`0` = none).
     state: AtomicU64,
+    /// Lock-free Treiber stack of `HandleJoinWait` gates parked while `state == Joining`.
+    waiters: AtomicPtr<JoinWaiter>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut head = *self.waiters.get_mut();
+        while !head.is_null() {
+            // SAFETY: exclusive `&mut self` in drop; every node came from `Box::into_raw`.
+            let node = unsafe { Box::from_raw(head) };
+            head = node.next;
+        }
+    }
+}
+
+fn wake_waiters(slot: &Slot) {
+    // Take-all swap gives the sole winner exclusive ownership of the entire chain (no single-pop,
+    // no ABA).
+    let mut head = slot.waiters.swap(ptr::null_mut(), Ordering::AcqRel);
+    while !head.is_null() {
+        // SAFETY: every node was allocated via `Box::into_raw` in `park_join_waiter`, and
+        // `swap(null)` transferred exclusive ownership of the list to this thread.
+        let node = unsafe { Box::from_raw(head) };
+        head = node.next;
+        node.slot.write(StepCompletion {
+            buf: None,
+            result: Ok(StepOutcome::Unit),
+        });
+        node.gate.release();
+    }
 }
 
 struct Level {
@@ -120,6 +160,7 @@ impl HandleStates {
                 .map(|_| Slot {
                     owner: AtomicUsize::new(EMPTY),
                     state: AtomicU64::new(0),
+                    waiters: AtomicPtr::new(ptr::null_mut()),
                 })
                 .collect(),
         }));
@@ -214,7 +255,7 @@ impl HandleStates {
     }
 
     /// Moves the claim identified by `token` from `from` to `to`; `false` if the slot no longer
-    /// holds that exact `(token, from)` claim.
+    /// holds that exact `(token, from)` claim. Wakes any waiters parked while `from == Joining`.
     pub(super) fn advance(
         &self,
         handle: Handle,
@@ -226,33 +267,47 @@ impl HandleStates {
         let Some(slot) = self.slot(handle, false) else {
             return false;
         };
-        slot.state
+        let ok = slot
+            .state
             .compare_exchange(
                 token.0 | from as u64,
                 token.0 | to as u64,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        if ok && from == RouteState::Joining {
+            fence(Ordering::SeqCst);
+            wake_waiters(slot);
+        }
+        ok
     }
 
     /// Clears the claim identified by `token` if it is still in `from`; `false` otherwise.
+    /// Wakes any waiters parked while `from == Joining`.
     pub(super) fn clear_token(&self, handle: Handle, token: ClaimToken, from: RouteState) -> bool {
         debug_assert_eq!(token.0 & STATE_MASK, 0);
         let Some(slot) = self.slot(handle, false) else {
             return false;
         };
-        slot.state
+        let ok = slot
+            .state
             .compare_exchange(
                 token.0 | from as u64,
                 token.0,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        if ok && from == RouteState::Joining {
+            fence(Ordering::SeqCst);
+            wake_waiters(slot);
+        }
+        ok
     }
 
     /// Takes the state off the handle if it is in `from`; `false` if it was not.
+    /// Wakes any waiters parked while `from == Joining`.
     pub(super) fn clear_if(&self, handle: Handle, from: RouteState) -> bool {
         let Some(slot) = self.slot(handle, false) else {
             return false;
@@ -268,9 +323,65 @@ impl HandleStates {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    if from == RouteState::Joining {
+                        fence(Ordering::SeqCst);
+                        wake_waiters(slot);
+                    }
+                    return true;
+                }
                 Err(now) => word = now,
             }
+        }
+    }
+
+    /// Parks `(result_slot, gate)` while `handle` is in [`RouteState::Joining`], waking it as soon
+    /// as the join settles. Releases immediately without allocation if `handle` is not `Joining`.
+    pub(super) fn park_join_waiter(
+        &self,
+        handle: Handle,
+        result_slot: Arc<StepResultCell>,
+        gate: Gate,
+    ) {
+        let Some(slot) = self.slot(handle, false) else {
+            result_slot.write(StepCompletion {
+                buf: None,
+                result: Ok(StepOutcome::Unit),
+            });
+            gate.release();
+            return;
+        };
+        let word = slot.state.load(Ordering::Acquire);
+        if RouteState::from_bits(word & STATE_MASK) != Some(RouteState::Joining) {
+            result_slot.write(StepCompletion {
+                buf: None,
+                result: Ok(StepOutcome::Unit),
+            });
+            gate.release();
+            return;
+        }
+        let node = Box::into_raw(Box::new(JoinWaiter {
+            next: ptr::null_mut(),
+            slot: result_slot,
+            gate,
+        }));
+        let mut head = slot.waiters.load(Ordering::Acquire);
+        loop {
+            // SAFETY: `node` is exclusively owned until CAS publishes it to `slot.waiters`.
+            unsafe { (*node).next = head };
+            match slot.waiters.compare_exchange_weak(
+                head,
+                node,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(now) => head = now,
+            }
+        }
+        fence(Ordering::SeqCst);
+        if slot.state.load(Ordering::SeqCst) != word {
+            wake_waiters(slot);
         }
     }
 

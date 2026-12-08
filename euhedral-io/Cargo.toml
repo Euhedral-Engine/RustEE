@@ -20,9 +20,12 @@ euhedral-core = { path = "../euhedral-core" }
 euhedral-data-structures = { path = "../euhedral-data-structures" }
 # `Clock` and graph scheduling primitives.
 euhedral-graph = { path = "../euhedral-graph", default-features = false }
+# `IoMemory`: caller-owned host memory contract for `read_into`, `write_from`, and vectored sends.
+euhedral-memory = { path = "../euhedral-memory", default-features = false }
 
 [dev-dependencies]
 euhedral-graph = { path = "../euhedral-graph", default-features = false, features = ["testing"] }
+euhedral-memory = { path = "../euhedral-memory", default-features = false, features = ["fake"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = "0.2.174"
