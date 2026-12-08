@@ -647,12 +647,15 @@ impl<T: Drive> Frame for Key<T> {
         let Some(owner) = self.owner.upgrade() else {
             return Ok(());
         };
+        if owner.station().is_finishing() {
+            return Ok(());
+        }
         // The key is one, and it is away while this runs: the entry cannot find the cell taken.
         let mut visit = owner.station().begin_visit();
-        while let Some(event) = owner.station().next_event(&mut visit) {
-            if owner.station().is_finishing() {
+        while !owner.station().is_finishing() {
+            let Some(event) = owner.station().next_event(&mut visit) else {
                 break;
-            }
+            };
             owner.run(event);
         }
         Ok(())
