@@ -59,8 +59,8 @@ pub use parse::{Limits, PendingHead, Progress, RequestParser, ResponseParser, St
 pub use piece::{BufferPool, Piece, PieceChain};
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub use server::{
-    ConnectionSharding, EuhedralHttpServer, HttpServerConfig, HttpServerConfigError,
-    HttpServerCounters, HttpServerHandle, ServerConfig, ServerCounters, ServerHandle, StopPolicy,
+    EuhedralHttpServer, HttpServerConfig, HttpServerConfigError, HttpServerCounters,
+    HttpServerHandle, ServerConfig, ServerCounters, ServerHandle, StopPolicy,
 };
 #[cfg(feature = "tls")]
 pub use tls::{

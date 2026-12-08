@@ -5,7 +5,6 @@ use std::sync::atomic::AtomicU32;
 
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::testing::StepClock;
 use euhedral_io::{AsyncIoOptions, UdpRecvMeta};
 use quinn_proto::crypto::rustls::QuicClientConfig;
@@ -22,7 +21,6 @@ use crate::tls::{
     AlpnProtocol, ServerCertSource, TlsOffloadMode, TlsProtocolVersion, TlsServerOptions, provider,
 };
 
-use super::super::QueueFrameSink;
 use super::super::test_support::FailReposter;
 use super::*;
 
@@ -52,7 +50,7 @@ impl Svc {
 }
 
 impl HttpService for Svc {
-    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
         let seen = self.classified.fetch_add(1, Ordering::Relaxed) as usize;
         if let Some(repost) = self.repost.get()
             && let Some(next) = repost.datagrams.get(seen + 1)
@@ -60,9 +58,10 @@ impl HttpService for Svc {
             let source = repost.source.upgrade().expect("source");
             source.post_control(datagram(repost.peer, next));
         }
+        let ordered = !head.target.as_slice().starts_with(b"/unordered");
         RouteDecision::Handle {
             method: CommunicationMethod::SingleResponse,
-            ordered: true,
+            ordered,
             max_body_bytes: None,
         }
     }
@@ -130,8 +129,7 @@ impl Rig {
 
         let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
         let clock = StepClock::new();
-        let sink = Arc::new(QueueIngestSink::new());
-        let barrier = StopBarrier::new(1, sink.clone());
+        let barrier = StopBarrier::new(1);
         let service = Svc::new();
         let (source, server_addr) = QuicEndpointSource::bind_and_start(
             "127.0.0.1:0".parse().expect("loopback"),
@@ -139,7 +137,6 @@ impl Rig {
             service.clone(),
             &io,
             Clock::stepped(Arc::clone(&clock)),
-            Arc::new(QueueFrameSink(sink)),
             Arc::new(HttpServerCounters::new()),
             barrier,
         )
@@ -215,14 +212,17 @@ impl Rig {
         }
     }
 
-    /// One visit of the source: the key it pushes runs once, and the frames the visit produced are kept.
+    /// One visit of the source: drains any previously ready frames into `held`, runs the key
+    /// once, and keeps the new frames produced into `ready`.
     fn visit(&mut self) {
-        self.source.request(1);
-        let key = self.frames.poll().expect("the visit pushed no key");
-        DefaultExecutor::new().run(key);
+        self.source.request(16);
+        let mut queued = Vec::new();
         while let Some(frame) = self.frames.poll() {
-            self.held.push(frame);
+            queued.push(frame);
         }
+        let key = queued.pop().expect("the visit pushed no key");
+        self.held.extend(queued);
+        DefaultExecutor::new().run(key);
     }
 
     fn post_outbox(&mut self) -> usize {
@@ -313,6 +313,7 @@ impl Rig {
         let mut state = self.source.state.enter();
         let at = state.now() + Duration::from_secs(10);
         state.drain_limit = Some(state.timeouts.arm(at, QuicTimer::DrainLimit).generation);
+        self.source.timer_armed.store(true, Ordering::Release);
     }
 }
 
@@ -414,4 +415,53 @@ fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
         1,
         "the visit took frame control events posted after it began"
     );
+}
+
+#[test]
+fn quic_pull_hands_out_unordered_frames_stops_on_ordered_and_request_drains_both() {
+    let mut rig = Rig::connect(HttpServerConfig::default());
+    let req_unordered_1 = rig.request("/unordered/1");
+    let req_ordered = rig.request("/ordered/2");
+    let req_unordered_2 = rig.request("/unordered/3");
+
+    rig.source
+        .post_control(datagram(rig.peer(), &req_unordered_1));
+    rig.source.post_control(datagram(rig.peer(), &req_ordered));
+    rig.source
+        .post_control(datagram(rig.peer(), &req_unordered_2));
+
+    // Run one key visit: pump() must NOT push frames directly to downstream!
+    rig.visit();
+    assert!(
+        rig.frames.poll().is_none(),
+        "KeyFrame::execute() must not push ready frames directly to downstream"
+    );
+
+    // pull() directly drains the first unordered frame and stops at the ordered frame, keeping it
+    // peeked (leaving the third unordered frame behind it).
+    let mut pulled = Vec::new();
+    let count = rig
+        .source
+        .pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(count, 1);
+    assert_eq!(pulled.len(), 1);
+    assert!(!pulled[0].header().is_ordered());
+
+    // A second pull() with the same stop predicate returns 0 because the peeked head is ordered.
+    let again = rig
+        .source
+        .pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(again, 0);
+
+    // request() drains BOTH the peeked ordered frame and the trailing unordered frame via
+    // fast_receiver() in FIFO order.
+    rig.source.request(2);
+    let f2 = rig.frames.poll().expect("ordered frame drained by request");
+    let f3 = rig
+        .frames
+        .poll()
+        .expect("trailing unordered frame drained by request");
+    assert!(f2.header().is_ordered());
+    assert!(!f3.header().is_ordered());
+    assert!(rig.frames.poll().is_none());
 }

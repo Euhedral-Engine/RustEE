@@ -1,11 +1,11 @@
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 
+use euhedral_core::frames::BenchmarkFrame;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::testing::StepClock;
-use euhedral_io::AsyncIoOptions;
+use euhedral_io::{AsyncIoOptions, IoBuf, VectoredBuf};
 
 use crate::frame::{
     CommunicationMethod, DetachedResponder, RouteDecision, ServerInbound, ServerResponder,
@@ -13,7 +13,7 @@ use crate::frame::{
 use crate::message::RequestHead;
 use crate::station::timeout_tests::Capture;
 
-use super::super::QueueFrameSink;
+use super::super::HttpServerConfigError;
 use super::super::test_support::FailReposter;
 use super::*;
 
@@ -41,11 +41,9 @@ impl HttpService for NoService {
 }
 
 struct Rig<S: HttpService = NoService> {
-    source: Arc<ConnGroupSource<S>>,
+    source: Arc<TcpConnSource<S>>,
     barrier: Arc<StopBarrier>,
     frames: Consumer<FrameBox, Single>,
-    notify_sink: Arc<QueueIngestSink>,
-    notify_frames: Consumer<FrameBox, Single>,
     clock: Arc<StepClock>,
 }
 
@@ -66,25 +64,21 @@ impl<S: HttpService> Rig<S> {
 
     fn with_config(service: S, io: Weak<AsyncIo>, config: HttpServerConfig) -> Self {
         let clock = StepClock::new();
-        let sink = Arc::new(QueueIngestSink::new());
-        let notify_queue = MpscQueue::<FrameBox>::with_pool(16, 2);
-        let notify_frames = notify_queue.consumer();
-        sink.delegate().add_downstream(Arc::new(Capture {
-            producer: notify_queue.producer(),
-        }));
-        let barrier = StopBarrier::new(1, sink.clone());
-        let source = ConnGroupSource::new(
-            0,
-            false,
+        let barrier = StopBarrier::new(1);
+        #[cfg(feature = "tls")]
+        let current_tls = config.tls.clone();
+        let source = TcpConnSource::new(
+            1,
             Arc::new(config),
+            #[cfg(feature = "tls")]
+            current_tls,
             service,
             io,
             Clock::stepped(Arc::clone(&clock)),
-            Arc::new(QueueFrameSink(sink.clone())),
             Arc::new(HttpServerCounters::new()),
             Arc::clone(&barrier),
         );
-        let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+        let queue = MpscQueue::<FrameBox>::with_pool(32, 2);
         let frames = queue.consumer();
         source.clone().add_downstream(Arc::new(Capture {
             producer: queue.producer(),
@@ -93,20 +87,19 @@ impl<S: HttpService> Rig<S> {
             source,
             barrier,
             frames,
-            notify_sink: sink,
-            notify_frames,
             clock,
         }
     }
 
-    fn poll_notify_frame(&mut self) -> Option<FrameBox> {
-        self.notify_sink.delegate().request(16);
-        self.notify_frames.poll()
+    fn pull_ready_frame(&mut self) -> Option<FrameBox> {
+        let mut out = None;
+        self.source.pull(&mut |f| out = Some(f), &mut |_| false, 1);
+        out
     }
 }
 
 #[test]
-fn an_idle_shard_is_visited_without_taking_its_key_or_entering_its_state() {
+fn an_idle_conn_is_visited_without_taking_its_key_or_entering_its_state() {
     let mut rig = Rig::new();
     let inside = rig.source.state.enter();
 
@@ -121,12 +114,12 @@ fn an_idle_shard_is_visited_without_taking_its_key_or_entering_its_state() {
 }
 
 #[test]
-fn an_idle_shard_runs_a_due_drain_limit_once_a_stop_has_started() {
+fn an_idle_conn_runs_a_due_drain_limit_once_a_stop_has_started() {
     let mut rig = Rig::new();
     {
         let mut state = rig.source.state.enter();
         let at = state.clock.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit).generation);
+        state.drain_limit = Some(state.timeouts.arm(at, ConnTimer::DrainLimit).generation);
     }
     assert!(rig.barrier.begin_stop());
     rig.clock.advance_by(Duration::from_secs(10));
@@ -142,10 +135,10 @@ fn an_idle_shard_runs_a_due_drain_limit_once_a_stop_has_started() {
 }
 
 #[test]
-fn a_control_message_wakes_an_idle_shard_before_any_stop_starts() {
+fn a_control_message_wakes_an_idle_conn_before_any_stop_starts() {
     let mut rig = Rig::new();
     rig.source
-        .post_control(ShardControl::DrainOrStop(StopPolicy::immediate()));
+        .post_control(ConnControl::DrainOrStop(StopPolicy::immediate()));
 
     rig.source.request(1);
 
@@ -167,71 +160,61 @@ fn a_keep_alive_connection_still_sending_when_a_stop_arrives_closes_once_sent() 
 
     assert!(rig.barrier.begin_stop());
     let mut state = rig.source.state.enter();
-    let slot = rig
-        .source
-        .on_accept_socket(&mut state, accepted.into())
-        .expect("accept the socket into the shard");
+    assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
     // A keep-alive response has completed and its bytes are still waiting to be sent.
     state
-        .conns
-        .get_mut(slot)
+        .conn
+        .as_mut()
         .expect("connection")
         .tx_plain
         .push(Piece::from_static(
             b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
         ));
 
-    let mut touched = Vec::new();
     rig.source
-        .on_drain_or_stop(&mut state, StopPolicy::default(), &mut touched);
+        .on_drain_or_stop(&mut state, StopPolicy::default());
 
     // The send finishes, and the next visit has to close the connection.
-    state.conns.get_mut(slot).expect("connection").tx_plain = PieceChain::empty();
-    rig.source.drive_conn(&mut state, slot);
+    state.conn.as_mut().expect("connection").tx_plain = PieceChain::empty();
+    rig.source.drive_conn(&mut state);
 
     assert!(
-        state.conns.get(slot).is_none(),
+        state.conn.is_none(),
         "a connection that finished sending after the stop outlived it"
     );
     drop(client);
 }
 
-/// A service whose every classified request posts a request on the next connection to the shard, as a stream of
-/// clients that never stops would.
+/// A service whose every classified request posts another request onto the connection, as a stream
+/// of pipelined traffic that never stops would.
 #[derive(Clone)]
 struct Reposter {
-    shard: Arc<OnceLock<Weak<ConnGroupSource<Reposter>>>>,
+    conn: Arc<OnceLock<Weak<TcpConnSource<Reposter>>>>,
     classified: Arc<AtomicU32>,
-    conns: Arc<OnceLock<Vec<(usize, u32)>>>,
 }
 
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 
-fn post_request<S: HttpService>(shard: &ConnGroupSource<S>, (conn_slot, conn_gen): (usize, u32)) {
-    shard.post_control(ShardControl::RecvDone {
-        conn_slot,
-        conn_gen,
-        done: IoDone {
-            buf: IoBuf {
-                bytes: REQUEST.to_vec(),
-                filled: REQUEST.len(),
-            },
-            result: Ok(REQUEST.len()),
+fn post_request<S: HttpService>(conn: &TcpConnSource<S>) {
+    conn.post_control(ConnControl::RecvDone(IoDone {
+        buf: IoBuf {
+            bytes: REQUEST.to_vec(),
+            filled: REQUEST.len(),
         },
-    });
+        result: Ok(REQUEST.len()),
+    }));
 }
 
 impl HttpService for Reposter {
     fn classify(&self, _head: &RequestHead) -> RouteDecision {
-        let seen = self.classified.fetch_add(1, Ordering::Relaxed) as usize;
-        let conns = self.conns.get().expect("conns");
-        if let Some(&next) = conns.get(seen + 1) {
-            let shard = self.shard.get().and_then(Weak::upgrade).expect("shard");
-            post_request(&shard, next);
+        let seen = self.classified.fetch_add(1, Ordering::Relaxed);
+        if seen < 2 {
+            let conn = self.conn.get().and_then(Weak::upgrade).expect("conn");
+            post_request(&conn);
         }
         RouteDecision::Handle {
             method: CommunicationMethod::SingleResponse,
-            ordered: true,
+            ordered: false,
             max_body_bytes: None,
         }
     }
@@ -251,36 +234,24 @@ impl HttpService for Reposter {
 fn a_stream_of_control_posts_does_not_hold_a_due_drain_limit_back() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let service = Reposter {
-        shard: Arc::new(OnceLock::new()),
+        conn: Arc::new(OnceLock::new()),
         classified: Arc::new(AtomicU32::new(0)),
-        conns: Arc::new(OnceLock::new()),
     };
     let mut rig = Rig::with_service(service.clone(), Arc::downgrade(&io));
     service
-        .shard
+        .conn
         .set(Arc::downgrade(&rig.source))
-        .expect("set shard once");
+        .expect("set conn once");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let mut clients = Vec::new();
-    let mut conns = Vec::new();
-    for _ in 0..3 {
-        clients
-            .push(std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect"));
-        let (accepted, _) = listener.accept().expect("accept");
-        let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted.into())
-            .expect("accept the socket into the shard");
-        conns.push((slot, state.conns.get(slot).expect("connection").conn_gen));
-    }
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
     {
         let mut state = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
         let at = state.clock.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit).generation);
+        state.drain_limit = Some(state.timeouts.arm(at, ConnTimer::DrainLimit).generation);
     }
-    post_request(&rig.source, conns[0]);
-    service.conns.set(conns).expect("set conns once");
+    post_request(&rig.source);
     assert!(rig.barrier.begin_stop());
     rig.clock.advance_by(Duration::from_secs(10));
 
@@ -314,37 +285,35 @@ fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
         .map_err(drop)
         .expect("set frame control once");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let mut clients = Vec::new();
-    let mut slots = Vec::new();
-    for _ in 0..3 {
-        clients
-            .push(std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect"));
-        let (accepted, _) = listener.accept().expect("accept");
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
         let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted.into())
-            .expect("accept the socket into the shard");
-        slots.push((slot, state.conns.get(slot).expect("connection").conn_gen));
+        assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
     }
-    // One visit classifies a request on each connection, which opens a stream on it.
-    for &slot in &slots {
-        post_request(&rig.source, slot);
+    // Pipeline three unary requests in one visit so three streams open on the connection.
+    for _ in 0..3 {
+        post_request(&rig.source);
     }
     rig.source.request(1);
     let key = rig.frames.poll().expect("the posted requests were ignored");
     DefaultExecutor::new().run(key);
     let tokens: Vec<StreamToken> = {
         let state = rig.source.state.enter();
-        slots
-            .iter()
-            .map(|&(slot, _)| {
-                let conn = state.conns.get(slot).expect("connection");
-                let gen_id = *conn.streams.keys().next().expect("a stream per connection");
-                StreamToken::new(u32::try_from(slot).expect("slot"), gen_id)
-            })
+        state
+            .conn
+            .as_ref()
+            .expect("connection")
+            .streams
+            .values()
+            .map(|s| s.token)
             .collect()
     };
+    assert_eq!(
+        tokens.len(),
+        3,
+        "three pipelined requests must open streams"
+    );
     reposter
         .tokens
         .set(tokens.clone())
@@ -352,7 +321,7 @@ fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
     {
         let mut state = rig.source.state.enter();
         let at = state.clock.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, ShardTimer::DrainLimit).generation);
+        state.drain_limit = Some(state.timeouts.arm(at, ConnTimer::DrainLimit).generation);
     }
     let first = ControlEvent::FailFromFrame {
         token: tokens[0],
@@ -365,8 +334,8 @@ fn a_visit_takes_only_the_frame_control_events_queued_when_it_began() {
     assert!(rig.barrier.begin_stop());
     rig.clock.advance_by(Duration::from_secs(10));
 
-    rig.source.request(1);
-    // The request frames of the first visit are still queued ahead of the key.
+    // Request enough demand to drain the three ready request frames AND push the key.
+    rig.source.request(16);
     let mut queued = Vec::new();
     while let Some(frame) = rig.frames.poll() {
         queued.push(frame);
@@ -421,22 +390,14 @@ impl HttpService for DetachingReadLimitService {
     }
 }
 
-fn post_bytes<S: HttpService>(
-    shard: &ConnGroupSource<S>,
-    (conn_slot, conn_gen): (usize, u32),
-    bytes: &[u8],
-) {
-    shard.post_control(ShardControl::RecvDone {
-        conn_slot,
-        conn_gen,
-        done: IoDone {
-            buf: IoBuf {
-                bytes: bytes.to_vec(),
-                filled: bytes.len(),
-            },
-            result: Ok(bytes.len()),
+fn post_bytes<S: HttpService>(conn: &TcpConnSource<S>, bytes: &[u8]) {
+    conn.post_control(ConnControl::RecvDone(IoDone {
+        buf: IoBuf {
+            bytes: bytes.to_vec(),
+            filled: bytes.len(),
         },
-    });
+        result: Ok(bytes.len()),
+    }));
 }
 
 fn run_visit_and_ready_frames<S: HttpService>(rig: &mut Rig<S>) {
@@ -447,7 +408,7 @@ fn run_visit_and_ready_frames<S: HttpService>(rig: &mut Rig<S>) {
     }
 }
 
-fn reap_io_into_shard<S: HttpService>(io: &AsyncIo, rig: &mut Rig<S>) -> usize {
+fn reap_io_into_conn<S: HttpService>(io: &AsyncIo, rig: &mut Rig<S>) -> usize {
     let reaped = io.reap();
     let mut frames = Vec::new();
     io.pull(&mut |f| frames.push(f), &mut |_| false, 64);
@@ -467,13 +428,13 @@ fn reap_io_until<S: HttpService>(
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pred(rig) {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        reap_io_into_shard(io, rig);
+        reap_io_into_conn(io, rig);
     }
 }
 
-fn conn_rx_limit<S: HttpService>(rig: &Rig<S>, slot: usize) -> Option<Duration> {
+fn conn_rx_limit<S: HttpService>(rig: &Rig<S>) -> Option<Duration> {
     let state = rig.source.state.enter();
-    let conn = state.conns.get(slot).expect("active connection");
+    let conn = state.conn.as_ref().expect("active connection");
     conn.rx_read_limit(
         state.config.idle_limit,
         state.config.header_read_limit,
@@ -508,34 +469,30 @@ fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let _client1 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 1");
     let (accepted1, _) = listener.accept().expect("accept 1");
-    let c1 = {
+    {
         let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted1.into())
-            .expect("accept 1");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(rig.source.on_accept_socket(&mut state, accepted1.into()));
+    }
 
     // 1. Newly accepted idle HTTP/1.1 connection uses idle_limit.
-    assert_eq!(conn_rx_limit(&rig, c1.0), Some(idle_limit));
+    assert_eq!(conn_rx_limit(&rig), Some(idle_limit));
 
     // 2. Partial request headers use header_read_limit.
-    post_bytes(&rig.source, c1, b"POST /slow HTTP/1.1\r\n");
+    post_bytes(&rig.source, b"POST /slow HTTP/1.1\r\n");
     run_visit_and_ready_frames(&mut rig);
-    assert_eq!(conn_rx_limit(&rig, c1.0), Some(header_limit));
+    assert_eq!(conn_rx_limit(&rig), Some(header_limit));
 
     // 3. Complete headers + partial body (!request_ended) uses body_read_limit.
-    post_bytes(&rig.source, c1, b"Host: x\r\nContent-Length: 5\r\n\r\nhe");
+    post_bytes(&rig.source, b"Host: x\r\nContent-Length: 5\r\n\r\nhe");
     run_visit_and_ready_frames(&mut rig);
-    assert_eq!(conn_rx_limit(&rig, c1.0), Some(body_limit));
+    assert_eq!(conn_rx_limit(&rig), Some(body_limit));
 
     // 4. Remaining body bytes arrive -> request_ended == true while DetachedResponder holds reply:
     //    rx_read_limit MUST disarm to None so slow computation is never aborted by body_read_limit.
-    post_bytes(&rig.source, c1, b"llo");
+    post_bytes(&rig.source, b"llo");
     run_visit_and_ready_frames(&mut rig);
     assert_eq!(
-        conn_rx_limit(&rig, c1.0),
+        conn_rx_limit(&rig),
         None,
         "body_read_limit must disarm once HTTP/1.1 request_ended is true"
     );
@@ -554,7 +511,7 @@ fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
     .expect("delayed respond succeeds");
     run_visit_and_ready_frames(&mut rig);
     assert_eq!(
-        conn_rx_limit(&rig, c1.0),
+        conn_rx_limit(&rig),
         Some(idle_limit),
         "idle_limit resumes once HTTP/1.1 response completes"
     );
@@ -578,17 +535,16 @@ fn h1_body_read_limit_disarms_after_request_ended_and_aborts_stalled_body() {
     );
     let _client2 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 2");
     let (accepted2, _) = listener.accept().expect("accept 2");
-    let c2 = {
+    {
         let mut state = rig_zero.source.state.enter();
-        let slot = rig_zero
-            .source
-            .on_accept_socket(&mut state, accepted2.into())
-            .expect("accept 2");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(
+            rig_zero
+                .source
+                .on_accept_socket(&mut state, accepted2.into())
+        );
+    }
     post_bytes(
         &rig_zero.source,
-        c2,
         b"POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
     );
     run_visit_and_ready_frames(&mut rig_zero);
@@ -634,17 +590,12 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let _client1 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 1");
     let (accepted1, _) = listener.accept().expect("accept 1");
-    let c1 = {
+    {
         let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted1.into())
-            .expect("accept 1");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(rig.source.on_accept_socket(&mut state, accepted1.into()));
+    }
 
-    // DetectingH2c uses header_read_limit until preface arrives.
-    assert_eq!(conn_rx_limit(&rig, c1.0), Some(header_limit));
+    assert_eq!(conn_rx_limit(&rig), Some(header_limit));
 
     let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
     let drain_h2 = |h2: &mut H2Conn| -> Vec<u8> {
@@ -660,14 +611,11 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
             .collect()
     };
 
-    // Send H2 client preface + SETTINGS -> idle H2 connection uses idle_limit.
     let preface = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c1, &preface);
+    post_bytes(&rig.source, &preface);
     run_visit_and_ready_frames(&mut rig);
-    assert_eq!(conn_rx_limit(&rig, c1.0), Some(idle_limit));
+    assert_eq!(conn_rx_limit(&rig), Some(idle_limit));
 
-    // Stream 1 finishes request immediately (end_stream = true), while Stream 3 stays mid-body
-    // (end_stream = false): because Stream 3 has !request_ended, rx_read_limit is body_limit.
     let req_done = RequestHead::new(Method::Get, Piece::from_static(b"/slow"))
         .with_scheme(Scheme::Http)
         .with_authority(Authority::parse_static("localhost").unwrap());
@@ -678,24 +626,22 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
     let s3 = h2_client.open_request(&req_open, false).unwrap();
     assert_eq!((s1, s3), (1, 3));
     let wire_open = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c1, &wire_open);
+    post_bytes(&rig.source, &wire_open);
     run_visit_and_ready_frames(&mut rig);
     assert_eq!(
-        conn_rx_limit(&rig, c1.0),
+        conn_rx_limit(&rig),
         Some(body_limit),
         "body_read_limit must stay armed while Stream 3 still has !request_ended"
     );
 
-    // Finish Stream 3's request body -> all active H2 streams now have request_ended == true,
-    // so rx_read_limit MUST disarm to None while server responses are still computing.
     h2_client
         .send_data(s3, PieceChain::single(Piece::from_static(b"payload")), true)
         .unwrap();
     let wire_fin = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c1, &wire_fin);
+    post_bytes(&rig.source, &wire_fin);
     run_visit_and_ready_frames(&mut rig);
     assert_eq!(
-        conn_rx_limit(&rig, c1.0),
+        conn_rx_limit(&rig),
         None,
         "body_read_limit must disarm once every active H2 stream has request_ended == true"
     );
@@ -719,12 +665,11 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
         .expect("respond 2");
     run_visit_and_ready_frames(&mut rig);
     assert_eq!(
-        conn_rx_limit(&rig, c1.0),
+        conn_rx_limit(&rig),
         Some(idle_limit),
         "idle_limit resumes once all active H2 streams complete"
     );
 
-    // Part (b): H2 client stalls mid-body (!request_ended) with body_read_limit = Duration::ZERO.
     let io_zero = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx2 = detached_q2.consumer();
@@ -744,18 +689,18 @@ fn h2_body_read_limit_disarms_once_all_active_request_bodies_end_and_aborts_stal
     );
     let _client2 = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect 2");
     let (accepted2, _) = listener.accept().expect("accept 2");
-    let c2 = {
+    {
         let mut state = rig_zero.source.state.enter();
-        let slot = rig_zero
-            .source
-            .on_accept_socket(&mut state, accepted2.into())
-            .expect("accept 2");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(
+            rig_zero
+                .source
+                .on_accept_socket(&mut state, accepted2.into())
+        );
+    }
     let mut h2_stalled = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
     let _ = h2_stalled.open_request(&req_open, false).unwrap();
     let stalled_wire = drain_h2(&mut h2_stalled);
-    post_bytes(&rig_zero.source, c2, &stalled_wire);
+    post_bytes(&rig_zero.source, &stalled_wire);
     run_visit_and_ready_frames(&mut rig_zero);
     let d_stalled = detached_rx2.poll().expect("stalled H2 detached responder");
 
@@ -794,28 +739,24 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
     let _client_idle =
         std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect idle");
     let (accepted_idle, _) = listener.accept().expect("accept idle");
-    let c_idle = {
+    {
         let mut state = rig_idle.source.state.enter();
-        let slot = rig_idle
-            .source
-            .on_accept_socket(&mut state, accepted_idle.into())
-            .expect("accept idle");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
-    post_bytes(
-        &rig_idle.source,
-        c_idle,
-        b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n",
-    );
+        assert!(
+            rig_idle
+                .source
+                .on_accept_socket(&mut state, accepted_idle.into())
+        );
+    }
+    post_bytes(&rig_idle.source, b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n");
     run_visit_and_ready_frames(&mut rig_idle);
     let mut d_idle = detached_rx1.poll().expect("detached responder");
     {
         let state = rig_idle.source.state.enter();
-        let conn = state.conns.get(c_idle.0).expect("active conn");
+        let conn = state.conn.as_ref().expect("active conn");
         assert!(conn.in_flight_rx.is_some());
         assert_eq!(conn.in_flight_rx_limit, None);
     }
-    reap_io_into_shard(&io_idle, &mut rig_idle);
+    reap_io_into_conn(&io_idle, &mut rig_idle);
     assert!(
         !d_idle.is_canceled(),
         "limit: None recv must stay parked while response is computing"
@@ -832,11 +773,11 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
         &io_idle,
         &mut rig_idle,
         "HTTP/1.1 keep-alive connection to cancel None recv, re-arm idle_limit=0, and close",
-        |r| r.source.state.enter().conns.get(c_idle.0).is_none(),
+        |r| r.source.state.enter().conn.is_none(),
     );
 
-    // (b) Pipelined partial HTTP/1.1 bytes in rx_leftover after request 1 completes cancel
-    //     limit: None, re-arm Some(header_read_limit = Duration::ZERO), emit 408, and close.
+    // (b) Pipelined partial HTTP/1.1 bytes behind request 1 cancel limit: None once request 1
+    //     responds, re-arm Some(header_read_limit = Duration::ZERO), emit 408, and close.
     let io_hdr = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx2 = detached_q2.consumer();
@@ -858,24 +799,23 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
     let (accepted_hdr, _) = listener.accept().expect("accept hdr");
-    let c_hdr = {
+    {
         let mut state = rig_hdr.source.state.enter();
-        let slot = rig_hdr
-            .source
-            .on_accept_socket(&mut state, accepted_hdr.into())
-            .expect("accept hdr");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(
+            rig_hdr
+                .source
+                .on_accept_socket(&mut state, accepted_hdr.into())
+        );
+    }
     post_bytes(
         &rig_hdr.source,
-        c_hdr,
         b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\nGET /incomplete HTTP/1.1\r\n",
     );
     run_visit_and_ready_frames(&mut rig_hdr);
     let mut d_hdr = detached_rx2.poll().expect("detached responder for req 1");
     {
         let state = rig_hdr.source.state.enter();
-        let conn = state.conns.get(c_hdr.0).expect("active conn");
+        let conn = state.conn.as_ref().expect("active conn");
         assert!(conn.in_flight_rx.is_some());
         assert_eq!(conn.in_flight_rx_limit, None);
     }
@@ -891,7 +831,7 @@ fn h1_post_request_rearms_idle_limit_and_pipelined_header_limit_without_recv_don
         &io_hdr,
         &mut rig_hdr,
         "pipelined partial HTTP/1.1 headers to re-arm header_read_limit=0 and close with 408",
-        |r| r.source.state.enter().conns.get(c_hdr.0).is_none(),
+        |r| r.source.state.enter().conn.is_none(),
     );
     let mut wire_out = Vec::new();
     client_hdr
@@ -925,10 +865,6 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
 
-    // (a) Multiplexed H2 where unfinished stream 1 (!request_ended) fails via ResponderDropped
-    //     while finished stream 3 (request_ended == true) remains active: cancels Some(body_limit)
-    //     (tested with Duration::ZERO!) and re-arms None so stream 3 survives, responds 200, and
-    //     then re-arms Some(idle_limit = Duration::ZERO) to close cleanly on idle timeout!
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx = detached_q.consumer();
@@ -949,14 +885,10 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
     );
     let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
     let (accepted, _) = listener.accept().expect("accept");
-    let c = {
+    {
         let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted.into())
-            .expect("accept");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
+    }
 
     let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
     let req_open = RequestHead::new(Method::Post, Piece::from_static(b"/upload"))
@@ -969,20 +901,18 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
     let s3 = h2_client.open_request(&req_done, true).unwrap();
     assert_eq!((s1, s3), (1, 3));
     let wire = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c, &wire);
+    post_bytes(&rig.source, &wire);
     run_visit_and_ready_frames(&mut rig);
 
     let d1 = detached_rx.poll().expect("detached stream 1");
     let mut d3 = detached_rx.poll().expect("detached stream 3");
     let first_rx_op = {
         let state = rig.source.state.enter();
-        let conn = state.conns.get(c.0).expect("active conn");
+        let conn = state.conn.as_ref().expect("active conn");
         assert_eq!(conn.in_flight_rx_limit, Some(Duration::ZERO));
         conn.in_flight_rx.expect("in_flight_rx armed")
     };
 
-    // Unfinished stream 1 fails on server side (no RecvDone!): rx_read_limit changes from
-    // Some(body_limit) -> None, canceling first_rx_op and re-arming a fresh recv with limit: None.
     drop(d1);
     run_visit_and_ready_frames(&mut rig);
     reap_io_until(
@@ -991,7 +921,7 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
         "H2 unfinished stream 1 failure to cancel body_limit recv and re-arm limit: None",
         |r| {
             let state = r.source.state.enter();
-            state.conns.get(c.0).is_some_and(|conn| {
+            state.conn.as_ref().is_some_and(|conn| {
                 conn.in_flight_rx.is_some_and(|op| op != first_rx_op)
                     && conn.in_flight_rx_limit.is_none()
                     && !conn.in_flight_rx_canceling
@@ -1003,10 +933,9 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
         "completed-request sibling stream 3 must survive after stream 1 fails"
     );
 
-    // Also verify H2Conn removed stream 1 after emitting 500 + RST_STREAM(NO_ERROR).
     {
         let state = rig.source.state.enter();
-        let conn = state.conns.get(c.0).expect("active conn");
+        let conn = state.conn.as_ref().expect("active conn");
         if let ConnProto::Http2(h2) = &conn.proto {
             assert_eq!(
                 h2.active_stream_ids(),
@@ -1018,8 +947,6 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
         }
     }
 
-    // Stream 3 completes via DetachedResponder::respond: rx_read_limit changes from
-    // None -> Some(idle_limit = Duration::ZERO), canceling the None recv and closing on idle timeout!
     d3.respond(
         ResponseHead::new(200),
         PieceChain::single(Piece::from_static(b"s3-ok")),
@@ -1030,13 +957,9 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
         &io,
         &mut rig,
         "H2 keep-alive connection to re-arm idle_limit=0 after stream 3 completes and close",
-        |r| r.source.state.enter().conns.get(c.0).is_none(),
+        |r| r.source.state.enter().conn.is_none(),
     );
 
-    // (b) When a ClientStream response already completed (response_done == true) while
-    //     !request_ended and a subsequent FailFromFrame arrives, the completed 200 response is
-    //     preserved (not overwritten with 500 or INTERNAL_ERROR) and the open H2 stream is cleaned
-    //     up with RST_STREAM(NO_ERROR).
     let io_done = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let detached_q_done = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
     let mut detached_rx_done = detached_q_done.consumer();
@@ -1055,18 +978,18 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
     let (accepted_done, _) = listener.accept().expect("accept done");
-    let c_done = {
+    {
         let mut state = rig_done.source.state.enter();
-        let slot = rig_done
-            .source
-            .on_accept_socket(&mut state, accepted_done.into())
-            .expect("accept done");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(
+            rig_done
+                .source
+                .on_accept_socket(&mut state, accepted_done.into())
+        );
+    }
     let mut h2_client_done = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
     let sid_done = h2_client_done.open_request(&req_open, false).unwrap();
     let wire_done = drain_h2(&mut h2_client_done);
-    post_bytes(&rig_done.source, c_done, &wire_done);
+    post_bytes(&rig_done.source, &wire_done);
     run_visit_and_ready_frames(&mut rig_done);
     let mut d_done = detached_rx_done.poll().expect("detached /upload");
     let tok_done = d_done.token();
@@ -1079,12 +1002,12 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
     run_visit_and_ready_frames(&mut rig_done);
     {
         let mut state = rig_done.source.state.enter();
-        assert_eq!(state.conns.get(c_done.0).unwrap().streams.len(), 1);
+        assert_eq!(state.conn.as_ref().unwrap().streams.len(), 1);
         rig_done
             .source
             .on_fail_from_frame(&mut state, tok_done, ServerErrorOrigin::HandlerFailed);
-        rig_done.source.drive_conn(&mut state, c_done.0);
-        let conn = state.conns.get(c_done.0).unwrap();
+        rig_done.source.drive_conn(&mut state);
+        let conn = state.conn.as_ref().unwrap();
         assert!(conn.streams.is_empty());
         if let ConnProto::Http2(h2) = &conn.proto {
             assert!(h2.active_stream_ids().is_empty());
@@ -1100,7 +1023,7 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
             Instant::now() < deadline,
             "timed out reading 200 + RST_STREAM(NO_ERROR)"
         );
-        reap_io_into_shard(&io_done, &mut rig_done);
+        reap_io_into_conn(&io_done, &mut rig_done);
         let mut buf = [0u8; 4096];
         let n = std::io::Read::read(&mut client_done, &mut buf).expect("read h2 wire");
         if n > 0 {
@@ -1133,160 +1056,6 @@ fn h2_rearms_rx_limits_across_sibling_failure_completed_response_and_idle_timeou
     }
 }
 
-#[test]
-fn shard_next_stream_gen_prevents_stale_token_collision_when_conn_slot_zero_is_reused() {
-    use std::io::{Read, Write};
-
-    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
-    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::bounded(8));
-    let mut detached_rx = detached_q.consumer();
-    let mut rig = Rig::with_service(
-        DetachingReadLimitService {
-            detached: Arc::clone(&detached_q),
-        },
-        Arc::downgrade(&io),
-    );
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let mut client_a =
-        std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("conn A");
-    let (accepted_a, _) = listener.accept().expect("accept A");
-    let slot_a = {
-        let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted_a.into())
-            .expect("slot A");
-        rig.source.drive_conn(&mut state, slot);
-        slot
-    };
-    assert_eq!(slot_a, 0);
-
-    client_a
-        .write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
-        .expect("write A");
-    let mut d_a_opt = None;
-    reap_io_until(&io, &mut rig, "Connection A StreamOpen", |_| {
-        if d_a_opt.is_none() {
-            d_a_opt = detached_rx.poll();
-        }
-        d_a_opt.is_some()
-    });
-    let d_a = d_a_opt.unwrap();
-    let tok_a = d_a.token();
-    assert_eq!(tok_a.conn_slot(), 0);
-    assert_eq!(tok_a.stream_gen_id(), 1);
-
-    // Abort Connection A (mid-body peer EOF -> abort_conn) so slot 0 is freed.
-    drop(client_a);
-    reap_io_until(
-        &io,
-        &mut rig,
-        "Connection A EOF abort and slot 0 removal",
-        |r| r.source.state.enter().conns.get(0).is_none(),
-    );
-    assert!(d_a.is_canceled());
-    drop(d_a);
-
-    // Accept Connection B into reused Slab slot 0.
-    let mut client_b =
-        std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("conn B");
-    client_b
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("read timeout B");
-    let (accepted_b, _) = listener.accept().expect("accept B");
-    let slot_b = {
-        let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted_b.into())
-            .expect("slot B");
-        rig.source.drive_conn(&mut state, slot);
-        slot
-    };
-    assert_eq!(slot_b, 0, "Connection B must reuse Slab slot 0");
-
-    client_b
-        .write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
-        .expect("write B");
-    let mut d_b_opt = None;
-    reap_io_until(&io, &mut rig, "Connection B request", |_| {
-        if d_b_opt.is_none() {
-            d_b_opt = detached_rx.poll();
-        }
-        d_b_opt.is_some()
-    });
-    let mut d_b = d_b_opt.unwrap();
-    let tok_b = d_b.token();
-    assert_eq!(tok_b.conn_slot(), 0);
-    assert_ne!(
-        tok_a, tok_b,
-        "reused conn_slot 0 must receive a distinct StreamToken"
-    );
-    assert_eq!(tok_b.stream_gen_id(), 2);
-
-    // Simulate a racing worker preempted after `!is_canceled()` offering Connection A's stale
-    // StreamToken via OutboundCmd::Respond and ControlEvent::FailFromFrame.
-    rig.source
-        .outbound_tx
-        .offer(OutboundCmd::Respond {
-            token: tok_a,
-            head: ResponseHead::new(299),
-            body: PieceChain::single(Piece::from_static(b"stale-a")),
-            end_stream: true,
-        })
-        .expect("offer stale Respond");
-    let _ = rig
-        .source
-        .frame_control_tx
-        .offer(ControlEvent::FailFromFrame {
-            token: tok_a,
-            origin: ServerErrorOrigin::ResponderDropped,
-        });
-    rig.source.events_pending.fetch_add(2, Ordering::Release);
-    run_visit_and_ready_frames(&mut rig);
-
-    // Connection B's stream must remain completely untouched.
-    assert!(!d_b.is_canceled());
-    {
-        let state = rig.source.state.enter();
-        let conn_b = state.conns.get(0).expect("Connection B active");
-        assert!(conn_b.tx_plain.is_empty() && conn_b.tx_wire.is_empty());
-        assert_eq!(conn_b.h1_active_gen, Some(tok_b.stream_gen_id()));
-    }
-
-    d_b.respond(
-        ResponseHead::new(200),
-        PieceChain::single(Piece::from_static(b"conn-b-ok")),
-    )
-    .expect("Connection B respond");
-    run_visit_and_ready_frames(&mut rig);
-    let mut wire_b = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !String::from_utf8_lossy(&wire_b).ends_with("conn-b-ok") {
-        assert!(
-            Instant::now() < deadline,
-            "timed out reading Connection B response"
-        );
-        reap_io_into_shard(&io, &mut rig);
-        let mut tmp = [0u8; 256];
-        if let Ok(n) = client_b.read(&mut tmp)
-            && n > 0
-        {
-            wire_b.extend_from_slice(&tmp[..n]);
-        }
-    }
-    let wire_str = String::from_utf8_lossy(&wire_b);
-    assert!(wire_str.starts_with("HTTP/1.1 200 OK") && !wire_str.contains("299"));
-
-    {
-        let mut state = rig.source.state.enter();
-        state.next_stream_gen = u32::MAX;
-        assert_eq!(state.alloc_stream_gen(), u32::MAX);
-        assert_eq!(state.alloc_stream_gen(), 1);
-    }
-}
-
 #[cfg(feature = "http2")]
 #[test]
 fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv() {
@@ -1314,14 +1083,10 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
     let (accepted, _) = listener.accept().expect("accept");
-    let c = {
+    {
         let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted.into())
-            .expect("accept");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
+    }
 
     let drain_h2 = |h2: &mut H2Conn| -> Vec<u8> {
         let mut chain = PieceChain::empty();
@@ -1346,14 +1111,12 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
     let s1 = h2_client.open_request(&req_open, false).unwrap();
     let s3 = h2_client.open_request(&req_done, true).unwrap();
     let wire = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c, &wire);
+    post_bytes(&rig.source, &wire);
     run_visit_and_ready_frames(&mut rig);
 
     let mut d1 = detached_rx.poll().expect("detached s1");
     let mut d3 = detached_rx.poll().expect("detached s3");
 
-    // Open (!request_ended) ClientStream s1 answered via send_error(422, ...): cancels
-    // cancel_handle, emits 422 + END_STREAM + RST_STREAM(NO_ERROR), and removes s1 immediately.
     d1.send_error(
         422,
         ServerErrorOrigin::HandlerFailed,
@@ -1361,7 +1124,6 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
         PieceChain::single(Piece::from_static(b"invalid-stream")),
     )
     .expect("send_error 422 on open ClientStream");
-    // Completed-request stream s3 answered via send_error(503, ...) removes s3 without canceling.
     d3.send_error(
         503,
         ServerErrorOrigin::HandlerFailed,
@@ -1382,7 +1144,7 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
 
     {
         let state = rig.source.state.enter();
-        let conn = state.conns.get(c.0).expect("active conn");
+        let conn = state.conn.as_ref().expect("active conn");
         assert!(conn.streams.is_empty());
         assert!(conn.h2_id_to_gen.is_empty());
         if let ConnProto::Http2(h2) = &conn.proto {
@@ -1403,7 +1165,7 @@ fn h2_send_error_on_open_client_stream_tears_down_inbound_stream_and_stops_recv(
             Instant::now() < deadline,
             "timed out reading H2 422 + RST_STREAM(NO_ERROR) + 503"
         );
-        reap_io_into_shard(&io, &mut rig);
+        reap_io_into_conn(&io, &mut rig);
         let mut buf = [0u8; 4096];
         let n = client.read(&mut buf).expect("read server H2 wire");
         if n > 0 {
@@ -1481,15 +1243,24 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
     use std::io::Read;
 
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
-    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
-    let mut detached_rx = detached_q.consumer();
+    let detached_q1 = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
+    let mut detached_rx1 = detached_q1.consumer();
+    let detached_q2 = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
+    let mut detached_rx2 = detached_q2.consumer();
     let cfg = HttpServerConfig {
         max_stream_tx_bytes: Some(16),
         ..HttpServerConfig::default()
     };
-    let mut rig = Rig::with_config(
+    let mut rig1 = Rig::with_config(
         StreamDetachService {
-            detached: Arc::clone(&detached_q),
+            detached: Arc::clone(&detached_q1),
+        },
+        Arc::downgrade(&io),
+        cfg.clone(),
+    );
+    let mut rig2 = Rig::with_config(
+        StreamDetachService {
+            detached: Arc::clone(&detached_q2),
         },
         Arc::downgrade(&io),
         cfg,
@@ -1505,59 +1276,48 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
         .expect("read timeout");
     let (acc2, _) = listener.accept().expect("accept c2");
 
-    let (c1, c2) = {
-        let mut state = rig.source.state.enter();
-        let slot1 = rig
-            .source
-            .on_accept_socket(&mut state, acc1.into())
-            .expect("accept c1");
-        let slot2 = rig
-            .source
-            .on_accept_socket(&mut state, acc2.into())
-            .expect("accept c2");
-        (
-            (slot1, state.conns.get(slot1).unwrap().conn_gen),
-            (slot2, state.conns.get(slot2).unwrap().conn_gen),
-        )
-    };
+    {
+        let mut st1 = rig1.source.state.enter();
+        assert!(rig1.source.on_accept_socket(&mut st1, acc1.into()));
+        let mut st2 = rig2.source.state.enter();
+        assert!(rig2.source.on_accept_socket(&mut st2, acc2.into()));
+    }
 
     let req = b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    post_bytes(&rig.source, c1, req);
-    post_bytes(&rig.source, c2, req);
-    run_visit_and_ready_frames(&mut rig);
+    post_bytes(&rig1.source, req);
+    post_bytes(&rig2.source, req);
+    run_visit_and_ready_frames(&mut rig1);
+    run_visit_and_ready_frames(&mut rig2);
 
-    let mut d1 = detached_rx.poll().expect("detached c1");
-    let mut d2 = detached_rx.poll().expect("detached c2");
+    let mut d1 = detached_rx1.poll().expect("detached c1");
+    let mut d2 = detached_rx2.poll().expect("detached c2");
     let s1 = d1.open_stream(ResponseHead::new(200)).expect("open s1");
     let s2 = d2.open_stream(ResponseHead::new(200)).expect("open s2");
     assert_eq!(s1.max_tx_bytes(), Some(16));
     assert_eq!(s2.max_tx_bytes(), Some(16));
 
-    // Submit chunked headers on c1 and capture its real OpId, then let the header send reap.
-    run_visit_and_ready_frames(&mut rig);
+    run_visit_and_ready_frames(&mut rig1);
     let held_op = {
-        let st = rig.source.state.enter();
-        st.conns
-            .get(c1.0)
+        let st = rig1.source.state.enter();
+        st.conn
+            .as_ref()
             .expect("c1 active")
             .in_flight_tx
             .expect("c1 header send in flight")
     };
-    reap_io_until(&io, &mut rig, "c1 header send completes", |r| {
+    reap_io_until(&io, &mut rig1, "c1 header send completes", |r| {
         let st = r.source.state.enter();
-        st.conns
-            .get(c1.0)
+        st.conn
+            .as_ref()
             .is_some_and(|c| c.in_flight_tx.is_none() && c.tx_wire.is_empty())
     });
 
     // Mark c1's in_flight_tx occupied so subsequent wire bytes stay buffered in tx_wire.
     {
-        let mut st = rig.source.state.enter();
-        let conn1 = st.conns.get_mut(c1.0).expect("c1 active");
-        conn1.in_flight_tx = Some(held_op);
+        let mut st = rig1.source.state.enter();
+        st.conn.as_mut().expect("c1 active").in_flight_tx = Some(held_op);
     }
 
-    // Send 12 bytes on c1 -> accepted, then 8 more -> QueueFull (12 + 8 > 16).
     s1.send_pieces(PieceChain::single(Piece::from_static(b"0123456789ab")))
         .expect("send 12 bytes on c1");
     assert_eq!(s1.unsent_bytes(), 12);
@@ -1568,30 +1328,29 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
     assert_eq!(refused.payload.len_bytes(), 8);
     assert_eq!(s1.unsent_bytes(), 12);
 
-    // Arm on_writable requiring 12 free bytes (target unsent <= 4).
     s1.on_writable(
         12,
         FrameBox::new(FrameHeader::new(0xBEEF_0001), WakeupTagFrame),
     )
     .expect("arm on_writable");
-    run_visit_and_ready_frames(&mut rig);
+    run_visit_and_ready_frames(&mut rig1);
     assert_eq!(
         s1.unsent_bytes(),
         12,
         "stalled c1 must keep unsent_bytes pinned while in_flight_tx is busy"
     );
     assert!(
-        rig.poll_notify_frame().is_none(),
+        rig1.pull_ready_frame().is_none(),
         "must not wake while stalled"
     );
 
-    // Healthy sibling c2 on the SAME shard streams and finishes cleanly with zero HOL blocking.
+    // Sibling c2 streams and finishes cleanly with zero HOL blocking.
     s2.send_pieces(PieceChain::single(Piece::from_static(b"sibling-ok!")))
         .expect("send on sibling c2");
     s2.complete().expect("complete sibling c2");
-    reap_io_until(&io, &mut rig, "sibling c2 finishes TX", |r| {
+    reap_io_until(&io, &mut rig2, "sibling c2 finishes TX", |r| {
         let st = r.source.state.enter();
-        st.conns.get(c2.0).is_some_and(|c| {
+        st.conn.as_ref().is_some_and(|c| {
             c.in_flight_tx.is_none() && c.tx_wire.is_empty() && c.streams.is_empty()
         })
     });
@@ -1604,38 +1363,36 @@ fn h1_stalled_tx_budget_isolates_sibling_connection_and_wakes_on_send_done() {
             Instant::now() < deadline,
             "timed out reading sibling c2 response"
         );
-        reap_io_into_shard(&io, &mut rig);
+        reap_io_into_conn(&io, &mut rig2);
         let n = client2.read(&mut tmp).expect("read sibling c2");
         c2_wire.extend_from_slice(&tmp[..n]);
     }
-    // c1 is still stalled and pinned at 12 bytes.
     assert_eq!(s1.unsent_bytes(), 12);
-    assert!(rig.poll_notify_frame().is_none());
+    assert!(rig1.pull_ready_frame().is_none());
 
-    // Now complete c1's queued wire bytes via SendVecDone.
+    // Now complete c1's queued wire bytes via SendDone; wakeup must land in c1's own ready queue!
     let wire_len = {
-        let mut st = rig.source.state.enter();
-        let conn1 = st.conns.get_mut(c1.0).expect("c1");
+        let mut st = rig1.source.state.enter();
+        let conn1 = st.conn.as_mut().expect("c1");
         let len = conn1.tx_wire.len_bytes();
         conn1.tx_wire = PieceChain::empty();
         conn1.tx_wire_submitted = conn1.tx_wire_submitted.saturating_add(len as u64);
         len
     };
     assert!(wire_len > 12);
-    rig.source.post_control(ShardControl::SendDone {
-        conn_slot: c1.0,
-        conn_gen: c1.1,
-        done: Box::new(IoDoneVectored {
+    rig1.source
+        .post_control(ConnControl::SendDone(Box::new(IoDoneVectored {
             buf: VectoredBuf::new(),
             result: Ok(wire_len),
-        }),
-    });
-    run_visit_and_ready_frames(&mut rig);
+        })));
+    rig1.source.request(1);
+    let key = rig1.frames.poll().expect("key frame for SendDone");
+    DefaultExecutor::new().run(key);
 
     assert_eq!(s1.unsent_bytes(), 0);
-    let woke = rig
-        .poll_notify_frame()
-        .expect("on_writable must fire once wire bytes drain");
+    let woke = rig1
+        .pull_ready_frame()
+        .expect("on_writable must fire into TcpConnSource's own ready queue once wire drains");
     assert_eq!(woke.header().id_hash(), 0xBEEF_0001);
 }
 
@@ -1660,42 +1417,37 @@ fn escalate_now_closes_stalled_stream_tx_budget_clears_credits_and_wakes_on_writ
     let addr = listener.local_addr().unwrap();
     let _client = std::net::TcpStream::connect(addr).expect("connect");
     let (acc, _) = listener.accept().expect("accept");
-    let c = {
+    {
         let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, acc.into())
-            .expect("accept");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(rig.source.on_accept_socket(&mut state, acc.into()));
+    }
 
     let req = b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    post_bytes(&rig.source, c, req);
+    post_bytes(&rig.source, req);
     run_visit_and_ready_frames(&mut rig);
 
     let mut d = detached_rx.poll().expect("detached responder");
     let sender = d.open_stream(ResponseHead::new(200)).expect("open stream");
 
-    // Let response headers submit and finish, capturing a real OpId to stall subsequent TX.
     run_visit_and_ready_frames(&mut rig);
     let held_op = {
         let st = rig.source.state.enter();
-        st.conns
-            .get(c.0)
+        st.conn
+            .as_ref()
             .expect("conn active")
             .in_flight_tx
             .expect("header send in flight")
     };
     reap_io_until(&io, &mut rig, "header send completes", |r| {
         let st = r.source.state.enter();
-        st.conns
-            .get(c.0)
+        st.conn
+            .as_ref()
             .is_some_and(|conn| conn.in_flight_tx.is_none() && conn.tx_wire.is_empty())
     });
 
     {
         let mut st = rig.source.state.enter();
-        st.conns.get_mut(c.0).expect("conn active").in_flight_tx = Some(held_op);
+        st.conn.as_mut().expect("conn active").in_flight_tx = Some(held_op);
     }
 
     sender
@@ -1705,7 +1457,7 @@ fn escalate_now_closes_stalled_stream_tx_budget_clears_credits_and_wakes_on_writ
     assert_eq!(sender.unsent_bytes(), 12);
     {
         let st = rig.source.state.enter();
-        let conn = st.conns.get(c.0).expect("conn active");
+        let conn = st.conn.as_ref().expect("conn active");
         assert!(
             !conn.pending_wire_credits.is_empty(),
             "stalled wire bytes must hold pending TX credits"
@@ -1719,23 +1471,25 @@ fn escalate_now_closes_stalled_stream_tx_budget_clears_credits_and_wakes_on_writ
         )
         .expect("park on_writable waiter");
     assert!(
-        rig.poll_notify_frame().is_none(),
+        rig.pull_ready_frame().is_none(),
         "must remain parked before EscalateNow"
     );
 
-    rig.source.post_control(ShardControl::EscalateNow);
-    run_visit_and_ready_frames(&mut rig);
+    rig.source.post_control(ConnControl::EscalateNow);
+    rig.source.request(1);
+    let key = rig.frames.poll().expect("key frame for EscalateNow");
+    DefaultExecutor::new().run(key);
 
     assert_eq!(sender.unsent_bytes(), 0);
     assert!(sender.is_canceled());
     let woke = rig
-        .poll_notify_frame()
-        .expect("on_writable wakeup frame must fire on EscalateNow");
+        .pull_ready_frame()
+        .expect("on_writable wakeup frame must fire into TcpConnSource's own ready queue");
     assert_eq!(woke.header().id_hash(), 0xBEEF_0003);
 
     {
         let st = rig.source.state.enter();
-        if let Some(conn) = st.conns.get(c.0) {
+        if let Some(conn) = st.conn.as_ref() {
             assert!(
                 conn.pending_plain_credits.is_empty(),
                 "EscalateNow must clear pending_plain_credits"
@@ -1778,14 +1532,10 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
     let (accepted, _) = listener.accept().expect("accept");
-    let c = {
+    {
         let mut state = rig.source.state.enter();
-        let slot = rig
-            .source
-            .on_accept_socket(&mut state, accepted.into())
-            .expect("accept");
-        (slot, state.conns.get(slot).unwrap().conn_gen)
-    };
+        assert!(rig.source.on_accept_socket(&mut state, accepted.into()));
+    }
 
     let drain_h2 = |h2: &mut H2Conn| -> Vec<u8> {
         let mut chain = PieceChain::empty();
@@ -1815,11 +1565,11 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
     let sid1 = h2_client.open_request(&req1, true).unwrap();
     let sid3 = h2_client.open_request(&req3, true).unwrap();
     let wire = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c, &wire);
+    post_bytes(&rig.source, &wire);
     run_visit_and_ready_frames(&mut rig);
     h2_client.credit_stream_recv(sid3, 4096);
     let wu3 = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c, &wu3);
+    post_bytes(&rig.source, &wu3);
     run_visit_and_ready_frames(&mut rig);
 
     let mut d1 = detached_rx.poll().expect("detached s1");
@@ -1827,7 +1577,6 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
     let s1 = d1.open_stream(ResponseHead::new(200)).expect("open s1");
     let s3 = d3.open_stream(ResponseHead::new(200)).expect("open s3");
 
-    // Exhaust stream 1's 1-byte send window and wait for wire send to release it.
     s1.send_pieces(PieceChain::single(Piece::from_static(b"X")))
         .expect("exhaust 1-byte window");
     reap_io_until(&io, &mut rig, "s1 1-byte chunk flushed", |r| {
@@ -1835,17 +1584,16 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
             && r.source
                 .state
                 .enter()
-                .conns
-                .get(c.0)
+                .conn
+                .as_ref()
                 .unwrap()
                 .in_flight_tx
                 .is_none()
     });
 
-    // Now stream 1's H2 send_window == 0: 16 bytes stay buffered inside H2Conn.
     s1.send_pieces(PieceChain::single(Piece::from_static(b"0123456789abcdef")))
         .expect("queue 16 bytes into H2Conn");
-    reap_io_into_shard(&io, &mut rig);
+    reap_io_into_conn(&io, &mut rig);
     assert_eq!(
         s1.unsent_bytes(),
         16,
@@ -1858,20 +1606,30 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
     assert_eq!(refused.reason, RefuseReason::QueueFull);
     assert_eq!(refused.payload.len_bytes(), 1);
 
+    let woke_fired = Arc::new(AtomicBool::new(false));
+    struct FlagFrame(Arc<AtomicBool>);
+    impl Frame for FlagFrame {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            self.0.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
     s1.on_writable(
         16,
-        FrameBox::new(FrameHeader::new(0xBEEF_0002), WakeupTagFrame),
+        FrameBox::new(
+            FrameHeader::new(0xBEEF_0002),
+            FlagFrame(Arc::clone(&woke_fired)),
+        ),
     )
     .expect("arm s1 on_writable");
-    assert!(rig.poll_notify_frame().is_none());
+    assert!(!woke_fired.load(Ordering::Acquire));
 
-    // Sibling stream 3 on the SAME H2 connection streams and completes without blocking.
     s3.send_pieces(PieceChain::single(Piece::from_static(b"h2-sibling-ok")))
         .expect("send on s3");
     s3.complete().expect("complete s3");
     reap_io_until(&io, &mut rig, "s3 completes TX", |r| {
         let st = r.source.state.enter();
-        st.conns.get(c.0).is_some_and(|conn| {
+        st.conn.as_ref().is_some_and(|conn| {
             conn.in_flight_tx.is_none()
                 && conn.tx_wire.is_empty()
                 && !conn.h2_id_to_gen.contains_key(&sid3)
@@ -1885,7 +1643,7 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !s3_done {
         assert!(Instant::now() < deadline, "timed out reading s3");
-        reap_io_into_shard(&io, &mut rig);
+        reap_io_into_conn(&io, &mut rig);
         let mut buf = [0u8; 4096];
         let n = client.read(&mut buf).expect("read h2 wire");
         h2_client
@@ -1912,26 +1670,20 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
     assert_eq!(s3_body, b"h2-sibling-ok");
     assert_eq!(s1_body, b"X");
     assert_eq!(s1.unsent_bytes(), 16);
-    assert!(rig.poll_notify_frame().is_none());
+    assert!(!woke_fired.load(Ordering::Acquire));
 
-    // Send WINDOW_UPDATE for stream 1 -> H2Conn drains 16 bytes -> on_send_done releases -> wakes.
     h2_client.credit_stream_recv(sid1, 1024);
     let wu_wire = drain_h2(&mut h2_client);
-    post_bytes(&rig.source, c, &wu_wire);
+    post_bytes(&rig.source, &wu_wire);
     reap_io_until(&io, &mut rig, "s1 drains after WINDOW_UPDATE", |_| {
-        s1.unsent_bytes() == 0
+        s1.unsent_bytes() == 0 && woke_fired.load(Ordering::Acquire)
     });
-
-    let woke = rig
-        .poll_notify_frame()
-        .expect("on_writable must fire after H2 WINDOW_UPDATE drains stream 1");
-    assert_eq!(woke.header().id_hash(), 0xBEEF_0002);
 
     s1.complete().expect("complete s1");
     let mut s1_done = false;
     while !s1_done {
         assert!(Instant::now() < deadline, "timed out reading s1 completion");
-        reap_io_into_shard(&io, &mut rig);
+        reap_io_into_conn(&io, &mut rig);
         let mut buf = [0u8; 4096];
         let n = client.read(&mut buf).expect("read s1 wire");
         h2_client
@@ -1953,4 +1705,534 @@ fn h2_stalled_flow_control_isolates_sibling_stream_and_wakes_on_window_update() 
         }
     }
     assert_eq!(s1_body, b"X0123456789abcdef");
+}
+
+// ============================================================================
+// New Shape-A contract tests: pull/request, Sequencer H1 pipelining, StopBarrier
+// ============================================================================
+
+#[derive(Clone)]
+struct MixedOrderService;
+
+impl HttpService for MixedOrderService {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        if head.target.as_slice().starts_with(b"/ordered") {
+            RouteDecision::Handle {
+                method: CommunicationMethod::ServerStream,
+                ordered: true,
+                max_body_bytes: None,
+            }
+        } else {
+            RouteDecision::Handle {
+                method: CommunicationMethod::SingleResponse,
+                ordered: false,
+                max_body_bytes: None,
+            }
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        _inbound: &mut ServerInbound,
+        _responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn tcp_conn_pull_hands_out_unordered_stops_on_ordered_and_request_drains_both() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let mut rig = Rig::with_service(MixedOrderService, Arc::downgrade(&io));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
+        let mut st = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+    }
+
+    // Two pipelined unary requests produce two unordered pullable HttpFrames; then an ordered
+    // frame and another unordered frame are offered into the connection's own ready queue
+    // (modeling ordered waiter + unordered waiter frames).
+    post_bytes(
+        &rig.source,
+        b"GET /u1 HTTP/1.1\r\nHost: x\r\n\r\nGET /u2 HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    rig.source.request(1);
+    let key = rig.frames.poll().expect("key frame pushed by request");
+    DefaultExecutor::new().run(key);
+
+    // KeyFrame::execute() must NEVER push ready frames directly to downstream.
+    assert!(
+        rig.frames.poll().is_none(),
+        "pump() must enqueue ready frames into ReadyQueue, never push directly to downstream"
+    );
+
+    // Offer an ordered frame followed by an unordered frame behind the two HttpFrames.
+    let ordered_waiter = BenchmarkFrame::new(0xA001, None).into_box();
+    let mut unordered_waiter = BenchmarkFrame::new(0xA002, None);
+    unordered_waiter.header_mut().randomize_hash(42);
+    assert!(rig.source.ready.offer(ordered_waiter).is_ok());
+    assert!(rig.source.ready.offer(unordered_waiter.into_box()).is_ok());
+
+    // pull() hands out the two unordered HttpFrames and stops at the ordered waiter, keeping it
+    // peeked (leaving the trailing unordered waiter behind it).
+    let mut pulled = Vec::new();
+    let n = rig
+        .source
+        .pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(n, 2);
+    assert_eq!(pulled.len(), 2);
+    assert!(!pulled[0].header().is_ordered());
+    assert!(!pulled[1].header().is_ordered());
+
+    // Subsequent pull() returns 0 because the peeked head is ordered.
+    assert_eq!(
+        rig.source
+            .pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8),
+        0
+    );
+
+    // request() drains BOTH the peeked ordered frame and the trailing unordered frame via
+    // fast_receiver() in FIFO order.
+    rig.source.request(2);
+    let f_ord = rig.frames.poll().expect("ordered frame drained by request");
+    let f_unord = rig
+        .frames
+        .poll()
+        .expect("trailing unordered frame drained by request");
+    assert_eq!(f_ord.header().id_hash(), 0xA001);
+    assert!(f_ord.header().is_ordered());
+    assert_eq!(f_unord.header().id_hash(), 0xA002);
+    assert!(!f_unord.header().is_ordered());
+    assert!(rig.frames.poll().is_none());
+}
+
+#[derive(Clone)]
+struct OrderedTargetDetachService {
+    detached: Arc<MpscQueue<(String, DetachedResponder)>>,
+}
+
+impl HttpService for OrderedTargetDetachService {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        let method = if head.target.as_slice() == b"/stream" {
+            CommunicationMethod::ServerStream
+        } else {
+            CommunicationMethod::SingleResponse
+        };
+        RouteDecision::Handle {
+            method,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if let ServerInbound::Request { head, .. } = inbound
+            && let Some(d) = responder.take()
+        {
+            let target = String::from_utf8_lossy(head.target.as_slice()).into_owned();
+            let _ = self.detached.producer().offer((target, d));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn h1_pipelined_unary_out_of_order_completion_and_streaming_upgrade_barriers() {
+    use std::io::Read;
+
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(16));
+    let mut detached_rx = detached_q.consumer();
+    let mut rig = Rig::with_config(
+        OrderedTargetDetachService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        HttpServerConfig {
+            max_h1_pipelined_requests: 4,
+            ..HttpServerConfig::default()
+        },
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
+        let mut st = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+    }
+
+    // Feed 2 pipelined unary requests followed by a ServerStream barrier and an Upgrade request.
+    post_bytes(
+        &rig.source,
+        b"GET /first HTTP/1.1\r\nHost: x\r\n\r\n\
+          GET /second HTTP/1.1\r\nHost: x\r\n\r\n\
+          GET /stream HTTP/1.1\r\nHost: x\r\n\r\n\
+          GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+    );
+    rig.source.request(1);
+    let key = rig.frames.poll().expect("key frame");
+    DefaultExecutor::new().run(key);
+
+    // Only the 2 pipelined unary requests are dispatched; /stream is held as a deferred barrier
+    // until /first and /second conclude!
+    let mut pulled = Vec::new();
+    let n = rig
+        .source
+        .pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(
+        n, 2,
+        "only the 2 pipelined unary requests must be dispatched"
+    );
+    for frame in pulled {
+        DefaultExecutor::new().run(frame);
+    }
+
+    let (t1, mut d1) = detached_rx.poll().expect("req 1");
+    let (t2, mut d2) = detached_rx.poll().expect("req 2");
+    assert_eq!((t1.as_str(), t2.as_str()), ("/first", "/second"));
+    assert!(
+        detached_rx.poll().is_none(),
+        "/stream barrier must wait until preceding pipelined responses drain"
+    );
+
+    // Respond OUT OF ORDER: /second FIRST! Wire must have zero bytes submitted yet.
+    d2.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"resp2")),
+    )
+    .expect("respond 2");
+    run_visit_and_ready_frames(&mut rig);
+    assert_eq!(
+        rig.source
+            .state
+            .enter()
+            .conn
+            .as_ref()
+            .unwrap()
+            .tx_wire_submitted,
+        0,
+        "resp2 must stay buffered in Sequencer until req1 completes"
+    );
+
+    // Now /first responds -> Sequencer flushes [resp1, resp2] and starts deferred /stream barrier!
+    d1.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"resp1")),
+    )
+    .expect("respond 1");
+    run_visit_and_ready_frames(&mut rig);
+
+    let (t_stream, mut d_stream) = detached_rx
+        .poll()
+        .expect("deferred /stream barrier starts once pipeline drains");
+    assert_eq!(t_stream, "/stream");
+    assert!(
+        detached_rx.poll().is_none(),
+        "/ws must wait behind /stream barrier"
+    );
+
+    let stream_sender = d_stream
+        .open_stream(ResponseHead::new(200))
+        .expect("open /stream");
+    stream_sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"stream-body")))
+        .expect("send chunk");
+    stream_sender.complete().expect("complete /stream");
+    run_visit_and_ready_frames(&mut rig);
+
+    // Once /stream completes, /ws (Upgrade barrier) starts and closes cleanly with Connection: close.
+    let (t_ws, mut d_ws) = detached_rx.poll().expect("/ws starts after /stream");
+    assert_eq!(t_ws, "/ws");
+    d_ws.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"ws-done")),
+    )
+    .expect("respond /ws");
+    run_visit_and_ready_frames(&mut rig);
+
+    let mut wire = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&wire).contains("ws-done") {
+        assert!(
+            Instant::now() < deadline,
+            "timed out reading wire responses"
+        );
+        reap_io_into_conn(&io, &mut rig);
+        let mut tmp = [0u8; 1024];
+        if let Ok(n) = client.read(&mut tmp)
+            && n > 0
+        {
+            wire.extend_from_slice(&tmp[..n]);
+        }
+    }
+    let wire_str = String::from_utf8_lossy(&wire);
+    let p1 = wire_str.find("resp1").expect("resp1 present");
+    let p2 = wire_str.find("resp2").expect("resp2 present");
+    let ps = wire_str.find("stream-body").expect("stream-body present");
+    let pw = wire_str.find("ws-done").expect("ws-done present");
+    assert!(
+        p1 < p2 && p2 < ps && ps < pw,
+        "wire order must be [resp1, resp2, stream-body, ws-done], got: {wire_str:?}"
+    );
+}
+
+#[test]
+fn h1_pipelined_out_of_order_and_rfc9112_barriers_on_wire() {
+    use std::io::Read;
+
+    // Config validation refuses max_h1_pipelined_requests == 0.
+    let bad_cfg = HttpServerConfig {
+        tcp_bind: Some("127.0.0.1:0".parse().unwrap()),
+        max_h1_pipelined_requests: 0,
+        ..HttpServerConfig::default()
+    };
+    assert_eq!(
+        bad_cfg.validate(),
+        Err(HttpServerConfigError::ZeroMaxH1PipelinedRequests)
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().unwrap();
+
+    // (a) Out-of-order completion + HEAD suppression + Connection: close stops pipeline!
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(16));
+    let mut detached_rx = detached_q.consumer();
+    let mut rig = Rig::with_config(
+        OrderedTargetDetachService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+        HttpServerConfig {
+            max_h1_pipelined_requests: 2,
+            ..HttpServerConfig::default()
+        },
+    );
+    let mut client = std::net::TcpStream::connect(addr).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
+        let mut st = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+    }
+
+    // 4 requests buffered:
+    //  1. GET /r1 (keep-alive)
+    //  2. HEAD /r2 (keep-alive)
+    //  3. GET /r3 (Connection: close) -> MUST NOT parse /r4 behind it!
+    //  4. GET /r4 (must never execute!)
+    post_bytes(
+        &rig.source,
+        b"GET /r1 HTTP/1.1\r\nHost: x\r\n\r\n\
+          HEAD /r2 HTTP/1.1\r\nHost: x\r\n\r\n\
+          GET /r3 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n\
+          GET /r4 HTTP/1.1\r\nHost: x\r\n\r\n",
+    );
+    run_visit_and_ready_frames(&mut rig);
+
+    // max_h1_pipelined_requests == 2: only r1 and r2 should be dispatched so far!
+    let (t1, mut d1) = detached_rx.poll().expect("r1 dispatched");
+    let (t2, mut d2) = detached_rx.poll().expect("r2 dispatched");
+    assert_eq!((t1.as_str(), t2.as_str()), ("/r1", "/r2"));
+    assert!(
+        detached_rx.poll().is_none(),
+        "max_h1_pipelined_requests=2 must cap concurrent pipelined dispatch before r3"
+    );
+
+    // Respond to r2 BEFORE r1!
+    d2.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"hidden")),
+    )
+    .expect("respond r2");
+    run_visit_and_ready_frames(&mut rig);
+    assert!(
+        detached_rx.poll().is_none(),
+        "r3 must wait until Sequencer drains r1+r2"
+    );
+
+    // Respond to r1 -> Sequencer writes [r1, r2], drops pending to 0, resumes rx_leftover -> parses r3 ONLY!
+    d1.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"body-one")),
+    )
+    .expect("respond r1");
+    run_visit_and_ready_frames(&mut rig);
+
+    let (t3, mut d3) = detached_rx.poll().expect("r3 dispatched after r1+r2 drain");
+    assert_eq!(t3, "/r3");
+    assert!(
+        detached_rx.poll().is_none(),
+        "Connection: close on r3 must prevent r4 from ever being parsed or dispatched"
+    );
+
+    d3.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"body-three")),
+    )
+    .expect("respond r3");
+    reap_io_until(
+        &io,
+        &mut rig,
+        "connection closes after r3 Connection: close",
+        |r| r.source.state.enter().conn.is_none(),
+    );
+
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).expect("read pipelined wire");
+    let wire_str = String::from_utf8_lossy(&wire);
+    let pos1 = wire_str.find("body-one").expect("resp1 body present");
+    let pos2 = wire_str
+        .find("content-length: 6\r\n\r\n")
+        .expect("HEAD resp2 header present with content-length: 6");
+    let pos3 = wire_str.find("body-three").expect("resp3 body present");
+    assert!(
+        pos1 < pos2 && pos2 < pos3,
+        "responses must hit wire in strict arrival order [r1, r2, r3], got: {wire_str:?}"
+    );
+    assert!(
+        !wire_str.contains("hidden"),
+        "HEAD response body must be suppressed even when pipelined"
+    );
+
+    // (b) Parse error after valid pipelined request writes valid response FIRST, then 400!
+    let io_err = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let detached_q_err = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(16));
+    let mut detached_rx_err = detached_q_err.consumer();
+    let mut rig_err = Rig::with_config(
+        OrderedTargetDetachService {
+            detached: Arc::clone(&detached_q_err),
+        },
+        Arc::downgrade(&io_err),
+        HttpServerConfig::default(),
+    );
+    let mut client_err = std::net::TcpStream::connect(addr).expect("connect err");
+    client_err
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (acc_err, _) = listener.accept().expect("accept err");
+    {
+        let mut st = rig_err.source.state.enter();
+        assert!(rig_err.source.on_accept_socket(&mut st, acc_err.into()));
+    }
+    post_bytes(
+        &rig_err.source,
+        b"GET /good HTTP/1.1\r\nHost: x\r\n\r\nBROKEN REQUEST LINE\r\n\r\n",
+    );
+    run_visit_and_ready_frames(&mut rig_err);
+    let (tg, mut dg) = detached_rx_err.poll().expect("/good dispatched");
+    assert_eq!(tg, "/good");
+    dg.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"good-ok")),
+    )
+    .expect("respond /good");
+    reap_io_until(
+        &io_err,
+        &mut rig_err,
+        "connection closes after 200 + 400",
+        |r| r.source.state.enter().conn.is_none(),
+    );
+    let mut wire_err = Vec::new();
+    client_err
+        .read_to_end(&mut wire_err)
+        .expect("read 200 + 400");
+    let wire_err_str = String::from_utf8_lossy(&wire_err);
+    let p_good = wire_err_str.find("good-ok").expect("200 body present");
+    let p_400 = wire_err_str
+        .find("HTTP/1.1 400")
+        .expect("400 error reply present");
+    assert!(
+        p_good < p_400,
+        "valid pipelined response must precede trailing 400 error reply, got: {wire_err_str:?}"
+    );
+}
+
+#[test]
+fn stop_barrier_source_delivers_waiters_only_after_done_and_completes_after_handle_drop() {
+    let barrier = StopBarrier::new(1);
+    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut pushed = queue.consumer();
+    barrier.clone().add_downstream(Arc::new(Capture {
+        producer: queue.producer(),
+    }));
+
+    let mut f_unord = BenchmarkFrame::new(0x5001, None);
+    f_unord.header_mut().randomize_hash(7);
+    let f_ord = BenchmarkFrame::new(0x5002, None);
+
+    barrier.register_waiter(f_unord.into_box());
+    barrier.register_waiter(f_ord.into_box());
+
+    // Before done == true: pull() and request() deliver nothing.
+    let mut pulled = Vec::new();
+    assert_eq!(
+        barrier.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8),
+        0
+    );
+    barrier.request(8);
+    assert!(pushed.poll().is_none());
+    assert!(!barrier.is_complete());
+
+    // Begin stop (releases sentinel) and finish the 1 component -> done == true.
+    assert!(barrier.begin_stop());
+    barrier.component_done(); // sentinel
+    barrier.component_done(); // component 1 -> done == true
+
+    // pull() delivers the unordered waiter and stops on the ordered waiter (retaining peeked).
+    let n = barrier.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(n, 1);
+    assert_eq!(pulled[0].header().id_hash(), 0x5001);
+    assert!(
+        !barrier.is_complete(),
+        "must stay open while handle is alive"
+    );
+
+    // Second pull() with the same stop predicate returns 0 (peeked head is ordered).
+    assert_eq!(
+        barrier.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8),
+        0
+    );
+
+    // request() drains the peeked ordered waiter via fast_receiver(); still open until handle drops.
+    barrier.request(4);
+    let ord = pushed.poll().expect("ordered stop waiter drained");
+    assert_eq!(ord.header().id_hash(), 0x5002);
+    assert!(ord.header().is_ordered());
+    assert!(!barrier.is_complete());
+
+    // A waiter registered AFTER done == true while handle is still alive still drains cleanly,
+    // and marking handle dropped completes the source once drained!
+    let f_late = BenchmarkFrame::new(0x5003, None);
+    barrier.register_waiter(f_late.into_box());
+    barrier.mark_handle_dropped();
+    assert!(
+        !barrier.is_complete(),
+        "must not complete while a registered stop waiter is still queued"
+    );
+    barrier.request(4);
+    let late = pushed
+        .poll()
+        .expect("late stop waiter drained before complete");
+    assert_eq!(late.header().id_hash(), 0x5003);
+    assert!(
+        barrier.is_complete(),
+        "StopBarrier must complete once drained after HttpServerHandle drops"
+    );
 }

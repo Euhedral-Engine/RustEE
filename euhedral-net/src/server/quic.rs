@@ -46,6 +46,7 @@ use crate::message::{KnownHeader, RequestHead, ResponseHead, Version};
 use crate::piece::PieceChain;
 use crate::proto::h3::frame::H3ErrorCode;
 use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit};
+use crate::station::ReadyQueue;
 use crate::timeouts::Timeouts;
 use crate::tls::TlsServerConfig;
 
@@ -339,9 +340,7 @@ struct QuicState<H: HttpService> {
     io: Weak<AsyncIo>,
     clock: Clock,
     timeouts: Timeouts<QuicTimer>,
-    notify_sink: Arc<dyn FrameSink>,
     counters: Arc<HttpServerCounters>,
-    barrier: Arc<StopBarrier>,
     control_rx: Consumer<QuicControl, Single>,
     frame_control_rx: Consumer<ControlEvent, Single>,
     outbound_rx: Consumer<OutboundCmd, Single>,
@@ -361,7 +360,6 @@ struct QuicState<H: HttpService> {
     has_pending_tx_credits: bool,
     next_stream_gen: u32,
     frame_manager: FrameManager<(), HttpFrame<H>>,
-    ready_frames: VecDeque<FrameBox>,
     events_scratch: Vec<H3EndpointEvent>,
     transmits_scratch: Vec<H3Transmit>,
     rng_seed: u64,
@@ -427,8 +425,7 @@ impl<H: HttpService> Drop for QuicKeyFrame<H> {
 
 pub(crate) struct QuicEndpointSource<H: HttpService> {
     downstream: DownstreamSlot,
-    demand: AtomicU64,
-    has_ready_frames: AtomicBool,
+    ready: Arc<ReadyQueue>,
     events_pending: Arc<AtomicU64>,
     frame_seed: AtomicU64,
     key: KeySlot<QuicKeyFrame<H>>,
@@ -438,6 +435,8 @@ pub(crate) struct QuicEndpointSource<H: HttpService> {
     wake: Arc<dyn ShardWake>,
     /// Whether a timeout is armed in `state`; a visit to an idle endpoint with none reads only.
     timer_armed: AtomicBool,
+    barrier: Arc<StopBarrier>,
+    barrier_notified: AtomicBool,
     state: SourceCell<QuicState<H>>,
 }
 
@@ -449,7 +448,6 @@ impl<H: HttpService> QuicEndpointSource<H> {
         service: H,
         io: &Arc<AsyncIo>,
         clock: Clock,
-        notify_sink: Arc<dyn FrameSink>,
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
@@ -501,8 +499,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             let seed = mix_with_zero_check(me.as_ptr().cast::<()>().addr() as u64 ^ 0x4833_5352);
             Self {
                 downstream: DownstreamSlot::new(),
-                demand: AtomicU64::new(0),
-                has_ready_frames: AtomicBool::new(false),
+                ready: Arc::new(ReadyQueue::new()),
                 events_pending,
                 frame_seed: AtomicU64::new(seed),
                 key: KeySlot::with_key(QuicKeyFrame::new(me.clone())),
@@ -511,15 +508,15 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 outbound_tx: outbound_q.producer(),
                 wake,
                 timer_armed: AtomicBool::new(false),
+                barrier,
+                barrier_notified: AtomicBool::new(false),
                 state: SourceCell::new(QuicState {
                     config,
                     service: Some(service),
                     io: Arc::downgrade(io),
                     clock,
                     timeouts: Timeouts::new(),
-                    notify_sink,
                     counters,
-                    barrier,
                     control_rx: control_q.consumer(),
                     frame_control_rx: frame_control_q.consumer(),
                     outbound_rx: outbound_q.consumer(),
@@ -539,7 +536,6 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     next_stream_gen: 1,
                     frame_manager: FrameManager::with_capacity(64)
                         .expect("the QUIC frame pool capacity is in range"),
-                    ready_frames: VecDeque::new(),
                     events_scratch: Vec::with_capacity(16),
                     transmits_scratch: Vec::with_capacity(16),
                     rng_seed: seed,
@@ -553,6 +549,13 @@ impl<H: HttpService> QuicEndpointSource<H> {
         });
 
         Ok((source, local_addr))
+    }
+
+    #[inline]
+    fn notify_barrier_done(&self) {
+        if !self.barrier_notified.swap(true, Ordering::AcqRel) {
+            self.barrier.component_done();
+        }
     }
 
     pub(crate) fn kick_start(&self) {
@@ -662,39 +665,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
         self.timer_armed
             .store(state.timeouts.next_deadline().is_some(), Ordering::Release);
 
-        // 5. Push ready worker HttpFrames up to banked demand.
-        self.dispatch_ready_frames(&mut state);
-
-        // 6. Check Phase 4 shutdown barrier.
+        // 5. Check Phase 4 shutdown barrier (ready frames drain via `pull()` / `request()`).
         self.maybe_finish_stop(&mut state);
-    }
-
-    fn dispatch_ready_frames(&self, state: &mut QuicState<H>) {
-        let Some(downstream) = self.downstream.receiver() else {
-            return;
-        };
-        while !state.ready_frames.is_empty() {
-            let cur = self.demand.load(Ordering::Acquire);
-            if cur == 0 {
-                break;
-            }
-            if cur != u64::MAX {
-                let _ = self
-                    .demand
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
-                        Some(if d == u64::MAX {
-                            u64::MAX
-                        } else {
-                            d.saturating_sub(1)
-                        })
-                    });
-            }
-            if let Some(frame) = state.ready_frames.pop_front() {
-                downstream.push(frame);
-            }
-        }
-        self.has_ready_frames
-            .store(!state.ready_frames.is_empty(), Ordering::Release);
     }
 
     fn arm_udp_recv(self: &Arc<Self>, state: &mut QuicState<H>, reuse_buf: Option<Vec<u8>>) {
@@ -1327,6 +1299,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.next_stream_gen = if next_gen == 0 { 1 } else { next_gen };
         let token = StreamToken::new(handle.0 as u32, gen_id);
         let stream_id_hash = mix_with_zero_check(token.as_u64() ^ (stream_id << 8) ^ 0x4833);
+        let ready_sink: Arc<dyn FrameSink> = Arc::clone(&self.ready) as Arc<dyn FrameSink>;
         let kill_switch = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let cancel_handle = CancelHandle::with_control(
@@ -1334,17 +1307,13 @@ impl<H: HttpService> QuicEndpointSource<H> {
             Arc::clone(&kill_switch),
             Some(self.frame_control_tx.clone()),
             Some(Arc::clone(&self.wake)),
-            Some(Arc::clone(&state.notify_sink)),
+            Some(Arc::clone(&ready_sink)),
         );
-        let drain_handle =
-            DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&state.notify_sink)));
-        let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&state.notify_sink)));
+        let drain_handle = DrainHandle::new(Arc::clone(&draining), Some(Arc::clone(&ready_sink)));
+        let peer_eof_handle = PeerEofHandle::new(Some(Arc::clone(&ready_sink)));
         let tx_budget = if method.is_server_streaming() {
             state.config.max_stream_tx_bytes.map(|cap| {
-                let budget = Arc::new(StreamTxBudget::new(
-                    cap,
-                    Some(Arc::clone(&state.notify_sink)),
-                ));
+                let budget = Arc::new(StreamTxBudget::new(cap, Some(Arc::clone(&ready_sink))));
                 cancel_handle.attach_tx_budget(&budget);
                 budget
             })
@@ -1841,7 +1810,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         if let Some(src) = &dispatch.subgraph_source {
             let _ = src.enqueue(boxed);
         } else {
-            state.ready_frames.push_back(boxed);
+            let _ = self.ready.offer(boxed);
         }
     }
 
@@ -1997,7 +1966,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             self.begin_udp_close(state, false);
         }
 
-        if !state.closing_udp || state.in_flight_ops() > 0 || !state.ready_frames.is_empty() {
+        if !state.closing_udp || state.in_flight_ops() > 0 {
             return;
         }
 
@@ -2010,20 +1979,19 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
         state.service = None;
         state.io = Weak::new();
-        self.has_ready_frames.store(false, Ordering::Release);
-        self.downstream.complete();
-        state.barrier.component_done();
+        if self.ready.finish(&self.downstream) {
+            self.notify_barrier_done();
+        }
     }
 }
 
 impl<H: HttpService> QuicEndpointSource<H> {
-    /// Whether no event, command or ready frame is waiting for a pump.
+    /// Whether no event or outbound command is waiting for a pump.
     fn idle(&self) -> bool {
         self.events_pending.load(Ordering::Acquire) == 0
             && self.control_tx.is_empty()
             && self.frame_control_tx.is_empty()
             && self.outbound_tx.is_empty()
-            && !self.has_ready_frames.load(Ordering::Acquire)
     }
 
     /// Whether a timeout is due. The caller holds the key, so no `pump` is inside the state.
@@ -2043,32 +2011,48 @@ impl<H: HttpService> LatticeSource for QuicEndpointSource<H> {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(FrameBox),
-        _stop: &mut dyn FnMut(&FrameBox) -> bool,
-        _demand: u64,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
     ) -> u64 {
-        0
+        let (pulled, completed) = self.ready.pull(&self.downstream, consumer, stop, demand);
+        if completed {
+            self.notify_barrier_done();
+        }
+        pulled
     }
 
     fn request(&self, demand: u64) {
         if demand == 0 || self.downstream.is_complete() {
             return;
         }
-        let _ = self
-            .demand
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_add(demand))
-            });
-
+        let Some(downstream) = self.downstream.fast_receiver() else {
+            return;
+        };
+        let (pushed, completed) =
+            self.ready
+                .drain_to_receiver(&self.downstream, &downstream, demand);
+        if completed {
+            self.notify_barrier_done();
+            return;
+        }
+        let remaining = demand.saturating_sub(pushed);
+        if remaining == 0 || self.ready.is_finishing() || self.downstream.is_complete() {
+            return;
+        }
         if self.idle() && !self.timer_armed.load(Ordering::Acquire) {
             return;
         }
-        let Some(downstream) = self.downstream.receiver() else {
-            return;
-        };
         let Some(mut key) = self.key.take() else {
             return;
         };
+        if self.ready.is_finishing() {
+            self.key.home(key);
+            if self.ready.try_complete_if_drained(&self.downstream) {
+                self.notify_barrier_done();
+            }
+            return;
+        }
         if self.idle() && !self.deadline_passed() {
             self.key.home(key);
             return;
@@ -2079,7 +2063,8 @@ impl<H: HttpService> LatticeSource for QuicEndpointSource<H> {
     }
 
     fn complete(&self) {
-        self.downstream.complete();
+        self.ready.complete(&self.downstream);
+        self.notify_barrier_done();
     }
 
     fn is_complete(&self) -> bool {

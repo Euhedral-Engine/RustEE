@@ -1,10 +1,11 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use euhedral_core::frames::FrameHeader;
 use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::QueueIngestSink;
 use euhedral_data_structures::queues::MpscQueue;
 use euhedral_graph::testing::StepClock;
 use euhedral_io::AsyncIoOptions;
@@ -13,7 +14,6 @@ use crate::frame::{CommunicationMethod, RouteDecision, ServerInbound, ServerResp
 use crate::message::RequestHead;
 use crate::station::timeout_tests::Capture;
 
-use super::super::QueueFrameSink;
 use super::*;
 
 #[derive(Clone)]
@@ -44,7 +44,6 @@ fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
     const BACKOFF: Duration = Duration::from_millis(100);
     let clock = StepClock::new();
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
-    let sink = Arc::new(QueueIngestSink::new());
     let config = Arc::new(HttpServerConfig {
         accept_backoff: BACKOFF,
         ..HttpServerConfig::default()
@@ -56,10 +55,10 @@ fn the_accept_backoff_ends_at_its_deadline_and_not_before() {
         Weak::new(),
         Arc::downgrade(&io),
         Clock::stepped(Arc::clone(&clock)),
-        Arc::new(QueueFrameSink(sink.clone())),
         Arc::new(HttpServerCounters::new()),
-        StopBarrier::new(1, sink),
-        Vec::new(),
+        StopBarrier::new(1),
+        Arc::new(OnceLock::new()),
+        Arc::new(AtomicBool::new(false)),
     )
     .expect("bind listener");
     let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
