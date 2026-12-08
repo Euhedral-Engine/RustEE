@@ -4,7 +4,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_core::generics::SourceCell;
+use euhedral_data_structures::pool::SizeClassPool;
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
 use super::{
     AccessDesc, AllocationProp, CuDevicePtr, CuMemHandle, CuMemPool, CuResult, CuStream, CudaError,
@@ -482,15 +484,16 @@ impl Backend for Vmm {
 }
 
 /// Pinned host memory (`cuMemHostAlloc`), with released buffers kept by power-of-two size class up to `keep` bytes:
-/// a pinned free synchronizes the device (3 ms per 64 MiB idle; it waits for all queued CUDA work), so it happens
-/// only on [`PinnedHost::trim`]. Lock-free: one queue per size class.
+/// a pinned free synchronizes the device (it waits for all queued CUDA work), so it happens only on
+/// [`PinnedHost::trim`]. Lock-free: lazy per-class pool and overflow queue.
 pub struct PinnedHost {
     pub device: Arc<Device>,
     pub location: LocationId,
     keep: u64,
-    classes: Vec<(Producer<u64, Multi>, Consumer<u64, Multi>)>,
+    classes: SizeClassPool<CLASSES>,
     cached: AtomicU64,
-    overflow: Ends<(u64, u64)>,
+    overflow_prod: Producer<(u64, u64), Multi>,
+    overflow_cons: SourceCell<Consumer<(u64, u64), Single>>,
 }
 
 impl std::fmt::Debug for PinnedHost {
@@ -502,29 +505,23 @@ impl std::fmt::Debug for PinnedHost {
     }
 }
 
-/// A lock-free queue's two ends.
-type Ends<T> = (Producer<T, Multi>, Consumer<T, Multi>);
-
 /// The smallest pinned size class (64 KiB).
 pub const PINNED_MIN_CLASS: u64 = 64 << 10;
 const CLASSES: usize = 48;
 
 impl PinnedHost {
     pub fn new(device: Arc<Device>, location: LocationId, keep: u64) -> Self {
-        let classes = (0..CLASSES)
-            .map(|_| {
-                let q = MpmcQueue::<u64>::new(16);
-                (q.producer(), q.consumer())
-            })
-            .collect();
-        let o = MpmcQueue::new(16);
+        let overflow = MpscQueue::new(16);
+        let overflow_prod = overflow.producer();
+        let overflow_cons = SourceCell::new(overflow.consumer());
         PinnedHost {
             device,
             location,
             keep,
-            classes,
+            classes: SizeClassPool::new(),
             cached: AtomicU64::new(0),
-            overflow: (o.producer(), o.consumer()),
+            overflow_prod,
+            overflow_cons,
         }
     }
 
@@ -541,21 +538,17 @@ impl PinnedHost {
         self.cached.load(Ordering::Acquire)
     }
 
-    /// Frees the released buffers beyond the limit (and all of them with `everything`). Synchronizes the device.
-    pub fn trim(&self, everything: bool) {
-        let mut gone = Vec::new();
-        self.overflow
-            .1
-            .drain_all(|(a, bytes)| gone.push((a, bytes)));
-        if everything {
-            for (i, (_, c)) in self.classes.iter().enumerate() {
-                let class = PINNED_MIN_CLASS << i;
-                c.drain_all(|a| {
-                    self.cached.fetch_sub(class, Ordering::AcqRel);
-                    gone.push((a, class));
-                });
-            }
+    fn drain_classes(&self, gone: &mut Vec<(u64, u64)>) {
+        for i in 0..CLASSES {
+            let class = PINNED_MIN_CLASS << i;
+            self.classes.drain_class(i, |a| {
+                self.cached.fetch_sub(class, Ordering::AcqRel);
+                gone.push((a, class));
+            });
         }
+    }
+
+    fn release_blocks(&self, gone: Vec<(u64, u64)>) {
         if gone.is_empty() {
             return;
         }
@@ -567,6 +560,18 @@ impl PinnedHost {
                 // SAFETY: released buffers of this backend, unused.
                 unsafe { Self::free_host(d, &gone) };
             });
+    }
+
+    /// Frees the released buffers beyond the limit (and all of them with `everything`). Synchronizes the device.
+    pub fn trim(&self, everything: bool) {
+        let mut gone = Vec::new();
+        if let Some(mut cons) = self.overflow_cons.try_enter() {
+            cons.drain_all(|pair| gone.push(pair));
+        }
+        if everything {
+            self.drain_classes(&mut gone);
+        }
+        self.release_blocks(gone);
     }
 
     /// Frees the buffers at `released` (address, bytes) on `device` now, whatever the device's deferral, as
@@ -595,11 +600,7 @@ impl Backend for PinnedHost {
 
     fn alloc(&self, bytes: u64) -> Result<Block, AllocError> {
         let class = Self::class_of(bytes);
-        if let Some(addr) = self
-            .classes
-            .get(Self::index(class))
-            .and_then(|(_, c)| c.poll())
-        {
+        if let Some(addr) = self.classes.pop(Self::index(class)) {
             self.cached.fetch_sub(class, Ordering::AcqRel);
             return Ok(Block {
                 addr,
@@ -639,13 +640,13 @@ impl Backend for PinnedHost {
             })
             .is_ok();
         let i = Self::index(block.bytes);
-        if kept && i < CLASSES && self.classes[i].0.offer(block.addr).is_ok() {
+        if kept && self.classes.push(i, block.addr).is_ok() {
             return;
         }
         if kept {
             self.cached.fetch_sub(block.bytes, Ordering::AcqRel);
         }
-        let _ = self.overflow.0.offer((block.addr, block.bytes));
+        let _ = self.overflow_prod.offer((block.addr, block.bytes));
     }
 
     fn free_blocks(&self) -> bool {
@@ -656,7 +657,12 @@ impl Backend for PinnedHost {
 
 impl Drop for PinnedHost {
     fn drop(&mut self) {
-        self.trim(true);
+        let mut gone = Vec::new();
+        self.overflow_cons
+            .get_mut()
+            .drain_all(|pair| gone.push(pair));
+        self.drain_classes(&mut gone);
+        self.release_blocks(gone);
     }
 }
 

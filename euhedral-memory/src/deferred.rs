@@ -417,7 +417,7 @@ impl DeferredCalls {
 
     fn push_frame(&self, demand: &mut u64) {
         let Some(me) = self.me.upgrade() else { return };
-        let Some(receiver) = self.downstream.receiver() else {
+        let Some(receiver) = self.downstream.fast_receiver() else {
             return;
         };
         if self.downstream.is_complete() || self.frame_out.swap(true, Ordering::Relaxed) {
