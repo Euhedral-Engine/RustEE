@@ -5,7 +5,7 @@
 //! [`BufferedSourceDelivery`] parameterized over a [`ResponseFrameEncoder`].
 
 use std::collections::VecDeque;
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -24,7 +24,7 @@ use crate::frame::{CancelHandle, CommunicationMethod, OutboundCmd, PendingByteBu
 use crate::message::{Authority, HeaderValue, KnownHeader, RequestHead, ResponseHead, Scheme};
 use crate::piece::{Piece, PieceChain};
 use crate::station::ReadyQueue;
-#[cfg(all(feature = "tls", feature = "http2"))]
+#[cfg(all(feature = "tls", any(feature = "http2", feature = "http3")))]
 use crate::tls::TlsError;
 
 use super::pool::{AlpnPreference, DirtyH1Reason};
@@ -573,7 +573,7 @@ pub(crate) fn normalize_call_request<P: RetryPolicy>(
     Ok(())
 }
 
-#[cfg(feature = "http2")]
+#[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) fn clone_net_error_lossy(err: &NetError, fallback_stage: CallStage) -> NetError {
     match err {
         NetError::InvalidRequest(msg) => NetError::InvalidRequest(msg.clone()),

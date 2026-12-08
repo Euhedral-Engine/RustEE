@@ -42,10 +42,12 @@ use euhedral_net::message::{
 use euhedral_net::piece::{Piece, PieceChain};
 use euhedral_net::proto::h1::{H1Limits, TrailerPolicy};
 use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, HttpServerHandle};
+#[cfg(feature = "http3")]
+use euhedral_net::tls::TlsProtocolVersion;
 #[cfg(feature = "tls")]
 use euhedral_net::tls::{
     AlpnProtocol, ClientTrust, ServerCertSource, TlsClientConfig, TlsClientOptions, TlsOffloadMode,
-    TlsProtocolVersion, TlsServerConfig, TlsServerOptions,
+    TlsServerConfig, TlsServerOptions,
 };
 #[cfg(feature = "tls")]
 use rustls::RootCertStore;
