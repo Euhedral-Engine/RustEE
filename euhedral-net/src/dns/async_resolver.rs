@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
-use euhedral_core::ingest::QueueIngestSink;
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::{hash_str, mix, mix_with_zero_check};
 use euhedral_io::{
@@ -205,14 +204,16 @@ struct PendingResolve {
     port: u16,
     cancel: Arc<AtomicBool>,
     deadline: Option<Instant>,
-    sink: Arc<QueueIngestSink>,
+    actor: Weak<DnsActor>,
     then: Option<DnsContinuation>,
 }
 
 impl Drop for PendingResolve {
     fn drop(&mut self) {
-        if let Some(then) = self.then.take() {
-            let _ = self.sink.offer(then(Err(DnsError::Canceled)));
+        if let Some(then) = self.then.take()
+            && let Some(actor) = self.actor.upgrade()
+        {
+            let _ = actor.station.emit(then(Err(DnsError::Canceled)));
         }
     }
 }
@@ -323,7 +324,7 @@ struct InFlightQuery {
     deadline: Option<Instant>,
     config: Arc<DnsConfigSnapshot>,
     config_gen: u64,
-    sink: Arc<QueueIngestSink>,
+    actor: Weak<DnsActor>,
     then: Option<DnsContinuation>,
     subqueries: [Option<SubQuery>; 2],
     outcomes: [Option<SubQueryOutcome>; 2],
@@ -340,9 +341,9 @@ impl InFlightQuery {
         self.subqueries[FAMILY_A_IDX].is_some() || self.subqueries[FAMILY_AAAA_IDX].is_some()
     }
 
-    fn deliver(&mut self, result: Result<Vec<SocketAddr>, DnsError>) {
+    fn deliver(&mut self, station: &Station<DnsActor>, result: Result<Vec<SocketAddr>, DnsError>) {
         if let Some(then) = self.then.take() {
-            let _ = self.sink.offer(then(result));
+            let _ = station.emit(then(result));
         }
     }
 }
@@ -353,15 +354,16 @@ impl Drop for InFlightQuery {
             sub.cancel_timer();
             sub.close_socket(None);
         }
-        if let Some(then) = self.then.take() {
-            let _ = self.sink.offer(then(Err(DnsError::Canceled)));
+        if let Some(then) = self.then.take()
+            && let Some(actor) = self.actor.upgrade()
+        {
+            let _ = actor.station.emit(then(Err(DnsError::Canceled)));
         }
     }
 }
 
 struct DnsState {
     io: Weak<AsyncIo>,
-    sink: Arc<QueueIngestSink>,
     config: Arc<DnsConfigSnapshot>,
     config_gen: u64,
     cache: DnsCache,
@@ -396,7 +398,6 @@ struct DnsActor {
     stopped: AtomicBool,
     next_query_id: AtomicU64,
     frame_seed: AtomicU64,
-    sink: Arc<QueueIngestSink>,
     state: SourceCell<DnsState>,
     station: Station<DnsActor>,
 }
@@ -487,12 +488,12 @@ impl DnsActor {
             return;
         };
         if state.stopping || state.finished || req.cancel.load(Ordering::Acquire) {
-            let _ = state.sink.offer(then(Err(DnsError::Canceled)));
+            let _ = self.station.emit(then(Err(DnsError::Canceled)));
             return;
         }
         let now = self.station.now();
         if req.deadline.is_some_and(|d| now >= d) {
-            let _ = state.sink.offer(then(Err(DnsError::Timeout)));
+            let _ = self.station.emit(then(Err(DnsError::Timeout)));
             return;
         }
 
@@ -509,7 +510,7 @@ impl DnsActor {
                     .map(|ip| SocketAddr::new(ip, req.port))
                     .collect())
             };
-            let _ = state.sink.offer(then(result));
+            let _ = self.station.emit(then(result));
             return;
         }
 
@@ -519,13 +520,13 @@ impl DnsActor {
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, req.port))
                 .collect();
-            let _ = state.sink.offer(then(Ok(addrs)));
+            let _ = self.station.emit(then(Ok(addrs)));
             return;
         }
 
         // Network resolution requires at least one configured upstream server.
         if state.config.config().servers.is_empty() {
-            let _ = state.sink.offer(then(Err(DnsError::NoServers)));
+            let _ = self.station.emit(then(Err(DnsError::NoServers)));
             return;
         }
 
@@ -542,7 +543,7 @@ impl DnsActor {
             deadline: req.deadline,
             config: state.config.clone(),
             config_gen: state.config_gen,
-            sink: state.sink.clone(),
+            actor: Arc::downgrade(self),
             then: Some(then),
             subqueries,
             outcomes: [None, None],
@@ -1770,13 +1771,13 @@ impl DnsActor {
             }
         };
 
-        query.deliver(result);
+        query.deliver(&self.station, result);
         self.maybe_finish_stop(state);
     }
 
     fn on_stop(self: &Arc<Self>, state: &mut DnsState, frame: FrameBox) {
         if state.finished {
-            let _ = state.sink.offer(frame);
+            let _ = self.station.emit(frame);
             return;
         }
         state.stops.push(frame);
@@ -1809,12 +1810,12 @@ impl DnsActor {
             state.cache.clear();
             state.io = Weak::new();
             for stop_frame in take(&mut state.stops) {
-                let _ = state.sink.offer(stop_frame);
+                let _ = self.station.emit(stop_frame);
             }
         }
         if state.finished && state.released && !state.completed {
             state.completed = true;
-            self.station.complete();
+            self.station.finish();
         }
     }
 }
@@ -1832,9 +1833,8 @@ impl Drop for ResolverHandleInner {
 
 /// Lattice-native, non-blocking, immediately cancellable RFC 1035 / EDNS0 DNS resolver.
 ///
-/// Runs as a single-writer `LatticeSource` (`Station` + `SourceCell`) over `AsyncIo` UDP and
-/// TCP sockets with zero locks and zero `unsafe` code. Cheap to clone; dropping the last
-/// clone triggers graceful cancellation and detaches the source from the lattice.
+/// Thread safe (`Send + Sync`, cheap to clone). Dropping the last clone cancels any in-flight
+/// lookups, drains emitted result and stop frames, and detaches the resolver from the lattice.
 #[derive(Clone)]
 pub struct AsyncDnsResolver {
     inner: Arc<ResolverHandleInner>,
@@ -1843,15 +1843,14 @@ pub struct AsyncDnsResolver {
 impl AsyncDnsResolver {
     /// Validates `config`, creates the resolver source, and attaches it to `lattice`.
     ///
-    /// `io` and `sink.delegate()` must be attached to `lattice` by the caller.
+    /// `io` must be attached to `lattice` by the caller.
     pub fn start(
         lattice: &Arc<ControlPlaneLattice>,
         io: &Arc<AsyncIo>,
-        sink: &Arc<QueueIngestSink>,
         clock: Clock,
         config: DnsResolverConfig,
     ) -> Result<Self, DnsConfigError> {
-        let actor = Self::new_actor(io, sink, clock, config)?;
+        let actor = Self::new_actor(io, clock, config)?;
 
         if lattice.add_upstream(actor.clone()).is_err() {
             return Err(DnsConfigError::LatticeAttachFailed);
@@ -1865,7 +1864,6 @@ impl AsyncDnsResolver {
     /// The resolver's source, not yet attached to a lattice.
     fn new_actor(
         io: &Arc<AsyncIo>,
-        sink: &Arc<QueueIngestSink>,
         clock: Clock,
         config: DnsResolverConfig,
     ) -> Result<Arc<DnsActor>, DnsConfigError> {
@@ -1879,10 +1877,8 @@ impl AsyncDnsResolver {
                 stopped: AtomicBool::new(false),
                 next_query_id: AtomicU64::new(1),
                 frame_seed: AtomicU64::new(addr_seed),
-                sink: sink.clone(),
                 state: SourceCell::new(DnsState {
                     io: Arc::downgrade(io),
-                    sink: sink.clone(),
                     config: snapshot,
                     config_gen: 1,
                     cache,
@@ -1902,8 +1898,7 @@ impl AsyncDnsResolver {
         Ok(actor)
     }
 
-    /// Publishes a new validated immutable [`DnsConfigSnapshot`] via the resolver's
-    /// non-refusable `ControlInbox` (`ES-7`).
+    /// Publishes a new validated immutable [`DnsConfigSnapshot`] (`ES-7`).
     ///
     /// Already in-flight queries finish against their pinned previous snapshot; subsequent
     /// lookups observe the new static hosts, upstream servers, and cache settings without
@@ -1916,7 +1911,7 @@ impl AsyncDnsResolver {
     }
 
     /// Stops intake, cancels all in-flight DNS operations, closes ephemeral sockets as they
-    /// reap, and offers `stopped` to the ingest sink once drained (`ES-6`).
+    /// reap, and delivers `stopped` once drained (`ES-6`).
     ///
     /// Idempotent: calling `stop` more than once delivers each `stopped` frame cleanly.
     pub fn stop(&self, stopped: FrameBox) {
@@ -1945,13 +1940,15 @@ impl DnsResolver for AsyncDnsResolver {
             return Err(Refused::new(RefuseReason::Closed, then));
         }
         if cancel.load(Ordering::Acquire) {
-            let _ = actor.sink.offer(then(Err(DnsError::Canceled)));
+            let _ = actor.station.emit(then(Err(DnsError::Canceled)));
             return Ok(DnsCancelHandle::completed(cancel.clone()));
         }
 
         // O(1) synchronous IP literal fast path (IPv4, plain IPv6, bracketed IPv6).
         if let Some(ip) = parse_ip_literal(host) {
-            let _ = actor.sink.offer(then(Ok(vec![SocketAddr::new(ip, port)])));
+            let _ = actor
+                .station
+                .emit(then(Ok(vec![SocketAddr::new(ip, port)])));
             return Ok(DnsCancelHandle::completed(cancel.clone()));
         }
 
@@ -1959,17 +1956,18 @@ impl DnsResolver for AsyncDnsResolver {
         let normalized = match normalize_host(host) {
             Ok(name) => name,
             Err(err) => {
-                let _ = actor.sink.offer(then(Err(err)));
+                let _ = actor.station.emit(then(Err(err)));
                 return Ok(DnsCancelHandle::completed(cancel.clone()));
             }
         };
 
         let query_id = actor.next_query_id.fetch_add(1, Ordering::Relaxed);
         let weak_actor = Arc::downgrade(actor);
+        let cancel_actor = weak_actor.clone();
         let cancel_handle = DnsCancelHandle::with_hook(
             cancel.clone(),
             Arc::new(move || {
-                if let Some(actor) = weak_actor.upgrade() {
+                if let Some(actor) = cancel_actor.upgrade() {
                     actor.station.post(DnsEvent::CancelQuery(query_id));
                 }
             }),
@@ -1981,7 +1979,7 @@ impl DnsResolver for AsyncDnsResolver {
             port,
             cancel: cancel.clone(),
             deadline,
-            sink: actor.sink.clone(),
+            actor: weak_actor,
             then: Some(then),
         }));
 

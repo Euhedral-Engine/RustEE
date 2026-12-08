@@ -7324,13 +7324,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             if let Some(ext) = config.dns_resolver.clone() {
                 (Some(ext), None)
             } else if let Some(dns_cfg) = config.dns_config.clone() {
-                let resolver = match AsyncDnsResolver::start(
-                    lattice,
-                    io,
-                    &notify_sink,
-                    clock.clone(),
-                    dns_cfg,
-                ) {
+                let resolver = match AsyncDnsResolver::start(lattice, io, clock.clone(), dns_cfg) {
                     Ok(r) => r,
                     Err(err) => {
                         notify_sink.complete_gracefully();

@@ -23,7 +23,6 @@ use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
 use euhedral_graph::clock::Clock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
@@ -82,20 +81,17 @@ fn signal_frame() -> (FrameBox, Receiver<()>) {
 struct Fixture {
     lattice: Arc<ControlPlaneLattice>,
     io: Arc<AsyncIo>,
-    sink: Arc<QueueIngestSink>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let lattice = start_lattice();
         let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).unwrap();
-        let sink = Arc::new(QueueIngestSink::new());
-        lattice.add_upstream(sink.delegate()).unwrap();
-        Self { lattice, io, sink }
+        Self { lattice, io }
     }
 
     fn start_resolver(&self, config: DnsResolverConfig) -> AsyncDnsResolver {
-        AsyncDnsResolver::start(&self.lattice, &self.io, &self.sink, Clock::wall(), config)
+        AsyncDnsResolver::start(&self.lattice, &self.io, Clock::wall(), config)
             .expect("start AsyncDnsResolver")
     }
 
@@ -145,7 +141,6 @@ impl Fixture {
             "no AsyncIo operations left pending after resolver stop"
         );
         self.io.complete_gracefully();
-        self.sink.complete_gracefully();
         self.lattice.close();
     }
 }
@@ -1086,4 +1081,81 @@ fn dual_stack_partial_success_with_family_error_is_returned_but_not_cached() {
     );
 
     fixture.finish(resolver);
+}
+
+#[test]
+fn delivers_ordered_and_unordered_outcomes_and_stop_after_immediate_drop_without_ingest_sink() {
+    let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+    let mock = MockDnsServer::start(
+        Box::new(move |txid, qname, qtype| {
+            UdpBehavior::Reply(build_dns_reply(
+                txid,
+                qname,
+                qtype,
+                0,
+                false,
+                &[],
+                &[(qname, ip, 60)],
+            ))
+        }),
+        None,
+    );
+
+    let fixture = Fixture::new();
+    let config = DnsResolverConfig {
+        servers: vec![mock.addr],
+        family_preference: IpFamilyPreference::V4Only,
+        ..DnsResolverConfig::default()
+    };
+    let resolver = fixture.start_resolver(config);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Unordered continuation frame (pullable by workers directly).
+    let (unordered_tx, unordered_rx) = channel();
+    let _ = resolver
+        .resolve(
+            "unordered.native.test",
+            443,
+            &cancel,
+            None,
+            Box::new(move |outcome| {
+                let mut header = FrameHeader::new(21);
+                header.randomize_hash(99);
+                FrameBox::new(
+                    header,
+                    DeliverOutcome {
+                        tx: Some(unordered_tx),
+                        outcome: Some(outcome),
+                    },
+                )
+            }),
+        )
+        .unwrap_or_else(|r| panic!("resolve refused: {}", r.reason));
+    assert_eq!(
+        unordered_rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(ip, 443)]
+    );
+
+    // Ordered continuation frame (routed through request()).
+    let (_, ordered_rx) = fixture.resolve(&resolver, "ordered.native.test", 8443, &cancel, None);
+    assert_eq!(
+        ordered_rx.recv_timeout(PATIENCE).unwrap().unwrap(),
+        vec![SocketAddr::new(ip, 8443)]
+    );
+
+    // Call stop() and immediately drop(resolver) before awaiting the stop waiter: the resolver's
+    // Station must drain the emitted stop frame before detaching from the lattice.
+    let (stop_tx, stop_rx) = channel();
+    let mut stop_header = FrameHeader::new(22);
+    stop_header.randomize_hash(77);
+    let stop_frame = FrameBox::new(stop_header, NotifyFrame { tx: Some(stop_tx) });
+    resolver.stop(stop_frame);
+    drop(resolver);
+
+    stop_rx
+        .recv_timeout(PATIENCE)
+        .expect("stop waiter drained before resolver source completed");
+    assert_eq!(fixture.io.pending(), 0);
+    fixture.io.complete_gracefully();
+    fixture.lattice.close();
 }
