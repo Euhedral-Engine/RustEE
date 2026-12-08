@@ -372,6 +372,8 @@ impl<H: HttpService> TcpListenerSource<H> {
             }
         }
         let _ = self.final_conns.set(conns);
+        // Symmetric Dekker pair with `ServerControlImpl::escalate_now` (`escalated_flag.store`,
+        // `fence(SeqCst)`, `final_conns.get()`).
         fence(Ordering::SeqCst);
         if (state.escalated || self.escalated_flag.load(Ordering::SeqCst))
             && let Some(frozen) = self.final_conns.get()

@@ -76,8 +76,9 @@ struct ReadyFrames {
 /// Pullable MPSC ready-frame queue with single-frame `peeked` retention for `stop(&frame)` and
 /// graceful drain-before-complete via [`ClosableCount`].
 ///
-/// Implements [`FrameSink`] so handles (`CancelHandle`, `DrainHandle`, `PeerEofHandle`,
-/// `StreamTxBudget`) can deliver woken waiter frames directly into a source's own ready queue.
+/// External handles (`CancelHandle`, `DrainHandle`, `PeerEofHandle`, `StreamTxBudget`) hold a
+/// [`WeakReadySink`] instead of a strong `Arc<ReadyQueue>` so undrained frames inside the queue
+/// cannot form a reference cycle on immediate [`ReadyQueue::complete`].
 pub(crate) struct ReadyQueue {
     tx: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
     frames: SourceCell<ReadyFrames>,
@@ -287,10 +288,27 @@ impl ReadyQueue {
     }
 }
 
-impl FrameSink for ReadyQueue {
+/// Weak [`FrameSink`] handle into a [`ReadyQueue`].
+///
+/// Breaks the reference cycle between undrained frames queued inside a [`ReadyQueue`] and stream
+/// handles stored inside those frames (`ServerResponder` -> `CancelHandle` / `DrainHandle` /
+/// `PeerEofHandle` / `StreamTxBudget`). Once the owning source drops its `Arc<ReadyQueue>`,
+/// `offer` returns `Err(frame)` untouched.
+pub(crate) struct WeakReadySink(Weak<ReadyQueue>);
+
+impl WeakReadySink {
+    pub(crate) fn new(queue: &Arc<ReadyQueue>) -> Self {
+        Self(Arc::downgrade(queue))
+    }
+}
+
+impl FrameSink for WeakReadySink {
     #[inline]
     fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        ReadyQueue::offer(self, frame)
+        match self.0.upgrade() {
+            Some(queue) => queue.offer(frame),
+            None => Err(frame),
+        }
     }
 }
 

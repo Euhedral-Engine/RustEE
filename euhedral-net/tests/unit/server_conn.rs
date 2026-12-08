@@ -1954,7 +1954,7 @@ fn h1_pipelined_unary_out_of_order_completion_and_streaming_upgrade_barriers() {
     stream_sender.complete().expect("complete /stream");
     run_visit_and_ready_frames(&mut rig);
 
-    // Once /stream completes, /ws (Upgrade barrier) starts and closes cleanly with Connection: close.
+    // Once /stream completes, /ws (Upgrade barrier) starts and answers 200 in wire order.
     let (t_ws, mut d_ws) = detached_rx.poll().expect("/ws starts after /stream");
     assert_eq!(t_ws, "/ws");
     d_ws.respond(
@@ -2235,4 +2235,563 @@ fn stop_barrier_source_delivers_waiters_only_after_done_and_completes_after_hand
         barrier.is_complete(),
         "StopBarrier must complete once drained after HttpServerHandle drops"
     );
+}
+
+#[derive(Clone)]
+struct DropCountingService {
+    guard: Arc<DropFlag>,
+}
+
+struct DropFlag {
+    dropped: Arc<AtomicU32>,
+}
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl HttpService for DropCountingService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::SingleResponse,
+            ordered: false,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        _inbound: &mut ServerInbound,
+        _responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        let _ = &self.guard;
+        Ok(())
+    }
+}
+
+#[test]
+fn weak_ready_sink_breaks_cycle_and_drops_undrained_http_frame_on_complete() {
+    let dropped = Arc::new(AtomicU32::new(0));
+    let service = DropCountingService {
+        guard: Arc::new(DropFlag {
+            dropped: Arc::clone(&dropped),
+        }),
+    };
+    let rig = Rig::with_service(service, Weak::new());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
+        let mut st = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+        // Feed a request so an HttpFrame (holding ServerResponder -> CancelHandle/DrainHandle/
+        // PeerEofHandle -> WeakReadySink) is enqueued in rig.source.ready, and leave it undrained.
+        rig.source.feed_h1_piece(
+            &mut st,
+            Piece::from_static(b"GET /queued HTTP/1.1\r\nHost: x\r\n\r\n"),
+        );
+    }
+
+    assert!(
+        rig.source.ready.has_ready(),
+        "HttpFrame must remain queued undrained in ReadyQueue"
+    );
+    let source_weak = Arc::downgrade(&rig.source);
+    let ready_weak = Arc::downgrade(&rig.source.ready);
+    let sink = rig.source.ready_sink();
+    assert_eq!(source_weak.strong_count(), 1);
+    assert_eq!(
+        ready_weak.strong_count(),
+        1,
+        "stream handles inside queued HttpFrame must not hold strong Arc<ReadyQueue> clones"
+    );
+    assert_eq!(dropped.load(Ordering::Acquire), 0);
+
+    // Complete immediately without draining and drop the connection source.
+    rig.source.complete();
+    drop(rig);
+
+    assert_eq!(
+        source_weak.strong_count(),
+        0,
+        "TcpConnSource must drop immediately"
+    );
+    assert_eq!(
+        ready_weak.strong_count(),
+        0,
+        "ReadyQueue must drop immediately with no reference cycle"
+    );
+    assert_eq!(
+        dropped.load(Ordering::Acquire),
+        1,
+        "undrained HttpFrame and its DropCountingService clone must be dropped"
+    );
+    let rejected = sink.offer(BenchmarkFrame::new(0x9001, None).into_box());
+    assert!(
+        rejected.is_err(),
+        "WeakReadySink::offer must return Err(frame) after ReadyQueue drops"
+    );
+}
+
+#[derive(Clone)]
+struct BodyCaptureDetachService {
+    captured: Arc<MpscQueue<(String, Vec<u8>, DetachedResponder)>>,
+}
+
+impl HttpService for BodyCaptureDetachService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::SingleResponse,
+            ordered: false,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if let ServerInbound::Request { head, body, .. } = inbound
+            && let Some(d) = responder.take()
+        {
+            let target = String::from_utf8_lossy(head.target.as_slice()).into_owned();
+            let mut bytes = Vec::with_capacity(body.len_bytes());
+            for piece in body.iter() {
+                bytes.extend_from_slice(piece.as_ref());
+            }
+            let _ = self.captured.producer().offer((target, bytes, d));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn h1_split_segment_post_with_connection_close_and_http10_completes_body() {
+    use std::io::{Read, Write};
+
+    for (raw_part1, raw_part2, expected_target, expected_body) in [
+        (
+            &b"POST /close-post HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhell"[..],
+            &b"oworldGET /trailing HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            "/close-post",
+            &b"helloworld"[..],
+        ),
+        (
+            &b"POST /http10-post HTTP/1.0\r\nHost: x\r\nContent-Length: 6\r\n\r\nab"[..],
+            &b"cdef"[..],
+            "/http10-post",
+            &b"abcdef"[..],
+        ),
+    ] {
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+        let captured_q = Arc::new(MpscQueue::<(String, Vec<u8>, DetachedResponder)>::bounded(8));
+        let mut captured_rx = captured_q.consumer();
+        let mut rig = Rig::with_service(
+            BodyCaptureDetachService {
+                captured: Arc::clone(&captured_q),
+            },
+            Arc::downgrade(&io),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let (accepted, _) = listener.accept().expect("accept");
+        {
+            let mut st = rig.source.state.enter();
+            assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+            rig.source.drive_conn(&mut st);
+        }
+
+        // Segment 1 sets h1_pipeline_stopped = true (keep_alive == false) while still reading body.
+        client.write_all(raw_part1).expect("write segment 1");
+        reap_io_until(
+            &io,
+            &mut rig,
+            "segment 1 head parsed and reading body",
+            |r| {
+                r.source
+                    .state
+                    .enter()
+                    .conn
+                    .as_ref()
+                    .is_some_and(|c| c.h1_pipeline_stopped && c.h1_reading_body_gen.is_some())
+            },
+        );
+        assert!(
+            captured_rx.poll().is_none(),
+            "request must wait for remaining body bytes"
+        );
+
+        // Segment 2 completes the body (and in the HTTP/1.1 case appends a trailing request head).
+        client.write_all(raw_part2).expect("write segment 2");
+        let mut dispatched = None;
+        reap_io_until(
+            &io,
+            &mut rig,
+            "split-segment body must complete without deadlocking",
+            |_| {
+                dispatched = captured_rx.poll();
+                dispatched.is_some()
+            },
+        );
+        let (target, body, mut responder) = dispatched.expect("request dispatched");
+        assert_eq!(target, expected_target);
+        assert_eq!(body.as_slice(), expected_body);
+        assert!(
+            captured_rx.poll().is_none(),
+            "trailing request head after Connection: close must never be accepted"
+        );
+
+        responder
+            .respond(
+                ResponseHead::new(200),
+                PieceChain::single(Piece::from_static(b"ok")),
+            )
+            .expect("respond");
+        reap_io_until(
+            &io,
+            &mut rig,
+            "connection closes after split-segment close POST",
+            |r| r.source.state.enter().conn.is_none(),
+        );
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).expect("read response");
+        let wire_lower = String::from_utf8_lossy(&wire).to_ascii_lowercase();
+        assert!(wire_lower.contains("200 ok"), "got: {wire_lower:?}");
+        assert!(
+            wire_lower.contains("connection: close"),
+            "expected connection: close, got: {wire_lower:?}"
+        );
+    }
+}
+
+#[test]
+fn h1_graceful_stop_mid_body_finishes_active_request_and_refuses_trailing_head() {
+    use std::io::{Read, Write};
+
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let captured_q = Arc::new(MpscQueue::<(String, Vec<u8>, DetachedResponder)>::bounded(
+        8,
+    ));
+    let mut captured_rx = captured_q.consumer();
+    let mut rig = Rig::with_service(
+        BodyCaptureDetachService {
+            captured: Arc::clone(&captured_q),
+        },
+        Arc::downgrade(&io),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
+        let mut st = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+        rig.source.drive_conn(&mut st);
+    }
+
+    // Segment 1 starts a keep-alive POST with an incomplete body.
+    client
+        .write_all(b"POST /in-flight HTTP/1.1\r\nHost: x\r\nContent-Length: 8\r\n\r\npart")
+        .expect("write segment 1");
+    reap_io_until(
+        &io,
+        &mut rig,
+        "segment 1 head parsed and waiting for remaining body",
+        |r| {
+            r.source
+                .state
+                .enter()
+                .conn
+                .as_ref()
+                .is_some_and(|c| c.h1_reading_body_gen.is_some())
+        },
+    );
+    assert!(captured_rx.poll().is_none());
+
+    // Graceful stop arrives mid-body, setting stop_policy and h1_pipeline_stopped = true.
+    assert!(rig.barrier.begin_stop());
+    rig.source
+        .post_control(ConnControl::DrainOrStop(StopPolicy {
+            drain_limit: Some(Duration::from_secs(10)),
+            ..StopPolicy::default()
+        }));
+    run_visit_and_ready_frames(&mut rig);
+    {
+        let st = rig.source.state.enter();
+        let conn = st.conn.as_ref().expect("conn stays open for active body");
+        assert!(conn.h1_pipeline_stopped);
+        assert!(conn.h1_reading_body_gen.is_some());
+    }
+
+    // Segment 2 delivers the rest of the body plus a trailing pipelined request head.
+    client
+        .write_all(b"1234GET /after-stop HTTP/1.1\r\nHost: x\r\n\r\n")
+        .expect("write segment 2");
+    let mut dispatched = None;
+    reap_io_until(
+        &io,
+        &mut rig,
+        "in-flight body must finish after graceful stop",
+        |_| {
+            dispatched = captured_rx.poll();
+            dispatched.is_some()
+        },
+    );
+
+    let (target, body, mut responder) = dispatched.expect("request dispatched");
+    assert_eq!(target, "/in-flight");
+    assert_eq!(body.as_slice(), b"part1234");
+    assert!(
+        captured_rx.poll().is_none(),
+        "trailing request head after graceful stop must not be accepted"
+    );
+
+    responder
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"drained")),
+        )
+        .expect("respond");
+    reap_io_until(
+        &io,
+        &mut rig,
+        "connection closes after draining in-flight POST",
+        |r| r.source.state.enter().conn.is_none(),
+    );
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).expect("read response");
+    let wire_lower = String::from_utf8_lossy(&wire).to_ascii_lowercase();
+    assert!(wire_lower.contains("drained"), "got: {wire_lower:?}");
+    assert!(
+        wire_lower.contains("connection: close"),
+        "graceful stop final response must carry connection: close, got: {wire_lower:?}"
+    );
+}
+
+#[derive(Clone)]
+struct EarlyAndDetachService {
+    detached: Arc<MpscQueue<(String, DetachedResponder)>>,
+}
+
+impl HttpService for EarlyAndDetachService {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        if head.target.as_slice() == b"/early" {
+            RouteDecision::EarlyResponse {
+                head: ResponseHead::new(200),
+                body: PieceChain::single(Piece::from_static(b"early-ok")),
+            }
+        } else {
+            RouteDecision::Handle {
+                method: CommunicationMethod::SingleResponse,
+                ordered: false,
+                max_body_bytes: None,
+            }
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if let ServerInbound::Request { head, .. } = inbound
+            && let Some(d) = responder.take()
+        {
+            let target = String::from_utf8_lossy(head.target.as_slice()).into_owned();
+            let _ = self.detached.producer().offer((target, d));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn h1_early_response_with_two_leftover_pieces_preserves_byte_order() {
+    use std::io::Read;
+
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let detached_q = Arc::new(MpscQueue::<(String, DetachedResponder)>::bounded(8));
+    let mut detached_rx = detached_q.consumer();
+    let mut rig = Rig::with_service(
+        EarlyAndDetachService {
+            detached: Arc::clone(&detached_q),
+        },
+        Arc::downgrade(&io),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
+        let mut st = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+    }
+
+    // Stage two rx_leftover pieces where piece_1 ends mid-request-line of request 2 and piece_2
+    // completes it. EarlyResponse on request 1 must NOT re-enter pump_h1_rx and pop piece_2
+    // ahead of piece_1's remaining bytes.
+    {
+        let mut st = rig.source.state.enter();
+        {
+            let conn = st.conn.as_mut().expect("conn alive");
+            conn.rx_leftover.push_back(Piece::from_static(
+                b"GET /early HTTP/1.1\r\nHost: x\r\n\r\nGET /second-",
+            ));
+            conn.rx_leftover
+                .push_back(Piece::from_static(b"long-path HTTP/1.1\r\nHost: x\r\n\r\n"));
+        }
+        rig.source.pump_h1_rx(&mut st);
+        rig.source.drive_conn(&mut st);
+    }
+
+    // Drain and execute the dispatched frame for /second-long-path.
+    while let Some(frame) = rig.pull_ready_frame() {
+        DefaultExecutor::new().run(frame);
+    }
+
+    let (target, mut responder) = detached_rx
+        .poll()
+        .expect("second request split across piece_1 tail and piece_2 must parse cleanly");
+    assert_eq!(target, "/second-long-path");
+    assert_eq!(
+        rig.source.state.enter().counters.parse_errors(),
+        0,
+        "byte stream order must not be scrambled into a parse error"
+    );
+
+    responder
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"second-ok")),
+        )
+        .expect("respond /second-long-path");
+    run_visit_and_ready_frames(&mut rig);
+
+    let mut wire = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&wire).contains("second-ok") {
+        assert!(Instant::now() < deadline, "timed out reading wire");
+        reap_io_into_conn(&io, &mut rig);
+        let mut tmp = [0u8; 1024];
+        if let Ok(n) = client.read(&mut tmp)
+            && n > 0
+        {
+            wire.extend_from_slice(&tmp[..n]);
+        }
+    }
+    let wire_str = String::from_utf8_lossy(&wire);
+    let p_early = wire_str.find("early-ok").expect("early-ok present");
+    let p_second = wire_str.find("second-ok").expect("second-ok present");
+    assert!(
+        p_early < p_second,
+        "early-ok must precede second-ok, got: {wire_str:?}"
+    );
+}
+
+#[derive(Clone)]
+struct ErrorModeService;
+
+impl HttpService for ErrorModeService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::SingleResponse,
+            ordered: false,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        let ServerInbound::Request { head, .. } = inbound else {
+            return Ok(());
+        };
+        if head.target.as_slice().starts_with(b"/fail") {
+            return Err(FrameError::failed(std::io::Error::other(
+                "synthetic frame failure",
+            )));
+        }
+        responder
+            .send_error(
+                503,
+                ServerErrorOrigin::ServiceUnavailable,
+                crate::message::HeaderList::new(),
+                PieceChain::single(Piece::from_static(b"unavailable")),
+            )
+            .expect("send_error");
+        Ok(())
+    }
+}
+
+#[test]
+fn h1_pipelined_error_replies_honor_keep_alive_false_on_close_and_http10() {
+    use std::io::Read;
+
+    for (raw_req, expected_status) in [
+        (
+            &b"GET /err-close HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"[..],
+            "503",
+        ),
+        (
+            &b"GET /fail-close HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"[..],
+            "500",
+        ),
+        (&b"GET /err-http10 HTTP/1.0\r\nHost: x\r\n\r\n"[..], "503"),
+        (&b"GET /fail-http10 HTTP/1.0\r\nHost: x\r\n\r\n"[..], "500"),
+    ] {
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+        let mut rig = Rig::with_service(ErrorModeService, Arc::downgrade(&io));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let (accepted, _) = listener.accept().expect("accept");
+        {
+            let mut st = rig.source.state.enter();
+            assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+        }
+
+        post_bytes(&rig.source, raw_req);
+        run_visit_and_ready_frames(&mut rig);
+        reap_io_until(
+            &io,
+            &mut rig,
+            "connection closes after non-keep-alive error reply",
+            |r| r.source.state.enter().conn.is_none(),
+        );
+
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).expect("read error response");
+        let wire_lower = String::from_utf8_lossy(&wire).to_ascii_lowercase();
+        assert!(
+            wire_lower.contains(&format!("http/1.1 {expected_status}")),
+            "expected status {expected_status}, got: {wire_lower:?}"
+        );
+        assert!(
+            wire_lower.contains("connection: close"),
+            "non-keep-alive pipelined error must send connection: close, got: {wire_lower:?}"
+        );
+    }
 }

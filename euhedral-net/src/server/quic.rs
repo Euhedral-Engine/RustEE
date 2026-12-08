@@ -46,7 +46,7 @@ use crate::message::{KnownHeader, RequestHead, ResponseHead, Version};
 use crate::piece::PieceChain;
 use crate::proto::h3::frame::H3ErrorCode;
 use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit};
-use crate::station::ReadyQueue;
+use crate::station::{ReadyQueue, WeakReadySink};
 use crate::timeouts::Timeouts;
 use crate::tls::TlsServerConfig;
 
@@ -426,6 +426,7 @@ impl<H: HttpService> Drop for QuicKeyFrame<H> {
 pub(crate) struct QuicEndpointSource<H: HttpService> {
     downstream: DownstreamSlot,
     ready: Arc<ReadyQueue>,
+    ready_sink: Arc<dyn FrameSink>,
     events_pending: Arc<AtomicU64>,
     frame_seed: AtomicU64,
     key: KeySlot<QuicKeyFrame<H>>,
@@ -495,11 +496,15 @@ impl<H: HttpService> QuicEndpointSource<H> {
             events_pending: Arc::clone(&events_pending),
         });
 
+        let ready = Arc::new(ReadyQueue::new());
+        let ready_sink: Arc<dyn FrameSink> = Arc::new(WeakReadySink::new(&ready));
+
         let source = Arc::new_cyclic(|me: &Weak<Self>| {
             let seed = mix_with_zero_check(me.as_ptr().cast::<()>().addr() as u64 ^ 0x4833_5352);
             Self {
                 downstream: DownstreamSlot::new(),
-                ready: Arc::new(ReadyQueue::new()),
+                ready,
+                ready_sink,
                 events_pending,
                 frame_seed: AtomicU64::new(seed),
                 key: KeySlot::with_key(QuicKeyFrame::new(me.clone())),
@@ -1299,7 +1304,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.next_stream_gen = if next_gen == 0 { 1 } else { next_gen };
         let token = StreamToken::new(handle.0 as u32, gen_id);
         let stream_id_hash = mix_with_zero_check(token.as_u64() ^ (stream_id << 8) ^ 0x4833);
-        let ready_sink: Arc<dyn FrameSink> = Arc::clone(&self.ready) as Arc<dyn FrameSink>;
+        let ready_sink: Arc<dyn FrameSink> = Arc::clone(&self.ready_sink);
         let kill_switch = Arc::new(AtomicBool::new(false));
         let draining = Arc::new(AtomicBool::new(false));
         let cancel_handle = CancelHandle::with_control(

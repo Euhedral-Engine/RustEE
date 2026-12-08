@@ -36,7 +36,7 @@ use crate::proto::h1::H1ServerConn;
 use crate::proto::h2::frame::{CLIENT_PREFACE, H2ErrorCode};
 #[cfg(feature = "http2")]
 use crate::proto::h2::{H2Conn, H2Event, H2Role};
-use crate::station::ReadyQueue;
+use crate::station::{ReadyQueue, WeakReadySink};
 use crate::timeouts::Timeouts;
 #[cfg(feature = "tls")]
 use crate::tls::{TlsPhase, TlsServerConfig};
@@ -396,6 +396,7 @@ pub(crate) struct TcpConnSource<H: HttpService> {
     conn_id: u32,
     downstream: DownstreamSlot,
     ready: Arc<ReadyQueue>,
+    ready_sink: Arc<dyn FrameSink>,
     events_pending: Arc<AtomicU64>,
     pub(crate) frame_seed: AtomicU64,
     key: KeySlot<ConnKeyFrame<H>>,
@@ -429,6 +430,9 @@ impl<H: HttpService> TcpConnSource<H> {
             events_pending: Arc::clone(&events_pending),
         });
 
+        let ready = Arc::new(ReadyQueue::new());
+        let ready_sink: Arc<dyn FrameSink> = Arc::new(WeakReadySink::new(&ready));
+
         Arc::new_cyclic(|me: &Weak<Self>| {
             let seed = mix_with_zero_check(
                 (me.as_ptr().cast::<()>().addr() as u64) ^ u64::from(conn_id).wrapping_add(1),
@@ -436,7 +440,8 @@ impl<H: HttpService> TcpConnSource<H> {
             Self {
                 conn_id,
                 downstream: DownstreamSlot::new(),
-                ready: Arc::new(ReadyQueue::new()),
+                ready,
+                ready_sink,
                 events_pending,
                 frame_seed: AtomicU64::new(seed),
                 key: KeySlot::with_key(ConnKeyFrame::new(me.clone())),
@@ -482,7 +487,7 @@ impl<H: HttpService> TcpConnSource<H> {
 
     #[inline]
     pub(crate) fn ready_sink(&self) -> Arc<dyn FrameSink> {
-        Arc::clone(&self.ready) as Arc<dyn FrameSink>
+        Arc::clone(&self.ready_sink)
     }
 
     #[inline]
@@ -1212,6 +1217,9 @@ impl<H: HttpService> TcpConnSource<H> {
                 for stream in conn.streams.values() {
                     stream.close_tx_budget();
                     stream.cancel_handle.cancel();
+                    if let Some(src) = &stream.subgraph_source {
+                        src.complete();
+                    }
                 }
                 if let Some(pipeline) = &mut conn.h1_pipeline {
                     pipeline.discard_all();

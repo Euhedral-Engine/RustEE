@@ -167,10 +167,11 @@ impl<H: HttpService> TcpConnSource<H> {
                 let Some(conn) = state.conn.as_mut() else {
                     return;
                 };
-                if conn.abort_now
-                    || conn.closing_after_tx
-                    || conn.h1_pipeline_stopped
-                    || conn.h1_deferred_barrier.is_some()
+                if conn.abort_now || conn.closing_after_tx {
+                    return;
+                }
+                if conn.h1_reading_body_gen.is_none()
+                    && (conn.h1_pipeline_stopped || conn.h1_deferred_barrier.is_some())
                 {
                     return;
                 }
@@ -251,13 +252,13 @@ impl<H: HttpService> TcpConnSource<H> {
                             false
                         };
                         if sequenced {
-                            self.drain_h1_sequencer(state);
+                            self.drain_h1_sequencer_only(state, false);
                         }
                         return;
                     }
                     Ok((used, ev)) => {
                         let _ = cur.split_to(used);
-                        let pause_after = self.handle_h1_event(state, ev);
+                        let pause_after = self.handle_h1_event(state, ev, !cur.is_empty());
                         if pause_after {
                             if let Some(conn) = state.conn.as_mut()
                                 && !cur.is_empty()
@@ -276,7 +277,12 @@ impl<H: HttpService> TcpConnSource<H> {
     }
 
     /// Handles one `H1RequestEvent`. Returns `true` if parsing should pause.
-    fn handle_h1_event(&self, state: &mut TcpConnState<H>, ev: H1RequestEvent) -> bool {
+    fn handle_h1_event(
+        &self,
+        state: &mut TcpConnState<H>,
+        ev: H1RequestEvent,
+        has_more_in_cur: bool,
+    ) -> bool {
         let max_pipelined = state.config.max_h1_pipelined_requests;
         match ev {
             H1RequestEvent::NeedMore => false,
@@ -287,7 +293,9 @@ impl<H: HttpService> TcpConnSource<H> {
                 expect_continue,
                 end_stream,
             } => {
-                if state.stop_policy.is_some() {
+                if state.stop_policy.is_some()
+                    || state.conn.as_ref().is_some_and(|c| c.h1_pipeline_stopped)
+                {
                     if let Some(conn) = state.conn.as_mut() {
                         conn.h1_pipeline_stopped = true;
                         if conn.streams.is_empty() && conn.h1_pending_pipeline() == 0 {
@@ -329,7 +337,7 @@ impl<H: HttpService> TcpConnSource<H> {
                                 force_close,
                             });
                         }
-                        self.drain_h1_sequencer(state);
+                        self.drain_h1_sequencer_only(state, has_more_in_cur);
                         let Some(conn) = state.conn.as_ref() else {
                             return true;
                         };
@@ -365,7 +373,7 @@ impl<H: HttpService> TcpConnSource<H> {
                                     force_close: true,
                                 });
                             }
-                            self.drain_h1_sequencer(state);
+                            self.drain_h1_sequencer_only(state, false);
                             return true;
                         }
 
@@ -523,7 +531,7 @@ impl<H: HttpService> TcpConnSource<H> {
                         false
                     };
                     if sequenced {
-                        self.drain_h1_sequencer(state);
+                        self.drain_h1_sequencer_only(state, false);
                     }
                     return true;
                 }
@@ -927,142 +935,158 @@ impl<H: HttpService> TcpConnSource<H> {
         }
     }
 
-    pub(crate) fn drain_h1_sequencer(&self, state: &mut TcpConnState<H>) {
+    /// Drains concluded [`Sequencer`] outputs into `tx_plain` without touching `rx_leftover`
+    /// or re-entering `pump_h1_rx`. Safe to call from inside `pump_h1_rx` / `handle_h1_event`
+    /// while the caller still holds unparsed bytes in a local slice (`has_unparsed_in_cur`).
+    fn drain_h1_sequencer_only(&self, state: &mut TcpConnState<H>, has_unparsed_in_cur: bool) {
         let stopping = state.stop_policy.is_some();
-        let max_pipelined = state.config.max_h1_pipelined_requests;
-        let mut deferred_to_start: Option<DeferredH1Barrier> = None;
-        let mut should_pump_next = false;
 
-        if let Some(conn) = state.conn.as_mut() {
-            loop {
-                let next = conn
-                    .h1_pipeline
-                    .as_mut()
-                    .and_then(H1Pipeline::poll_concluded);
-                let Some(out) = next else {
-                    break;
-                };
-                if conn.abort_now || conn.closing_after_tx {
-                    if let Some(gen_id) = out.gen_id() {
-                        cleanup_h1_stream(conn, gen_id, false);
-                    }
-                    continue;
+        let Some(conn) = state.conn.as_mut() else {
+            return;
+        };
+        loop {
+            let next = conn
+                .h1_pipeline
+                .as_mut()
+                .and_then(H1Pipeline::poll_concluded);
+            let Some(out) = next else {
+                break;
+            };
+            if conn.abort_now || conn.closing_after_tx {
+                if let Some(gen_id) = out.gen_id() {
+                    cleanup_h1_stream(conn, gen_id, false);
                 }
-                let pending_after = conn.h1_pending_pipeline();
-                let is_last = pending_after == 0
-                    && (stopping
-                        || conn.h1_pipeline_stopped
-                        || (conn.rx_leftover.is_empty() && conn.h1_deferred_barrier.is_none()));
+                continue;
+            }
+            let pending_after = conn.h1_pending_pipeline();
+            let is_last = pending_after == 0
+                && (stopping
+                    || conn.h1_pipeline_stopped
+                    || (!has_unparsed_in_cur
+                        && conn.rx_leftover.is_empty()
+                        && conn.h1_deferred_barrier.is_none()));
 
-                match out {
-                    H1SequencedOut::Response {
-                        gen_id,
-                        interim_heads,
-                        head,
-                        body,
-                        is_head_request,
-                        request_version,
-                        keep_alive,
-                        force_close,
-                    } => {
-                        let close_now =
-                            force_close || !keep_alive || ((stopping || conn.peer_eof) && is_last);
-                        if let Some(h1) = conn.proto.h1_mut() {
-                            for interim in &interim_heads {
-                                let _ = h1.encode_pipelined_response(
-                                    interim,
-                                    PieceChain::empty(),
-                                    is_head_request,
-                                    request_version,
-                                    true,
-                                    &mut conn.tx_plain,
-                                );
-                            }
-                            if h1
-                                .encode_pipelined_response(
-                                    &head,
-                                    body,
-                                    is_head_request,
-                                    request_version,
-                                    !close_now,
-                                    &mut conn.tx_plain,
-                                )
-                                .is_err()
-                            {
-                                h1.mark_closing();
-                                conn.closing_after_tx = true;
-                            } else if close_now {
-                                conn.closing_after_tx = true;
-                            }
-                        }
-                        if let Some(gen_id) = gen_id {
-                            cleanup_h1_stream(conn, gen_id, force_close);
-                        }
-                    }
-                    H1SequencedOut::Error {
-                        gen_id,
-                        reply,
-                        is_head_request,
-                        request_version,
-                        force_close,
-                    } => {
-                        let close_now = force_close || ((stopping || conn.peer_eof) && is_last);
-                        if let Some(h1) = conn.proto.h1_mut() {
-                            let mut head =
-                                ResponseHead::new(reply.status).with_version(Version::Http11);
-                            head.headers = reply.headers;
+            match out {
+                H1SequencedOut::Response {
+                    gen_id,
+                    interim_heads,
+                    head,
+                    body,
+                    is_head_request,
+                    request_version,
+                    keep_alive,
+                    force_close,
+                } => {
+                    let close_now =
+                        force_close || !keep_alive || ((stopping || conn.peer_eof) && is_last);
+                    if let Some(h1) = conn.proto.h1_mut() {
+                        for interim in &interim_heads {
                             let _ = h1.encode_pipelined_response(
+                                interim,
+                                PieceChain::empty(),
+                                is_head_request,
+                                request_version,
+                                true,
+                                &mut conn.tx_plain,
+                            );
+                        }
+                        if h1
+                            .encode_pipelined_response(
                                 &head,
-                                reply.body,
+                                body,
                                 is_head_request,
                                 request_version,
                                 !close_now,
                                 &mut conn.tx_plain,
-                            );
-                            if close_now {
-                                conn.closing_after_tx = true;
-                            }
-                        }
-                        if let Some(gen_id) = gen_id {
-                            cleanup_h1_stream(conn, gen_id, force_close);
+                            )
+                            .is_err()
+                        {
+                            h1.mark_closing();
+                            conn.closing_after_tx = true;
+                        } else if close_now {
+                            conn.closing_after_tx = true;
                         }
                     }
-                    H1SequencedOut::AbortConnection { gen_id } => {
-                        if let Some(gen_id) = gen_id {
-                            cleanup_h1_stream(conn, gen_id, true);
-                        }
-                        if let Some(h1) = conn.proto.h1_mut() {
-                            h1.mark_closing();
-                        }
-                        conn.closing_after_tx = true;
+                    if let Some(gen_id) = gen_id {
+                        cleanup_h1_stream(conn, gen_id, force_close);
                     }
                 }
-            }
-
-            if !conn.closing_after_tx && !conn.abort_now {
-                if conn.h1_pending_pipeline() == 0
-                    && conn.streams.is_empty()
-                    && conn.h1_deferred_barrier.is_some()
-                {
-                    deferred_to_start = conn.h1_deferred_barrier.take();
-                } else if conn.h1_barrier_gen.is_none()
-                    && conn.h1_deferred_barrier.is_none()
-                    && !conn.h1_pipeline_stopped
-                    && conn.h1_pending_pipeline() < max_pipelined
-                    && !conn.rx_leftover.is_empty()
-                {
-                    should_pump_next = true;
-                } else if conn.peer_eof
-                    && conn.streams.is_empty()
-                    && conn.h1_pending_pipeline() == 0
-                    && conn.rx_leftover.is_empty()
-                    && conn.h1_deferred_barrier.is_none()
-                {
+                H1SequencedOut::Error {
+                    gen_id,
+                    reply,
+                    is_head_request,
+                    request_version,
+                    force_close,
+                } => {
+                    let close_now = force_close || ((stopping || conn.peer_eof) && is_last);
+                    if let Some(h1) = conn.proto.h1_mut() {
+                        let mut head =
+                            ResponseHead::new(reply.status).with_version(Version::Http11);
+                        head.headers = reply.headers;
+                        let _ = h1.encode_pipelined_response(
+                            &head,
+                            reply.body,
+                            is_head_request,
+                            request_version,
+                            !close_now,
+                            &mut conn.tx_plain,
+                        );
+                        if close_now {
+                            conn.closing_after_tx = true;
+                        }
+                    }
+                    if let Some(gen_id) = gen_id {
+                        cleanup_h1_stream(conn, gen_id, force_close);
+                    }
+                }
+                H1SequencedOut::AbortConnection { gen_id } => {
+                    if let Some(gen_id) = gen_id {
+                        cleanup_h1_stream(conn, gen_id, true);
+                    }
                     if let Some(h1) = conn.proto.h1_mut() {
                         h1.mark_closing();
                     }
                     conn.closing_after_tx = true;
                 }
+            }
+        }
+    }
+
+    /// Drains concluded [`Sequencer`] outputs and resumes any deferred barrier or paused
+    /// `rx_leftover` parsing. Only called outside `pump_h1_rx`.
+    fn drain_h1_sequencer_and_resume(&self, state: &mut TcpConnState<H>) {
+        self.drain_h1_sequencer_only(state, false);
+
+        let max_pipelined = state.config.max_h1_pipelined_requests;
+        let mut deferred_to_start: Option<DeferredH1Barrier> = None;
+        let mut should_pump_next = false;
+
+        if let Some(conn) = state.conn.as_mut()
+            && !conn.closing_after_tx
+            && !conn.abort_now
+        {
+            if conn.h1_pending_pipeline() == 0
+                && conn.streams.is_empty()
+                && conn.h1_deferred_barrier.is_some()
+            {
+                deferred_to_start = conn.h1_deferred_barrier.take();
+            } else if conn.h1_barrier_gen.is_none()
+                && conn.h1_deferred_barrier.is_none()
+                && !conn.h1_pipeline_stopped
+                && conn.h1_pending_pipeline() < max_pipelined
+                && !conn.rx_leftover.is_empty()
+            {
+                should_pump_next = true;
+            } else if conn.peer_eof
+                && conn.streams.is_empty()
+                && conn.h1_pending_pipeline() == 0
+                && conn.rx_leftover.is_empty()
+                && conn.h1_deferred_barrier.is_none()
+            {
+                if let Some(h1) = conn.proto.h1_mut() {
+                    h1.mark_closing();
+                }
+                conn.closing_after_tx = true;
             }
         }
 
@@ -1152,7 +1176,12 @@ impl<H: HttpService> TcpConnSource<H> {
                 s.h1_slot.take().map(|slot| {
                     s.response_head_sent = true;
                     s.response_done = true;
-                    (slot, s.h1_is_head, s.h1_version, !s.request_ended)
+                    (
+                        slot,
+                        s.h1_is_head,
+                        s.h1_version,
+                        !s.request_ended || !s.h1_keep_alive,
+                    )
                 })
             });
             if let Some((slot, is_head_request, request_version, force_close)) = slot_info {
@@ -1197,7 +1226,7 @@ impl<H: HttpService> TcpConnSource<H> {
         };
 
         if sequenced {
-            self.drain_h1_sequencer(state);
+            self.drain_h1_sequencer_and_resume(state);
         } else if state.conn.as_ref().is_some_and(|c| !c.closing_after_tx) {
             self.pump_h1_rx(state);
         }
@@ -1492,7 +1521,7 @@ impl<H: HttpService> TcpConnSource<H> {
                         },
                         is_head_request: stream.h1_is_head,
                         request_version: stream.h1_version,
-                        force_close: !stream.request_ended,
+                        force_close: !stream.request_ended || !stream.h1_keep_alive,
                     });
                     completed_slot = true;
                 }
@@ -1519,7 +1548,7 @@ impl<H: HttpService> TcpConnSource<H> {
         }
 
         if completed_slot {
-            self.drain_h1_sequencer(state);
+            self.drain_h1_sequencer_and_resume(state);
         }
     }
 

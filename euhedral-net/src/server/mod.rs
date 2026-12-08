@@ -16,7 +16,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -731,6 +731,10 @@ impl<H: HttpService> ServerControl for ServerControlImpl<H> {
 
     fn escalate_now(&self) {
         self.escalated_flag.store(true, Ordering::SeqCst);
+        // Symmetric Dekker pair with `TcpListenerSource::finish_stop` (`final_conns.set`,
+        // `fence(SeqCst)`, `escalated_flag.load(SeqCst)`): `OnceLock::get` is Acquire, not
+        // SeqCst, so this fence is required to forbid both sides missing each other's write.
+        fence(Ordering::SeqCst);
         if let Some(listener) = &self.listener {
             listener.escalate_now();
         }
