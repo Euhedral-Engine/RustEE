@@ -1195,3 +1195,78 @@ fn finish_task_does_not_steal_cancel_flag_after_lifo_cell_reuse() {
     assert_index_matches_cells(&r.mover);
     assert!(r.planner.end_owner(lo).is_clean());
 }
+
+#[test]
+fn move_frame_pool_recycles_frames_including_after_panicking_handler() {
+    use euhedral_core::generics::AbstractExecutor;
+    use euhedral_core::impls::DefaultExecutor;
+
+    let r = make_rig([2, 2, 2], 8);
+    let [a, b, _] = r.locations;
+    let owner = r
+        .planner
+        .open_owner(OwnerSpec::new("owner", Priority(50), Scope::Process));
+    let panic_next = Arc::new(AtomicBool::new(false));
+    let panic_flag = panic_next.clone();
+    let id = r
+        .mover
+        .place(
+            owner,
+            a,
+            SLOT,
+            Arc::new(move |_| {
+                if panic_flag.swap(false, Ordering::AcqRel) {
+                    panic!("deliberate handler panic");
+                }
+            }),
+        )
+        .unwrap();
+
+    let source = r.mover.moves();
+    let mut target = b;
+    for round in 0..6 {
+        if round == 2 {
+            panic_next.store(true, Ordering::Release);
+        }
+        r.mover.move_to(id, target).unwrap();
+        settle(&r.mover);
+        let mut frames = Vec::new();
+        assert_eq!(source.pull(&mut |f| frames.push(f), &mut |_| false, 4), 1);
+        for f in frames {
+            DefaultExecutor::new().run(f);
+        }
+        target = if target == b { a } else { b };
+    }
+
+    let recycled = r
+        .mover
+        .frame_pool
+        .try_enter()
+        .expect("pool uncontended")
+        .total_recycled();
+    assert!(
+        recycled >= 5,
+        "expected MoveFrames to recycle across all rounds including after panic, got {recycled}"
+    );
+}
+
+#[test]
+fn mover_with_options_sets_key_pacing_windows_on_source() {
+    let r = make_rig([2, 2, 2], 8);
+    let [_, b, _] = r.locations;
+    let options = MoverOptions {
+        pacing_base: Duration::from_micros(75),
+        pacing_max: Duration::from_millis(2),
+    };
+    let mover = Mover::with_options(
+        &r.planner,
+        r.pools.clone(),
+        vec![r.copier.clone()],
+        Some(b),
+        8,
+        options,
+    )
+    .unwrap();
+    assert_eq!(mover.source.pacing.base_window(), Duration::from_micros(75));
+    assert_eq!(mover.source.pacing.max_window(), Duration::from_millis(2));
+}

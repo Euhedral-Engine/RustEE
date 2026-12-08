@@ -19,7 +19,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 | [`planner`](src/planner.rs) | `Planner`, `LocationSpec` / `LocationKind` / `LocationId`, `OwnerSpec` / `OwnerId`, `Priority`, `Scope`, `Claim`, `Elastic`, `ClaimResult`, `GiveBack` and the `GiveBacks` source, `Snapshot`, `LeakReport`. |
 | [`admission`](src/admission.rs) | `PlanRequest`, `PlanItem`, `Admission`, `Placed`, `Reservation`. |
 | [`arena`](src/arena.rs) | `SlotArena` / `SlotLease`, `ScratchArena` / `ScratchLease`, `BackendCalls`. |
-| [`tiers`](src/tiers.rs) | `TierPool`, `Mover` and the `Moves` lattice source, `ResidentId`, `MoveDone`, the `Copier` trait (plain and `start_pitched` copies), `PitchedCopy`, `HostCopier`, `MarkerRetired`. |
+| [`tiers`](src/tiers.rs) | `TierPool`, `Mover`, `MoverOptions`, `MoverOptionsError`, and the `Moves` lattice source, `ResidentId`, `MoveDone`, the `Copier` trait (plain and `start_pitched` copies), `PitchedCopy`, `HostCopier`, `MarkerRetired`. |
 | [`backend`](src/backend.rs) | The `Backend` trait, `Block`, `Allocation`, `Reaper` and `Retired`. |
 | [`deferred`](src/deferred.rs) | `DeferredCalls`, `Deferral`/`WeakDeferral`, `Ticket`, `Place`, `Bounds`: blocking driver calls held until the device is idle. |
 | [`host`](src/host.rs) | `HostMemory` (`total`, `available`, `HostMemory::from_snapshot`) and `probe_host_memory()`: reads the host memory limit and what is available. It sets no reserve. |

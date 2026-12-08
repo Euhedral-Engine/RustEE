@@ -21,25 +21,31 @@
 
 use std::cell::UnsafeCell;
 use std::cmp::Reverse;
+use std::convert::Infallible;
 use std::fmt;
 use std::mem::forget;
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
-use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, RunnableFrame, TypedFrame};
-use euhedral_core::generics::{KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::frames::{
+    Frame, FrameBox, FrameError, FrameHeader, NextStep, StepFrame, Stepper, TypedFrame,
+};
+use euhedral_core::generics::{
+    DownstreamSlot, FrameSink, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
+};
+use euhedral_core::impls::{FrameManager, Recycler};
 use euhedral_data_structures::collections::IndexedHeap;
-use euhedral_data_structures::pool::FreeIndexStack;
-use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::pool::{FreeIndexStack, MAX_CAPACITY};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, QueuedBatch, Single};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Marker, Timeline};
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
 use crate::backend::Retired;
 use crate::planner::{Claim, GiveBack, GiveBackHandler, LocationId, OwnerId, Planner, Priority};
-
-/// A lock-free queue's two ends.
-type Queue<T> = (Producer<T, Multi>, Consumer<T, Multi>);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Copiers
@@ -600,6 +606,84 @@ pub enum MoveError {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Options
+
+/// Configuration for [`Mover::with_options`].
+///
+/// Controls the polling backoff windows used by the [`Moves`] pump frame (`pacing_base` and
+/// `pacing_max`). Defaults match [`KeyPacing::BASE_WINDOW`] and [`KeyPacing::MAX_WINDOW`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoverOptions {
+    /// Initial backoff wait after an empty pump poll. Must be non-zero.
+    pub pacing_base: Duration,
+    /// Maximum backoff wait between empty pump polls. Must be at least `pacing_base`.
+    pub pacing_max: Duration,
+}
+
+impl Default for MoverOptions {
+    fn default() -> Self {
+        Self {
+            pacing_base: KeyPacing::BASE_WINDOW,
+            pacing_max: KeyPacing::MAX_WINDOW,
+        }
+    }
+}
+
+impl MoverOptions {
+    /// Validates these options before constructing a [`Mover`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MoverOptionsError`] if `pacing_base` is zero or `pacing_max < pacing_base`.
+    pub fn validate(&self) -> Result<(), MoverOptionsError> {
+        if self.pacing_base.is_zero() {
+            return Err(MoverOptionsError::ZeroPacingBase {
+                pacing_base: self.pacing_base,
+            });
+        }
+        if self.pacing_max < self.pacing_base {
+            return Err(MoverOptionsError::PacingMaxBelowBase {
+                pacing_base: self.pacing_base,
+                pacing_max: self.pacing_max,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Error returned when [`MoverOptions::validate`] or [`Mover::with_options`] rejects invalid
+/// options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoverOptionsError {
+    /// `pacing_base` was zero.
+    ZeroPacingBase { pacing_base: Duration },
+    /// `pacing_max` was shorter than `pacing_base`.
+    PacingMaxBelowBase {
+        pacing_base: Duration,
+        pacing_max: Duration,
+    },
+}
+
+impl fmt::Display for MoverOptionsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroPacingBase { pacing_base } => {
+                write!(f, "mover pacing_base must be non-zero, got {pacing_base:?}")
+            }
+            Self::PacingMaxBelowBase {
+                pacing_base,
+                pacing_max,
+            } => write!(
+                f,
+                "mover pacing_max ({pacing_max:?}) must be at least pacing_base ({pacing_base:?})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MoverOptionsError {}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Moves
 
 struct Hop {
@@ -608,7 +692,7 @@ struct Hop {
     claim: Claim,
 }
 
-struct MoveTask {
+struct ActiveMove {
     resident: ResidentId,
     bytes: u64,
     from: LocationId,
@@ -621,6 +705,116 @@ struct MoveTask {
     /// A spill for a give-back order: the source slot's budget goes back to the planner (the slot retires) rather
     /// than staying free in its pool, where bring-back would refill it at once.
     give_back: bool,
+}
+
+enum MovePhase {
+    Idle,
+    InFlight(ActiveMove),
+    Ready {
+        handler: MoveHandler,
+        done: MoveDone,
+    },
+}
+
+/// Pooled move state machine: carries an in-flight move while parked in `Mover::parked` and then
+/// executes its owner's completion handler on a lattice worker before recycling back to the pool.
+struct MoveStepper {
+    phase: MovePhase,
+}
+
+impl MoveStepper {
+    fn idle() -> Self {
+        Self {
+            phase: MovePhase::Idle,
+        }
+    }
+
+    fn set_in_flight(&mut self, active: ActiveMove) {
+        self.phase = MovePhase::InFlight(active);
+    }
+
+    fn active_mut(&mut self) -> Option<&mut ActiveMove> {
+        match &mut self.phase {
+            MovePhase::InFlight(active) => Some(active),
+            _ => None,
+        }
+    }
+
+    fn take_active(&mut self) -> Option<ActiveMove> {
+        match std::mem::replace(&mut self.phase, MovePhase::Idle) {
+            MovePhase::InFlight(active) => Some(active),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+
+    fn set_ready(&mut self, handler: MoveHandler, done: MoveDone) {
+        self.phase = MovePhase::Ready { handler, done };
+    }
+
+    fn take_ready(&mut self) -> Option<(MoveHandler, MoveDone)> {
+        match std::mem::replace(&mut self.phase, MovePhase::Idle) {
+            MovePhase::Ready { handler, done } => Some((handler, done)),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+}
+
+impl Stepper for MoveStepper {
+    type Terminal = ();
+    type Parker = Infallible;
+    type AfterRecycle = ();
+
+    fn execute_step(&mut self) -> Result<(), FrameError> {
+        if let Some((handler, done)) = self.take_ready() {
+            handler(done);
+        }
+        Ok(())
+    }
+
+    fn next_step(&mut self, _header: &FrameHeader) -> NextStep<Self> {
+        NextStep::Finish(())
+    }
+
+    fn sink(&self) -> Arc<dyn FrameSink> {
+        unreachable!("MoveStepper always finishes in one step")
+    }
+
+    fn park(_frame: TypedFrame<StepFrame<Self>>, parker: Self::Parker) {
+        match parker {}
+    }
+
+    fn abandoned(&mut self, _alive: bool) -> Self::Terminal {}
+
+    fn failed(&mut self, _error: FrameError) -> Self::Terminal {}
+
+    fn take_terminal(&mut self, _terminal: Self::Terminal) -> Self::AfterRecycle {}
+
+    fn after_recycle(_after: Self::AfterRecycle) {}
+
+    fn reset(&mut self, header: &mut FrameHeader) {
+        self.phase = MovePhase::Idle;
+        *header = FrameHeader::new(0);
+    }
+}
+
+type MoveFrame = StepFrame<MoveStepper>;
+
+/// Single-owner move polling state parked inside [`Mover`].
+struct ParkedMoves {
+    incoming: Consumer<TypedFrame<MoveFrame>, Single>,
+    active: Vec<TypedFrame<MoveFrame>>,
+    keep: Vec<TypedFrame<MoveFrame>>,
+}
+
+enum PollStep {
+    Keep,
+    Finish,
 }
 
 struct EvictRequest {
@@ -806,10 +1000,17 @@ pub struct Mover {
     pending_bring_back: AtomicBool,
     /// Per-tier indexed heaps for eviction and bring-back selection.
     index: ClaimCell<ResidentIndex>,
-    moves: Queue<Box<MoveTask>>,
+    /// Multi-producer end of newly started moves handed off to `parked`.
+    incoming_moves: Producer<TypedFrame<MoveFrame>, Multi>,
+    /// Single-owner queue consumer and plain active-move vectors polled by `pump`.
+    parked: SourceCell<ParkedMoves>,
+    /// Pooled `MoveFrame` allocator; checked out non-blockingly via `try_enter()`.
+    frame_pool: SourceCell<FrameManager<(), MoveFrame>>,
+    /// Wait-free recycler held by every `MoveFrame` to return itself to `frame_pool`.
+    frame_recycler: Recycler<MoveFrame>,
     in_flight: AtomicU32,
-    /// Multi-producer end of the unbounded completion queue; its sole consumer lives in [`Moves`].
-    done: Producer<(MoveHandler, MoveDone), Multi>,
+    /// Multi-producer end of the unbounded ready-completion queue; its sole consumer lives in [`Moves`].
+    ready_frames: Producer<TypedFrame<MoveFrame>, Multi>,
     source: Arc<Moves>,
     moves_started: AtomicU64,
     /// The pools' `frees` as of the last pump: a change says a slot freed since, so a spilled resident may be able
@@ -835,7 +1036,7 @@ impl fmt::Debug for Mover {
 
 impl Mover {
     /// A mover over `pools` (the tiers, fastest first), copying with `copiers`; `staging` is the location two-hop
-    /// moves pass through. Holds up to `residents` residents at once.
+    /// moves pass through. Holds up to `residents` residents at once using [`MoverOptions::default`].
     pub fn new(
         planner: &Arc<Planner>,
         pools: Vec<Arc<TierPool>>,
@@ -843,17 +1044,51 @@ impl Mover {
         staging: Option<LocationId>,
         residents: u32,
     ) -> Arc<Self> {
+        Self::with_options(
+            planner,
+            pools,
+            copiers,
+            staging,
+            residents,
+            MoverOptions::default(),
+        )
+        .expect("MoverOptions::default() is valid")
+    }
+
+    /// A mover over `pools` (the tiers, fastest first), copying with `copiers`; `staging` is the location two-hop
+    /// moves pass through. Holds up to `residents` residents at once with validated `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MoverOptionsError`] if `options` fails validation.
+    pub fn with_options(
+        planner: &Arc<Planner>,
+        pools: Vec<Arc<TierPool>>,
+        copiers: Vec<Arc<dyn Copier>>,
+        staging: Option<LocationId>,
+        residents: u32,
+        options: MoverOptions,
+    ) -> Result<Arc<Self>, MoverOptionsError> {
+        options.validate()?;
+        let pacing = KeyPacing::with_windows(options.pacing_base, options.pacing_max)
+            .expect("validated MoverOptions has non-zero ordered pacing windows");
         assert!(
             residents < NO_CELL,
             "residents must be less than u32::MAX, got {residents}"
         );
         let n = (residents as usize).next_power_of_two().max(16);
+        let pool_cap = n.min(MAX_CAPACITY);
         let free_cells =
             FreeIndexStack::new_full(residents).expect("residents must be less than u32::MAX");
-        let mq = MpmcQueue::<Box<MoveTask>>::new(n);
-        let dq = MpscQueue::<(MoveHandler, MoveDone)>::new(n);
-        let done_producer = dq.producer();
-        let done_consumer = dq.consumer();
+        let incoming_q = MpscQueue::<TypedFrame<MoveFrame>>::new(n);
+        let incoming_moves = incoming_q.producer();
+        let incoming_consumer = incoming_q.consumer();
+        let ready_q = MpscQueue::<TypedFrame<MoveFrame>>::new(n);
+        let ready_frames = ready_q.producer();
+        let ready_consumer = ready_q.consumer();
+        let frame_manager = FrameManager::<(), MoveFrame>::with_capacity(pool_cap)
+            .expect("pool_cap is a non-zero power of two within MAX_CAPACITY");
+        let frame_recycler = frame_manager.recycler();
         let evict_q = MpscQueue::<EvictRequest>::new(16);
         let evict_producer = evict_q.producer();
         let evict_consumer = evict_q.consumer();
@@ -864,7 +1099,7 @@ impl Mover {
             .iter()
             .map(|p| p.frees.load(Ordering::Acquire))
             .fold(0, u64::wrapping_add);
-        Arc::new_cyclic(|weak: &Weak<Mover>| Mover {
+        Ok(Arc::new_cyclic(|weak: &Weak<Mover>| Mover {
             planner: planner.clone(),
             pools,
             copiers,
@@ -881,10 +1116,17 @@ impl Mover {
                 residents as usize,
                 evict_consumer,
             )),
-            moves: (mq.producer(), mq.consumer()),
+            incoming_moves,
+            parked: SourceCell::new(ParkedMoves {
+                incoming: incoming_consumer,
+                active: Vec::new(),
+                keep: Vec::new(),
+            }),
+            frame_pool: SourceCell::new(frame_manager),
+            frame_recycler,
             in_flight: AtomicU32::new(0),
-            done: done_producer,
-            source: Arc::new(Moves::new(weak.clone(), done_consumer)),
+            ready_frames,
+            source: Arc::new(Moves::new(weak.clone(), ready_consumer, pacing)),
             moves_started: AtomicU64::new(0),
             pumped_frees: AtomicU64::new(frees),
             retry: AtomicBool::new(false),
@@ -892,7 +1134,15 @@ impl Mover {
             index_steps: AtomicU64::new(0),
             #[cfg(test)]
             after_dirty_swap: OnceLock::new(),
-        })
+        }))
+    }
+
+    /// Returns the options this mover was configured with.
+    pub fn options(&self) -> MoverOptions {
+        MoverOptions {
+            pacing_base: self.source.pacing.base_window(),
+            pacing_max: self.source.pacing.max_window(),
+        }
     }
 
     /// The source of completion frames: add it upstream of a lattice; the lattice's demand also drives the moves,
@@ -1180,7 +1430,7 @@ impl Mover {
             Ok(retired) => {
                 self.in_flight.fetch_add(1, Ordering::AcqRel);
                 self.moves_started.fetch_add(1, Ordering::AcqRel);
-                let task = Box::new(MoveTask {
+                let frame = self.checkout_move_frame(ActiveMove {
                     resident: id,
                     bytes,
                     from,
@@ -1190,9 +1440,9 @@ impl Mover {
                     retired,
                     give_back,
                 });
-                if let Err(task) = self.moves.0.offer(task) {
+                if let Err(frame) = self.incoming_moves.offer(frame) {
                     // An unbounded queue never refuses; finish at once if it did.
-                    self.finish(*task);
+                    self.finish_frame(frame);
                 }
                 // A copy to wait for, queued: the pump frame looks at the next visit, however far its back-off had come.
                 self.source.events.fetch_add(1, Ordering::Release);
@@ -1207,6 +1457,22 @@ impl Mover {
                 Err(MoveError::Copy(e))
             }
         }
+    }
+
+    fn checkout_move_frame(&self, active: ActiveMove) -> TypedFrame<MoveFrame> {
+        let mut frame = self
+            .frame_pool
+            .try_enter()
+            .and_then(|mut pool| pool.get())
+            .unwrap_or_else(|| {
+                StepFrame::new(
+                    FrameHeader::new(0),
+                    MoveStepper::idle(),
+                    self.frame_recycler.clone(),
+                )
+            });
+        frame.stepper_mut().set_in_flight(active);
+        frame
     }
 
     fn copier(&self, from: LocationId, to: LocationId) -> Option<&Arc<dyn Copier>> {
@@ -1279,51 +1545,72 @@ impl Mover {
         self.pumped_frees.store(self.frees(), Ordering::Release);
         // `bring_back` sets it again if it must.
         self.retry.store(false, Ordering::Release);
-        let mut finished = 0;
-        let mut keep = Vec::new();
-        let limit = self.moves.1.size_long();
-        let mut n = 0;
-        while n < limit {
-            let Some(mut task) = self.moves.1.poll() else {
-                break;
-            };
-            n += 1;
-            if !task.retired.retired() {
-                keep.push(task);
-                continue;
-            }
-            if let Some(stage) = task.stage.take() {
-                // The first hop is done: the source goes back, the staging slot is copied on to the destination.
-                if let Some(source) = task.source.replace(stage) {
-                    self.free_source(source, task.give_back);
-                }
-                let from = task.source.as_ref().map(|h| (h.location, h.slot));
-                match from.map(|f| self.copy(f, (task.dest.location, task.dest.slot), task.bytes)) {
-                    Some(Ok(r)) => {
-                        task.retired = r;
-                        keep.push(task);
-                    }
-                    _ => {
-                        // Could not go on: the data stays in the staging slot, which becomes the resident's.
-                        if let Some(staged) = task.source.take() {
-                            let dest = std::mem::replace(&mut task.dest, staged);
-                            self.return_slot(dest);
-                        }
-                        self.finish_task(*task);
-                        finished += 1;
-                    }
-                }
-                continue;
-            }
-            self.finish(*task);
-            finished += 1;
-        }
-        for t in keep {
-            if let Err(t) = self.moves.0.offer(t) {
-                self.finish(*t);
-            }
-        }
+        let finished = if let Some(mut parked) = self.parked.try_enter() {
+            self.poll_parked(&mut parked)
+        } else {
+            0
+        };
         self.bring_back();
+        finished
+    }
+
+    fn poll_parked(&self, parked: &mut ParkedMoves) -> u32 {
+        let mut batch = QueuedBatch::of(&parked.incoming);
+        while let Some(frame) = batch.next(&mut parked.incoming) {
+            parked.active.push(frame);
+        }
+        let mut finished = 0;
+        parked.keep.clear();
+        for mut frame in parked.active.drain(..) {
+            let step = {
+                let Some(task) = frame.stepper_mut().active_mut() else {
+                    continue;
+                };
+                if !task.retired.retired() {
+                    PollStep::Keep
+                } else if task.stage.is_some() {
+                    let c = &self.cells[task.resident.index as usize];
+                    if unpack_cancelled(c.control.load(Ordering::Acquire)) {
+                        // Resident released during Hop 1: skip Hop 2 and return all slots now.
+                        PollStep::Finish
+                    } else {
+                        let stage = task.stage.take().expect("checked is_some");
+                        // The first hop is done: the source goes back, the staging slot is copied on to the destination.
+                        if let Some(source) = task.source.replace(stage) {
+                            self.free_source(source, task.give_back);
+                        }
+                        task.give_back = false;
+                        let from = task.source.as_ref().map(|h| (h.location, h.slot));
+                        match from
+                            .map(|f| self.copy(f, (task.dest.location, task.dest.slot), task.bytes))
+                        {
+                            Some(Ok(r)) => {
+                                task.retired = r;
+                                PollStep::Keep
+                            }
+                            _ => {
+                                // Could not go on: the data stays in the staging slot, which becomes the resident's.
+                                if let Some(staged) = task.source.take() {
+                                    let dest = std::mem::replace(&mut task.dest, staged);
+                                    self.return_slot(dest);
+                                }
+                                PollStep::Finish
+                            }
+                        }
+                    }
+                } else {
+                    PollStep::Finish
+                }
+            };
+            match step {
+                PollStep::Keep => parked.keep.push(frame),
+                PollStep::Finish => {
+                    self.finish_frame(frame);
+                    finished += 1;
+                }
+            }
+        }
+        std::mem::swap(&mut parked.active, &mut parked.keep);
         finished
     }
 
@@ -1345,20 +1632,23 @@ impl Mover {
         }
     }
 
-    /// The copy to the destination completed: the source goes back, the resident is at the destination.
-    fn finish(&self, mut task: MoveTask) {
+    /// Releases remaining source/staging hops and finalizes the move on `frame`.
+    fn finish_frame(&self, mut frame: TypedFrame<MoveFrame>) {
+        let Some(mut task) = frame.stepper_mut().take_active() else {
+            return;
+        };
         if let Some(source) = task.source.take() {
             self.free_source(source, task.give_back);
         }
         if let Some(stage) = task.stage.take() {
             self.return_slot(stage);
         }
-        self.finish_task(task);
+        self.finish_task(frame, task);
     }
 
     /// Makes the resident live at `task.dest` (or gives the destination back if it was released meanwhile) and
-    /// queues its owner's completion.
-    fn finish_task(&self, task: MoveTask) {
+    /// enqueues `frame` as its owner's completion frame.
+    fn finish_task(&self, mut frame: TypedFrame<MoveFrame>, task: ActiveMove) {
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         let id = task.resident;
         let c = &self.cells[id.index as usize];
@@ -1388,11 +1678,17 @@ impl Mover {
             to,
             cancelled,
         };
-        if let Some(h) = handler
-            && let Err((h, done)) = self.done.offer((h, done))
-        {
-            // An unbounded queue never refuses; deliver inline if it did rather than dropping the completion.
-            h(done);
+        if let Some(h) = handler {
+            let owner_hash =
+                mix_with_zero_check((u64::from(owner.slot) << 32) | u64::from(owner.generation));
+            *frame.header_mut() = FrameHeader::new(owner_hash);
+            frame.stepper_mut().set_ready(h, done);
+            if let Err(mut frame) = self.ready_frames.offer(frame) {
+                // An unbounded queue never refuses; deliver inline if it did rather than dropping the completion.
+                if let Some((h, done)) = frame.stepper_mut().take_ready() {
+                    h(done);
+                }
+            }
         }
     }
 
@@ -1751,7 +2047,15 @@ impl Mover {
 impl Drop for Mover {
     fn drop(&mut self) {
         // Moves still in flight are dropped with their slots' claims (the copies were the caller's to finish).
-        while self.moves.1.poll().is_some() {}
+        let parked = self.parked.get_mut();
+        parked.active.clear();
+        parked.keep.clear();
+        while parked.incoming.poll().is_some() {}
+        if let Some(mut inside) = self.source.inside.try_enter() {
+            inside.held = None;
+            while inside.ready.poll().is_some() {}
+        }
+        self.frame_pool.get_mut().close();
         for c in self.cells.iter() {
             drop(c.take_claim());
             c.clear_handler();
@@ -1765,26 +2069,14 @@ impl Drop for Mover {
 /// A `LatticeSource` of move completions: each runs its resident owner's handler as a frame routed by the owner's
 /// hash.
 ///
-/// Driving the moves ([`Mover::pump`]: asking each copy whether it retired, starting second hops, bringing spilled
-/// residents home) is heavy work (a device query per copy in flight, reconciling resident heaps, copy submissions), and a
-/// pull used to do it at every visit, so it is a frame's work: `request` and `pull` only hand out the completions that
-/// are done. When a pump is due ([`Mover::pump_due`]), `request` pushes the source's one *pump frame*, whose `execute`
-/// pumps on whichever worker it is routed to; once it has run, the frame goes home and the next `request` may push it
-/// again. A pump is long work (a device query per copy, reconciling resident heaps, copy submissions), so the frame leaves only
-/// through a `request`'s push. A `pull` neither pushes it nor hands it out (a worker handed it by a pull would run it
-/// with the handle's lock held). A worker that has
-/// no pump to run sees no frame. A pump that finished nothing is followed by a window of time (16 us, doubling to 100 us:
-/// [`KeyPacing`]) in which a visit pushes the frame again only for something new, while the mover only polls (copies in
-/// flight, a resident that could not be brought home); a freed slot, a new move or a find ends the window.
-///
-/// A finished move only enqueues its completion; the next worker `request` (or `pull`) that enters the source hands it
-/// out, so no producer thread pushes.
+/// `request` and `pull` hand out ready completion frames without polling copies or reconciling resident heaps. When a
+/// pump is due ([`Mover::pump_due`]), `request` pushes the source's reusable pump frame (`KeySlot`, paced by
+/// [`KeyPacing`]); `pull` never pushes or hands it out.
 pub struct Moves {
     mover: Weak<Mover>,
-    downstream: OnceLock<Arc<dyn LatticeReceiver>>,
+    downstream: DownstreamSlot,
     /// What only the worker inside the source touches.
     inside: SourceCell<Inside>,
-    complete: AtomicBool,
     /// The pump frame, while it is home.
     key: KeySlot<PumpFrame>,
     /// The back-off of the pump frame while it only polls (see [`KeyPacing`]); a freed slot is a signal and is never
@@ -1861,10 +2153,10 @@ impl Drop for PumpFrame {
 struct Inside {
     /// Frames the lattice asked for and has not been given.
     demand: u64,
-    /// The completion a `stop` refused, kept at the head: the next hand-out starts with it.
-    held: Option<(MoveHandler, MoveDone)>,
-    /// The single consumer end of the mover's unbounded completion queue.
-    done: Consumer<(MoveHandler, MoveDone), Single>,
+    /// The completion frame a `stop` refused, kept at the head: the next hand-out starts with it.
+    held: Option<TypedFrame<MoveFrame>>,
+    /// The single consumer end of the mover's unbounded ready-completion queue.
+    ready: Consumer<TypedFrame<MoveFrame>, Single>,
 }
 
 impl fmt::Debug for Moves {
@@ -1874,27 +2166,23 @@ impl fmt::Debug for Moves {
 }
 
 impl Moves {
-    fn new(mover: Weak<Mover>, done: Consumer<(MoveHandler, MoveDone), Single>) -> Self {
+    fn new(
+        mover: Weak<Mover>,
+        ready: Consumer<TypedFrame<MoveFrame>, Single>,
+        pacing: KeyPacing,
+    ) -> Self {
         Moves {
             key: KeySlot::with_key(PumpFrame::new(mover.clone())),
-            pacing: KeyPacing::new(),
+            pacing,
             events: AtomicU64::new(0),
             mover,
-            downstream: OnceLock::new(),
+            downstream: DownstreamSlot::new(),
             inside: SourceCell::new(Inside {
                 demand: 0,
                 held: None,
-                done,
+                ready,
             }),
-            complete: AtomicBool::new(false),
         }
-    }
-
-    fn frame(handler: MoveHandler, done: MoveDone) -> FrameBox {
-        let id = euhedral_hashing::hasher_api::mix_with_zero_check(
-            (u64::from(done.owner.slot) << 32) | u64::from(done.owner.generation),
-        );
-        RunnableFrame::new(id, Arc::new(move || handler(done))).into_box()
     }
 
     /// Emits up to `demand` completion frames into `consumer`, in the order they finished, stopping before one `stop`
@@ -1907,19 +2195,20 @@ impl Moves {
         demand: u64,
     ) -> u64 {
         if self.mover.upgrade().is_none() {
+            inside.held = None;
+            while inside.ready.poll().is_some() {}
             return 0;
         }
         let mut n = 0;
         while n < demand {
-            let Some((handler, done)) = inside.held.take().or_else(|| inside.done.poll()) else {
+            let Some(frame) = inside.held.take().or_else(|| inside.ready.poll()) else {
                 break;
             };
-            let frame = Self::frame(handler.clone(), done);
-            if stop(&frame) {
-                inside.held = Some((handler, done));
+            if stop(frame.as_box()) {
+                inside.held = Some(frame);
                 break;
             }
-            consumer(frame);
+            consumer(frame.into_box());
             n += 1;
         }
         n
@@ -1927,7 +2216,7 @@ impl Moves {
 
     /// Pushes the queued completions (the held head first) within the demand a `request` banked. Only `request` calls it.
     fn push_banked(&self, inside: &mut Inside) {
-        let Some(downstream) = self.downstream.get() else {
+        let Some(downstream) = self.downstream.fast_receiver() else {
             return;
         };
         let demand = inside.demand;
@@ -1942,7 +2231,7 @@ impl Moves {
     /// freed slot asks for a pump at once; only the polling (copies in flight, a resident that could not be brought
     /// home) is paced.
     fn key_due(&self) -> bool {
-        if self.complete.load(Ordering::Acquire) || self.downstream.get().is_none() {
+        if self.downstream.is_complete() || self.downstream.fast_receiver().is_none() {
             return false;
         }
         let Some(m) = self.mover.upgrade() else {
@@ -1956,7 +2245,7 @@ impl Moves {
     /// the demand (like a hot source's pushes), and there is at most one. Does nothing without a downstream. Only
     /// `request` calls it: the key is long, so no `pull` hands it out or pushes it.
     fn push_pump(&self) {
-        let Some(downstream) = self.downstream.get() else {
+        let Some(downstream) = self.downstream.fast_receiver() else {
             return;
         };
         if !self.key_due() {
@@ -1972,13 +2261,7 @@ impl Moves {
 
 impl LatticeSource for Moves {
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        if self.complete.load(Ordering::Acquire) {
-            downstream.on_complete();
-            return;
-        }
-        if self.downstream.set(downstream.clone()).is_ok() {
-            downstream.add_upstream(self);
-        }
+        self.downstream.attach(self.clone(), downstream);
     }
 
     fn pull(
@@ -1994,7 +2277,8 @@ impl LatticeSource for Moves {
     }
 
     fn request(&self, demand: u64) {
-        if demand == 0 || self.complete.load(Ordering::Acquire) {
+        if demand == 0 || self.downstream.is_complete() || self.downstream.fast_receiver().is_none()
+        {
             return;
         }
         let Some(mut inside) = self.inside.try_enter() else {
@@ -2006,15 +2290,11 @@ impl LatticeSource for Moves {
     }
 
     fn complete(&self) {
-        if !self.complete.swap(true, Ordering::AcqRel)
-            && let Some(d) = self.downstream.get()
-        {
-            d.on_complete();
-        }
+        self.downstream.complete();
     }
 
     fn is_complete(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
+        self.downstream.is_complete()
     }
 }
 

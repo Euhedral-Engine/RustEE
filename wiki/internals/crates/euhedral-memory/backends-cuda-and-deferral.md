@@ -21,13 +21,14 @@ Under feature `cuda`, [`src/cuda/loader.rs`](../../../../euhedral-memory/src/cud
   1. **`DeviceMemory`:** `cuMemAlloc` / `cuMemFree`. Synchronous context-stalling free; intended for session-lived arenas or routed through `DeferredCalls`.
   2. **`StreamPool`:** `cuMemAllocAsync` / `cuMemFreeAsync` on a non-blocking stream pool (`MEMPOOL_ATTR_RELEASE_THRESHOLD`); safe on per-frame paths without stalling peer streams.
   3. **`Vmm`:** CUDA Virtual Memory Management (`cuMemCreate`, `cuMemAddressReserve`, `cuMemMap`, `cuMemSetAccess`, unmap/destroy, non-stalling) with cross-API shareable handle export (`MEM_HANDLE_TYPE_SHAREABLE`: POSIX fd on Linux, Win32 NT `HANDLE` with 48-byte `OBJECT_ATTRIBUTES` on Windows) and `Device::import_fd` for Vulkan/external interop.
-  4. **`PinnedHost`:** Page-locked host memory (`cuMemHostAlloc`) cached by power-of-two size class (`>= 64 KiB`) across lock-free `MpmcQueue`s up to a byte limit (`max(machine_ram / 256, 64 MiB)` by default). Releases within the cap push onto the class's `MpmcQueue` (`0` driver calls); releases exceeding the cap push onto an excess queue freed only on `PinnedHost::trim()` or `Drop`.
+  4. **`PinnedHost`:** Page-locked host memory (`cuMemHostAlloc`) cached lazily by power-of-two size class (`>= 64 KiB`) in a lock-free `SizeClassPool` up to a byte limit (`max(machine_ram / 256, 64 MiB)` by default). Releases within the cap push onto the class's LIFO pool (`0` driver calls); releases exceeding the cap push onto an unbounded overflow `MpscQueue` (drained under a single-consumer `SourceCell`) freed only on `PinnedHost::trim()` or `Drop`.
+- **`StreamCopier` ([`src/cuda/copier.rs`](../../../../euhedral-memory/src/cuda/copier.rs)):** Async CUDA stream copies (`cuMemcpy{HtoD,DtoH,DtoD}Async` and 2D pitched copies) recycling a fixed ring of `CUevent` handles through a lock-free `FreeIndexStack`.
 
 ---
 
 ## `DeferredCalls`: Avoiding Context-Wide CUDA Driver Stalls (`src/deferred.rs`)
 
-### Empirical Driver Stall Measurements
+### CUDA Driver Stall Categories
 
 On NVIDIA's CUDA driver, four calls synchronize running kernels across the primary context and block **every other thread's `cuEventRecord`** (marker recording) on unrelated streams for the duration of the longest running kernel:
 
@@ -44,7 +45,7 @@ Because the stall is inside the CUDA context rather than on the calling OS threa
 
 `Device::attach_deferral(&deferred)` stores a `WeakDeferral` on `Device`, and `DeferredCalls` stores `OnceLock<Weak<LanePool>>`, avoiding `Arc` cycles (queued closures hold strong `Arc<Device>` until executed, while dropping the owner's `Arc<DeferredCalls>` drains everything synchronously):
 
-1. **Single-consumer `SourceCell<Drain>` + blocking key frame:** `DeviceMemory::free`, `PinnedHost::trim`, `Imported::drop`, and caller-deferred driver calls (such as module unloads) call `defer(place, bytes, fn) -> Ticket`, incrementing `queued` *before* offering onto the `MpscQueue`. Neither `defer` nor `drain_soon` ever pushes a frame; `pull` always returns `0`.
+1. **Single-consumer `SourceCell<Drain>`, `DownstreamSlot::fast_receiver()`, & blocking key frame:** `DeviceMemory::free`, `PinnedHost::trim`, `Imported::drop`, and caller-deferred driver calls (such as module unloads) call `defer(place, bytes, fn) -> Ticket`, incrementing `queued` *before* offering onto the `MpscQueue`. Neither `defer` nor `drain_soon` ever pushes a frame; `pull` always returns `0`, and `request` pushes through `DownstreamSlot::fast_receiver()`.
 2. **When `DeferredCalls::request` pushes its drain key frame:** Only when `queued > completed`, `!frame_out`, `demand > 0`, and **any** of:
    - The attached `LanePool` is completely idle (`LanePool::idle()`),
    - Queued `Place::Device` bytes reach `Bounds::max_bytes` (`512 MiB` default),
