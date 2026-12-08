@@ -1,11 +1,25 @@
-use euhedral_core::frames::Failure;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+use euhedral_core::frames::{BenchmarkFrame, Failure};
 use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_graph::testing::StepClock;
 
 use super::*;
 
 struct Owner {
     station: Station<Owner>,
+    runs: AtomicUsize,
+}
+
+impl Owner {
+    fn new(clock: Clock) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            station: Station::new(me.clone(), clock),
+            runs: AtomicUsize::new(0),
+        })
+    }
 }
 
 impl Drive for Owner {
@@ -15,7 +29,9 @@ impl Drive for Owner {
         &self.station
     }
 
-    fn run(self: &Arc<Self>, _event: u32) {}
+    fn run(self: &Arc<Self>, _event: u32) {
+        self.runs.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 impl LatticeSource for Owner {
@@ -25,11 +41,11 @@ impl LatticeSource for Owner {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(FrameBox),
-        _stop: &mut dyn FnMut(&FrameBox) -> bool,
-        _demand: u64,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
     ) -> u64 {
-        0
+        self.station.pull(consumer, stop, demand)
     }
 
     fn request(&self, demand: u64) {
@@ -45,11 +61,58 @@ impl LatticeSource for Owner {
     }
 }
 
+struct Capture {
+    producer: Producer<FrameBox, Multi>,
+}
+
+impl LatticeTerminal for Capture {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Capture {
+    fn push(&self, frame: FrameBox) {
+        let _ = self.producer.offer(frame);
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+fn ordered_frame(id: u64) -> FrameBox {
+    BenchmarkFrame::new(id, None).into_box()
+}
+
+fn unordered_frame(id: u64, seed: u64) -> FrameBox {
+    let mut frame = BenchmarkFrame::new(id, None);
+    frame.header_mut().randomize_hash(seed);
+    frame.into_box()
+}
+
+struct DropCountFrame {
+    drops: Arc<AtomicUsize>,
+    finalized: Arc<AtomicUsize>,
+}
+
+impl Frame for DropCountFrame {
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.finalized.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+        frame.finalized.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for DropCountFrame {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 #[test]
 fn posts_are_unordered_and_routed_by_hashes_of_their_own() {
-    let owner = Arc::new_cyclic(|me| Owner {
-        station: Station::new(me.clone(), Clock::wall()),
-    });
+    let owner = Owner::new(Clock::wall());
     let first = Post::new(owner.clone(), 1);
     let second = Post::new(owner.clone(), 2);
     assert!(!first.header().is_ordered(), "a post must be unordered");
@@ -65,30 +128,8 @@ fn posts_are_unordered_and_routed_by_hashes_of_their_own() {
 fn two_stations_spread_key_frame_routing_hashes() {
     const PUSHES: usize = 8;
 
-    struct Capture {
-        producer: Producer<FrameBox, Multi>,
-    }
-
-    impl LatticeTerminal for Capture {
-        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-    }
-
-    impl LatticeReceiver for Capture {
-        fn push(&self, frame: FrameBox) {
-            let _ = self.producer.offer(frame);
-        }
-
-        fn on_complete(&self) {}
-
-        fn on_error(&self, _error: Failure) {}
-    }
-
-    let a = Arc::new_cyclic(|me| Owner {
-        station: Station::new(me.clone(), Clock::wall()),
-    });
-    let b = Arc::new_cyclic(|me| Owner {
-        station: Station::new(me.clone(), Clock::wall()),
-    });
+    let a = Owner::new(Clock::wall());
+    let b = Owner::new(Clock::wall());
     let qa = MpscQueue::<FrameBox>::with_pool(16, 2);
     let qb = MpscQueue::<FrameBox>::with_pool(16, 2);
     let mut rx_a = qa.consumer();
@@ -175,4 +216,206 @@ fn two_stations_spread_key_frame_routing_hashes() {
     let replacement = rx_a.poll().expect("station A pushed replacement key frame");
     assert_eq!(replacement.header().id_hash(), id_a.unwrap());
     DefaultExecutor::new().run(replacement);
+}
+
+#[test]
+fn station_pull_drains_until_stop_retains_peeked_and_never_pushes_or_takes_key() {
+    let owner = Owner::new(Clock::wall());
+    let q = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut rx = q.consumer();
+    let cap = Arc::new(Capture {
+        producer: q.producer(),
+    });
+    owner.clone().add_downstream(cap);
+
+    // Post inbox work so Key would run if pull ever touched KeySlot or Drive::run.
+    owner.station.post(42);
+    assert!(!owner.station.has_ready());
+
+    owner.station.emit(ordered_frame(101));
+    owner.station.emit(unordered_frame(102, 7));
+    owner.station.emit(ordered_frame(103));
+    assert!(owner.station.has_ready());
+
+    // Zero demand is a no-op returning 0.
+    let mut pulled = Vec::new();
+    assert_eq!(
+        owner.pull(
+            &mut |f| pulled.push(f.header().id_hash()),
+            &mut |_| false,
+            0,
+        ),
+        0
+    );
+    assert!(pulled.is_empty());
+
+    // Pull drains 101 and stops before 102, keeping 102 in `peeked`.
+    let n = owner.pull(
+        &mut |f| pulled.push(f.header().id_hash()),
+        &mut |f| f.header().id_hash() == 102,
+        10,
+    );
+    assert_eq!(n, 1);
+    assert_eq!(pulled, vec![101]);
+    assert!(owner.station.has_ready());
+    assert!(rx.poll().is_none(), "pull must never push to downstream");
+    assert_eq!(
+        owner.runs.load(Ordering::Acquire),
+        0,
+        "pull must never execute Drive::run"
+    );
+
+    // KeySlot must still be home (untouched by pull).
+    let key = owner
+        .station
+        .key
+        .take()
+        .expect("pull must not take KeySlot");
+    owner.station.key.home(key);
+
+    // Next pull delivers the retained peeked frame (102) first, then 103.
+    let n2 = owner.pull(
+        &mut |f| pulled.push(f.header().id_hash()),
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(n2, 1);
+    assert_eq!(pulled, vec![101, 102]);
+    assert!(owner.station.has_ready());
+
+    let n3 = owner.pull(
+        &mut |f| pulled.push(f.header().id_hash()),
+        &mut |_| false,
+        5,
+    );
+    assert_eq!(n3, 1);
+    assert_eq!(pulled, vec![101, 102, 103]);
+    assert!(!owner.station.has_ready());
+    assert!(rx.poll().is_none(), "pull must never bank demand or push");
+    assert_eq!(owner.runs.load(Ordering::Acquire), 0);
+
+    // Completing the station stops further pulls.
+    owner.station.emit(ordered_frame(104));
+    owner.complete();
+    assert_eq!(
+        owner.pull(
+            &mut |f| pulled.push(f.header().id_hash()),
+            &mut |_| false,
+            10,
+        ),
+        0
+    );
+    assert_eq!(pulled, vec![101, 102, 103]);
+}
+
+#[test]
+fn station_request_drains_ordered_and_unordered_ready_frames_before_pushing_key() {
+    let clock = StepClock::new();
+    let owner = Owner::new(Clock::stepped(clock.clone()));
+    let q = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut rx = q.consumer();
+    let cap = Arc::new(Capture {
+        producer: q.producer(),
+    });
+    owner.clone().add_downstream(cap);
+
+    // Emit ordered 201, unordered 202, ordered 203; pull-stop at 202 so 202 sits in `peeked`.
+    owner.station.emit(ordered_frame(201));
+    owner.station.emit(unordered_frame(202, 11));
+    owner.station.emit(ordered_frame(203));
+
+    let mut pulled = Vec::new();
+    assert_eq!(
+        owner.pull(
+            &mut |f| pulled.push(f.header().id_hash()),
+            &mut |f| f.header().id_hash() == 202,
+            10,
+        ),
+        1
+    );
+    assert_eq!(pulled, vec![201]);
+
+    // Queue an inbox event as well.
+    owner.station.post(7);
+
+    // demand == 0 pushes nothing.
+    owner.request(0);
+    assert!(rx.poll().is_none());
+
+    // demand == 1 drains ONLY the peeked unordered frame (202); Key is not pushed yet.
+    owner.request(1);
+    let f202 = rx.poll().expect("request(1) pushed peeked frame 202");
+    assert_eq!(f202.header().id_hash(), 202);
+    assert!(!f202.header().is_ordered());
+    assert!(rx.poll().is_none(), "demand 1 must not push 203 or Key");
+
+    // demand == 5 drains ordered 203 and then pushes Key for the pending inbox event.
+    owner.request(5);
+    let f203 = rx.poll().expect("request(5) pushed queued frame 203");
+    assert_eq!(f203.header().id_hash(), 203);
+    assert!(f203.header().is_ordered());
+    let key_frame = rx.poll().expect("remaining demand > 0 must push Key");
+    assert!(!key_frame.header().is_ordered());
+    assert!(rx.poll().is_none());
+    assert!(!owner.station.has_ready());
+
+    // Running Key runs the posted event and homes Key.
+    DefaultExecutor::new().run(key_frame);
+    assert_eq!(owner.runs.load(Ordering::Acquire), 1);
+
+    // Timeout due + unordered ready frame: request(2) pushes ready frame then Key.
+    let due = owner.station.now() + Duration::from_millis(10);
+    let _timer = owner.station.arm(due, |_| 99);
+    owner.station.emit(unordered_frame(204, 19));
+    clock.advance_by(Duration::from_millis(10));
+
+    owner.request(2);
+    let f204 = rx.poll().expect("request(2) pushed unordered frame 204");
+    assert_eq!(f204.header().id_hash(), 204);
+    assert!(!f204.header().is_ordered());
+    let timeout_key = rx
+        .poll()
+        .expect("due timeout with remaining demand pushes Key");
+    assert!(rx.poll().is_none());
+
+    DefaultExecutor::new().run(timeout_key);
+    assert_eq!(owner.runs.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn station_drop_cleans_up_peeked_and_queued_ready_frames_plainly() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let finalized = Arc::new(AtomicUsize::new(0));
+
+    let owner = Owner::new(Clock::wall());
+    owner.station.emit(FrameBox::new(
+        FrameHeader::new(301),
+        DropCountFrame {
+            drops: drops.clone(),
+            finalized: finalized.clone(),
+        },
+    ));
+    owner.station.emit(FrameBox::new(
+        FrameHeader::new(302),
+        DropCountFrame {
+            drops: drops.clone(),
+            finalized: finalized.clone(),
+        },
+    ));
+
+    // Stop immediately on 301 so 301 is held in `peeked` and 302 remains in `ready_tx`/`rx`.
+    assert_eq!(owner.pull(&mut |_| {}, &mut |_| true, 1), 0);
+    assert_eq!(drops.load(Ordering::Acquire), 0);
+
+    drop(owner);
+    assert_eq!(
+        drops.load(Ordering::Acquire),
+        2,
+        "dropping Station must drop both peeked and queued ready frames"
+    );
+    assert_eq!(
+        finalized.load(Ordering::Acquire),
+        0,
+        "non-core Drop must drop frames plainly without running finalizers"
+    );
 }
