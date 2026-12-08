@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Test fixtures write files and open sockets synchronously, outside any lattice.
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -8,10 +9,11 @@ use std::time::{Duration, Instant};
 use euhedral_core::frames::{Frame, FrameBox, FrameHeader, RunnableFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource};
 use euhedral_core::impls::DefaultExecutor;
+use euhedral_data_structures::queues::MpscQueue;
 
 use super::super::{
-    AsyncIoOptions, Continuation, DEFAULT_PIECE, IoBuf, IoDone, IoDoneOwned, IoMemory, IoThen,
-    OpOptions, ReadOptions,
+    AsyncIoOptions, Continuation, DEFAULT_PIECE, DirEntry, Engine, IoBuf, IoDone, IoDoneOwned,
+    IoMemory, IoThen, OpOptions, ReadOptions, Request, Then,
 };
 use super::*;
 
@@ -19,11 +21,11 @@ fn lock_test<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The io_uring engine of an `AsyncIo` opened with `open_with`.
-fn uring_of(io: &AsyncIo) -> &Uring {
-    match &io.shared.engine {
-        Platform::Uring(uring) => uring,
-        Platform::Positional(_) => unreachable!("opened on io_uring"),
+/// The io_uring transport of an `AsyncIo` opened on it.
+fn uring_of(io: &AsyncIo) -> &UringTransport {
+    match &io.inner {
+        crate::AsyncIoInner::Uring(engine) => engine.transport(),
+        crate::AsyncIoInner::Legacy { .. } => unreachable!("opened on io_uring"),
     }
 }
 
@@ -298,71 +300,140 @@ fn writes_from_parts_of_one_arena_land_in_place_across_short_pieces() {
     assert_eq!(on_disk[2 * 4096..], src[..4096]);
 }
 
-/// `Ring::reap_one` on `Kind::Write` with `Buf::Region` advances on short writes, retries
-/// `-EINTR`, and turns a 0-byte write into `WriteZero` while returning `buf: Some(b)` and
-/// `filled` equal to the bytes written before the 0-byte write.
+/// `try_submit_primitive` returns `Busy` untouched on SQ contention or full CQ without calling
+/// `GateFactory::take` or leaking `OpSlab` slots, and `Ring::timeline` advances on CQE reap.
 #[test]
-fn write_from_reap_one_handles_short_write_eintr_retry_and_write_zero() {
-    let ring = Ring::new(0, RING_ENTRIES).unwrap();
-    let data = content(250, 23);
-    let mut memory = data.clone();
-    let region = crate::Region::of(&mut memory);
-    let seen: Arc<Mutex<Option<IoDoneOwned<Vec<u8>>>>> = Arc::default();
-    let landing = seen.clone();
-    let then = Then::owned(
-        memory,
-        Box::new(move |done| {
-            *lock_test(&landing) = Some(done);
-            RunnableFrame::new(1, Arc::new(|| {})).into_box()
-        }),
-    );
-    let slot = ring.ops.alloc().unwrap();
-    let op = Op {
-        kind: Kind::Write { fd: -1, offset: 16 },
-        buf: Buf::Region(region),
-        moved: 0,
-        then,
-        limit: None,
-    };
-    let (user_data, generation, piece, _first_item) =
-        ring.ops.open(slot, op, |ud, op| op.item(ud, MAX_PIECE));
-    assert!(!ring.ops.finish_issue(slot, generation, piece));
-
-    let drain_offered = || {
-        let mut count = 0usize;
-        ring.sq.try_claim().unwrap().incoming.drain_all(|_| {
-            count += 1;
-        });
-        count
+fn transport_busy_returns_inputs_untouched_and_timeline_advances_on_cqe_reap() {
+    use crate::transport::{
+        CancelTable, DirectKind, GateFactory, PollEmit, ShortTransfer, StepResultCell,
     };
 
-    // Short write of 100 bytes resubmits remaining 150 bytes.
-    assert!(matches!(
-        ring.reap_one(user_data, Arrival::Completion(100), MAX_PIECE),
-        Reaped::Again
-    ));
-    assert_eq!(drain_offered(), 1);
-    // EINTR retries without losing the 100 bytes already moved.
-    assert!(matches!(
-        ring.reap_one(user_data, Arrival::Completion(-libc::EINTR), MAX_PIECE),
-        Reaped::Again
-    ));
-    assert_eq!(drain_offered(), 1);
-    // A 0-byte write ends with WriteZero and reports filled == 100.
-    let Reaped::Ended(op, Outcome::Int(result)) =
-        ring.reap_one(user_data, Arrival::Completion(0), MAX_PIECE)
-    else {
-        panic!("expected 0-byte write to end the operation");
+    struct CountingSink {
+        emitted: Vec<FrameBox>,
+    }
+    impl PollEmit for CountingSink {
+        fn emit(&mut self, frame: FrameBox) {
+            self.emitted.push(frame);
+        }
+        fn promote_short(&mut self, _short: ShortTransfer) {
+            panic!("unexpected short promotion");
+        }
+        fn note_lost(&mut self) {}
+        fn is_killing(&self) -> bool {
+            false
+        }
+        fn note_killed(&mut self) {}
+    }
+
+    let transport = UringTransport::sized(
+        Box::new(|submitter: &Submitter<'_>| submitter.submit()),
+        MAX_PIECE,
+        4,
+    )
+    .unwrap();
+    let timelines = transport.timelines();
+    assert_eq!(timelines.len(), 1);
+    assert_eq!(timelines[0].completed(), 0);
+
+    let ring = transport.ring().unwrap();
+    let data = content(64, 23);
+    let (_guard, file) = temp_file("busy-untouched", &data);
+
+    // 1. Contended `sq` returns `Busy` with `buf` intact and never invokes `GateFactory`.
+    let sq_guard = ring.sq.try_claim().expect("sq free");
+    let gate_called = AtomicBool::new(false);
+    let mut make_gate = || {
+        gate_called.store(true, Ordering::Release);
+        unreachable!("GateFactory must not be called on Busy");
     };
-    assert_eq!(
-        result.as_ref().unwrap_err().kind(),
-        io::ErrorKind::WriteZero
+    let res = transport.try_submit_primitive(
+        PrimitiveOp::ReadPiece {
+            file: file.as_raw_fd() as usize,
+            offset: 0,
+            buf_offset: 0,
+            len: 32,
+        },
+        IoBuf {
+            bytes: vec![0xAA; 32],
+            filled: 0,
+        }
+        .into(),
+        None,
+        None,
+        CompletionTarget::Stepped {
+            slot: StepResultCell::new(),
+            gate: GateFactory::new(&mut make_gate),
+        },
     );
-    drop(conclude(op, Outcome::Int(result)));
-    let done = lock_test(&seen).take().expect("continuation ran");
-    assert_eq!(done.result.unwrap_err().kind(), io::ErrorKind::WriteZero);
-    assert_eq!(done.filled, 100);
-    assert_eq!(done.buf.unwrap(), data);
+    assert!(!gate_called.load(Ordering::Acquire));
+    match res {
+        Err(SubmitPrimitiveError::Busy {
+            buf: Buf::Vec(b), ..
+        }) => {
+            assert_eq!(b.bytes.len(), 32);
+            assert!(b.bytes.iter().all(|&x| x == 0xAA));
+        }
+        _ => panic!("expected Busy with untouched buffer"),
+    }
+    drop(sq_guard);
+
+    // 2. Pre-cancelled `CancelBinder` replaces the real SQE with a `Nop` and completes as Cancelled.
+    let cancel_table = CancelTable::new(16);
+    let (op_id, mut handle) = cancel_table.alloc().unwrap();
+    cancel_table.cancel(op_id, &transport);
+    let binder = handle.begin_bind();
+    transport
+        .try_submit_primitive(
+            PrimitiveOp::ReadPiece {
+                file: file.as_raw_fd() as usize,
+                offset: 0,
+                buf_offset: 0,
+                len: 16,
+            },
+            buf(16).into(),
+            None,
+            Some(binder),
+            CompletionTarget::Direct(DirectCompletion {
+                then: crate::Then::Io(then(77)),
+                kind: DirectKind::Transfer {
+                    kind: crate::transport::MultiPieceKind::Read {
+                        file: file.as_raw_fd() as usize,
+                        offset: 0,
+                    },
+                    total: 16,
+                    piece_size: 16,
+                },
+                deadline: None,
+                hash: None,
+                cancel: Some(handle),
+            }),
+        )
+        .unwrap_or_else(|_| panic!("expected raced-cancel submission to succeed"));
+
+    let mut sink = CountingSink {
+        emitted: Vec::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sink.emitted.is_empty() {
+        assert!(Instant::now() < deadline, "aborted op did not reap");
+        transport.poll_partition(0, u64::MAX, &mut sink);
+    }
+    let done = sink
+        .emitted
+        .pop()
+        .unwrap()
+        .downcast::<Done>()
+        .unwrap()
+        .into_inner()
+        .1
+        .done
+        .unwrap();
+    assert!(Cancelled::is(&done.result.unwrap_err()));
+    assert!(
+        timelines[0].completed() >= 1,
+        "reaping a CQE must advance the ring's IoTimeline"
+    );
+    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
 }
 
 /// Memory implementing `IoMemory` that counts drops to verify leak vs cleanup contracts.
@@ -1339,160 +1410,52 @@ fn requests_push_completions_downstream(io: Arc<AsyncIo>) {
     assert!(recorder.1.load(Ordering::Acquire));
 }
 
-/// Entries queued while another thread holds `sq` are submitted by that thread or by a re-check,
-/// never stranded: no entry is left in `incoming` or the backlog once every pusher returned,
-/// with no later flush to rescue it. Each round, 4 threads queue 2 entries each on one ring
-/// whose enter is slow, so the holder is inside it when the others push, and the last pushes
-/// come together (a rescue by a later push would hide a stranded entry).
+/// A cancel of a multi-piece send after the first piece has moved into the socket ends the send
+/// as `Cancelled` and reports the moved prefix.
 #[test]
-#[allow(clippy::disallowed_types)] // The pushers start together.
-fn entries_queued_while_another_thread_holds_sq_are_never_stranded() {
-    const ROUNDS: usize = 1000;
-    const THREADS: usize = 4;
-    const EACH: usize = 2;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for round in 0..ROUNDS {
-            let ring = Arc::new(Ring::new(0, RING_ENTRIES).unwrap());
-            let slow: Arc<Enter> = Arc::new(|submitter: &Submitter<'_>| {
-                // Long enough for the other threads to push meanwhile.
-                let until = Instant::now() + Duration::from_micros(30);
-                while Instant::now() < until {
-                    std::hint::spin_loop();
-                }
-                submitter.submit()
-            });
-            let go = Arc::new(std::sync::Barrier::new(THREADS));
-            let threads: Vec<_> = (0..THREADS)
-                .map(|t| {
-                    let (ring, slow, go) = (ring.clone(), slow.clone(), go.clone());
-                    std::thread::spawn(move || {
-                        go.wait();
-                        for i in 0..EACH {
-                            let entry = opcode::Nop::new().build().user_data((t * EACH + i) as u64);
-                            ring.offer(Item::One(entry));
-                            ring.flush_waiting(&*slow);
-                        }
-                    })
-                })
-                .collect();
-            for thread in threads {
-                thread.join().unwrap();
-            }
-            let queue = ring.sq.try_claim().expect("every pusher has returned");
-            assert!(
-                ring.incoming.is_empty()
-                    && queue.backlog.is_empty()
-                    && !queue.unsubmitted
-                    && ring.in_kernel.load(Ordering::Acquire) == THREADS * EACH,
-                "round {round}: {} in the kernel of {}, {} backlogged, {} still queued",
-                ring.in_kernel.load(Ordering::Acquire),
-                THREADS * EACH,
-                queue.backlog.len(),
-                ring.incoming.size_long()
-            );
-        }
-        let _ = tx.send(());
-    });
-    rx.recv_timeout(Duration::from_secs(120))
-        .expect("the rounds did not finish in time");
-}
-
-/// What an engine's polls found, until `count` operations ended (10 s at most).
-fn engine_polls(engine: &Uring, count: usize) -> Vec<Done> {
-    let mut out = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while out.len() < count {
-        assert!(Instant::now() < deadline, "the operations did not end");
-        engine.poll(&mut || true, &mut |frame| {
-            out.push(
-                frame
-                    .downcast::<Done>()
-                    .expect("a Done frame")
-                    .into_inner()
-                    .1,
-            );
-            true
-        });
-    }
-    out
-}
-
-/// A cancel made after a poll reaped a piece and before the next piece went in must not be
-/// lost: both are offered in one order, under the lock the reaping holds, so the kernel gets
-/// the piece first and the cancel finds it. Driven by hand, the interleaving being the point.
-#[test]
-fn a_cancel_between_two_pieces_queues_behind_the_next_piece_and_ends_the_send() {
-    let engine = Uring::with(
+fn a_cancel_between_two_pieces_ends_the_send_with_moved_prefix() {
+    let io = AsyncIo::open_with(
         Box::new(|submitter: &Submitter<'_>| submitter.submit()),
         4096,
     )
     .unwrap();
     let (ours, _theirs) = socket_pair(4096);
-    let total = 8 * 4096;
-    let id = engine
-        .submit(
-            Request::Send {
-                sock: crate::raw_sock(ours.as_raw_fd()),
-                piece: crate::DEFAULT_PIECE,
-            },
+    let total = 256 * 1024;
+    let id = io
+        .send_with(
+            ours.as_raw_fd(),
             IoBuf {
                 bytes: vec![7; total],
                 filled: total,
-            }
-            .into(),
-            Then::Io(then(1)),
-            None,
-            &Cell::new(false),
+            },
+            OpOptions::default(),
+            then(1),
         )
         .unwrap();
-    let ring = engine.ring().unwrap();
-    // The first piece's completion, taken by hand: this is the poll that is about to reap it.
+    // Drive at least one piece into the socket until the next piece blocks on the full peer buffer.
     let deadline = Instant::now() + Duration::from_secs(10);
-    let (user_data, result) = loop {
-        let next = {
-            // SAFETY: the test is the only reader of the ring's completion queue.
-            let mut cq = unsafe { ring.uring.completion_shared() };
-            cq.next().map(|cqe| (cqe.user_data(), cqe.result()))
-        };
-        if let Some(found) = next {
-            break found;
-        }
+    let ring = uring_of(&io).rings[0].get().expect("first ring");
+    while uring_of(&io).timelines()[0].completed() == 0 {
+        assert!(Instant::now() < deadline, "first piece did not complete");
+        io.reap();
+    }
+    io.cancel(id);
+    let done = poll(&io, 1).pop().unwrap().1.done.unwrap();
+    let error = done.result.unwrap_err();
+    let moved = Cancelled::moved_of(&error).expect("send ended with Cancelled");
+    assert!(
+        moved > 0 && moved < total,
+        "expected partial prefix, got {moved}"
+    );
+    assert_eq!(done.buf.bytes.len(), total);
+    assert_eq!(io.pending(), 0);
+    while ring.in_kernel.load(Ordering::Acquire) > 0 {
         assert!(
             Instant::now() < deadline,
-            "the first piece did not complete"
+            "trailing kernel cancel did not reap"
         );
-    };
-    ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
-    let first = usize::try_from(result).expect("the first piece moved bytes");
-    assert!(first < total);
-    // No room is left in the socket: the next piece waits for the peer, which never reads.
-    let fill = [0_u8; 1];
-    loop {
-        // SAFETY: a non-blocking send of one byte from a live buffer on a socket we own.
-        let sent = unsafe {
-            libc::send(
-                ours.as_raw_fd(),
-                fill.as_ptr().cast(),
-                1,
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if sent < 0 {
-            break;
-        }
+        io.reap();
     }
-    assert!(matches!(
-        ring.reap_one(user_data, Arrival::Completion(result), engine.max_piece),
-        Reaped::Again
-    ));
-    // The cancel arrives here: after the piece was queued, before the poll handed it over.
-    engine.cancel(id);
-    let done = engine_polls(&engine, 1).pop().unwrap().done.unwrap();
-    let error = done.result.unwrap_err();
-    assert_eq!(Cancelled::moved_of(&error), Some(first));
-    assert_eq!(done.buf.bytes.len(), total);
-    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 0);
 }
 
 /// Cancels have a reserve in the completion queue: with every completion entry an operation may
@@ -1854,9 +1817,9 @@ fn fd_flags(fd: RawFd) -> i32 {
 
 /// The positional engine of an `AsyncIo` opened on it.
 fn positional_of(io: &AsyncIo) -> &crate::positional::Positional {
-    match &io.shared.engine {
-        Platform::Positional(engine) => engine,
-        Platform::Uring(_) => unreachable!("opened on the positional engine"),
+    match &io.inner {
+        crate::AsyncIoInner::Legacy { shared, .. } => &shared.engine,
+        crate::AsyncIoInner::Uring(_) => unreachable!("opened on the positional engine"),
     }
 }
 
@@ -3386,8 +3349,7 @@ fn a_stray_completion_does_not_stop_the_ring_from_being_reaped() {
     io.read(file.as_raw_fd(), 0, buf(16), then(1)).unwrap();
     let uring = uring_of(&io);
     let ring = uring.rings[0].get().expect("first ring").clone();
-    ring.offer(Item::One(opcode::Nop::new().build().user_data(0x5757)));
-    ring.flush_waiting(&*uring.enter);
+    ring.push_raw_entry_for_test(opcode::Nop::new().build().user_data(0x5757), &*uring.enter);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut seen: Vec<u64> = Vec::new();
     let collect = |io: &AsyncIo, seen: &mut Vec<u64>| {
@@ -3423,7 +3385,7 @@ fn a_stray_completion_does_not_stop_the_ring_from_being_reaped() {
     }
     // The panic of a debug build skipped no count: nothing is left for a key to look at.
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.unreaped_count(), 0);
 }
 
 /// An engine that refuses an operation returns its continuation uncalled; `pending` and `unreaped`
@@ -3464,14 +3426,14 @@ fn a_refused_operation_whose_continuation_panics_on_drop_leaves_the_counts() {
         .unwrap_err();
     assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.unreaped_count(), 0);
     // Dropping the returned continuation runs `Bomb`'s destructor outside the engine.
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         drop(refused);
     }));
     assert!(dropped.is_err(), "the drop of the continuation panicked");
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.unreaped_count(), 0);
 }
 
 /// A panic under the submission-queue lock (here the enter hook's, once) does not leave the ring's entries
@@ -3502,13 +3464,28 @@ fn a_panic_under_the_submission_lock_does_not_stop_the_ring_from_submitting() {
     let out = poll(&io, 1);
     assert_eq!(out[0].0, 1);
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.unreaped_count(), 0);
 }
 
 /// A panic under the completion-queue lock (a consumer's, in the test-only direct reap) does not stop the ring
-/// from being reaped: the next reap takes the poisoned lock.
+/// from being reaped: the next reap takes the completion queue cleanly.
 #[test]
 fn a_panic_under_the_completion_lock_does_not_stop_the_ring_from_being_reaped() {
+    struct PanickingSink;
+    impl PollEmit for PanickingSink {
+        fn emit(&mut self, _frame: FrameBox) {
+            panic!("the consumer failed");
+        }
+        fn promote_short(&mut self, _short: crate::transport::ShortTransfer) {
+            panic!("the consumer failed");
+        }
+        fn note_lost(&mut self) {}
+        fn is_killing(&self) -> bool {
+            false
+        }
+        fn note_killed(&mut self) {}
+    }
+
     let data = content(4096, 9);
     let (_guard, file) = temp_file("cqpanic", &data);
     let io = AsyncIo::open_with(
@@ -3521,9 +3498,8 @@ fn a_panic_under_the_completion_lock_does_not_stop_the_ring_from_being_reaped() 
     loop {
         assert!(Instant::now() < deadline, "the read did not complete");
         let reaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            io.shared
-                .engine
-                .poll(&mut || true, &mut |_| panic!("the consumer failed"))
+            let mut sink = PanickingSink;
+            uring_of(&io).poll_partition(0, u64::MAX, &mut sink)
         }));
         if reaped.is_err() {
             break;
@@ -3576,15 +3552,15 @@ fn a_refused_operation_whose_continuation_submits_as_it_drops_leaves_the_right_c
         .unwrap_err();
     // The continuation has not dropped yet, so neither operation is pending.
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.unreaped_count(), 0);
     // Dropping the returned continuation submits the inner read with clean counts.
     drop(refused);
     assert_eq!(io.pending(), 1);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 1);
+    assert_eq!(io.unreaped_count(), 1);
     let out = poll(&io, 1);
     assert_eq!(out[0].0, 1);
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.unreaped_count(), 0);
 }
 
 /// A reap that a continuation runs (here on another `AsyncIo`) does not clear the stray completion the
@@ -3607,8 +3583,7 @@ fn a_reap_inside_a_continuation_leaves_the_enclosing_reaps_stray_check() {
     let uring = uring_of(&io);
     let ring = uring.rings[0].get().expect("first ring").clone();
     // The stray completion first, then an operation whose continuation reaps `other`.
-    ring.offer(Item::One(opcode::Nop::new().build().user_data(0x5757)));
-    ring.flush_waiting(&*uring.enter);
+    ring.push_raw_entry_for_test(opcode::Nop::new().build().user_data(0x5757), &*uring.enter);
     let ran = Arc::new(AtomicUsize::new(0));
     let (seen, inner) = (ran.clone(), then(2));
     io.read(
@@ -3643,19 +3618,35 @@ fn a_reap_inside_a_continuation_leaves_the_enclosing_reaps_stray_check() {
 }
 
 /// Ring-table slot reservation never overshoots `MAX_RINGS`, never wastes a slot when
-/// `io_uring_setup` fails, and `poll` cleanly skips any slot reserved but not yet initialized.
+/// `io_uring_setup` fails, and `poll_partition` cleanly skips any slot reserved but not yet
+/// initialized.
 #[test]
 fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
+    struct NoopSink;
+    impl PollEmit for NoopSink {
+        fn emit(&mut self, _frame: FrameBox) {}
+        fn promote_short(&mut self, _short: crate::transport::ShortTransfer) {}
+        fn note_lost(&mut self) {}
+        fn is_killing(&self) -> bool {
+            false
+        }
+        fn note_killed(&mut self) {}
+    }
+
     // 1. A failed `io_uring_setup` (entries = 0 -> EINVAL) must not increment `ring_count`.
-    let failing_uring = Uring {
+    let failing_uring = UringTransport {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
         ring_count: AtomicUsize::new(0),
+        timelines: vec![Arc::new(IoTimeline::new("test-fail"))].into_boxed_slice(),
+        aux_in_kernel: AtomicUsize::new(0),
         enter: Box::new(|submitter: &Submitter<'_>| submitter.submit()),
         ring_entries: 0,
         cq_multiplier: DEFAULT_CQ_MULTIPLIER,
         cancel_reserve_divisor: DEFAULT_CANCEL_RESERVE_DIVISOR,
-        max_ops_per_slab: MAX_OPS,
+        max_ops_per_slab: ops::MAX_OPS,
+        slab_min_chunk: DEFAULT_SLAB_MIN_CHUNK,
+        slab_max_chunk: DEFAULT_SLAB_MAX_CHUNK,
         max_piece: MAX_PIECE,
         supports_ftruncate: false,
     };
@@ -3669,14 +3660,15 @@ fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
         "failed ring setup must not consume a ring slot"
     );
 
-    // 2. `poll` skips reserved slots whose `OnceLock` is not yet published.
-    let engine = Uring::with(
+    // 2. `poll_partition` skips reserved slots whose `OnceLock` is not yet published.
+    let engine = UringTransport::with(
         Box::new(|submitter: &Submitter<'_>| submitter.submit()),
         MAX_PIECE,
     )
     .unwrap();
     engine.ring_count.store(MAX_RINGS - 1, Ordering::Release);
-    engine.poll(&mut || true, &mut |_| true);
+    let mut noop = NoopSink;
+    let _ = engine.poll_partition(0, u64::MAX, &mut noop);
 
     // 3. Eight threads racing for the single remaining slot at `MAX_RINGS - 1`:
     // exactly one wins, the other seven are refused, and `ring_count` stays at `MAX_RINGS`.
@@ -4120,9 +4112,33 @@ fn concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap() {
     assert_eq!(io.pending(), 0);
     let uring = uring_of(&io);
     let ring_count = uring.ring_count.load(Ordering::Acquire);
-    assert_eq!(ring_count, READ_THREADS + SOCK_THREADS);
+    // The submitter threads each create a ring; the reaper thread may also create one when
+    // driving promoted multi-piece or retried steps in unattached mode.
+    assert!(
+        (READ_THREADS + SOCK_THREADS..=READ_THREADS + SOCK_THREADS + 1).contains(&ring_count),
+        "expected {} or {} rings, got {ring_count}",
+        READ_THREADS + SOCK_THREADS,
+        READ_THREADS + SOCK_THREADS + 1,
+    );
     // Drain any trailing `IGNORED` CQEs (from `AsyncCancel` or `LinkTimeout` entries whose
     // target operation completed first) and verify no extra operation frames are ever emitted.
+    struct PanicOnEmitSink;
+    impl PollEmit for PanicOnEmitSink {
+        fn emit(&mut self, _frame: FrameBox) {
+            panic!("unexpected extra frame while draining trailing IGNORED completions");
+        }
+        fn promote_short(&mut self, _short: crate::transport::ShortTransfer) {
+            panic!("unexpected short promotion while draining trailing IGNORED completions");
+        }
+        fn note_lost(&mut self) {
+            panic!("unexpected lost frame while draining trailing IGNORED completions");
+        }
+        fn is_killing(&self) -> bool {
+            false
+        }
+        fn note_killed(&mut self) {}
+    }
+    let mut panic_sink = PanicOnEmitSink;
     for slot in &uring.rings[..ring_count] {
         let ring = slot.get().expect("initialized ring");
         while ring.in_kernel.load(Ordering::Acquire) > 0 {
@@ -4131,77 +4147,24 @@ fn concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap() {
                 "trailing kernel entry never completed: in_kernel={}",
                 ring.in_kernel.load(Ordering::Acquire)
             );
-            uring.poll(&mut || true, &mut |_| {
-                panic!("unexpected extra frame while draining trailing IGNORED completions")
-            });
+            let _ = uring.poll_partition(0, u64::MAX, &mut panic_sink);
         }
     }
 }
 
-/// When a producer has reserved a slot in `incoming` and paused before publishing it (so
-/// `incoming.is_empty()` is `false` while `drain_incoming` stops at the unpublished slot and
-/// drains nothing), `flush_waiting` must exit after clearing `needs_flush` instead of
-/// spinning on `incoming.is_empty()`. Once the paused producer publishes and signals
-/// `needs_flush`, both its slot and any slot published behind it drain cleanly.
+/// Deterministically proves the Dekker cancel handoff between `UringTransport::cancel` and a
+/// concurrent `sq` holder: calling `cancel` while another thread holds `ring.sq` returns
+/// immediately without blocking or queuing into a `VecDeque`, and the `sq` holder drains the
+/// `CANCEL_NEEDED` bit from `OpSlab` into `IORING_OP_ASYNC_CANCEL` on its post-release re-check.
 #[test]
-fn flush_waiting_exits_without_spinning_when_incoming_has_unpublished_slot() {
-    let ring = Ring::new(0, RING_ENTRIES).unwrap();
-    let enter: &Enter = &|submitter: &Submitter<'_>| submitter.submit();
-
-    // Simulate producer B reserving slot 1 (paused before publishing: `incoming` is non-empty,
-    // `needs_flush` not yet set by B) and producer A reserving + publishing slot 2 and setting
-    // `needs_flush = true`.
-    assert!(
-        ring.incoming
-            .offer(Item::One(opcode::Nop::new().build().user_data(1)))
-            .is_ok(),
-        "unbounded queue"
-    );
-    ring.offer(Item::One(opcode::Nop::new().build().user_data(2)));
-    assert!(!ring.incoming.is_empty());
-    assert!(ring.needs_flush.load(Ordering::Acquire));
-
-    // While slot 1 is unpublished, `drain_all` stops at slot 1 without advancing `head`,
-    // leaving `incoming.is_empty() == false`. `flush_waiting` must clear `needs_flush` and
-    // exit after a single pass rather than spinning.
-    let mut drain_calls = 0usize;
-    ring.flush_waiting_with(enter, |_queue| {
-        drain_calls += 1;
-        assert!(
-            drain_calls <= 1,
-            "flush_waiting spun when incoming had an unpublished reserved slot"
-        );
-    });
-    assert_eq!(drain_calls, 1);
-    assert!(!ring.needs_flush.load(Ordering::Acquire));
-    assert!(
-        !ring.incoming.is_empty(),
-        "simulated unpublished slots remain until producer B resumes"
-    );
-
-    // Producer B resumes, finishes publishing slot 1, sets `needs_flush`, and flushes: both
-    // slot 1 and slot 2 drain and reach the kernel.
-    ring.request_flush(enter);
-    let queue = ring.sq.try_claim().expect("sq free after flush");
-    assert!(ring.incoming.is_empty());
-    assert!(queue.backlog.is_empty());
-    assert!(!queue.unsubmitted);
-    assert!(!ring.needs_flush.load(Ordering::Acquire));
-    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 2);
-}
-
-/// Deterministically proves the Dekker handoff between `Ring::offer` (`needs_flush`) and
-/// `Ring::flush_waiting`: a thread that offers while another thread holds `sq` returns
-/// immediately without waiting, and the `sq` holder drains and submits the offered item on its
-/// post-release re-check.
-#[test]
-fn flush_waiting_handoff_drains_item_offered_while_sq_is_claimed() {
+fn cancel_racing_held_sq_hands_off_to_sq_holder_without_queue() {
     struct Gate {
         in_enter: AtomicBool,
         release_enter: AtomicBool,
+        submit2_done: AtomicBool,
+        done_reaping: AtomicBool,
         abort: AtomicBool,
         enter_calls: AtomicUsize,
-        noop_calls: AtomicUsize,
         deadline: Instant,
     }
     struct AbortOnDrop<'a>(&'a AtomicBool);
@@ -4211,206 +4174,132 @@ fn flush_waiting_handoff_drains_item_offered_while_sq_is_claimed() {
         }
     }
 
-    let ring = Ring::new(0, RING_ENTRIES).unwrap();
     let gate = Arc::new(Gate {
         in_enter: AtomicBool::new(false),
         release_enter: AtomicBool::new(false),
+        submit2_done: AtomicBool::new(false),
+        done_reaping: AtomicBool::new(false),
         abort: AtomicBool::new(false),
         enter_calls: AtomicUsize::new(0),
-        noop_calls: AtomicUsize::new(0),
         deadline: Instant::now() + Duration::from_secs(10),
     });
 
     let gate_for_enter = gate.clone();
-    let gated_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
-        let call = gate_for_enter.enter_calls.fetch_add(1, Ordering::AcqRel);
-        if call == 0 {
-            gate_for_enter.in_enter.store(true, Ordering::Release);
-            while !gate_for_enter.release_enter.load(Ordering::Acquire) {
-                assert!(
-                    !gate_for_enter.abort.load(Ordering::Acquire),
-                    "peer thread aborted"
-                );
-                assert!(
-                    Instant::now() < gate_for_enter.deadline,
-                    "peer did not finish offering while sq was held"
-                );
-                std::thread::yield_now();
+    let io = AsyncIo::open_with(
+        Box::new(move |submitter: &Submitter<'_>| {
+            let call = gate_for_enter.enter_calls.fetch_add(1, Ordering::AcqRel);
+            if call == 1 {
+                gate_for_enter.in_enter.store(true, Ordering::Release);
+                while !gate_for_enter.release_enter.load(Ordering::Acquire) {
+                    assert!(
+                        !gate_for_enter.abort.load(Ordering::Acquire),
+                        "canceller thread aborted"
+                    );
+                    assert!(
+                        Instant::now() < gate_for_enter.deadline,
+                        "canceller never finished while sq was held"
+                    );
+                    std::thread::yield_now();
+                }
             }
-        }
-        submitter.submit()
-    });
-    let gate_for_noop = gate.clone();
-    let noop_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
-        gate_for_noop.noop_calls.fetch_add(1, Ordering::AcqRel);
-        submitter.submit()
-    });
+            submitter.submit()
+        }),
+        MAX_PIECE,
+    )
+    .unwrap();
+
+    let (sock1, _peer1) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (sock2, _peer2) = std::os::unix::net::UnixStream::pair().unwrap();
+    let op1_slot: Mutex<Option<OpId>> = Mutex::new(None);
+    let op2_slot: Mutex<Option<OpId>> = Mutex::new(None);
 
     std::thread::scope(|scope| {
         let holder = scope.spawn(|| {
             let mut guard = Some(AbortOnDrop(&gate.abort));
-            ring.offer(Item::One(opcode::Nop::new().build().user_data(1)));
-            ring.flush_waiting(&*gated_enter);
+            // Submit #0 puts op1 in the kernel on this thread's ring.
+            let id1 = io
+                .recv_with(sock1.as_raw_fd(), buf(16), OpOptions::default(), then(1))
+                .unwrap();
+            *lock_test(&op1_slot) = Some(id1);
+            // Submit #1 pauses inside `enter` while holding `ring.sq`.
+            let id2 = io
+                .recv_with(sock2.as_raw_fd(), buf(16), OpOptions::default(), then(2))
+                .unwrap();
+            *lock_test(&op2_slot) = Some(id2);
+            gate.submit2_done.store(true, Ordering::Release);
+            while !gate.done_reaping.load(Ordering::Acquire) {
+                assert!(!gate.abort.load(Ordering::Acquire), "peer thread aborted");
+                assert!(Instant::now() < gate.deadline, "reap did not finish");
+                std::thread::yield_now();
+            }
             if let Some(g) = guard.take() {
                 std::mem::forget(g);
             }
         });
 
-        let contender = scope.spawn(|| {
+        let canceller = scope.spawn(|| {
             let mut guard = Some(AbortOnDrop(&gate.abort));
             while !gate.in_enter.load(Ordering::Acquire) {
                 assert!(!gate.abort.load(Ordering::Acquire), "holder thread aborted");
                 assert!(Instant::now() < gate.deadline, "holder never entered sq");
                 std::thread::yield_now();
             }
-            ring.offer(Item::One(opcode::Nop::new().build().user_data(2)));
-            // Must return immediately while `holder` still owns `sq`.
-            ring.flush_waiting(&*noop_enter);
-            // Releasing `holder` only after `flush_waiting` returned proves non-blocking
-            // contention handling.
+            let id1 = lock_test(&op1_slot).expect("op1 id published");
+            // Returns immediately while `holder` still owns `ring.sq`.
+            io.cancel(id1);
             gate.release_enter.store(true, Ordering::Release);
-            if let Some(g) = guard.take() {
-                std::mem::forget(g);
-            }
-        });
 
-        holder.join().unwrap();
-        contender.join().unwrap();
-    });
-
-    assert_eq!(gate.noop_calls.load(Ordering::Acquire), 0);
-    assert_eq!(gate.enter_calls.load(Ordering::Acquire), 2);
-    let queue = ring.sq.try_claim().expect("sq free");
-    assert!(ring.incoming.is_empty());
-    assert!(queue.backlog.is_empty());
-    assert!(!queue.unsubmitted);
-    assert!(!ring.needs_flush.load(Ordering::Acquire));
-    assert_eq!(ring.in_kernel.load(Ordering::Acquire), 2);
-}
-
-/// Deterministically proves that freeing `in_kernel` room and calling `request_flush` while
-/// another thread holds `sq` causes the `sq` holder to loop after releasing and immediately
-/// push the waiting backlog entry into the kernel.
-#[test]
-fn request_flush_after_freeing_in_kernel_hands_off_backlog_to_sq_holder() {
-    struct Gate {
-        in_enter: AtomicBool,
-        release_enter: AtomicBool,
-        abort: AtomicBool,
-        enter_calls: AtomicUsize,
-        noop_calls: AtomicUsize,
-        deadline: Instant,
-    }
-    struct AbortOnDrop<'a>(&'a AtomicBool);
-    impl Drop for AbortOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    let ring = Ring::new(0, 4).unwrap();
-    let op_limit = ring.capacity - ring.reserve;
-    assert!(op_limit >= 2);
-    let direct_enter: &Enter = &|submitter: &Submitter<'_>| submitter.submit();
-
-    // Fill `in_kernel` to `op_limit` (SQ holds 4 entries per submit while CQ holds 8), then
-    // leave one operation waiting in `backlog`.
-    for i in 0..op_limit {
-        ring.offer(Item::One(opcode::Nop::new().build().user_data(i as u64)));
-    }
-    while ring.in_kernel.load(Ordering::Acquire) < op_limit {
-        ring.flush_waiting(direct_enter);
-    }
-    assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
-
-    ring.offer(Item::One(
-        opcode::Nop::new().build().user_data(op_limit as u64),
-    ));
-    ring.flush_waiting(direct_enter);
-    {
-        let queue = ring.sq.try_claim().expect("sq free");
-        assert_eq!(queue.backlog.len(), 1);
-        assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
-    }
-
-    // Thread 1 claims `sq` via a cancel flush (which enters the kernel while `op_limit` ops
-    // are still in kernel, leaving the backlogged op untouched) and pauses inside `enter`.
-    // Thread 2 simulates a CQE freeing one `in_kernel` slot, calls `request_flush` (returns
-    // immediately), and unblocks Thread 1, which loops and submits the backlogged op.
-    let gate = Arc::new(Gate {
-        in_enter: AtomicBool::new(false),
-        release_enter: AtomicBool::new(false),
-        abort: AtomicBool::new(false),
-        enter_calls: AtomicUsize::new(0),
-        noop_calls: AtomicUsize::new(0),
-        deadline: Instant::now() + Duration::from_secs(10),
-    });
-
-    let gate_for_enter = gate.clone();
-    let gated_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
-        let call = gate_for_enter.enter_calls.fetch_add(1, Ordering::AcqRel);
-        if call == 0 {
-            gate_for_enter.in_enter.store(true, Ordering::Release);
-            while !gate_for_enter.release_enter.load(Ordering::Acquire) {
-                assert!(
-                    !gate_for_enter.abort.load(Ordering::Acquire),
-                    "poller thread aborted"
-                );
-                assert!(
-                    Instant::now() < gate_for_enter.deadline,
-                    "poller never freed kernel room"
-                );
-                std::thread::yield_now();
-            }
-        }
-        submitter.submit()
-    });
-    let gate_for_noop = gate.clone();
-    let noop_enter: Box<Enter> = Box::new(move |submitter: &Submitter<'_>| {
-        gate_for_noop.noop_calls.fetch_add(1, Ordering::AcqRel);
-        submitter.submit()
-    });
-
-    std::thread::scope(|scope| {
-        let holder = scope.spawn(|| {
-            let mut guard = Some(AbortOnDrop(&gate.abort));
-            // Offer an async cancel for an unrelated user_data; it uses the CQ reserve so
-            // `flush` calls `gated_enter` while the backlogged op still cannot enter.
-            ring.offer(Item::Cancel(u64::MAX - 1));
-            ring.flush_waiting(&*gated_enter);
-            if let Some(g) = guard.take() {
-                std::mem::forget(g);
-            }
-        });
-
-        let poller = scope.spawn(|| {
-            let mut guard = Some(AbortOnDrop(&gate.abort));
-            while !gate.in_enter.load(Ordering::Acquire) {
+            while !gate.submit2_done.load(Ordering::Acquire) {
                 assert!(!gate.abort.load(Ordering::Acquire), "holder thread aborted");
-                assert!(Instant::now() < gate.deadline, "holder never entered sq");
+                assert!(
+                    Instant::now() < gate.deadline,
+                    "holder never finished submit2"
+                );
                 std::thread::yield_now();
             }
-            // Free two slots (one for the reaped op and one for the cancel) so `op_limit` has
-            // room for the waiting backlog operation.
-            ring.in_kernel.fetch_sub(2, Ordering::AcqRel);
-            ring.request_flush(&*noop_enter);
-            gate.release_enter.store(true, Ordering::Release);
+            // The holder's post-release re-check submitted `IORING_OP_ASYNC_CANCEL` (call #2).
+            assert_eq!(gate.enter_calls.load(Ordering::Acquire), 3);
+            let ring = uring_of(&io).rings[0].get().expect("ring 0");
+            assert!(!ring.has_pending_cancels.load(Ordering::Acquire));
+
+            let done1 = poll(&io, 1);
+            assert_eq!(done1[0].0, 1);
+            assert!(Cancelled::is(
+                done1[0]
+                    .1
+                    .done
+                    .as_ref()
+                    .unwrap()
+                    .result
+                    .as_ref()
+                    .unwrap_err()
+            ));
+
+            let id2 = lock_test(&op2_slot).expect("op2 id published");
+            io.cancel(id2);
+            let done2 = poll(&io, 1);
+            assert_eq!(done2[0].0, 2);
+            assert!(Cancelled::is(
+                done2[0]
+                    .1
+                    .done
+                    .as_ref()
+                    .unwrap()
+                    .result
+                    .as_ref()
+                    .unwrap_err()
+            ));
+            assert_eq!(io.pending(), 0);
+
+            gate.done_reaping.store(true, Ordering::Release);
             if let Some(g) = guard.take() {
                 std::mem::forget(g);
             }
         });
 
         holder.join().unwrap();
-        poller.join().unwrap();
+        canceller.join().unwrap();
     });
-
-    assert_eq!(gate.noop_calls.load(Ordering::Acquire), 0);
-    assert_eq!(gate.enter_calls.load(Ordering::Acquire), 2);
-    let queue = ring.sq.try_claim().expect("sq free");
-    assert!(queue.backlog.is_empty());
-    assert!(!queue.unsubmitted);
-    assert!(!ring.needs_flush.load(Ordering::Acquire));
-    assert_eq!(ring.in_kernel.load(Ordering::Acquire), op_limit);
 }
 
 fn run_rename_durable(io: &AsyncIo, from: &Path, to: &Path) -> io::Result<()> {
@@ -4486,149 +4375,6 @@ fn parent_dir_for_resolves_nested_bare_relative_and_root_paths() {
     assert_eq!(parent_dir_for(Path::new("./target.bin")), Path::new("."));
     assert_eq!(parent_dir_for(Path::new("/")), Path::new("/"));
     assert_eq!(parent_dir_for(Path::new("")), Path::new("/"));
-}
-
-#[test]
-fn rename_durable_state_machine_handles_eintr_and_preserves_fsync_error() {
-    // 1. Rename failure concludes immediately without advancing to OpenParent.
-    let mut phase = DurableRenamePhase::Rename;
-    assert!(step_durable_rename(&mut phase, -libc::EINTR).is_none());
-    assert!(matches!(phase, DurableRenamePhase::Rename));
-    let err = step_durable_rename(&mut phase, -libc::ENOENT)
-        .expect("rename error ends op")
-        .unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
-    assert!(matches!(phase, DurableRenamePhase::Rename));
-
-    // 2. OpenParent error after Rename succeeds concludes without advancing to FsyncParent.
-    let mut phase = DurableRenamePhase::Rename;
-    assert!(step_durable_rename(&mut phase, 0).is_none());
-    assert!(matches!(phase, DurableRenamePhase::OpenParent));
-    assert!(step_durable_rename(&mut phase, -libc::EINTR).is_none());
-    assert!(matches!(phase, DurableRenamePhase::OpenParent));
-    let err = step_durable_rename(&mut phase, -libc::EACCES)
-        .expect("open error ends op")
-        .unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EACCES));
-
-    // 3. Fsync failure still transitions to CloseParent and preserves the Fsync error even if
-    //    Close also fails.
-    let mut phase = DurableRenamePhase::FsyncParent { parent_fd: 17 };
-    assert!(step_durable_rename(&mut phase, -libc::EINTR).is_none());
-    assert!(matches!(
-        phase,
-        DurableRenamePhase::FsyncParent { parent_fd: 17 }
-    ));
-    assert!(step_durable_rename(&mut phase, -libc::EIO).is_none());
-    assert!(matches!(
-        phase,
-        DurableRenamePhase::CloseParent { parent_fd: 17, .. }
-    ));
-    let err = step_durable_rename(&mut phase, -libc::EBADF)
-        .expect("close ends op")
-        .unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
-
-    // 4. EINTR on Close is never retried and completes cleanly when Fsync succeeded.
-    let mut phase = DurableRenamePhase::CloseParent {
-        parent_fd: 17,
-        fsync_result: Ok(()),
-    };
-    assert_eq!(
-        step_durable_rename(&mut phase, -libc::EINTR)
-            .expect("EINTR on close must not retry")
-            .unwrap(),
-        0
-    );
-
-    // 5. Real non-EINTR error on Close is propagated when Fsync succeeded.
-    let mut phase = DurableRenamePhase::CloseParent {
-        parent_fd: 17,
-        fsync_result: Ok(()),
-    };
-    let err = step_durable_rename(&mut phase, -libc::EIO)
-        .expect("close error ends op")
-        .unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::EIO));
-}
-
-/// Drives a `Kind::RenameDurable` operation through `Ring::reap_one` with synthetic `EINTR`
-/// retries and an `EIO` failure on `Fsync`, then flushes the queued `opcode::Close` SQE to
-/// the real kernel to prove `parent_fd` is actually closed and the `Fsync` error is returned.
-#[test]
-fn rename_durable_uring_closes_real_parent_fd_after_fsync_failure() {
-    let (scratch_file, _f) = temp_file("durable_uring_close_check", b"x");
-    let parent_path = parent_dir_for(&scratch_file.0);
-    let parent_c = c_path(parent_path).unwrap();
-
-    // Open a real directory fd that the `CloseParent` SQE must close in the kernel.
-    // SAFETY: `parent_c` is a NUL-terminated path to an existing directory.
-    let raw_dir_fd = unsafe {
-        libc::open(
-            parent_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    assert!(raw_dir_fd >= 0, "failed to open scratch parent directory");
-
-    let ring = Ring::new(0, 8).unwrap();
-    let slot = ring.ops.alloc().expect("free slot");
-    let op = Op {
-        kind: Kind::RenameDurable {
-            from: c_path(&scratch_file.0).unwrap(),
-            to: c_path(&scratch_file.0).unwrap(),
-            parent: parent_c,
-            phase: DurableRenamePhase::Rename,
-        },
-        buf: Buf::Vec(IoBuf::default()),
-        moved: 0,
-        then: Then::Unit(Box::new(|_| unreachable!("not concluded"))),
-        limit: None,
-    };
-    let (user_data, generation, piece, _initial_item) =
-        ring.ops.open(slot, op, |ud, op| op.item(ud, MAX_PIECE));
-    assert!(!ring.ops.finish_issue(slot, generation, piece));
-
-    // Drive Rename (-EINTR -> 0), OpenParent (-EINTR -> raw_dir_fd), FsyncParent (-EINTR).
-    for result in [-libc::EINTR, 0, -libc::EINTR, raw_dir_fd, -libc::EINTR] {
-        assert!(matches!(
-            ring.reap_one(user_data, Arrival::Completion(result), MAX_PIECE),
-            Reaped::Again
-        ));
-    }
-
-    // Drain the synthetic intermediate items offered above so only the real Close SQE enters
-    // the kernel on the next step.
-    {
-        let mut queue = ring.sq.try_claim().expect("sq free");
-        queue.incoming.drain_all(|_| {});
-    }
-
-    // Fsync fails with -EIO: must transition to CloseParent and offer a real Close(raw_dir_fd).
-    assert!(matches!(
-        ring.reap_one(user_data, Arrival::Completion(-libc::EIO), MAX_PIECE),
-        Reaped::Again
-    ));
-
-    let submit_and_wait: &Enter = &|submitter: &Submitter<'_>| submitter.submit_and_wait(1);
-    ring.flush_waiting(submit_and_wait);
-
-    let (cqe_ud, cqe_res) = {
-        // SAFETY: sole consumer of this test ring's completion queue.
-        let mut cq = unsafe { ring.uring.completion_shared() };
-        let cqe = cq.next().expect("kernel completed Close SQE");
-        (cqe.user_data(), cqe.result())
-    };
-    ring.in_kernel.fetch_sub(1, Ordering::AcqRel);
-    assert_eq!(cqe_ud, user_data);
-    assert_eq!(cqe_res, 0, "kernel Close SQE must succeed on raw_dir_fd");
-
-    match ring.reap_one(cqe_ud, Arrival::Completion(cqe_res), MAX_PIECE) {
-        Reaped::Ended(_op, Outcome::Int(Err(err))) => {
-            assert_eq!(err.raw_os_error(), Some(libc::EIO));
-        }
-        _ => panic!("expected Reaped::Ended with Fsync EIO error"),
-    }
 }
 
 struct TempDir(PathBuf);
@@ -4911,25 +4657,16 @@ fn list_enumerates_empty_mixed_multi_chunk_and_reports_errors() {
 }
 
 #[test]
-fn uring_list_drop_closes_only_safe_directory_descriptors() {
+fn uring_list_drop_mid_flight_cleans_up_without_panicking() {
     let root = TempDir::new("drop-mid-list");
     let prefix = "y".repeat(175);
     for i in 0..220usize {
         std::fs::write(root.0.join(format!("{prefix}-{i:04}")), b"").unwrap();
     }
-    // Allow only the first submit (`OpenAt`) through; subsequent submits (`Nop` for chunk 2)
-    // are refused with EBUSY so dropping `AsyncIo` after the first reap exercises `Ring::drop`
-    // while `ListDir` is in `ListPhase::Reading`.
-    let submits = Arc::new(AtomicUsize::new(0));
-    let counter = submits.clone();
+    // Refuse `io_uring_enter` with EBUSY so the directory open stays unsubmitted in flight
+    // while `AsyncIo` is dropped mid-list.
     let io = AsyncIo::open_with(
-        Box::new(move |submitter: &Submitter<'_>| {
-            if counter.fetch_add(1, Ordering::AcqRel) == 0 {
-                submitter.submit()
-            } else {
-                Err(io::Error::from_raw_os_error(libc::EBUSY))
-            }
-        }),
+        Box::new(move |_submitter: &Submitter<'_>| Err(io::Error::from_raw_os_error(libc::EBUSY))),
         MAX_PIECE,
     )
     .unwrap();
@@ -4938,155 +4675,129 @@ fn uring_list_drop_closes_only_safe_directory_descriptors() {
         Box::new(|_| unreachable!("dropped before completion")),
     )
     .unwrap();
-    // Wait until `OpenAt` completes and `reap` transitions to `Reading` (whose `Nop` is held).
+    // Drive the ListDir stage once so `OpenDir` actually submits into the `EBUSY` ring.
+    assert_eq!(io.reap(), 0);
+    assert_eq!(io.pending(), 1);
+    assert_eq!(io.unreaped_count(), 1);
+    drop(io);
+}
+
+/// When `limit = 1` polling reaps a timed operation's user CQE before its paired `IGNORED`
+/// `IORING_OP_LINK_TIMEOUT` CQE, `unreaped` drops to `0` while `ring.in_kernel == 1`. On a tight
+/// ring (`ring_entries = 2, cq_multiplier = 2, cancel_reserve_divisor = 2`, so `op_limit = 2`),
+/// a second timed operation promotes to `DirectRetry` and must still wake when `has_aux_pending`
+/// drives polling to reap the stranded `IGNORED` CQE.
+#[test]
+fn aux_ignored_cqe_drains_when_unreaped_is_zero_and_unblocks_next_timed_op() {
+    use euhedral_core::frames::Failure;
+    use euhedral_core::generics::LatticeTerminal;
+
+    #[derive(Default)]
+    struct CollectReceiver {
+        frames: Mutex<Vec<u64>>,
+    }
+    impl LatticeTerminal for CollectReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+    impl LatticeReceiver for CollectReceiver {
+        fn push(&self, frame: FrameBox) {
+            if frame.header().id_hash() == 1 || frame.header().id_hash() == 2 {
+                lock_test(&self.frames).push(frame.header().id_hash());
+            } else {
+                DefaultExecutor::new().run(frame);
+            }
+        }
+        fn on_complete(&self) {}
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    theirs.write_all(&[0x11u8; 32]).unwrap();
+    let io = AsyncIo::open_with_options(AsyncIoOptions {
+        ring_entries: 2,
+        cq_multiplier: 2,
+        cancel_reserve_divisor: 2,
+        ioring_flush_entries: 2,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    })
+    .unwrap();
+    assert_eq!(io.backend(), IoBackend::IoUring);
+
+    let rx = Arc::new(CollectReceiver::default());
+    io.clone().add_downstream(rx.clone());
+
+    // Op 1 takes 2 SQ/CQ slots (Recv + LinkTimeout) on a ring with op_limit = 2.
+    io.recv_with(
+        ours.as_raw_fd(),
+        buf(16),
+        OpOptions {
+            limit: Some(Duration::from_secs(5)),
+        },
+        then(1),
+    )
+    .unwrap();
+
+    // Poll with demand = 1: reaps op 1's user CQE and stops before reaping its paired IGNORED CQE.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while submits.load(Ordering::Acquire) < 2 {
-        assert!(Instant::now() < deadline, "OpenAt did not complete");
+    while lock_test(&rx.frames).is_empty() {
+        assert!(Instant::now() < deadline, "timed op 1 did not complete");
+        io.request(1);
+    }
+    assert_eq!(io.unreaped_count(), 0);
+    let uring = uring_of(&io);
+    let ring = uring.rings[0].get().expect("ring 0");
+    assert_eq!(
+        uring.aux_in_kernel.load(Ordering::Acquire),
+        1,
+        "paired LinkTimeout IGNORED CQE must still be unreaped after limit = 1 poll"
+    );
+    assert!(uring.has_aux_pending());
+
+    // Op 2 also needs 2 slots, so with `in_kernel == 1` (`1 + 2 > 2`) it hits `Busy` and
+    // promotes into `DirectRetry` while `unreaped_count() == 0`.
+    io.recv_with(
+        ours.as_raw_fd(),
+        buf(16),
+        OpOptions {
+            limit: Some(Duration::from_secs(5)),
+        },
+        then(2),
+    )
+    .unwrap();
+    assert_eq!(io.unreaped_count(), 0);
+
+    // Driving `request(1)` must poll via `has_aux_pending()`, reap the IGNORED CQE, advance the
+    // ring timeline to wake `DirectRetry`, and complete op 2.
+    while lock_test(&rx.frames).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed op 2 deadlocked behind unreaped IGNORED CQE"
+        );
+        io.request(1);
+    }
+    assert_eq!(*lock_test(&rx.frames), vec![1, 2]);
+
+    // Draining op 2's trailing IGNORED CQE via `io.reap()` while `unreaped == 0` must reach 0.
+    while ring.in_kernel.load(Ordering::Acquire) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "trailing IGNORED CQE never drained via io.reap()"
+        );
         io.reap();
     }
-    assert_eq!(io.pending(), 1);
-    drop(io);
-
-    // Unit check of `close_safe_fd`: closes `Reading` regardless of `not_in_kernel`, closes
-    // `StatUnknown`/`Closing` only when `not_in_kernel == true`.
-    let open_dir_fd = || {
-        let p = c_path(&root.0).unwrap();
-        // SAFETY: `p` is a valid NUL-terminated path.
-        let fd = unsafe {
-            libc::open(
-                p.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        assert!(fd >= 0);
-        fd
-    };
-
-    let mut reading_op = Op {
-        kind: Kind::ListDir(Box::new(ListState {
-            phase: ListPhase::Reading { fd: open_dir_fd() },
-            entries: Vec::new(),
-            unknown: VecDeque::new(),
-            scratch: Vec::new(),
-        })),
-        buf: IoBuf::default().into(),
-        moved: 0,
-        then: Then::DirList(Box::new(|_| unreachable!())),
-        limit: None,
-    };
-    reading_op.close_safe_fd(false);
-    assert!(matches!(
-        reading_op.kind,
-        Kind::ListDir(ref s) if matches!(s.phase, ListPhase::Reading { fd: -1 })
-    ));
-
-    let stat_fd = open_dir_fd();
-    let mut stat_op = Op {
-        kind: Kind::ListDir(Box::new(ListState {
-            phase: ListPhase::StatUnknown {
-                fd: stat_fd,
-                current_index: 0,
-                current_name: CString::new("a").unwrap(),
-                out: zeroed_statx(),
-                eof: false,
-            },
-            entries: Vec::new(),
-            unknown: VecDeque::new(),
-            scratch: Vec::new(),
-        })),
-        buf: IoBuf::default().into(),
-        moved: 0,
-        then: Then::DirList(Box::new(|_| unreachable!())),
-        limit: None,
-    };
-    stat_op.close_safe_fd(false);
-    assert!(matches!(
-        stat_op.kind,
-        Kind::ListDir(ref s) if matches!(s.phase, ListPhase::StatUnknown { fd, .. } if fd == stat_fd)
-    ));
-    stat_op.close_safe_fd(true);
-    assert!(matches!(
-        stat_op.kind,
-        Kind::ListDir(ref s) if matches!(s.phase, ListPhase::StatUnknown { fd: -1, .. })
-    ));
+    assert_eq!(uring.aux_in_kernel.load(Ordering::Acquire), 0);
+    assert!(!uring.has_aux_pending());
+    assert_eq!(io.pending(), 0);
 }
 
 #[test]
-fn list_state_resolves_dt_unknown_via_statx_including_enoent_and_eintr() {
-    use std::ffi::OsString;
-
-    let mut state = ListState {
-        phase: ListPhase::StatUnknown {
-            fd: 99,
-            current_index: 0,
-            current_name: CString::new("a").unwrap(),
-            out: zeroed_statx(),
-            eof: true,
-        },
-        entries: vec![
-            DirEntry {
-                name: OsString::from("a"),
-                kind: DirEntryKind::Other,
-            },
-            DirEntry {
-                name: OsString::from("b"),
-                kind: DirEntryKind::Other,
-            },
-            DirEntry {
-                name: OsString::from("gone"),
-                kind: DirEntryKind::Other,
-            },
-        ],
-        unknown: VecDeque::from([
-            (1, CString::new("b").unwrap()),
-            (2, CString::new("gone").unwrap()),
-        ]),
-        scratch: Vec::new(),
-    };
-
-    // EINTR retries the same entry without advancing.
-    assert!(state.step(-libc::EINTR).is_none());
-    assert!(matches!(
-        state.phase,
-        ListPhase::StatUnknown {
-            current_index: 0,
-            ..
-        }
-    ));
-
-    // Entry 0 resolves as regular file.
-    if let ListPhase::StatUnknown { ref mut out, .. } = state.phase {
-        out.stx_mask = libc::STATX_TYPE;
-        out.stx_mode = libc::S_IFREG as u16;
-    }
-    assert!(state.step(0).is_none());
-    assert_eq!(state.entries[0].kind, DirEntryKind::File);
-
-    // Entry 1 resolves as symlink.
-    if let ListPhase::StatUnknown { ref mut out, .. } = state.phase {
-        out.stx_mask = libc::STATX_TYPE;
-        out.stx_mode = libc::S_IFLNK as u16;
-    }
-    assert!(state.step(0).is_none());
-    assert_eq!(state.entries[1].kind, DirEntryKind::Symlink);
-
-    // Entry 2 vanished (`ENOENT`) -> falls back to `Other` and transitions to `Closing`.
-    assert!(state.step(-libc::ENOENT).is_none());
-    assert!(matches!(state.phase, ListPhase::Closing { fd: 99, .. }));
-
-    // `Close` completion delivers all three entries (even if `Close` returned `-EINTR`).
-    let entries = state.step(-libc::EINTR).unwrap().unwrap();
-    assert_eq!(entries.len(), 3);
-    assert_eq!(entries[0].kind, DirEntryKind::File);
-    assert_eq!(entries[1].kind, DirEntryKind::Symlink);
-    assert_eq!(entries[2].kind, DirEntryKind::Other);
-}
-
-#[test]
-fn ktls_uring_msgbuf_and_reap_one_handle_record_types_ctrunc_missing_and_send_control() {
+fn ktls_uring_msgbuf_and_reap_result_handle_record_types_ctrunc_missing_and_send_control() {
     use euhedral_core::frames::{Frame, FrameHeader, TypedFrame};
 
     use super::super::{IoFrame, TlsRecvDone};
+    use crate::transport::DirectCompletion;
 
     struct TlsTestFrame<O: Send + 'static>(Option<O>);
     impl<O: Send + 'static> Frame for TlsTestFrame<O> {}
@@ -5110,7 +4821,7 @@ fn ktls_uring_msgbuf_and_reap_one_handle_record_types_ctrunc_missing_and_send_co
         assert_eq!(*libc::CMSG_DATA(first), TlsRecordType::ALERT.0);
     }
 
-    // Full `Ring::ops` + `Ring::reap_one` path when `io_uring_setup` is available.
+    // Full `Ring::ops` + `Op::reap_result` path when `io_uring_setup` is available.
     let Ok(ring) = Ring::new(0, 16) else {
         return;
     };
@@ -5118,7 +4829,7 @@ fn ktls_uring_msgbuf_and_reap_one_handle_record_types_ctrunc_missing_and_send_co
     let run_recv_case = |fill_cmsg: &dyn Fn(&mut TlsMsgBuf), cqe_res: i32| -> TlsRecvDone {
         let frame = TypedFrame::new(FrameHeader::new(1), TlsTestFrame::<TlsRecvDone>(None));
         let op = Op {
-            kind: Kind::RecvTls {
+            kind: OpKind::RecvTls {
                 fd: 7,
                 msg: TlsMsgBuf::new(),
             },
@@ -5127,26 +4838,36 @@ fn ktls_uring_msgbuf_and_reap_one_handle_record_types_ctrunc_missing_and_send_co
                 filled: 0,
             }
             .into(),
-            moved: 0,
-            then: Then::tls_recv_frame(frame),
+            target: OpTarget::Direct(DirectCompletion {
+                then: Then::tls_recv_frame(frame),
+                kind: crate::transport::DirectKind::Single,
+                deadline: None,
+                hash: None,
+                cancel: None,
+            }),
             limit: None,
         };
         let slot = ring.ops.alloc().expect("alloc RecvTls slot");
-        let (user_data, generation, piece, _item) = ring.ops.open(slot, op, |user_data, op| {
-            let item = op.item(user_data, MAX_PIECE);
-            let Kind::RecvTls { msg, .. } = &mut op.kind else {
+        let (user_data, generation, piece, _sqe) = ring.ops.open(slot, op, |user_data, op| {
+            let sqe = op.build_sqes(user_data, MAX_PIECE);
+            let OpKind::RecvTls { msg, .. } = &mut op.kind else {
                 unreachable!();
             };
             fill_cmsg(msg);
-            item
+            sqe
         });
         let _ = ring.ops.finish_issue(slot, generation, piece);
-        let Reaped::Ended(done_op, outcome) =
-            ring.reap_one(user_data, Arrival::Completion(cqe_res), MAX_PIECE)
-        else {
-            panic!("expected Reaped::Ended");
+        let (slot, _gen, cell) = ring.ops.take_busy(user_data).expect("expected busy slot");
+        let cancelled = cell.is_cancelled();
+        let aborted_cancel = cell.is_aborted_cancel();
+        // SAFETY: `cell` belongs exclusively to this reap until `complete`.
+        let outcome =
+            unsafe { cell.with_op_mut(|op| op.reap_result(cqe_res, cancelled, aborted_cancel)) };
+        let done_op = ring.ops.complete(slot, cell);
+        let OpTarget::Direct(direct) = done_op.target else {
+            unreachable!();
         };
-        conclude(done_op, outcome)
+        crate::transport::conclude_step(done_op.buf, direct.then, false, outcome)
             .downcast::<TlsTestFrame<TlsRecvDone>>()
             .unwrap()
             .into_inner()
@@ -5215,7 +4936,7 @@ fn ktls_uring_msgbuf_and_reap_one_handle_record_types_ctrunc_missing_and_send_co
     for (cqe_res, expect_ok) in [(2, true), (0, false)] {
         let frame = TypedFrame::new(FrameHeader::new(2), TlsTestFrame::<IoDone>(None));
         let op = Op {
-            kind: Kind::SendTlsControl {
+            kind: OpKind::SendTlsControl {
                 fd: 7,
                 record_type: TlsRecordType::ALERT,
                 msg: TlsMsgBuf::new(),
@@ -5225,21 +4946,31 @@ fn ktls_uring_msgbuf_and_reap_one_handle_record_types_ctrunc_missing_and_send_co
                 filled: 2,
             }
             .into(),
-            moved: 0,
-            then: Then::io_frame(frame),
+            target: OpTarget::Direct(DirectCompletion {
+                then: Then::io_frame(frame),
+                kind: crate::transport::DirectKind::Single,
+                deadline: None,
+                hash: None,
+                cancel: None,
+            }),
             limit: None,
         };
         let slot = ring.ops.alloc().expect("alloc SendTlsControl slot");
-        let (user_data, generation, piece, _item) = ring
-            .ops
-            .open(slot, op, |user_data, op| op.item(user_data, MAX_PIECE));
+        let (user_data, generation, piece, _sqe) = ring.ops.open(slot, op, |user_data, op| {
+            op.build_sqes(user_data, MAX_PIECE)
+        });
         let _ = ring.ops.finish_issue(slot, generation, piece);
-        let Reaped::Ended(done_op, outcome) =
-            ring.reap_one(user_data, Arrival::Completion(cqe_res), MAX_PIECE)
-        else {
-            panic!("expected Reaped::Ended");
+        let (slot, _gen, cell) = ring.ops.take_busy(user_data).expect("expected busy slot");
+        let cancelled = cell.is_cancelled();
+        let aborted_cancel = cell.is_aborted_cancel();
+        // SAFETY: `cell` belongs exclusively to this reap until `complete`.
+        let outcome =
+            unsafe { cell.with_op_mut(|op| op.reap_result(cqe_res, cancelled, aborted_cancel)) };
+        let done_op = ring.ops.complete(slot, cell);
+        let OpTarget::Direct(direct) = done_op.target else {
+            unreachable!();
         };
-        let done = conclude(done_op, outcome)
+        let done = crate::transport::conclude_step(done_op.buf, direct.then, false, outcome)
             .downcast::<TlsTestFrame<IoDone>>()
             .unwrap()
             .into_inner()

@@ -9,6 +9,7 @@
     reason = "portable stage engine consumed by OS transport backends and unit tests"
 )]
 
+use std::cell::Cell;
 use std::fmt;
 use std::io;
 use std::mem;
@@ -20,7 +21,10 @@ use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::{KeyPacing, LatticeSource, SourceCell};
+use euhedral_core::generics::{
+    AbstractExecutor, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
+};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
@@ -36,7 +40,8 @@ use crate::transport::{
 };
 use crate::{
     AsyncIoOptions, Buf, Cancelled, DirEntry, IoBuf, LimitPassed, OpId, OpenSpec, SubmitRefused,
-    Then, conclude, conclude_dir_list, give_up, is_lost, map_graph_error, take_lost,
+    Then, check_stray, conclude, conclude_dir_list, give_up, is_lost, map_graph_error, save_stray,
+    take_lost,
 };
 
 const STAGE_PRIMARY: StageId = StageId(0);
@@ -238,6 +243,14 @@ impl IoQuantum {
 
     fn clear_cancel(&mut self) {
         self.state.get_mut().cancel = None;
+    }
+
+    /// Extracts the caller's continuation from a refused quantum without running it.
+    pub(crate) fn into_then(self) -> Then {
+        self.state
+            .into_inner()
+            .then
+            .expect("refused IoQuantum retains its continuation")
     }
 
     /// Creates a promoted single-shot retry quantum.
@@ -457,6 +470,14 @@ fn next_piece_op(kind: MultiPieceKind, moved: usize, len: usize) -> PrimitiveOp 
     }
 }
 
+thread_local! {
+    static REAP_RETIRED: Cell<usize> = const { Cell::new(0) };
+}
+
+fn is_retryable_eintr(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Interrupted && !Cancelled::is(err) && !LimitPassed::is(err)
+}
+
 /// Shared state referenced by [`IoStageEngine`], stages, `retire`, and `WorkSource::readiness`.
 struct StageEngineShared<T: Transport> {
     transport: Arc<T>,
@@ -478,6 +499,8 @@ struct StageEngineShared<T: Transport> {
     pacing: Option<Box<[KeyPacing]>>,
     completed_producer: Producer<FrameBox, Multi>,
     completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
+    reap_gate: SourceCell<()>,
+    compat_downstream: DownstreamSlot,
     dead_letters: Option<DeadLetterHandle>,
     graph: OnceLock<Weak<StageGraph<IoQuantum, dyn Timeline>>>,
 }
@@ -491,11 +514,6 @@ impl<T: Transport> Drop for StageEngineShared<T> {
 }
 
 impl<T: Transport> StageEngineShared<T> {
-    fn note_submitted_to_transport(&self) {
-        self.unreaped.fetch_add(1, Ordering::AcqRel);
-        self.events.fetch_add(1, Ordering::Release);
-    }
-
     /// Returns remaining duration before `deadline`, or `Err(LimitPassed::error(moved))` if expired.
     fn remaining_limit(
         &self,
@@ -524,6 +542,7 @@ impl<T: Transport> StageEngineShared<T> {
             if self.pending.load(Ordering::SeqCst) == 0 || graph.live() == 0 {
                 let first_close = !self.forced_closed.swap(true, Ordering::SeqCst);
                 self.graph_completed.store(true, Ordering::Release);
+                self.compat_downstream.complete();
                 if first_close {
                     self.drain_completed_give_up();
                 }
@@ -539,10 +558,11 @@ impl<T: Transport> StageEngineShared<T> {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if !self.graph_completed.swap(true, Ordering::AcqRel)
-            && let Some(graph) = self.graph.get().and_then(Weak::upgrade)
-        {
-            graph.complete_gracefully();
+        if !self.graph_completed.swap(true, Ordering::AcqRel) {
+            if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
+                graph.complete_gracefully();
+            }
+            self.compat_downstream.complete();
         }
     }
 
@@ -614,20 +634,30 @@ impl<T: Transport> StageEngineShared<T> {
             slot: slot.clone(),
             gate: GateFactory::new(&mut make_gate),
         };
+        // Increment before submission so an unwind after the transport accepts the SQE never
+        // strands the ring unpolled; undone below on `Busy` or `Io`.
+        self.unreaped.fetch_add(1, Ordering::AcqRel);
         match self
             .transport
             .try_submit_primitive(op, buf, limit, binder, target)
         {
             Ok(_transport_id) => {
-                self.note_submitted_to_transport();
+                self.events.fetch_add(1, Ordering::Release);
                 Ok(())
             }
-            Err(SubmitPrimitiveError::Busy { op, buf, .. }) => Err((None, op, buf)),
-            Err(SubmitPrimitiveError::Io { error, op, buf, .. }) => Err((Some(error), op, buf)),
+            Err(SubmitPrimitiveError::Busy { op, buf, .. }) => {
+                self.unreaped.fetch_sub(1, Ordering::AcqRel);
+                Err((None, op, buf))
+            }
+            Err(SubmitPrimitiveError::Io { error, op, buf, .. }) => {
+                self.unreaped.fetch_sub(1, Ordering::AcqRel);
+                Err((Some(error), op, buf))
+            }
         }
     }
 
     fn push_completed(&self, frame: FrameBox) {
+        REAP_RETIRED.with(|count| count.set(count.get() + 1));
         if is_lost(&frame) {
             self.panicked.fetch_add(1, Ordering::Relaxed);
             self.finish_pending(1);
@@ -692,7 +722,9 @@ impl<T: Transport> StageEngineShared<T> {
             }
         }
         let remaining = limit - emitted;
-        if remaining == 0 || self.unreaped.load(Ordering::Acquire) == 0 {
+        if remaining == 0
+            || (self.unreaped.load(Ordering::Acquire) == 0 && !self.transport.has_aux_pending())
+        {
             return;
         }
         let pacing = self
@@ -710,6 +742,7 @@ impl<T: Transport> StageEngineShared<T> {
             pacing.polling(self.events.load(Ordering::Acquire));
         }
         take_lost();
+        let enclosing = save_stray();
         let mut sink = DirectReadinessSink {
             shared: self,
             emit,
@@ -723,7 +756,7 @@ impl<T: Transport> StageEngineShared<T> {
             .poll_partition(partition, remaining, &mut sink);
         let finished_direct = sink.finished_direct;
         let finished_pending = sink.finished_pending;
-        let lost = sink.lost + take_lost();
+        let lost = sink.lost.max(take_lost());
         if lost > 0 {
             self.panicked.fetch_add(lost, Ordering::Relaxed);
         }
@@ -743,6 +776,7 @@ impl<T: Transport> StageEngineShared<T> {
                 pacing.empty(self.events.load(Ordering::Acquire));
             }
         }
+        check_stray(enclosing);
     }
 }
 
@@ -989,6 +1023,25 @@ impl<T: Transport> PrimaryStage<T> {
                         *final_result = Some(Ok(StepOutcome::Bytes(n)));
                         return Ok(Submitted::done());
                     }
+                    Err(err)
+                        if matches!(mp_kind, MultiPieceKind::Write { .. })
+                            && is_retryable_eintr(&err) =>
+                    {
+                        let remaining_buf = buf.take().expect("transfer buffer returned");
+                        let mp_deadline = *deadline;
+                        *workflow = Workflow::MultiPiece {
+                            kind: mp_kind,
+                            buf: Some(remaining_buf),
+                            piece_size,
+                            total,
+                            moved: 0,
+                            deadline: mp_deadline,
+                            slot: StepResultCell::new(),
+                            in_flight: false,
+                            final_result: None,
+                        };
+                        return self.run_multi_piece(workflow, cancel, cx);
+                    }
                     other => {
                         *final_result = Some(other);
                         return Ok(Submitted::done());
@@ -1109,6 +1162,9 @@ impl<T: Transport> PrimaryStage<T> {
                         "unexpected StepOutcome for MultiPiece".into(),
                     ));
                 }
+                Err(err) if is_write && is_retryable_eintr(&err) => {
+                    // Retry interrupted writes from the same `moved` offset after kill/cancel/limit checks.
+                }
                 Err(err) => {
                     if is_write && let Some(b) = buf.as_mut() {
                         b.set_owned_filled(*moved);
@@ -1208,20 +1264,23 @@ impl<T: Transport> PrimaryStage<T> {
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
-            return match result {
+            match result {
                 Ok(StepOutcome::Handle(fd)) => {
                     *parent_fd = Some(fd);
-                    Ok(Submitted::done())
+                    return Ok(Submitted::done());
                 }
-                Ok(_) => Err(StageError::Fatal(
-                    "OpenParentDir returned unexpected outcome".into(),
-                )),
+                Ok(_) => {
+                    return Err(StageError::Fatal(
+                        "OpenParentDir returned unexpected outcome".into(),
+                    ));
+                }
+                Err(err) if is_retryable_eintr(&err) => {}
                 Err(err) => {
                     let msg = err.to_string();
                     *error = Some(err);
-                    Err(StageError::Fatal(msg))
+                    return Err(StageError::Fatal(msg));
                 }
-            };
+            }
         }
 
         if self.shared.killing.load(Ordering::Acquire) {
@@ -1318,10 +1377,16 @@ impl<T: Transport> PrimaryStage<T> {
                             return Ok(Submitted::done());
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
+                        ) =>
+                    {
                         *pending_exists_err = Some(err);
                         *phase = CreateDirPhase::VerifyDir;
                     }
+                    Err(err) if is_retryable_eintr(&err) => {}
                     Err(err) => {
                         *final_result = Some(Err(err));
                         return Ok(Submitted::done());
@@ -1338,10 +1403,15 @@ impl<T: Transport> PrimaryStage<T> {
                         *verify_fd = Some(fd);
                         *phase = CreateDirPhase::CloseVerify(fd);
                     }
-                    Err(_) => {
-                        let err = pending_exists_err
-                            .take()
-                            .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists));
+                    Err(open_err) if is_retryable_eintr(&open_err) => {}
+                    Err(open_err) => {
+                        let err = if stack.len() > 1 || Cancelled::is(&open_err) {
+                            open_err
+                        } else {
+                            pending_exists_err
+                                .take()
+                                .unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))
+                        };
                         *final_result = Some(Err(err));
                         return Ok(Submitted::done());
                     }
@@ -1462,6 +1532,7 @@ impl<T: Transport> PrimaryStage<T> {
                         *dir_fd = Some(fd);
                         *phase = ListDirPhase::ReadChunk;
                     }
+                    Err(err) if is_retryable_eintr(&err) => {}
                     Err(err) => {
                         *final_result = Some(Err(err));
                         return Ok(Submitted::done());
@@ -1696,6 +1767,9 @@ impl<T: Transport> PrimaryStage<T> {
                         }
                     }
                     BlockingStepResult::WouldBlock => Err(StageError::Yield),
+                    BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
+                        Err(StageError::Yield)
+                    }
                     BlockingStepResult::Error(err) => {
                         if let Some(b) = buf.as_mut() {
                             b.set_owned_filled(*moved);
@@ -1763,6 +1837,9 @@ impl<T: Transport> PrimaryStage<T> {
                         Ok(Submitted::done())
                     }
                     BlockingStepResult::WouldBlock => Err(StageError::Yield),
+                    BlockingStepResult::Error(err) if is_retryable_eintr(&err) => {
+                        Err(StageError::Yield)
+                    }
                     BlockingStepResult::Error(err) => {
                         *final_result = Some(Err(err));
                         Ok(Submitted::done())
@@ -1989,17 +2066,20 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for RenameStage<T> {
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
-            return match result {
-                Ok(StepOutcome::Unit) => Ok(Submitted::done()),
-                Ok(_) => Err(StageError::Fatal(
-                    "Rename returned unexpected StepOutcome".into(),
-                )),
+            match result {
+                Ok(StepOutcome::Unit) => return Ok(Submitted::done()),
+                Ok(_) => {
+                    return Err(StageError::Fatal(
+                        "Rename returned unexpected StepOutcome".into(),
+                    ));
+                }
+                Err(err) if is_retryable_eintr(&err) => {}
                 Err(err) => {
                     let msg = err.to_string();
                     *error = Some(err);
-                    Err(StageError::Fatal(msg))
+                    return Err(StageError::Fatal(msg));
                 }
-            };
+            }
         }
 
         if self.shared.killing.load(Ordering::Acquire) {
@@ -2072,17 +2152,20 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for SyncParentStage<T> {
             let StepCompletion { result, .. } = slot
                 .take()
                 .expect("gate release follows StepResultCell::write");
-            return match result {
-                Ok(StepOutcome::Unit) => Ok(Submitted::done()),
-                Ok(_) => Err(StageError::Fatal(
-                    "SyncDir returned unexpected StepOutcome".into(),
-                )),
+            match result {
+                Ok(StepOutcome::Unit) => return Ok(Submitted::done()),
+                Ok(_) => {
+                    return Err(StageError::Fatal(
+                        "SyncDir returned unexpected StepOutcome".into(),
+                    ));
+                }
+                Err(err) if is_retryable_eintr(&err) => {}
                 Err(err) => {
                     let msg = err.to_string();
                     *error = Some(err);
-                    Err(StageError::Fatal(msg))
+                    return Err(StageError::Fatal(msg));
                 }
-            };
+            }
         }
 
         if self.shared.killing.load(Ordering::Acquire) {
@@ -2149,6 +2232,9 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for CloseParentStage<T> {
                 .expect("gate release follows StepResultCell::write");
             return match result {
                 Ok(StepOutcome::Unit) => Ok(Submitted::done()),
+                // On POSIX/Linux, `close(2)` releases the descriptor even on `EINTR` and must not
+                // be retried.
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(Submitted::done()),
                 Ok(_) => Err(StageError::Fatal(
                     "CloseFd returned unexpected StepOutcome".into(),
                 )),
@@ -2460,6 +2546,8 @@ impl<T: Transport> IoStageEngine<T> {
             pacing,
             completed_producer: queue.producer(),
             completed_consumer: SourceCell::new(queue.consumer()),
+            reap_gate: SourceCell::new(()),
+            compat_downstream: DownstreamSlot::new(),
             dead_letters: options.dead_letters.clone(),
             graph: OnceLock::new(),
         });
@@ -2561,8 +2649,8 @@ impl<T: Transport> IoStageEngine<T> {
 
     /// Starts a staged I/O quantum directly on the underlying `StageGraph`.
     ///
-    /// Returns `Err(quantum)` untouched if the engine is closing, closed, or its operation table
-    /// is full.
+    /// Returns `Err((error, quantum))` untouched if the engine is closing, closed, or its
+    /// operation table is full.
     #[allow(
         clippy::result_large_err,
         reason = "returns caller's IoQuantum untouched on refusal without heap allocation"
@@ -2571,19 +2659,19 @@ impl<T: Transport> IoStageEngine<T> {
         &self,
         mut quantum: IoQuantum,
         hash: Option<u64>,
-    ) -> Result<OpId, IoQuantum> {
+    ) -> Result<OpId, (io::Error, IoQuantum)> {
         if self.shared.closing.load(Ordering::Acquire) {
-            return Err(quantum);
+            return Err((io::Error::other("this AsyncIo is complete"), quantum));
         }
         self.shared.pending.fetch_add(1, Ordering::SeqCst);
         let Some((op_id, cancel)) = self.shared.cancel_table.alloc() else {
             self.shared.finish_pending(1);
-            return Err(quantum);
+            return Err((io::Error::other("operation table is full"), quantum));
         };
         if self.shared.closing.load(Ordering::SeqCst) {
             drop(cancel);
             self.shared.finish_pending(1);
-            return Err(quantum);
+            return Err((io::Error::other("this AsyncIo is complete"), quantum));
         }
         quantum.set_cancel(cancel);
         match self.graph.start(quantum, [], hash) {
@@ -2591,7 +2679,7 @@ impl<T: Transport> IoStageEngine<T> {
             Err(mut start_err) => {
                 start_err.quantum.clear_cancel();
                 self.shared.finish_pending(1);
-                Err(start_err.quantum)
+                Err((io::Error::other(start_err.error), start_err.quantum))
             }
         }
     }
@@ -2649,13 +2737,16 @@ impl<T: Transport> IoStageEngine<T> {
             hash,
             cancel: Some(cancel),
         });
+        // Increment before submission so an unwind after the transport accepts the SQE never
+        // strands the ring unpolled; undone below on `Busy` or `Io`.
+        self.shared.unreaped.fetch_add(1, Ordering::AcqRel);
         match self
             .shared
             .transport
             .try_submit_primitive(op, buf, limit, Some(binder), target)
         {
             Ok(_transport_id) => {
-                self.shared.note_submitted_to_transport();
+                self.shared.events.fetch_add(1, Ordering::Release);
                 Ok(DirectSubmitResult::Direct(op_id))
             }
             Err(SubmitPrimitiveError::Busy {
@@ -2663,6 +2754,7 @@ impl<T: Transport> IoStageEngine<T> {
                 buf,
                 target: CompletionTarget::Direct(direct),
             }) => {
+                self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
                 let quantum = IoQuantum::direct_retry(
                     op,
                     buf,
@@ -2699,6 +2791,7 @@ impl<T: Transport> IoStageEngine<T> {
                 target: CompletionTarget::Direct(direct),
                 ..
             }) => {
+                self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
                 self.shared.finish_direct_in_flight(1);
                 self.shared.finish_pending(1);
                 Err(SubmitRefused {
@@ -2732,10 +2825,127 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.panicked.load(Ordering::Relaxed)
     }
 
+    /// Unreaped transport primitives currently in flight (tests).
+    #[cfg(test)]
+    pub(crate) fn unreaped_count(&self) -> usize {
+        self.shared.unreaped.load(Ordering::Acquire)
+    }
+
+    /// Whether blind-poll pacing is active on this engine (tests).
+    #[cfg(test)]
+    pub(crate) fn pacing(&self) -> Option<&KeyPacing> {
+        self.shared.pacing.as_deref().and_then(|s| s.first())
+    }
+
     /// Whether the underlying work sources have completed.
     pub(crate) fn is_complete(&self) -> bool {
         self.shared.graph_completed.load(Ordering::Acquire)
+            || self.shared.compat_downstream.is_complete()
             || self.graph.source().is_some_and(|s| s.is_complete())
+    }
+
+    /// Attaches a compatibility downstream for unattached `AsyncIo` registered via `LatticeSource`.
+    pub(crate) fn add_compat_downstream(
+        &self,
+        upstream: Arc<dyn LatticeSource>,
+        downstream: Arc<dyn LatticeReceiver>,
+    ) {
+        self.shared.compat_downstream.attach(upstream, downstream);
+    }
+
+    /// Reaps ended operations from the transport into the completed queue, and in unattached mode
+    /// advances ready stage quanta via [`DefaultExecutor`] so multi-step and retried workflows
+    /// complete under hand-driven `reap()` + `pull()`.
+    ///
+    /// At most one reaper runs at a time; a concurrent caller returns `0` immediately.
+    pub(crate) fn reap(&self) -> usize {
+        if self.shared.forced_closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let has_poll_work = self.shared.unreaped.load(Ordering::Acquire) > 0
+            || self.shared.transport.has_aux_pending();
+        let has_live = !self.attached && self.graph.live() > 0;
+        if !has_poll_work && !has_live {
+            return 0;
+        }
+        let Some(_reap_guard) = self.shared.reap_gate.try_enter() else {
+            return 0;
+        };
+        if self.shared.forced_closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let has_poll_work = self.shared.unreaped.load(Ordering::Acquire) > 0
+            || self.shared.transport.has_aux_pending();
+        let has_live = !self.attached && self.graph.live() > 0;
+        if !has_poll_work && !has_live {
+            return 0;
+        }
+        let mut ended_ops = 0usize;
+        if has_poll_work {
+            take_lost();
+            let enclosing = save_stray();
+            let mut sink = ReapSink {
+                shared: &self.shared,
+                ended_ops: 0,
+                finished_direct: 0,
+                finished_pending: 0,
+                lost: 0,
+            };
+            let reaped = self.shared.transport.poll_partition(0, u64::MAX, &mut sink);
+            let ReapSink {
+                ended_ops: direct_ended,
+                finished_direct,
+                finished_pending,
+                lost: sink_lost,
+                ..
+            } = sink;
+            let lost = sink_lost.max(take_lost());
+            if lost > 0 {
+                self.shared.panicked.fetch_add(lost, Ordering::Relaxed);
+            }
+            if reaped > 0 {
+                self.shared.unreaped.fetch_sub(reaped, Ordering::AcqRel);
+            }
+            if finished_direct > 0 {
+                self.shared.finish_direct_in_flight(finished_direct);
+            }
+            if finished_pending > 0 {
+                self.shared.finish_pending(finished_pending);
+            }
+            fence(Ordering::SeqCst);
+            if self.shared.forced_closed.load(Ordering::SeqCst)
+                || self.shared.give_up_needed.load(Ordering::SeqCst)
+            {
+                self.shared.drain_completed_give_up();
+            }
+            check_stray(enclosing);
+            ended_ops += direct_ended;
+        }
+        if !self.attached
+            && !self.shared.forced_closed.load(Ordering::Acquire)
+            && self.graph.live() > 0
+            && let Some(source) = self.graph.source()
+        {
+            struct RestoreRetired(usize);
+            impl Drop for RestoreRetired {
+                fn drop(&mut self) {
+                    REAP_RETIRED.with(|count| count.set(self.0));
+                }
+            }
+            let saved = REAP_RETIRED.with(|count| count.replace(0));
+            let _restore = RestoreRetired(saved);
+            let step_budget = self.graph.live().clamp(1, 256) as u64;
+            let executor = DefaultExecutor::new();
+            source.pull(
+                &mut |frame| {
+                    executor.run(frame);
+                },
+                &mut |_| false,
+                step_budget,
+            );
+            ended_ops += REAP_RETIRED.with(Cell::get);
+        }
+        ended_ops
     }
 
     /// Drains already-completed frames in hand-driven mode without polling the transport.
@@ -2744,6 +2954,54 @@ impl<T: Transport> IoStageEngine<T> {
         consumer: &mut dyn FnMut(FrameBox),
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
+    ) -> u64 {
+        self.pull_inner(consumer, stop, demand, true)
+    }
+
+    /// `LatticeSource::pull` entry point for `AsyncIo`: hands out user completion frames, and
+    /// forwards `StageGraph` step frames only when a compatibility downstream (lattice) is attached.
+    pub(crate) fn pull_compat(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        let forward_steps = self.shared.compat_downstream.fast_receiver().is_some();
+        self.pull_inner(consumer, stop, demand, forward_steps)
+    }
+
+    /// `LatticeSource::request` entry point for `AsyncIo`: polls completions within `demand` and
+    /// pushes ready frames to the compatibility downstream (or delegates to the graph source).
+    pub(crate) fn request_compat(&self, demand: u64) {
+        if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(receiver) = self.shared.compat_downstream.fast_receiver() {
+            let mut delivered = 0u64;
+            self.shared.run_readiness(0, demand, &mut |frame| {
+                delivered += 1;
+                receiver.push(frame);
+            });
+            if delivered < demand
+                && let Some(source) = self.graph.source()
+            {
+                source.pull(
+                    &mut |frame| receiver.push(frame),
+                    &mut |_| false,
+                    demand - delivered,
+                );
+            }
+        } else if let Some(source) = self.graph.source() {
+            source.request(demand);
+        }
+    }
+
+    fn pull_inner(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+        forward_source: bool,
     ) -> u64 {
         if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
             return 0;
@@ -2814,7 +3072,8 @@ impl<T: Transport> IoStageEngine<T> {
                 return handed;
             }
         }
-        if !stopped
+        if forward_source
+            && !stopped
             && handed < demand
             && let Some(source) = self.graph.source()
         {
@@ -2837,6 +3096,7 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.forced_closed.store(true, Ordering::SeqCst);
         self.shared.graph_completed.store(true, Ordering::Release);
         self.graph.complete();
+        self.shared.compat_downstream.complete();
         self.shared.drain_completed_give_up();
     }
 
@@ -2852,6 +3112,71 @@ impl<T: Transport> IoStageEngine<T> {
             .cancel_all_active(&*self.shared.transport);
         self.shared.drain_completed_give_up();
         self.shared.try_finish_kill();
+    }
+}
+
+struct ReapSink<'a, T: Transport> {
+    shared: &'a StageEngineShared<T>,
+    ended_ops: usize,
+    finished_direct: usize,
+    finished_pending: usize,
+    lost: usize,
+}
+
+impl<T: Transport> PollEmit for ReapSink<'_, T> {
+    fn emit(&mut self, frame: FrameBox) {
+        self.ended_ops += 1;
+        self.finished_direct += 1;
+        if self.shared.forced_closed.load(Ordering::Acquire) {
+            self.finished_pending += 1;
+            give_up(frame, self.shared.dead_letters.as_ref());
+            return;
+        }
+        let _ = self.shared.completed_producer.offer(frame);
+    }
+
+    fn promote_short(&mut self, short: ShortTransfer) {
+        let ShortTransfer {
+            kind,
+            moved,
+            total,
+            piece_size,
+            buf,
+            then,
+            deadline,
+            hash,
+            cancel,
+        } = short;
+        let quantum = IoQuantum::multi_piece_with_cancel(
+            kind, buf, moved, total, piece_size, deadline, then, cancel,
+        );
+        let started = self
+            .shared
+            .graph
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|graph| graph.start(quantum, [], hash).is_ok());
+        self.finished_direct += 1;
+        if !started {
+            self.finished_pending += 1;
+        }
+    }
+
+    fn note_lost(&mut self) {
+        self.ended_ops += 1;
+        self.lost += 1;
+        self.finished_direct += 1;
+        self.finished_pending += 1;
+    }
+
+    fn is_killing(&self) -> bool {
+        self.shared.killing.load(Ordering::Acquire)
+    }
+
+    fn note_killed(&mut self) {
+        self.ended_ops += 1;
+        self.finished_direct += 1;
+        self.finished_pending += 1;
     }
 }
 

@@ -985,7 +985,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(refused.error.kind(), io::ErrorKind::Other);
         assert!(refused.error.to_string().contains("complete"));
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         let frame = downcast_recovered((refused.then)(IoDone {
             buf: refused.buf,
             result: Err(refused.error),
@@ -1009,7 +1009,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.buf.bytes, vec![5; 8]);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         drop(refused);
         assert!(dropped.load(Ordering::Acquire));
 
@@ -1022,7 +1022,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(refused.buf.tag, 201);
         assert_eq!(refused.buf.bytes, vec![7; 16]);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         drop(refused);
         assert!(mem_dropped.load(Ordering::Acquire));
         assert!(then_dropped.load(Ordering::Acquire));
@@ -1054,7 +1054,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(refused.buf.tag, 202);
         assert_eq!(refused.buf.bytes, vec![9; 16]);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         drop(refused);
         assert!(mem_dropped.load(Ordering::Acquire));
         assert!(then_dropped.load(Ordering::Acquire));
@@ -1230,7 +1230,7 @@ fn completed_async_io_refuses_every_submission_and_returns_continuation_and_buff
         assert_eq!(frame.guard_id, 21);
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
     }
 }
 
@@ -1454,7 +1454,7 @@ fn validation_refusals_return_continuation_and_buffer_without_dropping() {
         assert!(dropped.load(Ordering::Acquire));
     }
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.unreaped_count(), 0);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1469,7 +1469,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         let frame = downcast_recovered((refused.then)(Err(refused.error)));
         assert_eq!(frame.guard_id, 50);
         assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
@@ -1481,7 +1481,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         drop(refused);
 
         let (then, dropped) = tracked_res_then(52);
@@ -1491,7 +1491,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         drop(refused);
 
         let (then, dropped) = tracked_res_then(53);
@@ -1499,7 +1499,7 @@ fn engine_refusals_on_uring_and_positional_return_continuation_without_dropping(
         assert!(!dropped.load(Ordering::Acquire));
         assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
         drop(refused);
     }
 }
@@ -1552,7 +1552,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert!(msg.contains(&len.to_string()), "msg={msg}");
             assert_eq!(refused.buf.bytes, vec![0x5A; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.unreaped_count(), 0);
             let frame = downcast_recovered((refused.then)(IoDone {
                 buf: refused.buf,
                 result: Err(refused.error),
@@ -1581,7 +1581,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert!(msg.contains(&len.to_string()), "msg={msg}");
             assert_eq!(refused.buf.bytes, vec![0x6B; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.unreaped_count(), 0);
             drop(refused);
             assert!(dropped.load(Ordering::Acquire));
 
@@ -1598,7 +1598,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert_eq!(refused.buf.tag, 102);
             assert_eq!(refused.buf.bytes, vec![0x7C; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.unreaped_count(), 0);
             drop(refused);
             assert!(mem_dropped.load(Ordering::Acquire));
             assert!(then_dropped.load(Ordering::Acquire));
@@ -1618,7 +1618,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert_eq!(refused.buf.tag, 103);
             assert_eq!(refused.buf.bytes, vec![0x8D; len]);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.unreaped_count(), 0);
             drop(refused);
             assert!(mem_dropped.load(Ordering::Acquire));
             assert!(then_dropped.load(Ordering::Acquire));
@@ -1644,7 +1644,7 @@ fn offset_overflow_refuses_reads_and_writes_at_entry_and_allows_u64_max_boundary
             assert_eq!(refused.buf.bytes, vec![0x9E; len]);
             assert_eq!(refused.buf.filled, len);
             assert_eq!(io.pending(), 0);
-            assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+            assert_eq!(io.unreaped_count(), 0);
             drop(refused);
             assert!(dropped.load(Ordering::Acquire));
         }
@@ -1797,7 +1797,7 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         assert_eq!(frame.error_kind, io::ErrorKind::InvalidInput);
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
 
         // A completed AsyncIo refuses all three methods with `then` untouched.
         io.complete();
@@ -1821,7 +1821,7 @@ fn dir_ops_refuse_interior_nul_and_completed_source_with_then_untouched() {
         assert_eq!(frame.guard_id, 75);
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
     }
 }
 
@@ -2158,7 +2158,7 @@ fn io_frame_and_vectored_refusals_return_exact_frame_and_buf_untouched() {
         assert!(!fcalled.load(Ordering::Acquire));
 
         assert_eq!(io.pending(), 0);
-        assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
+        assert_eq!(io.unreaped_count(), 0);
     }
 }
 
@@ -2167,11 +2167,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     use euhedral_core::generics::KeyPacing;
 
     let default_io = AsyncIo::open().expect("open default AsyncIo");
-    let default_pacing = default_io
-        .shared
-        .pacing
-        .as_ref()
-        .expect("default AsyncIo uses KeyPacing");
+    let default_pacing = default_io.pacing().expect("default AsyncIo uses KeyPacing");
     assert_eq!(default_pacing.base_window(), KeyPacing::BASE_WINDOW);
     assert_eq!(default_pacing.max_window(), KeyPacing::MAX_WINDOW);
 
@@ -2181,7 +2177,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
         ..AsyncIoOptions::default()
     })
     .expect("open unpaced AsyncIo");
-    assert!(unpaced_io.shared.pacing.is_none());
+    assert!(unpaced_io.pacing().is_none());
 
     let custom_base = Duration::from_micros(7);
     let custom_max = Duration::from_micros(77);
@@ -2192,9 +2188,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     })
     .expect("open custom-paced AsyncIo");
     let custom_pacing = custom_io
-        .shared
-        .pacing
-        .as_ref()
+        .pacing()
         .expect("custom non-zero windows enable KeyPacing");
     assert_eq!(custom_pacing.base_window(), custom_base);
     assert_eq!(custom_pacing.max_window(), custom_max);
@@ -2207,9 +2201,7 @@ fn poll_pacing_options_wire_into_key_pacing_deterministically() {
     })
     .expect("open equal-window AsyncIo");
     let equal_pacing = equal_io
-        .shared
-        .pacing
-        .as_ref()
+        .pacing()
         .expect("equal non-zero windows enable KeyPacing");
     assert_eq!(equal_pacing.base_window(), equal);
     assert_eq!(equal_pacing.max_window(), equal);

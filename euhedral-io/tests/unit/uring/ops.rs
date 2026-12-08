@@ -27,7 +27,7 @@ fn word_state_discriminants_and_fields_round_trip() {
         assert_eq!(w.generation(), 0xDEAD_BEEF);
     }
 
-    // Piece counter wraps cleanly within 29 bits without touching state, cancelled, or gen.
+    // Piece counter wraps cleanly within 27 bits without touching state, flags, or gen.
     let max_piece = Word::issuing(0xABCD_1234)
         .with_piece(PIECE_VALUE_MASK)
         .with_cancelled();
@@ -46,14 +46,83 @@ fn word_state_discriminants_and_fields_round_trip() {
 
 #[test]
 fn chunk_geometry_covers_slots_contiguously() {
-    let mut expected_start = 0;
-    for chunk in 0..12 {
-        let (start, len) = chunk_span(chunk);
-        assert_eq!(start, expected_start);
-        assert_eq!(locate(start), (chunk, 0));
-        assert_eq!(locate(start + len - 1), (chunk, len as usize - 1));
-        expected_start += len;
+    for (min_chunk, max_chunk) in [
+        (FIRST_CHUNK, LARGEST_CHUNK),
+        (1, 1),
+        (1, 16),
+        (64, 64),
+        (256, 1024),
+    ] {
+        let geom = ChunkGeometry::new(min_chunk, max_chunk);
+        let mut expected_start = 0;
+        for chunk in 0..12 {
+            let (start, len) = geom.span(chunk);
+            assert_eq!(start, expected_start);
+            assert_eq!(geom.locate(start), (chunk, 0));
+            assert_eq!(geom.locate(start + len - 1), (chunk, len as usize - 1));
+            expected_start += len;
+        }
     }
+}
+
+#[test]
+fn cancel_needed_drains_respecting_room_and_clears_once() {
+    let slab: OpSlab<u32> = OpSlab::with_chunks(16, 4, 8);
+    let mut tokens = Vec::new();
+    for i in 0..6u32 {
+        let slot = slab.alloc().unwrap();
+        let (ud, gen_id, piece, ()) = slab.open(slot, i, |_, _| ());
+        assert!(!slab.finish_issue(slot, gen_id, piece));
+        tokens.push(ud);
+    }
+
+    // Mark 4 slots for cancel; slot 1 uses fast-path clear_cancel_needed.
+    assert_eq!(slab.request_cancel(tokens[0]), CancelAction::OfferCancel);
+    assert_eq!(slab.request_cancel(tokens[1]), CancelAction::OfferCancel);
+    assert_eq!(slab.request_cancel(tokens[3]), CancelAction::OfferCancel);
+    assert_eq!(slab.request_cancel(tokens[5]), CancelAction::OfferCancel);
+    assert!(slab.clear_cancel_needed(tokens[1]));
+    assert!(!slab.clear_cancel_needed(tokens[1]));
+
+    // Drain with room for only 2 cancels: stops with `true` leaving the 3rd marked.
+    let mut drained = Vec::new();
+    let remaining = slab.drain_cancel_needed(&mut drained, |d| d.len() < 2, |d, ud| d.push(ud));
+    assert!(remaining);
+    assert_eq!(drained, vec![tokens[0], tokens[3]]);
+
+    // Second drain finishes the last pending cancel and returns `false`.
+    let remaining = slab.drain_cancel_needed(&mut drained, |_| true, |d, ud| d.push(ud));
+    assert!(!remaining);
+    assert_eq!(drained, vec![tokens[0], tokens[3], tokens[5]]);
+
+    // Third drain finds nothing.
+    let mut extra = 0usize;
+    assert!(!slab.drain_cancel_needed(&mut extra, |_| true, |count, _| *count += 1));
+    assert_eq!(extra, 0);
+
+    // Complete all slots so chunks free cleanly under Miri.
+    for ud in tokens {
+        let (s, _, c) = slab.take_busy(ud).unwrap();
+        let _ = slab.complete(s, c);
+    }
+}
+
+#[test]
+fn aborted_cancel_sets_flags_without_needing_kernel_cancel() {
+    let slab: OpSlab<u32> = OpSlab::new(4);
+    let slot = slab.alloc().unwrap();
+    let (ud, gen_id, _, ()) = slab.open(slot, 99, |_, _| ());
+    slab.mark_aborted_cancel(slot, gen_id);
+    // Aborted cancel is already cancelled and needs no kernel AsyncCancel.
+    assert_eq!(slab.request_cancel(ud), CancelAction::Nothing);
+    assert!(!slab.clear_cancel_needed(ud));
+    let mut drained = 0usize;
+    assert!(!slab.drain_cancel_needed(&mut drained, |_| true, |count, _| *count += 1));
+    assert_eq!(drained, 0);
+    let (s, _, c) = slab.take_busy(ud).unwrap();
+    assert!(c.is_cancelled());
+    assert!(c.is_aborted_cancel());
+    assert_eq!(slab.complete(s, c), 99);
 }
 
 #[test]
