@@ -2149,3 +2149,53 @@ fn io_frame_and_vectored_refusals_return_exact_frame_and_buf_untouched() {
         assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
     }
 }
+
+#[test]
+fn poll_pacing_options_wire_into_key_pacing_deterministically() {
+    use euhedral_core::generics::KeyPacing;
+
+    let default_io = AsyncIo::open().expect("open default AsyncIo");
+    let default_pacing = default_io
+        .pacing
+        .as_ref()
+        .expect("default AsyncIo uses KeyPacing");
+    assert_eq!(default_pacing.base_window(), KeyPacing::BASE_WINDOW);
+    assert_eq!(default_pacing.max_window(), KeyPacing::MAX_WINDOW);
+
+    let unpaced_io = AsyncIo::open_with_options(AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    })
+    .expect("open unpaced AsyncIo");
+    assert!(unpaced_io.pacing.is_none());
+
+    let custom_base = Duration::from_micros(7);
+    let custom_max = Duration::from_micros(77);
+    let custom_io = AsyncIo::open_with_options(AsyncIoOptions {
+        poll_pacing_base: custom_base,
+        poll_pacing_max: custom_max,
+        ..AsyncIoOptions::default()
+    })
+    .expect("open custom-paced AsyncIo");
+    let custom_pacing = custom_io
+        .pacing
+        .as_ref()
+        .expect("custom non-zero windows enable KeyPacing");
+    assert_eq!(custom_pacing.base_window(), custom_base);
+    assert_eq!(custom_pacing.max_window(), custom_max);
+
+    let equal = Duration::from_micros(25);
+    let equal_io = AsyncIo::open_with_options(AsyncIoOptions {
+        poll_pacing_base: equal,
+        poll_pacing_max: equal,
+        ..AsyncIoOptions::default()
+    })
+    .expect("open equal-window AsyncIo");
+    let equal_pacing = equal_io
+        .pacing
+        .as_ref()
+        .expect("equal non-zero windows enable KeyPacing");
+    assert_eq!(equal_pacing.base_window(), equal);
+    assert_eq!(equal_pacing.max_window(), equal);
+}

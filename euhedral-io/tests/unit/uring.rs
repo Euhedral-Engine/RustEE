@@ -3657,6 +3657,9 @@ fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
         ring_count: AtomicUsize::new(0),
         enter: Box::new(|submitter: &Submitter<'_>| submitter.submit()),
         ring_entries: 0,
+        cq_multiplier: DEFAULT_CQ_MULTIPLIER,
+        cancel_reserve_divisor: DEFAULT_CANCEL_RESERVE_DIVISOR,
+        max_ops_per_slab: MAX_OPS,
         max_piece: MAX_PIECE,
         supports_ftruncate: false,
     };

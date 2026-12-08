@@ -18,6 +18,8 @@ bytes = { version = "1", default-features = false, features = ["std"] }
 euhedral-core = { path = "../euhedral-core" }
 # `MpscQueue`: any thread registers, the polling thread drains.
 euhedral-data-structures = { path = "../euhedral-data-structures" }
+# `Clock` and graph scheduling primitives.
+euhedral-graph = { path = "../euhedral-graph", default-features = false }
 # Per-source key-frame routing hashes.
 euhedral-hashing = { path = "../euhedral-hashing" }
 

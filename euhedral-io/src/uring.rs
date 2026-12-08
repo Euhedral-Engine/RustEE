@@ -40,18 +40,23 @@ use super::linux::{
 };
 use super::udp::{self, UDP_CMSG_BYTES, UDP_CMSG_WORDS, UdpRecvMeta, UdpSendMeta};
 use super::{
-    AsyncIo, Buf, Cancelled, Create, DirEntry, DirEntryKind, Engine, INLINE_IO_SLICES, IoBackend,
+    AsyncIo, AsyncIoOptions, Buf, Cancelled, Create, DEFAULT_CANCEL_RESERVE_DIVISOR,
+    DEFAULT_CQ_MULTIPLIER, DirEntry, DirEntryKind, Engine, INLINE_IO_SLICES, IoBackend,
     LimitPassed, MAX_PIECE, OpId, OpenSpec, Request, SubmitRefused, Then, VectoredBuf,
     VectoredCursor, conclude as conclude_io, conclude_dir_list, conclude_tls_recv,
     conclude_udp_recv, note_stray,
 };
+#[cfg(test)]
+use super::{DEFAULT_MAX_RINGS, DEFAULT_RING_ENTRIES};
 
 /// Entries of each ring's submission queue (its completion queue has twice as many).
-const RING_ENTRIES: u32 = 256;
+#[cfg(test)]
+const RING_ENTRIES: u32 = DEFAULT_RING_ENTRIES;
 /// Slots per chunk of a ring's queue of entries that wait for `sq`.
 const INCOMING_CHUNK: usize = 256;
-/// Submitting threads (rings) one `AsyncIo` serves.
-const MAX_RINGS: usize = 256;
+/// Submitting threads (rings) one `AsyncIo` serves by default.
+#[cfg(test)]
+const MAX_RINGS: usize = DEFAULT_MAX_RINGS;
 
 /// Replaces `io_uring_enter` (the submission of a ring's queued entries): the native call, or a
 /// test's stand-in. It returns how many entries the kernel took, or why it refused; refused entries
@@ -68,6 +73,12 @@ pub(super) struct Uring {
     enter: Box<Enter>,
     /// Entries of each ring's submission queue.
     ring_entries: u32,
+    /// Completion-queue multiplier relative to `ring_entries`.
+    cq_multiplier: u32,
+    /// Divisor of CQ capacity reserved for async cancels (`0` disables reserve).
+    cancel_reserve_divisor: u32,
+    /// Maximum concurrent operations per ring slab.
+    max_ops_per_slab: u32,
     /// The most bytes one read, write or send hands the kernel; a test's stand-in lowers it to
     /// force short ones.
     max_piece: usize,
@@ -1062,18 +1073,52 @@ impl Drop for Ring {
     }
 }
 
+/// Builds a kernel `IoUring` with `ring_entries` SQ entries and `cq_multiplier` CQ sizing.
+fn build_uring(ring_entries: u32, cq_multiplier: u32) -> io::Result<IoUring> {
+    let mut builder = IoUring::builder();
+    builder.setup_clamp();
+    if cq_multiplier != DEFAULT_CQ_MULTIPLIER {
+        let cq_entries = ring_entries.checked_mul(cq_multiplier).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ring_entries ({ring_entries}) * cq_multiplier ({cq_multiplier}) overflows u32"
+                ),
+            )
+        })?;
+        builder.setup_cqsize(cq_entries);
+    }
+    builder.build(ring_entries)
+}
+
 impl Ring {
     fn new(index: u32, entries: u32) -> io::Result<Self> {
         let uring = IoUring::builder().setup_clamp().build(entries)?;
-        Ok(Self::from_uring(uring, index))
+        Ok(Self::from_uring(
+            uring,
+            index,
+            DEFAULT_CANCEL_RESERVE_DIVISOR,
+            MAX_OPS,
+        ))
     }
 
     /// Wraps an already-constructed `IoUring` at lane `index`. Infallible so slot reservation can
     /// happen after `io_uring_setup` succeeds.
-    fn from_uring(uring: IoUring, index: u32) -> Self {
+    fn from_uring(
+        uring: IoUring,
+        index: u32,
+        cancel_reserve_divisor: u32,
+        max_ops_per_slab: u32,
+    ) -> Self {
         let capacity = uring.params().cq_entries() as usize;
         // A linked pair must always fit between the operations' room and the reserve.
-        let reserve = (capacity / 8).max(1);
+        let reserve = if cancel_reserve_divisor == 0 {
+            0
+        } else {
+            (capacity / cancel_reserve_divisor as usize)
+                .max(1)
+                .min(capacity.saturating_sub(2))
+        };
         debug_assert!(
             capacity - reserve >= 2,
             "a ring too small for a linked pair"
@@ -1092,7 +1137,7 @@ impl Ring {
             incoming: incoming.producer(),
             needs_flush: AtomicBool::new(false),
             cq: SourceCell::new(ended.consumer()),
-            ops: OpSlab::new(MAX_OPS),
+            ops: OpSlab::new(max_ops_per_slab),
             in_kernel: AtomicUsize::new(0),
             capacity,
             reserve,
@@ -1607,10 +1652,11 @@ pub(super) fn socket_address(
 
 impl Uring {
     /// The engine on the native `io_uring_enter`; the error is the first ring's setup refusal.
-    pub(super) fn native() -> io::Result<Self> {
-        Self::probed(
+    pub(super) fn native(options: &AsyncIoOptions) -> io::Result<Self> {
+        Self::probed_with_options(
             Box::new(|submitter: &Submitter<'_>| submitter.submit()),
             MAX_PIECE,
+            options,
         )
     }
 
@@ -1618,7 +1664,16 @@ impl Uring {
     /// `io_uring_setup` and refuse `io_uring_enter`, and every operation would then wait for ever. A no-op is
     /// submitted through `enter` on a ring of its own, which returns at once (it does not wait for the
     /// completion); the error is whatever `enter` refused with.
+    #[cfg(test)]
     pub(super) fn probed(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
+        Self::probed_with_options(enter, max_piece, &AsyncIoOptions::default())
+    }
+
+    fn probed_with_options(
+        enter: Box<Enter>,
+        max_piece: usize,
+        options: &AsyncIoOptions,
+    ) -> io::Result<Self> {
         let ring = Ring::new(0, 2)?;
         {
             // SAFETY: the ring is this function's own: this is its only `SubmissionQueue`.
@@ -1631,27 +1686,48 @@ impl Uring {
         }
         enter(&ring.uring.submitter())?;
         drop(ring);
-        Self::with(enter, max_piece)
+        Self::with_options(enter, max_piece, options)
     }
 
     /// An engine with `enter` in place of `io_uring_enter` and pieces of at most `max_piece` bytes
     /// (tests: the stand-in backend).
+    #[cfg(test)]
     fn with(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
-        Self::sized(enter, max_piece, RING_ENTRIES)
+        Self::with_options(enter, max_piece, &AsyncIoOptions::default())
     }
 
     /// As [`with`](Self::with), with rings of `ring_entries` submission-queue entries.
+    #[cfg(test)]
     fn sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Self> {
+        Self::with_options(
+            enter,
+            max_piece,
+            &AsyncIoOptions {
+                ring_entries,
+                ..AsyncIoOptions::default()
+            },
+        )
+    }
+
+    /// Builds an engine with `enter`, `max_piece`, and the validated ring settings of `options`.
+    fn with_options(
+        enter: Box<Enter>,
+        max_piece: usize,
+        options: &AsyncIoOptions,
+    ) -> io::Result<Self> {
         // A ring proves the kernel allows io_uring before anything relies on it.
-        let probe_ring: IoUring = IoUring::builder().setup_clamp().build(ring_entries)?;
+        let probe_ring = build_uring(options.ring_entries, options.cq_multiplier)?;
         let supports_ftruncate = probe_opcode(&probe_ring, opcode::Ftruncate::CODE);
         drop(probe_ring);
         Ok(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            rings: (0..MAX_RINGS).map(|_| OnceLock::new()).collect(),
+            rings: (0..options.max_rings).map(|_| OnceLock::new()).collect(),
             ring_count: AtomicUsize::new(0),
             enter,
-            ring_entries,
+            ring_entries: options.ring_entries,
+            cq_multiplier: options.cq_multiplier,
+            cancel_reserve_divisor: options.cancel_reserve_divisor,
+            max_ops_per_slab: options.max_ops_per_slab,
             max_piece: max_piece.clamp(1, MAX_PIECE),
             supports_ftruncate,
         })
@@ -1668,22 +1744,28 @@ impl Uring {
             {
                 return Ok(ring);
             }
-            if self.ring_count.load(Ordering::Acquire) >= MAX_RINGS {
+            let max_rings = self.rings.len();
+            if self.ring_count.load(Ordering::Acquire) >= max_rings {
                 return Err(io::Error::other("too many threads submit to this AsyncIo"));
             }
             // Build the kernel ring before reserving a slot so a setup failure never wastes or
             // strands an empty slot. If another thread claimed the last slot meanwhile, `uring`
             // drops cleanly and closes its descriptor.
-            let uring = IoUring::builder().setup_clamp().build(self.ring_entries)?;
+            let uring = build_uring(self.ring_entries, self.cq_multiplier)?;
             let Ok(index) = self
                 .ring_count
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    (n < MAX_RINGS).then_some(n + 1)
+                    (n < max_rings).then_some(n + 1)
                 })
             else {
                 return Err(io::Error::other("too many threads submit to this AsyncIo"));
             };
-            let ring = Arc::new(Ring::from_uring(uring, index as u32));
+            let ring = Arc::new(Ring::from_uring(
+                uring,
+                index as u32,
+                self.cancel_reserve_divisor,
+                self.max_ops_per_slab,
+            ));
             let installed = self.rings[index].set(ring.clone());
             debug_assert!(installed.is_ok(), "reserved ring slot already initialized");
             mine.push((self.id, Arc::downgrade(&ring)));
@@ -2002,8 +2084,8 @@ impl AsyncIo {
         options: crate::AsyncIoOptions,
     ) -> io::Result<Arc<Self>> {
         Ok(Self::from_engine_with(
-            Platform::Uring(Uring::with(enter, MAX_PIECE)?),
-            &options,
+            Platform::Uring(Uring::with_options(enter, MAX_PIECE, &options)?),
+            options,
         ))
     }
 
@@ -2022,7 +2104,7 @@ impl AsyncIo {
     /// pre-Linux-6.9 fallback path on newer kernels).
     #[cfg(test)]
     fn open_uring_without_ftruncate() -> io::Result<Arc<Self>> {
-        let mut engine = Uring::native()?;
+        let mut engine = Uring::native(&AsyncIoOptions::default())?;
         engine.supports_ftruncate = false;
         Ok(Self::from_engine(Platform::Uring(engine)))
     }

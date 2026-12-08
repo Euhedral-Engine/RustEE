@@ -223,6 +223,193 @@ fn an_event_that_races_a_poll_is_never_lost() {
 }
 
 #[test]
+fn new_and_default_preserve_documented_default_windows() {
+    let from_new = KeyPacing::new();
+    let from_default = KeyPacing::default();
+    assert_eq!(from_new.base_window(), KeyPacing::BASE_WINDOW);
+    assert_eq!(from_new.max_window(), KeyPacing::MAX_WINDOW);
+    assert_eq!(from_default.base_window(), KeyPacing::BASE_WINDOW);
+    assert_eq!(from_default.max_window(), KeyPacing::MAX_WINDOW);
+    assert_eq!(KeyPacing::BASE_WINDOW, Duration::from_micros(16));
+    assert_eq!(KeyPacing::MAX_WINDOW, Duration::from_micros(100));
+}
+
+#[test]
+fn with_windows_uses_custom_backoff_sequence_and_resets_on_find() {
+    let base = Duration::from_micros(5);
+    let max = Duration::from_micros(25);
+    let pacing = KeyPacing::with_windows(base, max).expect("valid custom windows");
+    assert_eq!(pacing.base_window(), base);
+    assert_eq!(pacing.max_window(), max);
+
+    let t0 = Instant::now();
+    assert!(pacing.ready_at(t0), "ready before any empty poll");
+    let us = Duration::from_micros;
+    let mut windows = Vec::new();
+    for _ in 0..6 {
+        pacing.polling(0);
+        pacing.empty_at(0, t0);
+        let mut waited = 0;
+        while !pacing.ready_at(t0 + us(waited)) {
+            waited += 1;
+        }
+        windows.push(waited);
+    }
+    assert_eq!(windows, [5, 10, 20, 25, 25, 25]);
+
+    pacing.found();
+    assert!(pacing.ready_at(t0), "find resets backoff immediately");
+    pacing.empty_at(0, t0);
+    assert!(!pacing.ready_at(t0 + us(4)));
+    assert!(pacing.ready_at(t0 + us(5)));
+}
+
+#[test]
+fn with_windows_equal_base_and_max_stays_constant_without_advancing_step() {
+    let window = Duration::from_micros(10);
+    let pacing = KeyPacing::with_windows(window, window).expect("equal non-zero windows are valid");
+    assert_eq!(pacing.base_window(), window);
+    assert_eq!(pacing.max_window(), window);
+
+    let t0 = Instant::now();
+    let ns = Duration::from_nanos;
+    for _ in 0..10 {
+        pacing.polling(0);
+        pacing.empty_at(0, t0);
+        assert!(!pacing.ready_at(t0 + window - ns(1)));
+        assert!(pacing.ready_at(t0 + window));
+        assert_eq!(pacing.step.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn with_windows_rejects_zero_and_inverted_bounds_with_descriptive_error() {
+    use crate::generics::KeyPacingError as PublicKeyPacingError;
+
+    let zero_base = KeyPacing::with_windows(Duration::ZERO, Duration::from_micros(100))
+        .expect_err("zero base_window must be rejected");
+    let err_reexport: PublicKeyPacingError = zero_base;
+    assert_eq!(err_reexport, zero_base);
+    let _: &dyn Error = &zero_base;
+    assert_eq!(zero_base.base_window(), Duration::ZERO);
+    assert_eq!(zero_base.max_window(), Duration::from_micros(100));
+    let msg = zero_base.to_string();
+    assert!(msg.contains("base_window"), "unexpected message: {msg}");
+    assert!(
+        msg.contains(&format!("{:?}", Duration::ZERO)),
+        "unexpected message: {msg}"
+    );
+
+    let zero_max = KeyPacing::with_windows(Duration::from_micros(16), Duration::ZERO)
+        .expect_err("zero max_window must be rejected");
+    assert_eq!(zero_max.base_window(), Duration::from_micros(16));
+    assert_eq!(zero_max.max_window(), Duration::ZERO);
+    let msg = zero_max.to_string();
+    assert!(msg.contains("max_window"), "unexpected message: {msg}");
+    assert!(
+        msg.contains(&format!("{:?}", Duration::ZERO)),
+        "unexpected message: {msg}"
+    );
+
+    let both_zero = KeyPacing::with_windows(Duration::ZERO, Duration::ZERO)
+        .expect_err("both zero windows must be rejected");
+    assert_eq!(both_zero.base_window(), Duration::ZERO);
+    assert_eq!(both_zero.max_window(), Duration::ZERO);
+    let msg = both_zero.to_string();
+    assert!(msg.contains("base_window"), "unexpected message: {msg}");
+    assert!(msg.contains("max_window"), "unexpected message: {msg}");
+    assert!(
+        msg.contains(&format!("{:?}", Duration::ZERO)),
+        "unexpected message: {msg}"
+    );
+
+    let base = Duration::from_micros(200);
+    let max = Duration::from_micros(100);
+    let inverted =
+        KeyPacing::with_windows(base, max).expect_err("base_window > max_window must be rejected");
+    assert_eq!(inverted.base_window(), base);
+    assert_eq!(inverted.max_window(), max);
+    let msg = inverted.to_string();
+    assert!(msg.contains("base_window"), "unexpected message: {msg}");
+    assert!(msg.contains("max_window"), "unexpected message: {msg}");
+    assert!(
+        msg.contains(&format!("{base:?}")),
+        "unexpected message: {msg}"
+    );
+    assert!(
+        msg.contains(&format!("{max:?}")),
+        "unexpected message: {msg}"
+    );
+}
+
+#[test]
+fn with_windows_handles_wide_ratio_and_large_cap_without_overflow() {
+    let base = Duration::from_nanos(1);
+    let max = Duration::from_secs(10);
+    let pacing = KeyPacing::with_windows(base, max).expect("wide ratio is valid");
+    let t0 = Instant::now();
+    let max_ns = max.as_nanos();
+    for step in 0..36_u32 {
+        pacing.polling(0);
+        pacing.empty_at(0, t0);
+        let expected_ns = (1_u128 << step).min(max_ns) as u64;
+        let expected = Duration::from_nanos(expected_ns);
+        assert!(!pacing.ready_at(t0 + expected - Duration::from_nanos(1)));
+        assert!(pacing.ready_at(t0 + expected));
+    }
+    assert_eq!(pacing.step.load(Ordering::Relaxed), 34);
+
+    let unbounded = KeyPacing::with_windows(Duration::from_nanos(1), Duration::MAX)
+        .expect("Duration::MAX cap is valid");
+    for _ in 0..100 {
+        unbounded.polling(0);
+        unbounded.empty_at(0, t0);
+        assert!(!unbounded.ready_at(t0));
+    }
+    assert!(unbounded.step.load(Ordering::Relaxed) < 128);
+}
+
+#[test]
+fn empty_at_and_ready_at_saturate_at_u64_max_nanoseconds_without_overflow() {
+    let pacing = KeyPacing::with_windows(Duration::from_micros(5), Duration::from_micros(25))
+        .expect("valid custom windows");
+    let epoch = pacing.epoch;
+    let max_dur = Duration::from_nanos(u64::MAX);
+
+    pacing.polling(0);
+    pacing.empty_at(0, epoch);
+    assert!(!pacing.ready_at(epoch));
+
+    if let Some(at_max_minus_1) = epoch.checked_add(Duration::from_nanos(u64::MAX - 1)) {
+        assert_eq!(pacing.nanos(at_max_minus_1), u64::MAX - 1);
+        assert!(pacing.ready_at(at_max_minus_1));
+        pacing.empty_at(0, at_max_minus_1);
+        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert!(pacing.ready_at(at_max_minus_1));
+    }
+
+    pacing.found();
+    pacing.polling(0);
+    pacing.empty_at(0, epoch);
+
+    if let Some(at_max) = epoch.checked_add(max_dur) {
+        assert_eq!(pacing.nanos(at_max), u64::MAX);
+        assert!(pacing.ready_at(at_max));
+        pacing.empty_at(0, at_max);
+        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert!(pacing.ready_at(at_max));
+    }
+
+    if let Some(at_max_plus_1) = epoch.checked_add(max_dur + Duration::from_nanos(1)) {
+        assert_eq!(pacing.nanos(at_max_plus_1), u64::MAX);
+        assert!(pacing.ready_at(at_max_plus_1));
+        pacing.empty_at(0, at_max_plus_1);
+        assert_eq!(pacing.not_before.load(Ordering::Relaxed), u64::MAX);
+        assert!(pacing.ready_at(at_max_plus_1));
+    }
+}
+
+#[test]
 #[cfg(not(debug_assertions))]
 fn a_second_key_is_dropped_not_leaked_in_a_release_build() {
     let drops = Arc::new(AtomicUsize::new(0));

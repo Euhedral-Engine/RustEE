@@ -56,10 +56,6 @@ const INCOMING_CHUNK: usize = 256;
 const OPEN_RETRY_VISITS_MAX: u32 = 64;
 /// Marks this engine's ids, so that an id of the io_uring engine is never taken for one of this.
 const ID_MARK: u64 = 1 << 62;
-/// Minimum preallocated `epoll_wait(2)` event batch size.
-const EPOLL_BATCH_MIN: usize = 64;
-/// Maximum preallocated `epoll_wait(2)` event batch size.
-const EPOLL_BATCH_MAX: usize = 4096;
 
 /// Epoll interest mask for read-side waiting operations (includes peer half-close).
 const MASK_IN: u32 = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
@@ -2094,9 +2090,7 @@ impl Positional {
 
     /// An engine with `max_piece` and the settings of `options` (already checked).
     fn with_settings(max_piece: usize, options: &AsyncIoOptions) -> io::Result<Self> {
-        let epoll_batch = options
-            .attempts_per_poll
-            .clamp(EPOLL_BATCH_MIN, EPOLL_BATCH_MAX);
+        let epoll_batch = options.epoll_events;
         let epoll = Epoll::new(epoll_batch)?;
         let queue: MpscQueue<Message> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
         Ok(Self {

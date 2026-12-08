@@ -30,10 +30,11 @@ not even through a dev-dependency or a feature (`euhedral-gpu/tests/layering.rs`
 1. `euhedral-data-structures`, on `euhedral-hashing`.
 2. `euhedral-hardware-utils`, on `euhedral-data-structures` (its lifecycle locks).
 3. `euhedral-core`, on the lower utility layers.
-4. `euhedral-graph` and `euhedral-io`, on `euhedral-core` (and the utilities they use).
-5. `euhedral-memory`, on `euhedral-core`, `euhedral-graph` and the utilities; and `euhedral-net`, which sits on `euhedral-io` and `euhedral-graph`.
-6. `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and `euhedral-hashing`.
-7. `euhedral-benchmarks`, on `euhedral-core` and the utilities.
+4. `euhedral-graph`, on `euhedral-core` (and the utilities it uses).
+5. `euhedral-io`, on `euhedral-core`, `euhedral-graph` and the utilities it uses.
+6. `euhedral-memory`, on `euhedral-core`, `euhedral-graph` and the utilities; and `euhedral-net`, which sits on `euhedral-io` and `euhedral-graph`.
+7. `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and `euhedral-hashing`.
+8. `euhedral-benchmarks`, on `euhedral-core` and the utilities.
 
 The numbers are the layers `euhedral-gpu/tests/layering.rs` enforces. Execution-model and API history is tracked in [`CHANGELOG.md`](CHANGELOG.md), newest first.
 
