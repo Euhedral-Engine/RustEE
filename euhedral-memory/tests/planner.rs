@@ -908,3 +908,181 @@ fn admission_refuses_overflowing_item_sum_without_wrapping() {
     assert_eq!(err.asked, u64::MAX);
     assert_eq!(err.free, p.free(dev));
 }
+
+#[test]
+fn slot_arena_reuses_released_slots_in_lifo_order() {
+    use euhedral_memory::SlotArena;
+
+    let p = two_locations();
+    let dev = p.location(LocationKind::Device { ordinal: 0 }).unwrap();
+    let owner = p.open_owner(OwnerSpec::new("slots", Priority(100), Scope::Plan(1)));
+
+    let empty = SlotArena::new(0x1000, 64, 0, p.claim(owner, dev, 0, "empty").unwrap());
+    assert_eq!(empty.capacity(), 0);
+    assert!(empty.lease().is_none());
+    assert_eq!(empty.leased(), 0);
+    drop(empty);
+
+    let arena = SlotArena::new(
+        0x1000,
+        64,
+        4,
+        p.claim(owner, dev, 4 * 64, "slot pool").unwrap(),
+    );
+    let s0 = arena.lease().unwrap();
+    let s1 = arena.lease().unwrap();
+    let s2 = arena.lease().unwrap();
+    let s3 = arena.lease().unwrap();
+    assert_eq!(
+        [s0.index(), s1.index(), s2.index(), s3.index()],
+        [0, 1, 2, 3]
+    );
+    assert!(arena.lease().is_none());
+    assert_eq!(arena.leased(), 4);
+
+    // Return 1 then 3: LIFO reuse hands back 3 before 1.
+    drop(s1);
+    drop(s3);
+    assert_eq!(arena.leased(), 2);
+    let r0 = arena.lease().unwrap();
+    let r1 = arena.lease().unwrap();
+    assert_eq!([r0.index(), r1.index()], [3, 1]);
+    assert!(arena.lease().is_none());
+
+    drop((s0, s2, r0, r1, arena));
+    assert!(p.end_owner(owner).is_clean());
+}
+
+#[test]
+fn scratch_arena_reuses_released_blocks_lifo_per_class_across_classes() {
+    use euhedral_memory::ScratchArena;
+
+    let p = two_locations();
+    let dev = p.location(LocationKind::Device { ordinal: 0 }).unwrap();
+    let owner = p.open_owner(OwnerSpec::new("scratch", Priority(100), Scope::Plan(1)));
+    let arena = ScratchArena::new(
+        0x2000,
+        16 * 1024,
+        p.claim(owner, dev, 16 * 1024, "scratch").unwrap(),
+    );
+
+    let a0 = arena.alloc(200).unwrap();
+    let a1 = arena.alloc(256).unwrap();
+    let b0 = arena.alloc(900).unwrap();
+    let b1 = arena.alloc(1024).unwrap();
+    let (a0_off, a1_off) = (a0.offset(), a1.offset());
+    let (b0_off, b1_off) = (b0.offset(), b1.offset());
+    assert_ne!(a0_off, a1_off);
+    assert_ne!(b0_off, b1_off);
+    assert_eq!(arena.in_use(), 2 * 256 + 2 * 1024);
+
+    // Return in order a0 -> a1 and b0 -> b1; each class reuses LIFO independently.
+    drop(a0);
+    drop(a1);
+    drop(b0);
+    drop(b1);
+    assert_eq!(arena.in_use(), 0);
+
+    let ra0 = arena.alloc(1).unwrap();
+    let ra1 = arena.alloc(256).unwrap();
+    let rb0 = arena.alloc(700).unwrap();
+    let rb1 = arena.alloc(1024).unwrap();
+    assert_eq!([ra0.offset(), ra1.offset()], [a1_off, a0_off]);
+    assert_eq!([rb0.offset(), rb1.offset()], [b1_off, b0_off]);
+    assert!(arena.alloc(32 * 1024).is_none());
+
+    drop((ra0, ra1, rb0, rb1, arena));
+    assert!(p.end_owner(owner).is_clean());
+}
+
+#[test]
+fn give_backs_downstream_slot_completion_and_second_attach_contract() {
+    use euhedral_core::frames::{Failure, FrameBox};
+    use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct TrackingReceiver {
+        frames: Mutex<Vec<FrameBox>>,
+        upstreams: AtomicUsize,
+        completions: AtomicUsize,
+        errors: Mutex<Vec<String>>,
+    }
+
+    impl LatticeTerminal for TrackingReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {
+            self.upstreams.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    impl LatticeReceiver for TrackingReceiver {
+        fn push(&self, frame: FrameBox) {
+            self.frames.lock().unwrap().push(frame);
+        }
+
+        fn on_complete(&self) {
+            self.completions.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn on_error(&self, error: Failure) {
+            self.errors.lock().unwrap().push(error.to_string());
+        }
+    }
+
+    let p = two_locations();
+    let dev = p.location(LocationKind::Device { ordinal: 0 }).unwrap();
+    let buffer = p.open_owner(
+        OwnerSpec::new("buffer", Priority(1), Scope::Epoch(1)).on_give_back(Arc::new(|_| {})),
+    );
+    let _held = p.elastic(buffer, dev, 0, 100 * GIB, "slots").unwrap();
+    let plan = p.open_owner(OwnerSpec::new("plan", Priority(100), Scope::Plan(1)));
+    let source = p.give_backs();
+
+    // Request before attach is a safe no-op.
+    assert!(matches!(
+        p.claim_or_reclaim(plan, dev, GIB, "before-attach"),
+        ClaimResult::Reclaiming(_)
+    ));
+    source.request(4);
+    assert_eq!(p.orders_pending(), 1);
+
+    // First receiver attaches; second receiver gets AlreadyAttached via on_error.
+    let first = Arc::new(TrackingReceiver::default());
+    let second = Arc::new(TrackingReceiver::default());
+    source.clone().add_downstream(first.clone());
+    source.clone().add_downstream(second.clone());
+    assert_eq!(first.upstreams.load(Ordering::Acquire), 1);
+    assert!(first.errors.lock().unwrap().is_empty());
+    assert_eq!(second.upstreams.load(Ordering::Acquire), 0);
+    assert_eq!(second.errors.lock().unwrap().len(), 1);
+
+    // First receiver still receives frames on request.
+    source.request(4);
+    assert_eq!(first.frames.lock().unwrap().len(), 1);
+    assert_eq!(p.orders_pending(), 0);
+
+    // Completing delivers on_complete exactly once and stops further request pushes.
+    assert!(!source.is_complete());
+    source.complete();
+    source.complete();
+    assert!(source.is_complete());
+    assert_eq!(first.completions.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        p.claim_or_reclaim(plan, dev, 2 * GIB, "after-complete"),
+        ClaimResult::Reclaiming(_)
+    ));
+    source.request(4);
+    assert_eq!(first.frames.lock().unwrap().len(), 1);
+    assert_eq!(p.orders_pending(), 1);
+
+    // Attaching after completion notifies the receiver immediately without installing it.
+    let p2 = two_locations();
+    let source2 = p2.give_backs();
+    source2.complete();
+    let late = Arc::new(TrackingReceiver::default());
+    source2.add_downstream(late.clone());
+    assert_eq!(late.completions.load(Ordering::Acquire), 1);
+    assert_eq!(late.upstreams.load(Ordering::Acquire), 0);
+    assert!(late.errors.lock().unwrap().is_empty());
+}

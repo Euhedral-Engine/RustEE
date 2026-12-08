@@ -1160,3 +1160,98 @@ fn more_than_one_chunk_of_move_completions_delivers_every_completion_without_dro
         .collect();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn tier_pool_free_retire_restore_lifo_and_drop_accounting() {
+    use std::collections::HashSet;
+
+    let planner = Planner::new([LocationSpec {
+        kind: LocationKind::Device { ordinal: 0 },
+        capacity: 4 * SLOT,
+        reserve: 0,
+    }]);
+    let dev = LocationId(0);
+    let pool_owner = planner.open_owner(OwnerSpec::new("pool", Priority(1), Scope::Process));
+    let lessee = planner.open_owner(OwnerSpec::new("lessee", Priority(50), Scope::Plan(1)));
+    let blocker = planner.open_owner(OwnerSpec::new("blocker", Priority(90), Scope::Plan(2)));
+
+    // Oversized construction fails cleanly and releases partial claims.
+    assert!(TierPool::new(&planner, pool_owner, dev, 0x1000, SLOT, 5).is_none());
+    assert_eq!(planner.free(dev), 4 * SLOT);
+
+    let pool = TierPool::new(&planner, pool_owner, dev, 0x1000, SLOT, 4).unwrap();
+    assert_eq!(pool.free(), 4);
+    assert_eq!(pool.retired(), 0);
+    assert_eq!(planner.free(dev), 0);
+
+    // Lease all 4 slots: distinct indices covering 0..4, then None.
+    let mut leased = Vec::new();
+    for _ in 0..4 {
+        leased.push(pool.lease(lessee, true).unwrap());
+    }
+    assert!(pool.lease(lessee, true).is_none());
+    assert_eq!(pool.free(), 0);
+    assert_eq!(held(&planner, "lessee", dev), 4 * SLOT);
+    let all_indices: HashSet<u32> = leased.iter().map(|&(idx, _)| idx).collect();
+    assert_eq!(all_indices, HashSet::from([0, 1, 2, 3]));
+
+    // Return two slots: LIFO reuse hands back the most recently returned index first.
+    let (idx_a, claim_a) = leased.pop().unwrap();
+    let (idx_b, claim_b) = leased.pop().unwrap();
+    pool.give_back(idx_a, claim_a);
+    pool.give_back(idx_b, claim_b);
+    assert_eq!(pool.free(), 2);
+    let (re0, c0) = pool.lease(lessee, true).unwrap();
+    let (re1, c1) = pool.lease(lessee, true).unwrap();
+    assert_eq!([re0, re1], [idx_b, idx_a]);
+    leased.push((re0, c0));
+    leased.push((re1, c1));
+
+    for (idx, claim) in leased.drain(..) {
+        pool.give_back(idx, claim);
+    }
+    assert_eq!(pool.free(), 4);
+
+    // Retire 3 free slots, partially block restoration, then restore the rest.
+    assert_eq!(pool.retire_free(3), 3);
+    assert_eq!((pool.free(), pool.retired()), (1, 3));
+    assert_eq!(planner.free(dev), 3 * SLOT);
+
+    let block_claim = planner.claim(blocker, dev, 2 * SLOT, "block").unwrap();
+    assert_eq!(pool.restore(&planner, 3), 1);
+    assert_eq!((pool.free(), pool.retired()), (2, 2));
+    assert_eq!(planner.free(dev), 0);
+
+    drop(block_claim);
+    assert_eq!(pool.restore(&planner, 3), 2);
+    assert_eq!((pool.free(), pool.retired()), (4, 0));
+    assert_eq!(planner.free(dev), 0);
+
+    // Every slot index 0..4 survived retire/partial-restore without loss or duplication.
+    let mut after: Vec<_> = (0..4).map(|_| pool.lease(lessee, false).unwrap()).collect();
+    let after_indices: HashSet<u32> = after.iter().map(|&(idx, _)| idx).collect();
+    assert_eq!(after_indices, HashSet::from([0, 1, 2, 3]));
+    for (idx, claim) in after.drain(..) {
+        pool.give_back(idx, claim);
+    }
+
+    // Duplicate or out-of-bounds give_back is safely refused without corrupting counts or claims.
+    let extra_dup = planner.claim(blocker, dev, 0, "dup").unwrap();
+    pool.give_back(0, extra_dup);
+    let extra_oob = planner.claim(blocker, dev, 0, "oob").unwrap();
+    pool.give_back(99, extra_oob);
+    assert_eq!(pool.free(), 4);
+    assert_eq!(planner.free(dev), 0);
+
+    // Transfer failure on an ended lessee returns the slot and its claim back to the free stack.
+    assert!(planner.end_owner(lessee).is_clean());
+    assert!(pool.lease(lessee, false).is_none());
+    assert_eq!(pool.free(), 4);
+    assert_eq!(planner.free(dev), 0);
+
+    // Dropping the pool releases every held claim back to the planner cleanly.
+    drop(pool);
+    assert_eq!(planner.free(dev), 4 * SLOT);
+    assert!(planner.end_owner(pool_owner).is_clean());
+    assert!(planner.end_owner(blocker).is_clean());
+}

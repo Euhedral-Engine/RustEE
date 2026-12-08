@@ -7,12 +7,13 @@
 //! back to the location.
 
 use std::fmt;
-use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
-use std::sync::{Arc, OnceLock, Weak};
+#[cfg(test)]
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 
-use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::pool::FreeIndexStack;
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 
 /// The most locations a planner has (a device or two, pinned and pageable host memory).
 pub const MAX_LOCATIONS: usize = 8;
@@ -491,7 +492,7 @@ pub struct Planner {
     locations: Box<[Loc]>,
     slots: Box<[Slot]>,
     fresh: AtomicU32,
-    free_slots: (Producer<u32, Multi>, Consumer<u32, Multi>),
+    free_slots: FreeIndexStack,
     /// Multi-producer end of the unbounded give-back order queue; its sole consumer lives in [`GiveBacks`].
     orders: Producer<(GiveBackHandler, GiveBack), Multi>,
     orders_pending: AtomicU64,
@@ -544,7 +545,10 @@ impl Planner {
             "at most {MAX_LOCATIONS} locations"
         );
         let slots = (0..owners).map(|_| Slot::default()).collect();
-        let free = MpmcQueue::<u32>::new(256);
+        let free_slots = u32::try_from(owners)
+            .ok()
+            .and_then(|n| FreeIndexStack::new_empty(n).ok())
+            .expect("Planner owner count must be less than u32::MAX");
         let orders = MpscQueue::<(GiveBackHandler, GiveBack)>::new(64);
         let orders_producer = orders.producer();
         let orders_consumer = orders.consumer();
@@ -552,7 +556,7 @@ impl Planner {
             locations,
             slots,
             fresh: AtomicU32::new(0),
-            free_slots: (free.producer(), free.consumer()),
+            free_slots,
             orders: orders_producer,
             orders_pending: AtomicU64::new(0),
             calls: crate::arena::BackendCalls::default(),
@@ -609,7 +613,7 @@ impl Planner {
     /// Opens an owner. Panics when every slot is held (raise `with_owners`): owners are bounded so the planner never
     /// allocates on a claim path.
     pub fn open_owner(&self, spec: OwnerSpec) -> OwnerId {
-        let index = match self.free_slots.1.poll() {
+        let index = match self.free_slots.pop() {
             Some(i) => i,
             None => {
                 let i = self.fresh.fetch_add(1, Ordering::AcqRel);
@@ -1073,7 +1077,7 @@ impl Planner {
             drop(unsafe { Box::from_raw(h) });
         }
         s.generation.fetch_add(1, Ordering::AcqRel);
-        let _ = self.free_slots.0.offer(index);
+        let _ = self.free_slots.push(index);
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1380,7 +1384,7 @@ impl Elastic {
 // Give-back orders as frames
 
 use euhedral_core::frames::{FrameBox, RunnableFrame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell};
 
 /// A `LatticeSource` of give-back frames: each order runs its owner's handler on whichever worker the frame is
 /// routed to (ordered per owner: the frame's id hash is the owner's). A claimer only enqueues an order; the next
@@ -1388,10 +1392,9 @@ use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
 /// to the source and no producer thread pushes.
 pub struct GiveBacks {
     planner: Weak<Planner>,
-    downstream: OnceLock<Arc<dyn LatticeReceiver>>,
+    downstream: DownstreamSlot,
     /// What only the worker inside the source touches.
     inside: SourceCell<Inside>,
-    complete: AtomicBool,
 }
 
 /// The source's plain state.
@@ -1414,13 +1417,12 @@ impl GiveBacks {
     fn new(planner: Weak<Planner>, orders: Consumer<(GiveBackHandler, GiveBack), Single>) -> Self {
         GiveBacks {
             planner,
-            downstream: OnceLock::new(),
+            downstream: DownstreamSlot::new(),
             inside: SourceCell::new(Inside {
                 demand: 0,
                 held: None,
                 orders,
             }),
-            complete: AtomicBool::new(false),
         }
     }
 
@@ -1465,7 +1467,7 @@ impl GiveBacks {
 impl GiveBacks {
     /// Pushes the queued orders (the held head first) within the demand a `request` banked. Only `request` calls it.
     fn push_banked(&self, inside: &mut Inside) {
-        let Some(downstream) = self.downstream.get() else {
+        let Some(downstream) = self.downstream.fast_receiver() else {
             return;
         };
         let demand = inside.demand;
@@ -1479,13 +1481,7 @@ impl GiveBacks {
 
 impl LatticeSource for GiveBacks {
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        if self.complete.load(Ordering::Acquire) {
-            downstream.on_complete();
-            return;
-        }
-        if self.downstream.set(downstream.clone()).is_ok() {
-            downstream.add_upstream(self);
-        }
+        self.downstream.attach(self.clone(), downstream);
     }
 
     fn pull(
@@ -1501,10 +1497,8 @@ impl LatticeSource for GiveBacks {
     }
 
     fn request(&self, demand: u64) {
-        if demand == 0 || self.complete.load(Ordering::Acquire) {
-            return;
-        }
-        if self.downstream.get().is_none() {
+        if demand == 0 || self.downstream.is_complete() || self.downstream.fast_receiver().is_none()
+        {
             return;
         }
         let Some(mut inside) = self.inside.try_enter() else {
@@ -1515,15 +1509,11 @@ impl LatticeSource for GiveBacks {
     }
 
     fn complete(&self) {
-        if !self.complete.swap(true, Ordering::AcqRel)
-            && let Some(d) = self.downstream.get()
-        {
-            d.on_complete();
-        }
+        self.downstream.complete();
     }
 
     fn is_complete(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
+        self.downstream.is_complete()
     }
 }
 

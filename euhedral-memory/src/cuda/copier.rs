@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::pool::FreeIndexStack;
 
 use super::{CuEvent, CuStream, CudaError, Device, Memcpy2D, STREAM_NON_BLOCKING};
 use crate::backend::Retired;
@@ -24,7 +24,7 @@ struct Inner {
     /// Whether this copier made the stream (and so synchronizes and destroys it), or borrows the caller's.
     owns_stream: bool,
     events: Vec<CuEvent>,
-    free: (Producer<u32, Multi>, Consumer<u32, Multi>),
+    free: FreeIndexStack,
     copies: AtomicU64,
 }
 
@@ -137,10 +137,22 @@ impl StreamCopier {
         let n = events.max(1);
         let _c = device.enter()?;
         let f = &device.driver.fns;
-        let q = MpmcQueue::<u32>::new((n as usize).next_power_of_two());
-        let (p, c) = (q.producer(), q.consumer());
+        let free = match FreeIndexStack::new_full(n) {
+            Ok(free) => free,
+            Err(err) => {
+                if owns_stream {
+                    // SAFETY: stream created in `StreamCopier::new`, unused.
+                    unsafe { (f.stream_destroy)(stream) };
+                }
+                return Err(CudaError {
+                    call: "StreamCopier",
+                    code: 1,
+                    name: err.to_string(),
+                });
+            }
+        };
         let mut list = Vec::with_capacity(n as usize);
-        for i in 0..n {
+        for _ in 0..n {
             let mut e = std::ptr::null_mut();
             // SAFETY: out pointer; the context is current.
             let made = device.check("cuEventCreate", unsafe {
@@ -159,7 +171,6 @@ impl StreamCopier {
                 return Err(err);
             }
             list.push(e);
-            let _ = p.offer(i);
         }
         drop(_c);
         Ok(StreamCopier {
@@ -168,7 +179,7 @@ impl StreamCopier {
                 stream,
                 owns_stream,
                 events: list,
-                free: (p, c),
+                free,
                 copies: AtomicU64::new(0),
             }),
             device_locations,
@@ -196,7 +207,7 @@ struct EventRetired {
 impl EventRetired {
     fn give_back(&self) {
         if !self.returned.swap(true, Ordering::AcqRel) {
-            let _ = self.inner.free.0.offer(self.index);
+            let _ = self.inner.free.push(self.index);
         }
     }
 }
@@ -232,7 +243,7 @@ impl Drop for EventRetired {
 impl StreamCopier {
     /// Takes an event from the ring for a copy, or refuses when every one is in use.
     fn take_event(&self) -> Result<EventRetired, CopyError> {
-        let index = self.inner.free.1.poll().ok_or_else(|| CopyError {
+        let index = self.inner.free.pop().ok_or_else(|| CopyError {
             what: "every completion event is in use".into(),
         })?;
         Ok(EventRetired {

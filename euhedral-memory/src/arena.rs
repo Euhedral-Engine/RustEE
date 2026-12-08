@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::pool::{FreeIndexStack, SizeClassPool};
 
 use crate::planner::Claim;
 
@@ -52,7 +52,7 @@ pub struct SlotArena {
     slot_bytes: u64,
     count: u32,
     leased: AtomicU32,
-    free: (Producer<u32, Multi>, Consumer<u32, Multi>),
+    free: FreeIndexStack,
     _claim: Claim,
 }
 
@@ -69,11 +69,8 @@ impl fmt::Debug for SlotArena {
 impl SlotArena {
     /// `count` slots of `slot_bytes` from `base` (an address or an offset into the allocation `claim` accounts for).
     pub fn new(base: u64, slot_bytes: u64, count: u32, claim: Claim) -> Arc<Self> {
-        let q = MpmcQueue::<u32>::new((count as usize).next_power_of_two().max(16));
-        let free = (q.producer(), q.consumer());
-        for i in 0..count {
-            let _ = free.0.offer(i);
-        }
+        let free =
+            FreeIndexStack::new_full(count).expect("SlotArena count must be less than u32::MAX");
         Arc::new(SlotArena {
             base,
             slot_bytes,
@@ -86,7 +83,7 @@ impl SlotArena {
 
     /// A free slot, or `None` when every slot is leased (the plan sized the pool: back-pressure, not an allocation).
     pub fn lease(self: &Arc<Self>) -> Option<SlotLease> {
-        let index = self.free.1.poll()?;
+        let index = self.free.pop()?;
         self.leased.fetch_add(1, Ordering::AcqRel);
         Some(SlotLease {
             arena: self.clone(),
@@ -146,7 +143,7 @@ impl SlotLease {
 impl Drop for SlotLease {
     fn drop(&mut self) {
         self.arena.leased.fetch_sub(1, Ordering::AcqRel);
-        let _ = self.arena.free.0.offer(self.index);
+        let _ = self.arena.free.push(self.index);
     }
 }
 
@@ -161,7 +158,7 @@ pub struct ScratchArena {
     bytes: u64,
     top: AtomicU64,
     in_use: AtomicU64,
-    classes: Vec<(Producer<u64, Multi>, Consumer<u64, Multi>)>,
+    classes: SizeClassPool<SCRATCH_CLASSES>,
     _claim: Claim,
 }
 
@@ -177,18 +174,12 @@ impl fmt::Debug for ScratchArena {
 
 impl ScratchArena {
     pub fn new(base: u64, bytes: u64, claim: Claim) -> Arc<Self> {
-        let classes = (0..SCRATCH_CLASSES)
-            .map(|_| {
-                let q = MpmcQueue::<u64>::new(16);
-                (q.producer(), q.consumer())
-            })
-            .collect();
         Arc::new(ScratchArena {
             base,
             bytes,
             top: AtomicU64::new(0),
             in_use: AtomicU64::new(0),
-            classes,
+            classes: SizeClassPool::new(),
             _claim: claim,
         })
     }
@@ -208,7 +199,7 @@ impl ScratchArena {
         if i >= SCRATCH_CLASSES {
             return None;
         }
-        let offset = match self.classes[i].1.poll() {
+        let offset = match self.classes.pop(i) {
             Some(o) => o,
             None => {
                 let mut top = self.top.load(Ordering::Acquire);
@@ -279,8 +270,9 @@ impl ScratchLease {
 impl Drop for ScratchLease {
     fn drop(&mut self) {
         self.arena.in_use.fetch_sub(self.class, Ordering::AcqRel);
-        let _ = self.arena.classes[ScratchArena::index(self.class)]
-            .0
-            .offer(self.offset);
+        let _ = self
+            .arena
+            .classes
+            .push(ScratchArena::index(self.class), self.offset);
     }
 }

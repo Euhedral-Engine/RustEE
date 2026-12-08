@@ -19,6 +19,7 @@
 //! (the source's `request` and `pull` do no heavy work of their own). Nothing takes a lock: residents are cells of
 //! atomics, moves and free slots go through lock-free queues.
 
+use std::cell::UnsafeCell;
 use std::cmp::Reverse;
 use std::fmt;
 use std::mem::forget;
@@ -28,6 +29,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, RunnableFrame, TypedFrame};
 use euhedral_core::generics::{KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_data_structures::collections::IndexedHeap;
+use euhedral_data_structures::pool::FreeIndexStack;
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{Marker, Timeline};
@@ -206,15 +208,25 @@ pub struct TierPool {
     base: u64,
     slot_bytes: u64,
     count: u32,
-    free: Queue<(u32, Claim)>,
+    free: FreeIndexStack,
+    /// Per-slot ownership gate: `true` while `claims[i]` is owned by `free` (from `push_free`
+    /// until `pop_free` takes the claim), preventing concurrent writes on duplicate `give_back`.
+    slot_in_free: Box<[AtomicBool]>,
+    claims: Box<[UnsafeCell<Option<Claim>>]>,
     free_count: AtomicU32,
     /// Slots that became free, ever (a slot returned, or its budget restored): what a mover reads to see that a
     /// spilled resident's home may have room again.
     frees: AtomicU64,
     /// Slots whose budget was given back on order: (index) without a claim, until restored.
-    retired: Queue<u32>,
+    retired: FreeIndexStack,
     retired_count: AtomicU32,
 }
+
+// SAFETY: `claims[i]` is written only by the thread that transitions `slot_in_free[i]` from
+// `false` to `true` (before `free.push(i)`'s `AcqRel` CAS) and read/taken only by the thread that
+// pops `i` from `free` (before storing `slot_in_free[i] = false` with `Release`), or dropped in
+// `Drop` with `&mut self`.
+unsafe impl Sync for TierPool {}
 
 impl fmt::Debug for TierPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -240,19 +252,22 @@ impl TierPool {
         slot_bytes: u64,
         count: u32,
     ) -> Option<Arc<Self>> {
-        let n = (count as usize).next_power_of_two().max(16);
-        let q = MpmcQueue::<(u32, Claim)>::new(n);
-        let r = MpmcQueue::<u32>::new(n);
+        let free = FreeIndexStack::new_empty(count).ok()?;
+        let retired = FreeIndexStack::new_empty(count).ok()?;
+        let slot_in_free = (0..count).map(|_| AtomicBool::new(false)).collect();
+        let claims = (0..count).map(|_| UnsafeCell::new(None)).collect();
         let pool = TierPool {
             location,
             owner,
             base,
             slot_bytes,
             count,
-            free: (q.producer(), q.consumer()),
+            free,
+            slot_in_free,
+            claims,
             free_count: AtomicU32::new(0),
             frees: AtomicU64::new(0),
-            retired: (r.producer(), r.consumer()),
+            retired,
             retired_count: AtomicU32::new(0),
         };
         for i in 0..count {
@@ -268,9 +283,36 @@ impl TierPool {
     }
 
     fn push_free(&self, index: u32, claim: Claim) {
+        let Some(gate) = self.slot_in_free.get(index as usize) else {
+            return;
+        };
+        if gate
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: winning `slot_in_free[index]: false -> true` grants exclusive ownership of
+        // `claims[index]` after any prior `pop_free` stored `false`, until `free.push(index)`
+        // publishes it with an `AcqRel` CAS.
+        unsafe {
+            *self.claims[index as usize].get() = Some(claim);
+        }
         self.free_count.fetch_add(1, Ordering::AcqRel);
-        let _ = self.free.0.offer((index, claim));
+        let pushed = self.free.push(index);
+        debug_assert!(pushed);
         self.frees.fetch_add(1, Ordering::Release);
+    }
+
+    fn pop_free(&self) -> Option<(u32, Claim)> {
+        let index = self.free.pop()?;
+        // SAFETY: `free.pop()`'s `AcqRel` CAS synchronizes with `push_free`, and `slot_in_free`
+        // remains `true` until after `take()` so no concurrent `push_free` can touch `claims[index]`.
+        let claim =
+            unsafe { (*self.claims[index as usize].get()).take() }.expect("free slot holds claim");
+        self.slot_in_free[index as usize].store(false, Ordering::Release);
+        self.free_count.fetch_sub(1, Ordering::AcqRel);
+        Some((index, claim))
     }
 
     pub fn location(&self) -> LocationId {
@@ -306,8 +348,7 @@ impl TierPool {
     /// A free slot for `owner` (its bytes now on `owner`'s account), or `None` when every slot is leased. `elastic`
     /// holdings can be ordered back from `owner` (a resident that can spill to a slower tier).
     pub fn lease(&self, owner: OwnerId, elastic: bool) -> Option<(u32, Claim)> {
-        let (index, claim) = self.free.1.poll()?;
-        self.free_count.fetch_sub(1, Ordering::AcqRel);
+        let (index, claim) = self.pop_free()?;
         match claim.transfer(owner, elastic) {
             Ok(c) => Some((index, c)),
             Err(c) => {
@@ -331,17 +372,18 @@ impl TierPool {
 
     fn retire(&self, index: u32) {
         self.retired_count.fetch_add(1, Ordering::AcqRel);
-        let _ = self.retired.0.offer(index);
+        if !self.retired.push(index) {
+            self.retired_count.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Gives the budget of up to `n` free slots back (a give-back order to the pool's owner); returns how many.
     pub fn retire_free(&self, n: u32) -> u32 {
         let mut done = 0;
         while done < n {
-            let Some((index, claim)) = self.free.1.poll() else {
+            let Some((index, claim)) = self.pop_free() else {
                 break;
             };
-            self.free_count.fetch_sub(1, Ordering::AcqRel);
             drop(claim);
             self.retire(index);
             done += 1;
@@ -354,7 +396,7 @@ impl TierPool {
     pub fn restore(&self, planner: &Arc<Planner>, n: u32) -> u32 {
         let mut done = 0;
         while done < n {
-            let Some(index) = self.retired.1.poll() else {
+            let Some(index) = self.retired.pop() else {
                 break;
             };
             let claim = planner
@@ -370,7 +412,8 @@ impl TierPool {
                     done += 1;
                 }
                 None => {
-                    let _ = self.retired.0.offer(index);
+                    let pushed = self.retired.push(index);
+                    debug_assert!(pushed);
                     break;
                 }
             }
@@ -692,7 +735,7 @@ pub struct Mover {
     /// The tier two-hop moves go through (a pinned host tier), by index into `pools`.
     staging: Option<usize>,
     cells: Box<[Cell]>,
-    free_cells: Queue<u32>,
+    free_cells: FreeIndexStack,
     /// Lock-free intrusive stack head of dirty cell indices reconciled into `index` (`NO_CELL` when empty).
     dirty_head: AtomicU32,
     /// In-flight `mark_dirty` callers between setting `Cell::dirty` and linking onto `dirty_head`.
@@ -750,11 +793,8 @@ impl Mover {
             "residents must be less than u32::MAX, got {residents}"
         );
         let n = (residents as usize).next_power_of_two().max(16);
-        let cq = MpmcQueue::<u32>::new(n);
-        let free_cells = (cq.producer(), cq.consumer());
-        for i in 0..residents {
-            let _ = free_cells.0.offer(i);
-        }
+        let free_cells =
+            FreeIndexStack::new_full(residents).expect("residents must be less than u32::MAX");
         let mq = MpmcQueue::<Box<MoveTask>>::new(n);
         let dq = MpscQueue::<(MoveHandler, MoveDone)>::new(n);
         let done_producer = dq.producer();
@@ -876,7 +916,7 @@ impl Mover {
         let Some((t, (slot, claim))) = placed else {
             return Err(MoveError::NoRoom);
         };
-        let Some(index) = self.free_cells.1.poll() else {
+        let Some(index) = self.free_cells.pop() else {
             self.pools[t].give_back(slot, claim);
             return Err(MoveError::NoRoom);
         };
@@ -937,7 +977,8 @@ impl Mover {
         c.generation.fetch_add(1, Ordering::AcqRel);
         c.state.store(FREE, Ordering::Release);
         self.mark_dirty(index);
-        let _ = self.free_cells.0.offer(index);
+        let pushed = self.free_cells.push(index);
+        debug_assert!(pushed);
     }
 
     /// Moves a resident to `to`, which becomes its home (an explicit move; planned ones come from placement,
