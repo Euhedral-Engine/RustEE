@@ -4,16 +4,20 @@
     clippy::disallowed_types,
     reason = "test fixtures: the test thread locks its records"
 )]
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
-use euhedral_core::frames::{Failure, FrameBox};
-use euhedral_core::generics::AbstractExecutor;
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::frames::{Failure, FrameBox, FrameHeader};
+use euhedral_core::generics::{
+    AbstractExecutor, AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource, LatticeTerminal,
+};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_memory::{
-    ClaimResult, Copier, CopyError, LocationId, LocationKind, LocationSpec, MoveDone, MoveError,
-    MoveHandler, Mover, OwnerId, OwnerSpec, Planner, Priority, Retired, Scope, TierPool,
+    ClaimResult, Copier, CopyError, GiveBack, LocationId, LocationKind, LocationSpec, MoveDone,
+    MoveError, MoveHandler, Mover, MoverOptions, MoverOptionsError, OwnerId, OwnerSpec, Planner,
+    Priority, Retired, Scope, TierPool,
 };
 
 const KIB: u64 = 1 << 10;
@@ -1254,4 +1258,524 @@ fn tier_pool_free_retire_restore_lifo_and_drop_accounting() {
     assert_eq!(planner.free(dev), 4 * SLOT);
     assert!(planner.end_owner(pool_owner).is_clean());
     assert!(planner.end_owner(blocker).is_clean());
+}
+
+#[test]
+fn two_hop_early_cancel_skips_hop_two_and_returns_all_slots() {
+    let mut r = rig([2, 2, 2], 8);
+    let [a, b, c] = r.locations;
+    let copier = Arc::new(SlowCopier {
+        pairs: vec![(a, b), (b, a), (b, c), (c, b)],
+        delay: 2,
+        copies: AtomicU64::new(0),
+    });
+    r.mover = Mover::new(
+        &r.planner,
+        r.pools.clone(),
+        vec![copier.clone()],
+        Some(b),
+        8,
+    );
+
+    let owner = r
+        .planner
+        .open_owner(OwnerSpec::new("consumer", Priority(50), Scope::Process));
+    let seen: Arc<std::sync::Mutex<Vec<MoveDone>>> = Arc::default();
+    let log = seen.clone();
+    let id = r
+        .mover
+        .place(
+            owner,
+            a,
+            SLOT,
+            Arc::new(move |d| log.lock().unwrap().push(d)),
+        )
+        .unwrap();
+    assert!(put(&r.mover, id, 42));
+
+    // Start a 2-hop move a -> b (staging) -> c.
+    r.mover.move_to(id, c).unwrap();
+    assert_eq!(copier.copies.load(Ordering::Acquire), 1, "Hop 1 started");
+    assert_eq!(r.mover.in_flight(), 1);
+    assert_eq!(r.pools[0].free(), 1, "source slot held");
+    assert_eq!(r.pools[1].free(), 1, "staging slot held");
+    assert_eq!(r.pools[2].free(), 1, "dest slot held");
+
+    // Pump once while Hop 1 is still pending, then release the resident before Hop 1 retires.
+    assert_eq!(r.mover.pump(), 0);
+    assert_eq!(copier.copies.load(Ordering::Acquire), 1);
+    assert!(r.mover.release(id));
+
+    // Settle Hop 1: Hop 2 must never be started.
+    settle(&r.mover);
+    assert_eq!(
+        copier.copies.load(Ordering::Acquire),
+        1,
+        "Hop 2 copy must never start after early cancel"
+    );
+    assert_eq!(r.mover.in_flight(), 0);
+    assert!(r.mover.whereabouts(id).is_none());
+    for pool in &r.pools {
+        assert_eq!(
+            pool.free(),
+            pool.capacity(),
+            "all slots returned cleanly after early cancel"
+        );
+    }
+
+    let source = r.mover.moves();
+    let n = source.pull(&mut |f| DefaultExecutor::new().run(f), &mut |_| false, 8);
+    assert_eq!(n, 1);
+    let done = seen.lock().unwrap().clone();
+    assert_eq!(
+        done,
+        vec![MoveDone {
+            resident: id,
+            owner,
+            from: a,
+            to: c,
+            cancelled: true,
+        }]
+    );
+    assert!(r.planner.end_owner(owner).is_clean());
+}
+
+#[test]
+fn two_hop_give_back_early_cancel_retires_source_and_skips_hop_two() {
+    // Tier order: [a, c, b] where b is staging, so evicting a -> c uses 2 hops (a -> b -> c).
+    let cap = |n: u32| u64::from(n) * SLOT;
+    let planner = Planner::new([
+        LocationSpec {
+            kind: LocationKind::Device { ordinal: 0 },
+            capacity: cap(2),
+            reserve: 0,
+        },
+        LocationSpec {
+            kind: LocationKind::HostPageable,
+            capacity: cap(2),
+            reserve: 0,
+        },
+        LocationSpec {
+            kind: LocationKind::HostPinned,
+            capacity: cap(2),
+            reserve: 0,
+        },
+    ]);
+    let [a, c, b] = [LocationId(0), LocationId(1), LocationId(2)];
+    let pool_owner = planner.open_owner(OwnerSpec::new("tiers", Priority(1), Scope::Process));
+    let mut memory = Vec::new();
+    let mut pools = Vec::new();
+    for l in [a, c, b] {
+        let block = vec![0u64; (SLOT as usize / 8) * 2];
+        let base = block.as_ptr() as u64;
+        memory.push(block);
+        pools.push(TierPool::new(&planner, pool_owner, l, base, SLOT, 2).unwrap());
+    }
+    let copier = Arc::new(SlowCopier {
+        pairs: vec![(a, b), (b, a), (b, c), (c, b)],
+        delay: 2,
+        copies: AtomicU64::new(0),
+    });
+    let mover = Mover::new(&planner, pools.clone(), vec![copier.clone()], Some(b), 8);
+
+    let owner = planner.open_owner(OwnerSpec::new("consumer", Priority(50), Scope::Process));
+    let seen: Arc<std::sync::Mutex<Vec<MoveDone>>> = Arc::default();
+    let log = seen.clone();
+    let id = mover
+        .place(
+            owner,
+            a,
+            SLOT,
+            Arc::new(move |d| log.lock().unwrap().push(d)),
+        )
+        .unwrap();
+
+    // Order tier `a` to give back both slots: 1 free slot retires immediately, 1 resident spills a -> b -> c.
+    let handler = mover.give_back_handler();
+    handler(GiveBack {
+        owner: pool_owner,
+        location: a,
+        bytes: 2 * SLOT,
+    });
+    assert_eq!(copier.copies.load(Ordering::Acquire), 1, "Hop 1 started");
+    assert_eq!(mover.in_flight(), 1);
+    assert_eq!(pools[0].retired(), 1);
+
+    // Release while Hop 1 is still in flight.
+    assert_eq!(mover.pump(), 0);
+    assert!(mover.release(id));
+    settle(&mover);
+
+    assert_eq!(
+        copier.copies.load(Ordering::Acquire),
+        1,
+        "Hop 2 must not start on give-back early cancel"
+    );
+    assert_eq!(pools[0].retired(), 2, "source slot retired for give-back");
+    assert_eq!(pools[0].free(), 0);
+    assert_eq!(pools[1].free(), 2, "dest slot returned to free");
+    assert_eq!(pools[2].free(), 2, "staging slot returned to free");
+
+    let source = mover.moves();
+    assert_eq!(
+        source.pull(&mut |f| DefaultExecutor::new().run(f), &mut |_| false, 8),
+        1
+    );
+    let done = seen.lock().unwrap().clone();
+    assert_eq!(done.len(), 1);
+    assert!(done[0].cancelled && done[0].from == a && done[0].to == c);
+    assert!(planner.end_owner(owner).is_clean());
+    drop((mover, pools, memory));
+}
+
+#[test]
+fn move_frames_recycle_across_repeated_moves_through_moves_source() {
+    let r = rig([8, 8, 8], 16);
+    let [a, b, _] = r.locations;
+    let owner = r
+        .planner
+        .open_owner(OwnerSpec::new("consumer", Priority(50), Scope::Process));
+    let completed = Arc::new(AtomicU32::new(0));
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let count = completed.clone();
+        ids.push(
+            r.mover
+                .place(
+                    owner,
+                    a,
+                    SLOT,
+                    Arc::new(move |_| {
+                        count.fetch_add(1, Ordering::AcqRel);
+                    }),
+                )
+                .unwrap(),
+        );
+    }
+
+    // Wave 1: run 4 moves concurrently, capture their 4 distinct MoveFrame addresses, then execute and recycle.
+    for &id in &ids {
+        r.mover.move_to(id, b).unwrap();
+    }
+    settle(&r.mover);
+    let source = r.mover.moves();
+    let mut wave1_frames = Vec::new();
+    assert_eq!(
+        source.pull(&mut |f| wave1_frames.push(f), &mut |_| false, 8),
+        4
+    );
+    let wave1_addrs: HashSet<usize> = wave1_frames
+        .iter()
+        .map(|f| f.header() as *const FrameHeader as usize)
+        .collect();
+    assert_eq!(wave1_addrs.len(), 4);
+    for f in wave1_frames {
+        DefaultExecutor::new().run(f);
+    }
+    assert_eq!(completed.load(Ordering::Acquire), 4);
+
+    // Allocate decoy objects between waves to rule out incidental allocator address reuse.
+    let _decoys: Vec<Box<[u64; 24]>> = (0..64).map(|_| Box::new([0u64; 24])).collect();
+
+    // Wave 2: move all 4 residents back and deliver through `request` + `Keep`.
+    let keep = Arc::new(Keep::default());
+    source.clone().add_downstream(keep.clone());
+    for &id in &ids {
+        r.mover.move_to(id, a).unwrap();
+    }
+    settle(&r.mover);
+    source.request(8);
+    let wave2_frames = keep.take();
+    // Filter out any pump frame (unordered); completion frames are ordered by owner id hash.
+    let completion_frames: Vec<FrameBox> = wave2_frames
+        .into_iter()
+        .filter(|f| f.header().is_ordered())
+        .collect();
+    assert_eq!(completion_frames.len(), 4);
+    let wave2_addrs: HashSet<usize> = completion_frames
+        .iter()
+        .map(|f| f.header() as *const FrameHeader as usize)
+        .collect();
+    assert_eq!(
+        wave2_addrs, wave1_addrs,
+        "MoveFrames must be recycled from Mover's FrameManager pool"
+    );
+    for f in completion_frames {
+        DefaultExecutor::new().run(f);
+    }
+    assert_eq!(completed.load(Ordering::Acquire), 8);
+}
+
+#[test]
+fn mover_options_validation_accepts_valid_and_rejects_invalid_windows() {
+    let defaults = MoverOptions::default();
+    assert_eq!(defaults.pacing_base, KeyPacing::BASE_WINDOW);
+    assert_eq!(defaults.pacing_max, KeyPacing::MAX_WINDOW);
+    assert!(defaults.validate().is_ok());
+
+    let custom = MoverOptions {
+        pacing_base: Duration::from_micros(50),
+        pacing_max: Duration::from_millis(5),
+    };
+    assert!(custom.validate().is_ok());
+
+    let equal = MoverOptions {
+        pacing_base: Duration::from_micros(25),
+        pacing_max: Duration::from_micros(25),
+    };
+    assert!(equal.validate().is_ok());
+
+    let zero_base = MoverOptions {
+        pacing_base: Duration::ZERO,
+        pacing_max: Duration::from_micros(100),
+    };
+    let err = zero_base.validate().unwrap_err();
+    assert_eq!(
+        err,
+        MoverOptionsError::ZeroPacingBase {
+            pacing_base: Duration::ZERO
+        }
+    );
+    assert!(
+        err.to_string().contains("0ns"),
+        "error message must name rejected value: {err}"
+    );
+
+    let both_zero = MoverOptions {
+        pacing_base: Duration::ZERO,
+        pacing_max: Duration::ZERO,
+    };
+    assert_eq!(
+        both_zero.validate(),
+        Err(MoverOptionsError::ZeroPacingBase {
+            pacing_base: Duration::ZERO
+        })
+    );
+
+    let max_below_base = MoverOptions {
+        pacing_base: Duration::from_micros(200),
+        pacing_max: Duration::from_micros(50),
+    };
+    let err = max_below_base.validate().unwrap_err();
+    assert_eq!(
+        err,
+        MoverOptionsError::PacingMaxBelowBase {
+            pacing_base: Duration::from_micros(200),
+            pacing_max: Duration::from_micros(50),
+        }
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("50") && msg.contains("200"),
+        "error message must name both rejected values: {msg}"
+    );
+
+    let zero_max = MoverOptions {
+        pacing_base: Duration::from_micros(10),
+        pacing_max: Duration::ZERO,
+    };
+    assert_eq!(
+        zero_max.validate(),
+        Err(MoverOptionsError::PacingMaxBelowBase {
+            pacing_base: Duration::from_micros(10),
+            pacing_max: Duration::ZERO,
+        })
+    );
+
+    // `Mover::with_options` rejects invalid options before constructing and accepts valid ones.
+    let r = rig([2, 2, 2], 8);
+    let [a, b, _] = r.locations;
+    let copier: Arc<dyn Copier> = Arc::new(SlowCopier {
+        pairs: vec![(a, b), (b, a)],
+        delay: 1,
+        copies: AtomicU64::new(0),
+    });
+    assert_eq!(
+        Mover::with_options(
+            &r.planner,
+            r.pools.clone(),
+            vec![copier.clone()],
+            Some(b),
+            8,
+            zero_base,
+        )
+        .unwrap_err(),
+        MoverOptionsError::ZeroPacingBase {
+            pacing_base: Duration::ZERO
+        }
+    );
+    assert_eq!(
+        Mover::with_options(
+            &r.planner,
+            r.pools.clone(),
+            vec![copier.clone()],
+            Some(b),
+            8,
+            max_below_base,
+        )
+        .unwrap_err(),
+        MoverOptionsError::PacingMaxBelowBase {
+            pacing_base: Duration::from_micros(200),
+            pacing_max: Duration::from_micros(50),
+        }
+    );
+    let built = Mover::with_options(
+        &r.planner,
+        r.pools.clone(),
+        vec![copier],
+        Some(b),
+        8,
+        custom.clone(),
+    )
+    .unwrap();
+    assert_eq!(built.options(), custom);
+}
+
+#[test]
+fn mover_with_options_wires_custom_pacing_windows_to_moves() {
+    let r = rig([2, 2, 2], 8);
+    let [a, b, _] = r.locations;
+    let queries = Arc::new(AtomicU32::new(0));
+    let copier: Arc<dyn Copier> = Arc::new(QueriedCopier {
+        pairs: vec![(a, b), (b, a)],
+        queries: queries.clone(),
+        left: 2,
+    });
+    let options = MoverOptions {
+        pacing_base: Duration::from_secs(3600),
+        pacing_max: Duration::from_secs(3600),
+    };
+    let mover = Mover::with_options(
+        &r.planner,
+        r.pools.clone(),
+        vec![copier],
+        Some(b),
+        8,
+        options.clone(),
+    )
+    .unwrap();
+    assert_eq!(mover.options(), options);
+
+    let owner = r
+        .planner
+        .open_owner(OwnerSpec::new("consumer", Priority(50), Scope::Process));
+    let id1 = mover.place(owner, a, SLOT, quiet()).unwrap();
+    mover.move_to(id1, b).unwrap();
+
+    let source = mover.moves();
+    let keep = Arc::new(Keep::default());
+    source.clone().add_downstream(keep.clone());
+
+    // First request pushes the pump frame; its empty poll opens the 3600s backoff window.
+    source.request(8);
+    assert_eq!(keep.run(), 1);
+    assert_eq!(queries.load(Ordering::Acquire), 1);
+
+    // Next request inside the long backoff window must push no pump frame.
+    source.request(8);
+    assert!(
+        keep.take().is_empty(),
+        "configured long pacing window must suppress immediate blind re-poll"
+    );
+
+    // Starting a new move increments events and bypasses the backoff immediately.
+    let id2 = mover.place(owner, a, SLOT, quiet()).unwrap();
+    mover.move_to(id2, b).unwrap();
+    source.request(8);
+    assert_eq!(
+        keep.run(),
+        1,
+        "new move event must bypass the long backoff window"
+    );
+}
+
+#[derive(Default)]
+struct RecordingReceiver {
+    upstreams: AtomicU32,
+    completes: AtomicU32,
+    frames: std::sync::Mutex<Vec<FrameBox>>,
+    errors: std::sync::Mutex<Vec<Failure>>,
+}
+
+impl LatticeTerminal for RecordingReceiver {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {
+        self.upstreams.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl LatticeReceiver for RecordingReceiver {
+    fn push(&self, frame: FrameBox) {
+        self.frames.lock().unwrap().push(frame);
+    }
+
+    fn on_complete(&self) {
+        self.completes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_error(&self, error: Failure) {
+        self.errors.lock().unwrap().push(error);
+    }
+}
+
+#[test]
+fn moves_downstream_slot_rejects_duplicate_attach_and_completes_late_attach() {
+    let r = rig([2, 2, 2], 8);
+    let source = r.mover.moves();
+    let first = Arc::new(RecordingReceiver::default());
+    let second = Arc::new(RecordingReceiver::default());
+
+    source.clone().add_downstream(first.clone());
+    assert_eq!(first.upstreams.load(Ordering::Acquire), 1);
+    assert!(first.errors.lock().unwrap().is_empty());
+    assert_eq!(first.completes.load(Ordering::Acquire), 0);
+
+    // Second attach reports AlreadyAttached via on_error and leaves the first receiver untouched.
+    source.clone().add_downstream(second.clone());
+    assert_eq!(second.upstreams.load(Ordering::Acquire), 0);
+    assert_eq!(second.completes.load(Ordering::Acquire), 0);
+    {
+        let errs = second.errors.lock().unwrap();
+        assert_eq!(errs.len(), 1);
+        assert!(
+            errs[0].downcast_ref::<AlreadyAttached>().is_some(),
+            "duplicate attach error must be AlreadyAttached"
+        );
+    }
+    assert!(first.errors.lock().unwrap().is_empty());
+
+    // First receiver still receives completions.
+    let o = r
+        .planner
+        .open_owner(OwnerSpec::new("consumer", Priority(50), Scope::Process));
+    let seen: Arc<std::sync::Mutex<Vec<MoveDone>>> = Arc::default();
+    moved(&r, o, &seen);
+    settle(&r.mover);
+    source.request(8);
+    let pushed: Vec<FrameBox> = std::mem::take(&mut *first.frames.lock().unwrap());
+    assert!(!pushed.is_empty());
+    for f in pushed {
+        DefaultExecutor::new().run(f);
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(second.frames.lock().unwrap().is_empty());
+
+    // Complete is delivered once to the attached receiver and is idempotent.
+    assert!(!source.is_complete());
+    source.complete();
+    assert!(source.is_complete());
+    assert_eq!(first.completes.load(Ordering::Acquire), 1);
+    assert_eq!(second.completes.load(Ordering::Acquire), 0);
+    source.complete();
+    assert_eq!(first.completes.load(Ordering::Acquire), 1);
+
+    // Attaching after complete notifies on_complete immediately with no error or add_upstream.
+    let r2 = rig([2, 2, 2], 8);
+    let source2 = r2.mover.moves();
+    source2.complete();
+    assert!(source2.is_complete());
+    let late = Arc::new(RecordingReceiver::default());
+    source2.clone().add_downstream(late.clone());
+    assert_eq!(late.completes.load(Ordering::Acquire), 1);
+    assert_eq!(late.upstreams.load(Ordering::Acquire), 0);
+    assert!(late.errors.lock().unwrap().is_empty());
 }

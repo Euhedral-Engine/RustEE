@@ -71,8 +71,8 @@ pub use planner::{
     OwnerSpec, Planner, Priority, Scope, Shortfall, Snapshot,
 };
 pub use tiers::{
-    Copier, CopyError, HostCopier, MarkerRetired, MoveDone, MoveError, MoveHandler, Mover, Moves,
-    PitchedCopy, ResidentId, TierPool,
+    Copier, CopyError, HostCopier, MarkerRetired, MoveDone, MoveError, MoveHandler, Mover,
+    MoverOptions, MoverOptionsError, Moves, PitchedCopy, ResidentId, TierPool,
 };
 
 /// Compiles and runs the examples in the crate README as doctests.
