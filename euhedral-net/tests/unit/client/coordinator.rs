@@ -489,3 +489,551 @@ fn client_coordinator_pull_retains_peeked_and_request_drains_ordered_and_unorder
     assert!(coord.is_complete());
     assert!(receiver.is_completed());
 }
+
+struct ErrorCountingHandler {
+    stopped_errors: Arc<AtomicUsize>,
+    other_errors: Arc<AtomicUsize>,
+}
+
+impl ClientResponseHandler for ErrorCountingHandler {
+    fn on_head(
+        &mut self,
+        _head: ResponseHead,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_pieces(
+        &mut self,
+        _pieces: PieceChain,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_complete(
+        &mut self,
+        _trailers: Option<HeaderList>,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_error(&mut self, error: NetError) {
+        if matches!(error, NetError::ClientStopped) {
+            self.stopped_errors.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.other_errors.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn make_pending_call(
+    call_id: u64,
+    addr: SocketAddr,
+    stopped_errors: Arc<AtomicUsize>,
+    other_errors: Arc<AtomicUsize>,
+) -> CallState {
+    use crate::message::{Authority, Method};
+    use std::time::Instant;
+
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel = CancelHandle::with_control(
+        StreamToken::new(0, call_id as u32),
+        Arc::clone(&kill),
+        None,
+        None,
+        None,
+    );
+    let request = RequestHead::new(Method::Get, Piece::from_static(b"/test"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    CallState {
+        call_id,
+        method: CommunicationMethod::SingleResponse,
+        request,
+        body: PieceChain::empty(),
+        options: CallOptions::default().with_explicit_addr(addr),
+        cancel_handle: cancel.clone(),
+        outbound_rx: None,
+        byte_budget: None,
+        delivery: direct_delivery(
+            ErrorCountingHandler {
+                stopped_errors,
+                other_errors,
+            },
+            call_id ^ 0x55AA,
+            kill,
+            cancel,
+        ),
+        started_at: Instant::now(),
+        deadline_at: None,
+        attempt: 1,
+        redirect_hops: 0,
+        interim_seen: 0,
+        body_replayable: true,
+        bytes_committed_to_wire: false,
+        head_delivered: false,
+        #[cfg(any(feature = "http2", feature = "http3"))]
+        deferred_recv_credit_bytes: 0,
+    }
+}
+
+#[test]
+fn buffered_source_delivery_abort_on_stop_completes_undrained_source() {
+    let source = ClientResponseSource::new(StreamToken::new(0, 12), NonZeroUsize::new(1).unwrap());
+    let mut delivery = raw_source_delivery(0x5678, Arc::clone(&source));
+    let unused_ready = ReadyQueue::new();
+
+    delivery.deliver(
+        ClientResponseEvent::Head {
+            head: ResponseHead::new(200),
+            range_outcome: RangeOutcome::NotRequested,
+        },
+        &unused_ready,
+    );
+    delivery.deliver(
+        ClientResponseEvent::Pieces(PieceChain::single(Piece::from_static(b"chunk"))),
+        &unused_ready,
+    );
+    delivery.deliver(
+        ClientResponseEvent::Complete { trailers: None },
+        &unused_ready,
+    );
+    assert!(delivery.has_pending());
+    assert!(!source.is_complete());
+
+    // Without downstream ever draining, `abort_on_stop` must complete the source and drop pending.
+    delivery.abort_on_stop();
+    assert!(!delivery.has_pending());
+    assert!(source.is_complete());
+}
+
+#[test]
+fn stop_fails_queued_pool_waiters_without_waking_or_opening_connections() {
+    use crate::client::PoolConfig;
+    use crate::client::pool::TlsProfileId;
+    use crate::message::Authority;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig {
+        pool: PoolConfig {
+            max_connections_per_origin: 1,
+            max_idle_per_origin: 1,
+            max_total_connections: 4,
+            max_total_idle: 4,
+            ..PoolConfig::default()
+        },
+        ..ClientConfig::default()
+    });
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+    let pool_key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http1Only,
+    );
+
+    let stopped_errors = Arc::new(AtomicUsize::new(0));
+    let other_errors = Arc::new(AtomicUsize::new(0));
+    let now = coord.station.now();
+
+    {
+        let mut st = coord.state.enter();
+        // Saturate the origin with one checked-out H1 permit so callers queue as waiters.
+        let outcome = st.pool.acquire_h1(&pool_key, now, |_| false, |_| {});
+        let H1AcquireOutcome::ConnectNew(permit) = outcome else {
+            panic!("expected ConnectNew permit");
+        };
+        let active = st.pool.activate_h1(permit, PoolConnRef::Tcp(1), now);
+        // Release it dirty later via stop cleanup? Keep it checked out on a synthetic pool slot
+        // by closing it dirty after verifying waiter cancellation; here keep active inside pool.
+        let w1 = st.pool.enqueue_waiter(&pool_key, 10).expect("waiter 1");
+        let w2 = st.pool.enqueue_waiter(&pool_key, 11).expect("waiter 2");
+        st.pending_calls.insert(
+            10,
+            PendingCall {
+                call: make_pending_call(
+                    10,
+                    addr,
+                    Arc::clone(&stopped_errors),
+                    Arc::clone(&other_errors),
+                ),
+                phase: PendingPhase::WaitingForPool {
+                    pool_key: pool_key.clone(),
+                    waiter_id: w1,
+                    addrs: vec![addr],
+                },
+            },
+        );
+        st.pending_calls.insert(
+            11,
+            PendingCall {
+                call: make_pending_call(
+                    11,
+                    addr,
+                    Arc::clone(&stopped_errors),
+                    Arc::clone(&other_errors),
+                ),
+                phase: PendingPhase::WaitingForPool {
+                    pool_key: pool_key.clone(),
+                    waiter_id: w2,
+                    addrs: vec![addr],
+                },
+            },
+        );
+        // Free the single slot so a buggy `wake_next_waiter` during `on_stop` WOULD have
+        // immediately popped waiter 2 and tried to open a new connection / fail with another error!
+        let dirty = active.into_dirty_close(DirtyH1Reason::Canceled);
+        let _ = st.pool.close_dirty_h1(dirty);
+    }
+
+    coord.post(CoordEvent::Stop);
+    let exec = DefaultExecutor::new();
+    for _ in 0..4 {
+        coord.request(8);
+        for frame in receiver.pop_all() {
+            exec.run(frame);
+        }
+    }
+
+    assert_eq!(stopped_errors.load(Ordering::Acquire), 2);
+    assert_eq!(other_errors.load(Ordering::Acquire), 0);
+    assert!(coord.state.enter().live_tcp_conns.is_empty());
+    assert!(coord.is_complete());
+    stop_source.complete();
+}
+
+#[test]
+fn on_tcp_conn_exited_evicts_idle_h1_from_pool_and_posts_finish() {
+    use crate::client::pool::TlsProfileId;
+    use crate::message::Authority;
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::default());
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let coord_rx = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(coord_rx.clone());
+
+    let idle_stale = Arc::new(AtomicBool::new(false));
+    let conn = ClientConnSource::<NoRetryPolicy>::new(
+        55,
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Clock::wall(),
+        Arc::downgrade(&coord),
+        Arc::clone(&stop_source),
+        Arc::clone(&idle_stale),
+    );
+    let conn_rx = TestReceiver::new();
+    Arc::clone(&conn).add_downstream(conn_rx.clone());
+
+    let pool_key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http1Only,
+    );
+    let now = coord.station.now();
+
+    {
+        let mut st = coord.state.enter();
+        let H1AcquireOutcome::ConnectNew(permit) =
+            st.pool.acquire_h1(&pool_key, now, |_| false, |_| {})
+        else {
+            panic!("expected ConnectNew");
+        };
+        let active = st.pool.activate_h1(permit, PoolConnRef::Tcp(55), now);
+        let clean = active
+            .into_clean_idle(true, true, true, true)
+            .expect("clean idle");
+        assert!(st.pool.release_h1(clean, now).is_none());
+        assert_eq!(st.pool.total_connections(), 1);
+
+        st.live_tcp_conns.insert(
+            55,
+            LiveTcpConn {
+                source: Arc::clone(&conn),
+                pool_key: pool_key.clone(),
+                idle_stale,
+                connect_permit: None,
+                h1_active: None,
+                #[cfg(feature = "http2")]
+                mux_id: None,
+                #[cfg(feature = "http2")]
+                h2_leases: BTreeMap::new(),
+            },
+        );
+    }
+
+    coord.post(CoordEvent::TcpConnExited { conn_id: 55 });
+    let exec = DefaultExecutor::new();
+    coord.request(4);
+    for frame in coord_rx.pop_all() {
+        exec.run(frame);
+    }
+
+    {
+        let st = coord.state.enter();
+        assert!(!st.live_tcp_conns.contains_key(&55));
+        assert_eq!(
+            st.pool.total_connections(),
+            0,
+            "on_tcp_conn_exited must evict idle H1 entries from ConnectionPool"
+        );
+        assert_eq!(st.pending_finish_acks, 1);
+    }
+
+    // `conn` received `ConnEvent::Finish`, completes itself, and sends `SourceFinishAck` back.
+    conn.request(4);
+    for frame in conn_rx.pop_all() {
+        exec.run(frame);
+    }
+    assert!(conn.is_complete());
+
+    coord.request(4);
+    for frame in coord_rx.pop_all() {
+        exec.run(frame);
+    }
+    assert_eq!(coord.state.enter().pending_finish_acks, 0);
+
+    coord.complete();
+    stop_source.complete();
+}
+
+#[test]
+fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
+    use crate::message::{Authority, Method};
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::default());
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+
+    // Simulate a caller entering intake just before `stop()` closes intake.
+    let guard = coord.try_enter_intake().expect("intake open");
+    coord.close_intake();
+    // A subsequent submitter after close must be refused AND must not leak intake count.
+    assert!(coord.try_enter_intake().is_none());
+    assert_eq!(coord.intake.count(), 1);
+
+    // Stop runs while the in-flight submitter still holds `guard`.
+    coord.post(CoordEvent::Stop);
+    let exec = DefaultExecutor::new();
+    coord.request(4);
+    for frame in receiver.pop_all() {
+        exec.run(frame);
+    }
+    assert!(
+        !coord.is_complete(),
+        "coordinator must not finish while an in-flight submitter holds IntakeGuard"
+    );
+
+    // In-flight submitter posts its `StartCall` and drops `guard` (which posts `IntakeDrained`).
+    let stopped_errors = Arc::new(AtomicUsize::new(0));
+    let other_errors = Arc::new(AtomicUsize::new(0));
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel =
+        CancelHandle::with_control(StreamToken::new(0, 77), Arc::clone(&kill), None, None, None);
+    let delivery = direct_delivery(
+        ErrorCountingHandler {
+            stopped_errors: Arc::clone(&stopped_errors),
+            other_errors: Arc::clone(&other_errors),
+        },
+        0x7777,
+        kill,
+        cancel.clone(),
+    );
+    coord.post(CoordEvent::StartCall(Box::new(NewCallRequest {
+        call_id: 77,
+        method: CommunicationMethod::SingleResponse,
+        request: RequestHead::new(Method::Get, Piece::from_static(b"/late"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").unwrap()),
+        body: PieceChain::empty(),
+        options: CallOptions::default(),
+        cancel_handle: cancel,
+        outbound_rx: None,
+        byte_budget: None,
+        delivery,
+    })));
+    drop(guard);
+    assert_eq!(coord.intake.count(), 0);
+
+    for _ in 0..4 {
+        coord.request(8);
+        for frame in receiver.pop_all() {
+            exec.run(frame);
+        }
+    }
+    assert_eq!(
+        stopped_errors.load(Ordering::Acquire),
+        1,
+        "late StartCall admitted before close must receive NetError::ClientStopped"
+    );
+    assert_eq!(other_errors.load(Ordering::Acquire), 0);
+    assert!(coord.is_complete());
+    stop_source.complete();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
+    use crate::client::pool::TlsProfileId;
+    use crate::message::Authority;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::default());
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+
+    let pool_key = PoolKey::from_authority(
+        Scheme::Https,
+        &Authority::parse_static("localhost").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http3Only,
+    );
+    let other_key = PoolKey::from_authority(
+        Scheme::Https,
+        &Authority::parse_static("other.local").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http3Only,
+    );
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+    let now = coord.station.now();
+
+    {
+        let mut st = coord.state.enter();
+        // Seed one residual pending QUIC connect permit, one live QUIC conn with a lease,
+        // and one residual active QUIC route on IPv4.
+        let MuxAcquireOutcome::ConnectNew(permit1) =
+            st.pool.acquire_mux_stream(&pool_key, now, |_| {})
+        else {
+            panic!("expected permit1");
+        };
+        let mux_id = st.pool.activate_mux(
+            permit1,
+            MuxProtocol::Http3,
+            PoolConnRef::Quic {
+                family: UdpFamily::V4,
+                quic_conn_id: 1,
+            },
+            10,
+            now,
+        );
+        let lease = st
+            .pool
+            .acquire_lease_on_mux(mux_id, now)
+            .expect("lease on mux");
+        let mut leases = BTreeMap::new();
+        leases.insert(201, lease);
+        st.quic_conns.insert(
+            (UdpFamily::V4, 1),
+            LiveQuicConn {
+                pool_key: pool_key.clone(),
+                mux_id: Some(mux_id),
+                leases,
+            },
+        );
+        let MuxAcquireOutcome::ConnectNew(permit2) =
+            st.pool.acquire_mux_stream(&other_key, now, |_| {})
+        else {
+            panic!("expected permit2");
+        };
+        st.quic_pending_permits
+            .insert(202, (UdpFamily::V4, other_key, permit2));
+        st.active_routes.insert(
+            201,
+            ActiveRoute::Quic {
+                family: UdpFamily::V4,
+                addrs: vec![addr],
+            },
+        );
+        st.active_routes.insert(
+            202,
+            ActiveRoute::Quic {
+                family: UdpFamily::V4,
+                addrs: vec![addr],
+            },
+        );
+        assert_eq!(st.pool.total_connections(), 2);
+    }
+
+    coord.post(CoordEvent::QuicEndpointExited {
+        family: UdpFamily::V4,
+    });
+    let exec = DefaultExecutor::new();
+    coord.request(4);
+    for frame in receiver.pop_all() {
+        exec.run(frame);
+    }
+
+    {
+        let st = coord.state.enter();
+        assert!(st.quic_pending_permits.is_empty());
+        assert!(st.quic_conns.is_empty());
+        assert!(st.active_routes.is_empty());
+        assert_eq!(
+            st.pool.total_connections(),
+            0,
+            "QuicEndpointExited must release all residual permits and mux connections for family"
+        );
+    }
+
+    coord.complete();
+    stop_source.complete();
+}

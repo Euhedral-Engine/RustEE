@@ -77,6 +77,12 @@ pub(crate) trait ResponseDelivery: Send {
     fn has_pending(&self) -> bool {
         false
     }
+
+    /// Flushes any remaining buffered frames and completes any underlying response source when
+    /// client shutdown abandons undrained deliveries.
+    fn abort_on_stop(&mut self) {
+        let _ = self.flush_pending();
+    }
 }
 
 struct HandlerState<R: ClientResponseHandler> {
@@ -291,6 +297,14 @@ impl<E: ResponseFrameEncoder> ResponseDelivery for BufferedSourceDelivery<E> {
     #[inline]
     fn has_pending(&self) -> bool {
         !self.pending.is_empty() && !self.source.is_complete()
+    }
+
+    fn abort_on_stop(&mut self) {
+        let _ = self.flush_pending();
+        if !self.pending.is_empty() {
+            self.source.complete();
+            self.pending.clear();
+        }
     }
 }
 

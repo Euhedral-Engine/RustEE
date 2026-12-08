@@ -29,13 +29,14 @@ use crate::frame::OutboundCmd;
 use crate::message::{HeaderList, KnownHeader, Scheme, Version};
 use crate::piece::PieceChain;
 use crate::proto::h3::frame::H3ErrorCode;
-use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit};
+use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3SendError, H3Transmit};
 use crate::station::{Drive, Station};
+use crate::timeouts::Timer;
 
 use super::coordinator::{ClientCoordinator, ClientStopSource, CoordEvent};
 use super::delivery::{
     CallRestartAction, CallState, RedirectStep, ResponseDelivery, ResponseRetryStep,
-    evaluate_redirect_for_call, evaluate_response_retry_for_call, raw_sock,
+    clone_net_error_lossy, evaluate_redirect_for_call, evaluate_response_retry_for_call, raw_sock,
 };
 use super::range::{BodyAccounting, RangeOutcome, validate_range_response};
 use super::retry::{RetryCallStage, RetryPolicy, TransportFailure};
@@ -87,7 +88,7 @@ pub(crate) enum QuicEvent {
         call: Box<CallState>,
     },
     DispatchStream {
-        handle: ConnectionHandle,
+        quic_conn_id: u64,
         call: Box<CallState>,
     },
     CallWake(u64),
@@ -95,8 +96,9 @@ pub(crate) enum QuicEvent {
         call_id: u64,
         deadline: bool,
     },
-    CloseConnection(ConnectionHandle),
+    CloseConnection(u64),
     Stop,
+    Finish,
     UdpRecvDone(UdpRecvDone),
     UdpSendDone {
         send_id: u64,
@@ -246,9 +248,12 @@ struct PendingUdpSend {
 }
 
 enum QuicCallPhase {
-    Connecting(ConnectionHandle),
+    Connecting {
+        handle: ConnectionHandle,
+    },
     Active {
         handle: ConnectionHandle,
+        quic_conn_id: u64,
         stream_id: u64,
         accounting: BodyAccounting,
         pending_trailers: Option<HeaderList>,
@@ -273,14 +278,19 @@ struct QuicState<P: RetryPolicy> {
     in_flight_rx: Option<OpId>,
     pending_sends: BTreeMap<u64, PendingUdpSend>,
     next_send_id: u64,
-    quic_timer: Option<(Instant, u64)>,
+    quic_timer: Option<(Instant, Timer)>,
+    next_quic_conn_id: u64,
+    handle_to_id: BTreeMap<usize, u64>,
+    id_to_handle: BTreeMap<u64, ConnectionHandle>,
     pending_connects: BTreeMap<usize, u64>,
     live_handles: BTreeSet<usize>,
     draining_handles: BTreeSet<usize>,
     streams: BTreeMap<(usize, u64), u64>,
     calls: BTreeMap<u64, ActiveQuicCall>,
     closing: bool,
-    exited: bool,
+    stopped: bool,
+    exit_notified: bool,
+    finished: bool,
     events_scratch: Vec<H3EndpointEvent>,
     transmits_scratch: Vec<H3Transmit>,
 }
@@ -366,13 +376,18 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     pending_sends: BTreeMap::new(),
                     next_send_id: 1,
                     quic_timer: None,
+                    next_quic_conn_id: 1,
+                    handle_to_id: BTreeMap::new(),
+                    id_to_handle: BTreeMap::new(),
                     pending_connects: BTreeMap::new(),
                     live_handles: BTreeSet::new(),
                     draining_handles: BTreeSet::new(),
                     streams: BTreeMap::new(),
                     calls: BTreeMap::new(),
                     closing: false,
-                    exited: false,
+                    stopped: false,
+                    exit_notified: false,
+                    finished: false,
                     events_scratch: Vec::with_capacity(16),
                     transmits_scratch: Vec::with_capacity(16),
                 }),
@@ -430,15 +445,18 @@ impl<P: RetryPolicy> Drive for ClientQuicSource<P> {
                 sni_host,
                 call,
             } => self.on_connect_and_start(&mut state, remote, sni_host, *call),
-            QuicEvent::DispatchStream { handle, call } => {
-                self.on_dispatch_stream(&mut state, handle, *call);
+            QuicEvent::DispatchStream { quic_conn_id, call } => {
+                self.on_dispatch_stream(&mut state, quic_conn_id, *call);
             }
             QuicEvent::CallWake(call_id) => self.on_call_wake(&mut state, call_id),
             QuicEvent::CancelCall { call_id, deadline } => {
                 self.on_cancel_call(&mut state, call_id, deadline);
             }
-            QuicEvent::CloseConnection(handle) => self.on_close_connection(&mut state, handle),
+            QuicEvent::CloseConnection(quic_conn_id) => {
+                self.on_close_connection(&mut state, quic_conn_id);
+            }
             QuicEvent::Stop => self.on_stop(&mut state),
+            QuicEvent::Finish => self.on_finish(&mut state),
             QuicEvent::UdpRecvDone(done) => self.on_udp_recv_done(&mut state, done),
             QuicEvent::UdpSendDone { send_id, done } => {
                 self.on_udp_send_done(&mut state, send_id, done);
@@ -498,12 +516,23 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
     ) {
         let call_id = call.call_id;
         if state.closing {
+            let (failure, net_err) = if state.stopped {
+                (None, NetError::ClientStopped)
+            } else {
+                (
+                    Some(TransportFailure::Connect),
+                    NetError::Connect(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "QUIC endpoint closed",
+                    )),
+                )
+            };
             state.post_coord(CoordEvent::QuicConnectFailed {
                 family: state.family,
                 call_id,
                 call: Some(Box::new(call)),
-                failure: None,
-                net_err: NetError::ClientStopped,
+                failure,
+                net_err,
             });
             return;
         }
@@ -574,13 +603,17 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             }
         };
 
+        let quic_conn_id = state.next_quic_conn_id;
+        state.next_quic_conn_id = state.next_quic_conn_id.wrapping_add(1);
+        state.handle_to_id.insert(handle.0, quic_conn_id);
+        state.id_to_handle.insert(quic_conn_id, handle);
         state.counters.inc_connections_opened();
         state.pending_connects.insert(handle.0, call_id);
         state.calls.insert(
             call_id,
             ActiveQuicCall {
                 call,
-                phase: QuicCallPhase::Connecting(handle),
+                phase: QuicCallPhase::Connecting { handle },
             },
         );
         self.flush_h3_transmits(state, &mut transmits);
@@ -591,17 +624,28 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
     fn on_dispatch_stream(
         self: &Arc<Self>,
         state: &mut QuicState<P>,
-        handle: ConnectionHandle,
+        quic_conn_id: u64,
         call: CallState,
     ) {
+        let Some(&handle) = state.id_to_handle.get(&quic_conn_id) else {
+            state.post_coord(CoordEvent::QuicPreWireBounce {
+                family: state.family,
+                quic_conn_id,
+                call: Box::new(call),
+                retire: true,
+            });
+            return;
+        };
         if state.closing
+            || state.exit_notified
             || !state.live_handles.contains(&handle.0)
             || state.draining_handles.contains(&handle.0)
         {
             state.post_coord(CoordEvent::QuicPreWireBounce {
                 family: state.family,
-                handle,
+                quic_conn_id,
                 call: Box::new(call),
+                retire: true,
             });
             return;
         }
@@ -614,27 +658,73 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             );
             state.post_coord(CoordEvent::QuicCallDone {
                 family: state.family,
-                handle,
+                quic_conn_id,
                 call_id,
                 draining_delivery: draining,
             });
             return;
         }
-        if let Err(returned_call) = self.open_h3_stream_local(state, handle, call) {
-            state.post_coord(CoordEvent::QuicCallRestart {
-                family: state.family,
-                handle,
-                call: returned_call,
-                action: CallRestartAction::TransportFailure {
-                    stage: RetryCallStage::SendHead,
-                    guaranteed_unprocessed: true,
-                    failure: TransportFailure::Protocol(ProtocolError::ProtocolViolation),
-                    net_err: NetError::Protocol {
-                        stage: CallStage::SendHead,
-                        error: ProtocolError::ProtocolViolation,
+        if let Err((returned_call, err)) =
+            self.open_h3_stream_local(state, handle, quic_conn_id, call)
+        {
+            self.handle_h3_open_error(state, handle, quic_conn_id, returned_call, err);
+        }
+    }
+
+    fn handle_h3_open_error(
+        &self,
+        state: &mut QuicState<P>,
+        handle: ConnectionHandle,
+        quic_conn_id: u64,
+        returned_call: Box<CallState>,
+        err: H3SendError,
+    ) {
+        match err {
+            H3SendError::ConnectionClosed => {
+                state.draining_handles.insert(handle.0);
+                state.post_coord(CoordEvent::QuicPreWireBounce {
+                    family: state.family,
+                    quic_conn_id,
+                    call: returned_call,
+                    retire: true,
+                });
+            }
+            H3SendError::StreamsExhausted => {
+                let active_streams =
+                    state.streams.keys().filter(|(h, _)| *h == handle.0).count() as u32;
+                let retire = active_streams == 0;
+                if retire {
+                    state.draining_handles.insert(handle.0);
+                } else {
+                    state.post_coord(CoordEvent::QuicPeerMaxStreams {
+                        family: state.family,
+                        quic_conn_id,
+                        peer_max: active_streams,
+                    });
+                }
+                state.post_coord(CoordEvent::QuicPreWireBounce {
+                    family: state.family,
+                    quic_conn_id,
+                    call: returned_call,
+                    retire,
+                });
+            }
+            _ => {
+                state.post_coord(CoordEvent::QuicCallRestart {
+                    family: state.family,
+                    quic_conn_id,
+                    call: returned_call,
+                    action: CallRestartAction::TransportFailure {
+                        stage: RetryCallStage::SendHead,
+                        guaranteed_unprocessed: true,
+                        failure: TransportFailure::Protocol(ProtocolError::ProtocolViolation),
+                        net_err: NetError::Protocol {
+                            stage: CallStage::SendHead,
+                            error: ProtocolError::ProtocolViolation,
+                        },
                     },
-                },
-            });
+                });
+            }
         }
     }
 
@@ -642,8 +732,9 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         self: &Arc<Self>,
         state: &mut QuicState<P>,
         handle: ConnectionHandle,
+        quic_conn_id: u64,
         mut call: CallState,
-    ) -> Result<(), Box<CallState>> {
+    ) -> Result<(), (Box<CallState>, H3SendError)> {
         let call_id = call.call_id;
         let is_streaming = call.method.is_client_streaming();
         let mut request = call.request.clone();
@@ -673,7 +764,17 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                             &mut tx,
                         ) {
                             Ok(()) => Ok(sid),
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                let _ = state.core.reset_stream(
+                                    handle,
+                                    now,
+                                    sid,
+                                    H3ErrorCode::RequestCanceled,
+                                    &mut ev,
+                                    &mut tx,
+                                );
+                                Err(e)
+                            }
                         }
                     } else {
                         Ok(sid)
@@ -686,7 +787,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
 
         let stream_id = match open_res {
             Ok(sid) => sid,
-            Err(_) => return Err(Box::new(call)),
+            Err(err) => return Err((Box::new(call), err)),
         };
 
         call.bytes_committed_to_wire = true;
@@ -697,6 +798,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                 call,
                 phase: QuicCallPhase::Active {
                     handle,
+                    quic_conn_id,
                     stream_id,
                     accounting: BodyAccounting::unbounded(),
                     pending_trailers: None,
@@ -763,7 +865,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         };
         let err = if deadline {
             let stage = match active.phase {
-                QuicCallPhase::Connecting(_) => CallStage::Connect,
+                QuicCallPhase::Connecting { .. } => CallStage::Connect,
                 QuicCallPhase::Active { .. } => {
                     if active.call.head_delivered {
                         CallStage::ReceiveBody
@@ -787,7 +889,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         let now = self.station.now();
 
         match active.phase {
-            QuicCallPhase::Connecting(handle) => {
+            QuicCallPhase::Connecting { handle, .. } => {
                 state.pending_connects.remove(&handle.0);
                 let mut ev = Vec::new();
                 let mut tx = Vec::new();
@@ -824,7 +926,10 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                 }
             }
             QuicCallPhase::Active {
-                handle, stream_id, ..
+                handle,
+                quic_conn_id,
+                stream_id,
+                ..
             } => {
                 state.streams.remove(&(handle.0, stream_id));
                 let mut ev = Vec::new();
@@ -849,7 +954,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     self.deliver_terminal(active.call.delivery, ClientResponseEvent::Error(err));
                 state.post_coord(CoordEvent::QuicCallDone {
                     family: state.family,
-                    handle,
+                    quic_conn_id,
                     call_id,
                     draining_delivery: draining,
                 });
@@ -904,7 +1009,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                         }
                         (handle, stream_id)
                     }
-                    QuicCallPhase::Connecting(_) => break,
+                    QuicCallPhase::Connecting { .. } => break,
                 },
                 None => break,
             };
@@ -973,7 +1078,10 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         }
     }
 
-    fn on_close_connection(self: &Arc<Self>, state: &mut QuicState<P>, handle: ConnectionHandle) {
+    fn on_close_connection(self: &Arc<Self>, state: &mut QuicState<P>, quic_conn_id: u64) {
+        let Some(&handle) = state.id_to_handle.get(&quic_conn_id) else {
+            return;
+        };
         state.live_handles.remove(&handle.0);
         state.draining_handles.remove(&handle.0);
         let now = self.station.now();
@@ -1034,7 +1142,13 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             }
             Err(mut refused) => {
                 refused.then.disarm();
-                state.closing = true;
+                self.abort_endpoint(
+                    state,
+                    NetError::Io {
+                        stage: CallStage::ReceiveHead,
+                        error: refused.error,
+                    },
+                );
             }
         }
     }
@@ -1138,7 +1252,10 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
     }
 
     fn on_quic_timeout(self: &Arc<Self>, state: &mut QuicState<P>, generation: u64) {
-        if state.quic_timer.is_none_or(|(_, live)| live != generation) {
+        if state
+            .quic_timer
+            .is_none_or(|(_, live)| live.generation != generation)
+        {
             return;
         }
         state.quic_timer = None;
@@ -1242,20 +1359,24 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         }
     }
 
+    fn cancel_quic_timer(&self, state: &mut QuicState<P>) {
+        if let Some((_, timer)) = state.quic_timer.take() {
+            self.station.cancel(timer);
+        }
+    }
+
     fn sync_h3_timer(&self, state: &mut QuicState<P>) {
         if state.closing {
-            state.quic_timer = None;
+            self.cancel_quic_timer(state);
             return;
         }
         match (state.core.next_timeout(), state.quic_timer) {
-            (None, _) => state.quic_timer = None,
+            (None, _) => self.cancel_quic_timer(state),
             (Some(deadline), Some((armed, _))) if deadline >= armed => {}
             (Some(deadline), _) => {
-                let generation = self
-                    .station
-                    .arm(deadline, QuicEvent::TimeoutFired)
-                    .generation;
-                state.quic_timer = Some((deadline, generation));
+                self.cancel_quic_timer(state);
+                let timer = self.station.arm(deadline, QuicEvent::TimeoutFired);
+                state.quic_timer = Some((deadline, timer));
             }
         }
     }
@@ -1274,39 +1395,33 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     let Some(active) = state.calls.remove(&call_id) else {
                         continue;
                     };
+                    let Some(&quic_conn_id) = state.handle_to_id.get(&handle.0) else {
+                        continue;
+                    };
                     state.live_handles.insert(handle.0);
-                    match self.open_h3_stream_local(state, handle, active.call) {
+                    match self.open_h3_stream_local(state, handle, quic_conn_id, active.call) {
                         Ok(()) => {
                             state.post_coord(CoordEvent::QuicConnActivated {
                                 family: state.family,
-                                handle,
+                                quic_conn_id,
                                 call_id,
                                 stream_opened: true,
                             });
                         }
-                        Err(returned_call) => {
+                        Err((returned_call, err)) => {
                             state.post_coord(CoordEvent::QuicConnActivated {
                                 family: state.family,
-                                handle,
+                                quic_conn_id,
                                 call_id,
                                 stream_opened: false,
                             });
-                            state.post_coord(CoordEvent::QuicCallRestart {
-                                family: state.family,
+                            self.handle_h3_open_error(
+                                state,
                                 handle,
-                                call: returned_call,
-                                action: CallRestartAction::TransportFailure {
-                                    stage: RetryCallStage::SendHead,
-                                    guaranteed_unprocessed: true,
-                                    failure: TransportFailure::Protocol(
-                                        ProtocolError::ProtocolViolation,
-                                    ),
-                                    net_err: NetError::Protocol {
-                                        stage: CallStage::SendHead,
-                                        error: ProtocolError::ProtocolViolation,
-                                    },
-                                },
-                            });
+                                quic_conn_id,
+                                returned_call,
+                                err,
+                            );
                         }
                     }
                 }
@@ -1526,7 +1641,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                         QuicCallPhase::Active { accounting, .. } => {
                             accounting.record_bytes(data_len as u64)
                         }
-                        QuicCallPhase::Connecting(_) => return,
+                        QuicCallPhase::Connecting { .. } => return,
                     },
                     None => return,
                 };
@@ -1597,6 +1712,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     return;
                 };
                 let QuicCallPhase::Active {
+                    quic_conn_id,
                     accounting,
                     pending_trailers,
                     ..
@@ -1621,7 +1737,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                 };
                 state.post_coord(CoordEvent::QuicCallDone {
                     family: state.family,
-                    handle,
+                    quic_conn_id,
                     call_id,
                     draining_delivery: draining,
                 });
@@ -1638,6 +1754,9 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                 let Some(active) = state.calls.remove(&call_id) else {
                     return;
                 };
+                let QuicCallPhase::Active { quic_conn_id, .. } = active.phase else {
+                    return;
+                };
                 if active.call.head_delivered {
                     state.counters.inc_calls_failed();
                     let draining = self.deliver_terminal(
@@ -1649,14 +1768,14 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     );
                     state.post_coord(CoordEvent::QuicCallDone {
                         family: state.family,
-                        handle,
+                        quic_conn_id,
                         call_id,
                         draining_delivery: draining,
                     });
                 } else {
                     state.post_coord(CoordEvent::QuicCallRestart {
                         family: state.family,
-                        handle,
+                        quic_conn_id,
                         call: Box::new(active.call),
                         action: CallRestartAction::TransportFailure {
                             stage: RetryCallStage::ReceiveHead,
@@ -1672,10 +1791,12 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             }
             H3Event::GoAway { id } => {
                 state.draining_handles.insert(handle.0);
-                state.post_coord(CoordEvent::QuicConnRetire {
-                    family: state.family,
-                    handle,
-                });
+                if let Some(&quic_conn_id) = state.handle_to_id.get(&handle.0) {
+                    state.post_coord(CoordEvent::QuicConnRetire {
+                        family: state.family,
+                        quic_conn_id,
+                    });
+                }
                 let unprocessed: Vec<(u64, u64)> = state
                     .streams
                     .iter()
@@ -1684,10 +1805,12 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     .collect();
                 for (sid, cid) in unprocessed {
                     state.streams.remove(&(handle.0, sid));
-                    if let Some(active) = state.calls.remove(&cid) {
+                    if let Some(active) = state.calls.remove(&cid)
+                        && let QuicCallPhase::Active { quic_conn_id, .. } = active.phase
+                    {
                         state.post_coord(CoordEvent::QuicCallRestart {
                             family: state.family,
-                            handle,
+                            quic_conn_id,
                             call: Box::new(active.call),
                             action: CallRestartAction::TransportFailure {
                                 stage: RetryCallStage::SendHead,
@@ -1721,6 +1844,9 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         let Some(active) = state.calls.remove(&call_id) else {
             return;
         };
+        let QuicCallPhase::Active { quic_conn_id, .. } = active.phase else {
+            return;
+        };
         if send_reset {
             let now = self.station.now();
             let mut ev = Vec::new();
@@ -1739,7 +1865,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         }
         state.post_coord(CoordEvent::QuicCallRestart {
             family: state.family,
-            handle,
+            quic_conn_id,
             call: Box::new(active.call),
             action,
         });
@@ -1756,6 +1882,9 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
     ) {
         state.streams.remove(&(handle.0, stream_id));
         let Some(active) = state.calls.remove(&call_id) else {
+            return;
+        };
+        let QuicCallPhase::Active { quic_conn_id, .. } = active.phase else {
             return;
         };
         let now = self.station.now();
@@ -1775,7 +1904,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         let draining = self.deliver_terminal(active.call.delivery, ClientResponseEvent::Error(err));
         state.post_coord(CoordEvent::QuicCallDone {
             family: state.family,
-            handle,
+            quic_conn_id,
             call_id,
             draining_delivery: draining,
         });
@@ -1784,6 +1913,10 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
     fn abort_h3_connection(self: &Arc<Self>, state: &mut QuicState<P>, handle: ConnectionHandle) {
         state.live_handles.remove(&handle.0);
         state.draining_handles.remove(&handle.0);
+        let quic_conn_id = state.handle_to_id.remove(&handle.0);
+        if let Some(id) = quic_conn_id {
+            state.id_to_handle.remove(&id);
+        }
 
         if let Some(cid) = state.pending_connects.remove(&handle.0)
             && let Some(active) = state.calls.remove(&cid)
@@ -1797,10 +1930,12 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             });
         }
 
-        state.post_coord(CoordEvent::QuicConnRetire {
-            family: state.family,
-            handle,
-        });
+        if let Some(id) = quic_conn_id {
+            state.post_coord(CoordEvent::QuicConnRetire {
+                family: state.family,
+                quic_conn_id: id,
+            });
+        }
 
         let keys: Vec<(usize, u64)> = state
             .streams
@@ -1811,6 +1946,10 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         for k in keys {
             if let Some(cid) = state.streams.remove(&k)
                 && let Some(active) = state.calls.remove(&cid)
+                && let QuicCallPhase::Active {
+                    quic_conn_id: call_conn_id,
+                    ..
+                } = active.phase
             {
                 if active.call.head_delivered {
                     state.counters.inc_calls_failed();
@@ -1820,14 +1959,14 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     );
                     state.post_coord(CoordEvent::QuicCallDone {
                         family: state.family,
-                        handle,
+                        quic_conn_id: call_conn_id,
                         call_id: cid,
                         draining_delivery: draining,
                     });
                 } else {
                     state.post_coord(CoordEvent::QuicCallRestart {
                         family: state.family,
-                        handle,
+                        quic_conn_id: call_conn_id,
                         call: Box::new(active.call),
                         action: CallRestartAction::TransportFailure {
                             stage: RetryCallStage::ReceiveHead,
@@ -1841,35 +1980,56 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         }
     }
 
-    fn on_stop(self: &Arc<Self>, state: &mut QuicState<P>) {
+    fn abort_endpoint(&self, state: &mut QuicState<P>, err: NetError) {
         if state.closing {
             return;
         }
         state.closing = true;
-        state.quic_timer = None;
+        self.cancel_quic_timer(state);
 
         let calls: Vec<ActiveQuicCall> = take(&mut state.calls).into_values().collect();
+        let retired_ids: Vec<u64> = take(&mut state.id_to_handle).into_keys().collect();
+        state.handle_to_id.clear();
         state.pending_connects.clear();
         state.streams.clear();
         state.live_handles.clear();
         state.draining_handles.clear();
 
-        for active in calls {
+        for quic_conn_id in retired_ids {
+            state.post_coord(CoordEvent::QuicConnRetire {
+                family: state.family,
+                quic_conn_id,
+            });
+        }
+
+        let mut primary_err = Some(err);
+        let mut iter = calls.into_iter().peekable();
+        while let Some(active) = iter.next() {
             active.call.cancel_handle.cancel();
             state.counters.inc_calls_failed();
             let call_id = active.call.call_id;
-            let draining = self.deliver_terminal(
-                active.call.delivery,
-                ClientResponseEvent::Error(NetError::ClientStopped),
-            );
+            let stage = match active.phase {
+                QuicCallPhase::Connecting { .. } => CallStage::Connect,
+                QuicCallPhase::Active { .. } => CallStage::ReceiveHead,
+            };
+            let call_err = if iter.peek().is_none() {
+                primary_err.take().unwrap_or(NetError::ClientStopped)
+            } else if let Some(ref e) = primary_err {
+                clone_net_error_lossy(e, stage)
+            } else {
+                NetError::ClientStopped
+            };
+            let coord_err = clone_net_error_lossy(&call_err, stage);
+            let draining =
+                self.deliver_terminal(active.call.delivery, ClientResponseEvent::Error(call_err));
             match active.phase {
-                QuicCallPhase::Connecting(_) => {
+                QuicCallPhase::Connecting { .. } => {
                     state.post_coord(CoordEvent::QuicConnectFailed {
                         family: state.family,
                         call_id,
                         call: None,
                         failure: None,
-                        net_err: NetError::ClientStopped,
+                        net_err: coord_err,
                     });
                     if let Some(d) = draining {
                         state.post_coord(CoordEvent::AttachDrainingDelivery {
@@ -1878,10 +2038,10 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                         });
                     }
                 }
-                QuicCallPhase::Active { handle, .. } => {
+                QuicCallPhase::Active { quic_conn_id, .. } => {
                     state.post_coord(CoordEvent::QuicCallDone {
                         family: state.family,
-                        handle,
+                        quic_conn_id,
                         call_id,
                         draining_delivery: draining,
                     });
@@ -1899,23 +2059,48 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         }
     }
 
+    fn on_stop(self: &Arc<Self>, state: &mut QuicState<P>) {
+        state.stopped = true;
+        self.abort_endpoint(state, NetError::ClientStopped);
+    }
+
     fn maybe_finish(&self, state: &mut QuicState<P>) {
-        if state.exited || !state.closing {
+        if state.finished || state.exit_notified || !state.closing {
             return;
         }
         if state.in_flight_rx.is_some() || !state.pending_sends.is_empty() {
             return;
         }
-        state.exited = true;
+        self.cancel_quic_timer(state);
+        state.exit_notified = true;
         if let Some(sock) = state.udp_sock.take() {
             if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_sock(&sock));
             }
             drop(sock);
         }
-        state.post_coord(CoordEvent::QuicEndpointExited {
-            family: state.family,
-        });
+        if let Some(coord) = state.coordinator.upgrade() {
+            // Keep the endpoint attached until the coordinator removes it and replies with
+            // `QuicEvent::Finish`, so any late dispatch bounces cleanly instead of hanging.
+            coord.post(CoordEvent::QuicEndpointExited {
+                family: state.family,
+            });
+        } else {
+            state.finished = true;
+            self.station.finish();
+            if self.station.is_complete() {
+                self.notify_stop_done();
+            }
+        }
+    }
+
+    fn on_finish(&self, state: &mut QuicState<P>) {
+        if state.finished {
+            return;
+        }
+        self.cancel_quic_timer(state);
+        state.finished = true;
+        state.post_coord(CoordEvent::SourceFinishAck);
         self.station.finish();
         if self.station.is_complete() {
             self.notify_stop_done();

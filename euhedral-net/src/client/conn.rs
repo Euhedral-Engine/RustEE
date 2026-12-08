@@ -34,12 +34,12 @@ use crate::proto::h1::{H1ClientConn, H1ParseError, H1ResponseEvent, ResponseBody
 #[cfg(feature = "http2")]
 use crate::proto::h2::frame::H2ErrorCode;
 #[cfg(feature = "http2")]
-use crate::proto::h2::{H2Conn, H2Event, H2Role};
+use crate::proto::h2::{H2Conn, H2Event, H2Role, H2SendError};
 use crate::station::{Drive, Station};
+use crate::timeouts::Timer;
 #[cfg(feature = "tls")]
 use crate::tls::{
     AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsError, TlsPhase,
-    UNEXPECTED_MESSAGE_ALERT,
 };
 
 use super::coordinator::{ClientCoordinator, ClientStopSource, CoordEvent};
@@ -86,6 +86,10 @@ pub(crate) enum ConnEvent {
     Close,
     /// Immediately abort all calls and socket ops (client shutdown).
     Stop,
+    /// Coordinator confirmed removal from `live_tcp_conns`; finish the station now.
+    Finish,
+    /// Connection-level `read_timeout` timer fired for the given generation.
+    ReadTimeoutFired(u64),
     /// AsyncIo completions delivered by zero-closure `IoFrame`s.
     TcpConnected(io::Result<()>),
     TcpRecvDone(IoDone),
@@ -148,13 +152,16 @@ struct ConnState<P: RetryPolicy> {
     in_flight_rx: Option<OpId>,
     in_flight_tx: Option<OpId>,
     in_flight_ops: usize,
+    read_timer: Option<Timer>,
+    read_timer_gen: u64,
     tx_plain: PieceChain,
     tx_wire: PieceChain,
     rx_leftover: VecDeque<Piece>,
     idle_stale: bool,
     closing: bool,
     abort_now: bool,
-    exited: bool,
+    exit_notified: bool,
+    finished: bool,
 }
 
 impl<P: RetryPolicy> ConnState<P> {
@@ -234,13 +241,16 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                     in_flight_rx: None,
                     in_flight_tx: None,
                     in_flight_ops: 0,
+                    read_timer: None,
+                    read_timer_gen: 0,
                     tx_plain: PieceChain::empty(),
                     tx_wire: PieceChain::empty(),
                     rx_leftover: VecDeque::new(),
                     idle_stale: false,
                     closing: false,
                     abort_now: false,
-                    exited: false,
+                    exit_notified: false,
+                    finished: false,
                 }),
                 station: Station::new(me.clone(), clock),
             }
@@ -324,6 +334,8 @@ impl<P: RetryPolicy> Drive for ClientConnSource<P> {
             }
             ConnEvent::Close => self.close_conn_graceful(&mut state),
             ConnEvent::Stop => self.on_stop(&mut state),
+            ConnEvent::Finish => self.on_finish(&mut state),
+            ConnEvent::ReadTimeoutFired(generation) => self.on_read_timeout(&mut state, generation),
             ConnEvent::TcpConnected(result) => self.on_tcp_connected(&mut state, result),
             ConnEvent::TcpRecvDone(done) => self.on_tcp_recv_done(&mut state, done),
             ConnEvent::TcpSendDone(done) => self.on_tcp_send_done(&mut state, *done),
@@ -500,7 +512,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         state.in_flight_connect = None;
 
         if state.abort_now || state.closing {
-            self.cleanup_failed_connecting(state, None, None);
+            self.cleanup_failed_connecting(state, None, NetError::ClientStopped);
             return;
         }
 
@@ -569,7 +581,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             }
         };
         if canceled {
-            self.cleanup_failed_connecting(state, None, Some(NetError::Canceled));
+            self.cleanup_failed_connecting(state, None, NetError::Canceled);
             return;
         }
 
@@ -582,7 +594,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                     self.cleanup_failed_connecting(
                         state,
                         None,
-                        Some(NetError::TlsUnavailable("missing ClientConfig::tls")),
+                        NetError::TlsUnavailable("missing ClientConfig::tls"),
                     );
                     return;
                 };
@@ -598,7 +610,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                         self.cleanup_failed_connecting(
                             state,
                             None,
-                            Some(NetError::InvalidRequest("invalid TLS server name".into())),
+                            NetError::InvalidRequest("invalid TLS server name".into()),
                         );
                         return;
                     }
@@ -606,7 +618,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 let driver = match tls_cfg.new_driver::<KtlsSock>(server_name) {
                     Ok(d) => d,
                     Err(err) => {
-                        self.cleanup_failed_connecting(state, None, Some(NetError::Tls(err)));
+                        self.cleanup_failed_connecting(state, None, NetError::Tls(err));
                         return;
                     }
                 };
@@ -630,7 +642,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 self.cleanup_failed_connecting(
                     state,
                     None,
-                    Some(NetError::TlsUnavailable("tls feature disabled")),
+                    NetError::TlsUnavailable("tls feature disabled"),
                 );
                 return;
             }
@@ -667,26 +679,14 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                         stream_opened: true,
                     });
                 }
-                Err(returned_call) => {
+                Err((returned_call, err)) => {
                     state.post_coord(CoordEvent::TcpConnActivated {
                         conn_id: state.conn_id,
                         is_h2: true,
                         call_id,
                         stream_opened: false,
                     });
-                    state.post_coord(CoordEvent::H2CallRestart {
-                        conn_id: state.conn_id,
-                        call: returned_call,
-                        action: CallRestartAction::TransportFailure {
-                            stage: RetryCallStage::SendHead,
-                            guaranteed_unprocessed: true,
-                            failure: TransportFailure::Protocol(ProtocolError::ProtocolViolation),
-                            net_err: NetError::Protocol {
-                                stage: CallStage::SendHead,
-                                error: ProtocolError::ProtocolViolation,
-                            },
-                        },
-                    });
+                    self.handle_h2_open_error(state, returned_call, err);
                 }
             }
             return;
@@ -715,6 +715,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             || self.idle_stale_flag.load(Ordering::Acquire)
             || state.closing
             || state.abort_now
+            || state.exit_notified
             || state.h1_call.is_some()
         {
             state.mark_idle_stale();
@@ -722,7 +723,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 conn_id: state.conn_id,
                 call: Box::new(call),
             });
-            self.close_conn_graceful(state);
+            if !state.exit_notified {
+                self.close_conn_graceful(state);
+            }
             return;
         }
         if call.cancel_handle.is_canceled() {
@@ -811,6 +814,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         if is_streaming {
             self.drain_call_outbound(state, call_id);
         }
+        self.reset_read_timer(state);
         self.drive_tcp_io(state);
     }
 
@@ -820,11 +824,13 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             || self.idle_stale_flag.load(Ordering::Acquire)
             || state.closing
             || state.abort_now
+            || state.exit_notified
             || !matches!(state.proto, TcpProto::Http2(_))
         {
             state.post_coord(CoordEvent::H2PreWireBounce {
                 conn_id: state.conn_id,
                 call: Box::new(call),
+                retire: true,
             });
             return;
         }
@@ -842,20 +848,60 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             });
             return;
         }
-        if let Err(returned_call) = self.open_h2_stream_local(state, call) {
-            state.post_coord(CoordEvent::H2CallRestart {
-                conn_id: state.conn_id,
-                call: returned_call,
-                action: CallRestartAction::TransportFailure {
-                    stage: RetryCallStage::SendHead,
-                    guaranteed_unprocessed: true,
-                    failure: TransportFailure::Protocol(ProtocolError::ProtocolViolation),
-                    net_err: NetError::Protocol {
-                        stage: CallStage::SendHead,
-                        error: ProtocolError::ProtocolViolation,
+        if let Err((returned_call, err)) = self.open_h2_stream_local(state, call) {
+            self.handle_h2_open_error(state, returned_call, err);
+        }
+    }
+
+    #[cfg(feature = "http2")]
+    fn handle_h2_open_error(
+        &self,
+        state: &mut ConnState<P>,
+        returned_call: Box<CallState>,
+        err: H2SendError,
+    ) {
+        match err {
+            H2SendError::ConnectionClosed | H2SendError::StreamIdExhausted => {
+                state.h2_draining = true;
+                state.mark_idle_stale();
+                state.post_coord(CoordEvent::H2PreWireBounce {
+                    conn_id: state.conn_id,
+                    call: returned_call,
+                    retire: true,
+                });
+            }
+            H2SendError::MaxConcurrentStreamsReached => {
+                let peer_max = match &state.proto {
+                    TcpProto::Http2(h2) => h2
+                        .peer_max_concurrent_streams()
+                        .min(state.h2_streams.len() as u32),
+                    _ => 0,
+                };
+                state.post_coord(CoordEvent::H2PeerMaxStreams {
+                    conn_id: state.conn_id,
+                    peer_max,
+                });
+                state.post_coord(CoordEvent::H2PreWireBounce {
+                    conn_id: state.conn_id,
+                    call: returned_call,
+                    retire: false,
+                });
+            }
+            _ => {
+                state.post_coord(CoordEvent::H2CallRestart {
+                    conn_id: state.conn_id,
+                    call: returned_call,
+                    action: CallRestartAction::TransportFailure {
+                        stage: RetryCallStage::SendHead,
+                        guaranteed_unprocessed: true,
+                        failure: TransportFailure::Protocol(ProtocolError::ProtocolViolation),
+                        net_err: NetError::Protocol {
+                            stage: CallStage::SendHead,
+                            error: ProtocolError::ProtocolViolation,
+                        },
                     },
-                },
-            });
+                });
+            }
         }
     }
 
@@ -864,7 +910,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         self: &Arc<Self>,
         state: &mut ConnState<P>,
         call: CallState,
-    ) -> Result<(), Box<CallState>> {
+    ) -> Result<(), (Box<CallState>, H2SendError)> {
         let call_id = call.call_id;
         let is_streaming = call.method.is_client_streaming();
         let mut request = call.request.clone();
@@ -876,14 +922,17 @@ impl<P: RetryPolicy> ClientConnSource<P> {
 
         let open_res = {
             let TcpProto::Http2(h2) = &mut state.proto else {
-                return Err(Box::new(call));
+                return Err((Box::new(call), H2SendError::ConnectionClosed));
             };
             match h2.open_request(&request, end_head_only) {
                 Ok(stream_id) => {
                     if !is_streaming && !call.body.is_empty() {
                         match h2.send_data(stream_id, call.body.clone(), true) {
                             Ok(()) => Ok(stream_id),
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                let _ = h2.reset_stream(stream_id, H2ErrorCode::Cancel);
+                                Err(e)
+                            }
                         }
                     } else {
                         Ok(stream_id)
@@ -895,7 +944,10 @@ impl<P: RetryPolicy> ClientConnSource<P> {
 
         let stream_id = match open_res {
             Ok(id) => id,
-            Err(_) => return Err(Box::new(call)),
+            Err(err) => {
+                self.flush_h2_to_tx_plain(state);
+                return Err((Box::new(call), err));
+            }
         };
 
         state.h2_call_to_stream.insert(call_id, stream_id);
@@ -939,7 +991,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 .as_ref()
                 .is_some_and(|c| c.call.cancel_handle.is_canceled())
             {
-                self.cleanup_failed_connecting(state, None, Some(NetError::Canceled));
+                self.cleanup_failed_connecting(state, None, NetError::Canceled);
             }
             return;
         }
@@ -1015,7 +1067,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             } else {
                 NetError::Canceled
             };
-            self.cleanup_failed_connecting(state, None, Some(err));
+            self.cleanup_failed_connecting(state, None, err);
             return;
         }
         if let Some(h1_call) = state.h1_call.as_ref()
@@ -1230,11 +1282,90 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             if state.closing {
                 state.abort_now = true;
             }
+            self.cancel_read_timer(state);
             return;
         };
         self.prepare_tcp_tx(state, &io);
         self.try_submit_tcp_tx(state, &io);
         self.try_arm_tcp_rx(state, &io);
+        self.sync_read_timer(state);
+    }
+
+    fn has_active_read_work(state: &ConnState<P>) -> bool {
+        if state.closing || state.abort_now || state.exit_notified || state.connecting.is_some() {
+            return false;
+        }
+        if let Some(h1) = state.h1_call.as_ref() {
+            return !h1.call.delivery.is_backpressured();
+        }
+        #[cfg(feature = "http2")]
+        {
+            !state.h2_streams.is_empty()
+        }
+        #[cfg(not(feature = "http2"))]
+        {
+            false
+        }
+    }
+
+    fn cancel_read_timer(&self, state: &mut ConnState<P>) {
+        if let Some(timer) = state.read_timer.take() {
+            self.station.cancel(timer);
+        }
+    }
+
+    fn reset_read_timer(&self, state: &mut ConnState<P>) {
+        self.cancel_read_timer(state);
+        let Some(timeout) = state.config.read_timeout else {
+            return;
+        };
+        if !Self::has_active_read_work(state) {
+            return;
+        }
+        let Some(deadline) = self.station.now().checked_add(timeout) else {
+            return;
+        };
+        state.read_timer_gen = state.read_timer_gen.wrapping_add(1);
+        let expected_gen = state.read_timer_gen;
+        let timer = self
+            .station
+            .arm(deadline, move |_| ConnEvent::ReadTimeoutFired(expected_gen));
+        state.read_timer = Some(timer);
+    }
+
+    fn sync_read_timer(&self, state: &mut ConnState<P>) {
+        if !Self::has_active_read_work(state) || state.config.read_timeout.is_none() {
+            self.cancel_read_timer(state);
+            return;
+        }
+        if state.read_timer.is_none() {
+            self.reset_read_timer(state);
+        }
+    }
+
+    fn on_read_timeout(self: &Arc<Self>, state: &mut ConnState<P>, expected_gen: u64) {
+        if state.read_timer_gen != expected_gen {
+            return;
+        }
+        state.read_timer = None;
+        if !Self::has_active_read_work(state) {
+            return;
+        }
+        let stage = if let Some(h1) = state.h1_call.as_ref() {
+            if h1.call.head_delivered {
+                CallStage::ReceiveBody
+            } else {
+                CallStage::ReceiveHead
+            }
+        } else {
+            CallStage::ReceiveHead
+        };
+        self.abort_conn_calls(
+            state,
+            stage,
+            TransportFailure::TimedOut,
+            NetError::TimedOut(stage),
+        );
     }
 
     fn prepare_tcp_tx(
@@ -1494,25 +1625,16 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         }
         let read_chunk = state.config.read_chunk;
         let is_connecting = state.connecting.is_some();
-        let has_active_work = is_connecting || state.h1_call.is_some() || {
-            #[cfg(feature = "http2")]
-            {
-                !state.h2_streams.is_empty()
-            }
-            #[cfg(not(feature = "http2"))]
-            {
-                false
-            }
-        };
         let rx_stage = if is_connecting {
             CallStage::TlsHandshake
         } else {
             CallStage::ReceiveHead
         };
+        // Per-request `read_timeout` is enforced by `Station::arm` (`reset_read_timer`) so reused
+        // keep-alive H1/H2 connections enforce the timeout even when the idle-watch `recv` is
+        // already armed.
         let limit = if is_connecting {
             state.config.tls_handshake_timeout
-        } else if has_active_work {
-            state.config.read_timeout
         } else {
             None
         };
@@ -1750,6 +1872,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 };
                 if !is_tls {
                     self.feed_tcp_plaintext(state, Piece::from(bytes));
+                    self.reset_read_timer(state);
                     self.drive_tcp_io(state);
                 } else {
                     #[cfg(feature = "tls")]
@@ -1803,10 +1926,10 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                     self.cleanup_failed_connecting(
                         state,
                         None,
-                        Some(NetError::Protocol {
+                        NetError::Protocol {
                             stage: CallStage::TlsHandshake,
                             error: ProtocolError::ProtocolViolation,
-                        }),
+                        },
                     );
                     return;
                 }
@@ -1814,10 +1937,10 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                     self.cleanup_failed_connecting(
                         state,
                         None,
-                        Some(NetError::Protocol {
+                        NetError::Protocol {
                             stage: CallStage::TlsHandshake,
                             error: ProtocolError::ProtocolViolation,
-                        }),
+                        },
                     );
                     return;
                 }
@@ -1844,9 +1967,14 @@ impl<P: RetryPolicy> ClientConnSource<P> {
 
         if !plain.is_empty() {
             self.feed_tcp_plaintext(state, plain);
+            self.reset_read_timer(state);
         }
         if step.received_close_notify {
-            self.handle_tcp_eof(state, TlsCloseKind::CloseNotify);
+            if state.closing {
+                self.drive_tcp_io(state);
+            } else {
+                self.handle_tcp_eof(state, TlsCloseKind::CloseNotify);
+            }
             return;
         }
         self.drive_tcp_io(state);
@@ -1919,6 +2047,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                             return;
                         }
                         self.feed_tcp_plaintext(state, Piece::from(bytes));
+                        self.reset_read_timer(state);
                     }
                     Ok(KtlsRecordAction::CloseNotify) => {
                         if let TcpTransport::Tls {
@@ -1964,13 +2093,6 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                         return;
                     }
                     Ok(KtlsRecordAction::SendUnexpectedMessageAndClose(_)) => {
-                        if let TcpTransport::Tls {
-                            pending_control_alert,
-                            ..
-                        } = &mut state.transport
-                        {
-                            *pending_control_alert = Some(UNEXPECTED_MESSAGE_ALERT);
-                        }
                         self.abort_conn_calls(
                             state,
                             CallStage::ReceiveBody,
@@ -1983,13 +2105,6 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                         return;
                     }
                     Err(err) => {
-                        if let TcpTransport::Tls {
-                            pending_control_alert,
-                            ..
-                        } = &mut state.transport
-                        {
-                            *pending_control_alert = Some(UNEXPECTED_MESSAGE_ALERT);
-                        }
                         self.abort_conn_calls(
                             state,
                             CallStage::ReceiveBody,
@@ -2353,10 +2468,12 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             }
         };
 
+        let peer_closed_tls = state.transport.close_kind() == TlsCloseKind::CloseNotify;
         let h1_clean = !h1_call.is_read_to_close
             && trailing == TrailingDisposition::Clean
             && !state.closing
             && !state.abort_now
+            && !peer_closed_tls
             && matches!(&state.proto, TcpProto::Http1(h1) if h1.is_clean_idle(unread_bytes == 0))
             && h1_call.request_body_done
             && h1_call.response_keep_alive;
@@ -2372,7 +2489,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 DirtyH1Reason::ReadToClose
             } else if unread_bytes > 0 {
                 DirtyH1Reason::UnreadTrailingBytes
-            } else if !h1_call.response_keep_alive {
+            } else if !h1_call.response_keep_alive || peer_closed_tls {
                 DirtyH1Reason::NotKeepAlive
             } else {
                 DirtyH1Reason::IncompleteRequestBody
@@ -2415,6 +2532,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             && !h1_call.is_read_to_close
             && !state.closing
             && !state.abort_now
+            && state.transport.close_kind() != TlsCloseKind::CloseNotify
             && matches!(&state.proto, TcpProto::Http1(h1) if h1.is_clean_idle(unread_empty))
             && h1_call.request_body_done
             && h1_call.response_keep_alive;
@@ -3005,49 +3123,39 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         self: &Arc<Self>,
         state: &mut ConnState<P>,
         failure: Option<TransportFailure>,
-        immediate_error: Option<NetError>,
+        err: NetError,
     ) {
         if let Some(info) = state.connecting.take() {
             let call = info.call;
-            if let Some(err) = immediate_error {
-                if failure.is_none() {
-                    if matches!(err, NetError::Canceled) {
-                        state.counters.inc_calls_canceled();
-                    } else {
-                        state.counters.inc_calls_failed();
-                    }
-                    let call_id = call.call_id;
-                    let draining =
-                        self.deliver_terminal(call.delivery, ClientResponseEvent::Error(err));
-                    state.post_coord(CoordEvent::TcpConnectFailed {
-                        conn_id: state.conn_id,
-                        call: None,
-                        stage: CallStage::TlsHandshake,
-                        failure: None,
-                        net_err: NetError::Canceled,
-                    });
-                    if let Some(d) = draining {
-                        state.post_coord(CoordEvent::AttachDrainingDelivery {
-                            call_id,
-                            delivery: d,
-                        });
-                    }
+            if failure.is_none() {
+                if matches!(err, NetError::Canceled) {
+                    state.counters.inc_calls_canceled();
                 } else {
-                    state.post_coord(CoordEvent::TcpConnectFailed {
-                        conn_id: state.conn_id,
-                        call: Some(Box::new(call)),
-                        stage: CallStage::TlsHandshake,
-                        failure,
-                        net_err: err,
+                    state.counters.inc_calls_failed();
+                }
+                let call_id = call.call_id;
+                let draining =
+                    self.deliver_terminal(call.delivery, ClientResponseEvent::Error(err));
+                state.post_coord(CoordEvent::TcpConnectFailed {
+                    conn_id: state.conn_id,
+                    call: None,
+                    stage: CallStage::TlsHandshake,
+                    failure: None,
+                    net_err: NetError::Canceled,
+                });
+                if let Some(d) = draining {
+                    state.post_coord(CoordEvent::AttachDrainingDelivery {
+                        call_id,
+                        delivery: d,
                     });
                 }
             } else {
                 state.post_coord(CoordEvent::TcpConnectFailed {
                     conn_id: state.conn_id,
-                    call: None,
-                    stage: CallStage::Connect,
-                    failure: None,
-                    net_err: NetError::ClientStopped,
+                    call: Some(Box::new(call)),
+                    stage: CallStage::TlsHandshake,
+                    failure,
+                    net_err: err,
                 });
             }
         }
@@ -3160,6 +3268,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
     fn close_conn_graceful(self: &Arc<Self>, state: &mut ConnState<P>) {
         state.closing = true;
         state.mark_idle_stale();
+        self.cancel_read_timer(state);
         if let Some(io) = state.io.upgrade() {
             if let Some(op) = state.in_flight_connect {
                 io.cancel(op);
@@ -3175,6 +3284,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         state.closing = true;
         state.abort_now = true;
         state.mark_idle_stale();
+        self.cancel_read_timer(state);
         if let Some(io) = state.io.upgrade() {
             if let Some(op) = state.in_flight_connect {
                 io.cancel(op);
@@ -3249,7 +3359,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
     }
 
     fn maybe_finish(&self, state: &mut ConnState<P>) {
-        if state.exited {
+        if state.finished || state.exit_notified {
             return;
         }
         let ready_to_exit = state.closing
@@ -3258,13 +3368,34 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         if !ready_to_exit {
             return;
         }
-        state.exited = true;
+        self.cancel_read_timer(state);
+        state.exit_notified = true;
         state.mark_idle_stale();
         let io = state.io.upgrade();
         state.transport.close_socket(io.as_deref());
-        state.post_coord(CoordEvent::TcpConnExited {
-            conn_id: state.conn_id,
-        });
+        if let Some(coord) = state.coordinator.upgrade() {
+            // Keep the station attached until the coordinator removes `conn_id` from
+            // `live_tcp_conns` and replies with `ConnEvent::Finish`, so any late dispatch queued
+            // before removal bounces back cleanly instead of being silently dropped.
+            coord.post(CoordEvent::TcpConnExited {
+                conn_id: state.conn_id,
+            });
+        } else {
+            state.finished = true;
+            self.station.finish();
+            if self.station.is_complete() {
+                self.notify_stop_done();
+            }
+        }
+    }
+
+    fn on_finish(&self, state: &mut ConnState<P>) {
+        if state.finished {
+            return;
+        }
+        self.cancel_read_timer(state);
+        state.finished = true;
+        state.post_coord(CoordEvent::SourceFinishAck);
         self.station.finish();
         if self.station.is_complete() {
             self.notify_stop_done();

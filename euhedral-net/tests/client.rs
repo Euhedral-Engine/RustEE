@@ -24,7 +24,7 @@ use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::client::{
-    AlpnPreference, CallOptions, ClientConfig, ClientResponseEvent, ClientResponseFrame,
+    AlpnPreference, CallOptions, CallStage, ClientConfig, ClientResponseEvent, ClientResponseFrame,
     ClientResponseHandler, CredentialStripRule, EuhedralHttpClient, NetError, NoRetryPolicy,
     PoolConfig, RangeFallbackPolicy, RedirectConfig, RetryContext, RetryDecision, RetryPolicy,
     RetryTrigger,
@@ -2512,6 +2512,216 @@ fn client_response_source_drains_pending_frames_after_h1_connection_close() {
     recv_patience(&complete_rx, "ClientResponseSource completed after handoff");
     assert!(source.is_complete());
 
+    server_thread.join().unwrap();
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn reused_h1_connection_enforces_read_timeout_with_step_clock() {
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind hang-on-second server");
+    let addr = listener.local_addr().unwrap();
+    let (second_req_tx, second_req_rx) = mpsc::channel::<()>();
+    let (release_server_tx, release_server_rx) = mpsc::channel::<()>();
+
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept keep-alive conn");
+        let _ = sock.set_read_timeout(Some(PATIENCE));
+        let mut buf = [0u8; 1024];
+
+        // Request 1: read headers and reply with keep-alive 200 OK.
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = sock.read(&mut buf[filled..]).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(buf[..filled].starts_with(b"GET /first HTTP/1.1\r\n"));
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nfirst",
+        )
+        .unwrap();
+        sock.flush().unwrap();
+
+        // Request 2 on the SAME reused TCP socket: read headers, notify test, then hang without
+        // writing any response until the test finishes.
+        let mut req2 = Vec::new();
+        loop {
+            let n = sock.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            req2.extend_from_slice(&buf[..n]);
+            if req2.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(req2.starts_with(b"GET /second HTTP/1.1\r\n"));
+        let _ = second_req_tx.send(());
+        let _ = release_server_rx.recv_timeout(PATIENCE);
+    });
+
+    const READ_TIMEOUT: Duration = Duration::from_secs(5);
+    let clock = StepClock::new();
+    let cli_cfg = ClientConfig {
+        read_timeout: Some(READ_TIMEOUT),
+        ..ClientConfig::default()
+    };
+    let rig = Rig::start(vec![], cli_cfg, Clock::stepped(Arc::clone(&clock)));
+
+    // 1. Warm the keep-alive H1 connection.
+    let (h1, rx1) = CollectHandler::pair();
+    let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/first"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c1 = rig
+        .client
+        .unary(
+            req1,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h1,
+        )
+        .unwrap();
+    let r1 = recv_patience(&rx1, "first GET response").expect("first ok");
+    assert_eq!(r1.body, b"first");
+
+    // Advance the stepped clock past READ_TIMEOUT while idle to prove the idle connection has
+    // no stale read_timeout armed.
+    clock.advance_by(READ_TIMEOUT + Duration::from_secs(1));
+
+    // 2. Dispatch a second request on the SAME reused connection; server reads it and hangs.
+    let (h2, rx2) = CollectHandler::pair();
+    let req2 = RequestHead::new(Method::Get, Piece::from_static(b"/second"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c2 = rig
+        .client
+        .unary(
+            req2,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h2,
+        )
+        .unwrap();
+    recv_patience(
+        &second_req_rx,
+        "server received second request on reused conn",
+    );
+    assert_eq!(rig.client.counters().connections_opened(), 1);
+    assert_eq!(rig.client.counters().connections_reused(), 1);
+
+    // Advance just short of READ_TIMEOUT -> must not fire early.
+    clock.advance_by(READ_TIMEOUT - Duration::from_millis(1));
+    assert!(rx2.try_recv().is_err(), "read_timeout fired early");
+
+    // Cross READ_TIMEOUT -> reused H1 connection must deterministically time out.
+    clock.advance_by(Duration::from_millis(1));
+    let err = recv_patience(&rx2, "second request read_timeout").expect_err("must time out");
+    assert!(
+        matches!(err, NetError::TimedOut(CallStage::ReceiveHead)),
+        "expected TimedOut(ReceiveHead), got {err:?}"
+    );
+
+    let _ = release_server_tx.send(());
+    server_thread.join().unwrap();
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn stop_with_queued_pool_waiters_fails_waiters_without_opening_extra_conns() {
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind single-slot server");
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(false).unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+    let (first_req_tx, first_req_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept single conn");
+        accepts_srv.fetch_add(1, Ordering::AcqRel);
+        let _ = sock.set_read_timeout(Some(PATIENCE));
+        let mut buf = [0u8; 1024];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = sock.read(&mut buf[filled..]).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let _ = first_req_tx.send(());
+        let _ = release_rx.recv_timeout(PATIENCE);
+    });
+
+    let cli_cfg = ClientConfig {
+        pool: PoolConfig {
+            max_connections_per_origin: 1,
+            max_idle_per_origin: 1,
+            max_total_connections: 1,
+            max_total_idle: 1,
+            ..PoolConfig::default()
+        },
+        ..ClientConfig::default()
+    };
+    let rig = Rig::start(vec![], cli_cfg, Clock::wall());
+
+    // 1. Occupy the single connection slot and wait until request #1 is in flight on the wire.
+    let (h1, rx1) = CollectHandler::pair();
+    let make_req = |path: &'static [u8]| {
+        RequestHead::new(Method::Get, Piece::from_static(path))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").unwrap())
+    };
+    let opts = CallOptions::default()
+        .with_explicit_addr(addr)
+        .with_alpn(AlpnPreference::Http1Only);
+    let _c1 = rig
+        .client
+        .unary(make_req(b"/slot1"), PieceChain::empty(), opts.clone(), h1)
+        .unwrap();
+    recv_patience(&first_req_rx, "first request occupying single pool slot");
+
+    // 2. Enqueue two waiters behind the occupied slot.
+    let (h2, rx2) = CollectHandler::pair();
+    let (h3, rx3) = CollectHandler::pair();
+    let _c2 = rig
+        .client
+        .unary(make_req(b"/wait1"), PieceChain::empty(), opts.clone(), h2)
+        .unwrap();
+    let _c3 = rig
+        .client
+        .unary(make_req(b"/wait2"), PieceChain::empty(), opts, h3)
+        .unwrap();
+
+    // 3. Stop the client; all three calls must fail with ClientStopped without opening extra conns.
+    let (stop_frame, stop_rx) = SignalFrame::pair();
+    rig.client.stop(stop_frame);
+
+    for (label, rx) in [("active call", rx1), ("waiter 1", rx2), ("waiter 2", rx3)] {
+        let err = recv_patience(&rx, label).expect_err("must fail with ClientStopped");
+        assert!(
+            matches!(err, NetError::ClientStopped),
+            "{label}: expected ClientStopped, got {err:?}"
+        );
+    }
+    recv_patience(&stop_rx, "client stop completed");
+    assert_eq!(accepts.load(Ordering::Acquire), 1);
+    assert_eq!(rig.client.counters().connections_opened(), 1);
+
+    let _ = release_tx.send(());
     server_thread.join().unwrap();
     rig.shutdown_and_verify();
 }
