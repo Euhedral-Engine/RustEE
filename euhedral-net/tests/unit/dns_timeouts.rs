@@ -1,9 +1,12 @@
-use euhedral_core::generics::AbstractExecutor;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::AtomicUsize;
+
+use euhedral_core::frames::Failure;
+use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_data_structures::queues::MpscQueue;
+use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
 use euhedral_graph::testing::StepClock;
 use euhedral_io::AsyncIoOptions;
-use std::net::{Ipv4Addr, SocketAddr};
 
 use crate::station::timeout_tests::Capture;
 
@@ -17,6 +20,48 @@ impl Frame for Delivered {
     }
 }
 
+struct CountingCapture {
+    producer: Producer<FrameBox, Multi>,
+    completes: Arc<AtomicUsize>,
+}
+
+impl LatticeTerminal for CountingCapture {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for CountingCapture {
+    fn push(&self, frame: FrameBox) {
+        let _ = self.producer.offer(frame);
+    }
+
+    fn on_complete(&self) {
+        self.completes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+struct CountFrame {
+    hits: Arc<AtomicUsize>,
+}
+
+impl Frame for CountFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.hits.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+fn unordered_count_frame(id: u64, seed: u64, hits: Arc<AtomicUsize>) -> FrameBox {
+    let mut header = FrameHeader::new(id);
+    header.randomize_hash(seed);
+    FrameBox::new(header, CountFrame { hits })
+}
+
+fn ordered_count_frame(id: u64, hits: Arc<AtomicUsize>) -> FrameBox {
+    FrameBox::new(FrameHeader::new(id), CountFrame { hits })
+}
+
 #[test]
 fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,7 +69,6 @@ fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
     // Nothing polls this `AsyncIo`, so no completion or I/O limit can end the attempt: only the
     // source's own timeout can.
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
-    let sink = Arc::new(QueueIngestSink::new());
     let config = DnsResolverConfig {
         servers: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],
         family_preference: IpFamilyPreference::V4Only,
@@ -32,7 +76,7 @@ fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
         max_attempts_per_server: 1,
         ..DnsResolverConfig::default()
     };
-    let actor = AsyncDnsResolver::new_actor(&io, &sink, Clock::stepped(Arc::clone(&clock)), config)
+    let actor = AsyncDnsResolver::new_actor(&io, Clock::stepped(Arc::clone(&clock)), config)
         .expect("build the resolver's source");
     let resolver = AsyncDnsResolver {
         inner: Arc::new(ResolverHandleInner {
@@ -78,4 +122,259 @@ fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
     clock.advance_by(Duration::from_millis(1));
     visit();
     assert!(timed_out(), "the attempt never timed out at its deadline");
+}
+
+#[test]
+fn dns_actor_delivers_unordered_results_and_stop_waiters_via_pull_without_ingest_sink() {
+    let clock = StepClock::new();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let mut config = DnsResolverConfig::default();
+    config.static_hosts.insert(
+        "pull.local".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 2, 3, 4))],
+    );
+    let actor = AsyncDnsResolver::new_actor(&io, Clock::stepped(clock), config)
+        .expect("build the resolver's source");
+    let resolver = AsyncDnsResolver {
+        inner: Arc::new(ResolverHandleInner {
+            actor: actor.clone(),
+        }),
+    };
+
+    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut pushed = queue.consumer();
+    let completes = Arc::new(AtomicUsize::new(0));
+    actor.clone().add_downstream(Arc::new(CountingCapture {
+        producer: queue.producer(),
+        completes: completes.clone(),
+    }));
+    let exec = DefaultExecutor::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. Synchronous IP literal fast path emits an unordered frame pullable directly.
+    let literal_hits = Arc::new(AtomicUsize::new(0));
+    let literal_hits_cb = literal_hits.clone();
+    let _ = resolver
+        .resolve(
+            "127.0.0.1",
+            8080,
+            &cancel,
+            None,
+            Box::new(move |res| {
+                assert_eq!(
+                    res.expect("ip literal succeeds"),
+                    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)]
+                );
+                unordered_count_frame(11, 3, literal_hits_cb)
+            }),
+        )
+        .unwrap_or_else(|r| panic!("resolve refused: {}", r.reason));
+
+    let mut pulled = Vec::new();
+    let n = actor.pull(
+        &mut |f| pulled.push(f),
+        &mut |f| f.header().is_ordered(),
+        10,
+    );
+    assert_eq!(n, 1, "unordered IP literal result must drain via pull()");
+    assert!(pushed.poll().is_none(), "pull() must not push downstream");
+    assert_eq!(pulled[0].header().id_hash(), 11);
+    assert!(!pulled[0].header().is_ordered());
+    exec.run(pulled.pop().unwrap());
+    assert_eq!(literal_hits.load(Ordering::Acquire), 1);
+
+    // 2. Actor-driven static host hit emits an unordered result frame pullable via pull().
+    let static_hits = Arc::new(AtomicUsize::new(0));
+    let static_hits_cb = static_hits.clone();
+    let _ = resolver
+        .resolve(
+            "pull.local",
+            443,
+            &cancel,
+            None,
+            Box::new(move |res| {
+                assert_eq!(
+                    res.expect("static host succeeds"),
+                    vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 2, 3, 4)), 443)]
+                );
+                unordered_count_frame(12, 7, static_hits_cb)
+            }),
+        )
+        .unwrap_or_else(|r| panic!("resolve refused: {}", r.reason));
+
+    actor.request(1);
+    let key = pushed
+        .poll()
+        .expect("request(1) pushes Key to process Resolve");
+    exec.run(key);
+
+    let n = actor.pull(
+        &mut |f| pulled.push(f),
+        &mut |f| f.header().is_ordered(),
+        10,
+    );
+    assert_eq!(n, 1, "unordered static-host result must drain via pull()");
+    assert!(pushed.poll().is_none());
+    assert_eq!(pulled[0].header().id_hash(), 12);
+    exec.run(pulled.pop().unwrap());
+    assert_eq!(static_hits.load(Ordering::Acquire), 1);
+
+    // 3. First and second idempotent stop() calls emit unordered stop waiters via pull().
+    let stop_hits = Arc::new(AtomicUsize::new(0));
+    resolver.stop(unordered_count_frame(13, 11, stop_hits.clone()));
+    actor.request(1);
+    exec.run(pushed.poll().expect("Key processes first Stop"));
+
+    let n = actor.pull(
+        &mut |f| pulled.push(f),
+        &mut |f| f.header().is_ordered(),
+        10,
+    );
+    assert_eq!(n, 1, "first unordered stop waiter must drain via pull()");
+    exec.run(pulled.pop().unwrap());
+    assert_eq!(stop_hits.load(Ordering::Acquire), 1);
+    assert!(
+        !actor.is_complete(),
+        "source stays live while handle exists so second stop() still works"
+    );
+
+    resolver.stop(unordered_count_frame(14, 17, stop_hits.clone()));
+    actor.request(1);
+    exec.run(pushed.poll().expect("Key processes second Stop"));
+    let n = actor.pull(
+        &mut |f| pulled.push(f),
+        &mut |f| f.header().is_ordered(),
+        10,
+    );
+    assert_eq!(n, 1, "second unordered stop waiter must drain via pull()");
+    exec.run(pulled.pop().unwrap());
+    assert_eq!(stop_hits.load(Ordering::Acquire), 2);
+    assert!(!actor.is_complete());
+
+    // 4. Dropping the last resolver handle posts Released and completes the source once drained.
+    drop(resolver);
+    actor.request(1);
+    exec.run(pushed.poll().expect("Key processes Released"));
+    assert!(actor.is_complete());
+    assert_eq!(completes.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn dns_actor_delivers_ordered_and_unordered_frames_via_request_and_drains_stop_before_complete() {
+    let clock = StepClock::new();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let actor =
+        AsyncDnsResolver::new_actor(&io, Clock::stepped(clock), DnsResolverConfig::default())
+            .expect("build the resolver's source");
+    let resolver = AsyncDnsResolver {
+        inner: Arc::new(ResolverHandleInner {
+            actor: actor.clone(),
+        }),
+    };
+
+    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut pushed = queue.consumer();
+    let completes = Arc::new(AtomicUsize::new(0));
+    actor.clone().add_downstream(Arc::new(CountingCapture {
+        producer: queue.producer(),
+        completes: completes.clone(),
+    }));
+    let exec = DefaultExecutor::new();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Queue an ordered result followed by an unordered result.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits1 = hits.clone();
+    let _ = resolver
+        .resolve(
+            "127.0.0.1",
+            80,
+            &cancel,
+            None,
+            Box::new(move |res| {
+                assert!(res.is_ok());
+                ordered_count_frame(101, hits1)
+            }),
+        )
+        .unwrap_or_else(|r| panic!("resolve refused: {}", r.reason));
+    let hits2 = hits.clone();
+    let _ = resolver
+        .resolve(
+            "127.0.0.1",
+            81,
+            &cancel,
+            None,
+            Box::new(move |res| {
+                assert!(res.is_ok());
+                unordered_count_frame(102, 5, hits2)
+            }),
+        )
+        .unwrap_or_else(|r| panic!("resolve refused: {}", r.reason));
+
+    // pull() stops at the head ordered frame (101), keeping it peeked.
+    let mut pulled = Vec::new();
+    assert_eq!(
+        actor.pull(
+            &mut |f| pulled.push(f),
+            &mut |f| f.header().is_ordered(),
+            10,
+        ),
+        0
+    );
+
+    // request(2) delivers both the peeked ordered frame (101) and queued unordered frame (102).
+    actor.request(2);
+    let f101 = pushed.poll().expect("request(2) pushed ordered 101");
+    let f102 = pushed.poll().expect("request(2) pushed unordered 102");
+    assert!(pushed.poll().is_none());
+    assert_eq!(f101.header().id_hash(), 101);
+    assert!(f101.header().is_ordered());
+    assert_eq!(f102.header().id_hash(), 102);
+    assert!(!f102.header().is_ordered());
+    exec.run(f101);
+    exec.run(f102);
+    assert_eq!(hits.load(Ordering::Acquire), 2);
+
+    // Call stop(ordered_frame) and immediately drop(resolver) before running Key:
+    // the single Key visit runs Stop (emitting the stop waiter) and Released (calling finish()).
+    // The station must stay live until request() drains the ordered stop waiter.
+    let stop_hits = Arc::new(AtomicUsize::new(0));
+    resolver.stop(ordered_count_frame(103, stop_hits.clone()));
+    drop(resolver);
+
+    actor.request(1);
+    exec.run(pushed.poll().expect("Key processes Stop and Released"));
+    assert!(
+        !actor.is_complete(),
+        "DnsActor must not complete before emitted stop waiter is drained"
+    );
+    assert_eq!(completes.load(Ordering::Acquire), 0);
+
+    // pull() refuses the ordered stop waiter; source stays live.
+    assert_eq!(
+        actor.pull(
+            &mut |f| pulled.push(f),
+            &mut |f| f.header().is_ordered(),
+            10,
+        ),
+        0
+    );
+    assert!(!actor.is_complete());
+
+    // request(1) pushes the ordered stop waiter and then completes downstream.
+    actor.request(1);
+    let stop_frame = pushed
+        .poll()
+        .expect("request(1) pushed ordered stop waiter 103");
+    assert_eq!(stop_frame.header().id_hash(), 103);
+    assert!(stop_frame.header().is_ordered());
+    assert!(pushed.poll().is_none());
+    assert!(
+        actor.is_complete(),
+        "DnsActor must complete once stop waiter drains"
+    );
+    assert_eq!(completes.load(Ordering::Acquire), 1);
+
+    exec.run(stop_frame);
+    assert_eq!(stop_hits.load(Ordering::Acquire), 1);
 }

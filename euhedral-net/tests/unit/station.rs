@@ -232,9 +232,9 @@ fn station_pull_drains_until_stop_retains_peeked_and_never_pushes_or_takes_key()
     owner.station.post(42);
     assert!(!owner.station.has_ready());
 
-    owner.station.emit(ordered_frame(101));
-    owner.station.emit(unordered_frame(102, 7));
-    owner.station.emit(ordered_frame(103));
+    owner.station.emit(ordered_frame(101)).unwrap();
+    owner.station.emit(unordered_frame(102, 7)).unwrap();
+    owner.station.emit(ordered_frame(103)).unwrap();
     assert!(owner.station.has_ready());
 
     // Zero demand is a no-op returning 0.
@@ -295,7 +295,7 @@ fn station_pull_drains_until_stop_retains_peeked_and_never_pushes_or_takes_key()
     assert_eq!(owner.runs.load(Ordering::Acquire), 0);
 
     // Completing the station stops further pulls.
-    owner.station.emit(ordered_frame(104));
+    owner.station.emit(ordered_frame(104)).unwrap();
     owner.complete();
     assert_eq!(
         owner.pull(
@@ -320,9 +320,9 @@ fn station_request_drains_ordered_and_unordered_ready_frames_before_pushing_key(
     owner.clone().add_downstream(cap);
 
     // Emit ordered 201, unordered 202, ordered 203; pull-stop at 202 so 202 sits in `peeked`.
-    owner.station.emit(ordered_frame(201));
-    owner.station.emit(unordered_frame(202, 11));
-    owner.station.emit(ordered_frame(203));
+    owner.station.emit(ordered_frame(201)).unwrap();
+    owner.station.emit(unordered_frame(202, 11)).unwrap();
+    owner.station.emit(ordered_frame(203)).unwrap();
 
     let mut pulled = Vec::new();
     assert_eq!(
@@ -366,7 +366,7 @@ fn station_request_drains_ordered_and_unordered_ready_frames_before_pushing_key(
     // Timeout due + unordered ready frame: request(2) pushes ready frame then Key.
     let due = owner.station.now() + Duration::from_millis(10);
     let _timer = owner.station.arm(due, |_| 99);
-    owner.station.emit(unordered_frame(204, 19));
+    owner.station.emit(unordered_frame(204, 19)).unwrap();
     clock.advance_by(Duration::from_millis(10));
 
     owner.request(2);
@@ -388,20 +388,26 @@ fn station_drop_cleans_up_peeked_and_queued_ready_frames_plainly() {
     let finalized = Arc::new(AtomicUsize::new(0));
 
     let owner = Owner::new(Clock::wall());
-    owner.station.emit(FrameBox::new(
-        FrameHeader::new(301),
-        DropCountFrame {
-            drops: drops.clone(),
-            finalized: finalized.clone(),
-        },
-    ));
-    owner.station.emit(FrameBox::new(
-        FrameHeader::new(302),
-        DropCountFrame {
-            drops: drops.clone(),
-            finalized: finalized.clone(),
-        },
-    ));
+    owner
+        .station
+        .emit(FrameBox::new(
+            FrameHeader::new(301),
+            DropCountFrame {
+                drops: drops.clone(),
+                finalized: finalized.clone(),
+            },
+        ))
+        .unwrap();
+    owner
+        .station
+        .emit(FrameBox::new(
+            FrameHeader::new(302),
+            DropCountFrame {
+                drops: drops.clone(),
+                finalized: finalized.clone(),
+            },
+        ))
+        .unwrap();
 
     // Stop immediately on 301 so 301 is held in `peeked` and 302 remains in `ready_tx`/`rx`.
     assert_eq!(owner.pull(&mut |_| {}, &mut |_| true, 1), 0);
@@ -418,4 +424,141 @@ fn station_drop_cleans_up_peeked_and_queued_ready_frames_plainly() {
         0,
         "non-core Drop must drop frames plainly without running finalizers"
     );
+}
+
+struct CountingCapture {
+    producer: Producer<FrameBox, Multi>,
+    completes: Arc<AtomicUsize>,
+}
+
+impl LatticeTerminal for CountingCapture {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for CountingCapture {
+    fn push(&self, frame: FrameBox) {
+        let _ = self.producer.offer(frame);
+    }
+
+    fn on_complete(&self) {
+        self.completes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn station_finish_drains_ready_frames_via_pull_and_request_before_completing() {
+    // Case 1: finish() with mixed unordered + ordered ready frames and pending inbox work.
+    let owner = Owner::new(Clock::wall());
+    let q = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut rx = q.consumer();
+    let completes = Arc::new(AtomicUsize::new(0));
+    owner.clone().add_downstream(Arc::new(CountingCapture {
+        producer: q.producer(),
+        completes: completes.clone(),
+    }));
+
+    owner.station.emit(unordered_frame(401, 3)).unwrap();
+    owner.station.emit(ordered_frame(402)).unwrap();
+    owner.station.emit(unordered_frame(403, 5)).unwrap();
+    // Inbox event must never be scheduled via Key after finish().
+    owner.station.post(77);
+
+    owner.station.finish();
+    assert!(
+        !owner.is_complete(),
+        "finish() must not complete while ready frames remain"
+    );
+    assert_eq!(completes.load(Ordering::Acquire), 0);
+
+    // Emitting after finish() refuses and returns the frame untouched.
+    let refused = owner
+        .station
+        .emit(unordered_frame(404, 9))
+        .expect_err("emit after finish() must return Err(frame)");
+    assert_eq!(refused.header().id_hash(), 404);
+    drop(refused);
+
+    // pull() drains unordered 401 and stops at ordered 402 (retained in peeked).
+    let mut pulled = Vec::new();
+    let n = owner.pull(
+        &mut |f| pulled.push(f.header().id_hash()),
+        &mut |f| f.header().is_ordered(),
+        10,
+    );
+    assert_eq!(n, 1);
+    assert_eq!(pulled, vec![401]);
+    assert!(
+        !owner.is_complete(),
+        "station must remain live while peeked and queued frames remain"
+    );
+    assert_eq!(completes.load(Ordering::Acquire), 0);
+
+    // request(1) drains peeked ordered 402 without completing or pushing Key.
+    owner.request(1);
+    let f402 = rx.poll().expect("request(1) pushed peeked ordered 402");
+    assert_eq!(f402.header().id_hash(), 402);
+    assert!(f402.header().is_ordered());
+    assert!(rx.poll().is_none());
+    assert!(!owner.is_complete());
+    assert_eq!(completes.load(Ordering::Acquire), 0);
+
+    // request(10) drains final 403, pushes no Key, and completes downstream once.
+    owner.request(10);
+    let f403 = rx.poll().expect("request(10) pushed final ready frame 403");
+    assert_eq!(f403.header().id_hash(), 403);
+    assert!(!f403.header().is_ordered());
+    assert!(
+        rx.poll().is_none(),
+        "finish() must prevent Key pushes even with pending inbox events"
+    );
+    assert_eq!(owner.runs.load(Ordering::Acquire), 0);
+    assert!(owner.is_complete());
+    assert_eq!(completes.load(Ordering::Acquire), 1);
+
+    // Second finish() is idempotent.
+    owner.station.finish();
+    assert_eq!(completes.load(Ordering::Acquire), 1);
+
+    // Case 2: pull() draining the final ready frame completes downstream directly.
+    let owner2 = Owner::new(Clock::wall());
+    let q2 = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let completes2 = Arc::new(AtomicUsize::new(0));
+    owner2.clone().add_downstream(Arc::new(CountingCapture {
+        producer: q2.producer(),
+        completes: completes2.clone(),
+    }));
+    owner2.station.emit(unordered_frame(501, 13)).unwrap();
+    owner2.station.finish();
+    assert!(!owner2.is_complete());
+    assert_eq!(completes2.load(Ordering::Acquire), 0);
+
+    let mut pulled2 = Vec::new();
+    assert_eq!(
+        owner2.pull(
+            &mut |f| pulled2.push(f.header().id_hash()),
+            &mut |f| f.header().is_ordered(),
+            10,
+        ),
+        1
+    );
+    assert_eq!(pulled2, vec![501]);
+    assert!(
+        owner2.is_complete(),
+        "pull() draining the final ready frame after finish() must complete downstream"
+    );
+    assert_eq!(completes2.load(Ordering::Acquire), 1);
+
+    // Case 3: finish() on an already-empty ready queue completes immediately.
+    let owner3 = Owner::new(Clock::wall());
+    let q3 = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let completes3 = Arc::new(AtomicUsize::new(0));
+    owner3.clone().add_downstream(Arc::new(CountingCapture {
+        producer: q3.producer(),
+        completes: completes3.clone(),
+    }));
+    owner3.station.finish();
+    assert!(owner3.is_complete());
+    assert_eq!(completes3.load(Ordering::Acquire), 1);
 }
