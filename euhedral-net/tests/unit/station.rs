@@ -562,3 +562,111 @@ fn station_finish_drains_ready_frames_via_pull_and_request_before_completing() {
     assert!(owner3.is_complete());
     assert_eq!(completes3.load(Ordering::Acquire), 1);
 }
+
+struct FinishOnFirstOwner {
+    station: Station<FinishOnFirstOwner>,
+    seen: SourceCell<Vec<u32>>,
+}
+
+impl FinishOnFirstOwner {
+    fn new(clock: Clock) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            station: Station::new(me.clone(), clock),
+            seen: SourceCell::new(Vec::new()),
+        })
+    }
+}
+
+impl Drive for FinishOnFirstOwner {
+    type Event = u32;
+
+    fn station(&self) -> &Station<Self> {
+        &self.station
+    }
+
+    fn run(self: &Arc<Self>, event: u32) {
+        self.seen.enter().push(event);
+        if event == 1 {
+            self.station.finish();
+        }
+    }
+}
+
+impl LatticeSource for FinishOnFirstOwner {
+    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+        self.station.add_downstream(self.clone(), downstream);
+    }
+
+    fn pull(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        self.station.pull(consumer, stop, demand)
+    }
+
+    fn request(&self, demand: u64) {
+        self.station.request(demand);
+    }
+
+    fn complete(&self) {
+        self.station.complete();
+    }
+
+    fn is_complete(&self) -> bool {
+        self.station.is_complete()
+    }
+}
+
+#[test]
+fn key_execute_checks_finishing_before_popping_next_event() {
+    // Case 1: station enters finishing before an already-dispatched Key executes.
+    let owner = Owner::new(Clock::wall());
+    let q = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut rx = q.consumer();
+    owner.clone().add_downstream(Arc::new(Capture {
+        producer: q.producer(),
+    }));
+    owner.station.post(10);
+    owner.station.post(20);
+    owner.request(1);
+    let key_frame = rx.poll().expect("request(1) pushed key frame");
+
+    owner.station.finish();
+    DefaultExecutor::new().run(key_frame);
+
+    assert_eq!(owner.runs.load(Ordering::Acquire), 0);
+    let mut inbox = owner.station.inbox.enter();
+    assert_eq!(
+        inbox.events.poll(),
+        Some(10),
+        "finishing before Key::execute must not pop or discard the first queued event"
+    );
+    assert_eq!(inbox.events.poll(), Some(20));
+    assert_eq!(inbox.events.poll(), None);
+    drop(inbox);
+
+    // Case 2: owner.run(1) calls finish() while event 2 is still queued.
+    let owner2 = FinishOnFirstOwner::new(Clock::wall());
+    let q2 = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut rx2 = q2.consumer();
+    owner2.clone().add_downstream(Arc::new(Capture {
+        producer: q2.producer(),
+    }));
+    owner2.station.post(1);
+    owner2.station.post(2);
+    owner2.request(1);
+    let key_frame2 = rx2.poll().expect("request(1) pushed key frame");
+
+    DefaultExecutor::new().run(key_frame2);
+
+    assert_eq!(*owner2.seen.enter(), vec![1]);
+    let mut inbox2 = owner2.station.inbox.enter();
+    assert_eq!(
+        inbox2.events.poll(),
+        Some(2),
+        "finishing during Drive::run must not pop or discard the following queued event"
+    );
+    assert_eq!(inbox2.events.poll(), None);
+}

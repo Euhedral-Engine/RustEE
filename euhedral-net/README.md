@@ -16,7 +16,7 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 |---|---|
 | [`Piece`, `PieceChain`, `BufferPool`](src/piece.rs) | Refcounted byte slices and non-contiguous chains that `euhedral-io` can send as they are. |
 | [`RequestHead`, `ResponseHead`, `HeaderList`, `KnownHeader`, `ByteRange`, `ContentRange`, `RetryAfter`](src/message.rs) | Message heads, integer-indexed standard headers, authority/range/retry-after types, plus legacy `Request`/`Response`/`Headers` for pure HTTP/1.1 `parse`/`write`. |
-| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `DetachedResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `PeerEofHandle`, `StreamSourceHandle`](src/frame.rs) | Lattice frames for requests, the four streaming shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), synchronous and detached responder handles, stream handles with per-stream TX backpressure, peer-EOF notifications, and a per-stream `LatticeSource`. |
+| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `DetachedResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `PeerEofHandle`, `frame::StreamTxBudget`, `StreamSourceHandle`](src/frame.rs) | Lattice frames for requests, the four streaming shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), synchronous and detached responder handles, stream handles with cancellation, drain, peer-EOF, and TX backpressure wakeups, and a per-stream `LatticeSource`. |
 | [`ProtocolError`, `Refused`, `ErrorReplyFormatter`, `DefaultErrorReplyFormatter`](src/error.rs) | Unified HTTP/1.1/2/3 error codes, refusal-contract wrappers returning caller input untouched, and caller error reply formatting for server-generated 4xx/5xx responses. |
 | [`RequestParser`, `ResponseParser`, `Limits`](src/parse.rs) and [`write_response`, `write_request`, `write_chunked_head`](src/write.rs) | Pure sans-IO strict HTTP/1.1 parser and writer primitives. |
 | [`proto::h1`, `proto::h2`, `proto::h3`](src/proto/mod.rs) | Pure sans-IO HTTP/1.1 (bidirectional chunked, trailers, read-to-close), HTTP/2 + HPACK (RFC 9113/7541), and HTTP/3 + QPACK + `H3EndpointCore` (RFC 9114/9204 over `quinn-proto`). |
@@ -171,22 +171,42 @@ caller-supplied `ErrorReplyFormatter`, and shuts down via a four-phase `StopPoli
 (for socket activation, custom socket options, or pre-reserved ports); `config.tcp_bind` must be
 `None` (otherwise startup refuses with `ErrorKind::InvalidInput`), and on Windows the socket must
 be overlapped (`std::net::TcpListener::bind` creates overlapped sockets by default).
+`HttpServerHandle` is `Clone` and thread safe (`Send + Sync`).
+
+Key `HttpServerConfig` defaults (all validated at startup, returning `HttpServerConfigError` on
+zero or invalid bounds):
+
+- `max_connections`: `1024`
+- `read_chunk`: `16 KiB` (`DEFAULT_READ_CHUNK`)
+- `outbound_drain_batch`: `32` (`DEFAULT_OUTBOUND_DRAIN_BATCH`)
+- `max_outbound_cmds`: `1024` (`DEFAULT_MAX_OUTBOUND_CMDS`)
+- `max_stream_tx_bytes`: `Some(1 MiB)` (`Some(DEFAULT_MAX_STREAM_TX_BYTES)`); `None` disables the
+  cap; `Some(0)` is refused at startup (`ZeroMaxStreamTxBytes`)
+- `max_h1_pipelined_requests`: `16` (`DEFAULT_MAX_H1_PIPELINED_REQUESTS`); `0` is refused at
+  startup (`ZeroMaxH1PipelinedRequests`). Pipelined HTTP/1.1 unary requests may execute
+  concurrently while their wire responses are written strictly in request arrival order; set to
+  `1` to serialize pipelined requests one at a time.
+- `tcp_nodelay`: `true`
+- `stop_policy`: `StopPolicy::default()` (`drain_limit = Some(30 s)`,
+  `goaway_rtt_grace = 250 ms`, `stop_linger_limit = 1 s`, `signal_active_streams = true`)
 
 Handlers reply inside `HttpService::execute_frame` with `ServerResponder`, or call
 `ServerResponder::take` to move a single-owner `DetachedResponder` (`Send + Sync`, `!Clone`) to a
 downstream frame. `ServerResponder`, `DetachedResponder`, and `ServerStreamSender` are thread safe
 (`Send + Sync`) and expose:
 
+- `CancelHandle` (`is_canceled`, `on_cancel`, `Send + Sync`, `Clone`): observes peer resets,
+  disconnects, or forced server stop escalation.
+- `DrainHandle` (`is_draining`, `on_drain`, `Send + Sync`, `Clone`): observes graceful server
+  shutdown distinct from peer cancellation.
 - `PeerEofHandle` (`is_peer_eof`, `peer_eof_handle`, `on_peer_eof`, `Send + Sync`, `Clone`):
   observes peer write-side EOF (such as HTTP/1.1 post-request TCP `FIN` or TLS `close_notify`)
   distinct from `CancelHandle`, allowing half-closed HTTP/1.1 streaming responses to finish unless
   the service chooses to stop.
-- Per-stream TX backpressure configured via `HttpServerConfig::max_stream_tx_bytes` (default
-  `Some(DEFAULT_MAX_STREAM_TX_BYTES)` = 1 MiB; `None` disables the cap; `Some(0)` is refused at
-  startup). `ServerStreamSender::send_pieces` returns `Err(Refused { reason: RefuseReason::QueueFull, .. })`
-  with the caller's `PieceChain` untouched when unsent bytes would exceed the cap; inspect
-  `unsent_bytes()` / `max_tx_bytes()` and register a re-armable wakeup frame with
-  `on_writable(min_free_bytes, frame)`.
+- Per-stream TX backpressure (`frame::StreamTxBudget`, `Send + Sync`): `ServerStreamSender::send_pieces`
+  returns `Err(Refused { reason: RefuseReason::QueueFull, .. })` with the caller's `PieceChain`
+  untouched when unsent bytes would exceed `max_stream_tx_bytes`. Inspect `unsent_bytes()` /
+  `max_tx_bytes()` and register a re-armable wakeup frame with `on_writable(min_free_bytes, frame)`.
 
 ```no_run
 use std::net::SocketAddr;
@@ -256,6 +276,20 @@ fn start_server(
 there is no built-in retry schedule or implicit trust root) and exposes all four streaming shapes
 (`unary`, `client_stream`, `server_stream`, `bidi_stream`) plus demand-driven `LatticeSource`
 variants (`server_stream_source`, `bidi_stream_source`) across HTTP/1.1, HTTP/2, and HTTP/3.
+`EuhedralHttpClient<P>` (`Clone`), `CancelHandle` (`Clone`), `ClientStreamHandle`, and
+`ClientResponseSource` are thread safe (`Send + Sync`).
+
+Key `ClientConfig` defaults (validated at startup, returning `ClientConfigError` on invalid
+bounds):
+
+- `read_chunk`: `16 KiB` (`DEFAULT_CLIENT_READ_CHUNK`)
+- `outbound_drain_batch`: `32` (`DEFAULT_CLIENT_OUTBOUND_DRAIN_BATCH`)
+- `max_outbound_cmds`: `1024` (`DEFAULT_CLIENT_MAX_OUTBOUND_CMDS`)
+- `max_pending_send_bytes`: `1 MiB` (`DEFAULT_CLIENT_MAX_PENDING_SEND_BYTES`)
+- `max_interim_responses`: `4` (`DEFAULT_CLIENT_MAX_INTERIM_RESPONSES`)
+- `source_queue_capacity`: `64` (`DEFAULT_CLIENT_SOURCE_QUEUE_CAPACITY`, per `ClientResponseSource`)
+- `tcp_nodelay`: `true`
+- `retry_policy`: `NoRetryPolicy`
 
 ```no_run
 use std::net::SocketAddr;
@@ -316,6 +350,49 @@ fn fetch(
         )
         .expect("client running");
     client.stop(FrameBox::new(FrameHeader::new(2), Stopped));
+    Ok(())
+}
+```
+
+## Non-blocking DNS (`AsyncDnsResolver`)
+
+`AsyncDnsResolver` implements `DnsResolver` over `AsyncIo` UDP and TCP without blocking worker
+threads or requiring a separate ingest sink. `AsyncDnsResolver` (`Clone`) and `DnsCancelHandle`
+(`Clone`) are thread safe (`Send + Sync`).
+
+Key `DnsResolverConfig` defaults (validated by `AsyncDnsResolver::start`):
+
+- `query_timeout`: `2 s`
+- `max_attempts_per_server`: `2`
+- `edns_udp_payload_size`: `1232` (range `512..=4096`)
+- `max_cname_hops`: `8`
+- `cache_capacity`: `1024` (`0` disables caching)
+- `min_ttl`: `1 s`, `max_ttl`: `3600 s`
+- `clear_cache_on_reload`: `true`
+
+```no_run
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader};
+use euhedral_graph::clock::Clock;
+use euhedral_io::AsyncIo;
+use euhedral_net::{AsyncDnsResolver, DnsConfigError, DnsResolverConfig};
+
+struct Stopped;
+impl Frame for Stopped {}
+
+fn start_dns(
+    lattice: &Arc<ControlPlaneLattice>,
+    io: &Arc<AsyncIo>,
+    clock: Clock,
+) -> Result<(), DnsConfigError> {
+    let config = DnsResolverConfig {
+        servers: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)],
+        ..DnsResolverConfig::default()
+    };
+    let resolver = AsyncDnsResolver::start(lattice, io, clock, config)?;
+    resolver.stop(FrameBox::new(FrameHeader::new(3), Stopped));
     Ok(())
 }
 ```

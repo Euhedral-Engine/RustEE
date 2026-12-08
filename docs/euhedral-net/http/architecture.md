@@ -1,7 +1,7 @@
 # Unified HTTP/1.1, HTTP/2, and HTTP/3 Architecture for `euhedral-net` (Design)
 
-Date: 2026-12-01. Status: approved architectural direction, ready for staged implementation.
-Target crates: `euhedral-data-structures` (layer 1), `euhedral-io` (layer 4), and `euhedral-net` (layer 5).
+Date: 2026-12-08. Status: implemented Shape A architecture.
+Target crates: `euhedral-data-structures` (layer 1), `euhedral-io` (layer 6), and `euhedral-net` (layer 7).
 
 ## Purpose and Scope
 
@@ -68,22 +68,27 @@ The design unifies six capability areas under one execution model:
    `euhedral-io` across `uring`, `positional`, `win`, and `win::sim` with pooled-frame completions,
    vectored socket sends (`send_vectored_with`), UDP sockets with GSO/GRO/ECN/`PKTINFO` batching,
    Linux kTLS ULP/cipher setup and record-type `recvmsg`, and `TCP_NODELAY`.
-6. **Zero-lock `#[inline]` lattice integration:** Parameterize `EuhedralHttpServer<H: HttpService>`
-   and client response handlers over concrete traits so `TypedFrame<HttpFrame<...>>::execute`
-   monomorphizes and inlines without extra `dyn` vtables. Persistent connection and QUIC-endpoint
-   `LatticeSource`s emit recycled `HttpFrame`s from per-source `FrameManager`s within banked
-   `request(demand)` without calling `ControlPlaneLattice::add_upstream` (`LifecycleMutex`) per
-   request, while also providing explicit `LatticeSource` stream handles for callers wiring a
-   stream into a custom downstream `LatticeReceiver` subgraph.
+6. **Zero-lock `#[inline]` Shape A lattice integration:** Parameterize
+   `EuhedralHttpServer<H: HttpService>` and client response handlers over concrete traits so
+   `TypedFrame<HttpFrame<...>>::execute` monomorphizes and inlines without extra `dyn` vtables.
+   Per-connection TCP sources (`TcpConnSource<H>`, `ClientConnSource<P>`) and per-socket QUIC
+   sources (`QuicEndpointSource<H>`, `ClientQuicSource<P>`) attach directly to
+   `ControlPlaneLattice` (letting multi-worker handle shuffling and per-handle `try_acquire()`
+   distribute connections without manual sharding), emit ready frames through a shared
+   `ReadyQueue` (`pull()` directly for unordered frames with zero core-queue hops, and `request()`
+   via `DownstreamSlot::fast_receiver()` for both ordered and unordered frames), and also expose
+   explicit `StreamSourceHandle` / `ClientResponseSource` `LatticeSource`s for custom subgraphs.
 7. **Two-stage configurable graceful server stop:** `StopPolicy` stops intake, emits HTTP/2
    two-phase `GOAWAY` / HTTP/3 `GOAWAY` / HTTP/1.1 `Connection: close`, signals `is_draining` and
-   `on_drain` to active streams, and arms a caller-configured `drain_limit` as a work-pool deadline wait,
-   escalating on timeout (or `stop_now`) to `kill_switch`, `on_cancel`, `RST_STREAM`,
-   `STOP_SENDING`, and socket close.
+   `on_drain` to active streams, and arms a caller-configured `drain_limit` on each source's
+   `Clock`-driven `Timeouts`, escalating on timeout (or `stop_now`) to `kill_switch`, `on_cancel`,
+   `RST_STREAM`, `STOP_SENDING`, and socket close, then delivers `stopped` waiters from
+   `StopBarrier`'s own `ReadyQueue`.
 8. **Pluggable, cancellable non-blocking DNS:** Provide a `DnsResolver` trait backed by a
-   first-party sans-IO RFC 1035 / RFC 6891 EDNS0 UDP+TCP resolver over `AsyncIo` and the work pool's deadline waits,
-   giving instant `OpId` and deadline-wait cancellation with zero helper threads and zero external
-   DNS crates.
+   first-party sans-IO RFC 1035 / RFC 6891 EDNS0 UDP+TCP resolver (`AsyncDnsResolver` / `DnsActor`
+   on `Station`) over `AsyncIo` and `Clock`-driven `Timeouts`, emitting result and stop frames
+   directly through its own `Station` `ReadyQueue` with zero `QueueIngestSink`, instant `OpId`
+   and timer cancellation, zero helper threads, and zero external DNS crates.
 
 ### 1.2 Non-Negotiable RustEE Standing Rules
 
@@ -119,15 +124,17 @@ Every module, public signature, and test in this design is bound by five workspa
 
 ### 2.1 Workspace Crate Layering
 
-`euhedral-gpu/tests/layering.rs` enforces a strict DAG across all workspace manifests (`theirs < own`):
+`tests/layering.rs` enforces a strict DAG across all workspace manifests (`theirs < own`):
 
 ```text
-Layer 7: euhedral-benchmarks
-Layer 6: euhedral-gpu
-Layer 5: euhedral-net          euhedral-memory
+Layer 7: euhedral-net
             |    |    \
-Layer 4: euhedral-io   euhedral-graph
-            |            /
+Layer 6: euhedral-io   |
+            |    |     |
+Layer 5: euhedral-memory
+            |    |
+Layer 4: euhedral-graph
+            |
 Layer 3: euhedral-core
             |
 Layer 2: euhedral-hardware-utils
@@ -139,18 +146,17 @@ Layer 0: euhedral-hashing
 
 Key consequences enforced by `layering.rs`:
 
-- `euhedral-net` (layer 5) depends on `euhedral-hashing` (0), `euhedral-data-structures` (1),
+- `euhedral-net` (layer 7) depends on `euhedral-hashing` (0), `euhedral-data-structures` (1),
   `euhedral-hardware-utils` (2, dev-dependency and optional placement helpers), `euhedral-core` (3),
-  `euhedral-graph` (4, the work pool and `Sequencer`), and `euhedral-io` (4, `AsyncIo` and
-  `IoMemory`).
-- `euhedral-net` **cannot** depend on `euhedral-memory` (also layer 5). Instead, `euhedral-net`
-  uses `euhedral-data-structures`'s lock-free queues (`MpscQueue`, `MpmcQueue`, `SpscQueue`),
-  single-owner collections (`Slab`, `IndexedHeap`, `ListHead`, `ListLink`, `IndexPool`, plus a new
-  reusable power-of-two backward-shift `U32SlotMap` using `euhedral_hashing::hasher_api::mix32`),
-  its own bounded `BufferPool` of `Bytes` slabs, and `euhedral-io::OwnedSlice::from_io_memory` so
-  higher-layer callers holding `euhedral-memory` arenas can wrap regions in
-  `Piece::from_owned_memory(...)` without a reverse crate dependency or `unsafe` in `euhedral-net`.
-- `euhedral-io` (layer 4) gains zero upward dependencies; its new socket, UDP, vectored, and kTLS
+  `euhedral-graph` (4, `Clock` and `Sequencer`), and `euhedral-io` (6, `AsyncIo` and `IoMemory`).
+- `euhedral-net` uses `euhedral-data-structures`'s lock-free `MpscQueue` / `PointerMpscQueue`
+  (zero `MpmcQueue` anywhere in `euhedral-net/src/`), `ClaimCell`, `ClosableCount`, single-owner
+  collections (`Slab`, `IndexedHeap`, `ListHead`, `ListLink`, `IndexPool`, and power-of-two
+  backward-shift `U32SlotMap` using `euhedral_hashing::hasher_api::mix32`), its own bounded
+  `BufferPool` of `Bytes` slabs, and `euhedral-io::OwnedSlice::from_io_memory` so callers holding
+  `IoMemory` regions can wrap them in `Piece::from_owned_memory(...)` with zero `unsafe` in
+  `euhedral-net`.
+- `euhedral-io` (layer 6) gains zero upward dependencies; its socket, UDP, vectored, and kTLS
   operations depend only on `bytes` and its existing `libc`, `io-uring`, and `windows-sys` crates.
 
 ### 2.2 External Dependency Audit and Selection
@@ -212,7 +218,7 @@ with the exact same features as the `production` world. Therefore:
 
 ---
 
-## 3. `euhedral-io` Layer-4 Extensions
+## 3. `euhedral-io` Layer-6 Extensions
 
 All operating-system socket calls, `msghdr`/`iovec`/`cmsghdr` pointers, `WSABUF` arrays, `SOL_TLS`
 kernel structures, and overlapped handle states live inside `euhedral-io` (`src/lib.rs`,
@@ -536,27 +542,32 @@ ownership, `SourceCell`, `TypedFrame`, and lock-free hot-path invariants:
 | `GrpcFrame.CommunicationMethod` (`SINGLE_RESPONSE`, `CLIENT_STREAM`, `SERVER_STREAM`, `BIDI`) | `CommunicationMethod` (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`) | Identical 4-shape taxonomy governing auto-completion and stream-credit rules across HTTP/1.1, HTTP/2, and HTTP/3. |
 | `GrpcFrame` (`AbstractFrame`, `respond`, `complete`, `sendError`, `doFinallyWithError`, `replace`) | `HttpFrame<C>` inside `TypedFrame<HttpFrame<C>>` | Thin 8-byte `TypedFrame` pointer (`FrameHead` at offset 0); `C` is monomorphized so `execute` inlines with zero extra `dyn` vtable dispatch; `do_finally_with_error` emits error reply/reset and recycles to `FrameManager`. |
 | `GrpcMessage` (`headers` + `ByteString` + `isOrdered`) | `InboundEvent` (`RequestHead` / `ResponseHead` + `PieceChain` + `Headers` trailers + `ordered: bool`) | Zero-copy non-contiguous `PieceChain` and pooled `Headers` (sliced into receive `Piece`s) instead of copying payloads into a contiguous byte array. |
-| `EuhedralGrpcServer` (`processSingle` via `SingleUseSource.wrap`, `processStream` via `addUpstream`) | `EuhedralHttpServer<H: HttpService>` + persistent `ConnSource<H>` / `QuicEndpointSource<H>` | Avoids calling `ControlPlaneLattice::add_upstream` (`LifecycleMutex`) per request: each persistent connection/endpoint `LatticeSource` emits recycled `HttpFrame<H>`s directly within banked `demand`. Optional `StreamSourceHandle` exposes a dedicated `LatticeSource` per stream when wiring into custom subgraphs. |
-| `EuhedralGrpcServerHandler` (`LatticeSource`, `FrameManager`, `MpmcQueue` `responseQueue`, `onReady`, `pending`, `killSwitch`) | `ConnState` / `StreamSlot` inside `SourceCell` + `FrameManager` + `MpscQueue<OutboundCmd>` | Drains outbound responses/pieces in bounded batches on socket send readiness (`drain(..., batch_limit)`), tracks per-stream demand credit, and flips `Arc<AtomicBool>` `kill_switch` on peer cancel/reset/close. |
-| `EuhedralGrpcClient` + `EuhedralGrpcClientHandler` + `ServerHandle` (`send`, `cancel`, `onError`) | `EuhedralHttpClient` + `PoolShardSource` + `ClientStreamHandle` (`send_pieces`, `send_trailers`, `complete`, `cancel`, `error`) | Adds caller-configured keep-alive/H2/H3 connection pooling, non-blocking DNS, redirects, range parsing, and caller-supplied `RetryPolicy` while keeping identical 4-shape `ClientStreamHandle` ergonomics. |
+| `EuhedralGrpcServer` (`processSingle` via `SingleUseSource.wrap`, `processStream` via `addUpstream`) | `EuhedralHttpServer<H: HttpService>` + per-connection `TcpConnSource<H>` / `QuicEndpointSource<H>` + `StopBarrier` | Each accepted TCP connection attaches one `TcpConnSource<H>` directly to `ControlPlaneLattice` (distributing work via multi-worker handle shuffling and per-handle `try_acquire()` without manual sharding); unordered `HttpFrame<H>`s and woken waiters pull straight out of `ReadyQueue` (`pull()`), while ordered frames and the single `KeySlot` drain via `request()` + `DownstreamSlot::fast_receiver()`. Optional `StreamSourceHandle` exposes a dedicated `LatticeSource` per stream for custom subgraphs. |
+| `EuhedralGrpcServerHandler` (`LatticeSource`, `FrameManager`, `MpmcQueue` `responseQueue`, `onReady`, `pending`, `killSwitch`) | `TcpConnState` / `ActiveStream` inside `SourceCell` + `FrameManager` + `MpscQueue<OutboundCmd>` + `ReadyQueue` | Drains outbound responses/pieces in bounded batches on socket send readiness (`drain(..., batch_limit)`), tracks per-stream demand credit, flips `Arc<AtomicBool>` `kill_switch` on peer cancel/reset/close, and emits ready frames/waiters through `ReadyQueue` with zero `MpmcQueue` and zero `QueueIngestSink`. |
+| `EuhedralGrpcClient` + `EuhedralGrpcClientHandler` + `ServerHandle` (`send`, `cancel`, `onError`) | `EuhedralHttpClient<P>` + `ClientCoordinator<P>` + per-connection `ClientConnSource<P>` / `ClientQuicSource<P>` + `ClientStopSource` + `ClientStreamHandle` | Adds caller-configured keep-alive/H2/H3 connection pooling, non-blocking DNS, redirects, range parsing, caller-supplied `RetryPolicy`, and unified `DirectReadyDelivery` / `BufferedSourceDelivery` across parallel per-connection sources. |
 
 ### 4.2 Module Layout of `euhedral-net`
 
 ```text
 euhedral-net/src/
   lib.rs              // Public exports, `#![forbid(unsafe_code)]`, README doctest harness
-  piece.rs            // `Piece`, `PieceChain`, `BufferPool` (lock-free recycled slab of `Bytes`)
-  message.rs          // `Version`, `Method`, `HeaderName`, `KnownHeader`, `Headers`, `RequestHead`,
-                      // `ResponseHead`, `RangeSpec`, `ContentRange`, `RetryAfter`, `Authority`
-  frame.rs            // `CommunicationMethod`, `InboundEvent`, `HttpFrame<C>`, `ServerResponder`,
-                      // `ServerStreamSender`, `ClientResponder`, `StreamSourceHandle`
-  error.rs            // `ParseError`, `WriteError`, `ProtocolError`, `NetError`, `CallStage`,
-                      // `ErrorReplyContext`, `ErrorReply`, `ErrorReplyFormatter`
+  piece.rs            // `Piece`, `PieceChain`, `BufferPool` (recycled slab of `Bytes`)
+  message.rs          // `Version`, `Method`, `HeaderName`, `KnownHeader`, `HeaderList`, `RequestHead`,
+                      // `ResponseHead`, `ByteRange`, `ContentRange`, `RetryAfter`, `Authority`
+  frame.rs            // `CommunicationMethod`, `ServerInbound`, `HttpFrame<C>`, `ServerResponder`,
+                      // `DetachedResponder`, `ServerStreamSender`, `ClientStreamHandle`,
+                      // `CancelHandle`, `DrainHandle`, `PeerEofHandle`, `StreamTxBudget`,
+                      // `ClaimCell`-backed `FrameNotifySlot`, `StreamSourceHandle`
+  station.rs          // `ReadyQueue`, `WeakReadySink`, `Station<T>`, `Drive`, `Post<T>`
+  timeouts.rs         // Per-source `Timeouts<E>` min-heap and `Timer` cancellation handles
+  error.rs            // `ProtocolError`, `Refused`, `RefuseReason`, `ServerErrorOrigin`,
+                      // `StreamAbortReason`, `StreamClientError`, `ErrorReplyFormatter`
   parse.rs            // Pure sans-IO HTTP/1.1 incremental `RequestParser`, `ResponseParser`,
                       // strict chunked decoder, trailer policy, smuggling defenses
   write.rs            // Pure sans-IO HTTP/1.1 head, chunked, and vectored piece encoder
   proto/
-    mod.rs            // Unified `CodecEvent` and per-protocol stream multiplexer traits
+    mod.rs            // Shared protocol helpers and feature-gated exports
+    huffman.rs        // Canonical RFC 7541 Huffman encoder/decoder shared by HPACK and QPACK
     h1.rs             // HTTP/1.1 connection engine (keep-alive, pipelining, 100-continue, linger)
     h2/
       mod.rs          // HTTP/2 connection & stream state machine (`Slab<H2Stream>`, flow control)
@@ -568,18 +579,28 @@ euhedral-net/src/
       qpack.rs        // RFC 9204 static table, optional dynamic table, encoder/decoder stream state
   tls.rs              // `TlsServerConfig`, `TlsClientConfig`, `TlsOffloadMode`, sans-IO `rustls`
                       // handshake driver, lossless Linux kTLS transition, QUIC `rustls` bridge
-  dns.rs              // `DnsResolver` trait, RFC 1035/EDNS0 wire codec, `AsyncDnsResolver`
+  dns.rs              // `DnsResolver` trait, RFC 1035/EDNS0 wire codec, `DnsCache`, `DnsResolverConfig`
+  dns/
+    async_resolver.rs // `AsyncDnsResolver` / `DnsActor` (`Station`-backed, pullable, zero `QueueIngestSink`)
   server/
-    mod.rs            // `EuhedralHttpServer<H>`, `ServerConfig`, `StopPolicy`, `ServerHandle`, `Counters`
-    listener.rs       // TCP listener `LatticeSource` and connection registry
-    conn.rs           // TCP (plain/TLS/kTLS, ALPN h1/h2) `ConnSource<H>` `LatticeSource`
+    mod.rs            // `EuhedralHttpServer`, `HttpServerConfig`, `StopPolicy`, `StopBarrier`, `HttpServerHandle`
+    listener.rs       // `TcpListenerSource<H>` (`Station`-backed TCP accept attaching `TcpConnSource<H>`)
+    conn.rs           // Per-connection `TcpConnSource<H>` `LatticeSource` (plain/TLS/kTLS, ALPN h1/h2)
+    h1.rs             // HTTP/1.1 dispatch, `euhedral_graph::Sequencer` pipelining (`H1Pipeline`), RFC 9112 barriers
+    h2.rs             // HTTP/2 stream dispatch, flow-control credit replenishment, outbound encoding
+    tls_io.rs         // TCP and TLS/kTLS `IoFrame` adapters and transport state for `TcpConnSource<H>`
     quic.rs           // UDP QUIC/HTTP/3 `QuicEndpointSource<H>` `LatticeSource`
   client/
-    mod.rs            // `EuhedralHttpClient`, `ClientConfig`, `CallOptions`, `ClientStreamHandle`
-    pool.rs           // Caller-sized H1/H2/H3 connection pool (`Slab`, `ListHead`, `IndexedHeap`)
-    call.rs           // Per-request state machine: DNS -> pool/connect -> redirect -> retry -> stream
+    mod.rs            // `ClientConfig`, `CallOptions`, `NetError`, `ClientResponseHandler`, `ClientResponseSource`
+    pool.rs           // Caller-sized H1/H2/H3 `ConnectionPool` (`CleanH1Conn`, `Slab`, `ListHead`, `IndexedHeap`)
+    range.rs          // `RangeFallbackPolicy`, `BodyAccounting`, `validate_range_response`
     redirect.rs       // `RedirectConfig`, `CredentialStripRule`, `RedirectSanitizer`
     retry.rs          // `RetryPolicy`, `RetryContext`, `RetryTrigger`, `RetryDecision`
+    delivery.rs       // Unified `DirectReadyDelivery<R>` + generic `BufferedSourceDelivery<E>` + `CallState`
+    tls_io.rs         // TCP/TLS/kTLS `IoFrame` adapters and transport state for `ClientConnSource<P>`
+    conn.rs           // Per-connection TCP/TLS `ClientConnSource<P>` `LatticeSource` (H1/H2)
+    h3.rs             // Per-UDP-family QUIC/HTTP/3 `ClientQuicSource<P>` `LatticeSource`
+    coordinator.rs    // `ClientCoordinator<P>`, `ClientStopSource`, and public `EuhedralHttpClient<P>`
 ```
 
 ### 4.3 Non-Contiguous Pieces (`Piece`, `PieceChain`) and Zero-Allocation Message Heads
@@ -617,10 +638,11 @@ pub struct PieceChain {
   `is_empty()`, `advance(consumed_bytes)` (consumes a prefix in place across segment boundaries),
   and `drain_into_vectored(&mut self, out: &mut VectoredBuf, max_bytes: usize)` (moves slices
   directly into `euhedral_io::VectoredBuf` with zero byte copies).
-- **`BufferPool`:** Each `ConnSource` / `QuicEndpointSource` / `PoolShard` holds a bounded
-  free-list pool of fixed-size slab blocks (`BytesMut` blocks carved into `Bytes` slices and
-  reclaimed when refcount returns to 1). Steady-state receives read into a pooled block, freeze the
-  filled prefix as a `Piece`, and retain the remaining tail capacity for the next read.
+- **`BufferPool`:** Each `TcpConnSource`, `QuicEndpointSource`, `ClientConnSource`, and
+  `ClientQuicSource` holds a bounded free-list pool of fixed-size slab blocks (`BytesMut` blocks
+  carved into `Bytes` slices and reclaimed when refcount returns to 1). Steady-state receives read
+  into a pooled block, freeze the filled prefix as a `Piece`, and retain the remaining tail
+  capacity for the next read.
 - **Zero-allocation `Headers`, `RequestHead`, and `ResponseHead`:**
   - `KnownHeader` (`#[repr(u8)]`) enumerates the 72 standard HTTP/1.1, HPACK, and QPACK header names
     (`Host`, `ContentLength`, `ContentType`, `TransferEncoding`, `Connection`, `Accept`,
@@ -748,21 +770,9 @@ Execution and finalizer contract (mirroring `GrpcFrame.java`):
     `RST_STREAM(INTERNAL_ERROR)` / `H3_INTERNAL_ERROR` / chunked stream cut if response headers
     were already sent -- and then credits consumed bytes and recycles the frame.
 
-### 4.5 `EuhedralHttpServer<H: HttpService>` and Zero-Lock `LatticeSource` Dispatch
+### 4.5 `EuhedralHttpServer<H: HttpService>` and Shape A `LatticeSource` Dispatch
 
 ```rust
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ConnectionSharding {
-    /// Pre-attaches one `ConnGroupSource<H>` per lattice worker at `serve()` startup (default),
-    /// resolved from `lattice` so `ServerConfig::default()` needs no lattice reference.
-    #[default]
-    PerWorker,
-    /// Pre-attaches an explicit number of `ConnGroupSource<H>` shards at `serve()` startup.
-    Fixed(NonZeroUsize),
-    /// Attaches a dedicated `ConnSource<H>` per accepted TCP connection via `add_upstream`.
-    PerConnection,
-}
-
 pub trait HttpService: Clone + Send + Sync + 'static {
     /// Inspects the parsed request head before body frames are emitted, choosing the
     /// `CommunicationMethod`, whether frames of this stream must stay ordered on one CPU
@@ -782,53 +792,92 @@ pub trait HttpService: Clone + Send + Sync + 'static {
 }
 ```
 
-How `EuhedralHttpServer<H>` avoids hot-path locks while honoring lattice backpressure:
+How `EuhedralHttpServer<H>` schedules connections directly on `ControlPlaneLattice` (Shape A):
 
-1. **Startup / Cold Path (`ES-2`, `ES-5`):** `EuhedralHttpServer::serve(...)` validates
-   `ServerConfig` (including `sharding: ConnectionSharding`, `outbound_drain_batch: usize` default
-   `32`, `max_outbound_cmds: usize`, `max_interim_responses: usize`, and protocol limits), binds the
-   TCP listener (for HTTP/1.1 + HTTP/2) and/or UDP socket(s) (for HTTP/3), and attaches the
-   listener source, TCP shard sources, and QUIC endpoint source(s) to `ControlPlaneLattice` via
-   `add_upstream`.
-2. **Connection Shards (`ConnGroupSource<H>` vs `ConnSource<H>`):** With the default
-   `ConnectionSharding::PerWorker` (or `Fixed(n)`), `serve()` pre-attaches `ConnGroupSource<H>`
-   shards once at startup so **even `accept` takes zero `LifecycleMutex` locks** and zero
-   `add_upstream` calls ever occur after `serve()` starts. `ConnectionSharding::PerConnection`
-   remains available for deployments with few long-lived connections that prefer isolated per-socket
-   sources.
-3. **Inside each Shard / Endpoint `LatticeSource` (`SourceCell`):**
-   - Owns plain state: `Slab<Connection>`, `FrameManager<FrameInit, HttpFrame<H>>`, `BufferPool`,
-     two distinct lock-free inbound queues, and a `ready_frames` queue:
+1. **Startup / Cold Path (`ES-2`, `ES-5`):** `EuhedralHttpServer::serve(...)` (or
+   `serve_with_listener(...)`) validates `HttpServerConfig` (including `max_connections`,
+   `outbound_drain_batch` default `32`, `max_outbound_cmds` default `1024`,
+   `max_stream_tx_bytes` default `Some(1 MiB)`, `max_h1_pipelined_requests` default `16`, and
+   protocol limits), binds the TCP listener (for HTTP/1.1 + HTTP/2) and/or UDP socket (for HTTP/3),
+   and attaches `TcpListenerSource<H>`, `QuicEndpointSource<H>`, and `StopBarrier` directly to
+   `ControlPlaneLattice`.
+2. **Per-Connection TCP Sources (`TcpConnSource<H>`):** Rather than manual connection sharding,
+   `TcpListenerSource<H>` (`Station`-backed with `AcceptIoFrame`) accepts sockets via
+   `AsyncIo::accept_frame_with`, enforces `max_connections`, and spawns + attaches one
+   per-connection `TcpConnSource<H>` directly to `ControlPlaneLattice`. Multi-worker Fisher-Yates
+   handle shuffling and per-handle `try_acquire()` distribute active connections automatically
+   across all workers with zero manual sharding policy.
+3. **Shared `ReadyQueue`, `WeakReadySink`, and `Station<T>` (`src/station.rs`):**
+   - `ReadyQueue` (`PointerMpscQueue<FrameBox>` + single-frame `peeked: Option<FrameBox>` inside
+     `SourceCell` + `ClosableCount` drain-before-complete guard) is shared by `Station<T>`,
+     `TcpConnSource<H>`, `QuicEndpointSource<H>`, `StopBarrier`, `ClientCoordinator<P>`,
+     `ClientConnSource<P>`, `ClientQuicSource<P>`, and `ClientStopSource`.
+   - `LatticeSource::pull(consumer, stop, demand)` drains ready frames (unordered `HttpFrame`s,
+     woken stream waiters, DNS completions, stop waiters) directly with zero core-queue hops,
+     stopping before any frame where `stop(&frame)` returns `true` and retaining it in `peeked`
+     without banking demand, taking `KeySlot`, or executing protocol work.
+   - `LatticeSource::request(demand)` first drains both ordered and unordered ready frames
+     (starting with `peeked`) via `DownstreamSlot::fast_receiver()`, then pushes the single
+     reusable `KeySlot` frame only if remaining demand > 0 and inbox/outbound/timer work is due.
+     No `KeyFrame::execute()` ever calls `downstream.push()` directly; protocol execution only
+     enqueues ready frames into `ReadyQueue`.
+   - External stream handles (`CancelHandle`, `DrainHandle`, `PeerEofHandle`, `StreamTxBudget`)
+     and `ClientStopSource`'s `cancel_waiters` hold a `WeakReadySink` (`Weak<ReadyQueue>`) rather
+     than a strong `Arc<ReadyQueue>` so undrained frames inside a `ReadyQueue` can never form a
+     reference cycle on immediate `complete()`.
+4. **Inside `TcpConnSource<H>` and `QuicEndpointSource<H>` (`SourceCell`):**
+   - Owns plain connection state (`TcpConnState<H>` / `QuicState<H>`), a `FrameManager` for
+     recycled `HttpFrame<H>`s, a `BufferPool`, per-source `Clock`-driven `Timeouts`, and two
+     distinct lock-free inbound queues:
      - **`OutboundCmd` queue (`MpscQueue::bounded(config.max_outbound_cmds)`):** Carries caller
-       `respond` / `send_pieces` / `send_trailers` / `reset` commands. Uses `MpscQueue::bounded`
-       (never `MpscQueue::with_pool`, which is unbounded at `u64::MAX`) so exceeding
-       `max_outbound_cmds` returns `Err(Refused)` immediately with caller `PieceChain`/`Headers`
-       untouched.
+       `respond` / `send_pieces` / `send_trailers` / `reset` commands. When full or closed,
+       `ServerResponder` / `DetachedResponder` / `ServerStreamSender` returns `Err(Refused)`
+       immediately with caller `PieceChain`/`HeaderList` untouched.
      - **`ControlInbox` (`MpscQueue::with_pool`):** Dedicated non-refusable internal queue carrying
-       only bounded-count shard lifecycle and credit events (`StreamCreditReplenished`,
-       `ReloadTls(Arc<TlsServerConfig>)`, `DrainOrStop`). Separating `ControlInbox` from
-       `OutboundCmd` guarantees that frame-recycle window credits and control transitions can never
-       be blocked or refused when caller outbound buffers are full.
-   - `LatticeSource::request(demand)` banks `demand` (`AtomicU64`), hands out up to `demand`
-     ready `TypedFrame<HttpFrame<H>>`s via `if let Some(rx) = self.downstream.receiver() {
-     rx.push(frame.into_box()); }`, and pushes its single reusable `KeySlot` pump frame whenever
-     socket completions, `ControlInbox` events, or `OutboundCmd` items are pending.
-   - The shard's key frame drains `ControlInbox` first, then drains up to
-     `ServerConfig::outbound_drain_batch` (default `32`, matching `EuhedralGrpcServerHandler.onReady`;
-     mirrored on `ClientConfig::outbound_drain_batch`) outbound commands per connection and issues
-     one coalesced `AsyncIo::send_vectored_frame_with`.
-4. **Optional Per-Stream `LatticeSource` (`StreamSourceHandle`):** When `HttpService::classify`
-   returns `RouteDecision::AttachSubgraph(method, receiver_builder)` for a `ClientStream` or `Bidi`
-   endpoint, `euhedral-net` constructs a lightweight `StreamSourceHandle` implementing
-   `LatticeSource` directly (mirroring `EuhedralGrpcServerHandler` 1:1) and passes it to
-   `receiver_builder`, translating `StreamSourceHandle::request(demand)` directly into that single
+       bounded-cardinality lifecycle, I/O completion, and credit events (`StreamCreditReplenished`,
+       `ReloadTls`, stop/drain escalation). Separating `ControlInbox` from `OutboundCmd` ensures
+       window credits and shutdown transitions are never blocked when caller outbound queues fill.
+   - The source's key frame drains `ControlInbox` first, drains up to `outbound_drain_batch`
+     outbound commands per pump turn, issues coalesced `AsyncIo::send_vectored_frame_with` writes,
+     and enqueues ready `HttpFrame<H>`s into `ReadyQueue`.
+5. **Optional Per-Stream `LatticeSource` (`StreamSourceHandle`):** When `HttpService::classify`
+   returns `RouteDecision::AttachSubgraph` for a `ClientStream` or `Bidi` endpoint, `euhedral-net`
+   constructs a `StreamSourceHandle` implementing `LatticeSource` directly (`pull()` + `request()`
+   via `DownstreamSlot::fast_receiver()`), translating downstream demand directly into that single
    stream's H2 `WINDOW_UPDATE` / H3 stream credit / H1 `recv` gate.
 
-### 4.6 `EuhedralHttpClient<P>` and `ClientStreamHandle`
+### 4.6 `EuhedralHttpClient<P>`, Per-Connection Sources, and Unified Response Delivery
 
 `EuhedralHttpClient<P>` is parameterized over `P: RetryPolicy = NoRetryPolicy` (monomorphized, zero
 `dyn` retry dispatch) and mirrors `EuhedralGrpcClient` (`unaryRequest`, `clientStream`,
 `serverStream`, `bidirectionalStream`, `ServerHandle`) across HTTP/1.1, HTTP/2, and HTTP/3:
+
+- **Per-connection client source topology (`src/client/`):**
+  - **`ClientCoordinator<P>` (`client/coordinator.rs`):** `Station`-backed `LatticeSource` owning
+    `ConnectionPool`, DNS dispatch, call deadlines, retry/backoff timers, redirect transitions,
+    active call routing, and post-close backpressured deliveries.
+  - **`ClientConnSource<P>` (`client/conn.rs`):** One per-connection `LatticeSource` attached
+    directly to `ControlPlaneLattice` per live TCP/TLS HTTP/1.1 or HTTP/2 connection, owning its
+    own `SourceCell<ConnState<P>>`, `AsyncIo` recv/send loop (`client/tls_io.rs`), TLS/kTLS state,
+    `ReadyQueue`, and H1/H2 codec so independent connections progress in parallel across workers.
+    Pre-wire races against an idle H1 socket closed by the peer or an H2 connection entering drain
+    bounce the call back to `ClientCoordinator<P>` without committing wire bytes or consuming a
+    caller retry attempt.
+  - **`ClientQuicSource<P>` (`client/h3.rs`):** One per-UDP-family (IPv4 / IPv6) `LatticeSource`
+    attached directly to `ControlPlaneLattice` for client QUIC / HTTP/3 connections, GRO/GSO
+    datagram I/O, and multiplexed `IndexedHeap<Instant>` timers.
+  - **`ClientStopSource` (`client/coordinator.rs`):** Dedicated `LatticeSource` holding two
+    `ReadyQueue`s (`cancel_waiters` handed to `CancelHandle` via `WeakReadySink`, plus
+    `stop_waiters` for `EuhedralHttpClient::stop` frames) and a `ClosableCount` intake guard so
+    concurrent call submitters settle cleanly before shutdown completes, with zero `QueueIngestSink`.
+- **Unified response delivery (`client/delivery.rs`):**
+  - **`DirectReadyDelivery<R>`:** Used by callback-based calls (`unary`, `client_stream`,
+    `server_stream`, `bidi_stream`). Emits ordered `SourceEventFrame<R>`s straight into the owning
+    source's `ReadyQueue` (no per-call `MpscQueue`, no drain-frame indirection, no `QueueIngestSink`).
+  - **`BufferedSourceDelivery<E: ResponseFrameEncoder>`:** Single generic adapter backing both
+    `server_stream_source` (`HandlerEventEncoder<R>`) and `bidi_stream_source` (`RawEventEncoder`),
+    buffering and flushing response frames into `ClientResponseSource` (`StreamSourceHandle`) under
+    downstream demand with backpressure.
 
 ```rust
 pub trait ClientResponseHandler: Send + 'static {
@@ -944,13 +993,13 @@ without head-of-line or recycle-wakeup deadlocks:
    keeping connection-level `MAX_DATA` sized to prevent single-stream starvation), and frame recycle
    wakes `QuicEndpointSource` via its `ControlInbox` + `KeySlot` to resume reading paused streams.
 
-### 4.8 Shared Kill Switch (`Arc<AtomicBool>`) and Drain Notification
+### 4.8 Shared Kill Switch (`Arc<AtomicBool>`), `ClaimCell` Waiters, and `StreamTxBudget`
 
 Every request/stream allocates or reuses (when the previous switch stayed `false`) an
 `Arc<AtomicBool>` `kill_switch` installed on every `HttpFrame` of that stream via
 `FrameHeader::with_kill_switch(stream_id_hash, Some(kill_switch.clone()))`:
 
-- **Triggers that set `kill_switch.store(true, Ordering::Release)`:**
+- **Triggers that set `kill_switch` (`SeqCst` via `FrameNotifySlot::trigger`):**
   - Peer TCP RST / premature EOF before request/response framing ends.
   - Peer HTTP/2 `RST_STREAM` or connection `GOAWAY` with error / stream ID above `last_stream_id`.
   - Peer HTTP/3 `RESET_STREAM`, `STOP_SENDING`, or connection close.
@@ -958,12 +1007,24 @@ Every request/stream allocates or reuses (when the previous switch stayed `false
   - Server graceful stop `drain_limit` expiration or `ServerHandle::stop_now`.
 - **Automatic lattice effect:** RustEE's `AbstractExecutor::run` checks `frame.is_alive()` before
   `execute`: any queued `HttpFrame` of a killed stream skips `execute` and goes straight to
-  `do_finally` -> `recycle`. Long-running handlers inspect `header.is_alive()` or register a
-  one-shot wakeup frame via `responder.on_cancel(frame)`.
-- **Separate `draining` signal (`is_draining` / `on_drain`):** Graceful server stop does **not**
-  falsely claim the peer canceled; it sets a distinct `draining: Arc<AtomicBool>` flag and offers
-  any registered `on_drain(frame)` so streaming handlers can emit final summary chunks/trailers and
-  call `complete()` cleanly before `drain_limit` expires.
+  `do_finally` -> `recycle`.
+- **`ClaimCell`-backed `FrameNotifySlot` (`CancelHandle`, `DrainHandle`, `PeerEofHandle`):**
+  - Rather than allocating bounded-1 `MpmcQueue`s per handle, each notification handle embeds an
+    inline `ClaimCell<Option<FrameBox>>` paired with its atomic flag (`kill_switch`, `draining`,
+    or `peer_eof`) via `SeqCst` Dekker handoff and an optional `WeakReadySink` (`Weak<ReadyQueue>`)
+    pointing at the owning source's `ReadyQueue` (zero `MpmcQueue` and zero `QueueIngestSink`).
+  - `DrainHandle` (`is_draining` / `on_drain`) signals graceful server stop without falsely
+    claiming peer cancellation.
+  - `PeerEofHandle` (`is_peer_eof` / `on_peer_eof`) signals peer half-close (TCP `FIN` or TLS
+    `close_notify`) distinct from cancellation so half-closed HTTP/1.1 streaming responses can
+    finish cleanly.
+- **`ClaimCell`-backed `StreamTxBudget` (`on_writable`):**
+  - Tracks per-stream unsent response bytes lock-free (`unsent_bytes: AtomicUsize`,
+    `closed: AtomicBool`, cap `HttpServerConfig::max_stream_tx_bytes` default `Some(1 MiB)`).
+  - Stores `(min_free_bytes, FrameBox)` atomically together inside a single
+    `ClaimCell<Option<(usize, FrameBox)>>` paired with `has_waiter: AtomicBool` and a
+    `WeakReadySink`, eliminating both per-stream `MpmcQueue` allocation and split-threshold races
+    on concurrent re-arm and byte release.
 
 ---
 
@@ -1255,7 +1316,28 @@ Invariants of `ChunkedDecoder` (configurable via `Limits`):
   `[prefix_piece, payload_piece, Piece::from_static(b"\r\n")]` into `VectoredBuf`, and appends
   `0\r\n` + validated trailers + `\r\n` on `complete()`. Payload `Piece` bytes are never copied.
 
-#### 6.1.4 Caller-Chosen Server Error Replies (`ErrorReplyFormatter`)
+#### 6.1.4 HTTP/1.1 Pipelining via `euhedral_graph::Sequencer` (`server/h1.rs`)
+
+`TcpConnSource<H>` supports concurrent execution of pipelined HTTP/1.1 unary requests while
+guaranteeing strict RFC 9112 in-order wire responses:
+
+- **Configurable bound (`HttpServerConfig::max_h1_pipelined_requests`, default `16`):** Must be at
+  least `1` (`0` is refused at startup with `HttpServerConfigError::ZeroMaxH1PipelinedRequests`).
+  Setting it to `1` serializes pipelined requests one at a time.
+- **Unordered pullable execution + `H1Pipeline` response ordering:** Eligible pipelined unary
+  requests (`CommunicationMethod::SingleResponse` without `Transfer-Encoding: chunked`,
+  `Expect: 100-continue`, or `Upgrade`) register a `Slot<H1SequencedOut>` in `H1Pipeline` (backed
+  by `euhedral_graph::Sequencer<Arc<Ticket<H1SequencedOut>>>`) and emit into `TcpConnSource`'s
+  `ReadyQueue` as unordered pullable `HttpFrame<H>`s. Workers may execute them in parallel in any
+  order, and `Sequencer` delivers concluded `H1SequencedOut` items strictly in request arrival
+  order for wire encoding.
+- **RFC 9112 pipelining barriers (`DeferredH1Barrier`):** Parsing pauses and holds a
+  `DeferredH1Barrier` whenever a request carries `Connection: close`, `Upgrade`,
+  `Expect: 100-continue`, chunked or streaming framing (`ClientStream`/`ServerStream`/`Bidi`),
+  `AttachSubgraph`, or a parse error, waiting until all preceding pipelined responses drain cleanly
+  out of `H1Pipeline` before starting the barrier request or trailing error reply.
+
+#### 6.1.5 Caller-Chosen Server Error Replies (`ErrorReplyFormatter`)
 
 Whenever the server itself generates an error response (before or instead of a handler response), it
 consults a caller-configured `ErrorReplyFormatter` on `ServerConfig`:
@@ -1768,7 +1850,14 @@ pub trait DnsResolver: Send + Sync + 'static {
 }
 ```
 
-Built-in `AsyncDnsResolver` architecture:
+Built-in `AsyncDnsResolver` architecture (`src/dns.rs` + `src/dns/async_resolver.rs`):
+
+- **Native `Station` delivery (zero `QueueIngestSink`):** `AsyncDnsResolver::start(lattice, io,
+  clock, config)` attaches `DnsActor` (`Station<DnsActor>`) directly to `ControlPlaneLattice`.
+  Query completion continuation frames and `stop` waiter frames are emitted straight into
+  `Station`'s `ReadyQueue` (`pull()` directly for unordered frames, `request()` via
+  `DownstreamSlot::fast_receiver()` for both ordered and unordered frames), and `Station::finish()`
+  drains all already-emitted frames before detaching when stopped or when the last handle drops.
 
 1. **Fast Paths & Safe Config Reload (`ES-7`, `#![forbid(unsafe_code)]`):**
    - IPv4 (`127.0.0.1`) and bracketed/plain IPv6 (`[::1]`) literals parse synchronously in O(1) with
@@ -1845,31 +1934,35 @@ Deterministic four-phase shutdown cascade (`ES-6`, idempotent):
 2. **Phase 2 -- Two-Phase Protocol Drain Announcement & Stream Drain Signal:**
    - **HTTP/1.1:** Active requests/streams mark their pending/ongoing response `Connection: close`.
    - **HTTP/2:** Sends initial `GOAWAY(last_stream_id = 0x7fff_ffff, NO_ERROR)` + `PING`; when the
-     `PING` `ACK` arrives or `goaway_rtt_grace` expires as a work-pool deadline wait, sends final
-     `GOAWAY(last_accepted_stream_id, NO_ERROR)` and refuses any stream with
-     `stream_id > last_accepted_stream_id` via `RST_STREAM(REFUSED_STREAM)` (`guaranteed_unprocessed = true`).
+     `PING` `ACK` arrives or `goaway_rtt_grace` expires on the connection's `Clock`-driven
+     `Timeouts`, sends final `GOAWAY(last_accepted_stream_id, NO_ERROR)` and refuses any stream
+     with `stream_id > last_accepted_stream_id` via `RST_STREAM(REFUSED_STREAM)`
+     (`guaranteed_unprocessed = true`).
    - **HTTP/3:** Sends initial `GOAWAY(max_permitted_bidi_stream_id)` on the H3 Control Stream;
-     when `goaway_rtt_grace` expires as a work-pool deadline wait, sends final
+     when `goaway_rtt_grace` expires on the endpoint's `Clock`-driven `Timeouts`, sends final
      `GOAWAY(first_unaccepted_bidi_stream_id)` and rejects every stream with
      `stream_id >= first_unaccepted_bidi_stream_id` (RFC 9114 section 5.2 inclusive `>=` boundary)
      via `H3_REQUEST_REJECTED` (`0x010b`, `guaranteed_unprocessed = true`).
-   - **Active Streams:** When `signal_active_streams` is `true`, sets `stream.draining.store(true,
-     Ordering::Release)` and offers every registered `on_drain` `FrameBox` once, letting long-lived
-     `ServerStream`, `ClientStream`, and `Bidi` handlers flush a clean end-of-stream.
+   - **Active Streams:** When `signal_active_streams` is `true`, sets `stream.draining` via
+     `DrainHandle::trigger_drain()` and emits every registered `on_drain` `FrameBox` once into the
+     owning source's `ReadyQueue`, letting long-lived `ServerStream`, `ClientStream`, and `Bidi`
+     handlers flush a clean end-of-stream.
 3. **Phase 3 -- Bounded Drain Timer & Escalation (`drain_limit`):**
-   - If `drain_limit` is `Some(d)`, arms one `Wait::Until(now + d)` park of `escalate` on the work pool.
-   - If all connections and streams finish before `now + d`, the cancelled deadline wait does nothing,
-     and its parked frame stays held until the earlier deadlines pass.
-   - If `d` expires (or `ServerHandle::stop_now(stopped)` was called), every remaining stream flips
-     `kill_switch.store(true, Ordering::Release)`, offers `on_cancel`, emits `RST_STREAM(CANCEL)` /
-     `quinn_proto::Connection::close(H3_NO_ERROR)` / TCP close, and cuts lingering sockets to
-     `stop_linger_limit`.
-4. **Phase 4 -- Zero-Pending Completion Barrier:**
-   - Exactly as `euhedral-net` guarantees today, `stopped: FrameBox` is offered to the caller's sink
-     **only** after: every listener/UDP/TCP `AsyncIo` `OpId` has reaped (`AsyncIo::pending` holds
-     zero operations of this server), every connection/endpoint `LatticeSource` has called
-     `complete()`, every `ServerResponder` / `ServerStreamSender` has settled, and all references to
-     `H`, `AsyncIo`, the work pool, and `ControlPlaneLattice` have been dropped.
+   - If `drain_limit` is `Some(d)`, arms one deadline timer for `now + d` in each active source's
+     `Timeouts` (driven by the server's `Clock`).
+   - If all connections and streams finish before `now + d`, the timer is canceled cleanly as the
+     source completes.
+   - If `d` expires (or `ServerHandle::stop_now(stopped)` was called), every remaining stream triggers
+     `CancelHandle::cancel()` (`kill_switch` + `on_cancel` into `ReadyQueue`), emits
+     `RST_STREAM(CANCEL)` / `quinn_proto::Connection::close(H3_NO_ERROR)` / TCP close, and cuts
+     lingering sockets to `stop_linger_limit`.
+4. **Phase 4 -- Zero-Pending Completion Barrier (`StopBarrier`):**
+   - `StopBarrier` is a `ReadyQueue`-backed `LatticeSource` attached for the lifetime of the server.
+     It emits every caller `stopped: FrameBox` waiter through its own `ReadyQueue` (`pull()` /
+     `request()` via `fast_receiver()`, zero `QueueIngestSink`) **only** after every listener,
+     TCP connection, and QUIC `AsyncIo` `OpId` has reaped, every server `LatticeSource` has drained
+     and completed, and all server references to `H`, `AsyncIo`, and `ControlPlaneLattice` have
+     dropped.
 
 ---
 
@@ -1886,7 +1979,7 @@ Deterministic four-phase shutdown cascade (`ES-6`, idempotent):
      liveness check, vtable lookup, `CommunicationMethod` branch, `StreamToken` read, and handler
      pointer load hit **one 64-byte L1 cache line**.
    - Both `FrameBox` and `TypedFrame<HttpFrame<C>>` implement `CompactPointer`, occupying a single
-     8-byte `PointerSlot` inside `PointerMpscQueue` / `PointerMpmcQueue` / `KeySlot`.
+     8-byte `PointerSlot` inside `PointerMpscQueue` / `ReadyQueue` / `KeySlot`.
 2. **Cache-Line Padded Server and Client Counters (`ES-22`):**
    - `ServerCounters` and `ClientCounters` partition frequently incremented request/stream counters,
      connection/pool counters, protocol frame counters, and rare error/fallback counters onto
@@ -1935,14 +2028,14 @@ HTTP/3 QUIC request-response cycle allocates **zero** heap blocks:
   scanned by `euhedral-core/tests/lock_scanner.rs` and compiled against workspace `clippy.toml`
   disallowed types (`std::sync::Mutex`, `RwLock`, `Condvar`, `Barrier`, `mpsc`).
 - **Cold-path synchronization (`#![forbid(unsafe_code)]`):**
-  - Server listener attachment and initial shard startup use `ControlPlaneLattice::add_upstream`
-    once during `EuhedralHttpServer::serve` (cold startup). With default
-    `ConnectionSharding::PerWorker` pre-attached `ConnGroupSource<H>` shards, even TCP `accept`
-    takes **zero** locks.
+  - Listener, QUIC endpoint, coordinator, stop-barrier, and per-connection TCP sources
+    (`TcpConnSource<H>`, `ClientConnSource<P>`) attach via `ControlPlaneLattice::add_upstream`
+    once at server/client startup or connection establishment (cold lifecycle boundary), while all
+    per-request, per-stream, per-frame, and per-packet data paths take **zero** locks.
   - Live TLS certificate rotation (`ServerHandle::reload_tls`) and DNS config reload
-    (`AsyncDnsResolver::reload_config`) enqueue immutable `Arc` snapshots via each shard or
-    resolver's non-refusable `ControlInbox` into its single-writer `SourceCell` (`ES-7`), requiring
-    zero locks, zero `unsafe`, and zero `AtomicPtr` raw-pointer hazards.
+    (`AsyncDnsResolver::reload_config`) enqueue immutable `Arc` snapshots via each source's
+    non-refusable `ControlInbox` into its single-writer `SourceCell` (`ES-7`), requiring zero
+    locks, zero `unsafe`, and zero `AtomicPtr` raw-pointer hazards.
   - If any cold lifecycle registry requires a `LifecycleMutex`, it is audited in
     `docs/euhedral-core/lock-free-hot-path-audit.md` with an explicit `LIFECYCLE(...)`
     reason tag, and debug builds abort immediately if ever entered inside a `HotScope`.
@@ -1953,16 +2046,16 @@ HTTP/3 QUIC request-response cycle allocates **zero** heap blocks:
 
 | Capability Requirement | Owning Modules and Types | Verification Coverage |
 |---|---|---|
-| HTTP/1.1 server & client (keep-alive, pipelining, `100 Continue`, HEAD, bounded `1xx` skip) | `proto::h1`, `parse`, `write`, `server::conn`, `client::call` | Sans-IO split parser/writer unit tests + loopback H1 server/client suite |
-| HTTP/2 server & client (`h2` TLS ALPN + `h2c` prior knowledge, HPACK, `U32SlotMap` multiplexing, signed `i32` flow control, `GOAWAY`, `PING`, `RST_STREAM`) | `proto::h2::{mod, frame, hpack}`, `server::conn`, `client::pool` | RFC 7541 HPACK vectors, RFC 9113 framing/validation/flood/window unit tests, loopback multiplexed H2 suite |
-| HTTP/3 server & client (QUIC over UDP via `quinn-proto`, RFC 9114 streams, critical-stream/GREASE/0-RTT rules, QPACK, two-phase `GOAWAY`, `Alt-Svc` hook) | `proto::h3::{mod, frame, qpack}`, `server::quic`, `client::pool` | Sans-IO H3/QPACK unit tests, simulated UDP loss/reorder tests, loopback H3 server/client suite |
+| HTTP/1.1 server & client (keep-alive, `Sequencer`-ordered pipelining, `100 Continue`, HEAD, bounded `1xx` skip) | `proto::h1`, `parse`, `write`, `server::{conn, h1}`, `client::{conn, coordinator}` | Sans-IO split parser/writer unit tests + loopback H1 server/client + pipelining suite |
+| HTTP/2 server & client (`h2` TLS ALPN + `h2c` prior knowledge, HPACK, `U32SlotMap` multiplexing, signed `i32` flow control, `GOAWAY`, `PING`, `RST_STREAM`) | `proto::h2::{mod, frame, hpack}`, `server::{conn, h2}`, `client::{conn, pool}` | RFC 7541 HPACK vectors, RFC 9113 framing/validation/flood/window unit tests, loopback multiplexed H2 suite |
+| HTTP/3 server & client (QUIC over UDP via `quinn-proto`, RFC 9114 streams, critical-stream/GREASE/0-RTT rules, QPACK, two-phase `GOAWAY`, `Alt-Svc` hook) | `proto::h3::{mod, frame, qpack}`, `server::quic`, `client::{h3, pool}` | Sans-IO H3/QPACK unit tests, simulated UDP loss/reorder tests, loopback H3 server/client suite |
 | Strict bidirectional HTTP/1.1 chunked transfer coding (bounded hex, overflow refusal, trailer policy, `allow_chunked_requests`, smuggling refusal, split reads) | `parse::ChunkedDecoder`, `Limits`, `TrailerPolicy`, `write::write_vectored_chunks` | 1-byte split equivalence tests, hex overflow/smuggling corpus, forbidden-trailer refusal tests |
 | Caller-chosen server error replies (custom status/headers/content-type/pieces for 4xx/5xx across H1/H2/H3 with `catch_unwind` containment) | `error::{ErrorReplyFormatter, ErrorReplyContext, ErrorReply}` | Custom JSON/problem-details formatter tests across `400`/`408`/`411`/`413`/`414`/`421`/`431`/`500`/`505`, panicking/invalid formatter fallback test |
 | Non-contiguous piece-based request & response bodies (zero flattening, `IoMemory` zero-copy bridge) | `piece::{Piece, PieceChain}`, `euhedral_io::{OwnedSlice, VectoredBuf, send_vectored_with}` | Multi-piece vectored send unit tests (`uring`, `positional`, `win::sim`) + pointer-identity zero-copy assertions |
-| Graceful server stop vs active streams (two-stage `StopPolicy`, two-phase H2/H3 `GOAWAY`, `is_draining`/`on_drain`, `drain_limit` -> `kill_switch`/`on_cancel`) | `server::{StopPolicy, ServerHandle}`, `frame::ServerResponder` | Deterministic `StepClock` drain-before-deadline and deadline-escalation tests across H1, H2, and H3 |
+| Graceful server stop vs active streams (two-stage `StopPolicy`, two-phase H2/H3 `GOAWAY`, `is_draining`/`on_drain`, `drain_limit` -> `kill_switch`/`on_cancel`, `StopBarrier`) | `server::{StopPolicy, HttpServerHandle, StopBarrier}`, `frame::ServerResponder` | Deterministic `StepClock` drain-before-deadline and deadline-escalation tests across H1, H2, and H3 |
 | Streaming client connection pool (caller caps incl. `max_total_connections`, `CleanH1Conn` typestate, H2/H3 `IndexedHeap`, stale-socket eviction) | `client::pool::{ConnectionPool, PoolConfig, CleanH1Conn}` | Pool cap, LRU eviction, stale-EOF transparent reconnect, and H2/H3 concurrency tests |
-| Client incremental body delivery, chunked & read-to-close responses | `client::call`, `frame::ClientResponseSource`, `parse::ResponseParser` | Piece-arrival ordering gate test (asserting piece 1 arrives while server withholds piece 2), TLS `close_notify` vs premature EOF test |
-| Client range requests (`206` + `Content-Range`, `200` ignored-range fallback, `416`, short/long `Content-Length`) | `message::{ByteRange, ContentRange}`, `client::call::RangeFallbackPolicy` | Valid/malformed `206` matrix, `200` `AcceptFullBody` vs `AbortOnFullBody` test, truncated/overlong body pool-eviction test |
+| Client incremental body delivery, chunked & read-to-close responses | `client::{delivery, conn, h3}`, `client::ClientResponseSource`, `parse::ResponseParser` | Piece-arrival ordering gate test (asserting piece 1 arrives while server withholds piece 2), TLS `close_notify` vs premature EOF test |
+| Client range requests (`206` + `Content-Range`, `200` ignored-range fallback, `416`, short/long `Content-Length`) | `message::{ByteRange, ContentRange}`, `client::range::RangeFallbackPolicy` | Valid/malformed `206` matrix, `200` `AcceptFullBody` vs `AbortOnFullBody` test, truncated/overlong body pool-eviction test |
 | Client redirects with structural credential stripping across all 3 `CredentialStripRule` modes | `client::redirect::{RedirectConfig, CredentialStripRule, RedirectSanitizer}` | Same-origin, same-host port-change, cross-host, and `https`->`http` matrix + `303 HEAD` preservation + `307`/`308` body replay |
 | Client refusal/retry policy hook (`429`, `503`, `401`/`403`, `425`, resets, `Retry-After`, header replacement, zero hardcoded schedules/caps) | `client::retry::{RetryPolicy, RetryContext, RetryTrigger}`, `message::RetryAfter` | Delta-seconds & HTTP-date `Retry-After` parser tests, `429`/`503`/`401` token-replacement retry test, `REFUSED_STREAM` vs committed-write test |
 | Client in-flight request/stream cancel & cancellable non-blocking DNS | `client::CancelHandle`, `ClientStreamHandle`, `dns::{DnsResolver, AsyncDnsResolver}` | Instant cancel during DNS UDP wait, TCP `TC=1` fallback, connect, retry timer, and mid-stream body transfer |
@@ -1979,7 +2072,7 @@ Every safety, protocol, security, and concurrency invariant is enforced structur
 |---|---|---|
 | Zero `unsafe` in `euhedral-net` | `#![forbid(unsafe_code)]` in `euhedral-net/Cargo.toml` and `src/lib.rs` (plus `OwnedSlice::from_io_memory` bridge in `euhedral-io`) | Compile failure on any `unsafe` block, fn, or trait impl in `euhedral-net`. |
 | Zero locks or blocking calls on hot paths | Workspace `clippy.toml` + `euhedral-core/tests/lock_scanner.rs` + `HotScope` | CI compile/test failure on `Mutex`/`RwLock`/threads; debug abort if `LifecycleMutex` taken in `HotScope`. |
-| Crate DAG acyclicity (`euhedral-net` layer 5, `euhedral-io` layer 4, `euhedral-data-structures` layer 1, `euhedral-hashing` layer 0) | `euhedral-gpu/tests/layering.rs` | Test failure if any manifest introduces a same-layer or upward dependency. |
+| Crate DAG acyclicity (`euhedral-net` layer 7, `euhedral-io` layer 6, `euhedral-data-structures` layer 1, `euhedral-hashing` layer 0) | `tests/layering.rs` | Test failure if any manifest introduces a same-layer or upward dependency. |
 | Single-writer access & lock-free config reload (`ReloadTls`, `ReloadDns`) | `euhedral_core::generics::SourceCell<T>` + non-refusable `ControlInbox` (zero `AtomicPtr`) | Runtime CAS check panics on concurrent entry; `Arc` config swaps happen inside `SourceCell` with zero UAF risk. |
 | Refused submissions never drop or mutate caller frames/options/buffers | `euhedral_io::Refused<T, B>` and `euhedral_net::Refused<T>` (including `CallOptions`) | Ownership moves into `Err(Refused { error, .. })` before any state mutation (`Uncount` guard reverts counts). |
 | Shared `FrameManager` reuse never randomizes ordered streams | `FrameManager::get()` checkout without `FrameFactory::replace` + explicit `*frame.header_mut() = FrameHeader::with_kill_switch(...)` | Every checkout overwrites `id_hash`, `ordered`, `origin`, and `kill_switch`; `randomize_hash` runs only when `!ordered`. |
@@ -2113,7 +2206,7 @@ breaking them; Milestone 9c atomically cuts over `lib.rs`, `README.md` doctests,
   budget).
 - **Depends on:** None.
 - **Verification Gate:** `cargo test --workspace`, `bazel test //... --config=ci` on Linux and
-  `windows_x86_64`, `euhedral-gpu/tests/layering.rs`, `euhedral-core/tests/lock_scanner.rs`.
+  `windows_x86_64`, `tests/layering.rs`, `euhedral-core/tests/lock_scanner.rs`.
 
 ### Milestone 1a: `euhedral-data-structures` Power-of-Two Backward-Shift `U32SlotMap`
 - **Scope:** Add `U32SlotMap` (`u32 -> usize` fixed power-of-two open-addressing hash map with
@@ -2216,10 +2309,10 @@ breaking them; Milestone 9c atomically cuts over `lib.rs`, `README.md` doctests,
   connection close `ConnectionHandle` reclamation tests with `StepClock`, Miri shard.
 
 ### Milestone 8: `EuhedralHttpServer<H>` Across HTTP/1.1, HTTP/2, and HTTP/3 + `StopPolicy`
-- **Scope:** Implement `EuhedralHttpServer<H: HttpService>`, `ConnectionSharding` (`PerWorker`
-  default `ConnGroupSource<H>` TCP shards over plain + TLS/kTLS + ALPN `h2`/`http/1.1` + `h2c`),
-  `QuicEndpointSource<H>` (`h3`), bounded `MpscQueue::bounded` `OutboundCmd` + non-refusable
-  `ControlInbox` (`ReloadTls` + credit wakeups), all 4 `CommunicationMethod` shapes,
+- **Scope:** Implement `EuhedralHttpServer<H: HttpService>`, per-connection `TcpConnSource<H>`
+  sources (plain + TLS/kTLS + ALPN `h2`/`http/1.1` + `h2c` + `Sequencer`-ordered H1 pipelining),
+  `QuicEndpointSource<H>` (`h3`), `StopBarrier`, bounded `MpscQueue::bounded` `OutboundCmd` +
+  non-refusable `ControlInbox` (`ReloadTls` + credit wakeups), all 4 `CommunicationMethod` shapes,
   `ErrorReplyFormatter` wiring, `StreamSourceHandle`, and two-stage graceful `StopPolicy`. Retain
   legacy 0.1 `server.rs`/`client.rs` untouched until Milestone 9c.
 - **Depends on:** Milestones 1b, 4, 5, 6b, 7.
