@@ -1,6 +1,9 @@
+use std::hint;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{
     BenchmarkFrame, Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame,
@@ -17,10 +20,11 @@ use crate::piece::{Piece, PieceChain};
 
 use super::{
     CancelHandle, ClientStreamHandle, CommunicationMethod, ControlEvent, DetachedResponder,
-    DrainHandle, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd, PeerEofHandle,
-    RESPONDER_DETACHED, RESPONDER_FAILED, RESPONDER_PENDING, RESPONDER_SENDING, ReserveOutcome,
-    RouteDecision, ServerInbound, ServerResponder, ShardWake, StreamCredit, StreamSourceHandle,
-    StreamToken, StreamTxBudget, checkout_http_frame, checkout_http_frame_reuse_headers,
+    DrainHandle, FrameNotifySlot, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd,
+    PeerEofHandle, RESPONDER_DETACHED, RESPONDER_FAILED, RESPONDER_PENDING, RESPONDER_SENDING,
+    ReserveOutcome, RouteDecision, ServerInbound, ServerResponder, ShardWake, StreamCredit,
+    StreamSourceHandle, StreamToken, StreamTxBudget, checkout_http_frame,
+    checkout_http_frame_reuse_headers,
 };
 
 #[derive(Debug, Default)]
@@ -2041,4 +2045,289 @@ fn cancel_handle_closes_tx_budget_and_wakes_parked_on_writable_without_shard() {
         .poll()
         .expect("attaching budget to already-canceled handle must wake parked waiter");
     assert_eq!(woke_pre.header().id_hash(), 302);
+}
+
+fn test_patience() -> Duration {
+    Duration::from_secs(if cfg!(miri) { 600 } else { 15 })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture gate coordinates peer threads under a deadline"
+)]
+fn test_pause() {
+    if cfg!(miri) {
+        thread::yield_now();
+    } else {
+        hint::spin_loop();
+    }
+}
+
+struct StopGuard<'a>(&'a AtomicBool);
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct PanicStopGuard<'a>(&'a AtomicBool);
+
+impl Drop for PanicStopGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct StartGate {
+    expected: usize,
+    ready: AtomicUsize,
+    open: AtomicBool,
+}
+
+impl StartGate {
+    const fn new(expected: usize) -> Self {
+        Self {
+            expected,
+            ready: AtomicUsize::new(0),
+            open: AtomicBool::new(false),
+        }
+    }
+
+    fn arrive_and_wait(&self, stop: &AtomicBool, deadline: Instant) {
+        self.ready.fetch_add(1, Ordering::AcqRel);
+        while !self.open.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "start gate never opened before deadline"
+            );
+            test_pause();
+        }
+    }
+
+    fn wait_ready_and_open(&self, stop: &AtomicBool, deadline: Instant) {
+        while self.ready.load(Ordering::Acquire) < self.expected && !stop.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "peer threads did not reach start gate before deadline"
+            );
+            test_pause();
+        }
+        self.open.store(true, Ordering::Release);
+    }
+}
+
+#[test]
+fn stream_tx_budget_atomic_target_frame_pairing_and_wake_on_release_and_close() {
+    // Part 1: replacing a waiter with a tighter threshold never wakes early and never drops the
+    // parked frame when intermediate releases do not satisfy the new threshold.
+    let sink = RecordingSink::new(16);
+    let mut sink_rx = sink.frames.consumer();
+    let budget = StreamTxBudget::new(10, Some(sink.clone()));
+    assert_eq!(budget.try_reserve(8), ReserveOutcome::Reserved);
+
+    budget
+        .on_writable(4, || false, BenchmarkFrame::new(501, None).into_box())
+        .expect("park initial waiter (target <= 6)");
+    budget
+        .on_writable(8, || false, BenchmarkFrame::new(502, None).into_box())
+        .expect("replace with tighter waiter (target <= 2)");
+
+    // Releasing 2 bytes reaches old target (6), NOT new target (2): 502 must stay parked.
+    assert_eq!(budget.release(2), 6);
+    assert!(
+        sink_rx.poll().is_none(),
+        "tighter waiter must not wake against stale target"
+    );
+    // Another partial release still leaves unsent=3 > 2: 502 must remain parked (never dropped).
+    assert_eq!(budget.release(3), 3);
+    assert!(sink_rx.poll().is_none());
+    // Reaching target 2 wakes 502 cleanly.
+    assert_eq!(budget.release(1), 2);
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 502);
+    assert!(sink_rx.poll().is_none());
+
+    // Part 2: concurrent tighter on_writable racing release(2) never pairs the newer frame with
+    // the older waiter's target and never drops or strands a waiter across release/close.
+    const ROUNDS: usize = if cfg!(miri) { 8 } else { 128 };
+    let deadline = Instant::now() + test_patience();
+
+    for round in 0..ROUNDS {
+        let round_sink = RecordingSink::new(8);
+        let mut round_rx = round_sink.frames.consumer();
+        let round_budget = StreamTxBudget::new(10, Some(round_sink));
+        assert_eq!(round_budget.try_reserve(8), ReserveOutcome::Reserved);
+
+        let old_id = 1000 + round as u64;
+        let new_id = 2000 + round as u64;
+        round_budget
+            .on_writable(4, || false, BenchmarkFrame::new(old_id, None).into_box())
+            .expect("park old waiter");
+
+        let gate = StartGate::new(2);
+        let stop = AtomicBool::new(false);
+        let mut register_result: Option<Result<(), FrameBox>> = None;
+
+        thread::scope(|scope| {
+            let _stop_guard = StopGuard(&stop);
+            let h_reg = scope.spawn(|| {
+                let _panic = PanicStopGuard(&stop);
+                gate.arrive_and_wait(&stop, deadline);
+                round_budget.on_writable(8, || false, BenchmarkFrame::new(new_id, None).into_box())
+            });
+            let h_rel = scope.spawn(|| {
+                let _panic = PanicStopGuard(&stop);
+                gate.arrive_and_wait(&stop, deadline);
+                round_budget.release(2)
+            });
+            gate.wait_ready_and_open(&stop, deadline);
+            register_result = Some(h_reg.join().expect("register thread panicked"));
+            assert_eq!(h_rel.join().expect("release thread panicked"), 6);
+        });
+
+        // At unsent == 6, `new_id` (target <= 2) must NEVER have been woken early!
+        let mut early = Vec::new();
+        while let Some(frame) = round_rx.poll() {
+            early.push(frame.header().id_hash());
+        }
+        assert!(
+            !early.contains(&new_id),
+            "round {round}: tighter waiter {new_id} woke early at unsent=6 (early={early:?})"
+        );
+
+        // Drain via release(4) on even rounds and close() on odd rounds.
+        if round % 2 == 0 {
+            assert_eq!(round_budget.release(4), 2);
+        } else {
+            round_budget.close();
+        }
+
+        let mut after = Vec::new();
+        while let Some(frame) = round_rx.poll() {
+            after.push(frame.header().id_hash());
+        }
+
+        match register_result.unwrap() {
+            Ok(()) => {
+                assert_eq!(
+                    after,
+                    vec![new_id],
+                    "round {round}: parked tighter waiter {new_id} must wake once and never drop"
+                );
+            }
+            Err(refused) => {
+                assert_eq!(
+                    refused.header().id_hash(),
+                    new_id,
+                    "round {round}: contended refusal must return frame untouched"
+                );
+                assert!(
+                    early.contains(&old_id) || after.contains(&old_id),
+                    "round {round}: old waiter {old_id} must wake when replacement was refused"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn frame_notify_slot_concurrent_register_and_trigger_never_strands_or_duplicates() {
+    const ROUNDS: usize = if cfg!(miri) { 8 } else { 128 };
+    let deadline = Instant::now() + test_patience();
+
+    for round in 0..ROUNDS {
+        let sink = RecordingSink::new(8);
+        let mut sink_rx = sink.frames.consumer();
+        let slot = FrameNotifySlot::new(Arc::new(AtomicBool::new(false)), Some(sink));
+        let frame_id = 3000 + round as u64;
+
+        let gate = StartGate::new(2);
+        let stop = AtomicBool::new(false);
+        let mut reg_res: Option<Result<(), FrameBox>> = None;
+
+        thread::scope(|scope| {
+            let _stop_guard = StopGuard(&stop);
+            let h_reg = scope.spawn(|| {
+                let _panic = PanicStopGuard(&stop);
+                gate.arrive_and_wait(&stop, deadline);
+                slot.register(BenchmarkFrame::new(frame_id, None).into_box())
+            });
+            let h_trig = scope.spawn(|| {
+                let _panic = PanicStopGuard(&stop);
+                gate.arrive_and_wait(&stop, deadline);
+                slot.trigger()
+            });
+            gate.wait_ready_and_open(&stop, deadline);
+            reg_res = Some(h_reg.join().expect("register thread panicked"));
+            assert!(
+                h_trig.join().expect("trigger thread panicked"),
+                "round {round}: first trigger must report transition"
+            );
+        });
+
+        let mut delivered = Vec::new();
+        while let Some(frame) = sink_rx.poll() {
+            delivered.push(frame.header().id_hash());
+        }
+
+        match reg_res.unwrap() {
+            Ok(()) => {
+                assert_eq!(
+                    delivered,
+                    vec![frame_id],
+                    "round {round}: accepted registration must fire exactly once on trigger"
+                );
+            }
+            Err(refused) => {
+                assert_eq!(
+                    refused.header().id_hash(),
+                    frame_id,
+                    "round {round}: refused registration must return frame untouched"
+                );
+                assert!(
+                    delivered.is_empty(),
+                    "round {round}: refused frame must not also be dispatched"
+                );
+                // Re-registering after trigger dispatches immediately.
+                slot.register(refused)
+                    .expect("post-trigger register dispatches immediately");
+                assert_eq!(sink_rx.poll().unwrap().header().id_hash(), frame_id);
+                assert!(sink_rx.poll().is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn stream_source_handle_request_drains_both_ordered_and_unordered_frames() {
+    let source = StreamSourceHandle::new(
+        StreamToken::new(9, 1),
+        NonZeroUsize::new(4).unwrap(),
+        None,
+        None,
+    );
+    let receiver = RecordingReceiver::new(8);
+    let mut rx_consumer = receiver.pushed.consumer();
+    source.clone().add_downstream(receiver);
+
+    let ordered = BenchmarkFrame::new(401, None).into_box();
+    let mut unordered = BenchmarkFrame::new(402, None);
+    unordered.header_mut().randomize_hash(5);
+    let unordered = unordered.into_box();
+    assert!(ordered.header().is_ordered());
+    assert!(!unordered.header().is_ordered());
+
+    source.enqueue(ordered).expect("ordered frame enqueued");
+    source.enqueue(unordered).expect("unordered frame enqueued");
+
+    source.request(2);
+    let f1 = rx_consumer.poll().expect("first frame pushed");
+    let f2 = rx_consumer.poll().expect("second frame pushed");
+    assert!(rx_consumer.poll().is_none());
+    assert_eq!(f1.header().id_hash(), 401);
+    assert!(f1.header().is_ordered());
+    assert_eq!(f2.header().id_hash(), 402);
+    assert!(!f2.header().is_ordered());
 }

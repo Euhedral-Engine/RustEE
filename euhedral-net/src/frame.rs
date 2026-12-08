@@ -20,8 +20,9 @@ use euhedral_core::generics::{
 use euhedral_core::impls::{FrameManager, Recycler};
 use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::queues::{
-    Consumer, Multi, PointerMpmcQueue, PointerMpscQueue, PointerSlot, Producer, Single,
+    Consumer, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
 };
+use euhedral_data_structures::sync::ClaimCell;
 
 use crate::error::{
     ProtocolError, RefuseReason, Refused, ServerErrorOrigin, StreamAbortReason, StreamClientError,
@@ -375,22 +376,19 @@ impl fmt::Debug for StreamCredit {
 /// Lock-free one-shot notification slot delivering a registered [`FrameBox`] to a [`FrameSink`]
 /// when `flag` becomes `true`.
 ///
-/// Backed by a 1-slot bounded MPMC queue so at most one pending frame can be held at a time,
-/// paired with a `SeqCst` Dekker fence between `register` and `trigger`.
+/// Holds at most one pending frame inline in a [`ClaimCell`] (no heap allocation on construction),
+/// paired with `SeqCst` Dekker handoff between `register` and `trigger`.
 struct FrameNotifySlot {
     flag: Arc<AtomicBool>,
-    producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
-    consumer: Consumer<FrameBox, Multi, PointerSlot<FrameBox>>,
+    slot: ClaimCell<Option<FrameBox>>,
     sink: Option<Arc<dyn FrameSink>>,
 }
 
 impl FrameNotifySlot {
     fn new(flag: Arc<AtomicBool>, sink: Option<Arc<dyn FrameSink>>) -> Self {
-        let queue = PointerMpmcQueue::<FrameBox>::bounded(1);
         Self {
             flag,
-            producer: queue.producer(),
-            consumer: queue.consumer(),
+            slot: ClaimCell::new(None),
             sink,
         }
     }
@@ -416,28 +414,38 @@ impl FrameNotifySlot {
         if self.flag.load(Ordering::Acquire) {
             return self.dispatch(frame);
         }
-        // Replace any previously queued frame in the 1-slot queue; retry once if another thread
-        // concurrently raced a replacement, returning `Err(frame)` untouched if still contended.
-        drop(self.consumer.poll());
-        if let Err(frame) = self.producer.offer(frame) {
-            drop(self.consumer.poll());
-            self.producer.offer(frame)?;
+        let Some(mut guard) = self.slot.try_claim() else {
+            if self.flag.load(Ordering::SeqCst) {
+                return self.dispatch(frame);
+            }
+            return Err(frame);
+        };
+        if self.flag.load(Ordering::Acquire) {
+            let prev = guard.take();
+            drop(guard);
+            if let Some(prev) = prev {
+                let _ = self.dispatch(prev);
+            }
+            return self.dispatch(frame);
         }
-        // Dekker `SeqCst` fence: pairs with `trigger()`'s `flag.swap(true, SeqCst)` so neither
-        // side can miss a concurrent registration/trigger.
-        fence(Ordering::SeqCst);
-        if self.flag.load(Ordering::SeqCst)
-            && let Some(queued) = self.consumer.poll()
-        {
-            return self.dispatch(queued);
+        let prev = guard.replace(frame);
+        // Dekker handoff: pairs with `trigger()`'s `flag.swap(true, SeqCst)` + `try_claim()` so
+        // neither side can miss a concurrent registration/trigger.
+        guard.release_seq_cst();
+        drop(prev);
+        if self.flag.load(Ordering::SeqCst) {
+            let taken = self.slot.try_claim().and_then(|mut guard| guard.take());
+            if let Some(queued) = taken {
+                return self.dispatch(queued);
+            }
         }
         Ok(())
     }
 
     fn trigger(&self) -> bool {
         let already = self.flag.swap(true, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
-        while let Some(queued) = self.consumer.poll() {
+        let taken = self.slot.try_claim().and_then(|mut guard| guard.take());
+        if let Some(queued) = taken {
             let _ = self.dispatch(queued);
         }
         !already
@@ -668,9 +676,9 @@ pub struct StreamTxBudget {
     cap: usize,
     unsent_bytes: AtomicUsize,
     closed: AtomicBool,
-    waiter_target_unsent: AtomicUsize,
-    waiter_producer: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
-    waiter_consumer: Consumer<FrameBox, Multi, PointerSlot<FrameBox>>,
+    terminal_wake: AtomicBool,
+    has_waiter: AtomicBool,
+    waiter: ClaimCell<Option<(usize, FrameBox)>>,
     sink: Option<Arc<dyn FrameSink>>,
 }
 
@@ -678,14 +686,13 @@ impl StreamTxBudget {
     /// Creates a per-stream TX budget capping unsent body bytes at `cap` with an optional wakeup
     /// `sink`.
     pub fn new(cap: usize, sink: Option<Arc<dyn FrameSink>>) -> Self {
-        let queue = PointerMpmcQueue::<FrameBox>::bounded(1);
         Self {
             cap,
             unsent_bytes: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
-            waiter_target_unsent: AtomicUsize::new(0),
-            waiter_producer: queue.producer(),
-            waiter_consumer: queue.consumer(),
+            terminal_wake: AtomicBool::new(false),
+            has_waiter: AtomicBool::new(false),
+            waiter: ClaimCell::new(None),
             sink,
         }
     }
@@ -763,9 +770,8 @@ impl StreamTxBudget {
                 Err(actual) => cur = actual,
             }
         };
-        let target = self.waiter_target_unsent.load(Ordering::SeqCst);
-        if new_val <= target {
-            self.wake_waiter_checked();
+        if self.has_waiter.load(Ordering::SeqCst) {
+            self.wake_waiter();
         }
         new_val
     }
@@ -775,50 +781,60 @@ impl StreamTxBudget {
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.unsent_bytes.store(0, Ordering::SeqCst);
-        self.wake_waiter_unconditional();
+        self.terminal_wake.store(true, Ordering::SeqCst);
+        if self.has_waiter.load(Ordering::SeqCst) {
+            self.wake_waiter();
+        }
     }
 
     /// Registers a re-armable writability wakeup frame fired when at least `min_free_bytes` are
     /// free (`cap - unsent >= min_free_bytes`), or when closed/canceled.
     ///
     /// Returns `Err(frame)` untouched if `min_free_bytes > cap`, if no wakeup sink is configured,
-    /// or if immediate dispatch to the sink is refused.
+    /// if the waiter slot is contended while not yet writable, or if immediate dispatch to the
+    /// sink is refused.
     pub fn on_writable(
         &self,
         min_free_bytes: usize,
         is_terminal: impl Fn() -> bool,
         frame: FrameBox,
     ) -> Result<(), FrameBox> {
-        if min_free_bytes > self.cap {
-            return Err(frame);
-        }
-        if self.sink.is_none() {
+        if min_free_bytes > self.cap || self.sink.is_none() {
             return Err(frame);
         }
         let target = self.cap - min_free_bytes;
         if is_terminal()
             || self.closed.load(Ordering::Acquire)
+            || self.terminal_wake.load(Ordering::Acquire)
             || self.unsent_bytes.load(Ordering::Acquire) <= target
         {
             return self.dispatch(frame);
         }
 
-        drop(self.waiter_consumer.poll());
-        self.waiter_target_unsent.store(target, Ordering::SeqCst);
-        if let Err(frame) = self.waiter_producer.offer(frame) {
-            drop(self.waiter_consumer.poll());
-            self.waiter_producer.offer(frame)?;
-        }
-        // Dekker `SeqCst` fence: pairs with `release()` and `close()` so no wakeup is missed.
-        fence(Ordering::SeqCst);
-        if (is_terminal()
-            || self.closed.load(Ordering::SeqCst)
-            || self.unsent_bytes.load(Ordering::SeqCst) <= target)
-            && let Some(queued) = self.waiter_consumer.poll()
-        {
-            return self.dispatch(queued);
+        let Some(mut guard) = self.waiter.try_claim() else {
+            if is_terminal() || self.is_eligible(target) {
+                return self.dispatch(frame);
+            }
+            return Err(frame);
+        };
+        let prev = guard.replace((target, frame));
+        self.has_waiter.store(true, Ordering::Release);
+        // Dekker handoff: pairs with `release()`, `close()`, and `wake_waiter_unconditional()` so
+        // no waiter is stranded.
+        guard.release_seq_cst();
+        drop(prev);
+
+        if is_terminal() || self.is_eligible(target) {
+            return self.try_wake_after_park(&is_terminal);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn is_eligible(&self, target: usize) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || self.terminal_wake.load(Ordering::SeqCst)
+            || self.unsent_bytes.load(Ordering::SeqCst) <= target
     }
 
     fn dispatch(&self, frame: FrameBox) -> Result<(), FrameBox> {
@@ -828,36 +844,60 @@ impl StreamTxBudget {
         sink.offer(frame)
     }
 
-    fn wake_waiter_checked(&self) {
-        // Dekker `SeqCst` fence: pairs with `on_writable`'s `offer` + `fence(SeqCst)`.
-        fence(Ordering::SeqCst);
-        while let Some(queued) = self.waiter_consumer.poll() {
-            let cur_target = self.waiter_target_unsent.load(Ordering::SeqCst);
-            let cur_unsent = self.unsent_bytes.load(Ordering::SeqCst);
-            if self.closed.load(Ordering::SeqCst) || cur_unsent <= cur_target {
-                let _ = self.dispatch(queued);
-            } else {
-                // Re-park if a concurrent `on_writable` tightened the target before `poll`.
-                if self.waiter_producer.offer(queued).is_ok() {
-                    fence(Ordering::SeqCst);
-                    if (self.closed.load(Ordering::SeqCst)
-                        || self.unsent_bytes.load(Ordering::SeqCst)
-                            <= self.waiter_target_unsent.load(Ordering::SeqCst))
-                        && let Some(q2) = self.waiter_consumer.poll()
-                    {
-                        let _ = self.dispatch(q2);
-                    }
+    fn try_wake_after_park(&self, is_terminal: &impl Fn() -> bool) -> Result<(), FrameBox> {
+        loop {
+            let Some(mut guard) = self.waiter.try_claim() else {
+                return Ok(());
+            };
+            let Some((stored_target, _)) = guard.as_ref() else {
+                return Ok(());
+            };
+            let stored_target = *stored_target;
+            if is_terminal() || self.is_eligible(stored_target) {
+                let taken = guard.take();
+                self.has_waiter.store(false, Ordering::Release);
+                guard.release_seq_cst();
+                if let Some((_, queued)) = taken {
+                    return self.dispatch(queued);
                 }
-                break;
+                return Ok(());
+            }
+            guard.release_seq_cst();
+            if !(is_terminal() || self.is_eligible(stored_target)) {
+                return Ok(());
             }
         }
     }
 
+    fn wake_waiter(&self) {
+        let to_dispatch = loop {
+            let Some(mut guard) = self.waiter.try_claim() else {
+                return;
+            };
+            let Some((target, _)) = guard.as_ref() else {
+                return;
+            };
+            let target = *target;
+            if self.is_eligible(target) {
+                let taken = guard.take();
+                self.has_waiter.store(false, Ordering::Release);
+                guard.release_seq_cst();
+                break taken.map(|(_, frame)| frame);
+            }
+            guard.release_seq_cst();
+            if !self.is_eligible(target) {
+                return;
+            }
+        };
+        if let Some(frame) = to_dispatch {
+            let _ = self.dispatch(frame);
+        }
+    }
+
     fn wake_waiter_unconditional(&self) {
-        // Dekker `SeqCst` fence: pairs with `on_writable`'s `offer` + `fence(SeqCst)`.
-        fence(Ordering::SeqCst);
-        while let Some(queued) = self.waiter_consumer.poll() {
-            let _ = self.dispatch(queued);
+        self.terminal_wake.store(true, Ordering::SeqCst);
+        if self.has_waiter.load(Ordering::SeqCst) {
+            self.wake_waiter();
         }
     }
 }
@@ -2232,7 +2272,7 @@ impl StreamSourceHandle {
                 break;
             };
             let removed = Leaving::new(&self.queued);
-            if let Some(downstream) = self.downstream.receiver() {
+            if let Some(downstream) = self.downstream.fast_receiver() {
                 loop {
                     let current = self.demand.load(Ordering::Acquire);
                     if current == 0 || self.downstream.is_complete() {
@@ -2280,7 +2320,7 @@ impl StreamSourceHandle {
                 && self.queued.count() == 0;
             let should_deliver = has_queued
                 && self.demand.load(Ordering::SeqCst) > 0
-                && self.downstream.receiver().is_some();
+                && self.downstream.fast_receiver().is_some();
             if !should_finish && !should_deliver {
                 break;
             }

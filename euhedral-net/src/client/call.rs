@@ -1531,11 +1531,11 @@ impl<P: RetryPolicy> LatticeSource for ClientActor<P> {
 
     fn pull(
         &self,
-        _consumer: &mut dyn FnMut(FrameBox),
-        _stop: &mut dyn FnMut(&FrameBox) -> bool,
-        _demand: u64,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
     ) -> u64 {
-        0
+        self.station.pull(consumer, stop, demand)
     }
 
     fn request(&self, demand: u64) {

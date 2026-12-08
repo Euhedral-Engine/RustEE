@@ -8,8 +8,10 @@
 //! So **at most one worker is ever inside an owner's
 //! `run`**, the owner's state can be plain (a `SourceCell` that only `run` enters), and two owners are two sources
 //! that run in parallel. This is how `AsyncIo` is built (`euhedral-io`, `ReapFrame` and its `key`), and the
-//! rules in the `LatticeSource` documentation hold: `pull` hands out nothing, the key leaves only through
-//! `request`, and nothing in the owner's visits is heavy.
+//! rules in the `LatticeSource` documentation hold: `pull` drains any ready frames emitted via [`Station::emit`]
+//! without pushing, banking demand, taking the key, or running `Drive::run`; `request` drains ready frames up to
+//! demand and then pushes the key if remaining demand is positive and work is due; and nothing in the owner's
+//! visits is heavy.
 //!
 //! A station also keeps the owner's timeouts ([`Station::arm`]): a visit runs the events queued when it
 //! starts, then the timeouts due by then. An event posted before a deadline runs before the timeout, and a stream of
@@ -23,7 +25,7 @@
 //! for each that has nothing), and a source is attached to and detached from the lattice at run time (a lock of
 //! the registry and a pass over its handles, once per connection).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -31,7 +33,9 @@ use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame
 use euhedral_core::generics::{
     DownstreamSlot, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
 };
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, QueuedBatch, Single};
+use euhedral_data_structures::queues::{
+    Consumer, MpscQueue, Multi, PointerMpscQueue, PointerSlot, Producer, QueuedBatch, Single,
+};
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
@@ -61,17 +65,27 @@ struct Inbox<E> {
     timeouts: Timeouts<E>,
 }
 
+/// Ready frames emitted by the owner or external producers, held behind `ready` `SourceCell`.
+struct ReadyFrames {
+    rx: Consumer<FrameBox, Single, PointerSlot<FrameBox>>,
+    peeked: Option<FrameBox>,
+}
+
 /// The bounds of one visit of the key.
 struct Visit {
     now: Instant,
     queued: QueuedBatch,
 }
 
-/// The inbox, the key and the downstream of one source.
+/// The inbox, ready queue, key, and downstream of one source.
 pub(crate) struct Station<T: Drive> {
     producer: Producer<T::Event, Multi>,
     /// The inbox and the timeouts: state of the key, entered only by its holder.
     inbox: SourceCell<Inbox<T::Event>>,
+    ready_tx: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
+    /// Ready frames emitted by the owner or external producers, drained in `pull` and `request`.
+    ready: SourceCell<ReadyFrames>,
+    has_peeked: AtomicBool,
     key: KeySlot<Key<T>>,
     downstream: DownstreamSlot,
     clock: Clock,
@@ -83,12 +97,19 @@ impl<T: Drive> Station<T> {
     pub(crate) fn new(owner: Weak<T>, clock: Clock) -> Self {
         let id = owner_id(&owner);
         let queue = MpscQueue::<T::Event>::with_pool(16, 2);
+        let ready_queue = PointerMpscQueue::<FrameBox>::with_pool(16, 2);
         Self {
             producer: queue.producer(),
             inbox: SourceCell::new(Inbox {
                 events: queue.consumer(),
                 timeouts: Timeouts::new(),
             }),
+            ready_tx: ready_queue.producer(),
+            ready: SourceCell::new(ReadyFrames {
+                rx: ready_queue.consumer(),
+                peeked: None,
+            }),
+            has_peeked: AtomicBool::new(false),
             key: KeySlot::with_key(Key::new(owner)),
             downstream: DownstreamSlot::new(),
             clock,
@@ -100,6 +121,22 @@ impl<T: Drive> Station<T> {
     pub(crate) fn post(&self, event: T::Event) {
         // The queue is unbounded: it refuses nothing.
         let _ = self.producer.offer(event);
+    }
+
+    /// Offers a ready frame into the station's pullable ready queue. Never waits.
+    #[allow(
+        dead_code,
+        reason = "ready-frame emission seam for Station-backed sources"
+    )]
+    pub(crate) fn emit(&self, frame: FrameBox) {
+        // The ready queue is unbounded: it refuses nothing.
+        let _ = self.ready_tx.offer(frame);
+    }
+
+    /// Returns `true` when at least one ready frame is peeked or queued.
+    #[inline]
+    pub(crate) fn has_ready(&self) -> bool {
+        self.has_peeked.load(Ordering::Acquire) || !self.ready_tx.is_empty()
     }
 
     /// The instant now, on the station's clock.
@@ -149,15 +186,75 @@ impl<T: Drive> Station<T> {
         self.downstream.attach(me, downstream);
     }
 
-    /// The source's `request`: pushes the key if the inbox holds something or a deadline has passed, and the key is
-    /// home. A visit that finds nothing takes the key and sends it home again.
+    /// The source's `pull`: drains ready frames up to `demand`, stopping before any frame for
+    /// which `stop(&frame)` returns `true` (retaining that frame at the head for the next `pull`
+    /// or `request`). Never pushes, never banks demand, never takes `KeySlot`, and never runs
+    /// `Drive::run`.
+    pub(crate) fn pull(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || self.downstream.is_complete() || !self.has_ready() {
+            return 0;
+        }
+        let Some(mut ready) = self.ready.try_enter() else {
+            return 0;
+        };
+        let mut pulled = 0u64;
+        while pulled < demand {
+            let next = if let Some(frame) = ready.peeked.take() {
+                self.has_peeked.store(false, Ordering::Release);
+                Some(frame)
+            } else {
+                ready.rx.poll()
+            };
+            let Some(frame) = next else {
+                break;
+            };
+            if stop(&frame) {
+                ready.peeked = Some(frame);
+                self.has_peeked.store(true, Ordering::Release);
+                break;
+            }
+            consumer(frame);
+            pulled += 1;
+        }
+        pulled
+    }
+
+    /// The source's `request`: first drains up to `demand` ready frames (both ordered and
+    /// unordered) through `fast_receiver()`, then pushes the key if remaining demand is positive,
+    /// the key is home, and the inbox holds something or a deadline has passed.
     pub(crate) fn request(&self, demand: u64) {
-        if demand == 0 {
+        if demand == 0 || self.downstream.is_complete() {
             return;
         }
-        let Some(downstream) = self.downstream.receiver() else {
+        let Some(downstream) = self.downstream.fast_receiver() else {
             return;
         };
+        let mut remaining = demand;
+        if self.has_ready()
+            && let Some(mut ready) = self.ready.try_enter()
+        {
+            while remaining > 0 && !self.downstream.is_complete() {
+                let next = if let Some(frame) = ready.peeked.take() {
+                    self.has_peeked.store(false, Ordering::Release);
+                    Some(frame)
+                } else {
+                    ready.rx.poll()
+                };
+                let Some(frame) = next else {
+                    break;
+                };
+                downstream.push(frame);
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 || self.downstream.is_complete() {
+            return;
+        }
         let Some(mut key) = self.key.take() else {
             return;
         };
