@@ -42,23 +42,27 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, OnceLock, Weak};
+#[cfg(windows)]
+use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::{
-    AlreadyAttached, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
-};
+use euhedral_core::generics::{AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource};
+#[cfg(windows)]
+use euhedral_core::generics::{DownstreamSlot, SourceCell};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
+#[cfg(windows)]
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
-use euhedral_graph::{
-    Clock, GraphError, GraphRuntime, LanePool, RetryCounts, StageGraph, StageGraphSpec, Timeline,
-};
+use euhedral_graph::{Clock, GraphError};
+#[cfg(windows)]
+use euhedral_graph::{GraphRuntime, LanePool, RetryCounts, StageGraph, StageGraphSpec, Timeline};
 
 /// What turns a completed operation's result into the frame that continues the work.
 pub type Continuation<T> = Box<dyn FnOnce(T) -> FrameBox + Send>;
@@ -571,10 +575,9 @@ pub struct AsyncIoOptions {
     ///   piece is a round trip, so for a direct file a large piece (up to [`MAX_PIECE`]) is
     ///   recommended: the device works on the whole read at once.
     /// - **Positional engine** (`positional_io`, or where io_uring is refused): every piece is a
-    ///   synchronous `pread` made by the polling worker, buffered or direct, and the worker waits
-    ///   for it (the copy, or the device). A visit makes up to
-    ///   [`attempts_per_poll`](Self::attempts_per_poll) of them in a row for a lone read, so the
-    ///   worker is held for about that many pieces' time: size the piece with that in mind.
+    ///   synchronous `pread` executed on a lattice worker, buffered or direct, yielding
+    ///   cooperatively between pieces so each step bounds the worker's hold time (pipes and other
+    ///   non-seekable streams switch to non-blocking `epoll` readiness).
     /// - **Windows:** as io_uring, where the call is the submitting worker's.
     ///
     /// For a direct file the piece must be a multiple of the device's logical block size (4096
@@ -591,16 +594,12 @@ pub struct AsyncIoOptions {
     /// worker's wait; on the positional engine every `pwrite` is a worker's wait). The io_uring
     /// engine does not cut writes below [`MAX_PIECE`] and ignores it. Default [`DEFAULT_PIECE`].
     pub write_piece: usize,
-    /// Positional engine only: the most attempts one visit of the poll makes (an attempt is one
-    /// piece of a read or write, one non-blocking socket call, or a whole open, rename or length),
-    /// at least 1. It bounds the work of a reap: a lone long read moves up to this many pieces in a
-    /// visit. Default 64.
+    /// Retained for configuration compatibility (must be at least 1; default 64). On the Linux
+    /// positional engine, blocking file operations now yield cooperatively per piece on lattice
+    /// workers and socket readiness batches via [`epoll_events`](Self::epoll_events).
     pub attempts_per_poll: usize,
-    /// Positional engine only: the most pieces of one read or write a visit moves in a row before
-    /// the next operation's turn, while other operations are also due, at least 1. An operation
-    /// that is alone in a visit is held to [`attempts_per_poll`](Self::attempts_per_poll)
-    /// instead. When a visit's attempts run out inside a turn, the operation goes behind the others
-    /// due, so none moves more pieces than this in a row while another waits. Default 4.
+    /// Retained for configuration compatibility (must be at least 1; default 4). On the Linux
+    /// positional engine, blocking reads and writes now execute one piece per worker yield.
     pub pieces_per_turn: usize,
     /// Where the last drop of the [`AsyncIo`] sends the alive continuation frames it reaped and
     /// never handed out, with [`DeadLetterReason::SourceDropped`]; the handle's handler then owns
@@ -1656,7 +1655,7 @@ pub(crate) fn check_stray(enclosing: Option<(&'static str, u64)>) {
 
 /// How many continuations panicked on this thread since the last call.
 pub(crate) fn take_lost() -> usize {
-    LOST.with(std::cell::Cell::take)
+    LOST.with(Cell::take)
 }
 
 /// Whether `frame` is the [`Lost`] frame of an operation whose continuation panicked.
@@ -1804,6 +1803,7 @@ fn run_continuation(mut buf: Buf, then: Then, fills: bool, result: io::Result<us
 }
 
 /// The platform's half of [`AsyncIo`]: it starts operations and finds their ends.
+#[cfg(any(windows, test))]
 pub(crate) trait Engine: Send + Sync {
     /// Starts the operation and returns at once, with the id that cancels it. On `Err`, nothing
     /// was started: `buf` and `then` are returned intact without running or dropping `then`. With
@@ -1838,8 +1838,6 @@ pub(crate) trait Engine: Send + Sync {
     fn backend(&self) -> IoBackend;
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-type LegacyEngine = positional::Positional;
 #[cfg(windows)]
 type Platform = win::Engine;
 #[cfg(windows)]
@@ -1848,10 +1846,7 @@ type LegacyEngine = win::Engine;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 enum AsyncIoInner {
     Uring(Arc<stages::IoStageEngine<uring::UringTransport>>),
-    Legacy {
-        shared: Arc<IoShared>,
-        graph: Arc<StageGraph<(), dyn Timeline>>,
-    },
+    Positional(Arc<stages::IoStageEngine<positional::EpollTransport>>),
 }
 
 /// File and socket I/O that holds no worker: a submission returns at once, and the operation's
@@ -1944,6 +1939,7 @@ pub struct AsyncIo {
 }
 
 /// Shared state owned by [`AsyncIo`] and its `StageGraph` readiness callback for legacy engines.
+#[cfg(windows)]
 struct IoShared {
     engine: LegacyEngine,
     /// Operations submitted and not yet handed out (or lost to a panicking continuation).
@@ -1980,6 +1976,7 @@ struct IoShared {
     graph: OnceLock<Weak<StageGraph<(), dyn Timeline>>>,
 }
 
+#[cfg(windows)]
 impl Drop for IoShared {
     fn drop(&mut self) {
         let ready = self.completed_consumer.get_mut();
@@ -1996,12 +1993,14 @@ impl Drop for AsyncIo {
 
 /// The counts of an operation the engine has not accepted: taken back when it drops, which is when the engine
 /// refuses the operation (returning or unwinding), and forgotten once the engine has it.
+#[cfg(windows)]
 struct Uncount<'a> {
     shared: &'a IoShared,
     /// Set by the engine once it holds the operation.
     taken: Cell<bool>,
 }
 
+#[cfg(windows)]
 impl Drop for Uncount<'_> {
     fn drop(&mut self) {
         // The engine holds the operation (a panic came after it did): it will be reaped and counts itself.
@@ -2030,6 +2029,7 @@ pub(crate) fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) 
     }
 }
 
+#[cfg(windows)]
 impl IoShared {
     fn try_finish_graceful(&self) {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
@@ -2551,6 +2551,7 @@ pub(crate) fn map_graph_error(error: GraphError) -> io::Error {
     }
 }
 
+#[cfg(windows)]
 type LegacyParts = (Arc<IoShared>, Arc<StageGraph<(), dyn Timeline>>);
 
 fn open_platform(options: &AsyncIoOptions, partitions: usize) -> io::Result<Platform> {
@@ -2585,13 +2586,10 @@ fn submit_uring(
 
     let _hot = HotScope::enter();
     let start_staged = |quantum: IoQuantum| -> Result<OpId, SubmitRefused> {
-        engine
-            .start_quantum(quantum, None)
-            .map_err(|(error, q)| SubmitRefused {
-                error,
-                buf: IoBuf::default().into(),
-                then: q.into_then(),
-            })
+        engine.start_quantum(quantum, None).map_err(|(error, q)| {
+            let (then, buf) = q.into_parts();
+            SubmitRefused { error, buf, then }
+        })
     };
 
     let (op, kind) = match request {
@@ -2721,6 +2719,254 @@ fn submit_uring(
         .map(stages::DirectSubmitResult::op_id)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(
+    clippy::result_large_err,
+    reason = "SubmitRefused returns Buf inline so both hot-path submissions and refusals avoid heap allocation"
+)]
+fn submit_positional(
+    engine: &stages::IoStageEngine<positional::EpollTransport>,
+    options: &AsyncIoOptions,
+    request: Request,
+    buf: Buf,
+    then: Then,
+    limit: Option<Duration>,
+) -> Result<OpId, SubmitRefused> {
+    use stages::{BlockingOpKind, IoQuantum};
+    use transport::{DirectKind, MultiPieceKind, PrimitiveOp};
+
+    let _hot = HotScope::enter();
+    let start_staged = |quantum: IoQuantum| -> Result<OpId, SubmitRefused> {
+        engine.start_quantum(quantum, None).map_err(|(error, q)| {
+            let (then, buf) = q.into_parts();
+            SubmitRefused { error, buf, then }
+        })
+    };
+    let max_piece = engine.transport().max_piece();
+
+    let (op, kind) = match request {
+        Request::Read {
+            file,
+            offset,
+            piece,
+        } => {
+            let total = buf.len();
+            let piece_size = piece.min(max_piece);
+            let deadline = limit.map(|d| options.clock.now() + d);
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Read {
+                    file,
+                    offset,
+                    piece_size,
+                    total,
+                    moved: 0,
+                    deadline,
+                },
+                Some(buf),
+                then,
+            ));
+        }
+        Request::Write { file, offset } => {
+            let total = buf.write_len();
+            let piece_size = options.write_piece.min(max_piece);
+            let deadline = limit.map(|d| options.clock.now() + d);
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Write {
+                    file,
+                    offset,
+                    piece_size,
+                    total,
+                    moved: 0,
+                    deadline,
+                },
+                Some(buf),
+                then,
+            ));
+        }
+        Request::Open { path, spec } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            let deadline = limit.map(|d| options.clock.now() + d);
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Open {
+                    path,
+                    spec,
+                    attempt: 0,
+                    deadline,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::OpenAt { path, flags, mode } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            let deadline = limit.map(|d| options.clock.now() + d);
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::OpenRaw {
+                    path,
+                    flags,
+                    mode,
+                    attempt: 0,
+                    deadline,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::Rename { from, to } => {
+            if let Err(error) = check_path(&from).and_then(|()| check_path(&to)) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::Rename { from, to },
+                    fills: false,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::RenameDurable { from, to } => {
+            if let Err(error) = check_path(&from).and_then(|()| check_path(&to)) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            return start_staged(IoQuantum::rename_durable(from, to, then));
+        }
+        Request::FileLen { file } => {
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::FileLen { file },
+                    fills: false,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::SyncData { file } => {
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::SyncFile {
+                        file,
+                        data_only: true,
+                    },
+                    fills: false,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::SyncAll { file } => {
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::SyncFile {
+                        file,
+                        data_only: false,
+                    },
+                    fills: false,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::Truncate { file, len } => {
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Ftruncate { file, len },
+                None,
+                then,
+            ));
+        }
+        Request::Unlink { path } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::Unlink { path },
+                    fills: false,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::ListDir { path } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            return start_staged(IoQuantum::list_dir(path, then));
+        }
+        Request::CreateDir { path } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            return start_staged(IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::Mkdir { path },
+                    fills: false,
+                },
+                None,
+                then,
+            ));
+        }
+        Request::CreateDirAll { path } => {
+            if let Err(error) = check_path(&path) {
+                return Err(SubmitRefused { error, buf, then });
+            }
+            return start_staged(IoQuantum::create_dir_all(path, then));
+        }
+        Request::Send { sock, piece } => {
+            let total = buf.write_len();
+            let piece_size = piece.min(max_piece);
+            (
+                PrimitiveOp::SendPiece {
+                    sock,
+                    buf_offset: 0,
+                    len: total.min(piece_size),
+                },
+                DirectKind::Transfer {
+                    kind: MultiPieceKind::Send { sock },
+                    total,
+                    piece_size,
+                },
+            )
+        }
+        Request::SendVectored { sock, piece } => {
+            let total = buf.write_len();
+            let piece_size = piece.min(max_piece);
+            (
+                PrimitiveOp::SendVectoredPiece {
+                    sock,
+                    buf_offset: 0,
+                    len: total.min(piece_size),
+                },
+                DirectKind::Transfer {
+                    kind: MultiPieceKind::SendVectored { sock },
+                    total,
+                    piece_size,
+                },
+            )
+        }
+        Request::Recv { sock } => (PrimitiveOp::Recv { sock }, DirectKind::SingleFills),
+        Request::Accept { listener } => (PrimitiveOp::Accept { listener }, DirectKind::Single),
+        Request::SendTo { sock, to } => (PrimitiveOp::SendTo { sock, to }, DirectKind::Single),
+        Request::SendUdp { sock, meta } => {
+            (PrimitiveOp::SendUdp { sock, meta }, DirectKind::Single)
+        }
+        Request::RecvUdp { sock } => (PrimitiveOp::RecvUdp { sock }, DirectKind::Single),
+        Request::RecvTls { sock } => (PrimitiveOp::RecvTls { sock }, DirectKind::Single),
+        Request::SendTlsControl { sock, record_type } => (
+            PrimitiveOp::SendTlsControl { sock, record_type },
+            DirectKind::Single,
+        ),
+        Request::Connect { sock, to } => (PrimitiveOp::Connect { sock, to }, DirectKind::Single),
+    };
+    engine
+        .submit_direct(op, buf, kind, then, limit, None)
+        .map(stages::DirectSubmitResult::op_id)
+}
+
 impl AsyncIo {
     /// Opens an [`AsyncIo`] whose internal `StageGraph` work-pool partitions attach directly to
     /// `lattice`. Thread safe.
@@ -2766,7 +3012,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.source(),
-            AsyncIoInner::Legacy { graph, .. } => graph.source(),
+            AsyncIoInner::Positional(engine) => engine.source(),
         }
         #[cfg(windows)]
         {
@@ -2781,10 +3027,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.complete_gracefully(),
-            AsyncIoInner::Legacy { shared, .. } => {
-                shared.closing.store(true, Ordering::SeqCst);
-                shared.try_finish_graceful();
-            }
+            AsyncIoInner::Positional(engine) => engine.complete_gracefully(),
         }
         #[cfg(windows)]
         {
@@ -2801,14 +3044,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.complete(),
-            AsyncIoInner::Legacy { shared, graph } => {
-                shared.closing.store(true, Ordering::SeqCst);
-                shared.forced_closed.store(true, Ordering::SeqCst);
-                shared.graph_completed.store(true, Ordering::Release);
-                graph.complete();
-                shared.compat_downstream.complete();
-                shared.drain_completed_give_up();
-            }
+            AsyncIoInner::Positional(engine) => engine.complete(),
         }
         #[cfg(windows)]
         {
@@ -2832,6 +3068,7 @@ impl AsyncIo {
         Self::build_with(engine, options, None).expect("validated test options")
     }
 
+    #[cfg(windows)]
     fn build_legacy(
         engine: LegacyEngine,
         options: &AsyncIoOptions,
@@ -2916,9 +3153,15 @@ impl AsyncIo {
                     };
                     AsyncIoInner::Uring(stage_engine)
                 }
-                Platform::Positional(positional) => {
-                    let (shared, graph) = Self::build_legacy(positional, &options, attached)?;
-                    AsyncIoInner::Legacy { shared, graph }
+                Platform::Positional(transport) => {
+                    let transport = Arc::new(transport);
+                    let stage_engine = match attached {
+                        Some((lattice, _partitions)) => {
+                            stages::IoStageEngine::attached(transport, lattice, &options)?
+                        }
+                        None => stages::IoStageEngine::unattached(transport, &options)?,
+                    };
+                    AsyncIoInner::Positional(stage_engine)
                 }
             };
             Ok(Arc::new(Self {
@@ -2944,7 +3187,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.unreaped_count(),
-            AsyncIoInner::Legacy { shared, .. } => shared.unreaped.load(Ordering::Acquire),
+            AsyncIoInner::Positional(engine) => engine.unreaped_count(),
         }
         #[cfg(windows)]
         {
@@ -2957,7 +3200,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.pacing(),
-            AsyncIoInner::Legacy { shared, .. } => shared.pacing.as_ref(),
+            AsyncIoInner::Positional(engine) => engine.pacing(),
         }
         #[cfg(windows)]
         {
@@ -2972,6 +3215,7 @@ impl AsyncIo {
         })
     }
 
+    #[cfg(windows)]
     fn reap_legacy(shared: &IoShared) -> usize {
         if shared.unreaped.load(Ordering::Acquire) == 0
             || shared.forced_closed.load(Ordering::Acquire)
@@ -3037,7 +3281,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.reap(),
-            AsyncIoInner::Legacy { shared, .. } => Self::reap_legacy(shared),
+            AsyncIoInner::Positional(engine) => engine.reap(),
         }
         #[cfg(windows)]
         {
@@ -3052,7 +3296,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.panicked(),
-            AsyncIoInner::Legacy { shared, .. } => shared.panicked.load(Ordering::Relaxed),
+            AsyncIoInner::Positional(engine) => engine.panicked(),
         }
         #[cfg(windows)]
         {
@@ -3068,6 +3312,7 @@ impl AsyncIo {
         self.submit_with(request, buf, then, None).map(|_| ())
     }
 
+    #[cfg(windows)]
     #[allow(
         clippy::result_large_err,
         reason = "SubmitRefused returns Buf inline so both hot-path submissions and refusals avoid heap allocation"
@@ -3129,8 +3374,8 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => submit_uring(engine, request, buf, then, limit),
-            AsyncIoInner::Legacy { shared, .. } => {
-                self.submit_legacy(shared, request, buf, then, limit)
+            AsyncIoInner::Positional(engine) => {
+                submit_positional(engine, &self.options, request, buf, then, limit)
             }
         }
         #[cfg(windows)]
@@ -3661,7 +3906,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.cancel(id),
-            AsyncIoInner::Legacy { shared, .. } => shared.engine.cancel(id),
+            AsyncIoInner::Positional(engine) => engine.cancel(id),
         }
         #[cfg(windows)]
         {
@@ -4462,7 +4707,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.pending(),
-            AsyncIoInner::Legacy { shared, .. } => shared.pending.load(Ordering::Acquire),
+            AsyncIoInner::Positional(engine) => engine.pending(),
         }
         #[cfg(windows)]
         {
@@ -4479,7 +4724,7 @@ impl AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(_) => IoBackend::IoUring,
-            AsyncIoInner::Legacy { shared, .. } => shared.engine.backend(),
+            AsyncIoInner::Positional(_) => IoBackend::Positional,
         }
         #[cfg(windows)]
         {
@@ -4492,6 +4737,7 @@ impl AsyncIo {
         &self.options
     }
 
+    #[cfg(windows)]
     fn pull_legacy(
         &self,
         shared: &IoShared,
@@ -4577,6 +4823,7 @@ impl AsyncIo {
         handed
     }
 
+    #[cfg(windows)]
     fn request_legacy(&self, shared: &IoShared, demand: u64) {
         if self.attached || demand == 0 || shared.forced_closed.load(Ordering::Acquire) {
             return;
@@ -4611,8 +4858,8 @@ impl LatticeSource for AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.add_compat_downstream(self.clone(), downstream),
-            AsyncIoInner::Legacy { shared, .. } => {
-                shared.compat_downstream.attach(self.clone(), downstream);
+            AsyncIoInner::Positional(engine) => {
+                engine.add_compat_downstream(self.clone(), downstream);
             }
         }
         #[cfg(windows)]
@@ -4635,7 +4882,7 @@ impl LatticeSource for AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.pull_compat(consumer, stop, demand),
-            AsyncIoInner::Legacy { shared, .. } => self.pull_legacy(shared, consumer, stop, demand),
+            AsyncIoInner::Positional(engine) => engine.pull_compat(consumer, stop, demand),
         }
         #[cfg(windows)]
         {
@@ -4649,7 +4896,7 @@ impl LatticeSource for AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.request_compat(demand),
-            AsyncIoInner::Legacy { shared, .. } => self.request_legacy(shared, demand),
+            AsyncIoInner::Positional(engine) => engine.request_compat(demand),
         }
         #[cfg(windows)]
         {
@@ -4666,11 +4913,7 @@ impl LatticeSource for AsyncIo {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.is_complete(),
-            AsyncIoInner::Legacy { shared, .. } => {
-                shared.graph_completed.load(Ordering::Acquire)
-                    || shared.compat_downstream.is_complete()
-                    || self.source().is_some_and(|source| source.is_complete())
-            }
+            AsyncIoInner::Positional(engine) => engine.is_complete(),
         }
         #[cfg(windows)]
         {

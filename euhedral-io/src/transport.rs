@@ -924,7 +924,22 @@ pub(crate) trait Transport: Send + Sync + 'static {
         false
     }
 
+    /// Whether this transport executes filesystem operations synchronously via
+    /// [`execute_blocking_step`](Self::execute_blocking_step) rather than through
+    /// [`try_submit_primitive`](Self::try_submit_primitive).
+    fn uses_blocking_fs(&self) -> bool {
+        false
+    }
+
     /// Executes one synchronous blocking step directly on the calling worker (positional file
     /// pieces, fallback `ftruncate`, contended opens, or synchronous cleanup closes).
     fn execute_blocking_step(&self, op: &PrimitiveOp, buf: Option<&mut Buf>) -> BlockingStepResult;
+
+    /// Releases userspace waiters and caller buffers held by this transport on forced shutdown
+    /// (`IoStageEngine::complete` / `Drop`) without running user continuations.
+    ///
+    /// Transports that hold parked `Gate` handles in userspace readiness tables clear them here
+    /// so no `Gate -> StageGraph -> Transport` cycle retains buffers after drop. Kernel-DMA
+    /// transports leave in-flight kernel buffers pinned until reaped or ring teardown.
+    fn abandon_all(&self) {}
 }

@@ -1,142 +1,151 @@
+use std::ffi::OsString;
 use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use crate::{DEFAULT_EPOLL_EVENTS, IoBuf};
+use euhedral_core::frames::{Frame, FrameBox, FrameHeader, RunnableFrame};
+use euhedral_core::generics::{AbstractExecutor, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_graph::Clock;
+use euhedral_graph::testing::StepClock;
 
 use super::*;
+use crate::stages::{BlockingOpKind, DirectSubmitResult, IoQuantum, IoStageEngine};
+use crate::transport::{DirectCompletion, DirectKind, PollEmit};
+use crate::{
+    AsyncIo, AsyncIoOptions, Create, DEFAULT_EPOLL_EVENTS, DirEntry, DirEntryKind, IoBuf, IoDone,
+    IoDoneOwned, OpenSpec, Region, Then,
+};
+
+struct DoneFrame<T: Send + 'static>(T);
+impl<T: Send + 'static> Frame for DoneFrame<T> {}
+
+fn scratch_path(name: &str) -> PathBuf {
+    let dir = crate::test_scratch::test_scratch_dir(|| {
+        std::env::current_exe()
+            .expect("test binary path")
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("target directory")
+            .join("euhedral-io-positional-scratch")
+    });
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir.join(format!(
+        "{name}_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ))
+}
+
+fn drive_engine_until_idle<T: Transport>(engine: &IoStageEngine<T>) -> Vec<FrameBox> {
+    let mut out = Vec::new();
+    for _ in 0..512 {
+        engine.reap();
+        engine.pull_compat(&mut |f| out.push(f), &mut |_| false, u64::MAX);
+        if engine.pending() == 0 {
+            break;
+        }
+    }
+    assert_eq!(engine.pending(), 0, "engine did not drain to idle");
+    out
+}
+
+fn drive_engine_once<T: Transport>(engine: &IoStageEngine<T>) -> Vec<FrameBox> {
+    let mut out = Vec::new();
+    engine.reap();
+    engine.pull_compat(&mut |f| out.push(f), &mut |_| false, u64::MAX);
+    out
+}
+
+struct NoopSink {
+    emitted: Vec<FrameBox>,
+    promoted: usize,
+}
+
+impl NoopSink {
+    fn new() -> Self {
+        Self {
+            emitted: Vec::new(),
+            promoted: 0,
+        }
+    }
+}
+
+impl PollEmit for NoopSink {
+    fn emit(&mut self, frame: FrameBox) {
+        self.emitted.push(frame);
+    }
+
+    fn promote_short(&mut self, _short: crate::transport::ShortTransfer) {
+        self.promoted += 1;
+    }
+
+    fn note_lost(&mut self) {}
+
+    fn is_killing(&self) -> bool {
+        false
+    }
+
+    fn note_killed(&mut self) {}
+}
 
 /// `Epoll` opens with `EPOLL_CLOEXEC` and closes its descriptor on drop.
 #[test]
 fn epoll_sets_cloexec_and_closes_on_drop() {
     let epoll = Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap();
     let raw = epoll.fd.as_raw_fd();
-    // SAFETY: a plain `fcntl` of our live epoll descriptor.
+    // SAFETY: plain `fcntl` on our live epoll descriptor.
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
     assert!(flags >= 0, "F_GETFD failed on live epoll fd");
     assert_ne!(flags & libc::FD_CLOEXEC, 0, "EPOLL_CLOEXEC must be set");
     drop(epoll);
-    // Note: another parallel test could theoretically reuse `raw`, so we only check that
-    // `Epoll::new` + `drop` succeeded cleanly; `OwnedFd` guarantees `close(raw)` ran on drop.
     assert_eq!(
         Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap().events.len(),
         DEFAULT_EPOLL_EVENTS
     );
 }
 
-/// `drain_non_epollable_fd` removes a live kernel epoll registration before dropping the entry,
-/// and `sync_fd_after_completion` preserves `entry.registered` and marks the fd dirty on error.
-#[test]
-fn drain_non_epollable_and_sync_after_completion_do_not_leak_epoll_registration() {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-
-    let queue: MpscQueue<Message> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
-    let epoll = Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap();
-    let mut state = State::new(queue.consumer(), epoll, DEFAULT_EPOLL_EVENTS);
-
-    // 1. Live kernel epoll registration must be deleted by `drain_non_epollable_fd`.
-    let (ours, mut theirs) = UnixStream::pair().unwrap();
-    let fd = ours.as_raw_fd();
-    let generation = State::alloc_fd_gen(&mut state.next_fd_gen);
-    state.epoll.add(fd, generation, MASK_IN).unwrap();
-    let mut entry = FdEntry::new(generation);
-    entry.registered = MASK_IN;
-    state.fd_table.insert(fd, entry);
-
-    state.drain_non_epollable_fd(fd);
-    assert!(!state.fd_table.contains_key(&fd));
-    theirs.write_all(b"x").unwrap();
-    assert_eq!(
-        state.epoll.wait_nonblocking().unwrap(),
-        0,
-        "kernel epoll registration must be deleted before dropping FdEntry"
-    );
-
-    // 2. When `apply_interest` fails inside `sync_fd_after_completion`, `entry.registered` must
-    //    remain intact and the fd must be marked dirty for the next `sync_epoll`.
-    let (sock_ours, _sock_theirs) = UnixStream::pair().unwrap();
-    let reused_fd = sock_ours.as_raw_fd();
-    let reused_gen = State::alloc_fd_gen(&mut state.next_fd_gen);
-    state
-        .epoll
-        .add(reused_fd, reused_gen, MASK_IN | MASK_OUT)
-        .unwrap();
-    let reader_slot = state.slab.insert(Op {
-        token: 1,
-        kind: Kind::Recv { fd: reused_fd },
-        buf: Buf::Vec(IoBuf::default()),
-        moved: 0,
-        then: Then::Io(Box::new(|_| unreachable!())),
-        limit: None,
-        cancelled: false,
-        stream: false,
-        non_epollable: false,
-        state: OpState::Waiting {
-            fd: reused_fd,
-            dir: Dir::Read,
-        },
-        link: ListLink::new(),
-        next_skip: 1,
-        last_visit: 0,
-    });
-    let mut entry = FdEntry::new(reused_gen);
-    entry.registered = MASK_IN | MASK_OUT;
-    state.slab.push_back(&mut entry.readers, reader_slot);
-    state.fd_table.insert(reused_fd, entry);
-
-    // Replace `reused_fd` with a regular file (`/dev/null` is non-epollable on Linux -> EPERM)
-    // so `apply_interest` fails (`ENOENT` on MOD, then `EPERM` on ADD).
-    let dev_null = File::open("/dev/null").unwrap();
-    // SAFETY: both descriptors are valid and owned by this test; `sock_ours` continues owning `reused_fd`.
-    let duped = unsafe { libc::dup2(dev_null.as_raw_fd(), reused_fd) };
-    assert_eq!(duped, reused_fd);
-    drop(dev_null);
-
-    state.sync_fd_after_completion(reused_fd);
-    let entry = state
-        .fd_table
-        .get(&reused_fd)
-        .expect("entry kept for sync_epoll");
-    assert_eq!(
-        entry.registered,
-        MASK_IN | MASK_OUT,
-        "entry.registered must stay unchanged on apply_interest error"
-    );
-    assert!(entry.dirty);
-    assert!(state.dirty_fds.contains(&reused_fd));
-}
-
 /// Buffered events carrying an older generation are skipped without touching a reused descriptor.
 #[test]
 fn stale_buffered_event_with_mismatched_generation_is_skipped() {
-    let queue: MpscQueue<Message> = MpscQueue::with_pool(INCOMING_CHUNK, 2);
     let epoll = Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap();
-    let mut state = State::new(queue.consumer(), epoll, DEFAULT_EPOLL_EVENTS);
+    let mut state = EpollState::new(epoll);
 
     let fd: RawFd = 42;
-    let old_gen = State::alloc_fd_gen(&mut state.next_fd_gen);
-    let new_gen = State::alloc_fd_gen(&mut state.next_fd_gen);
+    let old_gen = EpollState::alloc_fd_gen(&mut state.next_fd_gen);
+    let new_gen = EpollState::alloc_fd_gen(&mut state.next_fd_gen);
     assert_ne!(old_gen, new_gen);
 
-    let slot = state.slab.insert(Op {
-        token: 1,
-        kind: Kind::Recv { fd },
+    let slot = state.waiters.insert(Waiter {
+        slot: 0,
+        token: 2,
+        kind: WaiterKind::Recv { fd },
         buf: Buf::Vec(IoBuf::default()),
-        moved: 0,
-        then: Then::Io(Box::new(|_| unreachable!())),
-        limit: None,
-        cancelled: false,
-        stream: false,
-        non_epollable: false,
-        state: OpState::Waiting { fd, dir: Dir::Read },
+        target: WaiterTarget::Direct(DirectCompletion {
+            then: Then::Io(Box::new(|_| unreachable!())),
+            kind: DirectKind::SingleFills,
+            deadline: None,
+            hash: None,
+            cancel: None,
+        }),
+        deadline: None,
+        fd,
+        dir: Dir::Read,
+        in_epoll: true,
         link: ListLink::new(),
-        next_skip: 1,
-        last_visit: 0,
     });
     let mut entry = FdEntry::new(new_gen);
-    state.slab.push_back(&mut entry.readers, slot);
+    assert!(
+        entry
+            .readers
+            .push_back(&mut state.waiters, slot, |w| &mut w.link)
+    );
     state.fd_table.insert(fd, entry);
 
-    // Seed buffered event with `old_gen` followed by a live event with `new_gen`.
     state.epoll.events[0] = libc::epoll_event {
         events: MASK_IN,
         u64: pack_epoll_data(fd, old_gen),
@@ -149,37 +158,409 @@ fn stale_buffered_event_with_mismatched_generation_is_skipped() {
     state.epoll.events_cursor = 0;
     state.epoll.cursor_dirs = DIR_READ;
 
-    // `peek_buffered_ready` skips index 0 (`old_gen`) and lands directly on index 1 (`new_gen`).
-    assert_eq!(state.peek_buffered_ready(), Some((slot, 1, Dir::Read)));
+    assert_eq!(state.peek_buffered_ready(), Some((fd, new_gen, Dir::Read)));
     assert_eq!(state.epoll.events_cursor, 1);
-    assert_eq!(state.take_buffered_ready(), Some((slot, 1, Dir::Read)));
+    state.clear_buffered_dir(Dir::Read);
     assert_eq!(state.epoll.events_cursor, 2);
     assert_eq!(state.peek_buffered_ready(), None);
 }
 
-/// `Positional` writes `Buf::Region` in pieces of `write_piece` via `pwrite`, preserves
-/// offsets, and reports `filled == len` with the memory intact.
+/// `poll_partition` skips `epoll_wait` completely when zero sockets are registered, even while
+/// blocking file operations execute on `IoStageEngine<EpollTransport>`.
+#[test]
+fn poll_partition_skips_epoll_wait_when_zero_sockets_registered() {
+    let path = scratch_path("zero-epoll-wait");
+    std::fs::write(&path, b"hello world!").unwrap();
+    let file = File::open(&path).unwrap();
+
+    let options = AsyncIoOptions {
+        positional_io: true,
+        read_piece: 4,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
+    let mut sink = NoopSink::new();
+    assert_eq!(transport.poll_partition(0, 64, &mut sink), 0);
+    assert_eq!(transport.readiness_calls.load(Ordering::Relaxed), 0);
+
+    let quantum = IoQuantum::blocking(
+        BlockingOpKind::Read {
+            file: file.as_raw_fd() as usize,
+            offset: 0,
+            piece_size: 4,
+            total: 12,
+            moved: 0,
+            deadline: None,
+        },
+        Some(
+            IoBuf {
+                bytes: vec![0; 12],
+                filled: 0,
+            }
+            .into(),
+        ),
+        Then::Io(Box::new(|done| {
+            FrameBox::new(FrameHeader::new(1), DoneFrame(done))
+        })),
+    );
+    engine.start_quantum(quantum, None).unwrap();
+
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0;
+    assert_eq!(done.result.unwrap(), 12);
+    assert_eq!(&done.buf.bytes[..12], b"hello world!");
+    assert_eq!(
+        transport.blocking_steps.load(Ordering::Relaxed),
+        3,
+        "12 bytes at 4-byte piece takes 3 pread blocking steps"
+    );
+    assert_eq!(
+        transport.readiness_calls.load(Ordering::Relaxed),
+        0,
+        "epoll_wait must never be called when zero sockets are registered"
+    );
+
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Contention on `SourceCell<EpollState>` returns `Busy` with inputs untouched, parks promoted
+/// `DirectRetry` ops on `StageError::Retry`, keeps `has_aux_pending() == true`, and wakes them
+/// without advancing a stepped clock. Also verifies unsupported ops still return `Io(Unsupported)`
+/// even while `EpollState` is contended.
+#[test]
+fn busy_contention_returns_inputs_untouched_and_promotes_in_stage_engine() {
+    let handle = StepClock::new();
+    let options = AsyncIoOptions {
+        positional_io: true,
+        clock: Clock::stepped(handle),
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    theirs.write_all(b"busy-ok").unwrap();
+
+    // Hold `EpollState` across both initial submission and the first `DirectRetry` stage run so
+    // the operation genuinely parks on `StageError::Retry` (`Wait::Timeline`).
+    let guard = transport.state.try_enter().expect("state free");
+
+    // Unsupported primitives must still return `Io(Unsupported)` even under contention.
+    let bad = transport.try_submit_primitive(
+        PrimitiveOp::FileLen { file: 0 },
+        IoBuf::default().into(),
+        None,
+        None,
+        CompletionTarget::Direct(DirectCompletion {
+            kind: DirectKind::SingleFills,
+            then: Then::Unit(Box::new(|_| {
+                FrameBox::new(FrameHeader::new(99), DoneFrame(()))
+            })),
+            deadline: None,
+            hash: None,
+            cancel: None,
+        }),
+    );
+    match bad {
+        Err(SubmitPrimitiveError::Io { error, .. }) => {
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        }
+        _ => panic!("unsupported primitive must return Io(Unsupported) even while contended"),
+    }
+
+    let res = engine
+        .submit_direct(
+            PrimitiveOp::Recv {
+                sock: ours.as_raw_fd() as usize,
+            },
+            IoBuf {
+                bytes: vec![0; 16],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(7), DoneFrame(done))
+            })),
+            None,
+            None,
+        )
+        .expect("busy submit promotes into StageGraph");
+    assert!(
+        matches!(res, DirectSubmitResult::Promoted(_)),
+        "contended EpollState must promote cleanly without blocking or failing"
+    );
+
+    // Step the promoted `DirectRetry` stage while `guard` is still held so it parks on Retry.
+    let mut step = Vec::new();
+    source.pull(&mut |f| step.push(f), &mut |_| false, 1);
+    assert_eq!(step.len(), 1);
+    DefaultExecutor::new().run(step.pop().unwrap());
+    assert_eq!(engine.unreaped_count(), 0);
+    drop(guard);
+
+    assert!(
+        transport.has_aux_pending(),
+        "busy contention must keep has_aux_pending true so poll_partition runs when unreaped == 0"
+    );
+
+    // Without advancing the stepped clock, `poll_partition` sees `busy_seen`, advances timeline,
+    // wakes the parked `DirectRetry`, and finishes cleanly.
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0;
+    assert_eq!(done.result.unwrap(), 7);
+    assert_eq!(&done.buf.bytes[..7], b"busy-ok");
+    assert!(!transport.has_aux_pending());
+}
+
+/// Cancellation while waiting in `epoll` works both uncontended (O(1) removal) and while
+/// `SourceCell<EpollState>` is contended (atomic cancel word + `has_aux_pending() -> true`).
+#[test]
+fn cancel_while_waiting_in_epoll_uncontended_and_contended() {
+    let options = AsyncIoOptions {
+        positional_io: true,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
+    // 1. Uncontended cancel removes fd from epoll immediately and delivers Cancelled.
+    let (ours1, _theirs1) = UnixStream::pair().unwrap();
+    let id1 = engine
+        .submit_direct(
+            PrimitiveOp::Recv {
+                sock: ours1.as_raw_fd() as usize,
+            },
+            IoBuf {
+                bytes: vec![0; 16],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(1), DoneFrame(done))
+            })),
+            None,
+            None,
+        )
+        .unwrap()
+        .op_id();
+    assert_eq!(transport.registered_sockets.load(Ordering::Acquire), 1);
+    engine.cancel(id1);
+    assert_eq!(transport.registered_sockets.load(Ordering::Acquire), 0);
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
+    let err = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .result
+        .unwrap_err();
+    assert!(Cancelled::is(&err));
+
+    // 2. Contended cancel sets `cancel_pending` + `has_aux_pending() == true`, drained on poll.
+    let (ours2, _theirs2) = UnixStream::pair().unwrap();
+    let id2 = engine
+        .submit_direct(
+            PrimitiveOp::Recv {
+                sock: ours2.as_raw_fd() as usize,
+            },
+            IoBuf {
+                bytes: vec![0; 16],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(2), DoneFrame(done))
+            })),
+            None,
+            None,
+        )
+        .unwrap()
+        .op_id();
+    assert_eq!(transport.registered_sockets.load(Ordering::Acquire), 1);
+
+    let guard = transport.state.try_enter().expect("state free");
+    engine.cancel(id2);
+    assert!(
+        transport.has_aux_pending(),
+        "contended cancel must arm has_aux_pending"
+    );
+    drop(guard);
+
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
+    let err = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .result
+        .unwrap_err();
+    assert!(Cancelled::is(&err));
+    assert_eq!(transport.registered_sockets.load(Ordering::Acquire), 0);
+    assert!(!transport.has_aux_pending());
+}
+
+/// Bounded-deadline socket operations expire deterministically with `LimitPassed` using a stepped
+/// clock even when `epoll_wait` reports 0 events, and never examine idle entries beforehand.
+#[test]
+fn bounded_deadline_expires_silent_socket_with_stepped_clock() {
+    let handle = StepClock::new();
+    let options = AsyncIoOptions {
+        positional_io: true,
+        clock: Clock::stepped(handle.clone()),
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+
+    engine
+        .submit_direct(
+            PrimitiveOp::Recv {
+                sock: ours.as_raw_fd() as usize,
+            },
+            IoBuf {
+                bytes: vec![0; 16],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(9), DoneFrame(done))
+            })),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .unwrap();
+
+    assert!(drive_engine_once(&engine).is_empty());
+    handle.advance_by(Duration::from_secs(4));
+    assert!(drive_engine_once(&engine).is_empty());
+    assert_eq!(
+        transport.readiness_entries_examined.load(Ordering::Relaxed),
+        0
+    );
+
+    handle.advance_by(Duration::from_secs(1));
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
+    let err = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .result
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(LimitPassed::is(&err));
+    assert_eq!(LimitPassed::moved_of(&err), Some(0));
+    assert_eq!(transport.registered_sockets.load(Ordering::Acquire), 0);
+}
+
+/// Non-epollable fds (`/dev/null` returns `EPERM` from `epoll_ctl`) fall back cleanly without
+/// panicking and delete any stale kernel registration.
+#[test]
+fn non_epollable_fd_eperm_falls_back_cleanly_without_panicking() {
+    let options = AsyncIoOptions {
+        positional_io: true,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
+    // `WritePiece` registers in epoll before calling `write(2)`. Passing `/dev/null` triggers
+    // `EPERM` from `epoll_ctl(ADD)` and falls back to `non_epollable`, where `write(2)` succeeds.
+    let dev_null = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    engine
+        .submit_direct(
+            PrimitiveOp::WritePiece {
+                file: dev_null.as_raw_fd() as usize,
+                offset: 0,
+                buf_offset: 0,
+                len: 5,
+            },
+            IoBuf {
+                bytes: b"hello".to_vec(),
+                filled: 5,
+            }
+            .into(),
+            DirectKind::Single,
+            Then::Io(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(3), DoneFrame(done))
+            })),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        transport.registered_sockets.load(Ordering::Acquire),
+        0,
+        "/dev/null rejected by epoll_ctl must not remain in fd_table"
+    );
+
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
+    let done = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0;
+    assert_eq!(done.result.unwrap(), 5);
+}
+
+/// `BlockingOp::Write` moves `Buf::Region` in pieces of `write_piece` via `pwrite`, yields
+/// between pieces, preserves offsets, and returns the caller's memory intact.
 #[test]
 fn write_from_region_moves_multiple_write_pieces_and_returns_memory() {
-    use std::sync::{Arc, Mutex};
-
-    use euhedral_core::frames::RunnableFrame;
-
-    use crate::{IoDoneOwned, Region};
-
-    let dir = crate::test_scratch::test_scratch_dir(|| {
-        std::env::current_exe()
-            .expect("the test binary's path")
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("a target directory")
-            .join("euhedral-graph-scratch")
-    });
-    let path = dir.join(format!(
-        "pos-write-from-pieces-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let path = scratch_path("pos-write-from-pieces");
     std::fs::write(&path, [0xAAu8; 32]).unwrap();
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -187,11 +568,16 @@ fn write_from_region_moves_multiple_write_pieces_and_returns_memory() {
         .open(&path)
         .unwrap();
 
-    let engine = Positional::new(&AsyncIoOptions {
+    let options = AsyncIoOptions {
+        positional_io: true,
         write_piece: 1024,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
         ..AsyncIoOptions::default()
-    })
-    .unwrap();
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
     let payload: Vec<u8> = (0..3500usize).map(|i| (i * 13 + 7) as u8).collect();
     let mut memory = payload.clone();
     let region = Region::of(&mut memory);
@@ -204,33 +590,26 @@ fn write_from_region_moves_multiple_write_pieces_and_returns_memory() {
             RunnableFrame::new(1, Arc::new(|| {})).into_box()
         }),
     );
-    let taken = Cell::new(false);
-    engine
-        .submit(
-            Request::Write {
-                file: file.as_raw_fd() as usize,
-                offset: 32,
-            },
-            Buf::Region(region),
-            then,
-            None,
-            &taken,
-        )
-        .unwrap();
-    assert!(taken.get());
+    let quantum = IoQuantum::blocking(
+        BlockingOpKind::Write {
+            file: file.as_raw_fd() as usize,
+            offset: 32,
+            piece_size: 1024,
+            total: payload.len(),
+            moved: 0,
+            deadline: None,
+        },
+        Some(Buf::Region(region)),
+        then,
+    );
+    engine.start_quantum(quantum, None).unwrap();
 
-    let mut frames = 0usize;
-    while frames == 0 {
-        engine.poll(&mut || true, &mut |_| {
-            frames += 1;
-            true
-        });
-    }
-    assert_eq!(frames, 1);
+    let frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
     assert_eq!(
-        engine.attempts.load(Ordering::Relaxed),
+        transport.blocking_steps.load(Ordering::Relaxed),
         4,
-        "3500 bytes in 1024-byte write_piece takes 4 pwrite attempts"
+        "3500 bytes in 1024-byte write_piece takes 4 pwrite steps"
     );
     let done = seen.lock().unwrap().take().expect("continuation ran");
     assert_eq!(done.result.unwrap(), payload.len());
@@ -244,16 +623,10 @@ fn write_from_region_moves_multiple_write_pieces_and_returns_memory() {
     assert_eq!(&on_disk[32..], &payload[..]);
 }
 
-/// `Positional` falls back to stream `write` after `ESPIPE` on a pipe for `Buf::Region`.
+/// `BlockingOp::Write` on a pipe detects `ESPIPE`, promotes to stream `epoll`, and moves all
+/// `Buf::Region` bytes cleanly.
 #[test]
 fn write_from_region_on_pipe_switches_to_stream_and_moves_all_bytes() {
-    use std::io::Read;
-    use std::sync::{Arc, Mutex};
-
-    use euhedral_core::frames::RunnableFrame;
-
-    use crate::{IoDoneOwned, Region};
-
     let mut fds = [0; 2];
     // SAFETY: `fds` is a valid 2-element array for `pipe2`.
     let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
@@ -262,47 +635,36 @@ fn write_from_region_on_pipe_switches_to_stream_and_moves_all_bytes() {
     let (read_end, write_end) =
         unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
 
-    let engine = Positional::new(&AsyncIoOptions {
+    let io = AsyncIo::open_with_options(AsyncIoOptions {
+        positional_io: true,
         write_piece: 512,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
         ..AsyncIoOptions::default()
     })
     .unwrap();
     let payload: Vec<u8> = (0..1200usize).map(|i| (i * 5 + 3) as u8).collect();
-    let mut memory = payload.clone();
-    let region = Region::of(&mut memory);
     let seen: Arc<Mutex<Option<IoDoneOwned<Vec<u8>>>>> = Arc::default();
     let landing = seen.clone();
-    let then = Then::owned(
-        memory,
+    io.write_from(
+        write_end.as_raw_fd(),
+        999,
+        payload.clone(),
         Box::new(move |done| {
             *landing.lock().unwrap() = Some(done);
             RunnableFrame::new(1, Arc::new(|| {})).into_box()
         }),
-    );
-    engine
-        .submit(
-            Request::Write {
-                file: write_end.as_raw_fd() as usize,
-                offset: 999,
-            },
-            Buf::Region(region),
-            then,
-            None,
-            &Cell::new(false),
-        )
-        .unwrap();
+    )
+    .unwrap();
 
-    let mut frames = 0usize;
-    for _ in 0..32 {
-        engine.poll(&mut || true, &mut |_| {
-            frames += 1;
-            true
-        });
-        if frames > 0 {
+    for _ in 0..64 {
+        io.reap();
+        io.pull(&mut drop, &mut |_| false, u64::MAX);
+        if io.pending() == 0 {
             break;
         }
     }
-    assert_eq!(frames, 1);
+    assert_eq!(io.pending(), 0);
     let done = seen.lock().unwrap().take().expect("continuation ran");
     assert_eq!(done.result.unwrap(), payload.len());
     assert_eq!(done.filled, payload.len());
@@ -315,418 +677,673 @@ fn write_from_region_on_pipe_switches_to_stream_and_moves_all_bytes() {
     assert_eq!(received, payload);
 }
 
-/// `sync_data`, `sync_all`, `truncate`, and `unlink` each take one attempt against the
-/// positional engine's per-poll attempt budget.
+/// Contended FIFO open backs off exponentially via `StageError::RetryAt` clamped to
+/// `[open_backoff_base, open_backoff_max]` on a stepped clock and finishes once a reader opens.
 #[test]
-#[allow(clippy::disallowed_methods)] // Test fixture writes a scratch file outside any lattice.
-fn sync_truncate_and_unlink_each_count_as_one_attempt() {
-    use euhedral_core::frames::{Frame, FrameHeader};
+fn fifo_open_backs_off_with_retry_at_and_clamps_to_backoff_bounds() {
+    let path = scratch_path("pos-fifo-retry-at");
+    let _ = std::fs::remove_file(&path);
+    let cstr = c_path(&path).unwrap();
+    // SAFETY: `cstr` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(cstr.as_ptr(), 0o600) }, 0);
 
-    struct UnitFrame(io::Result<()>);
-    impl Frame for UnitFrame {}
-
-    let dir = crate::test_scratch::test_scratch_dir(|| {
-        std::env::current_exe()
-            .expect("the test binary's path")
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("a target directory")
-            .join("euhedral-graph-scratch")
-    });
-    let path = dir.join(format!(
-        "pos-attempts-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::write(&path, b"0123456789").unwrap();
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-
-    let engine = Positional::new(&AsyncIoOptions::default()).unwrap();
-    let unit_then = |tag: u64| {
-        Then::Unit(Box::new(move |res| {
-            FrameBox::new(FrameHeader::new(tag), UnitFrame(res))
-        }))
+    let handle = StepClock::new();
+    let options = AsyncIoOptions {
+        positional_io: true,
+        clock: Clock::stepped(handle.clone()),
+        open_backoff_base: Duration::from_micros(10),
+        open_backoff_max: Duration::from_micros(25),
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
     };
-    let taken = Cell::new(false);
-    engine
-        .submit(
-            Request::SyncData {
-                file: file.as_raw_fd() as usize,
-            },
-            IoBuf::default().into(),
-            unit_then(1),
-            None,
-            &taken,
-        )
-        .unwrap();
-    engine
-        .submit(
-            Request::SyncAll {
-                file: file.as_raw_fd() as usize,
-            },
-            IoBuf::default().into(),
-            unit_then(2),
-            None,
-            &taken,
-        )
-        .unwrap();
-    engine
-        .submit(
-            Request::Truncate {
-                file: file.as_raw_fd() as usize,
-                len: 4,
-            },
-            IoBuf::default().into(),
-            unit_then(3),
-            None,
-            &taken,
-        )
-        .unwrap();
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
 
-    let mut frames = Vec::new();
-    engine.poll(&mut || true, &mut |frame| {
-        frames.push(frame);
-        true
-    });
-    assert_eq!(frames.len(), 3);
-    assert_eq!(engine.attempts.load(Ordering::Relaxed), 3);
-    for frame in frames {
-        let typed = frame.downcast::<UnitFrame>().expect("unit frame");
-        typed.0.as_ref().unwrap();
-    }
-    assert_eq!(std::fs::read(&path).unwrap(), b"0123");
-    drop(file);
+    let quantum = IoQuantum::blocking(
+        BlockingOpKind::Open {
+            path: path.clone(),
+            spec: OpenSpec {
+                read: false,
+                write: true,
+                create: Create::Never,
+                unix_mode: 0o644,
+            },
+            attempt: 0,
+            deadline: None,
+        },
+        None,
+        Then::Raw(Box::new(|res| {
+            FrameBox::new(FrameHeader::new(5), DoneFrame(res))
+        })),
+    );
+    engine.start_quantum(quantum, None).unwrap();
 
-    engine
-        .submit(
-            Request::Unlink { path: path.clone() },
-            IoBuf::default().into(),
-            unit_then(4),
-            None,
-            &taken,
-        )
-        .unwrap();
-    let mut unlinked = Vec::new();
-    engine.poll(&mut || true, &mut |frame| {
-        unlinked.push(frame);
-        true
-    });
-    assert_eq!(unlinked.len(), 1);
-    assert_eq!(engine.attempts.load(Ordering::Relaxed), 4);
-    let typed = unlinked
+    let step_all = || {
+        let mut step_frames = Vec::new();
+        source.pull(&mut |f| step_frames.push(f), &mut |_| false, 64);
+        for frame in step_frames {
+            DefaultExecutor::new().run(frame);
+        }
+    };
+
+    // Attempt 0 -> ENXIO -> RetryAt(+10 us).
+    step_all();
+    assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), 1);
+
+    // At +9 us, not yet due.
+    handle.advance_by(Duration::from_micros(9));
+    step_all();
+    assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), 1);
+
+    // At +10 us, attempt 1 -> ENXIO -> RetryAt(+20 us).
+    handle.advance_by(Duration::from_micros(1));
+    step_all();
+    assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), 2);
+
+    // At +19 us, still parked.
+    handle.advance_by(Duration::from_micros(19));
+    step_all();
+    assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), 2);
+
+    // At +20 us, attempt 2 -> ENXIO -> RetryAt(+25 us clamped from 40 us).
+    handle.advance_by(Duration::from_micros(1));
+    step_all();
+    assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), 3);
+
+    // Open a non-blocking reader, then advance to +25 us (clamped max): attempt 3 succeeds!
+    let _reader = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap()
+    };
+    handle.advance_by(Duration::from_micros(24));
+    step_all();
+    assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), 3);
+
+    handle.advance_by(Duration::from_micros(1));
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), 4);
+    assert_eq!(frames.len(), 1);
+    let raw_fd = frames
         .pop()
         .unwrap()
-        .downcast::<UnitFrame>()
-        .expect("unit frame");
-    typed.0.as_ref().unwrap();
-    assert!(!path.exists());
+        .downcast::<DoneFrame<io::Result<usize>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap() as RawFd;
+    assert_eq!(
+        flags_of(raw_fd).unwrap() & libc::O_NONBLOCK,
+        0,
+        "opened FIFO fd must have O_NONBLOCK cleared unless requested"
+    );
+    // SAFETY: `raw_fd` was opened by our open step and belongs exclusively to this test.
+    unsafe { libc::close(raw_fd) };
+    let _ = std::fs::remove_file(&path);
 }
 
-fn test_scratch_path(name: &str) -> std::path::PathBuf {
-    let dir = crate::test_scratch::test_scratch_dir(|| {
-        std::env::current_exe()
-            .expect("test binary path")
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("target directory")
-            .join("euhedral-io-positional-scratch")
-    });
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir.join(format!("{name}_{}", std::process::id()))
-}
-
-/// Proves that `Kind::RenameDurable` advances one syscall per attempt (respecting
-/// `attempts_per_poll`), sets `O_CLOEXEC` on the opened parent directory fd, and closes that
-/// fd on drop if `Positional` is dropped after `open` succeeded.
+/// `BlockingOp::Read` expires cleanly with `LimitPassed::error(moved)` when its deadline passes
+/// between pieces on a stepped clock.
 #[test]
-fn rename_durable_positional_respects_attempt_budget_and_closes_parent_fd_on_drop() {
-    use std::sync::{Arc, Mutex};
+fn blocking_read_deadline_expires_with_moved_count() {
+    let path = scratch_path("pos-blocking-read-deadline");
+    std::fs::write(&path, b"abcdefgh").unwrap();
+    let file = File::open(&path).unwrap();
 
-    use euhedral_core::frames::{Frame, FrameHeader};
+    let handle = StepClock::new();
+    let clock = Clock::stepped(handle.clone());
+    let options = AsyncIoOptions {
+        positional_io: true,
+        clock: clock.clone(),
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport, &options).unwrap();
+    let source = engine.source().expect("unattached source");
 
-    struct EmptyFrame;
-    impl Frame for EmptyFrame {}
+    let quantum = IoQuantum::blocking(
+        BlockingOpKind::Read {
+            file: file.as_raw_fd() as usize,
+            offset: 0,
+            piece_size: 4,
+            total: 8,
+            moved: 0,
+            deadline: Some(clock.now() + Duration::from_secs(1)),
+        },
+        Some(
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+        ),
+        Then::Io(Box::new(|done| {
+            FrameBox::new(FrameHeader::new(11), DoneFrame(done))
+        })),
+    );
+    engine.start_quantum(quantum, None).unwrap();
 
-    // 1. Attempt-budget progression across two visits with `attempts_per_poll = 2`.
-    let from = test_scratch_path("pos_durable_budget_from");
-    let to = test_scratch_path("pos_durable_budget_to");
-    let _ = std::fs::remove_file(&to);
-    std::fs::write(&from, b"budgeted").unwrap();
+    // Run piece 1 (4 bytes moved) -> yields.
+    let mut step_frames = Vec::new();
+    source.pull(&mut |f| step_frames.push(f), &mut |_| false, 1);
+    assert_eq!(step_frames.len(), 1);
+    DefaultExecutor::new().run(step_frames.pop().unwrap());
+
+    // Advance past deadline before piece 2 -> ends with LimitPassed { moved: 4 }.
+    handle.advance_by(Duration::from_secs(2));
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(frames.len(), 1);
+    let err = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .result
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(LimitPassed::moved_of(&err), Some(4));
+
+    drop(file);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `RenameDurable`, `CreateDirAll`, and `ListDir` (with `DT_UNKNOWN` `fstatat` resolution) run
+/// through `IoStageEngine<EpollTransport>` with zero `epoll_wait` syscalls and clean fd teardown.
+#[test]
+fn rename_durable_create_dir_all_and_list_dir_run_on_epoll_transport_without_epoll_wait() {
+    let root = scratch_path("pos-fs-workflows");
+    let _ = std::fs::remove_dir_all(&root);
 
     let options = AsyncIoOptions {
         positional_io: true,
-        attempts_per_poll: 2,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
         ..AsyncIoOptions::default()
     };
-    let engine = Positional::new(&options).unwrap();
-    let outcome: Arc<Mutex<Option<io::Result<()>>>> = Arc::new(Mutex::new(None));
-    let slot = outcome.clone();
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
+    // 1. CreateDirAll creates nested directories.
+    let nested = root.join("a").join("b").join("c");
     engine
-        .submit(
-            Request::RenameDurable {
-                from: from.clone(),
-                to: to.clone(),
-            },
-            Buf::Vec(IoBuf::default()),
-            Then::Unit(Box::new(move |res| {
-                *slot.lock().unwrap() = Some(res);
-                FrameBox::new(FrameHeader::new(1), EmptyFrame)
-            })),
+        .start_quantum(
+            IoQuantum::create_dir_all(
+                nested.clone(),
+                Then::Unit(Box::new(|res| {
+                    FrameBox::new(FrameHeader::new(1), DoneFrame(res))
+                })),
+            ),
             None,
-            &Cell::new(false),
         )
         .unwrap();
-
-    // Visit 1: 2 attempts -> Step 1 (`rename`) + Step 2 (`open(parent)`), pauses in FsyncParent.
-    let mut completed = 0usize;
-    engine.poll(&mut || true, &mut |_| {
-        completed += 1;
-        true
-    });
-    assert_eq!(completed, 0, "must stop after 2 attempts in FsyncParent");
-    assert_eq!(engine.attempts.load(Ordering::Relaxed), 2);
-    assert!(!from.exists());
-    assert_eq!(std::fs::read(&to).unwrap(), b"budgeted");
-
-    // Inspect state: op must be in FsyncParent with an open O_CLOEXEC descriptor.
-    {
-        let guard = engine.state.try_enter().expect("state free");
-        let due_slot = guard.due.front().expect("op queued in due");
-        let Kind::RenameDurable {
-            phase: DurableRenamePhase::FsyncParent { parent_fd },
-            ..
-        } = &guard.slab.get(due_slot).kind
-        else {
-            panic!("expected op paused in FsyncParent");
-        };
-        // SAFETY: plain `fcntl(F_GETFD)` on the live directory descriptor.
-        let fd_flags = unsafe { libc::fcntl(parent_fd.as_raw_fd(), libc::F_GETFD) };
-        assert!(fd_flags >= 0, "F_GETFD failed on live parent_fd");
-        assert_ne!(
-            fd_flags & libc::FD_CLOEXEC,
-            0,
-            "parent_fd must be O_CLOEXEC"
-        );
-    }
-
-    // Visit 2: 2 more attempts -> Step 3 (`fsync`) + Step 4 (`close`), finishes with Ok(()).
-    engine.poll(&mut || true, &mut |_| {
-        completed += 1;
-        true
-    });
-    assert_eq!(completed, 1);
-    assert_eq!(engine.attempts.load(Ordering::Relaxed), 4);
-    outcome.lock().unwrap().take().unwrap().unwrap();
-    let _ = std::fs::remove_file(&to);
-
-    // 2. Drop safety after `open` succeeded: dropping `Positional` while paused in
-    //    `FsyncParent` closes `parent_fd` via `OwnedFd::drop` (never leaks the fd).
-    let from2 = test_scratch_path("pos_durable_drop_from");
-    let to2 = test_scratch_path("pos_durable_drop_to");
-    let _ = std::fs::remove_file(&to2);
-    std::fs::write(&from2, b"drop-safe").unwrap();
-
-    let engine2 = Positional::new(&options).unwrap();
-    engine2
-        .submit(
-            Request::RenameDurable {
-                from: from2.clone(),
-                to: to2.clone(),
-            },
-            Buf::Vec(IoBuf::default()),
-            Then::Unit(Box::new(|_| unreachable!("dropped before completion"))),
-            None,
-            &Cell::new(false),
-        )
+    let mut frames = drive_engine_until_idle(&engine);
+    frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<io::Result<()>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
         .unwrap();
-    engine2.poll(&mut || true, &mut |_| true);
-    let parent_raw = {
-        let guard = engine2.state.try_enter().expect("state free");
-        let due_slot = guard.due.front().expect("op paused in due");
-        let Kind::RenameDurable {
-            phase: DurableRenamePhase::FsyncParent { parent_fd },
-            ..
-        } = &guard.slab.get(due_slot).kind
-        else {
-            panic!("expected op paused in FsyncParent before drop");
-        };
-        parent_fd.as_raw_fd()
-    };
-    assert!(parent_raw >= 0);
-    drop(engine2);
-    let _ = std::fs::remove_file(&to2);
-
-    // 3. `CloseParent` with a recorded fsync error closes `parent_fd` and returns that error.
-    let parent_dir = c_path(parent_dir_for(&to2)).unwrap();
-    // SAFETY: `parent_dir` is a valid NUL-terminated path to our scratch directory.
-    let fd = unsafe {
-        libc::open(
-            parent_dir.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    assert!(fd >= 0);
-    // SAFETY: freshly opened fd owned exclusively by this test.
-    let parent_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut phase = DurableRenamePhase::CloseParent {
-        parent_fd,
-        fsync_result: Err(io::Error::from_raw_os_error(libc::EIO)),
-    };
-    let dummy = c_path(std::path::Path::new(".")).unwrap();
-    match rename_durable_step(&dummy, &dummy, &parent_dir, &mut phase) {
-        Step::Done(Outcome::Int(Err(err))) => assert_eq!(err.raw_os_error(), Some(libc::EIO)),
-        _ => panic!("expected CloseParent to return recorded fsync EIO error"),
-    }
-}
-
-#[test]
-fn positional_dir_ops_respect_attempts_per_poll_and_close_fd_on_drop() {
-    use euhedral_core::frames::RunnableFrame;
-    use euhedral_core::generics::LatticeSource;
-    use std::sync::{Arc, Mutex};
-
-    let scratch = crate::test_scratch::test_scratch_dir(|| {
-        std::env::current_exe()
-            .expect("the test binary's path")
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("a target directory")
-            .join("euhedral-graph-scratch")
-    });
-    let base = scratch.join(format!(
-        "pos-dir-attempts-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-
-    let io = crate::AsyncIo::open_with_options(AsyncIoOptions {
-        positional_io: true,
-        attempts_per_poll: 1,
-        pieces_per_turn: 1,
-        ..AsyncIoOptions::default()
-    })
-    .unwrap();
-
-    // `create_dir_all` with 3 missing components needs multiple single-attempt polls.
-    let nested = base.join("p1").join("p2").join("p3");
-    let done: Arc<Mutex<Option<io::Result<()>>>> = Arc::default();
-    let store = done.clone();
-    io.create_dir_all(
-        &nested,
-        Box::new(move |res| {
-            *store.lock().unwrap() = Some(res);
-            RunnableFrame::new(1, Arc::new(|| {})).into_box()
-        }),
-    )
-    .unwrap();
-    let mut polls = 0usize;
-    while io.pending() > 0 {
-        polls += 1;
-        io.reap();
-        io.pull(&mut drop, &mut |_| false, u64::MAX);
-        assert!(polls < 64, "positional create_dir_all did not finish");
-    }
-    assert!(
-        polls >= 4,
-        "expected >= 4 single-attempt polls, got {polls}"
-    );
-    done.lock().unwrap().take().unwrap().unwrap();
     assert!(nested.is_dir());
 
-    // Dropping `AsyncIo` after 1 attempt of `list` (just opened `OwnedFd`) drops `OwnedFd`
-    // cleanly without running the continuation.
-    io.list(
-        &base,
-        Box::new(|_| unreachable!("dropped before list completed")),
-    )
-    .unwrap();
-    io.reap();
-    assert_eq!(io.pending(), 1);
-    drop(io);
+    // 2. RenameDurable moves file and fsyncs parent directory.
+    let from = nested.join("from.tmp");
+    let to = nested.join("to.bin");
+    std::fs::write(&from, b"durable").unwrap();
+    engine
+        .start_quantum(
+            IoQuantum::rename_durable(
+                from.clone(),
+                to.clone(),
+                Then::Unit(Box::new(|res| {
+                    FrameBox::new(FrameHeader::new(2), DoneFrame(res))
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+    let mut frames = drive_engine_until_idle(&engine);
+    frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<io::Result<()>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    assert!(!from.exists());
+    assert_eq!(std::fs::read(&to).unwrap(), b"durable");
 
-    let _ = std::fs::remove_dir_all(&base);
+    // 3. ListDir enumerates entries cleanly.
+    std::fs::create_dir(nested.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&to, nested.join("link")).unwrap();
+    engine
+        .start_quantum(
+            IoQuantum::list_dir(
+                nested.clone(),
+                Then::DirList(Box::new(|res| {
+                    FrameBox::new(FrameHeader::new(3), DoneFrame(res))
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+    let mut frames = drive_engine_until_idle(&engine);
+    let entries = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<io::Result<Vec<DirEntry>>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap();
+    let by_name: HashMap<OsString, DirEntryKind> =
+        entries.into_iter().map(|e| (e.name, e.kind)).collect();
+    assert_eq!(
+        by_name.get(&OsString::from("to.bin")),
+        Some(&DirEntryKind::File)
+    );
+    assert_eq!(
+        by_name.get(&OsString::from("sub")),
+        Some(&DirEntryKind::Dir)
+    );
+    assert_eq!(
+        by_name.get(&OsString::from("link")),
+        Some(&DirEntryKind::Symlink)
+    );
+    assert_eq!(
+        transport.readiness_calls.load(Ordering::Relaxed),
+        0,
+        "blocking fs workflows never invoke epoll_wait"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A silent socket receive registers once in `epoll`, wakes on `epoll_wait` when the peer writes,
+/// delivers the bytes, and unregisters the fd cleanly.
 #[test]
-fn positional_list_resolves_dt_unknown_via_fstatat_including_enoent() {
-    use std::ffi::OsString;
+fn epoll_wait_readiness_wakes_parked_socket_recv_and_unregisters() {
+    let options = AsyncIoOptions {
+        positional_io: true,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = EpollTransport::new(&options).unwrap();
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
 
-    let scratch = crate::test_scratch::test_scratch_dir(|| {
-        std::env::current_exe()
-            .expect("the test binary's path")
-            .parent()
-            .and_then(std::path::Path::parent)
-            .expect("a target directory")
-            .join("euhedral-graph-scratch")
-    });
-    let base = scratch.join(format!(
-        "pos-dt-unknown-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(base.join("sub")).unwrap();
-    std::fs::write(base.join("file.txt"), b"x").unwrap();
-    std::os::unix::fs::symlink(base.join("file.txt"), base.join("link")).unwrap();
+    let direct = DirectCompletion {
+        kind: DirectKind::SingleFills,
+        then: Then::Io(Box::new(|done| {
+            FrameBox::new(FrameHeader::new(1), DoneFrame(done))
+        })),
+        deadline: None,
+        hash: None,
+        cancel: None,
+    };
+    assert!(
+        transport
+            .try_submit_primitive(
+                PrimitiveOp::Recv {
+                    sock: ours.as_raw_fd() as usize,
+                },
+                IoBuf {
+                    bytes: vec![0; 16],
+                    filled: 0,
+                }
+                .into(),
+                None,
+                None,
+                CompletionTarget::Direct(direct),
+            )
+            .is_ok()
+    );
+    assert_eq!(transport.registered_fds.load(Ordering::Relaxed), 1);
 
-    let base_c = c_path(&base).unwrap();
-    // SAFETY: `base_c` is a valid NUL-terminated path.
-    let fd = unsafe {
-        libc::open(
-            base_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    let mut sink = NoopSink::new();
+    assert_eq!(transport.poll_partition(0, 8, &mut sink), 0);
+    assert_eq!(transport.readiness_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        transport.readiness_entries_examined.load(Ordering::Relaxed),
+        0
+    );
+
+    theirs.write_all(b"epoll-ok").unwrap();
+    assert_eq!(transport.poll_partition(0, 8, &mut sink), 1);
+    assert_eq!(transport.readiness_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        transport.readiness_entries_examined.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(transport.registered_fds.load(Ordering::Relaxed), 0);
+
+    let done = sink
+        .emitted
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0;
+    assert_eq!(done.result.unwrap(), 8);
+    assert_eq!(&done.buf.bytes[..done.buf.filled], b"epoll-ok");
+}
+
+/// If a cancellation already occurred before `CancelBinder::bind`, `try_submit_primitive`
+/// completes the op immediately as `Cancelled` without registering the socket in `epoll`.
+#[test]
+fn cancel_binder_raced_before_publish_completes_without_epoll_registration() {
+    let options = AsyncIoOptions {
+        positional_io: true,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = EpollTransport::new(&options).unwrap();
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+
+    let table = crate::transport::CancelTable::new(64);
+    let (op_id, mut handle) = table.alloc().expect("cancel slot");
+    table.cancel(op_id, &transport);
+    let binder = handle.begin_bind();
+
+    let direct = DirectCompletion {
+        kind: DirectKind::SingleFills,
+        then: Then::Io(Box::new(|done| {
+            FrameBox::new(FrameHeader::new(2), DoneFrame(done))
+        })),
+        deadline: None,
+        hash: None,
+        cancel: Some(handle),
+    };
+    assert!(
+        transport
+            .try_submit_primitive(
+                PrimitiveOp::Recv {
+                    sock: ours.as_raw_fd() as usize,
+                },
+                IoBuf {
+                    bytes: vec![0; 16],
+                    filled: 0,
+                }
+                .into(),
+                None,
+                Some(binder),
+                CompletionTarget::Direct(direct),
+            )
+            .is_ok()
+    );
+    assert_eq!(
+        transport.registered_fds.load(Ordering::Relaxed),
+        0,
+        "pre-cancelled submit must never register in epoll"
+    );
+
+    let mut sink = NoopSink::new();
+    assert_eq!(transport.poll_partition(0, 8, &mut sink), 1);
+    assert_eq!(transport.readiness_calls.load(Ordering::Relaxed), 0);
+    let err = sink
+        .emitted
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<IoDone>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .result
+        .unwrap_err();
+    assert!(Cancelled::is(&err), "expected Cancelled, got {err}");
+}
+
+/// `open_backoff_max == 0` yields without sleeping on a contended FIFO, and a bounded open
+/// deadline ends with `LimitPassed::error(0)` once the stepped clock expires.
+#[test]
+fn fifo_open_zero_backoff_yields_and_deadline_expires_with_limit_passed() {
+    let path = scratch_path("pos-fifo-zero-deadline");
+    let _ = std::fs::remove_file(&path);
+    let c_fifo = c_path(&path).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let handle = StepClock::new();
+    let clock = Clock::stepped(handle.clone());
+    let options = AsyncIoOptions {
+        positional_io: true,
+        clock: clock.clone(),
+        open_backoff_base: Duration::ZERO,
+        open_backoff_max: Duration::ZERO,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+
+    let spec = OpenSpec {
+        read: false,
+        write: true,
+        create: Create::Never,
+        unix_mode: 0o600,
+    };
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Open {
+                    path: path.clone(),
+                    spec,
+                    attempt: 0,
+                    deadline: Some(clock.now() + Duration::from_millis(5)),
+                },
+                None,
+                Then::Raw(Box::new(|res| {
+                    FrameBox::new(FrameHeader::new(3), DoneFrame(res))
+                })),
+            ),
+            None,
         )
-    };
-    assert!(fd >= 0);
-    // SAFETY: `fd` was just opened and is owned here.
-    let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+        .unwrap();
 
-    let mut phase = PosListPhase::Reading {
-        dir,
-        entries: vec![
-            DirEntry {
-                name: OsString::from("file.txt"),
-                kind: DirEntryKind::Other,
-            },
-            DirEntry {
-                name: OsString::from("sub"),
-                kind: DirEntryKind::Other,
-            },
-            DirEntry {
-                name: OsString::from("link"),
-                kind: DirEntryKind::Other,
-            },
-            DirEntry {
-                name: OsString::from("vanished"),
-                kind: DirEntryKind::Other,
-            },
-        ],
-        unknown: VecDeque::from([
-            (0, CString::new("file.txt").unwrap()),
-            (1, CString::new("sub").unwrap()),
-            (2, CString::new("link").unwrap()),
-            (3, CString::new("vanished").unwrap()),
-        ]),
-        scratch: Vec::new(),
-        eof: true,
-    };
+    // Without advancing the clock, `open_backoff_max == 0` yields immediately and retries.
+    for expected in 1..=3 {
+        let mut step = Vec::new();
+        source.pull(&mut |f| step.push(f), &mut |_| false, 1);
+        assert_eq!(step.len(), 1);
+        DefaultExecutor::new().run(step.pop().unwrap());
+        assert_eq!(transport.blocking_steps.load(Ordering::Relaxed), expected);
+    }
 
-    assert!(matches!(list_dir_step(&mut phase), Step::Again));
-    assert!(matches!(list_dir_step(&mut phase), Step::Again));
-    assert!(matches!(list_dir_step(&mut phase), Step::Again));
-    let Step::Done(Outcome::DirList(Ok(entries))) = list_dir_step(&mut phase) else {
-        panic!("expected completed DirList after resolving final unknown entry");
-    };
-    assert_eq!(entries[0].kind, DirEntryKind::File);
-    assert_eq!(entries[1].kind, DirEntryKind::Dir);
-    assert_eq!(entries[2].kind, DirEntryKind::Symlink);
-    assert_eq!(entries[3].kind, DirEntryKind::Other);
+    // Advance past the deadline -> open completes with `LimitPassed::error(0)` without invoking
+    // another `libc::open` step.
+    handle.advance_by(Duration::from_millis(6));
+    let mut frames = drive_engine_until_idle(&engine);
+    assert_eq!(
+        transport.blocking_steps.load(Ordering::Relaxed),
+        3,
+        "expired open deadline must not invoke execute_blocking_step again"
+    );
+    assert_eq!(frames.len(), 1);
+    let err = frames
+        .pop()
+        .unwrap()
+        .downcast::<DoneFrame<io::Result<usize>>>()
+        .unwrap()
+        .into_inner()
+        .1
+        .0
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(LimitPassed::moved_of(&err), Some(0));
 
-    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// `abandon_all()` drains parked `Stepped` waiters, drops caller buffers and `Gate`s cleanly
+/// without running user continuations, and closes the Dekker race when a `SourceCell` holder
+/// exits after `abandon_all()` ran under contention.
+#[test]
+fn abandon_all_drains_waiters_and_breaks_gate_cycle_uncontended_and_contended() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // 1. Uncontended forced shutdown via `engine.complete()` drops a parked Stepped waiter's
+    //    buffer and `Gate` without calling its continuation.
+    let options = AsyncIoOptions {
+        positional_io: true,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport1 = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine1 = IoStageEngine::unattached(transport1.clone(), &options).unwrap();
+    let (ours1, _theirs1) = UnixStream::pair().unwrap();
+    let drops1 = Arc::new(AtomicUsize::new(0));
+    let called1 = Arc::new(AtomicBool::new(false));
+    let called1_c = called1.clone();
+    let token1 = DropCounter(drops1.clone());
+    engine1
+        .start_quantum(
+            IoQuantum::multi_piece(
+                crate::transport::MultiPieceKind::Read {
+                    file: ours1.as_raw_fd() as usize,
+                    offset: 0,
+                },
+                IoBuf {
+                    bytes: vec![0; 16],
+                    filled: 0,
+                }
+                .into(),
+                0,
+                16,
+                16,
+                None,
+                Then::Io(Box::new(move |_| {
+                    let _keep = &token1;
+                    called1_c.store(true, Ordering::Release);
+                    FrameBox::new(FrameHeader::new(1), DoneFrame(()))
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine1.reap(), 0);
+    assert_eq!(transport1.registered_sockets.load(Ordering::Acquire), 1);
+
+    drop(engine1);
+    assert_eq!(transport1.registered_sockets.load(Ordering::Acquire), 0);
+    assert_eq!(drops1.load(Ordering::Acquire), 1);
+    assert!(!called1.load(Ordering::Acquire));
+    assert_eq!(
+        Arc::strong_count(&transport1),
+        1,
+        "Gate -> StageGraph -> EpollTransport cycle must be broken on drop"
+    );
+
+    // 2. Contended Dekker race: `abandon_all()` runs while another holder owns `SourceCell`, then
+    //    that holder releases via `exit_state`, draining all parked waiters and rejecting further
+    //    submits untouched.
+    let transport2 = Arc::new(EpollTransport::new(&options).unwrap());
+    let engine2 = IoStageEngine::unattached(transport2.clone(), &options).unwrap();
+    let (ours2, _theirs2) = UnixStream::pair().unwrap();
+    let drops2 = Arc::new(AtomicUsize::new(0));
+    let called2 = Arc::new(AtomicBool::new(false));
+    let called2_c = called2.clone();
+    let token2 = DropCounter(drops2.clone());
+    engine2
+        .start_quantum(
+            IoQuantum::multi_piece(
+                crate::transport::MultiPieceKind::Read {
+                    file: ours2.as_raw_fd() as usize,
+                    offset: 0,
+                },
+                IoBuf {
+                    bytes: vec![0; 16],
+                    filled: 0,
+                }
+                .into(),
+                0,
+                16,
+                16,
+                None,
+                Then::Io(Box::new(move |_| {
+                    let _keep = &token2;
+                    called2_c.store(true, Ordering::Release);
+                    FrameBox::new(FrameHeader::new(2), DoneFrame(()))
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine2.reap(), 0);
+    assert_eq!(transport2.registered_sockets.load(Ordering::Acquire), 1);
+
+    let guard = transport2.state.try_enter().expect("state free");
+    transport2.abandon_all();
+    assert_eq!(
+        transport2.registered_sockets.load(Ordering::Acquire),
+        1,
+        "contended abandon_all defers state drain to the exiting holder"
+    );
+    assert!(
+        transport2.exit_state(guard, true),
+        "exiting holder must observe abandoned and drain EpollState"
+    );
+    assert_eq!(transport2.registered_sockets.load(Ordering::Acquire), 0);
+
+    // Subsequent submissions return BrokenPipe with inputs untouched.
+    let refused = transport2.try_submit_primitive(
+        PrimitiveOp::Recv {
+            sock: ours2.as_raw_fd() as usize,
+        },
+        IoBuf {
+            bytes: vec![0xAB; 8],
+            filled: 0,
+        }
+        .into(),
+        None,
+        None,
+        CompletionTarget::Direct(DirectCompletion {
+            kind: DirectKind::SingleFills,
+            then: Then::Io(Box::new(|_| {
+                FrameBox::new(FrameHeader::new(3), DoneFrame(()))
+            })),
+            deadline: None,
+            hash: None,
+            cancel: None,
+        }),
+    );
+    match refused {
+        Err(SubmitPrimitiveError::Io { error, buf, .. }) => {
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(buf.len(), 8);
+        }
+        _ => panic!("submit after abandon_all must return BrokenPipe with inputs untouched"),
+    }
+
+    drop(engine2);
+    assert_eq!(drops2.load(Ordering::Acquire), 1);
+    assert!(!called2.load(Ordering::Acquire));
+    assert_eq!(Arc::strong_count(&transport2), 1);
 }

@@ -5,12 +5,12 @@ use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
 
 #[cfg(test)]
 use super::IoBackend;
-use super::positional::Positional;
-use super::uring::{UringTransport, c_path};
+use super::positional::EpollTransport;
+use super::transport::StepOutcome;
+use super::uring::UringTransport;
 use super::{AsyncIoOptions, DirEntry, DirEntryKind};
 
 /// Scratch buffer size (32 KiB) for each `getdents64(2)` chunk.
@@ -113,84 +113,59 @@ pub(super) fn parse_getdents64(
     Ok(())
 }
 
-/// Iterative bottom-up directory stack for `create_dir_all` on Linux and Android.
-///
-/// Starts at the normalized target path; on `ENOENT`, pushes the missing parent so creation
-/// proceeds from the shallowest missing ancestor back down to the target.
-pub(super) struct CreateDirAllStack {
-    pending: Vec<(PathBuf, CString)>,
-    parent_pushes_left: usize,
-}
-
-impl CreateDirAllStack {
-    /// Builds the initial stack for `path`. Rejects interior NUL bytes; accepts empty paths (which
-    /// fail with `ENOENT` on the first `mkdir` attempt).
-    pub(super) fn new(path: &Path) -> io::Result<Self> {
-        let raw = c_path(path)?;
-        if path.as_os_str().is_empty() {
-            return Ok(Self {
-                pending: vec![(PathBuf::new(), raw)],
-                parent_pushes_left: 0,
-            });
+/// Reads one `getdents64` chunk from `fd` and resolves any `DT_UNKNOWN` entries via `fstatat`.
+#[allow(unsafe_code)]
+pub(super) fn read_dir_chunk_linux(fd: RawFd) -> io::Result<StepOutcome> {
+    let mut scratch = vec![0u8; GETDENTS_BUF_LEN];
+    let n = loop {
+        match getdents64_chunk(fd, &mut scratch) {
+            Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
+            other => break other?,
         }
-        let normalized: PathBuf = path.components().collect();
-        let depth = normalized.components().count();
-        let cstr = c_path(&normalized)?;
-        Ok(Self {
-            pending: vec![(normalized, cstr)],
-            parent_pushes_left: depth.saturating_add(16),
-        })
+    };
+    if n == 0 {
+        return Ok(StepOutcome::DirChunk {
+            entries: Vec::new(),
+            done: true,
+        });
     }
-
-    /// The NUL-terminated path at the top of the stack.
-    pub(super) fn current_cstr(&self) -> &CString {
-        &self
-            .pending
-            .last()
-            .expect("create_dir_all stack is non-empty")
-            .1
-    }
-
-    /// Whether the current top is the final requested target path.
-    pub(super) fn is_final(&self) -> bool {
-        self.pending.len() == 1
-    }
-
-    /// Pops the completed top entry. Returns `true` when all directories are complete.
-    pub(super) fn pop(&mut self) -> bool {
-        self.pending.pop();
-        self.pending.is_empty()
-    }
-
-    /// Pushes the parent of the current top path if one exists and the push budget allows it.
-    pub(super) fn push_parent(&mut self) -> bool {
-        if self.parent_pushes_left == 0 {
-            return false;
-        }
-        let (current, _) = self
-            .pending
-            .last()
-            .expect("create_dir_all stack is non-empty");
-        let Some(parent) = current.parent() else {
-            return false;
+    let mut entries = Vec::new();
+    let mut unknown = VecDeque::new();
+    parse_getdents64(&scratch[..n], &mut entries, &mut unknown)?;
+    for (index, c_name) in unknown {
+        // SAFETY: `libc::stat` is a C POD struct; all zeros is valid before `fstatat` fills it.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = loop {
+            // SAFETY: `c_name` is a NUL-terminated path and `st` is valid writable storage.
+            let rc = unsafe {
+                libc::fstatat(fd, c_name.as_ptr(), &raw mut st, libc::AT_SYMLINK_NOFOLLOW)
+            };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
         };
-        if parent.as_os_str().is_empty() || parent == current.as_path() {
-            return false;
+        if rc == 0 {
+            entries[index].kind = dir_entry_kind_from_mode(st.st_mode);
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                entries[index].kind = DirEntryKind::Other;
+            } else {
+                return Err(err);
+            }
         }
-        let parent_buf = parent.to_path_buf();
-        let Ok(parent_cstr) = c_path(&parent_buf) else {
-            return false;
-        };
-        self.parent_pushes_left -= 1;
-        self.pending.push((parent_buf, parent_cstr));
-        true
     }
+    Ok(StepOutcome::DirChunk {
+        entries,
+        done: false,
+    })
 }
 
 /// The engine selected for an [`AsyncIo`] on Linux and Android.
 pub(crate) enum Platform {
     Uring(UringTransport),
-    Positional(Positional),
+    Positional(EpollTransport),
 }
 
 /// Whether `error` is how a system says it refuses io_uring: a seccomp filter or a sysctl (`EPERM`,
@@ -210,11 +185,11 @@ impl Platform {
         uring: impl FnOnce() -> io::Result<UringTransport>,
     ) -> io::Result<Self> {
         if options.positional_io {
-            return Ok(Self::Positional(Positional::new(options)?));
+            return Ok(Self::Positional(EpollTransport::new(options)?));
         }
         match uring() {
             Ok(uring) => Ok(Self::Uring(uring)),
-            Err(error) if refused(&error) => Ok(Self::Positional(Positional::new(options)?)),
+            Err(error) if refused(&error) => Ok(Self::Positional(EpollTransport::new(options)?)),
             Err(error) => Err(error),
         }
     }

@@ -940,7 +940,7 @@ fn direct_frames_pushed_by_requests<const ROUNDS: usize>(
     let keep = Arc::new(Keep::default());
     io.clone().add_downstream(keep.clone());
     let mut pushed = Vec::with_capacity(ROUNDS);
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         io.read_into(
             raw(file),
             0,
@@ -949,14 +949,21 @@ fn direct_frames_pushed_by_requests<const ROUNDS: usize>(
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while pushed.len() < ROUNDS {
+        while pushed.len() <= round {
             assert!(Instant::now() < deadline, "read_into did not complete");
             io.request(1);
             let frames = keep.run_noting();
             if !frames.is_empty() {
-                assert_eq!(frames.len(), 1, "request(1) emits the user frame directly");
-                pushed.push(frames[0].0);
-                break;
+                assert_eq!(frames.len(), 1, "request(1) emits at most one frame");
+                if frames[0].0 == tag {
+                    pushed.push(frames[0].0);
+                } else {
+                    assert_eq!(
+                        io.backend(),
+                        IoBackend::Positional,
+                        "only staged blocking file ops emit worker step frames before the user frame"
+                    );
+                }
             }
         }
         assert_eq!(io.pending(), 0);
