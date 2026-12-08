@@ -190,7 +190,6 @@ dependencies = [
  "euhedral-core",
  "euhedral-data-structures",
  "euhedral-graph",
- "euhedral-hashing",
  "io-uring",
  "libc",
  "windows-sys 0.61.2",

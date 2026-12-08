@@ -118,6 +118,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
+| 2026-12-07 | io | `api` | Behavior | Add `AsyncIo::{attached, unattached, source, complete_gracefully, complete}` and poll/deliver completions directly on `request()` | [Details](docs/changelog/2026-12.md#top-down-lifecycle-on-asyncio-euhedral-io-2026-12-07) |
 | 2026-12-07 | io | `api` | Breaking | Move `euhedral-io` to Layer 5 (depending on `euhedral-graph`), expand `AsyncIoOptions` with validated sizing/batching/pacing/backoff/`clock` fields, and expose `AsyncIo::options()` | [Details](docs/changelog/2026-12.md#move-euhedral-io-to-layer-5-and-expand-asynciooptions-euhedral-io-2026-12-07) |
 | 2026-12-07 | graph | `api` | Breaking | Add `StageError::Yield`, `StageError::RetryAt(Instant)`, and `StageGraphSpec::set_readiness` (composable with `set_health_check`) | [Details](docs/changelog/2026-12.md#add-stageerroryield-stageerrorretryat-and-stagegraphspecset_readiness-euhedral-graph-2026-12-07) |
 | 2026-12-07 | graph | `api` | Breaking | Upgrade `WorkSource` to `fast_receiver()`, bounded `FrameBox` `Readiness`, standalone `WorkSourceSpec` and `DeadLetterHandle` drop drain; promote `TrackedWorkPool`, `HostCompletion::{park, is_done, is_failed}`, `RetireSlot::rearm`, and `FailureDomain::{declare_dead, is_dead}` | [Details](docs/changelog/2026-12.md#upgrade-worksource-bounded-framebox-readiness-trackedworkpool-and-public-graph-hooks-euhedral-graph-2026-12-07) |

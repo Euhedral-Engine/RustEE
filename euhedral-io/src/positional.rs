@@ -1,7 +1,7 @@
 //! The positional backend of [`AsyncIo`], for Linux and Android where io_uring is refused.
 //!
 //! It owns no thread and waits for nothing. A submission only queues the operation; the work is done by the
-//! reap frame that the `AsyncIo` pushes into the lattice, inside [`Engine::poll`]: each operation takes one
+//! worker that polls `AsyncIo`, inside [`Engine::poll`]: each operation takes one
 //! step per visit (one piece of a read or write, one non-blocking attempt of a socket call, or the whole of an
 //! open, a rename or a length), and the operations that did not end go to the back of their line.
 //!

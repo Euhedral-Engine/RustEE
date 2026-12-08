@@ -100,10 +100,7 @@ record type on a non-EOF read). Outbound TLS control records (such as `TlsRecord
 `send_tls_control_with` / `send_tls_control_frame_with`, while vectored application data
 goes through `send_vectored_with` / `send_vectored_frame_with` on `&KtlsSock`.
 
-**Reaping.** A caller outside a lattice calls `AsyncIo::reap` before it pulls. In a lattice, `request` pushes the work that reaps. When the last reference to an `AsyncIo` drops, every continuation
-frame that was already reaped and not yet handed out is given up, in hand-out order: an alive one goes to
-the `AsyncIoOptions::dead_letters` handle if one is set, and any other is dropped plainly, with no lifecycle method run;
-operations still in flight run no continuation.
+**Lifecycle and reaping.** `AsyncIo` is thread safe (`Send + Sync`). Construct with `AsyncIo::attached(&lattice, options)` to attach directly to a `ControlPlaneLattice` (`source()` returns `None`), or with `AsyncIo::unattached(options)` (`open()` / `open_with_options(options)`) to drive via `source()`, `LatticeSource`, or hand-driven `AsyncIo::reap` + `pull`. In a lattice, `request` polls completions within demand and emits ready frames directly. Call `complete_gracefully` to refuse new submissions while draining in-flight operations to completion, or `complete` for immediate shutdown. On `complete` or when the last reference to an `AsyncIo` drops, every continuation frame already reaped and not yet handed out is given up in hand-out order: an alive one goes to the `AsyncIoOptions::dead_letters` handle if one is set, and any other is dropped plainly, with no lifecycle method run; operations still in flight run no continuation.
 
 **Reads and writes with memory you own.** `read_into(file, offset, buf, then)` reads straight into, and
 `write_from(file, offset, buf, then)` writes straight from, a region the caller owns, such as a pinned host

@@ -1,10 +1,8 @@
-//! `AsyncIo` hands out in `request` and `pull`; reaping is a frame's work.
+//! `AsyncIo` readiness polling, hand-driven reaping, demand bounds, and drop cleanup.
 //!
-//! `request` and `pull` do no heavy or high-frequency work: a worker that executes a frame can be measured, and
-//! the workers learn the shape of the workload from the frames they execute. Reaping asks the kernel (a system call
-//! and a lock) at every visit, so `request` and `pull` only pass on what was already reaped, and push one key frame whose `execute` reaps
-//! (looks at the kernel's completions and calls each operation's continuation). The tests play the
-//! worker: they keep what the source pushes and run it.
+//! `pull` drains only already-reaped frames without polling the engine. `request` polls through
+//! `WorkSource::readiness` within the requested demand and emits ready continuation frames
+//! directly downstream in one hop.
 #![allow(
     clippy::disallowed_types,
     reason = "test fixtures: the test thread locks its records"
@@ -15,43 +13,16 @@
 
 mod common;
 
-use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::generics::LatticeSource;
-use euhedral_core::impls::DefaultExecutor;
 use euhedral_io::{AsyncIo, IoBuf};
 
 use common::Keep;
-
-thread_local! {
-    /// This thread is executing a frame: what a lattice worker is doing when it runs one.
-    static IN_FRAME: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Runs what a `Keep` kept, as a worker's executor does.
-trait RunKept {
-    /// Runs every frame kept and returns how many.
-    fn run(&self) -> usize;
-}
-
-impl RunKept for Keep {
-    fn run(&self) -> usize {
-        let frames = self.take();
-        let ran = frames.len();
-        for frame in frames {
-            IN_FRAME.set(true);
-            DefaultExecutor::new().run(frame);
-            IN_FRAME.set(false);
-        }
-        ran
-    }
-}
 
 /// The continuation's frame: it has no work, it only shows the continuation ran.
 struct Ended;
@@ -84,14 +55,13 @@ fn temp_file(name: &str, content: &[u8]) -> (TempFile, std::fs::File) {
     (TempFile(path), file)
 }
 
-fn a_request_and_a_pull_reap_nothing_and_the_key_frame_does_on(open: fn() -> Arc<AsyncIo>) {
+fn pull_never_polls_engine_and_request_emits_directly_on(open: fn() -> Arc<AsyncIo>) {
     use std::os::fd::AsRawFd;
-    let (_guard, file) = temp_file("key", &[7; 4096]);
+    let (_guard, file) = temp_file("readiness-direct", &[7; 4096]);
     let io = open();
     let keep = Arc::new(Keep::default());
     io.clone().add_downstream(keep.clone());
 
-    // The continuation is called by whoever reaps: it must be a frame's execution, never a request or a pull.
     let continued = Arc::new(AtomicUsize::new(0));
     let c = continued.clone();
     io.read(
@@ -102,51 +72,49 @@ fn a_request_and_a_pull_reap_nothing_and_the_key_frame_does_on(open: fn() -> Arc
             filled: 0,
         },
         Box::new(move |done| {
-            assert!(
-                IN_FRAME.get(),
-                "a continuation was called outside a frame's execution (in a request or a pull)"
-            );
             assert_eq!(done.result.unwrap(), 64);
             c.fetch_add(1, Ordering::AcqRel);
-            FrameBox::new(FrameHeader::new(1), Ended)
+            FrameBox::new(FrameHeader::new(42), Ended)
         }),
     )
     .unwrap();
     assert_eq!(io.pending(), 1);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut delivered = 0;
-    while delivered == 0 {
-        assert!(Instant::now() < deadline, "the read did not complete");
-        // Neither call reaps: whatever the kernel has finished stays in its queue.
-        io.request(8);
-        let mut pulled = 0;
-        io.pull(&mut |_| pulled += 1, &mut |_| false, 8);
+    // `pull` never polls the engine or pushes downstream.
+    for demand in [1, 8, u64::MAX] {
         assert_eq!(
-            continued.load(Ordering::Acquire) - delivered,
-            0,
-            "a request or a pull reaped"
+            io.pull(
+                &mut |_| panic!("pull must not poll the engine"),
+                &mut |_| false,
+                demand
+            ),
+            0
         );
-        // The frames the request pushed are run by the "worker": the key reaps, and what it reaped is
-        // handed out by the requests that follow.
-        if keep.run() > 0 {
-            io.request(8);
-            delivered += keep.run();
-        }
-        delivered += pulled;
     }
+    assert_eq!(continued.load(Ordering::Acquire), 0);
+    assert_eq!(keep.kept(), 0);
+
+    // `request` polls through `WorkSource::readiness` and emits the user frame directly in 1 hop.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while keep.kept() == 0 {
+        assert!(Instant::now() < deadline, "the read did not complete");
+        io.request(8);
+    }
+    let frames = keep.take();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].header().id_hash(), 42);
     assert_eq!(continued.load(Ordering::Acquire), 1);
     assert_eq!(io.pending(), 0);
 }
 
 #[test]
-fn a_request_and_a_pull_reap_nothing_and_the_key_frame_does() {
+fn pull_never_polls_engine_and_request_emits_directly() {
     for open in common::engines() {
-        a_request_and_a_pull_reap_nothing_and_the_key_frame_does_on(open);
+        pull_never_polls_engine_and_request_emits_directly_on(open);
     }
 }
 
-fn no_key_frame_is_pushed_while_nothing_is_in_flight_on(open: fn() -> Arc<AsyncIo>) {
+fn no_frame_is_pushed_while_nothing_is_in_flight_on(open: fn() -> Arc<AsyncIo>) {
     let io = open();
     let keep = Arc::new(Keep::default());
     io.clone().add_downstream(keep.clone());
@@ -157,68 +125,9 @@ fn no_key_frame_is_pushed_while_nothing_is_in_flight_on(open: fn() -> Arc<AsyncI
 }
 
 #[test]
-fn no_key_frame_is_pushed_while_nothing_is_in_flight() {
+fn no_frame_is_pushed_while_nothing_is_in_flight() {
     for open in common::engines() {
-        no_key_frame_is_pushed_while_nothing_is_in_flight_on(open);
-    }
-}
-
-fn an_operation_that_never_ends_is_reaped_ever_less_often_on(open: fn() -> Arc<AsyncIo>) {
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let io = open();
-    let keep = Arc::new(Keep::default());
-    io.clone().add_downstream(keep.clone());
-    io.recv(
-        ours.as_raw_fd(),
-        IoBuf {
-            bytes: vec![0; 16],
-            filled: 0,
-        },
-        Box::new(|done| {
-            assert_eq!(done.result.unwrap(), 4);
-            FrameBox::new(FrameHeader::new(3), Ended)
-        }),
-    )
-    .unwrap();
-    // A worker that finds nothing parks only if the handle it visits reads unproductive: a visit that pushes a
-    // frame does not. Between reaps a visit pushes nothing.
-    let started = Instant::now();
-    let mut visits = 0_u32;
-    let mut pushes = 0;
-    while started.elapsed() < Duration::from_millis(30) {
-        if visits.is_multiple_of(2) {
-            io.pull(&mut |_| panic!("nothing ended"), &mut |_| false, 8);
-        } else {
-            io.request(8);
-        }
-        visits += 1;
-        pushes += keep.run();
-    }
-    let elapsed = started.elapsed().as_micros() as usize;
-    assert!(pushes >= 4, "it is still reaped ({pushes})");
-    // The window between reaps grows from 16 us to 100 us, whatever the visit rate: after the first four, one per
-    // 100 us of the run at most.
-    assert!(
-        pushes <= 6 + elapsed / 100,
-        "{pushes} reaps in {elapsed} us and {visits} visits: the back-off did not grow"
-    );
-    // The peer sends: a new operation resets the back-off, and the data is found within the window.
-    (&theirs).write_all(b"ping").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while io.pending() > 0 {
-        assert!(Instant::now() < deadline, "the receive did not complete");
-        io.pull(&mut |_| {}, &mut |_| false, 8);
-        io.request(8);
-        keep.run();
-    }
-}
-
-#[test]
-fn an_operation_that_never_ends_is_reaped_ever_less_often() {
-    for open in common::engines() {
-        an_operation_that_never_ends_is_reaped_ever_less_often_on(open);
+        no_frame_is_pushed_while_nothing_is_in_flight_on(open);
     }
 }
 
@@ -275,62 +184,55 @@ fn a_continuation_that_panics_loses_its_operation_and_not_the_others() {
     }
 }
 
-fn a_pull_pushes_and_hands_out_no_key_a_request_pushes_it_and_a_key_out_is_never_out_twice_on(
-    open: fn() -> Arc<AsyncIo>,
-) {
+fn request_respects_demand_limit_directly_on(open: fn() -> Arc<AsyncIo>) {
     use std::os::fd::AsRawFd;
-    let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (_guard, file) = temp_file("demand-cap", &[5; 4096]);
     let io = open();
     let keep = Arc::new(Keep::default());
     io.clone().add_downstream(keep.clone());
-    io.recv(
-        ours.as_raw_fd(),
-        IoBuf {
-            bytes: vec![0; 16],
-            filled: 0,
-        },
-        Box::new(|_| FrameBox::new(FrameHeader::new(3), Ended)),
-    )
-    .unwrap();
-    // The reap is wanted (a submission) and the frame is home: a pull, whatever it is asked, hands out and pushes
-    // nothing. The reap is long (a system call, a lock, the application's continuations), so only a request sends it.
-    for demand in [1, 8, u64::MAX] {
-        for stop in [false, true] {
-            assert_eq!(
-                io.pull(
-                    &mut |_| panic!("a key is not handed out by a pull"),
-                    &mut |_| stop,
-                    demand
-                ),
-                0
-            );
+
+    for id in [1_u64, 2, 3] {
+        io.read(
+            file.as_raw_fd(),
+            0,
+            IoBuf {
+                bytes: vec![0; 64],
+                filled: 0,
+            },
+            Box::new(move |_| FrameBox::new(FrameHeader::new(id), Ended)),
+        )
+        .unwrap();
+    }
+
+    // Request 1 frame at a time: each request emits at most 1 user frame directly.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut received = Vec::new();
+    while received.len() < 3 {
+        assert!(Instant::now() < deadline, "reads did not complete");
+        io.request(1);
+        let batch = keep.take();
+        assert!(
+            batch.len() <= 1,
+            "request(1) must emit at most 1 frame, got {}",
+            batch.len()
+        );
+        for frame in batch {
+            received.push(frame.header().id_hash());
         }
     }
-    assert_eq!(keep.kept(), 0, "no pull pushed it");
-    io.request(1);
-    assert_eq!(keep.kept(), 1, "a request pushes it");
-    // It is out: neither another request nor a pull sends a second.
-    io.request(1);
-    io.pull(
-        &mut |_| panic!("a key is not handed out by a pull"),
-        &mut |_| false,
-        8,
-    );
-    assert_eq!(keep.kept(), 1);
+    received.sort();
+    assert_eq!(received, vec![1, 2, 3]);
+    assert_eq!(io.pending(), 0);
 }
 
 #[test]
-fn a_pull_pushes_and_hands_out_no_key_a_request_pushes_it_and_a_key_out_is_never_out_twice() {
+fn request_respects_demand_limit_directly() {
     for open in common::engines() {
-        a_pull_pushes_and_hands_out_no_key_a_request_pushes_it_and_a_key_out_is_never_out_twice_on(
-            open,
-        );
+        request_respects_demand_limit_directly_on(open);
     }
 }
 
-fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_request_on(
-    open: fn() -> Arc<AsyncIo>,
-) {
+fn reap_during_pull_leaves_pushing_to_request_on(open: fn() -> Arc<AsyncIo>) {
     use std::os::fd::AsRawFd;
     let (_guard, file) = temp_file("held", &[7; 4096]);
     let io = open();
@@ -348,7 +250,6 @@ fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_requ
         )
         .unwrap();
     };
-    // Reaps until `n` more operations have been reaped, as the key frame's worker would.
     let reap = |n: usize| {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut reaped = 0;
@@ -368,9 +269,8 @@ fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_requ
             if handed > 1 {
                 return;
             }
-            // The worker that ran the reap frame while this pull holds the hand-out: a request banks demand, and a
-            // reap finds one more. Neither can enter the hand-out, so what they leave is the next call's.
-            io.request(8);
+            // Reaping while pull holds the completed consumer still queues into `completed` without
+            // pushing downstream; a pull never pushes.
             read(4);
             reap(1);
         },
@@ -383,15 +283,16 @@ fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_requ
         0,
         "the pull's release pushed nothing: a pull never pushes"
     );
-    // The next request serves what waited, within the demand it banked.
-    io.request(1);
+    // The next request drains the 3 remaining frames from `completed` directly downstream.
+    io.request(8);
     assert_eq!(keep.kept(), 3);
+    assert_eq!(io.pending(), 0);
 }
 
 #[test]
-fn a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_request() {
+fn reap_during_pull_leaves_pushing_to_request() {
     for open in common::engines() {
-        a_reap_that_runs_while_a_pull_holds_the_hand_out_leaves_the_pushing_to_a_request_on(open);
+        reap_during_pull_leaves_pushing_to_request_on(open);
     }
 }
 
@@ -474,8 +375,7 @@ fn dropping_async_io_drops_reaped_held_and_ready_frames_plainly_on(open: fn() ->
     let order = reaped_order.lock().unwrap().clone();
     assert_eq!(order.len(), 4);
 
-    // Pull the first reaped frame and stop on the second: the second stays in `out.held`, while
-    // the third and fourth stay in `out.ready`.
+    // Pull the first reaped frame and stop on the second: `drain_while` leaves `order[1..]` queued.
     let stop_id = order[1];
     let mut handed = Vec::new();
     let pulled = io.pull(
@@ -487,14 +387,14 @@ fn dropping_async_io_drops_reaped_held_and_ready_frames_plainly_on(open: fn() ->
     assert_eq!(handed[0].header().id_hash(), order[0]);
     assert!(record.finished.lock().unwrap().is_empty());
 
-    // Dropping the last `Arc<AsyncIo>` drops every reaped frame still in `out.held` and
-    // `out.ready` plainly, in hand-out order, and runs no lifecycle method on any.
+    // Dropping the last `Arc<AsyncIo>` drops every queued frame plainly, in hand-out order,
+    // without calling any lifecycle method.
     drop(io);
 
     assert_eq!(
         *record.dropped.lock().unwrap(),
         order[1..],
-        "dropping AsyncIo must drop held and ready frames in hand-out order"
+        "dropping AsyncIo must drop remaining queued frames in hand-out order"
     );
     assert!(record.finished.lock().unwrap().is_empty());
     assert!(record.executed.lock().unwrap().is_empty());
@@ -538,8 +438,8 @@ fn reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery
         .unwrap();
     }
 
-    // With zero banked demand, reaping still drains all completed operations from the engine and
-    // pushes nothing downstream.
+    // With zero demand, reaping still drains all completed operations from the engine and pushes
+    // nothing downstream.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut reaped = 0;
     while reaped < 4 {
@@ -551,7 +451,7 @@ fn reap_drains_completed_operations_with_zero_demand_while_request_caps_delivery
     assert_eq!(keep.kept(), 0);
     assert_eq!(io.pending(), 4);
 
-    // `request(2)` pushes exactly 2 frames downstream, leaving the other 2 queued in `ready`.
+    // `request(2)` pushes exactly 2 frames downstream, leaving the other 2 queued.
     io.request(2);
     assert_eq!(keep.kept(), 2);
     assert_eq!(io.pending(), 2);

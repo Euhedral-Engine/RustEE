@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use super::*;
+use crate::AsyncIo;
 
 fn with_setup_error(code: i32) -> io::Result<Arc<AsyncIo>> {
     Ok(AsyncIo::from_engine(Platform::choose(

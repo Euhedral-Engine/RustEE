@@ -8,7 +8,7 @@
 //! | Platform | Engine | Module |
 //! |---|---|---|
 //! | Linux, Android | io_uring | `uring` |
-//! | Linux, Android, where the system refuses io_uring | positional calls (`pread`, `pwrite`, ...) made by the reap frame | `positional` |
+//! | Linux, Android, where the system refuses io_uring | positional calls (`pread`, `pwrite`, ...) run on a worker | `positional` |
 //! | Windows | IoRing for file reads and writes where the OS has a kernel ring, I/O completion ports for everything else | `win` |
 //!
 //! The feature `async-io` (default) builds the crate's contents; without it, or on a platform with no
@@ -33,30 +33,32 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::VecDeque;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::mem::forget;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
-use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{
-    DownstreamSlot, KeyPacing, KeySlot, LatticeReceiver, LatticeSource, SourceCell,
+    AlreadyAttached, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
 };
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
-use euhedral_data_structures::queues::{Consumer, Producer, Single, SpscQueue};
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::HotScope;
-use euhedral_graph::Clock;
-use euhedral_hashing::hasher_api::mix_with_zero_check;
+use euhedral_graph::{
+    Clock, GraphError, GraphRuntime, LanePool, RetryCounts, StageGraph, StageGraphSpec, Timeline,
+};
 
 /// What turns a completed operation's result into the frame that continues the work.
 pub type Continuation<T> = Box<dyn FnOnce(T) -> FrameBox + Send>;
@@ -74,6 +76,10 @@ mod ktls;
 mod linux;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod positional;
+#[deny(unsafe_code)]
+mod stages;
+#[deny(unsafe_code)]
+mod transport;
 mod udp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod uring;
@@ -489,10 +495,10 @@ impl Default for OpenSpec {
 pub enum IoBackend {
     /// Linux and Android io_uring: the kernel performs the I/O operations.
     IoUring = 0,
-    /// Linux and Android positional fallback (`pread`, `pwrite`, ...) executed by the reap frame
-    /// on a worker: used where the system refuses io_uring (for example, a container's default
-    /// seccomp profile, `kernel.io_uring_disabled`, or gVisor), or when
-    /// [`AsyncIoOptions::positional_io`] requests it.
+    /// Linux and Android positional fallback (`pread`, `pwrite`, ...) executed on a worker: used
+    /// where the system refuses io_uring (for example, a container's default seccomp profile,
+    /// `kernel.io_uring_disabled`, or gVisor), or when [`AsyncIoOptions::positional_io`] requests
+    /// it.
     Positional = 1,
     /// Windows I/O completion ports for all file and socket operations (with open, rename, and
     /// file length on the OS thread pool): used when the OS lacks a kernel IoRing for file reads
@@ -547,9 +553,9 @@ pub struct AsyncIoOptions {
     /// On Windows, use IoRing for file reads and writes where the OS has a kernel ring (Windows 11 22H2 and
     /// later, which has file reads and writes); `false` forces completion ports everywhere. Ignored on other platforms.
     pub windows_ioring: bool,
-    /// On Linux and Android, run on the positional engine (`pread`, `pwrite` and the like, made by the reap
-    /// frame) even where io_uring works. Without it, the positional engine is used only where the system
-    /// refuses io_uring. Ignored on other platforms.
+    /// On Linux and Android, run on the positional engine (`pread`, `pwrite` and the like, run on
+    /// a worker) even where io_uring works. Without it, the positional engine is used only where
+    /// the system refuses io_uring. Ignored on other platforms.
     pub positional_io: bool,
     /// The most bytes one piece of a read moves, from 1 to [`MAX_PIECE`]: a read longer than that
     /// goes as several pieces, one after another, each piece's completion submitting the next.
@@ -1625,12 +1631,12 @@ pub(crate) fn note_stray(what: &'static str, user_data: u64) {
 }
 
 /// How many continuations panicked on this thread since the last call.
-fn take_lost() -> usize {
+pub(crate) fn take_lost() -> usize {
     LOST.with(std::cell::Cell::take)
 }
 
 /// Whether `frame` is the [`Lost`] frame of an operation whose continuation panicked.
-fn is_lost(frame: &FrameBox) -> bool {
+pub(crate) fn is_lost(frame: &FrameBox) -> bool {
     frame.is::<Lost>()
 }
 
@@ -1816,7 +1822,7 @@ type Platform = win::Engine;
 /// source.
 ///
 /// The engine is io_uring on Linux and Android, or, where the system refuses io_uring (or
-/// [`AsyncIoOptions::positional_io`] asks for it), positional calls made by the reap frame. On
+/// [`AsyncIoOptions::positional_io`] asks for it), positional calls run on a worker. On
 /// Windows it is IoRing for file reads and writes where the OS has a kernel ring, and I/O
 /// completion ports for everything else (sockets, accept, connect, and files without a ring); open
 /// and rename run on the OS thread pool, the one place this crate uses threads it did not create,
@@ -1826,7 +1832,7 @@ type Platform = win::Engine;
 /// only submitter); completions are reaped by the lattice's polls, one poll at a time. A read or
 /// write is complete when all its bytes moved (a short one is resubmitted for the rest by the poll
 /// that reaped it) or it failed. One send per connection is in flight at a time (the caller's
-/// ordered lane ensures it), so bytes keep their order.
+/// ordered stream ensures it), so bytes keep their order.
 ///
 /// - **A read** completes with `Ok(n)`: `n` is the buffer's length, or less if the file ended
 ///   after some bytes (`filled` = `n`); a read that finds no bytes at all (at or past the end)
@@ -1872,67 +1878,85 @@ type Platform = win::Engine;
 ///   work when alive never runs at teardown. A panic in a frame's `Drop` (or in dropping its panic
 ///   payload) is contained so remaining frames still drain and unwinding drops do not abort.
 ///
-/// **Who does what.** `request` and `pull` run at every visit of a worker, and reaping asks the kernel (a system call)
-/// and calls the application's continuations, which is heavy and high-frequency work. So they only hand
-/// out: they pass on the continuations that were already reaped, within the demand, and never ask the engine for
-/// anything. The reaping
-/// (looking at the kernel's completions, resubmitting a short read, calling each operation's
-/// continuation to build its frame) is the work of a *key frame*: the source owns one, and a
-/// `request` pushes it into the lattice while operations are in flight and no reap frame is out. A reap is long work (a
-/// system call and the application's continuations), so it leaves only through a `request`'s
-/// push. A `pull` neither pushes it nor hands it out (a worker handed it by a pull would run it through its executor
-/// with the handle's lock held).
-/// Reaping drains every ended operation from the engine into the internal ready queue regardless of
-/// banked demand (keeping kernel completion queues clear so backlogged submissions can enter,
-/// advancing multi-piece operations, and keeping hand-driven `reap`/`pull` and lattice `pull`
-/// liveness independent of banked demand); the ready queue stays bounded by the caller's in-flight
-/// submissions, and `request` and `pull` strictly enforce `demand` and `stop` at hand-out.
-/// A worker runs the key frame as it runs any frame, so its cost is measured like any other frame's; its
-/// recycle sends the key home. At most one reap runs at a time. A reap that found nothing is followed by a window of
-/// time (defaulting to [`DEFAULT_POLL_PACING_BASE`] doubling to [`DEFAULT_POLL_PACING_MAX`] via `KeyPacing`,
-/// configurable through [`AsyncIoOptions::poll_pacing_base`] and [`AsyncIoOptions::poll_pacing_max`], or disabled
-/// when both are `Duration::ZERO`) in which a visit pushes the key again only for something new (a
-/// submission), so that a source that only waits reads unproductive and the worker parks; a find ends the window. A continuation that
-/// panics loses its operation (counted, [`panicked`](AsyncIo::panicked)) and the panic does not unwind out of the
-/// reap.
+/// **Lifecycle and thread safety.** `AsyncIo` is `Send + Sync`: submissions, cancellations, and
+/// lifecycle calls may run from any thread. Construct with [`attached`](Self::attached) to attach
+/// directly to a [`ControlPlaneLattice`] (`source()` returns `None`), or with
+/// [`unattached`](Self::unattached) / [`open`](Self::open) /
+/// [`open_with_options`](Self::open_with_options) to drive through [`source`](Self::source) or
+/// [`LatticeSource`]. Call [`complete_gracefully`](Self::complete_gracefully) to refuse new work
+/// while draining in-flight operations to completion, or [`complete`](Self::complete) for immediate
+/// shutdown.
 ///
 /// **Driving it by hand** (tests, or any caller outside a lattice): call [`reap`](AsyncIo::reap),
-/// which does what the key frame does, then `pull(consumer, &mut |_| false, u64::MAX)`, which hands
-/// the reaped continuations' frames to `consumer`. `AsyncIo` never runs a frame. The consumer
-/// decides when the frame runs: a lattice queues it for a worker, and a test may run it inside the
-/// consumer or after `pull` returns. A reap finds only what completed by then: reap and pull again
-/// until the completions you expect came out, and count an operation whose continuation panicked as ended though no
-/// frame comes out for it (see [`panicked`](AsyncIo::panicked), [`pending`](AsyncIo::pending)).
-///
-/// A pull stops before the first continuation its `stop` matches; that one (and what is reaped
-/// after it) goes out on a later pull, in order. The lattice's direct pulls stop before ordered
-/// frames, which so reach their ordered lane through `request`'s pushes and the lattice's routing,
-/// in the order they were reaped.
+/// then `pull(consumer, &mut |_| false, u64::MAX)` to drain reaped frames. `pull` never polls the
+/// engine; `request` polls within the requested demand and emits ready frames directly. A pull
+/// stops before the first frame `stop` matches, leaving it and later frames queued in order.
 ///
 /// [`open_path`]: AsyncIo::open_path
 pub struct AsyncIo {
-    front: Front,
-    engine: Platform,
-    /// Operations submitted and not yet reaped: what a reap has to find. The key is pushed only
-    /// while there are some.
-    unreaped: AtomicUsize,
-    /// The key frame whose `execute` reaps, while it is home.
-    key: KeySlot<ReapFrame>,
-    /// The back-off of the key while it reaps blind (`None` when unpaced).
-    pacing: Option<KeyPacing>,
-    /// Operations submitted, counted once the engine has them: what gives the key something new to look at.
-    events: AtomicU64,
-    /// Operations whose continuation panicked (their frame is a [`Lost`] one, dropped by the reap).
-    panicked: AtomicUsize,
+    shared: Arc<IoShared>,
+    graph: Arc<StageGraph<(), dyn Timeline>>,
     /// Validated configuration active for this `AsyncIo`.
     options: AsyncIoOptions,
+    /// Whether this `AsyncIo` was constructed attached to a `ControlPlaneLattice`.
+    attached: bool,
+}
+
+/// Shared state owned by [`AsyncIo`] and its `StageGraph` readiness callback.
+struct IoShared {
+    engine: Platform,
+    /// Operations submitted and not yet handed out (or lost to a panicking continuation).
+    pending: AtomicUsize,
+    /// Operations submitted to `engine` and not yet reaped.
+    unreaped: AtomicUsize,
+    /// Monotonic counter of submissions accepted by `engine`, used by `KeyPacing`.
+    events: AtomicU64,
+    /// Operations whose continuation panicked during reap or readiness polling.
+    panicked: AtomicUsize,
+    /// Set by `complete_gracefully()`, `complete()`, or `Drop`: refuses all new submissions.
+    closing: AtomicBool,
+    /// Set by `complete()` or `Drop` (forced shutdown): suppresses further delivery.
+    forced_closed: AtomicBool,
+    /// Dekker re-drain flag so a frame offered concurrently with `complete()` is never stranded.
+    give_up_needed: AtomicBool,
+    /// Set once the underlying `StageGraph` has been completed.
+    graph_completed: AtomicBool,
+    /// Optional blind-poll pacing (`None` when both poll pacing windows are zero).
+    pacing: Option<KeyPacing>,
+    /// Serializes engine polling so at most one thread polls `engine` at a time.
+    poll_gate: SourceCell<()>,
+    /// Pooled MPSC queue for frames reaped by hand-driven `reap()` until `pull()`/`request()`
+    /// drains them.
+    completed_producer: Producer<FrameBox, Multi>,
+    completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
+    /// Compatibility downstream slot for unattached `AsyncIo` registered directly via
+    /// `LatticeSource` (`lattice.add_upstream(io.clone())`).
+    compat_downstream: DownstreamSlot,
+    /// Where forced `complete()` or `Drop` sends alive frames not yet handed out.
+    dead_letters: Option<DeadLetterHandle>,
+    /// Weak reference to the owning `StageGraph` so graceful completion closes work sources once
+    /// `closing && pending == 0`.
+    graph: OnceLock<Weak<StageGraph<(), dyn Timeline>>>,
+}
+
+impl Drop for IoShared {
+    fn drop(&mut self) {
+        let ready = self.completed_consumer.get_mut();
+        let dead_letters = self.dead_letters.as_ref();
+        ready.drain_all(|frame| give_up(frame, dead_letters));
+    }
+}
+
+impl Drop for AsyncIo {
+    fn drop(&mut self) {
+        self.complete();
+    }
 }
 
 /// The counts of an operation the engine has not accepted: taken back when it drops, which is when the engine
 /// refuses the operation (returning or unwinding), and forgotten once the engine has it.
 struct Uncount<'a> {
-    pending: &'a AtomicUsize,
-    unreaped: &'a AtomicUsize,
+    shared: &'a IoShared,
     /// Set by the engine once it holds the operation.
     taken: Cell<bool>,
 }
@@ -1943,49 +1967,21 @@ impl Drop for Uncount<'_> {
         if self.taken.get() {
             return;
         }
-        self.pending.fetch_sub(1, Ordering::AcqRel);
-        self.unreaped.fetch_sub(1, Ordering::AcqRel);
+        self.shared.unreaped.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
+            self.shared.try_finish_graceful();
+        }
     }
-}
-
-/// The portable state of the `LatticeSource`.
-///
-/// Two sides, each plain state in a cell that one thread enters at a time. The *reaping* side
-/// (`reaper`) is entered by the reap frame, or by a caller driving by hand: it asks the engine for the
-/// operations that ended and puts the continuations' frames, in the order they were reaped, in
-/// `ready`. The *hand-out* side (`out`) is entered by `request` and `pull`, which only take frames
-/// out of `ready` and pass them on. Like Java's `AsyncReads.Delegate` (an ingest sink's delegate),
-/// `request` banks its demand and pushes what is ready within it; a request that finds the hand-out
-/// side entered leaves a wakeup that the next `request` serves (a holder that is a `pull` pushes nothing).
-pub(crate) struct Front {
-    /// The reaping side: the producer end of the queue the continuations' frames wait in.
-    reaper: SourceCell<Producer<FrameBox, Single>>,
-    /// The hand-out side.
-    out: SourceCell<Out>,
-    pending: AtomicUsize,
-    demand: AtomicU64,
-    /// A request waiting for the holder of `out`; its demand is already banked.
-    request_pending: AtomicBool,
-    downstream: DownstreamSlot,
-    /// Where the last drop sends the alive frames it never handed out (see
-    /// [`AsyncIoOptions::dead_letters`]); fixed at construction.
-    dead_letters: Option<DeadLetterHandle>,
-}
-
-/// What only the hand-out side touches.
-struct Out {
-    /// The reaped continuations' frames, in the order they were reaped.
-    ready: Consumer<FrameBox, Single>,
-    /// Continuations a pull's `stop` matched, the oldest first: they go out before anything in
-    /// `ready`.
-    held: VecDeque<FrameBox>,
 }
 
 /// Gives up a reaped frame that was never handed out: sent to `dead_letters` while it is alive,
 /// dropped otherwise. A panic from the frame's `Drop` is contained.
-fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) {
+pub(crate) fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) {
     let result = catch_unwind(AssertUnwindSafe(|| match dead_letters {
-        Some(handle) if frame.is_alive() => handle.send(frame, DeadLetterReason::SourceDropped),
+        Some(handle) if frame.is_alive() => {
+            let _ = handle.try_send(frame, DeadLetterReason::SourceDropped);
+        }
         _ => drop(frame),
     }));
     if let Err(panic) = result {
@@ -1993,290 +1989,151 @@ fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) {
     }
 }
 
-impl Drop for Front {
-    /// Gives up every reaped continuation frame that was never handed out (`held`, then `ready`), in
-    /// hand-out order: an alive frame goes to the dead-letter queue if one is configured
-    /// ([`AsyncIoOptions::dead_letters`]), and any other frame is dropped plainly. No `execute`,
-    /// `do_finally`, `do_finally_with_error` or `recycle` runs on the dropping thread: the frame's
-    /// finalizer, if it is to run, runs on a lattice worker, from the handle's handler. A panic from a
-    /// frame's `Drop` (or from dropping its payload) is caught, so the remaining frames still
-    /// drain and dropping during an unwind cannot abort the process.
-    fn drop(&mut self) {
-        let out = self.out.get_mut();
-        let dead_letters = self.dead_letters.as_ref();
-        while let Some(frame) = out.held.pop_front() {
-            give_up(frame, dead_letters);
+impl IoShared {
+    fn try_finish_graceful(&self) {
+        if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
+            return;
         }
-        while let Some(frame) = out.ready.poll() {
-            give_up(frame, dead_letters);
-        }
-    }
-}
-
-impl Front {
-    pub(crate) fn new(dead_letters: Option<DeadLetterHandle>) -> Self {
-        let queue = SpscQueue::<FrameBox>::with_pool(64, 2);
-        Self {
-            reaper: SourceCell::new(queue.producer()),
-            out: SourceCell::new(Out {
-                ready: queue.consumer(),
-                held: VecDeque::new(),
-            }),
-            pending: AtomicUsize::new(0),
-            demand: AtomicU64::new(0),
-            request_pending: AtomicBool::new(false),
-            downstream: DownstreamSlot::new(),
-            dead_letters,
-        }
-    }
-
-    pub(crate) fn pending(&self) -> usize {
-        self.pending.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn is_complete(&self) -> bool {
-        self.downstream.is_complete()
-    }
-
-    /// The reaping: drains every ended operation from `engine` and queues its continuation frame
-    /// for the hand-out. Returns how many operations were reaped, or 0 at once if another reap is
-    /// inside.
-    ///
-    /// Reaping is intentionally not capped by banked `demand`:
-    /// - Reaping and hand-out are separate layers; `out` (`request` and `pull`) enforces `demand`
-    ///   and `stop`, while `reaper` keeps kernel completion queues drained so backlogged
-    ///   submissions can enter and multi-piece operations advance their next piece.
-    /// - Hand-driven callers (`AsyncIo::reap` then `pull`) never call `request` (`demand == 0`),
-    ///   and lattice `pull` takes ready frames without banking demand; capping reaping by banked
-    ///   demand would stall both and push the key frame into empty-poll backoff while completions
-    ///   wait in the engine.
-    /// - Queued frames in `ready` and `held` are bounded by the caller's own in-flight submissions
-    ///   (`pending`), and `Front`'s `Drop` gives up any un-handed-out frame (to the dead-letter queue, or a plain drop).
-    ///
-    /// This is the work of the reap frame; it is never done by `request` or `pull`.
-    pub(crate) fn reap_ready(&self, engine: &dyn Engine) -> usize {
-        if self.pending() == 0 {
-            return 0;
-        }
-        let Some(mut ready) = self.reaper.try_enter() else {
-            return 0;
-        };
-        let mut reaped = 0;
-        engine.poll(&mut || true, &mut |frame| {
-            reaped += 1;
-            // An operation whose continuation panicked has no work to hand out: it is counted
-            // reaped and dropped here.
-            if is_lost(&frame) {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                return true;
+        if !self.graph_completed.swap(true, Ordering::AcqRel) {
+            if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
+                graph.complete_gracefully();
             }
-            // The queue is unbounded: an offer is never refused.
-            let _ = ready.offer(frame);
-            true
-        });
-        reaped
+            self.compat_downstream.complete();
+        }
     }
 
-    /// One poll of the old, direct kind, for the tests of the engines: hands up to `demand` frames to
-    /// `consumer`, the held-back and the already reaped first, then what the engine has ended, which it is asked
-    /// for only while the demand has room (so that a packet it has no room for stays with the engine). A lattice
-    /// reaps in a frame and hands out in `request` and `pull`.
-    #[cfg(test)]
-    pub(crate) fn reap(
-        &self,
-        engine: &dyn Engine,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        if demand == 0 || self.pending() == 0 {
-            return 0;
-        }
-        let Some(mut out) = self.out.try_enter() else {
-            return 0;
-        };
-        let handed = Self::hand_out(&self.pending, &mut out, consumer, stop, demand);
-        if handed >= demand || !out.held.is_empty() {
-            return handed;
-        }
-        let handed = std::cell::Cell::new(handed);
-        engine.poll(&mut || handed.get() < demand, &mut |frame| {
-            if is_lost(&frame) {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                return true;
-            }
-            if stop(&frame) {
-                out.held.push_back(frame);
-                return false;
-            }
-            self.pending.fetch_sub(1, Ordering::AcqRel);
-            consumer(frame);
-            handed.set(handed.get() + 1);
-            true
-        });
-        handed.get()
-    }
-
-    /// The hand-out of a pull: hands up to `demand` reaped frames to `consumer`, holding back the
-    /// first one `stop` matches. Returns 0 at once if another hand-out is inside.
-    pub(crate) fn pull(
-        &self,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        if demand == 0 || self.pending() == 0 {
-            return 0;
-        }
-        let Some(mut out) = self.out.try_enter() else {
-            return 0;
-        };
-        Self::hand_out(&self.pending, &mut out, consumer, stop, demand)
-    }
-
-    /// [`pull`](Self::pull) by the holder of `out`.
-    fn hand_out(
-        pending: &AtomicUsize,
-        out: &mut Out,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        let mut handed = 0u64;
-        while handed < demand {
-            // Continuations an earlier pull's `stop` held back go first, in the order they were
-            // reaped.
-            let frame = match out.held.pop_front() {
-                Some(frame) => frame,
-                None => match out.ready.poll() {
-                    Some(frame) => frame,
-                    None => break,
-                },
+    fn drain_completed_give_up(&self) {
+        self.give_up_needed.store(true, Ordering::SeqCst);
+        loop {
+            let Some(mut ready) = self.completed_consumer.try_enter() else {
+                return;
             };
-            if stop(&frame) {
-                // The lattice's direct pulls stop before ordered frames: this one goes out
-                // through a later poll (the lattice's routing), and nothing reaped after it
-                // passes it.
-                out.held.push_front(frame);
-                break;
-            }
-            pending.fetch_sub(1, Ordering::AcqRel);
-            consumer(frame);
-            handed += 1;
-        }
-        handed
-    }
-
-    /// Adds `demand` (Java's `accumulate`: saturating) and returns the total.
-    fn add_demand(&self, demand: u64) {
-        let _ = self
-            .demand
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                Some(current.saturating_add(demand))
+            self.give_up_needed.store(false, Ordering::SeqCst);
+            let dead_letters = self.dead_letters.as_ref();
+            let mut drained = 0usize;
+            ready.drain_all(|frame| {
+                drained += 1;
+                give_up(frame, dead_letters);
             });
+            ready.release_seq_cst();
+            if drained > 0 {
+                self.pending.fetch_sub(drained, Ordering::SeqCst);
+            }
+            if !self.give_up_needed.load(Ordering::SeqCst) {
+                return;
+            }
+        }
     }
 
-    /// Pushes reaped frames to the downstream, up to the banked demand, while requests are waiting
-    /// and the hand-out side is free (Java's `drainRequests`).
-    fn serve_requests(&self) {
-        // The wakeup is published before the side is entered: the releasing holder either sees
-        // it, or the requester enters it itself.
-        while self.request_pending.load(Ordering::SeqCst) {
-            let Some(mut out) = self.out.try_enter() else {
-                return;
-            };
-            // One read-modify-write takes the wakeup and synchronizes with the store that set it, so
-            // the demand banked before that store is seen below (a plain store of `false` could
-            // overwrite a racing request's and leave this holder reading older demand).
-            if !self.request_pending.swap(false, Ordering::SeqCst) {
-                drop(out);
-                continue;
-            }
-            let Some(downstream) = self.downstream.receiver() else {
-                return;
-            };
-            if self.is_complete() {
-                return;
-            }
-            let handed = Self::hand_out(
-                &self.pending,
-                &mut out,
-                &mut |frame| downstream.push(frame),
-                &mut |_| false,
-                self.demand.load(Ordering::SeqCst),
+    fn run_readiness(&self, limit: u64, emit: &mut dyn FnMut(FrameBox)) {
+        if limit == 0 || self.forced_closed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut emitted = 0u64;
+        // Drain any already-completed frames first, never delayed by blind-poll pacing.
+        if let Some(mut ready) = self.completed_consumer.try_enter() {
+            let mut finished = 0usize;
+            emitted = ready.drain(
+                |frame| {
+                    finished += 1;
+                    emit(frame);
+                },
+                limit,
             );
-            if handed > 0 {
-                // Accounted before the side is let go, so the next holder cannot over-deliver.
-                let _ = self
-                    .demand
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |d| {
-                        Some(d.saturating_sub(handed))
-                    });
-            }
-        }
-    }
-}
-
-/// The key frame of an [`AsyncIo`]: its `execute` reaps. Pushed by `request` while operations are in
-/// flight, and home again once it has run. Its id hash and starting routing seed derive from the
-/// source's address so distinct sources spread independently across workers.
-struct ReapFrame {
-    io: std::sync::Weak<AsyncIo>,
-    /// Per-source push counter seeded from the source's id hash so each push routes independently.
-    seed: u64,
-}
-
-impl ReapFrame {
-    fn new(io: std::sync::Weak<AsyncIo>) -> TypedFrame<Self> {
-        let id = mix_with_zero_check(io.as_ptr().cast::<()>().addr() as u64);
-        TypedFrame::new(FrameHeader::new(id), Self { io, seed: id })
-    }
-
-    /// Unordered, and a new routing hash for each push: the reap may run on any worker.
-    fn arm(frame: &mut TypedFrame<Self>) {
-        let (header, body) = frame.parts_mut();
-        body.seed = body.seed.wrapping_add(1);
-        header.randomize_hash(body.seed);
-    }
-}
-
-impl Frame for ReapFrame {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(io) = self.io.upgrade() {
-            // A reap that found nothing is followed by a window of time in which a visit pushes this frame only for
-            // something new, so that the handle reads unproductive between reaps and the worker parks.
-            if let Some(pacing) = &io.pacing {
-                pacing.polling(io.events.load(Ordering::Acquire));
-                if io.reap() > 0 {
-                    pacing.found();
-                } else {
-                    pacing.empty(io.events.load(Ordering::Acquire));
-                }
-            } else {
-                io.reap();
-            }
-        }
-        Ok(())
-    }
-
-    /// The key goes home. (A source that is gone has no home: the frame is dropped.)
-    fn recycle(frame: TypedFrame<Self>) {
-        if let Some(io) = frame.io.upgrade() {
-            let slot = &io.key;
-            slot.home(frame);
-        }
-    }
-}
-
-impl Drop for ReapFrame {
-    /// A key that is dropped without having run (a lattice that discarded it) must not strand the
-    /// reaping: a new one goes home. A key that is homed does not get here, and there is no other: the slot is empty.
-    fn drop(&mut self) {
-        if let Some(io) = self.io.upgrade() {
-            io.key
-                .home_replacement(ReapFrame::new(self.io.clone()), |frame| {
-                    frame.io = std::sync::Weak::new();
+            let forced = self.forced_closed.load(Ordering::SeqCst);
+            if forced {
+                let dead_letters = self.dead_letters.as_ref();
+                ready.drain_all(|frame| {
+                    finished += 1;
+                    give_up(frame, dead_letters);
                 });
+            }
+            ready.release_seq_cst();
+            if finished > 0 {
+                let prev = self.pending.fetch_sub(finished, Ordering::SeqCst);
+                if prev == finished && self.closing.load(Ordering::SeqCst) {
+                    self.try_finish_graceful();
+                }
+            }
+            if forced
+                || self.forced_closed.load(Ordering::SeqCst)
+                || self.give_up_needed.load(Ordering::SeqCst)
+            {
+                self.drain_completed_give_up();
+                return;
+            }
+        }
+        let remaining = limit - emitted;
+        if remaining == 0 || self.unreaped.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let events = self.events.load(Ordering::Acquire);
+        if let Some(pacing) = &self.pacing
+            && !pacing.due(events)
+        {
+            return;
+        }
+        let Some(_poll_guard) = self.poll_gate.try_enter() else {
+            return;
+        };
+        if self.unreaped.load(Ordering::Acquire) == 0 || self.forced_closed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if let Some(pacing) = &self.pacing {
+            pacing.polling(self.events.load(Ordering::Acquire));
+        }
+        take_lost();
+        #[cfg(debug_assertions)]
+        let enclosing = STRAY.with(Cell::take);
+
+        let mut reaped = 0usize;
+        let poll_emitted = Cell::new(0u64);
+        let mut finished_pending = 0usize;
+        self.engine.poll(
+            &mut || poll_emitted.get() < remaining && !self.forced_closed.load(Ordering::Relaxed),
+            &mut |frame| {
+                reaped += 1;
+                if is_lost(&frame) {
+                    finished_pending += 1;
+                    return true;
+                }
+                if self.forced_closed.load(Ordering::Acquire) {
+                    finished_pending += 1;
+                    give_up(frame, self.dead_letters.as_ref());
+                    return false;
+                }
+                poll_emitted.set(poll_emitted.get() + 1);
+                finished_pending += 1;
+                emit(frame);
+                true
+            },
+        );
+        let lost = take_lost();
+        if lost > 0 {
+            self.panicked.fetch_add(lost, Ordering::Relaxed);
+        }
+        if reaped > 0 {
+            self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
+        }
+        if finished_pending > 0 {
+            let prev = self.pending.fetch_sub(finished_pending, Ordering::SeqCst);
+            if prev == finished_pending && self.closing.load(Ordering::SeqCst) {
+                self.try_finish_graceful();
+            }
+        }
+        if let Some(pacing) = &self.pacing {
+            if reaped > 0 {
+                pacing.found();
+            } else {
+                pacing.empty(self.events.load(Ordering::Acquire));
+            }
+        }
+        #[cfg(debug_assertions)]
+        let stray = STRAY.with(|stray| stray.replace(enclosing));
+        #[cfg(debug_assertions)]
+        if let Some((what, user_data)) = stray {
+            debug_assert!(false, "{what} ({user_data:#x}) of no operation");
         }
     }
 }
@@ -2646,14 +2503,107 @@ fn owned_sock(raw: usize) -> OwnedSock {
     unsafe { OwnedSock::from_raw_socket(raw as std::os::windows::io::RawSocket) }
 }
 
+pub(crate) fn map_graph_error(error: GraphError) -> io::Error {
+    match error {
+        GraphError::Closed => io::Error::other(error),
+        other => io::Error::new(io::ErrorKind::InvalidInput, other),
+    }
+}
+
+fn open_platform(options: &AsyncIoOptions) -> io::Result<Platform> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        Platform::choose(options, || uring::Uring::native(options))
+    }
+    #[cfg(windows)]
+    {
+        let sys: Arc<dyn win::sys::Sys> = Arc::new(win::real::RealSys::new());
+        win::Engine::new(sys, options, MAX_PIECE)
+    }
+}
+
 impl AsyncIo {
+    /// Opens an [`AsyncIo`] whose internal `StageGraph` work-pool partitions attach directly to
+    /// `lattice`. Thread safe.
+    ///
+    /// Partition count uses `options.partitions` when set, otherwise
+    /// `lattice.active_workers().max(1).min(options.max_rings)`.
+    pub fn attached(
+        lattice: &ControlPlaneLattice,
+        options: AsyncIoOptions,
+    ) -> io::Result<Arc<Self>> {
+        options.check()?;
+        let partitions = options
+            .partitions
+            .unwrap_or_else(|| lattice.active_workers().max(1).min(options.max_rings));
+        let partitions =
+            NonZeroUsize::new(partitions).expect("validated partitions is always at least 1");
+        let engine = open_platform(&options)?;
+        Self::build_with(engine, options, Some((lattice, partitions)))
+    }
+
+    /// Opens an unattached [`AsyncIo`] with one partition, driven through [`source`](Self::source),
+    /// [`LatticeSource`], or hand-driven [`reap`](Self::reap) + [`pull`](LatticeSource::pull).
+    /// Thread safe.
+    pub fn unattached(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
+        options.check()?;
+        let engine = open_platform(&options)?;
+        Self::build_with(engine, options, None)
+    }
+
+    /// Opens an unattached [`AsyncIo`] with default [`AsyncIoOptions`]. Thread safe.
+    pub fn open() -> io::Result<Arc<Self>> {
+        Self::unattached(AsyncIoOptions::default())
+    }
+
+    /// Opens an unattached [`AsyncIo`] with caller-supplied [`AsyncIoOptions`]. Thread safe.
+    pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
+        Self::unattached(options)
+    }
+
+    /// Returns the single [`LatticeSource`] for an unattached instance, or `None` when built with
+    /// [`attached`](Self::attached). Thread safe.
+    pub fn source(&self) -> Option<Arc<dyn LatticeSource>> {
+        self.graph.source()
+    }
+
+    /// Stops accepting new submissions and keeps work sources open until [`pending`](Self::pending)
+    /// reaches zero, then completes the underlying `StageGraph` gracefully. Idempotent and thread
+    /// safe.
+    pub fn complete_gracefully(&self) {
+        self.shared.closing.store(true, Ordering::SeqCst);
+        self.shared.try_finish_graceful();
+    }
+
+    /// Forced immediate shutdown: refuses new submissions, completes the underlying `StageGraph`,
+    /// and gives up any un-handed-out ready frames (sending alive frames to
+    /// [`AsyncIoOptions::dead_letters`] with [`DeadLetterReason::SourceDropped`] and dropping dead
+    /// frames plainly without calling any frame lifecycle method). Idempotent and thread safe.
+    pub fn complete(&self) {
+        self.shared.closing.store(true, Ordering::SeqCst);
+        self.shared.forced_closed.store(true, Ordering::SeqCst);
+        self.shared.graph_completed.store(true, Ordering::Release);
+        self.graph.complete();
+        self.shared.compat_downstream.complete();
+        self.shared.drain_completed_give_up();
+    }
+
     #[cfg(all(test, unix))]
     fn from_engine(engine: Platform) -> Arc<Self> {
         Self::from_engine_with(engine, AsyncIoOptions::default())
     }
 
-    /// As `from_engine`, with the validated settings of `options`.
+    /// Builds an unattached `AsyncIo` around `engine` with validated `options` (tests).
+    #[cfg(test)]
     fn from_engine_with(engine: Platform, options: AsyncIoOptions) -> Arc<Self> {
+        Self::build_with(engine, options, None).expect("validated test options")
+    }
+
+    fn build_with(
+        engine: Platform,
+        options: AsyncIoOptions,
+        attached: Option<(&ControlPlaneLattice, NonZeroUsize)>,
+    ) -> io::Result<Arc<Self>> {
         let pacing = if options.poll_pacing_base.is_zero() && options.poll_pacing_max.is_zero() {
             None
         } else {
@@ -2662,16 +2612,63 @@ impl AsyncIo {
                     .expect("validated poll pacing windows"),
             )
         };
-        Arc::new_cyclic(|me| Self {
-            front: Front::new(options.dead_letters.clone()),
+        let queue = MpscQueue::<FrameBox>::with_pool(options.work_pool_chunk_size, 2);
+        let shared = Arc::new(IoShared {
             engine,
+            pending: AtomicUsize::new(0),
             unreaped: AtomicUsize::new(0),
-            key: KeySlot::with_key(ReapFrame::new(me.clone())),
-            pacing,
             events: AtomicU64::new(0),
             panicked: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            forced_closed: AtomicBool::new(false),
+            give_up_needed: AtomicBool::new(false),
+            graph_completed: AtomicBool::new(false),
+            pacing,
+            poll_gate: SourceCell::new(()),
+            completed_producer: queue.producer(),
+            completed_consumer: SourceCell::new(queue.consumer()),
+            compat_downstream: DownstreamSlot::new(),
+            dead_letters: options.dead_letters.clone(),
+            graph: OnceLock::new(),
+        });
+
+        let lanes = Arc::new(
+            LanePool::new(vec![Arc::new(transport::IoTimeline::new("io"))])
+                .expect("single timeline lane pool is always valid"),
+        );
+        let mut spec = StageGraphSpec::new();
+        spec.set_chunk_size(options.work_pool_chunk_size)
+            .set_pooled_frames(options.frame_pool_capacity)
+            .set_pooled_runs(options.frame_pool_capacity);
+        let readiness_shared = shared.clone();
+        spec.set_readiness(move |_partition, limit, emit| {
+            readiness_shared.run_readiness(limit, emit);
+        });
+        let runtime = GraphRuntime {
+            lanes,
+            clock: options.clock.clone(),
+            retries: Arc::new(RetryCounts::default()),
+            retry_backstop: options.retry_backstop,
+        };
+        let is_attached = attached.is_some();
+        let graph = match attached {
+            Some((lattice, partitions)) => {
+                StageGraph::new(spec, Vec::new(), runtime, lattice, partitions, |(), _| {})
+            }
+            None => StageGraph::new_unattached(spec, Vec::new(), runtime, |(), _| {}),
+        }
+        .map_err(map_graph_error)?;
+        if let Some(handle) = options.dead_letters.clone() {
+            let _ = graph.set_dead_letters(handle);
+        }
+        let _ = shared.graph.set(Arc::downgrade(&graph));
+
+        Ok(Arc::new(Self {
+            shared,
+            graph,
             options,
-        })
+            attached: is_attached,
+        }))
     }
 
     /// The piece of a read: the operation's own, checked, or the `AsyncIo`'s.
@@ -2682,34 +2679,69 @@ impl AsyncIo {
     }
 
     /// Reaps once, by the caller: drains every ended operation from the engine and queues its
-    /// continuation frame for [`pull`](LatticeSource::pull) and `request`, regardless of banked
-    /// demand (which `request` and `pull` enforce at hand-out). Returns how many operations it
-    /// reaped, counting those whose continuation panicked (no frame comes out for them). Returns 0
-    /// at once if another reap is inside. In a debug build it panics, after its counts are done, on
-    /// a completion that belongs to no operation.
-    ///
-    /// This is the work of the key frame that `request` pushes into a lattice, which runs on a worker
-    /// like any other frame. A caller that drives an `AsyncIo` by hand calls it before it pulls.
+    /// continuation frame for [`pull`](LatticeSource::pull) and `request`. Returns how many
+    /// operations it reaped, counting those whose continuation panicked (no frame comes out for
+    /// them). Returns 0 at once if another reap or readiness poll is inside. In a debug build it
+    /// panics, after its counts are done, on a completion that belongs to no operation.
     pub fn reap(&self) -> usize {
+        if self.shared.unreaped.load(Ordering::Acquire) == 0
+            || self.shared.forced_closed.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let Some(_poll_guard) = self.shared.poll_gate.try_enter() else {
+            return 0;
+        };
+        if self.shared.unreaped.load(Ordering::Acquire) == 0
+            || self.shared.forced_closed.load(Ordering::Acquire)
+        {
+            return 0;
+        }
         // Continuations that panicked on this thread before this reap are none of its business.
         take_lost();
         // A stray an enclosing reap of this thread noted (this reap may run inside its continuation) is not this
         // reap's: it is put back at the end.
         #[cfg(debug_assertions)]
-        let enclosing = STRAY.with(std::cell::Cell::take);
-        let reaped = self.front.reap_ready(&self.engine);
+        let enclosing = STRAY.with(Cell::take);
+
+        let mut reaped = 0usize;
+        let mut lost_pending = 0usize;
+        self.shared.engine.poll(&mut || true, &mut |frame| {
+            reaped += 1;
+            if is_lost(&frame) {
+                lost_pending += 1;
+                return true;
+            }
+            if self.shared.forced_closed.load(Ordering::Acquire) {
+                lost_pending += 1;
+                give_up(frame, self.shared.dead_letters.as_ref());
+                return true;
+            }
+            // The queue is unbounded: an offer is never refused.
+            let _ = self.shared.completed_producer.offer(frame);
+            true
+        });
         let lost = take_lost();
         if lost > 0 {
-            self.panicked.fetch_add(lost, Ordering::Relaxed);
+            self.shared.panicked.fetch_add(lost, Ordering::Relaxed);
         }
         if reaped > 0 {
-            self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
-            // What was found goes out within the demand already banked, without waiting for the
-            // next request: the worker that found it is the one that has it.
-            if self.front.demand.load(Ordering::SeqCst) > 0 {
-                self.front.request_pending.store(true, Ordering::SeqCst);
-                self.front.serve_requests();
+            self.shared.unreaped.fetch_sub(reaped, Ordering::AcqRel);
+        }
+        if lost_pending > 0 {
+            let prev = self
+                .shared
+                .pending
+                .fetch_sub(lost_pending, Ordering::SeqCst);
+            if prev == lost_pending && self.shared.closing.load(Ordering::SeqCst) {
+                self.shared.try_finish_graceful();
             }
+        }
+        fence(Ordering::SeqCst);
+        if self.shared.forced_closed.load(Ordering::SeqCst)
+            || self.shared.give_up_needed.load(Ordering::SeqCst)
+        {
+            self.shared.drain_completed_give_up();
         }
         // The counts are done: a completion of no operation fails here, in a debug build, and leaves them right.
         #[cfg(debug_assertions)]
@@ -2725,36 +2757,7 @@ impl AsyncIo {
     /// had already left the engine (it did not unwind through it), the operation's frame is dropped by the reap (no consumer sees
     /// it), and the operations behind it were reaped all the same.
     pub fn panicked(&self) -> usize {
-        self.panicked.load(Ordering::Relaxed)
-    }
-
-    /// Whether the key frame is wanted now: operations are in flight, the source is not complete, there is a
-    /// downstream (a caller driving by hand has none), and there is something to look at.
-    fn key_due(&self) -> bool {
-        self.unreaped.load(Ordering::Acquire) != 0
-            && !self.front.is_complete()
-            && self.front.downstream.receiver().is_some()
-            && self
-                .pacing
-                .as_ref()
-                .is_none_or(|pacing| pacing.due(self.events.load(Ordering::Acquire)))
-    }
-
-    /// Pushes the key frame to the downstream when it is wanted and home. The key is a control frame, not part of the
-    /// demand (like a hot source's pushes), and there is at most one. Only `request` calls it: the key is long, so no
-    /// `pull` hands it out or pushes it.
-    fn push_reap(&self) {
-        let Some(downstream) = self.front.downstream.receiver() else {
-            return;
-        };
-        if !self.key_due() {
-            return;
-        }
-        let Some(mut key) = self.key.take() else {
-            return;
-        };
-        ReapFrame::arm(&mut key);
-        downstream.push(key.into_box());
+        self.shared.panicked.load(Ordering::Relaxed)
     }
 
     #[allow(
@@ -2777,31 +2780,37 @@ impl AsyncIo {
         limit: Option<Duration>,
     ) -> Result<OpId, SubmitRefused> {
         let _hot = HotScope::enter();
-        if self.front.is_complete() {
+        if self.shared.closing.load(Ordering::Acquire) || self.is_complete() {
             return Err(SubmitRefused {
                 error: io::Error::other("this AsyncIo is complete"),
                 buf,
                 then,
             });
         }
-        // Counted before the engine may see the operation: a poll then never finds an end that is
-        // not pending.
-        self.front.pending.fetch_add(1, Ordering::AcqRel);
-        self.unreaped.fetch_add(1, Ordering::AcqRel);
-        // Undoes the counts if the engine refuses the operation or unwinds before taking ownership.
+        // Counted before re-checking `closing` (Dekker ordering with `complete_gracefully`) and
+        // before the engine sees the operation, so a poll never finds an end that is not pending.
+        self.shared.pending.fetch_add(1, Ordering::SeqCst);
+        self.shared.unreaped.fetch_add(1, Ordering::AcqRel);
+        // Undoes the counts if closing raced, or if the engine refuses or unwinds before taking ownership.
         let counted = Uncount {
-            pending: &self.front.pending,
-            unreaped: &self.unreaped,
+            shared: &self.shared,
             taken: Cell::new(false),
         };
+        if self.shared.closing.load(Ordering::SeqCst) || self.is_complete() {
+            return Err(SubmitRefused {
+                error: io::Error::other("this AsyncIo is complete"),
+                buf,
+                then,
+            });
+        }
         let started = self
+            .shared
             .engine
             .submit(request, buf, then, limit, &counted.taken);
         if started.is_ok() {
             std::mem::forget(counted);
-            // Something new for the key to look at, however far its back-off had come (counted after the engine has
-            // the operation, so a reap that sees the count sees the operation).
-            self.events.fetch_add(1, Ordering::Release);
+            // Something new for pacing to observe, counted after the engine holds the operation.
+            self.shared.events.fetch_add(1, Ordering::Release);
         }
         started
     }
@@ -3325,7 +3334,7 @@ impl AsyncIo {
     /// finished first. Cancelling an operation that has already ended does nothing, and never
     /// reaches a later operation that took its place. An id of another `AsyncIo` does nothing.
     pub fn cancel(&self, id: OpId) {
-        self.engine.cancel(id);
+        self.shared.engine.cancel(id);
     }
 
     /// Accepts one connection on a listening socket.
@@ -3726,7 +3735,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.engine.new_socket(to).map(owned_sock)
+            self.shared.engine.new_socket(to).map(owned_sock)
         }
     }
 
@@ -3750,7 +3759,7 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            let (raw, caps) = self.engine.udp_socket_bind(bind, opts)?;
+            let (raw, caps) = self.shared.engine.udp_socket_bind(bind, opts)?;
             Ok((owned_sock(raw), caps))
         }
     }
@@ -3896,7 +3905,9 @@ impl AsyncIo {
         }
         #[cfg(windows)]
         {
-            self.engine.set_tcp_nodelay(raw_sock(socket), nodelay)
+            self.shared
+                .engine
+                .set_tcp_nodelay(raw_sock(socket), nodelay)
         }
     }
 
@@ -4100,7 +4111,7 @@ impl AsyncIo {
     /// another completion port"); none hangs. Does nothing off Windows.
     pub fn forget_socket(&self, socket: RawSock) {
         #[cfg(windows)]
-        self.engine.forget(raw_sock(socket));
+        self.shared.engine.forget(raw_sock(socket));
         #[cfg(not(windows))]
         let _ = socket;
     }
@@ -4109,14 +4120,14 @@ impl AsyncIo {
     /// opened) and is about to close.
     pub fn forget_file(&self, file: RawFile) {
         #[cfg(windows)]
-        self.engine.forget(raw_file(file));
+        self.shared.engine.forget(raw_file(file));
         #[cfg(not(windows))]
         let _ = file;
     }
 
     /// Operations in flight.
     pub fn pending(&self) -> usize {
-        self.front.pending()
+        self.shared.pending.load(Ordering::Acquire)
     }
 
     /// The backend this `AsyncIo` runs on.
@@ -4125,60 +4136,148 @@ impl AsyncIo {
     /// Windows it is [`IoBackend::IoRing`] when kernel IoRing is active for file reads and writes,
     /// or [`IoBackend::Iocp`] when completion ports serve all operations.
     pub fn backend(&self) -> IoBackend {
-        self.engine.backend()
+        self.shared.engine.backend()
     }
 
     /// The active validated options for this `AsyncIo`.
     pub fn options(&self) -> &AsyncIoOptions {
         &self.options
     }
-
-    /// The per-source id hash assigned to this source's reap frame.
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-    pub(crate) fn key_id(&self) -> u64 {
-        mix_with_zero_check(std::ptr::from_ref(self).cast::<()>().addr() as u64)
-    }
 }
 
 impl LatticeSource for AsyncIo {
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        self.front.downstream.attach(self.clone(), downstream);
+        if self.attached {
+            downstream.on_error(Failure::from(AlreadyAttached));
+            return;
+        }
+        self.shared
+            .compat_downstream
+            .attach(self.clone(), downstream);
     }
 
-    /// Hands up to `demand` reaped continuations' frames to `consumer`, unless another hand-out is
-    /// inside: then it returns 0 at once. It pushes nothing, whatever it finds: a request that arrived while it held the
-    /// hand-out stays banked, and the next `pull` hands the ready frames out or the next `request` pushes them. It asks
-    /// the engine for nothing: reaping is a frame's work (see [`reap`](AsyncIo::reap)), which a `request` pushes to the
-    /// downstream, if there is one, while operations are in flight.
+    /// Hands up to `demand` already-reaped frames to `consumer`, stopping before the first frame
+    /// matched by `stop` without polling the engine. Returns 0 when constructed with
+    /// [`attached`](Self::attached).
     fn pull(
         &self,
         consumer: &mut dyn FnMut(FrameBox),
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        self.front.pull(consumer, stop, demand)
+        if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
+            return 0;
+        }
+        let mut handed = 0u64;
+        let mut stopped = false;
+        if let Some(mut ready) = self.shared.completed_consumer.try_enter() {
+            struct PullGracefulGuard<'a> {
+                shared: &'a IoShared,
+                armed: bool,
+            }
+            impl Drop for PullGracefulGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.shared.try_finish_graceful();
+                    }
+                }
+            }
+            let mut need_graceful = false;
+            let mut graceful_guard = PullGracefulGuard {
+                shared: &self.shared,
+                armed: false,
+            };
+            handed = ready.drain_while(
+                |frame| {
+                    let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
+                    if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
+                        need_graceful = true;
+                        graceful_guard.armed = true;
+                    }
+                    consumer(frame);
+                },
+                |frame| {
+                    if stop(frame) {
+                        stopped = true;
+                        true
+                    } else {
+                        false
+                    }
+                },
+                demand,
+            );
+            let forced = self.shared.forced_closed.load(Ordering::SeqCst);
+            let mut given_up = 0usize;
+            if forced {
+                let dead_letters = self.shared.dead_letters.as_ref();
+                ready.drain_all(|frame| {
+                    given_up += 1;
+                    give_up(frame, dead_letters);
+                });
+            }
+            ready.release_seq_cst();
+            if given_up > 0 {
+                let prev = self.shared.pending.fetch_sub(given_up, Ordering::SeqCst);
+                if prev == given_up && self.shared.closing.load(Ordering::SeqCst) {
+                    need_graceful = true;
+                }
+            }
+            graceful_guard.armed = false;
+            if need_graceful {
+                self.shared.try_finish_graceful();
+            }
+            if forced
+                || self.shared.forced_closed.load(Ordering::SeqCst)
+                || self.shared.give_up_needed.load(Ordering::SeqCst)
+            {
+                self.shared.drain_completed_give_up();
+                return handed;
+            }
+        }
+        if !stopped
+            && handed < demand
+            && let Some(source) = self.source()
+        {
+            handed += source.pull(consumer, stop, demand - handed);
+        }
+        handed
     }
 
-    /// Banks `demand`, pushes reaped continuations' frames to the downstream up to the total, and
-    /// pushes the key frame that reaps while operations are in flight (the frame is not part of the demand).
+    /// Polls completions within `demand` and pushes ready frames directly downstream. No-op when
+    /// constructed with [`attached`](Self::attached).
     fn request(&self, demand: u64) {
-        if demand == 0 || self.front.is_complete() || self.front.downstream.receiver().is_none() {
+        if self.attached || demand == 0 || self.shared.forced_closed.load(Ordering::Acquire) {
             return;
         }
-        self.front.add_demand(demand);
-        self.front.request_pending.store(true, Ordering::SeqCst);
-        self.front.serve_requests();
-        self.push_reap();
+        if let Some(receiver) = self.shared.compat_downstream.fast_receiver() {
+            let mut delivered = 0u64;
+            self.shared.run_readiness(demand, &mut |frame| {
+                delivered += 1;
+                receiver.push(frame);
+            });
+            if delivered < demand
+                && let Some(source) = self.source()
+            {
+                source.pull(
+                    &mut |frame| receiver.push(frame),
+                    &mut |_| false,
+                    demand - delivered,
+                );
+            }
+        } else if let Some(source) = self.source() {
+            source.request(demand);
+        }
     }
 
-    /// Stops new submissions (they fail) and tells the downstream. Complete it once
-    /// [`AsyncIo::pending`] is zero.
+    /// Forced immediate shutdown; delegates to [`AsyncIo::complete`].
     fn complete(&self) {
-        self.front.downstream.complete();
+        AsyncIo::complete(self);
     }
 
     fn is_complete(&self) -> bool {
-        self.front.is_complete()
+        self.shared.graph_completed.load(Ordering::Acquire)
+            || self.shared.compat_downstream.is_complete()
+            || self.source().is_some_and(|source| source.is_complete())
     }
 }
 

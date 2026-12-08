@@ -7,7 +7,6 @@ use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use euhedral_core::frames::FrameBox;
@@ -15,8 +14,8 @@ use euhedral_core::frames::FrameBox;
 use super::positional::Positional;
 use super::uring::{Uring, c_path};
 use super::{
-    AsyncIo, AsyncIoOptions, Buf, DirEntry, DirEntryKind, Engine, IoBackend, OpId, Request,
-    SubmitRefused, Then,
+    AsyncIoOptions, Buf, DirEntry, DirEntryKind, Engine, IoBackend, OpId, Request, SubmitRefused,
+    Then,
 };
 
 /// Scratch buffer size (32 KiB) for each `getdents64(2)` chunk.
@@ -260,21 +259,6 @@ impl Engine for Platform {
             Self::Uring(engine) => engine.backend(),
             Self::Positional(engine) => engine.backend(),
         }
-    }
-}
-
-impl AsyncIo {
-    /// Asynchronous I/O on this machine: io_uring, or where the system refuses it the positional fallback
-    /// (see [`backend`](Self::backend)). It fails only for another reason (no memory, no descriptors).
-    pub fn open() -> io::Result<Arc<Self>> {
-        Self::open_with_options(AsyncIoOptions::default())
-    }
-
-    /// As [`open`](Self::open), with options: [`AsyncIoOptions::positional_io`] forces the fallback.
-    pub fn open_with_options(options: AsyncIoOptions) -> io::Result<Arc<Self>> {
-        options.check()?;
-        let engine = Platform::choose(&options, || Uring::native(&options))?;
-        Ok(Self::from_engine_with(engine, options))
     }
 }
 

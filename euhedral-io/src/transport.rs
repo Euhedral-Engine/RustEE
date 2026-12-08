@@ -1,0 +1,898 @@
+//! Platform-independent I/O transport seam consumed by [`crate::stages`].
+//!
+//! Layers strictly below `stages` and `AsyncIo`: carries only primitive OS/kernel operations,
+//! completion targets, lock-free cancellation slots, and timeline progress counters.
+
+#![allow(
+    dead_code,
+    reason = "portable transport seam consumed by OS transport backends and stage tests"
+)]
+
+use std::fmt;
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use euhedral_core::frames::FrameBox;
+use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
+use euhedral_data_structures::sync::ClaimCell;
+use euhedral_graph::{Gate, HostFire, QueueId, Timeline};
+
+use crate::{
+    Buf, DirEntry, IoBackend, OpId, OpenSpec, Then, TlsRecordType, UdpRecvMeta, UdpSendMeta,
+    conclude, conclude_dir_list, conclude_tls_recv, conclude_udp_recv, is_lost,
+};
+
+static NEXT_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
+
+const CANCEL_CHUNK_LEN: usize = 256;
+
+/// Monotonic completion counter implementing [`Timeline`] for an I/O ring or partition.
+///
+/// Thread safe: any poller may advance the counter while stages query it without blocking.
+#[derive(Debug)]
+pub(crate) struct IoTimeline {
+    id: QueueId,
+    name: String,
+    completed: AtomicU64,
+}
+
+impl IoTimeline {
+    /// Creates a new timeline counter starting at 0.
+    pub(crate) fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: QueueId::next(),
+            name: name.into(),
+            completed: AtomicU64::new(0),
+        }
+    }
+
+    /// Advances the completion counter by `delta`, waking stages parked on `StageError::Retry`.
+    pub(crate) fn advance(&self, delta: u64) {
+        if delta > 0 {
+            self.completed.fetch_add(delta, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Timeline for IoTimeline {
+    fn id(&self) -> QueueId {
+        self.id
+    }
+
+    fn completed(&self) -> u64 {
+        self.completed.load(Ordering::Acquire)
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Lock-free cancellation slot tracking one logical I/O operation across direct submission and
+/// stage-graph promotions.
+struct CancelSlot {
+    /// Active reference count (`CancelHandle` + transient `CancelBinder` / `cancel()` pins).
+    /// When this reaches 0 the slot returns to the free list.
+    refs: AtomicU32,
+    /// `0` when unused; even non-zero generation token while live; bit 0 set when cancelled.
+    state: AtomicU64,
+    /// Highest step number already finished (`u32::MAX` once the handle drops).
+    completed_step: AtomicU32,
+    /// Currently bound `(step, transport_op_id)` for forwarding cancellation to the transport.
+    bound: ClaimCell<Option<(u32, OpId)>>,
+}
+
+impl CancelSlot {
+    fn new() -> Self {
+        Self {
+            refs: AtomicU32::new(0),
+            state: AtomicU64::new(0),
+            completed_step: AtomicU32::new(0),
+            bound: ClaimCell::new(None),
+        }
+    }
+
+    fn release_ref(&self, table: &CancelTable, idx: u32) {
+        if self.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            fence(Ordering::Acquire);
+            self.state.store(0, Ordering::Release);
+            if let Some(mut guard) = self.bound.try_claim() {
+                *guard = None;
+            }
+            let _ = table.free_producer.offer(idx);
+        }
+    }
+}
+
+/// Drops a transient pin on a [`CancelSlot`] held during `cancel` or `cancel_all_active`.
+struct SlotPin<'a> {
+    table: &'a CancelTable,
+    slot: &'a CancelSlot,
+    idx: u32,
+}
+
+impl Drop for SlotPin<'_> {
+    fn drop(&mut self) {
+        self.slot.release_ref(self.table, self.idx);
+    }
+}
+
+/// Chunked lock-free cancellation registry mapping stable engine [`OpId`]s to in-flight
+/// operations. Thread safe; never blocks.
+pub(crate) struct CancelTable {
+    engine_id: u64,
+    max_slots: usize,
+    next_new: AtomicUsize,
+    next_token: AtomicU64,
+    chunks: Box<[OnceLock<Box<[CancelSlot]>>]>,
+    free_producer: Producer<u32, Multi>,
+    free_consumer: Consumer<u32, Multi>,
+}
+
+impl fmt::Debug for CancelTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelTable")
+            .field("engine_id", &self.engine_id)
+            .field("max_slots", &self.max_slots)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CancelTable {
+    /// Creates a new cancellation table holding up to `max_slots` concurrent operations.
+    pub(crate) fn new(max_slots: usize) -> Arc<Self> {
+        let max_slots = max_slots.max(1);
+        let num_chunks = max_slots.div_ceil(CANCEL_CHUNK_LEN);
+        let chunks = (0..num_chunks)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let queue = MpmcQueue::with_pool(CANCEL_CHUNK_LEN, 2);
+        Arc::new(Self {
+            engine_id: NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+            max_slots,
+            next_new: AtomicUsize::new(0),
+            next_token: AtomicU64::new(1),
+            chunks,
+            free_producer: queue.producer(),
+            free_consumer: queue.consumer(),
+        })
+    }
+
+    fn slot(&self, idx: u32) -> Option<&CancelSlot> {
+        let idx = idx as usize;
+        if idx >= self.max_slots {
+            return None;
+        }
+        let chunk = self.chunks.get(idx / CANCEL_CHUNK_LEN)?.get()?;
+        chunk.get(idx % CANCEL_CHUNK_LEN)
+    }
+
+    fn slot_or_init(&self, idx: u32) -> &CancelSlot {
+        let idx = idx as usize;
+        let chunk = self.chunks[idx / CANCEL_CHUNK_LEN].get_or_init(|| {
+            (0..CANCEL_CHUNK_LEN)
+                .map(|_| CancelSlot::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        &chunk[idx % CANCEL_CHUNK_LEN]
+    }
+
+    fn try_pin(&self, idx: u32) -> Option<SlotPin<'_>> {
+        let slot = self.slot(idx)?;
+        slot.refs
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |refs| {
+                (refs > 0).then_some(refs + 1)
+            })
+            .ok()?;
+        Some(SlotPin {
+            table: self,
+            slot,
+            idx,
+        })
+    }
+
+    /// Allocates a stable [`OpId`] and its owning [`CancelHandle`], or `None` if the table is full.
+    pub(crate) fn alloc(self: &Arc<Self>) -> Option<(OpId, CancelHandle)> {
+        let idx = match self.free_consumer.poll() {
+            Some(reused) => reused,
+            None => {
+                let fresh = self.next_new.fetch_add(1, Ordering::AcqRel);
+                if fresh >= self.max_slots {
+                    self.next_new.fetch_sub(1, Ordering::Relaxed);
+                    return None;
+                }
+                fresh as u32
+            }
+        };
+        let mut token = self
+            .next_token
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(2);
+        if token == 0 {
+            token = self
+                .next_token
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(2);
+        }
+        let slot = self.slot_or_init(idx);
+        slot.completed_step.store(0, Ordering::Relaxed);
+        if let Some(mut guard) = slot.bound.try_claim() {
+            *guard = None;
+        }
+        slot.state.store(token, Ordering::Relaxed);
+        slot.refs.store(1, Ordering::Release);
+        let id = OpId::new(self.engine_id, idx, token);
+        Some((
+            id,
+            CancelHandle {
+                table: self.clone(),
+                idx,
+                token,
+                current_step: 0,
+            },
+        ))
+    }
+
+    /// Requests cancellation of `id`. Never blocks; ignores stale or foreign ids.
+    pub(crate) fn cancel<T: Transport>(&self, id: OpId, transport: &T) {
+        if id.engine() != self.engine_id || id.token() == 0 || (id.token() & 1) != 0 {
+            return;
+        }
+        let Some(pin) = self.try_pin(id.lane()) else {
+            return;
+        };
+        let expected = id.token();
+        if pin
+            .slot
+            .state
+            .compare_exchange(expected, expected | 1, Ordering::SeqCst, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if let Some(guard) = pin.slot.bound.try_claim() {
+            let hit = *guard;
+            drop(guard);
+            if let Some((step, tid)) = hit
+                && pin.slot.completed_step.load(Ordering::Acquire) < step
+            {
+                transport.cancel(tid);
+            }
+        }
+    }
+
+    /// Cancels every currently live operation in this table (used by `kill_all_and_complete`).
+    pub(crate) fn cancel_all_active<T: Transport>(&self, transport: &T) {
+        let count = self.next_new.load(Ordering::Acquire).min(self.max_slots);
+        for idx in 0..count {
+            let Some(pin) = self.try_pin(idx as u32) else {
+                continue;
+            };
+            let state = pin.slot.state.load(Ordering::Acquire);
+            if state == 0 || (state & 1) != 0 {
+                continue;
+            }
+            if pin
+                .slot
+                .state
+                .compare_exchange(state, state | 1, Ordering::SeqCst, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(guard) = pin.slot.bound.try_claim() {
+                let hit = *guard;
+                drop(guard);
+                if let Some((step, tid)) = hit
+                    && pin.slot.completed_step.load(Ordering::Acquire) < step
+                {
+                    transport.cancel(tid);
+                }
+            }
+        }
+    }
+}
+
+/// Owned handle to one slot in a [`CancelTable`]. Moves with the operation across direct
+/// submission and stage-graph promotions; releases its slot on `Drop`.
+pub(crate) struct CancelHandle {
+    table: Arc<CancelTable>,
+    idx: u32,
+    token: u64,
+    current_step: u32,
+}
+
+impl fmt::Debug for CancelHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelHandle")
+            .field("idx", &self.idx)
+            .field("token", &self.token)
+            .field("current_step", &self.current_step)
+            .finish()
+    }
+}
+
+impl CancelHandle {
+    fn slot(&self) -> &CancelSlot {
+        self.table
+            .slot(self.idx)
+            .expect("live CancelHandle slot is always initialized")
+    }
+
+    /// Whether cancellation was requested for this operation.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        (self.slot().state.load(Ordering::Acquire) & 1) != 0
+    }
+
+    /// Pins this slot for a single primitive submission so the caller can bind the transport
+    /// [`OpId`] after `try_submit_primitive` returns `Ok`, even if `CancelHandle` moved into
+    /// `DirectCompletion` and finished concurrently.
+    pub(crate) fn begin_bind(&mut self) -> CancelBinder {
+        self.current_step = self.current_step.saturating_add(1);
+        self.slot().refs.fetch_add(1, Ordering::AcqRel);
+        CancelBinder {
+            table: self.table.clone(),
+            idx: self.idx,
+            step: self.current_step,
+        }
+    }
+
+    /// Marks the currently submitted primitive step as finished so stale binds or cancels skip it.
+    pub(crate) fn finish_current_step(&self) {
+        if self.current_step > 0 {
+            self.slot()
+                .completed_step
+                .fetch_max(self.current_step, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for CancelHandle {
+    fn drop(&mut self) {
+        let slot = self.slot();
+        slot.completed_step.store(u32::MAX, Ordering::Release);
+        slot.release_ref(&self.table, self.idx);
+    }
+}
+
+/// Pin passed into [`Transport::try_submit_primitive`] to bind a transport [`OpId`] strictly
+/// before the transport publishes the step to the kernel or poller.
+pub(crate) struct CancelBinder {
+    table: Arc<CancelTable>,
+    idx: u32,
+    step: u32,
+}
+
+impl CancelBinder {
+    /// Binds `transport_id` for this step before the step becomes visible to the kernel or poller.
+    ///
+    /// Returns `true` if cancellation raced before or during the bind, in which case the transport
+    /// must cancel `transport_id` (or mark it cancelled). Wait-free: step `k + 1` cannot start
+    /// until step `k`'s `bind` returns, so only `cancel` / `cancel_all_active` (which set bit 0
+    /// first) can ever contend on `bound`.
+    pub(crate) fn bind(self, transport_id: OpId) -> bool {
+        let slot = self
+            .table
+            .slot(self.idx)
+            .expect("pinned CancelBinder slot is always initialized");
+        if (slot.state.load(Ordering::SeqCst) & 1) != 0 {
+            return true;
+        }
+        if let Some(mut guard) = slot.bound.try_claim() {
+            *guard = Some((self.step, transport_id));
+            drop(guard);
+            fence(Ordering::SeqCst);
+            (slot.state.load(Ordering::SeqCst) & 1) != 0
+        } else {
+            // The only possible contender is `cancel` / `cancel_all_active`, which set bit 0 first.
+            true
+        }
+    }
+}
+
+impl Drop for CancelBinder {
+    fn drop(&mut self) {
+        if let Some(slot) = self.table.slot(self.idx) {
+            slot.release_ref(&self.table, self.idx);
+        }
+    }
+}
+
+/// Kind of operation executed on an OS thread pool (Windows `Route::Pool`).
+#[derive(Clone, Debug)]
+pub(crate) enum WinPoolOpKind {
+    Open { path: PathBuf, spec: OpenSpec },
+    Rename { from: PathBuf, to: PathBuf },
+    RenameDurable { from: PathBuf, to: PathBuf },
+    FileLen { file: usize },
+    SyncFile { file: usize, data_only: bool },
+    Truncate { file: usize, len: u64 },
+    Unlink { path: PathBuf },
+    ListDir { path: PathBuf },
+    CreateDir { path: PathBuf },
+    CreateDirAll { path: PathBuf },
+}
+
+/// One kernel or OS primitive step executed by a [`Transport`].
+#[derive(Clone, Debug)]
+pub(crate) enum PrimitiveOp {
+    ReadPiece {
+        file: usize,
+        offset: u64,
+        buf_offset: usize,
+        len: usize,
+    },
+    WritePiece {
+        file: usize,
+        offset: u64,
+        buf_offset: usize,
+        len: usize,
+    },
+    SendPiece {
+        sock: usize,
+        buf_offset: usize,
+        len: usize,
+    },
+    SendVectoredPiece {
+        sock: usize,
+        buf_offset: usize,
+        len: usize,
+    },
+    Recv {
+        sock: usize,
+    },
+    Accept {
+        listener: usize,
+    },
+    Connect {
+        sock: usize,
+        to: SocketAddr,
+    },
+    SendTo {
+        sock: usize,
+        to: SocketAddr,
+    },
+    SendUdp {
+        sock: usize,
+        meta: UdpSendMeta,
+    },
+    RecvUdp {
+        sock: usize,
+    },
+    RecvTls {
+        sock: usize,
+    },
+    SendTlsControl {
+        sock: usize,
+        record_type: TlsRecordType,
+    },
+    Open {
+        path: PathBuf,
+        spec: OpenSpec,
+    },
+    OpenParentDir {
+        path: PathBuf,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    SyncDir {
+        dir_fd: usize,
+    },
+    CloseFd {
+        fd: usize,
+    },
+    Mkdir {
+        path: PathBuf,
+    },
+    OpenDir {
+        path: PathBuf,
+    },
+    ReadDirChunk {
+        dir_fd: usize,
+    },
+    Ftruncate {
+        file: usize,
+        len: u64,
+    },
+    FileLen {
+        file: usize,
+    },
+    SyncFile {
+        file: usize,
+        data_only: bool,
+    },
+    Unlink {
+        path: PathBuf,
+    },
+    JoinHandle {
+        handle: usize,
+    },
+    WinPoolOp {
+        kind: WinPoolOpKind,
+    },
+}
+
+/// Result value produced by a completed primitive step.
+#[derive(Debug)]
+pub(crate) enum StepOutcome {
+    /// Bytes moved by a read, write, send, or receive.
+    Bytes(usize),
+    /// Newly opened raw handle (descriptor or Windows `HANDLE`/`SOCKET`).
+    Handle(usize),
+    /// File length in bytes.
+    Len(u64),
+    /// Unit completion with no payload.
+    Unit,
+    /// One chunk of directory entries (`done == true` at end of directory).
+    DirChunk { entries: Vec<DirEntry>, done: bool },
+    /// Complete directory listing from a single host or blocking step.
+    DirEntries(Vec<DirEntry>),
+    /// UDP receive metadata.
+    UdpRecv(UdpRecvMeta),
+    /// Kernel TLS receive byte count and record type.
+    TlsRecv(usize, TlsRecordType),
+}
+
+/// Result of a synchronous blocking step run directly on a lattice worker.
+#[derive(Debug)]
+pub(crate) enum BlockingStepResult {
+    /// Step finished with `outcome`.
+    Done(StepOutcome),
+    /// Non-blocking condition (`EWOULDBLOCK` / `EAGAIN`) that should be retried later.
+    WouldBlock,
+    /// Terminal OS error.
+    Error(io::Error),
+}
+
+/// Buffer and outcome handed back from a transport to a staged workflow through [`StepResultCell`].
+pub(crate) struct StepCompletion {
+    pub(crate) buf: Option<Buf>,
+    pub(crate) result: io::Result<StepOutcome>,
+}
+
+/// Single-slot lock-free handoff between a transport poller/callback and a staged workflow.
+///
+/// Thread safe: the transport writes once before releasing a [`Gate`] or firing a [`HostFire`],
+/// and the resumed stage reads once after waking.
+pub(crate) struct StepResultCell {
+    inner: ClaimCell<Option<StepCompletion>>,
+}
+
+impl StepResultCell {
+    /// Creates an empty result cell.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: ClaimCell::new(None),
+        })
+    }
+
+    /// Stores a completed step result before waking the waiting stage.
+    pub(crate) fn write(&self, completion: StepCompletion) {
+        let mut guard = self
+            .inner
+            .try_claim()
+            .expect("StepResultCell has one writer before gate release or host fire");
+        *guard = Some(completion);
+    }
+
+    /// Takes the stored completion after the stage wakes.
+    pub(crate) fn take(&self) -> Option<StepCompletion> {
+        let mut guard = self
+            .inner
+            .try_claim()
+            .expect("StepResultCell has one reader after gate release or host fire");
+        guard.take()
+    }
+}
+
+impl fmt::Debug for StepResultCell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepResultCell").finish_non_exhaustive()
+    }
+}
+
+/// Lazily mints a [`Gate`] once a [`Transport`] accepts a stepped submission.
+///
+/// Must not be called if `try_submit_primitive` returns `Err(Busy)` or `Err(Io)`, preserving
+/// `StageCx::hold`'s contract that a gate is only taken when `Stage::run` returns `Held`.
+pub(crate) struct GateFactory<'a> {
+    make: &'a mut dyn FnMut() -> Gate,
+}
+
+impl<'a> GateFactory<'a> {
+    pub(crate) fn new(make: &'a mut dyn FnMut() -> Gate) -> Self {
+        Self { make }
+    }
+
+    /// Mints the stage's [`Gate`] after the transport commits to accepting the step.
+    pub(crate) fn take(self) -> Gate {
+        (self.make)()
+    }
+}
+
+impl fmt::Debug for GateFactory<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GateFactory")
+    }
+}
+
+/// Transfer kind for a multi-piece read, write, send, or vectored send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultiPieceKind {
+    Read { file: usize, offset: u64 },
+    Write { file: usize, offset: u64 },
+    Send { sock: usize },
+    SendVectored { sock: usize },
+}
+
+/// Describes a single-shot direct operation for short-transfer promotion and conclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectKind {
+    /// Transfer that promotes short completions (`0 < n < total`) into a `MultiPiece` quantum.
+    Transfer {
+        kind: MultiPieceKind,
+        total: usize,
+        piece_size: usize,
+    },
+    /// Single-shot receive or read that fills `buf` without short-transfer resubmission.
+    SingleFills,
+    /// Single-shot operation that does not fill `buf` (accept, connect, send_to, open, etc.).
+    Single,
+}
+
+/// State carried by a direct single-shot submission so [`Transport::poll_partition`] can emit
+/// the user's frame directly in one hop or promote a short transfer into [`crate::stages`].
+pub(crate) struct DirectCompletion {
+    pub(crate) then: Then,
+    pub(crate) kind: DirectKind,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) hash: Option<u64>,
+    pub(crate) cancel: Option<CancelHandle>,
+}
+
+/// Remaining transfer handed from [`Transport::poll_partition`] to [`PollEmit::promote_short`]
+/// when a single-shot transfer moves `0 < moved < total` bytes.
+pub(crate) struct ShortTransfer {
+    pub(crate) kind: MultiPieceKind,
+    pub(crate) moved: usize,
+    pub(crate) total: usize,
+    pub(crate) piece_size: usize,
+    pub(crate) buf: Buf,
+    pub(crate) then: Then,
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) hash: Option<u64>,
+    pub(crate) cancel: Option<CancelHandle>,
+}
+
+/// Sink passed into [`Transport::poll_partition`] to emit direct completions without allocation.
+pub(crate) trait PollEmit {
+    /// Emits a ready user frame directly downstream (one hop, zero intermediate queue).
+    fn emit(&mut self, frame: FrameBox);
+
+    /// Promotes a short direct transfer into a multi-piece stage workflow.
+    fn promote_short(&mut self, short: ShortTransfer);
+
+    /// Records that a direct operation's continuation panicked and its lost frame was dropped.
+    fn note_lost(&mut self);
+
+    /// Whether the engine is killing all operations (`kill_all_and_complete`), so finished direct
+    /// operations should drop without invoking user continuations.
+    fn is_killing(&self) -> bool;
+
+    /// Records that a direct operation finished while killing and was dropped cleanly.
+    fn note_killed(&mut self);
+}
+
+impl DirectCompletion {
+    /// Finishes a direct operation: emits its user frame directly to `sink`, notes a panicking
+    /// continuation via `sink.note_lost()`, drops cleanly if killing, or promotes a short transfer
+    /// via `sink.promote_short`.
+    pub(crate) fn finish(
+        self,
+        mut buf: Buf,
+        result: io::Result<StepOutcome>,
+        sink: &mut dyn PollEmit,
+    ) {
+        let Self {
+            then,
+            kind,
+            deadline,
+            hash,
+            cancel,
+        } = self;
+
+        if let Some(handle) = &cancel {
+            handle.finish_current_step();
+        }
+        if sink.is_killing() {
+            drop(then);
+            drop(buf);
+            drop(cancel);
+            sink.note_killed();
+            return;
+        }
+
+        match kind {
+            DirectKind::Transfer {
+                kind: mp_kind,
+                total,
+                piece_size,
+            } => {
+                let fills = matches!(mp_kind, MultiPieceKind::Read { .. });
+                let byte_result = match result {
+                    Ok(StepOutcome::Bytes(0)) => {
+                        if total == 0 {
+                            Ok(0)
+                        } else if fills {
+                            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "end of file"))
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "write returned 0 bytes",
+                            ))
+                        }
+                    }
+                    Ok(StepOutcome::Bytes(n)) if n < total => {
+                        sink.promote_short(ShortTransfer {
+                            kind: mp_kind,
+                            moved: n,
+                            total,
+                            piece_size,
+                            buf,
+                            then,
+                            deadline,
+                            hash,
+                            cancel,
+                        });
+                        return;
+                    }
+                    Ok(StepOutcome::Bytes(n)) => {
+                        if matches!(mp_kind, MultiPieceKind::Write { .. }) {
+                            buf.set_owned_filled(n);
+                        }
+                        Ok(n)
+                    }
+                    Ok(_) => Err(io::Error::other("unexpected outcome for transfer")),
+                    Err(err) => Err(err),
+                };
+                drop(cancel);
+                emit_or_lose(conclude(buf, then, fills, byte_result), sink);
+            }
+            DirectKind::SingleFills => {
+                drop(cancel);
+                let frame = conclude_step(buf, then, true, result);
+                emit_or_lose(frame, sink);
+            }
+            DirectKind::Single => {
+                drop(cancel);
+                let frame = conclude_step(buf, then, false, result);
+                emit_or_lose(frame, sink);
+            }
+        }
+    }
+}
+
+/// Emits `frame` through `sink`, or drops it and calls `sink.note_lost()` if its continuation panicked.
+pub(crate) fn emit_or_lose(frame: FrameBox, sink: &mut dyn PollEmit) {
+    if is_lost(&frame) {
+        sink.note_lost();
+    } else {
+        sink.emit(frame);
+    }
+}
+
+/// Converts a `StepOutcome` result into the user's continuation frame.
+pub(crate) fn conclude_step(
+    buf: Buf,
+    then: Then,
+    fills: bool,
+    result: io::Result<StepOutcome>,
+) -> FrameBox {
+    match result {
+        Ok(StepOutcome::Bytes(n)) => conclude(buf, then, fills, Ok(n)),
+        Ok(StepOutcome::Handle(h)) => conclude(buf, then, false, Ok(h)),
+        Ok(StepOutcome::Len(len)) => match usize::try_from(len) {
+            Ok(n) => conclude(buf, then, false, Ok(n)),
+            Err(_) => conclude(
+                buf,
+                then,
+                false,
+                Err(io::Error::other("file length overflows usize")),
+            ),
+        },
+        Ok(StepOutcome::Unit) => conclude(buf, then, false, Ok(0)),
+        Ok(StepOutcome::DirEntries(entries)) => conclude_dir_list(then, Ok(entries)),
+        Ok(StepOutcome::DirChunk { entries, .. }) => conclude_dir_list(then, Ok(entries)),
+        Ok(StepOutcome::UdpRecv(meta)) => conclude_udp_recv(buf, then, Ok(meta)),
+        Ok(StepOutcome::TlsRecv(n, rec_type)) => conclude_tls_recv(buf, then, Ok((n, rec_type))),
+        Err(err) => conclude(buf, then, fills, Err(err)),
+    }
+}
+
+/// Where a [`Transport`] delivers the completion of a primitive operation.
+pub(crate) enum CompletionTarget<'a> {
+    /// Single-shot completion emitted directly from `poll_partition` in one hop.
+    Direct(DirectCompletion),
+    /// Multi-step completion that writes to `slot` and releases the [`Gate`] minted from `gate`.
+    Stepped {
+        slot: Arc<StepResultCell>,
+        gate: GateFactory<'a>,
+    },
+    /// OS thread-pool completion that writes to `slot` and fires `fire`.
+    Host {
+        slot: Arc<StepResultCell>,
+        fire: HostFire,
+    },
+}
+
+/// Refusal from [`Transport::try_submit_primitive`], returning all owned inputs untouched.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "returns Buf inline to avoid allocation on Busy or refused submissions"
+)]
+pub(crate) enum SubmitPrimitiveError<'a> {
+    /// Kernel submission or completion queue is momentarily full or contended.
+    Busy {
+        op: PrimitiveOp,
+        buf: Buf,
+        target: CompletionTarget<'a>,
+    },
+    /// Terminal refusal or OS error; nothing was submitted.
+    Io {
+        error: io::Error,
+        op: PrimitiveOp,
+        buf: Buf,
+        target: CompletionTarget<'a>,
+    },
+}
+
+/// Thin OS/kernel transport seam implemented by platform backends and test fakes.
+///
+/// Thread safe: submissions and cancellations may arrive from any worker thread while
+/// `poll_partition` runs from `WorkSource::readiness`.
+pub(crate) trait Transport: Send + Sync + 'static {
+    /// Backend identity reported to callers.
+    fn backend(&self) -> IoBackend;
+
+    /// Per-ring or per-partition monotonic completion counters used for `StageError::Retry` wakeups.
+    fn timelines(&self) -> Vec<Arc<dyn Timeline>>;
+
+    /// Attempts to submit one primitive operation without blocking.
+    ///
+    /// When `binder` is `Some`, the transport must call `binder.bind(id)` strictly before
+    /// publishing the operation to the kernel or poller; if `bind` returns `true`, the transport
+    /// cancels `id` immediately. On `Err(Busy)` or `Err(Io)`, nothing was started,
+    /// `GateFactory::take` was not called, `binder` is dropped unbound, and all owned inputs come
+    /// back untouched.
+    #[allow(
+        clippy::result_large_err,
+        reason = "SubmitPrimitiveError returns Buf inline to avoid heap allocation on hot paths"
+    )]
+    fn try_submit_primitive<'a>(
+        &self,
+        op: PrimitiveOp,
+        buf: Buf,
+        limit: Option<Duration>,
+        binder: Option<CancelBinder>,
+        target: CompletionTarget<'a>,
+    ) -> Result<OpId, SubmitPrimitiveError<'a>>;
+
+    /// Requests cancellation of an in-flight primitive operation. Never blocks.
+    fn cancel(&self, id: OpId);
+
+    /// Polls completions for `partition`, emitting at most `limit` ready direct frames through
+    /// `sink` and releasing gates for completed stepped operations. Returns total completions reaped.
+    fn poll_partition(&self, partition: usize, limit: u64, sink: &mut dyn PollEmit) -> usize;
+
+    /// Executes one synchronous blocking step directly on the calling worker (positional file
+    /// pieces, fallback `ftruncate`, contended opens, or synchronous cleanup closes).
+    fn execute_blocking_step(&self, op: &PrimitiveOp, buf: Option<&mut Buf>) -> BlockingStepResult;
+}

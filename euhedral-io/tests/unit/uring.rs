@@ -21,7 +21,7 @@ fn lock_test<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The io_uring engine of an `AsyncIo` opened with `open_with`.
 fn uring_of(io: &AsyncIo) -> &Uring {
-    match &io.engine {
+    match &io.shared.engine {
         Platform::Uring(uring) => uring,
         Platform::Positional(_) => unreachable!("opened on io_uring"),
     }
@@ -789,9 +789,10 @@ fn a_pull_stops_before_the_completion_its_stop_matches_and_hands_it_on_later_in_
     let (_guard, file) = temp_file("stop", &content(64, 43));
     io.read(file.as_raw_fd(), 0, buf(8), then(1)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while io.front.out.enter().held.is_empty() {
+    let mut reaped = 0;
+    while reaped == 0 {
         assert!(Instant::now() < deadline, "the read did not complete");
-        io.reap();
+        reaped = io.reap();
         let pulled = io.pull(&mut |_| panic!("held back"), &mut |_| true, u64::MAX);
         assert_eq!(pulled, 0);
     }
@@ -1329,13 +1330,11 @@ fn requests_push_completions_downstream(io: Arc<AsyncIo>) {
         io.request(1);
     }
     let pushed = lock_test(&recorder.0).clone();
-    let key_id = io.key_id();
     assert_eq!(
-        pushed.iter().filter(|id| **id == key_id).count(),
-        pushed.len() - 1,
-        "the reap frame, as many times as it was pushed, and the one completion"
+        pushed,
+        vec![5],
+        "request pushes the completion frame directly in one hop with no intermediate reap frame"
     );
-    assert_eq!(pushed.iter().filter(|id| **id == 5).count(), 1);
     io.complete();
     assert!(recorder.1.load(Ordering::Acquire));
 }
@@ -1855,7 +1854,7 @@ fn fd_flags(fd: RawFd) -> i32 {
 
 /// The positional engine of an `AsyncIo` opened on it.
 fn positional_of(io: &AsyncIo) -> &crate::positional::Positional {
-    match &io.engine {
+    match &io.shared.engine {
         Platform::Positional(engine) => engine,
         Platform::Uring(_) => unreachable!("opened on the positional engine"),
     }
@@ -3424,7 +3423,7 @@ fn a_stray_completion_does_not_stop_the_ring_from_being_reaped() {
     }
     // The panic of a debug build skipped no count: nothing is left for a key to look at.
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
 }
 
 /// An engine that refuses an operation returns its continuation uncalled; `pending` and `unreaped`
@@ -3465,14 +3464,14 @@ fn a_refused_operation_whose_continuation_panics_on_drop_leaves_the_counts() {
         .unwrap_err();
     assert_eq!(refused.error.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
     // Dropping the returned continuation runs `Bomb`'s destructor outside the engine.
     let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         drop(refused);
     }));
     assert!(dropped.is_err(), "the drop of the continuation panicked");
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
 }
 
 /// A panic under the submission-queue lock (here the enter hook's, once) does not leave the ring's entries
@@ -3503,7 +3502,7 @@ fn a_panic_under_the_submission_lock_does_not_stop_the_ring_from_submitting() {
     let out = poll(&io, 1);
     assert_eq!(out[0].0, 1);
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
 }
 
 /// A panic under the completion-queue lock (a consumer's, in the test-only direct reap) does not stop the ring
@@ -3522,12 +3521,9 @@ fn a_panic_under_the_completion_lock_does_not_stop_the_ring_from_being_reaped() 
     loop {
         assert!(Instant::now() < deadline, "the read did not complete");
         let reaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            io.front.reap(
-                &io.engine,
-                &mut |_| panic!("the consumer failed"),
-                &mut |_| false,
-                8,
-            )
+            io.shared
+                .engine
+                .poll(&mut || true, &mut |_| panic!("the consumer failed"))
         }));
         if reaped.is_err() {
             break;
@@ -3580,15 +3576,15 @@ fn a_refused_operation_whose_continuation_submits_as_it_drops_leaves_the_right_c
         .unwrap_err();
     // The continuation has not dropped yet, so neither operation is pending.
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
     // Dropping the returned continuation submits the inner read with clean counts.
     drop(refused);
     assert_eq!(io.pending(), 1);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 1);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 1);
     let out = poll(&io, 1);
     assert_eq!(out[0].0, 1);
     assert_eq!(io.pending(), 0);
-    assert_eq!(io.unreaped.load(Ordering::Acquire), 0);
+    assert_eq!(io.shared.unreaped.load(Ordering::Acquire), 0);
 }
 
 /// A reap that a continuation runs (here on another `AsyncIo`) does not clear the stray completion the
