@@ -1,0 +1,1039 @@
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_graph::clock::Clock;
+use euhedral_net_test_util::TestReceiver;
+
+use super::*;
+use crate::client::delivery::direct_delivery;
+use crate::client::range::RangeOutcome;
+use crate::message::{HeaderList, ResponseHead};
+use crate::piece::{Piece, PieceChain};
+use crate::station::ReadyQueue;
+
+mod euhedral_net_test_util {
+    use super::*;
+    use euhedral_core::generics::SourceCell;
+    use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+
+    pub(super) struct TestReceiver {
+        tx: Producer<FrameBox, Multi>,
+        rx: SourceCell<Consumer<FrameBox, Single>>,
+        completed: AtomicBool,
+    }
+
+    impl TestReceiver {
+        pub(super) fn new() -> Arc<Self> {
+            let q = MpscQueue::<FrameBox>::with_pool(16, 2);
+            Arc::new(Self {
+                tx: q.producer(),
+                rx: SourceCell::new(q.consumer()),
+                completed: AtomicBool::new(false),
+            })
+        }
+
+        pub(super) fn pop_all(&self) -> Vec<FrameBox> {
+            let mut rx = self.rx.enter();
+            let mut out = Vec::new();
+            while let Some(frame) = rx.poll() {
+                out.push(frame);
+            }
+            out
+        }
+
+        pub(super) fn is_completed(&self) -> bool {
+            self.completed.load(Ordering::Acquire)
+        }
+    }
+
+    impl LatticeTerminal for TestReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+
+    impl LatticeReceiver for TestReceiver {
+        fn push(&self, frame: FrameBox) {
+            let _ = self.tx.offer(frame);
+        }
+
+        fn on_complete(&self) {
+            self.completed.store(true, Ordering::Release);
+        }
+
+        fn on_error(&self, _error: Failure) {}
+    }
+}
+
+struct TaggedFrame {
+    tag: usize,
+    log: Arc<AtomicUsize>,
+    drops: Option<Arc<AtomicUsize>>,
+    _hold_cancel: Option<CancelHandle>,
+}
+
+impl TaggedFrame {
+    fn ordered(id_hash: u64, tag: usize, log: Arc<AtomicUsize>) -> FrameBox {
+        FrameBox::new(
+            FrameHeader::new(id_hash),
+            Self {
+                tag,
+                log,
+                drops: None,
+                _hold_cancel: None,
+            },
+        )
+    }
+
+    fn unordered(seed: u64, tag: usize, log: Arc<AtomicUsize>) -> FrameBox {
+        let mut header = FrameHeader::new(0x5441_4747_4544_0001);
+        header.randomize_hash(seed.wrapping_add(1));
+        FrameBox::new(
+            header,
+            Self {
+                tag,
+                log,
+                drops: None,
+                _hold_cancel: None,
+            },
+        )
+    }
+
+    fn with_drop_guard(seed: u64, drops: Arc<AtomicUsize>, cancel: CancelHandle) -> FrameBox {
+        let mut header = FrameHeader::new(0x5441_4747_4544_0002);
+        header.randomize_hash(seed.wrapping_add(1));
+        FrameBox::new(
+            header,
+            Self {
+                tag: 0,
+                log: Arc::new(AtomicUsize::new(0)),
+                drops: Some(drops),
+                _hold_cancel: Some(cancel),
+            },
+        )
+    }
+}
+
+impl Frame for TaggedFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.log.fetch_add(self.tag, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+impl Drop for TaggedFrame {
+    fn drop(&mut self) {
+        if let Some(d) = &self.drops {
+            d.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[test]
+fn client_stop_source_pull_honors_stop_and_request_drains_both_queues_before_completing() {
+    let stop_source = ClientStopSource::new();
+    let receiver = TestReceiver::new();
+    Arc::clone(&stop_source).add_downstream(receiver.clone());
+
+    let sink = stop_source.cancel_sink();
+    let log = Arc::new(AtomicUsize::new(0));
+
+    // Queue an ordered cancel waiter (id_hash = 42) and a stop waiter (unordered).
+    assert!(
+        sink.offer(TaggedFrame::ordered(42, 10, Arc::clone(&log)))
+            .is_ok()
+    );
+    stop_source.register_stop_waiter(TaggedFrame::unordered(7, 20, Arc::clone(&log)));
+
+    // Before `done == true`, pull skips the ordered cancel frame when `stop` rejects ordered
+    // frames and does not touch `stop_waiters`.
+    let mut pulled = Vec::new();
+    let n = stop_source.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 4);
+    assert_eq!(n, 0);
+    assert!(pulled.is_empty());
+
+    // Mark both components done and drop handles -> `stop_waiters` opens and closing begins,
+    // but downstream must NOT complete while either queue still holds frames.
+    assert!(stop_source.begin_stop());
+    stop_source.component_done();
+    stop_source.component_done();
+    stop_source.mark_handle_dropped();
+    assert!(!receiver.is_completed());
+    assert!(!stop_source.is_complete());
+
+    // Now `pull` stopping on ordered frames still retains the peeked ordered cancel frame AND
+    // pulls the unordered stop waiter directly.
+    let n = stop_source.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 4);
+    assert_eq!(n, 1);
+    assert_eq!(pulled.len(), 1);
+    // Ordered cancel frame is still peeked -> source must NOT have completed yet.
+    assert!(!receiver.is_completed());
+    assert!(!stop_source.is_complete());
+
+    // `request(demand)` drains the retained ordered cancel frame via `fast_receiver()` and then
+    // completes downstream cleanly once both queues are empty.
+    stop_source.request(4);
+    assert!(receiver.is_completed());
+    assert!(stop_source.is_complete());
+
+    let pushed = receiver.pop_all();
+    assert_eq!(pushed.len(), 1);
+    let exec = DefaultExecutor::new();
+    for frame in pulled.into_iter().chain(pushed) {
+        exec.run(frame);
+    }
+    assert_eq!(log.load(Ordering::Acquire), 30);
+}
+
+#[test]
+fn cancel_handle_weak_ready_sink_has_no_reference_cycle_on_immediate_complete() {
+    let stop_source = ClientStopSource::new();
+    let receiver = TestReceiver::new();
+    Arc::clone(&stop_source).add_downstream(receiver.clone());
+
+    let sink = stop_source.cancel_sink();
+    let token = StreamToken::new(0, 1);
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel = CancelHandle::with_control(token, kill, None, None, Some(sink));
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    // Frame holds a clone of `CancelHandle` (which holds `WeakReadySink`). Register and trigger
+    // so the frame sits undrained inside `cancel_waiters`.
+    let frame = TaggedFrame::with_drop_guard(99, Arc::clone(&drops), cancel.clone());
+    assert!(cancel.on_cancel(frame).is_ok());
+    cancel.cancel();
+
+    // Immediately complete and drop the stop source without draining. Because `CancelHandle`
+    // holds a `WeakReadySink` (not `Arc<ReadyQueue>`), the undrained frame must drop cleanly.
+    stop_source.complete();
+    assert!(receiver.is_completed());
+    drop(stop_source);
+    assert_eq!(
+        drops.load(Ordering::Acquire),
+        1,
+        "undrained cancel frame must drop cleanly with zero reference cycle"
+    );
+
+    // Subsequent registrations after drop refuse cleanly without panicking.
+    let extra_drops = Arc::new(AtomicUsize::new(0));
+    let extra = TaggedFrame::with_drop_guard(100, Arc::clone(&extra_drops), cancel.clone());
+    let refused = cancel.on_cancel(extra);
+    assert!(refused.is_err());
+    drop(refused);
+    assert_eq!(extra_drops.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn client_conn_source_pull_retains_peeked_and_request_drains_ordered_and_unordered() {
+    let stop_source = ClientStopSource::new();
+    let idle_stale = Arc::new(AtomicBool::new(false));
+    let conn = ClientConnSource::<NoRetryPolicy>::new(
+        1,
+        Arc::new(ClientConfig::default()),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Clock::wall(),
+        Weak::new(),
+        Arc::clone(&stop_source),
+        idle_stale,
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&conn).add_downstream(receiver.clone());
+
+    let log = Arc::new(AtomicUsize::new(0));
+    // Emit one unordered frame, then one ordered frame, then another unordered frame.
+    assert!(
+        conn.station()
+            .ready()
+            .offer(TaggedFrame::unordered(1, 1, Arc::clone(&log)))
+            .is_ok()
+    );
+    assert!(
+        conn.station()
+            .ready()
+            .offer(TaggedFrame::ordered(77, 2, Arc::clone(&log)))
+            .is_ok()
+    );
+    assert!(
+        conn.station()
+            .ready()
+            .offer(TaggedFrame::unordered(2, 4, Arc::clone(&log)))
+            .is_ok()
+    );
+
+    // `pull` stopping on ordered frames pulls only the first unordered frame and retains the
+    // ordered frame at the head (`peeked`).
+    let mut pulled = Vec::new();
+    let n = conn.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(n, 1);
+
+    // Second `pull` stopping on ordered frames sees the retained ordered frame and returns 0.
+    let n2 = conn.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(n2, 0);
+
+    // `request(8)` drains BOTH the retained ordered frame and the trailing unordered frame.
+    conn.request(8);
+    let pushed = receiver.pop_all();
+    assert_eq!(pushed.len(), 2);
+
+    let exec = DefaultExecutor::new();
+    for frame in pulled.into_iter().chain(pushed) {
+        exec.run(frame);
+    }
+    assert_eq!(log.load(Ordering::Acquire), 7);
+
+    conn.complete();
+    assert!(conn.is_complete());
+    assert!(receiver.is_completed());
+}
+
+struct RecordingHandler {
+    events: Arc<AtomicUsize>,
+    interim_count: Arc<AtomicUsize>,
+}
+
+impl ClientResponseHandler for RecordingHandler {
+    fn on_interim_head(&mut self, _head: ResponseHead) {
+        self.interim_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn on_head(
+        &mut self,
+        _head: ResponseHead,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        self.events.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn on_pieces(
+        &mut self,
+        _pieces: PieceChain,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        self.events.fetch_add(10, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn on_complete(
+        &mut self,
+        _trailers: Option<HeaderList>,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        self.events.fetch_add(100, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn on_error(&mut self, _error: NetError) {
+        self.events.fetch_add(1000, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn direct_ready_delivery_skips_stale_interim_after_head_and_runs_ordered_events() {
+    let events = Arc::new(AtomicUsize::new(0));
+    let interim_count = Arc::new(AtomicUsize::new(0));
+    let handler = RecordingHandler {
+        events: Arc::clone(&events),
+        interim_count: Arc::clone(&interim_count),
+    };
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel =
+        CancelHandle::with_control(StreamToken::new(0, 5), Arc::clone(&kill), None, None, None);
+    let mut delivery = direct_delivery(handler, 0xABCD, kill, cancel);
+
+    // Emit pre-redirect interim into ready_a, then final head/pieces/complete into ready_b.
+    let ready_a = ReadyQueue::new();
+    let ready_b = ReadyQueue::new();
+    delivery.deliver(
+        ClientResponseEvent::InterimHead(ResponseHead::new(103)),
+        &ready_a,
+    );
+    delivery.deliver(
+        ClientResponseEvent::Head {
+            head: ResponseHead::new(200),
+            range_outcome: RangeOutcome::NotRequested,
+        },
+        &ready_b,
+    );
+    delivery.deliver(
+        ClientResponseEvent::Pieces(PieceChain::single(Piece::from_static(b"hi"))),
+        &ready_b,
+    );
+    delivery.deliver(ClientResponseEvent::Complete { trailers: None }, &ready_b);
+
+    // Execute ready_b's Head first, then simulate late stale InterimHead from ready_a, then rest.
+    let mut b_frames = Vec::new();
+    ready_b.pull_items(&mut |f| b_frames.push(f), &mut |_| false, 8);
+    let mut a_frames = Vec::new();
+    ready_a.pull_items(&mut |f| a_frames.push(f), &mut |_| false, 8);
+    assert_eq!(b_frames.len(), 3);
+    assert_eq!(a_frames.len(), 1);
+
+    let exec = DefaultExecutor::new();
+    let mut b_iter = b_frames.into_iter();
+    exec.run(b_iter.next().unwrap()); // Head -> sets head_seen = true
+    exec.run(a_frames.pop().unwrap()); // Stale InterimHead -> skipped!
+    exec.run(b_iter.next().unwrap()); // Pieces
+    exec.run(b_iter.next().unwrap()); // Complete
+
+    assert_eq!(interim_count.load(Ordering::Acquire), 0);
+    assert_eq!(events.load(Ordering::Acquire), 111);
+}
+
+#[test]
+fn buffered_source_delivery_buffers_and_flushes_on_capacity_free() {
+    let source = ClientResponseSource::new(StreamToken::new(0, 9), NonZeroUsize::new(1).unwrap());
+    let mut delivery = raw_source_delivery(0x1234, Arc::clone(&source));
+    let unused_ready = ReadyQueue::new();
+
+    delivery.deliver(
+        ClientResponseEvent::Head {
+            head: ResponseHead::new(200),
+            range_outcome: RangeOutcome::NotRequested,
+        },
+        &unused_ready,
+    );
+    assert!(delivery.is_backpressured());
+    assert!(!delivery.has_pending());
+
+    delivery.deliver(
+        ClientResponseEvent::Pieces(PieceChain::single(Piece::from_static(b"body"))),
+        &unused_ready,
+    );
+    delivery.deliver(
+        ClientResponseEvent::Complete { trailers: None },
+        &unused_ready,
+    );
+    assert!(delivery.has_pending());
+
+    let mut pulled = Vec::new();
+    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 1), 1);
+    assert!(!delivery.flush_pending());
+    assert!(delivery.has_pending());
+
+    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 1), 1);
+    assert!(delivery.flush_pending());
+    assert!(!delivery.has_pending());
+
+    assert_eq!(source.pull(&mut |f| pulled.push(f), &mut |_| false, 1), 1);
+    assert_eq!(pulled.len(), 3);
+    assert!(source.is_complete());
+}
+
+#[test]
+fn client_coordinator_pull_retains_peeked_and_request_drains_ordered_and_unordered() {
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::default());
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        cfg,
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+
+    let log = Arc::new(AtomicUsize::new(0));
+    assert!(
+        coord
+            .station()
+            .ready()
+            .offer(TaggedFrame::unordered(11, 1, Arc::clone(&log)))
+            .is_ok()
+    );
+    assert!(
+        coord
+            .station()
+            .ready()
+            .offer(TaggedFrame::ordered(88, 2, Arc::clone(&log)))
+            .is_ok()
+    );
+    assert!(
+        coord
+            .station()
+            .ready()
+            .offer(TaggedFrame::unordered(12, 4, Arc::clone(&log)))
+            .is_ok()
+    );
+
+    let mut pulled = Vec::new();
+    assert_eq!(
+        coord.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8),
+        1
+    );
+    assert_eq!(
+        coord.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8),
+        0
+    );
+
+    coord.request(8);
+    let pushed = receiver.pop_all();
+    assert_eq!(pushed.len(), 2);
+
+    let exec = DefaultExecutor::new();
+    for frame in pulled.into_iter().chain(pushed) {
+        exec.run(frame);
+    }
+    assert_eq!(log.load(Ordering::Acquire), 7);
+
+    coord.complete();
+    assert!(coord.is_complete());
+    assert!(receiver.is_completed());
+}
+
+struct ErrorCountingHandler {
+    stopped_errors: Arc<AtomicUsize>,
+    other_errors: Arc<AtomicUsize>,
+}
+
+impl ClientResponseHandler for ErrorCountingHandler {
+    fn on_head(
+        &mut self,
+        _head: ResponseHead,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_pieces(
+        &mut self,
+        _pieces: PieceChain,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_complete(
+        &mut self,
+        _trailers: Option<HeaderList>,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_error(&mut self, error: NetError) {
+        if matches!(error, NetError::ClientStopped) {
+            self.stopped_errors.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.other_errors.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn make_pending_call(
+    call_id: u64,
+    addr: SocketAddr,
+    stopped_errors: Arc<AtomicUsize>,
+    other_errors: Arc<AtomicUsize>,
+) -> CallState {
+    use crate::message::{Authority, Method};
+    use std::time::Instant;
+
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel = CancelHandle::with_control(
+        StreamToken::new(0, call_id as u32),
+        Arc::clone(&kill),
+        None,
+        None,
+        None,
+    );
+    let request = RequestHead::new(Method::Get, Piece::from_static(b"/test"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    CallState {
+        call_id,
+        method: CommunicationMethod::SingleResponse,
+        request,
+        body: PieceChain::empty(),
+        options: CallOptions::default().with_explicit_addr(addr),
+        cancel_handle: cancel.clone(),
+        outbound_rx: None,
+        byte_budget: None,
+        delivery: direct_delivery(
+            ErrorCountingHandler {
+                stopped_errors,
+                other_errors,
+            },
+            call_id ^ 0x55AA,
+            kill,
+            cancel,
+        ),
+        started_at: Instant::now(),
+        deadline_at: None,
+        attempt: 1,
+        redirect_hops: 0,
+        interim_seen: 0,
+        body_replayable: true,
+        bytes_committed_to_wire: false,
+        head_delivered: false,
+        #[cfg(any(feature = "http2", feature = "http3"))]
+        deferred_recv_credit_bytes: 0,
+    }
+}
+
+#[test]
+fn buffered_source_delivery_abort_on_stop_completes_undrained_source() {
+    let source = ClientResponseSource::new(StreamToken::new(0, 12), NonZeroUsize::new(1).unwrap());
+    let mut delivery = raw_source_delivery(0x5678, Arc::clone(&source));
+    let unused_ready = ReadyQueue::new();
+
+    delivery.deliver(
+        ClientResponseEvent::Head {
+            head: ResponseHead::new(200),
+            range_outcome: RangeOutcome::NotRequested,
+        },
+        &unused_ready,
+    );
+    delivery.deliver(
+        ClientResponseEvent::Pieces(PieceChain::single(Piece::from_static(b"chunk"))),
+        &unused_ready,
+    );
+    delivery.deliver(
+        ClientResponseEvent::Complete { trailers: None },
+        &unused_ready,
+    );
+    assert!(delivery.has_pending());
+    assert!(!source.is_complete());
+
+    // Without downstream ever draining, `abort_on_stop` must complete the source and drop pending.
+    delivery.abort_on_stop();
+    assert!(!delivery.has_pending());
+    assert!(source.is_complete());
+}
+
+#[test]
+fn stop_fails_queued_pool_waiters_without_waking_or_opening_connections() {
+    use crate::client::PoolConfig;
+    use crate::client::pool::TlsProfileId;
+    use crate::message::Authority;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig {
+        pool: PoolConfig {
+            max_connections_per_origin: 1,
+            max_idle_per_origin: 1,
+            max_total_connections: 4,
+            max_total_idle: 4,
+            ..PoolConfig::default()
+        },
+        ..ClientConfig::default()
+    });
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+    let pool_key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http1Only,
+    );
+
+    let stopped_errors = Arc::new(AtomicUsize::new(0));
+    let other_errors = Arc::new(AtomicUsize::new(0));
+    let now = coord.station.now();
+
+    {
+        let mut st = coord.state.enter();
+        // Saturate the origin with one checked-out H1 permit so callers queue as waiters.
+        let outcome = st.pool.acquire_h1(&pool_key, now, |_| false, |_| {});
+        let H1AcquireOutcome::ConnectNew(permit) = outcome else {
+            panic!("expected ConnectNew permit");
+        };
+        let active = st.pool.activate_h1(permit, PoolConnRef::Tcp(1), now);
+        // Release it dirty later via stop cleanup? Keep it checked out on a synthetic pool slot
+        // by closing it dirty after verifying waiter cancellation; here keep active inside pool.
+        let w1 = st.pool.enqueue_waiter(&pool_key, 10).expect("waiter 1");
+        let w2 = st.pool.enqueue_waiter(&pool_key, 11).expect("waiter 2");
+        st.pending_calls.insert(
+            10,
+            PendingCall {
+                call: make_pending_call(
+                    10,
+                    addr,
+                    Arc::clone(&stopped_errors),
+                    Arc::clone(&other_errors),
+                ),
+                phase: PendingPhase::WaitingForPool {
+                    pool_key: pool_key.clone(),
+                    waiter_id: w1,
+                    addrs: vec![addr],
+                },
+            },
+        );
+        st.pending_calls.insert(
+            11,
+            PendingCall {
+                call: make_pending_call(
+                    11,
+                    addr,
+                    Arc::clone(&stopped_errors),
+                    Arc::clone(&other_errors),
+                ),
+                phase: PendingPhase::WaitingForPool {
+                    pool_key: pool_key.clone(),
+                    waiter_id: w2,
+                    addrs: vec![addr],
+                },
+            },
+        );
+        // Free the single slot so a buggy `wake_next_waiter` during `on_stop` WOULD have
+        // immediately popped waiter 2 and tried to open a new connection / fail with another error!
+        let dirty = active.into_dirty_close(DirtyH1Reason::Canceled);
+        let _ = st.pool.close_dirty_h1(dirty);
+    }
+
+    coord.post(CoordEvent::Stop);
+    let exec = DefaultExecutor::new();
+    for _ in 0..4 {
+        coord.request(8);
+        for frame in receiver.pop_all() {
+            exec.run(frame);
+        }
+    }
+
+    assert_eq!(stopped_errors.load(Ordering::Acquire), 2);
+    assert_eq!(other_errors.load(Ordering::Acquire), 0);
+    assert!(coord.state.enter().live_tcp_conns.is_empty());
+    assert!(coord.is_complete());
+    stop_source.complete();
+}
+
+#[test]
+fn on_tcp_conn_exited_evicts_idle_h1_from_pool_and_posts_finish() {
+    use crate::client::pool::TlsProfileId;
+    use crate::message::Authority;
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::default());
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let coord_rx = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(coord_rx.clone());
+
+    let idle_stale = Arc::new(AtomicBool::new(false));
+    let conn = ClientConnSource::<NoRetryPolicy>::new(
+        55,
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Clock::wall(),
+        Arc::downgrade(&coord),
+        Arc::clone(&stop_source),
+        Arc::clone(&idle_stale),
+    );
+    let conn_rx = TestReceiver::new();
+    Arc::clone(&conn).add_downstream(conn_rx.clone());
+
+    let pool_key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http1Only,
+    );
+    let now = coord.station.now();
+
+    {
+        let mut st = coord.state.enter();
+        let H1AcquireOutcome::ConnectNew(permit) =
+            st.pool.acquire_h1(&pool_key, now, |_| false, |_| {})
+        else {
+            panic!("expected ConnectNew");
+        };
+        let active = st.pool.activate_h1(permit, PoolConnRef::Tcp(55), now);
+        let clean = active
+            .into_clean_idle(true, true, true, true)
+            .expect("clean idle");
+        assert!(st.pool.release_h1(clean, now).is_none());
+        assert_eq!(st.pool.total_connections(), 1);
+
+        st.live_tcp_conns.insert(
+            55,
+            LiveTcpConn {
+                source: Arc::clone(&conn),
+                pool_key: pool_key.clone(),
+                idle_stale,
+                connect_permit: None,
+                h1_active: None,
+                #[cfg(feature = "http2")]
+                mux_id: None,
+                #[cfg(feature = "http2")]
+                h2_leases: BTreeMap::new(),
+            },
+        );
+    }
+
+    coord.post(CoordEvent::TcpConnExited { conn_id: 55 });
+    let exec = DefaultExecutor::new();
+    coord.request(4);
+    for frame in coord_rx.pop_all() {
+        exec.run(frame);
+    }
+
+    {
+        let st = coord.state.enter();
+        assert!(!st.live_tcp_conns.contains_key(&55));
+        assert_eq!(
+            st.pool.total_connections(),
+            0,
+            "on_tcp_conn_exited must evict idle H1 entries from ConnectionPool"
+        );
+        assert_eq!(st.pending_finish_acks, 1);
+    }
+
+    // `conn` received `ConnEvent::Finish`, completes itself, and sends `SourceFinishAck` back.
+    conn.request(4);
+    for frame in conn_rx.pop_all() {
+        exec.run(frame);
+    }
+    assert!(conn.is_complete());
+
+    coord.request(4);
+    for frame in coord_rx.pop_all() {
+        exec.run(frame);
+    }
+    assert_eq!(coord.state.enter().pending_finish_acks, 0);
+
+    coord.complete();
+    stop_source.complete();
+}
+
+#[test]
+fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
+    use crate::message::{Authority, Method};
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::default());
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+
+    // Simulate a caller entering intake just before `stop()` closes intake.
+    let guard = coord.try_enter_intake().expect("intake open");
+    coord.close_intake();
+    // A subsequent submitter after close must be refused AND must not leak intake count.
+    assert!(coord.try_enter_intake().is_none());
+    assert_eq!(coord.intake.count(), 1);
+
+    // Stop runs while the in-flight submitter still holds `guard`.
+    coord.post(CoordEvent::Stop);
+    let exec = DefaultExecutor::new();
+    coord.request(4);
+    for frame in receiver.pop_all() {
+        exec.run(frame);
+    }
+    assert!(
+        !coord.is_complete(),
+        "coordinator must not finish while an in-flight submitter holds IntakeGuard"
+    );
+
+    // In-flight submitter posts its `StartCall` and drops `guard` (which posts `IntakeDrained`).
+    let stopped_errors = Arc::new(AtomicUsize::new(0));
+    let other_errors = Arc::new(AtomicUsize::new(0));
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel =
+        CancelHandle::with_control(StreamToken::new(0, 77), Arc::clone(&kill), None, None, None);
+    let delivery = direct_delivery(
+        ErrorCountingHandler {
+            stopped_errors: Arc::clone(&stopped_errors),
+            other_errors: Arc::clone(&other_errors),
+        },
+        0x7777,
+        kill,
+        cancel.clone(),
+    );
+    coord.post(CoordEvent::StartCall(Box::new(NewCallRequest {
+        call_id: 77,
+        method: CommunicationMethod::SingleResponse,
+        request: RequestHead::new(Method::Get, Piece::from_static(b"/late"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").unwrap()),
+        body: PieceChain::empty(),
+        options: CallOptions::default(),
+        cancel_handle: cancel,
+        outbound_rx: None,
+        byte_budget: None,
+        delivery,
+    })));
+    drop(guard);
+    assert_eq!(coord.intake.count(), 0);
+
+    for _ in 0..4 {
+        coord.request(8);
+        for frame in receiver.pop_all() {
+            exec.run(frame);
+        }
+    }
+    assert_eq!(
+        stopped_errors.load(Ordering::Acquire),
+        1,
+        "late StartCall admitted before close must receive NetError::ClientStopped"
+    );
+    assert_eq!(other_errors.load(Ordering::Acquire), 0);
+    assert!(coord.is_complete());
+    stop_source.complete();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
+    use crate::client::pool::TlsProfileId;
+    use crate::message::Authority;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::default());
+    let pool = ConnectionPool::new(cfg.pool).expect("pool");
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        pool,
+        Arc::clone(&stop_source),
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+
+    let pool_key = PoolKey::from_authority(
+        Scheme::Https,
+        &Authority::parse_static("localhost").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http3Only,
+    );
+    let other_key = PoolKey::from_authority(
+        Scheme::Https,
+        &Authority::parse_static("other.local").unwrap(),
+        TlsProfileId::default(),
+        AlpnPreference::Http3Only,
+    );
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+    let now = coord.station.now();
+
+    {
+        let mut st = coord.state.enter();
+        // Seed one residual pending QUIC connect permit, one live QUIC conn with a lease,
+        // and one residual active QUIC route on IPv4.
+        let MuxAcquireOutcome::ConnectNew(permit1) =
+            st.pool.acquire_mux_stream(&pool_key, now, |_| {})
+        else {
+            panic!("expected permit1");
+        };
+        let mux_id = st.pool.activate_mux(
+            permit1,
+            MuxProtocol::Http3,
+            PoolConnRef::Quic {
+                family: UdpFamily::V4,
+                quic_conn_id: 1,
+            },
+            10,
+            now,
+        );
+        let lease = st
+            .pool
+            .acquire_lease_on_mux(mux_id, now)
+            .expect("lease on mux");
+        let mut leases = BTreeMap::new();
+        leases.insert(201, lease);
+        st.quic_conns.insert(
+            (UdpFamily::V4, 1),
+            LiveQuicConn {
+                pool_key: pool_key.clone(),
+                mux_id: Some(mux_id),
+                leases,
+            },
+        );
+        let MuxAcquireOutcome::ConnectNew(permit2) =
+            st.pool.acquire_mux_stream(&other_key, now, |_| {})
+        else {
+            panic!("expected permit2");
+        };
+        st.quic_pending_permits
+            .insert(202, (UdpFamily::V4, other_key, permit2));
+        st.active_routes.insert(
+            201,
+            ActiveRoute::Quic {
+                family: UdpFamily::V4,
+                addrs: vec![addr],
+            },
+        );
+        st.active_routes.insert(
+            202,
+            ActiveRoute::Quic {
+                family: UdpFamily::V4,
+                addrs: vec![addr],
+            },
+        );
+        assert_eq!(st.pool.total_connections(), 2);
+    }
+
+    coord.post(CoordEvent::QuicEndpointExited {
+        family: UdpFamily::V4,
+    });
+    let exec = DefaultExecutor::new();
+    coord.request(4);
+    for frame in receiver.pop_all() {
+        exec.run(frame);
+    }
+
+    {
+        let st = coord.state.enter();
+        assert!(st.quic_pending_permits.is_empty());
+        assert!(st.quic_conns.is_empty());
+        assert!(st.active_routes.is_empty());
+        assert_eq!(
+            st.pool.total_connections(),
+            0,
+            "QuicEndpointExited must release all residual permits and mux connections for family"
+        );
+    }
+
+    coord.complete();
+    stop_source.complete();
+}

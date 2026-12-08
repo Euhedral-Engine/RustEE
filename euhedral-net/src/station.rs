@@ -138,6 +138,122 @@ impl ReadyQueue {
         self.finishing.load(Ordering::Acquire)
     }
 
+    /// Stops accepting new ready frames without touching any `DownstreamSlot`.
+    pub(crate) fn mark_finishing(&self) {
+        self.finishing.store(true, Ordering::SeqCst);
+    }
+
+    /// Immediately stops accepting new ready frames and closes `entries`.
+    pub(crate) fn close_now(&self) {
+        self.finishing.store(true, Ordering::Release);
+        self.entries.close();
+    }
+
+    /// Closes `entries` once `finishing` is set and no ready frame is peeked, queued, or mid-offer.
+    /// Returns `true` when `entries` is closed (by this call or an earlier one).
+    pub(crate) fn try_close_if_empty(&self) -> bool {
+        if self.entries.is_closed() {
+            return true;
+        }
+        if !self.finishing.load(Ordering::SeqCst) {
+            return false;
+        }
+        loop {
+            if self.entries.is_closed() {
+                return true;
+            }
+            let Some(ready) = self.frames.try_enter() else {
+                return false;
+            };
+            let closed =
+                ready.peeked.is_none() && ready.rx.is_empty() && self.entries.close_if_empty();
+            ready.release_seq_cst();
+            if closed || self.entries.is_closed() {
+                return true;
+            }
+            if self.entries.count() > 0 {
+                return false;
+            }
+        }
+    }
+
+    /// Drains ready frames up to `demand`, stopping before any frame for which `stop(&frame)`
+    /// returns `true` (retaining that frame at the head for the next `pull` or `request`).
+    /// Does not touch any `DownstreamSlot`; callers composing multiple queues check
+    /// [`try_close_if_empty`](Self::try_close_if_empty) after draining.
+    pub(crate) fn pull_items(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || !self.has_ready() {
+            return 0;
+        }
+        let Some(mut ready) = self.frames.try_enter() else {
+            return 0;
+        };
+        let removed = Leaving::new(&self.entries);
+        let mut pulled = 0u64;
+        while pulled < demand {
+            let next = if let Some(frame) = ready.peeked.take() {
+                self.has_peeked.store(false, Ordering::Release);
+                Some(frame)
+            } else {
+                ready.rx.poll()
+            };
+            let Some(frame) = next else {
+                break;
+            };
+            if stop(&frame) {
+                ready.peeked = Some(frame);
+                self.has_peeked.store(true, Ordering::Release);
+                break;
+            }
+            removed.add(1);
+            consumer(frame);
+            pulled += 1;
+        }
+        removed.leave_now();
+        ready.release_seq_cst();
+        pulled
+    }
+
+    /// Drains ready frames (both ordered and unordered, starting with `peeked`) up to `demand`
+    /// through `receiver` without completing `downstream`.
+    pub(crate) fn drain_items(
+        &self,
+        downstream: &DownstreamSlot,
+        receiver: &FastReceiverRef<'_>,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || !self.has_ready() || downstream.is_complete() {
+            return 0;
+        }
+        let Some(mut ready) = self.frames.try_enter() else {
+            return 0;
+        };
+        let removed = Leaving::new(&self.entries);
+        let mut pushed = 0u64;
+        while pushed < demand && !downstream.is_complete() {
+            let next = if let Some(frame) = ready.peeked.take() {
+                self.has_peeked.store(false, Ordering::Release);
+                Some(frame)
+            } else {
+                ready.rx.poll()
+            };
+            let Some(frame) = next else {
+                break;
+            };
+            removed.add(1);
+            receiver.push(frame);
+            pushed += 1;
+        }
+        removed.leave_now();
+        ready.release_seq_cst();
+        pushed
+    }
+
     /// Completes `downstream` once `finishing` is set and no ready frame is peeked, queued, or
     /// mid-offer. Returns `true` if this call completed `downstream`.
     pub(crate) fn try_complete_if_drained(&self, downstream: &DownstreamSlot) -> bool {
@@ -363,6 +479,12 @@ impl<T: Drive> Station<T> {
             return Err(frame);
         }
         self.ready.offer(frame)
+    }
+
+    /// Borrows the station's pullable ready-frame queue.
+    #[inline]
+    pub(crate) fn ready(&self) -> &ReadyQueue {
+        &self.ready
     }
 
     /// Returns `true` when at least one ready frame is peeked or queued.
