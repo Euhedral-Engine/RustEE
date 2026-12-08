@@ -1299,6 +1299,41 @@ impl<T, W> ConnectionPool<T, W> {
         }
     }
 
+    /// Acquires one [`MuxStreamLease`] directly on a specific live [`MuxConnId`], updating its
+    /// heap priority in place. Returns `None` if the connection is retired, unknown, or at its
+    /// effective stream cap.
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    pub(crate) fn acquire_lease_on_mux(
+        &mut self,
+        id: MuxConnId,
+        now: Instant,
+    ) -> Option<MuxStreamLease> {
+        if id.pool_id != self.pool_id {
+            return None;
+        }
+        let origin = self.origins.get_mut(id.origin_id)?;
+        if origin.generation != id.origin_gen {
+            return None;
+        }
+        let entry = origin.mux_slab.get_mut(id.slot)?;
+        if entry.conn_gen != id.conn_gen || entry.retiring {
+            return None;
+        }
+        let effective_cap = entry.effective_cap(&self.config);
+        if entry.active_streams >= effective_cap {
+            return None;
+        }
+        entry.active_streams += 1;
+        entry.last_activity_at = now;
+        let new_active = entry.active_streams;
+        if new_active >= effective_cap {
+            let _ = origin.mux_heap.remove(id.slot);
+        } else {
+            let _ = origin.mux_heap.update(id.slot, new_active);
+        }
+        Some(MuxStreamLease { conn_id: id })
+    }
+
     /// Releases a [`MuxStreamLease`] after its HTTP/2 or HTTP/3 stream finishes, updating heap
     /// priority in place.
     ///

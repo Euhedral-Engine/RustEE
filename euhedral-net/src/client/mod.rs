@@ -34,14 +34,25 @@ use crate::tls::QuicClientConfig;
 use crate::tls::{TlsClientConfig, TlsError};
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
-mod call;
+mod conn;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+mod coordinator;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+mod delivery;
+#[cfg(all(
+    feature = "http3",
+    any(target_os = "linux", target_os = "android", windows)
+))]
+mod h3;
 pub mod pool;
 pub mod range;
 pub mod redirect;
 pub mod retry;
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+mod tls_io;
 
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
-pub use call::EuhedralHttpClient;
+pub use coordinator::EuhedralHttpClient;
 pub use pool::{
     AlpnPreference, CleanH1Conn, ConnectPermit, ConnectionPool, DirtyH1Close, DirtyH1Reason,
     H1AcquireOutcome, H1ActiveConn, MuxAcquireOutcome, MuxConnId, MuxProtocol, MuxStreamLease,

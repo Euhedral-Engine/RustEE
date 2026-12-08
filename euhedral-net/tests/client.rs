@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
@@ -2186,4 +2186,332 @@ fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
     drop(rig.client);
     rig.io.complete_gracefully();
     rig.lattice.close();
+}
+
+#[test]
+fn parallel_h1_connections_progress_concurrently_on_separate_sources() {
+    let svc = ClientTestService::default();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    *svc.inner.parked_opened.lock().unwrap() = Some(opened_tx);
+
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, svc.clone())],
+        ClientConfig::default(),
+        Clock::wall(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    // Hold connection #1 open on a parked server stream.
+    let (parked_handler, first_rx, parked_done_rx) = CollectHandler::with_piece_channel();
+    let parked_req = RequestHead::new(Method::Get, Piece::from_static(b"/parked-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _parked_cancel = rig
+        .client
+        .server_stream(
+            parked_req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            parked_handler,
+        )
+        .unwrap();
+    recv_patience(&opened_rx, "parked stream opened");
+    assert_eq!(recv_patience(&first_rx, "parked first chunk"), b"held:");
+
+    // Launch 6 concurrent unary requests across independent per-connection `ClientConnSource`s
+    // while connection #1 remains parked.
+    let mut rxs = Vec::new();
+    for i in 0..6u8 {
+        let (h, rx) = CollectHandler::pair();
+        let body = format!("parallel-{i}");
+        let req = RequestHead::new(Method::Post, Piece::from_static(b"/echo"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").unwrap());
+        let _c = rig
+            .client
+            .unary(
+                req,
+                PieceChain::single(Piece::from(body.as_bytes().to_vec())),
+                CallOptions::default()
+                    .with_explicit_addr(addr)
+                    .with_alpn(AlpnPreference::Http1Only),
+                h,
+            )
+            .unwrap();
+        rxs.push((body, rx));
+    }
+    for (expected, rx) in rxs {
+        let resp = recv_patience(&rx, "parallel unary response").expect("ok");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, expected.as_bytes());
+    }
+    assert!(
+        rig.client.counters().connections_opened() >= 2,
+        "parallel calls must open independent connections alongside parked stream"
+    );
+
+    // Release parked stream cleanly.
+    let senders = std::mem::take(&mut *svc.inner.parked_senders.lock().unwrap());
+    for sender in senders {
+        let _ = sender.send_pieces(PieceChain::single(Piece::from_static(b"done")));
+        let _ = sender.complete();
+    }
+    let parked = recv_patience(&parked_done_rx, "parked stream completed").expect("ok");
+    assert_eq!(parked.body, b"held:done");
+
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn stale_idle_h1_connection_transparently_retries_non_idempotent_post() {
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind stale-idle server");
+    let addr = listener.local_addr().unwrap();
+    let (close_first_tx, close_first_rx) = mpsc::channel::<()>();
+    let (first_closed_tx, first_closed_rx) = mpsc::channel::<()>();
+
+    let server_thread = thread::spawn(move || {
+        // Connection 1: serve GET /warm with keep-alive, then close the socket while idle.
+        let (mut s1, _) = listener.accept().expect("accept conn 1");
+        let mut buf = [0u8; 1024];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = s1.read(&mut buf[filled..]).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nwarm")
+            .unwrap();
+        s1.flush().unwrap();
+
+        recv_patience(&close_first_rx, "wait to close idle conn 1");
+        drop(s1);
+        let _ = first_closed_tx.send(());
+
+        // Connection 2: receive the non-idempotent POST seamlessly on a fresh TCP connection.
+        let (mut s2, _) = listener.accept().expect("accept conn 2");
+        let mut req2 = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = s2.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            req2.extend_from_slice(&chunk[..n]);
+            if req2.windows(7).any(|w| w == b"payload") {
+                break;
+            }
+        }
+        assert!(req2.starts_with(b"POST /write HTTP/1.1\r\n"));
+        s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nwritten")
+            .unwrap();
+        s2.flush().unwrap();
+    });
+
+    // NoRetryPolicy: verifies stale idle handling works transparently even for POST with no retry policy.
+    let rig = Rig::start(vec![], ClientConfig::default(), Clock::wall());
+
+    let (h1, rx1) = CollectHandler::pair();
+    let warm_req = RequestHead::new(Method::Get, Piece::from_static(b"/warm"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c1 = rig
+        .client
+        .unary(
+            warm_req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h1,
+        )
+        .unwrap();
+    let r1 = recv_patience(&rx1, "warm GET response").expect("warm ok");
+    assert_eq!(r1.body, b"warm");
+
+    // Signal server to close the idle keep-alive socket and wait until AsyncIo observes EOF on
+    // the idle watch recv (zero in-flight ops), then issue a non-idempotent POST with NoRetryPolicy.
+    let _ = close_first_tx.send(());
+    recv_patience(&first_closed_rx, "idle conn 1 closed");
+    let wait_deadline = Instant::now() + PATIENCE;
+    while rig.io.pending() > 0 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "idle watch recv never observed peer EOF"
+        );
+        thread::yield_now();
+    }
+
+    let (h2, rx2) = CollectHandler::pair();
+    let post_req = RequestHead::new(Method::Post, Piece::from_static(b"/write"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let _c2 = rig
+        .client
+        .unary(
+            post_req,
+            PieceChain::single(Piece::from_static(b"payload")),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            h2,
+        )
+        .unwrap();
+    let r2 = recv_patience(&rx2, "POST response on fresh conn").expect("POST must succeed");
+    assert_eq!(r2.status, 200);
+    assert_eq!(r2.body, b"written");
+    assert_eq!(rig.client.counters().connections_opened(), 2);
+    assert_eq!(rig.client.counters().retries_attempted(), 0);
+
+    server_thread.join().unwrap();
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn cancel_handle_on_cancel_waiter_fires_through_client_stop_source() {
+    let svc = ClientTestService::default();
+    let (opened_tx, opened_rx) = mpsc::channel();
+    *svc.inner.parked_opened.lock().unwrap() = Some(opened_tx);
+
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, svc.clone())],
+        ClientConfig::default(),
+        Clock::wall(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+
+    let (handler, first_rx, done_rx) = CollectHandler::with_piece_channel();
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/parked-stream"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let cancel = rig
+        .client
+        .server_stream(
+            req,
+            PieceChain::empty(),
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            handler,
+        )
+        .unwrap();
+    recv_patience(&opened_rx, "parked stream opened");
+    assert_eq!(recv_patience(&first_rx, "parked first chunk"), b"held:");
+
+    let (cancel_frame, cancel_rx) = SignalFrame::pair();
+    assert!(cancel.on_cancel(cancel_frame).is_ok());
+    cancel.cancel();
+
+    recv_patience(&cancel_rx, "CancelHandle::on_cancel frame fired");
+    let err = recv_patience(&done_rx, "canceled error").expect_err("must cancel");
+    assert!(matches!(err, NetError::Canceled), "got {err:?}");
+
+    svc.inner.parked_senders.lock().unwrap().clear();
+    rig.shutdown_and_verify();
+}
+
+#[test]
+fn client_response_source_drains_pending_frames_after_h1_connection_close() {
+    let listener = TcpListener::bind(loopback_ephemeral()).expect("bind close-after-send server");
+    let addr = listener.local_addr().unwrap();
+    let (server_closed_tx, server_closed_rx) = mpsc::channel::<()>();
+
+    let server_thread = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept");
+        let mut req_buf = [0u8; 1024];
+        let mut filled = 0usize;
+        while filled < req_buf.len() {
+            let n = sock.read(&mut req_buf[filled..]).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            filled += n;
+            if req_buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        // Single response with Connection: close and small chunks; server immediately closes socket
+        // while ClientResponseSource (capacity = 1) still holds buffered frames in `pending`.
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+              3\r\naaa\r\n3\r\nbbb\r\n3\r\nccc\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        sock.flush().unwrap();
+        drop(sock);
+        let _ = server_closed_tx.send(());
+    });
+
+    let cli_cfg = ClientConfig {
+        source_queue_capacity: 1,
+        ..ClientConfig::default()
+    };
+    let rig = Rig::start(vec![], cli_cfg, Clock::wall());
+
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/close-drain"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let (stream, source) = rig
+        .client
+        .bidi_stream_source(
+            req,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+        )
+        .expect("bidi_stream_source accepted");
+    assert!(stream.complete().is_ok());
+
+    // Wait until the server has completely closed the TCP socket before attaching downstream.
+    recv_patience(&server_closed_rx, "server closed TCP socket");
+
+    let (receiver, frame_rx, complete_rx) = TestDownstreamReceiver::pair();
+    Arc::clone(&source).add_downstream(receiver);
+
+    let mut body = Vec::new();
+    let mut saw_head = false;
+    let mut saw_complete = false;
+    for _ in 0..64 {
+        source.request(1);
+        let mut frame = recv_patience(&frame_rx, "post-close ClientResponseFrame");
+        let resp = frame
+            .downcast_mut::<ClientResponseFrame>()
+            .expect("ClientResponseFrame");
+        match resp.take_event().expect("event") {
+            ClientResponseEvent::Head { head, .. } => {
+                assert_eq!(head.status, 200);
+                saw_head = true;
+            }
+            ClientResponseEvent::Pieces(pieces) => {
+                body.extend_from_slice(&chain_to_vec(&pieces));
+            }
+            ClientResponseEvent::Complete { .. } => {
+                saw_complete = true;
+                break;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(saw_head);
+    assert!(saw_complete);
+    assert_eq!(body, b"aaabbbccc");
+    recv_patience(&complete_rx, "ClientResponseSource completed after handoff");
+    assert!(source.is_complete());
+
+    server_thread.join().unwrap();
+    rig.shutdown_and_verify();
 }
