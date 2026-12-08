@@ -10,7 +10,7 @@ Padded atomics, queues, sync cells and plain collections for RustEE.
 
 | Module | Main types |
 |---|---|
-| [`pool`](src/pool/README.md) | `SinglePool<T>` (one consumer), `SharedPool<T>` (any consumer), `PoolRecycler<T>` (weak return handle), `Pooled<T>` (auto-recycling `Box<T>` guard, `Send` when `T: Send` and `Sync` when `T: Send + Sync`), and `PoolCapacityError`. |
+| [`pool`](src/pool/README.md) | `SinglePool<T>` (one consumer), `SharedPool<T>` (any consumer), `PoolRecycler<T>` (weak return handle), `Pooled<T>` (auto-recycling `Box<T>` guard, `Send` when `T: Send` and `Sync` when `T: Send + Sync`), `PoolCapacityError`, `FreeIndexStack` (lock-free dense `u32` free-index stack), `FreeIndexStackCapacityError`, `SizeClassPool<const CLASSES: usize>` (lock-free per-class `u64` pool), and `SizeClassPoolCapacityError`. |
 | [`collections`](src/collections/README.md) | `IndexedHeap<K>` (indexed binary min-heap), `Slab<T>` (slot table), `ListHead` / `ListLink` / `SlotStore` (intrusive doubly-linked lists), `IndexPool` (free-index stack that refuses a double release), and `U32SlotMap` (fixed-capacity `u32 -> usize` map). |
 | [`queues::queue`](src/queues/queue.rs) | `Queue<T, P, C>` and its aliases `SpscQueue`, `MpscQueue`, `SpmcQueue`, `MpmcQueue`; the role handles `Producer` and `Consumer`; the roles `Single` and `Multi`; `Sink`, which a consumer can drain into. |
 | [`queues::partitioned`](src/queues/partitioned.rs) | `PartitionedQueue` (and its four aliases): independent queues behind one handle pair, with `PartitionedProducer` and `PartitionedConsumer`. |
@@ -120,17 +120,21 @@ assert_eq!(slots_by_id.remove(1), Some(first));
 
 ### Bounded object pools
 
-[`pool`](src/pool/README.md) provides bounded object pools; all are thread safe for `T: Send`.
+[`pool`](src/pool/README.md) provides bounded pools; all are thread safe (`SinglePool<T>` and `SharedPool<T>` for `T: Send`; `FreeIndexStack` and `SizeClassPool` unconditionally).
 
 - **`SinglePool<T>`**: checkout by one owner (`&mut self`); any thread may return items.
 - **`SharedPool<T>`**: checkout and return from any thread; `take` polls once and returns `None`
   on a miss.
 - **`PoolRecycler<T>`** and **`Pooled<T>`**: a weak return handle, and a `Box<T>` guard that runs
   `reset: fn(&mut T)` and returns the box on drop.
+- **`FreeIndexStack`**: fixed-capacity lock-free LIFO stack of dense `u32` indices in
+  `0..capacity`; duplicate and out-of-bounds pushes return `false`.
+- **`SizeClassPool<const CLASSES: usize>`**: lock-free per-class LIFO pool of `u64` values with
+  lazy storage growth up to a configured entry cap and whole-class `drain_class`.
 
 ```rust
 use std::sync::Arc;
-use euhedral_data_structures::pool::{SharedPool, SinglePool};
+use euhedral_data_structures::pool::{FreeIndexStack, SharedPool, SinglePool, SizeClassPool};
 
 let mut single = SinglePool::<Box<Vec<u8>>>::with_capacity(4).unwrap();
 {
@@ -144,6 +148,15 @@ let shared_item = Arc::new(shared.get_or_create_pooled(|| vec![10, 20], Vec::cle
 assert_eq!(shared_item.len(), 2);
 drop(shared_item);
 assert!(shared.take_pooled(Vec::clear).unwrap().is_empty());
+
+let indices = FreeIndexStack::new_full(4).unwrap();
+let idx = indices.pop().unwrap();
+assert!(indices.push(idx));
+assert!(!indices.push(idx));
+
+let classes = SizeClassPool::<4>::with_max_entries(8).unwrap();
+assert_eq!(classes.push(0, 42), Ok(()));
+assert_eq!(classes.pop(0), Some(42));
 ```
 
 ### Padded atomics
