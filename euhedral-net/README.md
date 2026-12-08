@@ -199,7 +199,7 @@ downstream frame. `ServerResponder`, `DetachedResponder`, and `ServerStreamSende
   disconnects, or forced server stop escalation.
 - `DrainHandle` (`is_draining`, `on_drain`, `Send + Sync`, `Clone`): observes graceful server
   shutdown distinct from peer cancellation.
-- `PeerEofHandle` (`is_peer_eof`, `peer_eof_handle`, `on_peer_eof`, `Send + Sync`, `Clone`):
+- `PeerEofHandle` (`is_peer_eof`, `on_peer_eof`, `Send + Sync`, `Clone`):
   observes peer write-side EOF (such as HTTP/1.1 post-request TCP `FIN` or TLS `close_notify`)
   distinct from `CancelHandle`, allowing half-closed HTTP/1.1 streaming responses to finish unless
   the service chooses to stop.

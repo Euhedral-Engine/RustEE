@@ -29,7 +29,7 @@ Byte 64+     Cold/payload fields: ServerInbound, ServerResponder, Recycler<Self>
 
 ### Mandatory `FrameManager::get()` Checkout Rule (`checkout_http_frame`)
 
-A shard's `FrameManager` serves both `ordered: true` and `ordered: false` routes across streams. Never use `FrameFactory::replace` here (which preserves `was_parallel = !is_ordered()` across reuses and would permanently randomize subsequent ordered streams!). Instead, `checkout_http_frame` calls `FrameManager::get()` directly and overwrites the entire `FrameHeader` on every checkout:
+Each per-connection `TcpConnSource<H>` or `QuicEndpointSource<H>` `FrameManager` serves both `ordered: true` and `ordered: false` routes across streams. Never use `FrameFactory::replace` here (which preserves `was_parallel = !is_ordered()` across reuses and would permanently randomize subsequent ordered streams!). Instead, `checkout_http_frame` calls `FrameManager::get()` directly and overwrites the entire `FrameHeader` on every checkout:
 - Sets `*frame.header_mut() = FrameHeader::with_kill_switch(stream_id_hash, Some(kill_switch))` (reusing the previous `Arc<AtomicBool>` whenever `load(Relaxed) == false` so sequential streams allocate zero `Arc`s), and
 - Calls `randomize_hash` **only** when `!ordered`.
 
