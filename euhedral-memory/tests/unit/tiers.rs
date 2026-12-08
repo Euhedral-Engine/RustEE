@@ -227,7 +227,7 @@ fn assert_index_matches_cells(mover: &Mover) {
     let mut exp_waiting = vec![0usize; tiers];
 
     for (i, c) in mover.cells.iter().enumerate() {
-        let state = c.state.load(Ordering::Acquire);
+        let state = c.state();
         let loc_tier = mover.tier(LocationId(c.location.load(Ordering::Acquire)));
         let home_tier = mover.tier(LocationId(c.home.load(Ordering::Acquire)));
         let prio = c.priority.load(Ordering::Acquire);
@@ -1136,4 +1136,62 @@ fn process_pending_defers_evict_when_dirty_push_is_in_flight() {
     assert_eq!(r.mover.whereabouts(r1).unwrap().0, b);
     assert_eq!(r.pools[0].retired(), 2);
     assert_index_matches_cells(&r.mover);
+}
+
+#[test]
+fn finish_task_does_not_steal_cancel_flag_after_lifo_cell_reuse() {
+    let r = make_rig([2, 2, 2], 4);
+    let [a, b, _] = r.locations;
+    let lo = r
+        .planner
+        .open_owner(OwnerSpec::new("lo", Priority(10), Scope::Process));
+
+    let id0 = r.mover.place(lo, a, SLOT, noop()).unwrap();
+    assert_eq!(id0.index, 0);
+    // Reconcile cell 0 so `cells[0].dirty == false` before starting the move.
+    r.mover.pump();
+    r.mover.move_to(id0, b).unwrap();
+    // Drain dirty from `move_to` so `finish_task`'s `mark_dirty(0)` enters `after_dirty_swap`.
+    {
+        let mut idx = r.mover.index.try_claim().unwrap();
+        idx.drain_dirty(&r.mover);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let dirty_gate = CopyGate::new(deadline);
+    install_dirty_gate(&r.mover, id0.index, &dirty_gate);
+    dirty_gate.arm();
+
+    let id1 = std::thread::scope(|scope| {
+        let _stop = StopGuard(&dirty_gate.stop);
+        let mover = &r.mover;
+        let pumper = scope.spawn(move || {
+            mover.pump();
+        });
+        // `pumper` is paused inside `finish_task(id0)` right after transitioning cell 0 to RESIDENT.
+        dirty_gate.wait_entered("finish_task paused in mark_dirty(0)");
+
+        // Release `id0`, immediately reuse cell 0 via LIFO `free_cells` as `id1` (gen + 1),
+        // start moving `id1`, and cancel `id1` while `pumper` is still inside `finish_task(id0)`.
+        assert!(r.mover.release(id0));
+        let id1 = r.mover.place(lo, a, SLOT, noop()).unwrap();
+        assert_eq!(id1.index, id0.index);
+        assert_eq!(id1.generation, id0.generation + 1);
+        r.mover.move_to(id1, b).unwrap();
+        assert!(r.mover.release(id1));
+
+        // Let `finish_task(id0)` finish: it must NOT clear `id1`'s cancel bit.
+        dirty_gate.release();
+        pumper.join().unwrap();
+        id1
+    });
+
+    // Settling must honor `id1`'s cancellation and free every slot and cell cleanly.
+    settle(&r.mover);
+    assert!(r.mover.whereabouts(id1).is_none());
+    assert!(!r.mover.release(id0), "stale generation release is a no-op");
+    assert_eq!(r.pools[0].free(), 2);
+    assert_eq!(r.pools[1].free(), 2);
+    assert_index_matches_cells(&r.mover);
+    assert!(r.planner.end_owner(lo).is_clean());
 }

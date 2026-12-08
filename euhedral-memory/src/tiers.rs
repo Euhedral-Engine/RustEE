@@ -446,17 +446,40 @@ pub struct MoveDone {
 /// A resident owner's handler for its moves' completions (it runs as a lattice frame).
 pub type MoveHandler = Arc<dyn Fn(MoveDone) + Send + Sync>;
 
-const FREE: u32 = 0;
-const RESIDENT: u32 = 1;
-const MOVING: u32 = 2;
-const BUSY: u32 = 3;
+const STATE_MASK: u64 = 0b11;
+const CANCELLED_BIT: u64 = 0b100;
+const FREE: u64 = 0;
+const RESIDENT: u64 = 1;
+const MOVING: u64 = 2;
+const BUSY: u64 = 3;
+
+#[inline]
+const fn pack_control(generation: u32, state: u64, cancelled: bool) -> u64 {
+    ((generation as u64) << 32) | (state & STATE_MASK) | if cancelled { CANCELLED_BIT } else { 0 }
+}
+
+#[inline]
+const fn unpack_generation(ctrl: u64) -> u32 {
+    (ctrl >> 32) as u32
+}
+
+#[inline]
+const fn unpack_state(ctrl: u64) -> u64 {
+    ctrl & STATE_MASK
+}
+
+#[inline]
+const fn unpack_cancelled(ctrl: u64) -> bool {
+    (ctrl & CANCELLED_BIT) != 0
+}
 
 const NO_LOCATION: u16 = u16::MAX;
 const NO_CELL: u32 = u32::MAX;
 
 struct Cell {
-    state: AtomicU32,
-    generation: AtomicU32,
+    /// Packed `(generation: u32 << 32) | (cancelled: 1 << 2) | (state: 2 bits)` so state
+    /// transitions, generation checks, and cancellation commit in one atomic CAS.
+    control: AtomicU64,
     owner: AtomicU64,
     priority: AtomicU16,
     home: AtomicU16,
@@ -464,7 +487,6 @@ struct Cell {
     slot: AtomicU32,
     claim: AtomicPtr<Claim>,
     handler: AtomicPtr<MoveHandler>,
-    cancelled: AtomicBool,
     /// Whether this cell is currently linked in (or being pushed onto) `Mover::dirty_head`.
     dirty: AtomicBool,
     /// Intrusive next-cell index in `Mover::dirty_head`, or `NO_CELL` at the tail.
@@ -476,8 +498,7 @@ struct Cell {
 impl Cell {
     fn new() -> Self {
         Cell {
-            state: AtomicU32::new(FREE),
-            generation: AtomicU32::new(0),
+            control: AtomicU64::new(pack_control(0, FREE, false)),
             owner: AtomicU64::new(0),
             priority: AtomicU16::new(0),
             home: AtomicU16::new(NO_LOCATION),
@@ -485,10 +506,44 @@ impl Cell {
             slot: AtomicU32::new(0),
             claim: AtomicPtr::new(std::ptr::null_mut()),
             handler: AtomicPtr::new(std::ptr::null_mut()),
-            cancelled: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             dirty_next: AtomicU32::new(NO_CELL),
         }
+    }
+
+    #[inline]
+    fn state(&self) -> u64 {
+        unpack_state(self.control.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn generation(&self) -> u32 {
+        unpack_generation(self.control.load(Ordering::Acquire))
+    }
+
+    /// Transitions `(generation, from_state, false)` back to `(generation, RESIDENT, false)`.
+    /// Returns `true` if returned to `RESIDENT`, or `false` if `release()` set `CANCELLED_BIT`
+    /// (leaving the cell in `(generation, BUSY, true)` so the caller frees it directly).
+    fn finish_active_or_claim_cancel(&self, generation: u32, from_state: u64) -> bool {
+        let expected = pack_control(generation, from_state, false);
+        let resident = pack_control(generation, RESIDENT, false);
+        if self
+            .control
+            .compare_exchange(expected, resident, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        let cancelled = pack_control(generation, from_state, true);
+        let busy_cancelled = pack_control(generation, BUSY, true);
+        let transitioned = self.control.compare_exchange(
+            cancelled,
+            busy_cancelled,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        debug_assert!(transitioned.is_ok());
+        false
     }
 
     fn owner(&self) -> OwnerId {
@@ -642,7 +697,7 @@ impl ResidentIndex {
     fn refresh_cell(&mut self, mover: &Mover, index: usize) {
         mover.record_index_step();
         let c = &mover.cells[index];
-        let state = c.state.load(Ordering::Acquire);
+        let state = c.state();
         let (target_evict, target_spilled, target_waiting) = match state {
             RESIDENT => {
                 let loc = LocationId(c.location.load(Ordering::Acquire));
@@ -864,24 +919,18 @@ impl Mover {
         self.pools.iter().position(|p| p.location == location)
     }
 
-    fn cell(&self, id: ResidentId) -> Option<&Cell> {
-        let c = self.cells.get(id.index as usize)?;
-        (c.generation.load(Ordering::Acquire) == id.generation).then_some(c)
-    }
-
     /// Where a resident is now (its location and slot address), `None` while it moves or once it is gone.
     pub fn whereabouts(&self, id: ResidentId) -> Option<(LocationId, u64)> {
-        let c = self.cell(id)?;
-        if c.state.load(Ordering::Acquire) != RESIDENT {
+        let c = self.cells.get(id.index as usize)?;
+        let expected = pack_control(id.generation, RESIDENT, false);
+        if c.control.load(Ordering::Acquire) != expected {
             return None;
         }
         let loc = LocationId(c.location.load(Ordering::Acquire));
         let pool = self.pool(loc)?;
         let addr = pool.address(c.slot.load(Ordering::Acquire));
-        // Still the same resident at the same place (no move started in between).
-        (c.state.load(Ordering::Acquire) == RESIDENT
-            && c.generation.load(Ordering::Acquire) == id.generation)
-            .then_some((loc, addr))
+        // Still the same resident at the same place (no move or release started in between).
+        (c.control.load(Ordering::Acquire) == expected).then_some((loc, addr))
     }
 
     /// Places a resident of `owner` whose home is `home` (the tier it earns): in a free slot of the first tier from
@@ -921,7 +970,7 @@ impl Mover {
             return Err(MoveError::NoRoom);
         };
         let c = &self.cells[index as usize];
-        let generation = c.generation.load(Ordering::Acquire);
+        let generation = c.generation();
         c.owner.store(
             (u64::from(owner.slot) << 32) | u64::from(owner.generation),
             Ordering::Release,
@@ -931,12 +980,12 @@ impl Mover {
         c.location
             .store(self.pools[t].location.0, Ordering::Release);
         c.slot.store(slot, Ordering::Release);
-        c.cancelled.store(false, Ordering::Release);
         c.put_claim(claim);
         c.clear_handler();
         c.handler
             .store(Box::into_raw(Box::new(on_moved)), Ordering::Release);
-        c.state.store(RESIDENT, Ordering::Release);
+        c.control
+            .store(pack_control(generation, RESIDENT, false), Ordering::Release);
         self.mark_dirty(index);
         Ok(ResidentId { index, generation })
     }
@@ -944,38 +993,67 @@ impl Mover {
     /// Releases a resident: its slot goes back to its pool now, or, while it moves, both slots go back once the copy
     /// completed (its owner hears a cancelled move).
     pub fn release(&self, id: ResidentId) -> bool {
-        let Some(c) = self.cell(id) else { return false };
+        let Some(c) = self.cells.get(id.index as usize) else {
+            return false;
+        };
+        let mut cur = c.control.load(Ordering::Acquire);
         loop {
-            match c.state.load(Ordering::Acquire) {
+            if unpack_generation(cur) != id.generation {
+                return false;
+            }
+            match unpack_state(cur) {
                 RESIDENT => {
-                    if c.state
-                        .compare_exchange(RESIDENT, BUSY, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        let loc = LocationId(c.location.load(Ordering::Acquire));
-                        if let (Some(pool), Some(claim)) = (self.pool(loc), c.take_claim()) {
-                            pool.give_back(c.slot.load(Ordering::Acquire), claim);
+                    let next = pack_control(id.generation, BUSY, true);
+                    match c.control.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.release_claimed(id);
+                            return true;
                         }
-                        self.free_cell(id.index);
-                        return true;
+                        Err(actual) => cur = actual,
                     }
                 }
                 MOVING | BUSY => {
-                    c.cancelled.store(true, Ordering::Release);
-                    // The move's end sees the flag (it reads it after leaving MOVING only through `finish`).
-                    return true;
+                    if unpack_cancelled(cur) {
+                        return true;
+                    }
+                    let next = cur | CANCELLED_BIT;
+                    match c.control.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
                 }
                 _ => return false,
             }
         }
     }
 
-    fn free_cell(&self, index: u32) {
+    fn release_claimed(&self, id: ResidentId) {
+        let c = &self.cells[id.index as usize];
+        let loc = LocationId(c.location.load(Ordering::Acquire));
+        if let (Some(pool), Some(claim)) = (self.pool(loc), c.take_claim()) {
+            pool.give_back(c.slot.load(Ordering::Acquire), claim);
+        }
+        self.free_cell(id.index, id.generation);
+    }
+
+    fn free_cell(&self, index: u32, generation: u32) {
         let c = &self.cells[index as usize];
         c.clear_handler();
         c.location.store(NO_LOCATION, Ordering::Release);
-        c.generation.fetch_add(1, Ordering::AcqRel);
-        c.state.store(FREE, Ordering::Release);
+        c.control.store(
+            pack_control(generation.wrapping_add(1), FREE, false),
+            Ordering::Release,
+        );
         self.mark_dirty(index);
         let pushed = self.free_cells.push(index);
         debug_assert!(pushed);
@@ -984,9 +1062,17 @@ impl Mover {
     /// Moves a resident to `to`, which becomes its home (an explicit move; planned ones come from placement,
     /// give-back and bring-back, and keep the home).
     pub fn move_to(&self, id: ResidentId, to: LocationId) -> Result<(), MoveError> {
-        let c = self.cell(id).ok_or(MoveError::NotResident)?;
-        if c.state
-            .compare_exchange(RESIDENT, MOVING, Ordering::AcqRel, Ordering::Acquire)
+        let c = self
+            .cells
+            .get(id.index as usize)
+            .ok_or(MoveError::NotResident)?;
+        if c.control
+            .compare_exchange(
+                pack_control(id.generation, RESIDENT, false),
+                pack_control(id.generation, MOVING, false),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             return Err(MoveError::NotResident);
@@ -995,10 +1081,10 @@ impl Mover {
         self.mark_dirty(id.index);
         self.start_move(id, to, false).inspect_err(|_| {
             c.home.store(home, Ordering::Release);
-            c.state.store(RESIDENT, Ordering::Release);
-            self.mark_dirty(id.index);
-            if c.cancelled.swap(false, Ordering::AcqRel) {
-                self.release(id);
+            if c.finish_active_or_claim_cancel(id.generation, MOVING) {
+                self.mark_dirty(id.index);
+            } else {
+                self.release_claimed(id);
             }
         })
     }
@@ -1006,25 +1092,27 @@ impl Mover {
     /// Runs `f` with the resident's location and slot address while no move can start (the owner reads or writes
     /// its data there); `None` while it moves or once it is gone. Keep `f` short: planned moves skip it meanwhile.
     pub fn with<R>(&self, id: ResidentId, f: impl FnOnce(LocationId, u64) -> R) -> Option<R> {
-        let c = self.cell(id)?;
-        c.state
-            .compare_exchange(RESIDENT, BUSY, Ordering::AcqRel, Ordering::Acquire)
+        let c = self.cells.get(id.index as usize)?;
+        c.control
+            .compare_exchange(
+                pack_control(id.generation, RESIDENT, false),
+                pack_control(id.generation, BUSY, false),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .ok()?;
         self.mark_dirty(id.index);
-        let r = (c.generation.load(Ordering::Acquire) == id.generation).then(|| {
-            let loc = LocationId(c.location.load(Ordering::Acquire));
-            let addr = self
-                .pool(loc)
-                .map_or(0, |p| p.address(c.slot.load(Ordering::Acquire)));
-            f(loc, addr)
-        });
-        c.state.store(RESIDENT, Ordering::Release);
-        self.mark_dirty(id.index);
-        // A release that came while it was busy.
-        if c.cancelled.swap(false, Ordering::AcqRel) {
-            self.release(id);
+        let loc = LocationId(c.location.load(Ordering::Acquire));
+        let addr = self
+            .pool(loc)
+            .map_or(0, |p| p.address(c.slot.load(Ordering::Acquire)));
+        let r = f(loc, addr);
+        if c.finish_active_or_claim_cancel(id.generation, BUSY) {
+            self.mark_dirty(id.index);
+        } else {
+            self.release_claimed(id);
         }
-        r
+        Some(r)
     }
 
     /// Starts moving a resident whose cell this thread set to MOVING.
@@ -1274,31 +1362,32 @@ impl Mover {
         self.in_flight.fetch_sub(1, Ordering::AcqRel);
         let id = task.resident;
         let c = &self.cells[id.index as usize];
-        let cancelled = c.cancelled.load(Ordering::Acquire);
         let dest = task.dest;
         let to = dest.location;
-        let done = MoveDone {
-            resident: id,
-            owner: c.owner(),
-            from: task.from,
-            to,
-            cancelled,
-        };
+        let owner = c.owner();
         let handler = c.handler();
+        let mut cancelled = unpack_cancelled(c.control.load(Ordering::Acquire));
         if cancelled {
             self.return_slot(dest);
-            self.free_cell(id.index);
+            self.free_cell(id.index, id.generation);
         } else {
             c.location.store(to.0, Ordering::Release);
             c.slot.store(dest.slot, Ordering::Release);
             c.put_claim(dest.claim);
-            c.state.store(RESIDENT, Ordering::Release);
-            self.mark_dirty(id.index);
-            // A release that came between the flag's read and now: honour it.
-            if c.cancelled.swap(false, Ordering::AcqRel) {
-                self.release(id);
+            if c.finish_active_or_claim_cancel(id.generation, MOVING) {
+                self.mark_dirty(id.index);
+            } else {
+                cancelled = true;
+                self.release_claimed(id);
             }
         }
+        let done = MoveDone {
+            resident: id,
+            owner,
+            from: task.from,
+            to,
+            cancelled,
+        };
         if let Some(h) = handler
             && let Err((h, done)) = self.done.offer((h, done))
         {
@@ -1469,8 +1558,20 @@ impl Mover {
             }
             self.record_index_step();
             let c = &self.cells[index];
-            if c.state
-                .compare_exchange(RESIDENT, MOVING, Ordering::AcqRel, Ordering::Acquire)
+            let cur = c.control.load(Ordering::Acquire);
+            if unpack_state(cur) != RESIDENT || unpack_cancelled(cur) {
+                idx.refresh_cell(self, index);
+                idx.drain_dirty(self);
+                continue;
+            }
+            let generation = unpack_generation(cur);
+            if c.control
+                .compare_exchange(
+                    cur,
+                    pack_control(generation, MOVING, false),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_err()
             {
                 idx.refresh_cell(self, index);
@@ -1479,7 +1580,6 @@ impl Mover {
             }
             let cur_loc = LocationId(c.location.load(Ordering::Acquire));
             let cur_prio = c.priority.load(Ordering::Acquire);
-            let generation = c.generation.load(Ordering::Acquire);
             let id = ResidentId {
                 index: index as u32,
                 generation,
@@ -1487,9 +1587,8 @@ impl Mover {
             // Verify location and priority match the heap entry (guards against concurrent
             // release + cell reuse between `drain_dirty` and the CAS).
             if cur_loc != loc || cur_prio != prio {
-                c.state.store(RESIDENT, Ordering::Release);
-                if c.cancelled.swap(false, Ordering::AcqRel) {
-                    self.release(id);
+                if !c.finish_active_or_claim_cancel(generation, MOVING) {
+                    self.release_claimed(id);
                 }
                 idx.refresh_cell(self, index);
                 idx.drain_dirty(self);
@@ -1506,9 +1605,8 @@ impl Mover {
                     return true;
                 }
             }
-            c.state.store(RESIDENT, Ordering::Release);
-            if c.cancelled.swap(false, Ordering::AcqRel) {
-                self.release(id);
+            if !c.finish_active_or_claim_cancel(generation, MOVING) {
+                self.release_claimed(id);
             }
             idx.refresh_cell(self, index);
             return false;
@@ -1561,8 +1659,20 @@ impl Mover {
             };
             self.record_index_step();
             let c = &self.cells[index];
-            if c.state
-                .compare_exchange(RESIDENT, MOVING, Ordering::AcqRel, Ordering::Acquire)
+            let cur = c.control.load(Ordering::Acquire);
+            if unpack_state(cur) != RESIDENT || unpack_cancelled(cur) {
+                idx.refresh_cell(self, index);
+                idx.drain_dirty(self);
+                continue;
+            }
+            let generation = unpack_generation(cur);
+            if c.control
+                .compare_exchange(
+                    cur,
+                    pack_control(generation, MOVING, false),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_err()
             {
                 idx.refresh_cell(self, index);
@@ -1572,7 +1682,6 @@ impl Mover {
             let home = LocationId(c.home.load(Ordering::Acquire));
             let loc = LocationId(c.location.load(Ordering::Acquire));
             let cur_prio = c.priority.load(Ordering::Acquire);
-            let generation = c.generation.load(Ordering::Acquire);
             let id = ResidentId {
                 index: index as u32,
                 generation,
@@ -1581,9 +1690,8 @@ impl Mover {
                 || !self.tier(loc).is_some_and(|lt| home_tier < lt)
                 || cur_prio != prio
             {
-                c.state.store(RESIDENT, Ordering::Release);
-                if c.cancelled.swap(false, Ordering::AcqRel) {
-                    self.release(id);
+                if !c.finish_active_or_claim_cancel(generation, MOVING) {
+                    self.release_claimed(id);
                 }
                 idx.refresh_cell(self, index);
                 idx.drain_dirty(self);
@@ -1591,9 +1699,8 @@ impl Mover {
             }
             idx.sync_cell(index, None, None, Some(home_tier));
             if self.start_move(id, home, false).is_err() {
-                c.state.store(RESIDENT, Ordering::Release);
-                if c.cancelled.swap(false, Ordering::AcqRel) {
-                    self.release(id);
+                if !c.finish_active_or_claim_cancel(generation, MOVING) {
+                    self.release_claimed(id);
                 }
                 idx.refresh_cell(self, index);
                 // The home has room and the move could not start: try again (paced).

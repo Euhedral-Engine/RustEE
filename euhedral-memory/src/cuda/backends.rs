@@ -492,8 +492,6 @@ pub struct PinnedHost {
     keep: u64,
     classes: SizeClassPool<CLASSES>,
     cached: AtomicU64,
-    // Held so the queue outlives its two ends.
-    _overflow_queue: MpscQueue<(u64, u64)>,
     overflow_prod: Producer<(u64, u64), Multi>,
     overflow_cons: SourceCell<Consumer<(u64, u64), Single>>,
 }
@@ -522,7 +520,6 @@ impl PinnedHost {
             keep,
             classes: SizeClassPool::new(),
             cached: AtomicU64::new(0),
-            _overflow_queue: overflow,
             overflow_prod,
             overflow_cons,
         }
