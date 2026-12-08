@@ -2,32 +2,28 @@
 //!
 //! Runs over `ControlPlaneLattice` and `AsyncIo` with `#![forbid(unsafe_code)]`
 //! and zero locks on steady-state request/stream paths:
-//! - TCP connections are distributed by `listener` across pre-attached `ConnGroupSource<H>`
-//!   shards (`ConnectionSharding::PerWorker` / `Fixed`) or per-connection sources
-//!   (`ConnectionSharding::PerConnection`), supporting plain HTTP/1.1, `h2c` prior knowledge,
-//!   userspace TLS, and race-free Linux kTLS (`SOL_TLS`) cutover.
+//! - Accepted TCP sockets attach one per-connection `TcpConnSource<H>` directly to
+//!   `ControlPlaneLattice`, supporting plain HTTP/1.1 (with `Sequencer`-ordered pipelining),
+//!   `h2c` prior knowledge, userspace TLS, and race-free Linux kTLS (`SOL_TLS`) cutover.
 //! - QUIC / HTTP/3 connections run inside `quic::QuicEndpointSource` over `AsyncIo` UDP
 //!   sockets with GSO fallback, GRO splitting, and a single endpoint timer multiplexed via
 //!   `H3EndpointCore`'s `IndexedHeap<Instant>`.
-//! - Shutdown follows a deterministic four-phase [`StopPolicy`] cascade, offering the
-//!   caller's `stopped` frame only after every `AsyncIo` operation has reaped and every server
-//!   `LatticeSource` has completed.
+//! - Shutdown follows a deterministic four-phase [`StopPolicy`] cascade, delivering the
+//!   caller's `stopped` frame from `StopBarrier` only after every `AsyncIo` operation has reaped
+//!   and every server `LatticeSource` has drained and completed.
 
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
-use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
-use euhedral_core::generics::FrameSink;
-use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::atomics::CachePadded;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_graph::clock::Clock;
 use euhedral_io::AsyncIo;
 
@@ -39,26 +35,31 @@ use crate::proto::h1::{H1Limits, H1LimitsError};
 use crate::proto::h2::{H2Config, H2ConfigError};
 #[cfg(feature = "http3")]
 use crate::proto::h3::{H3Config, H3ConfigError};
+use crate::station::ReadyQueue;
 #[cfg(feature = "tls")]
 use crate::tls::TlsServerConfig;
 
 mod conn;
+mod h1;
+#[cfg(feature = "http2")]
+mod h2;
 mod listener;
 #[cfg(feature = "http3")]
 mod quic;
 #[cfg(test)]
 #[path = "../../tests/unit/server_support.rs"]
 mod test_support;
+mod tls_io;
 
-use conn::{ConnGroupSource, ShardControl};
+use conn::{ConnControl, TcpConnSource};
 use listener::TcpListenerSource;
 #[cfg(feature = "http3")]
 use quic::{QuicControl, QuicEndpointSource};
 
-/// Default number of outbound commands drained per connection on each shard turn.
+/// Default number of outbound commands drained per connection on each pump turn.
 pub const DEFAULT_OUTBOUND_DRAIN_BATCH: usize = 32;
 
-/// Default bounded `OutboundCmd` queue capacity per shard or QUIC endpoint.
+/// Default bounded `OutboundCmd` queue capacity per connection or QUIC endpoint.
 pub const DEFAULT_MAX_OUTBOUND_CMDS: usize = 1024;
 
 /// Default read chunk size in bytes for TCP `recv_frame_with` / `recv_tls_frame_with`.
@@ -68,18 +69,9 @@ pub const DEFAULT_READ_CHUNK: usize = 16 * 1024;
 /// [`ServerStreamSender`](crate::ServerStreamSender).
 pub const DEFAULT_MAX_STREAM_TX_BYTES: usize = 1024 * 1024;
 
-/// How accepted TCP connections are mapped onto `LatticeSource` shards.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ConnectionSharding {
-    /// Pre-attaches one `ConnGroupSource<H>` per lattice worker at `serve()` startup (default),
-    /// taking zero `add_upstream` locks on `accept`.
-    #[default]
-    PerWorker,
-    /// Pre-attaches an explicit number of `ConnGroupSource<H>` shards at `serve()` startup.
-    Fixed(NonZeroUsize),
-    /// Attaches a dedicated single-connection source per accepted TCP socket.
-    PerConnection,
-}
+/// Default maximum number of HTTP/1.1 pipelined unary requests dispatched in parallel per
+/// connection before pausing further request parsing until responses complete.
+pub const DEFAULT_MAX_H1_PIPELINED_REQUESTS: usize = 16;
 
 /// Deterministic four-phase graceful shutdown policy for [`EuhedralHttpServer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +131,8 @@ pub enum HttpServerConfigError {
     ZeroMaxOutboundCmds,
     /// `max_stream_tx_bytes` was set to `Some(0)`.
     ZeroMaxStreamTxBytes,
+    /// `max_h1_pipelined_requests` was zero.
+    ZeroMaxH1PipelinedRequests,
     /// `accept_backoff` was zero.
     ZeroAcceptBackoff,
     /// Invalid HTTP/1.1 parser limits.
@@ -177,6 +171,9 @@ impl fmt::Display for HttpServerConfigError {
             Self::ZeroMaxStreamTxBytes => {
                 f.write_str("max_stream_tx_bytes must be at least 1 when set, got 0")
             }
+            Self::ZeroMaxH1PipelinedRequests => {
+                f.write_str("max_h1_pipelined_requests must be at least 1, got 0")
+            }
             Self::ZeroAcceptBackoff => f.write_str("accept_backoff must be greater than zero"),
             Self::InvalidH1Limits(err) => write!(f, "invalid H1Limits: {err}"),
             #[cfg(feature = "http2")]
@@ -208,18 +205,18 @@ pub struct HttpServerConfig {
     pub tcp_bind: Option<SocketAddr>,
     /// Optional UDP bind address for QUIC / HTTP/3 (`feature = "http3"`).
     pub udp_bind: Option<SocketAddr>,
-    /// How accepted TCP connections map onto lattice shard sources.
-    pub sharding: ConnectionSharding,
     /// Maximum concurrent TCP connections across the server.
     pub max_connections: usize,
     /// Per-`recv` buffer size in bytes.
     pub read_chunk: usize,
-    /// Maximum `OutboundCmd` items drained per connection per shard turn.
+    /// Maximum `OutboundCmd` items drained per connection per pump turn.
     pub outbound_drain_batch: usize,
-    /// Bounded capacity of each shard/endpoint `OutboundCmd` queue.
+    /// Bounded capacity of each connection or QUIC endpoint `OutboundCmd` queue.
     pub max_outbound_cmds: usize,
     /// Per-stream cap in bytes on unsent outbound response body data (`None` disables the cap).
     pub max_stream_tx_bytes: Option<usize>,
+    /// Maximum HTTP/1.1 pipelined unary requests in flight per connection (must be at least 1).
+    pub max_h1_pipelined_requests: usize,
     /// Set `TCP_NODELAY` on accepted TCP sockets (default `true`).
     pub tcp_nodelay: bool,
     /// Back-off duration after a transient `accept` error.
@@ -261,12 +258,12 @@ impl Default for HttpServerConfig {
         Self {
             tcp_bind: None,
             udp_bind: None,
-            sharding: ConnectionSharding::PerWorker,
             max_connections: 1024,
             read_chunk: DEFAULT_READ_CHUNK,
             outbound_drain_batch: DEFAULT_OUTBOUND_DRAIN_BATCH,
             max_outbound_cmds: DEFAULT_MAX_OUTBOUND_CMDS,
             max_stream_tx_bytes: Some(DEFAULT_MAX_STREAM_TX_BYTES),
+            max_h1_pipelined_requests: DEFAULT_MAX_H1_PIPELINED_REQUESTS,
             tcp_nodelay: true,
             accept_backoff: Duration::from_millis(100),
             header_read_limit: Some(Duration::from_secs(30)),
@@ -322,6 +319,9 @@ impl HttpServerConfig {
         if self.max_stream_tx_bytes == Some(0) {
             return Err(HttpServerConfigError::ZeroMaxStreamTxBytes);
         }
+        if self.max_h1_pipelined_requests == 0 {
+            return Err(HttpServerConfigError::ZeroMaxH1PipelinedRequests);
+        }
         if self.accept_backoff.is_zero() {
             return Err(HttpServerConfigError::ZeroAcceptBackoff);
         }
@@ -362,12 +362,12 @@ impl fmt::Debug for HttpServerConfig {
         let mut s = f.debug_struct("HttpServerConfig");
         s.field("tcp_bind", &self.tcp_bind)
             .field("udp_bind", &self.udp_bind)
-            .field("sharding", &self.sharding)
             .field("max_connections", &self.max_connections)
             .field("read_chunk", &self.read_chunk)
             .field("outbound_drain_batch", &self.outbound_drain_batch)
             .field("max_outbound_cmds", &self.max_outbound_cmds)
             .field("max_stream_tx_bytes", &self.max_stream_tx_bytes)
+            .field("max_h1_pipelined_requests", &self.max_h1_pipelined_requests)
             .field("tcp_nodelay", &self.tcp_nodelay)
             .field("stop_policy", &self.stop_policy);
         #[cfg(feature = "tls")]
@@ -378,7 +378,7 @@ impl fmt::Debug for HttpServerConfig {
     }
 }
 
-/// Lock-free atomic server telemetry counters shared across TCP shards and the QUIC endpoint.
+/// Lock-free atomic server telemetry counters shared across TCP connections and the QUIC endpoint.
 pub struct HttpServerCounters {
     accepted: CachePadded<AtomicU64>,
     active_tcp_connections: CachePadded<AtomicU64>,
@@ -571,30 +571,32 @@ impl fmt::Debug for HttpServerCounters {
     }
 }
 
-/// Lock-free Phase 4 completion barrier ensuring `stopped: FrameBox` is delivered only after
-/// every listener, TCP shard, and QUIC endpoint has reaped all `AsyncIo` ops and completed its
-/// `LatticeSource`.
+/// Lightweight Phase 4 completion barrier attached as a `LatticeSource` once per server.
+///
+/// Holds registered `stopped: FrameBox` waiters until every listener, TCP connection source, and
+/// QUIC endpoint has reaped all `AsyncIo` ops and completed its `LatticeSource`, then exposes
+/// those waiters via `pull()` and `request()` (using `DownstreamSlot::fast_receiver()`). Completes
+/// cleanly once drained after the last [`HttpServerHandle`] drops.
 pub(crate) struct StopBarrier {
     pending_components: AtomicUsize,
     stop_started: AtomicBool,
     done: AtomicBool,
-    waiters_tx: Producer<FrameBox, Multi>,
-    waiters_rx: euhedral_core::generics::SourceCell<Consumer<FrameBox, Single>>,
-    notify_sink: Arc<QueueIngestSink>,
+    handle_dropped: AtomicBool,
+    downstream: DownstreamSlot,
+    waiters: ReadyQueue,
 }
 
 impl StopBarrier {
-    fn new(initial_components: usize, notify_sink: Arc<QueueIngestSink>) -> Arc<Self> {
-        let q = MpscQueue::<FrameBox>::with_pool(8, 2);
+    pub(crate) fn new(initial_components: usize) -> Arc<Self> {
         Arc::new(Self {
             // +1 sentinel released when stop is first initiated, preventing premature completion
-            // during dynamic `PerConnection` shard churn.
+            // during dynamic per-connection churn.
             pending_components: AtomicUsize::new(initial_components + 1),
             stop_started: AtomicBool::new(false),
             done: AtomicBool::new(false),
-            waiters_tx: q.producer(),
-            waiters_rx: euhedral_core::generics::SourceCell::new(q.consumer()),
-            notify_sink,
+            handle_dropped: AtomicBool::new(false),
+            downstream: DownstreamSlot::new(),
+            waiters: ReadyQueue::with_pool(8, 2),
         })
     }
 
@@ -604,14 +606,10 @@ impl StopBarrier {
     }
 
     pub(crate) fn register_waiter(&self, stopped: FrameBox) {
-        let _ = self.waiters_tx.offer(stopped);
-        fence(Ordering::SeqCst);
-        if self.done.load(Ordering::SeqCst) {
-            self.drain_waiters();
-        }
+        let _ = self.waiters.offer(stopped);
     }
 
-    /// Whether a stop has begun; shards arm their stop timeouts only after it.
+    /// Whether a stop has begun; connection sources arm their stop timeouts only after it.
     pub(crate) fn stop_started(&self) -> bool {
         self.stop_started.load(Ordering::Acquire)
     }
@@ -623,33 +621,62 @@ impl StopBarrier {
     pub(crate) fn component_done(&self) {
         let prev = self.pending_components.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
+            // Dekker handoff with `mark_handle_dropped`: whichever sees both flags true starts
+            // graceful drain-before-complete on `waiters`.
             self.done.store(true, Ordering::SeqCst);
-            self.drain_waiters();
+            if self.handle_dropped.load(Ordering::SeqCst) {
+                self.waiters.finish(&self.downstream);
+            }
         }
     }
 
-    fn drain_waiters(&self) {
-        loop {
-            let Some(mut rx) = self.waiters_rx.try_enter() else {
-                return;
-            };
-            while let Some(frame) = rx.poll() {
-                let _ = self.notify_sink.offer(frame);
-            }
-            rx.release_seq_cst();
-            if self.waiters_tx.is_empty() {
-                break;
-            }
+    /// Called once when the last [`HttpServerHandle`] drops; allows the barrier source to complete
+    /// once `done == true` and all registered `stopped` waiters have drained.
+    pub(crate) fn mark_handle_dropped(&self) {
+        self.handle_dropped.store(true, Ordering::SeqCst);
+        if self.done.load(Ordering::SeqCst) {
+            self.waiters.finish(&self.downstream);
         }
     }
 }
 
-impl Drop for StopBarrier {
-    fn drop(&mut self) {
-        // Only close the shared notification sink once the handle AND every server component have
-        // dropped their `Arc<StopBarrier>`, ensuring `on_drain`, `on_cancel`, and `stopped` frames
-        // offered during shutdown are never dropped prematurely.
-        self.notify_sink.complete_gracefully();
+impl LatticeSource for StopBarrier {
+    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+        self.downstream.attach(self.clone(), downstream);
+    }
+
+    fn pull(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        if demand == 0 || !self.done.load(Ordering::Acquire) || self.downstream.is_complete() {
+            return 0;
+        }
+        self.waiters
+            .pull(&self.downstream, consumer, stop, demand)
+            .0
+    }
+
+    fn request(&self, demand: u64) {
+        if demand == 0 || !self.done.load(Ordering::Acquire) || self.downstream.is_complete() {
+            return;
+        }
+        let Some(downstream) = self.downstream.fast_receiver() else {
+            return;
+        };
+        let _ = self
+            .waiters
+            .drain_to_receiver(&self.downstream, &downstream, demand);
+    }
+
+    fn complete(&self) {
+        self.waiters.complete(&self.downstream);
+    }
+
+    fn is_complete(&self) -> bool {
+        self.downstream.is_complete()
     }
 }
 
@@ -665,7 +692,10 @@ trait ServerControl: Send + Sync {
 
 struct ServerControlImpl<H: HttpService> {
     listener: Option<Arc<TcpListenerSource<H>>>,
-    tcp_shards: Vec<Arc<ConnGroupSource<H>>>,
+    /// Snapshot of live TCP connections published when `TcpListenerSource::finish_stop` completes,
+    /// so a later `escalate_now()` still reaches active connections after the listener detaches.
+    final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
+    escalated_flag: Arc<AtomicBool>,
     #[cfg(feature = "http3")]
     quic: Option<Arc<QuicEndpointSource<H>>>,
 }
@@ -675,9 +705,6 @@ impl<H: HttpService> ServerControl for ServerControlImpl<H> {
     fn reload_tls(&self, config: Arc<TlsServerConfig>) {
         if let Some(listener) = &self.listener {
             listener.reload_tls(Arc::clone(&config));
-        }
-        for shard in &self.tcp_shards {
-            shard.post_control(ShardControl::ReloadTls(Arc::clone(&config)));
         }
         #[cfg(feature = "http3")]
         if let Some(quic) = &self.quic {
@@ -693,14 +720,8 @@ impl<H: HttpService> ServerControl for ServerControlImpl<H> {
     }
 
     fn initiate_stop(&self, policy: StopPolicy) {
-        // TCP listener stops first and forwards `DrainOrStop` to all TCP shards once its last
-        // `accept` op has reaped, guaranteeing zero accepted sockets race Phase 4 shutdown.
         if let Some(listener) = &self.listener {
             listener.stop_with(policy);
-        } else {
-            for shard in &self.tcp_shards {
-                shard.post_control(ShardControl::DrainOrStop(policy));
-            }
         }
         #[cfg(feature = "http3")]
         if let Some(quic) = &self.quic {
@@ -709,11 +730,20 @@ impl<H: HttpService> ServerControl for ServerControlImpl<H> {
     }
 
     fn escalate_now(&self) {
+        self.escalated_flag.store(true, Ordering::SeqCst);
+        // Symmetric Dekker pair with `TcpListenerSource::finish_stop` (`final_conns.set`,
+        // `fence(SeqCst)`, `escalated_flag.load(SeqCst)`): `OnceLock::get` is Acquire, not
+        // SeqCst, so this fence is required to forbid both sides missing each other's write.
+        fence(Ordering::SeqCst);
         if let Some(listener) = &self.listener {
             listener.escalate_now();
         }
-        for shard in &self.tcp_shards {
-            shard.post_control(ShardControl::EscalateNow);
+        if let Some(conns) = self.final_conns.get() {
+            for weak_conn in conns {
+                if let Some(conn) = weak_conn.upgrade() {
+                    conn.post_control(ConnControl::EscalateNow);
+                }
+            }
         }
         #[cfg(feature = "http3")]
         if let Some(quic) = &self.quic {
@@ -737,13 +767,14 @@ impl Drop for HandleInner {
             self.control.initiate_stop(StopPolicy::immediate());
             self.barrier.component_done();
         }
+        self.barrier.mark_handle_dropped();
     }
 }
 
 /// Clonable handle to a running [`EuhedralHttpServer`].
 ///
-/// Provides bound addresses, live counters, lock-free TLS reload via `ControlInbox`, and
-/// idempotent graceful or immediate shutdown (`ES-6`, `ES-7`).
+/// Provides bound addresses, live counters, lock-free TLS reload, and idempotent graceful or
+/// immediate shutdown (`ES-6`, `ES-7`).
 #[derive(Clone)]
 pub struct HttpServerHandle {
     inner: Arc<HandleInner>,
@@ -768,27 +799,27 @@ impl HttpServerHandle {
         &self.inner.counters
     }
 
-    /// Publishes a new immutable [`TlsServerConfig`] snapshot onto every TCP shard's and QUIC
-    /// endpoint's non-refusable `ControlInbox` without locks (`ES-7`).
+    /// Publishes a new immutable [`TlsServerConfig`] snapshot onto the TCP listener and QUIC
+    /// endpoint without locks (`ES-7`).
     #[cfg(feature = "tls")]
     pub fn reload_tls(&self, config: Arc<TlsServerConfig>) {
         self.inner.control.reload_tls(config);
     }
 
-    /// Publishes a new immutable QUIC [`TlsServerConfig`] snapshot onto the HTTP/3 endpoint's
-    /// non-refusable `ControlInbox` without locks (`ES-7`).
+    /// Publishes a new immutable QUIC [`TlsServerConfig`] snapshot onto the HTTP/3 endpoint
+    /// without locks (`ES-7`).
     #[cfg(feature = "http3")]
     pub fn reload_quic_tls(&self, config: Arc<TlsServerConfig>) {
         self.inner.control.reload_quic_tls(config);
     }
 
-    /// Stops the server using `HttpServerConfig::stop_policy` and offers `stopped` once drained.
+    /// Stops the server using `HttpServerConfig::stop_policy` and delivers `stopped` once drained.
     /// Idempotent (`ES-6`).
     pub fn stop(&self, stopped: FrameBox) {
         self.stop_with(self.inner.default_stop_policy, stopped);
     }
 
-    /// Stops the server using an explicit `policy` override and offers `stopped` once drained.
+    /// Stops the server using an explicit `policy` override and delivers `stopped` once drained.
     /// Idempotent (`ES-6`); calling with `drain_limit = Some(Duration::ZERO)` escalates any
     /// already-running graceful drain immediately.
     pub fn stop_with(&self, policy: StopPolicy, stopped: FrameBox) {
@@ -801,7 +832,7 @@ impl HttpServerHandle {
         }
     }
 
-    /// Immediately stops the server (`drain_limit = Some(Duration::ZERO)`) and offers `stopped`
+    /// Immediately stops the server (`drain_limit = Some(Duration::ZERO)`) and delivers `stopped`
     /// once every `AsyncIo` operation has reaped and every source has completed.
     pub fn stop_now(&self, stopped: FrameBox) {
         self.stop_with(StopPolicy::immediate(), stopped);
@@ -815,15 +846,6 @@ impl fmt::Debug for HttpServerHandle {
             .field("udp_addr", &self.inner.udp_addr)
             .field("counters", &self.inner.counters)
             .finish()
-    }
-}
-
-struct QueueFrameSink(Arc<QueueIngestSink>);
-
-impl FrameSink for QueueFrameSink {
-    #[inline]
-    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
-        self.0.offer(frame)
     }
 }
 
@@ -844,8 +866,8 @@ impl EuhedralHttpServer {
     /// Validates `config`, binds configured TCP/UDP listeners, attaches all server
     /// `LatticeSource`s to `lattice`, and returns an [`HttpServerHandle`].
     ///
-    /// `io` must already be attached to `lattice` by the caller. Timeouts (accept back-off, drain limits, QUIC
-    /// timers) read `clock`: pass [`Clock::wall`] unless a test steps time.
+    /// `io` must already be attached to `lattice` by the caller. Timeouts (accept back-off, drain
+    /// limits, QUIC timers) read `clock`: pass [`Clock::wall`] unless a test steps time.
     pub fn serve<H: HttpService>(
         config: HttpServerConfig,
         lattice: &Arc<ControlPlaneLattice>,
@@ -887,55 +909,22 @@ impl EuhedralHttpServer {
             .validate_with_listener(has_prebound)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
-        let notify_sink = Arc::new(QueueIngestSink::new());
-        let frame_sink: Arc<dyn FrameSink> = Arc::new(QueueFrameSink(Arc::clone(&notify_sink)));
-
         let counters = Arc::new(HttpServerCounters::new());
         let shared_config = Arc::new(config);
 
         let has_tcp = has_prebound || shared_config.tcp_bind.is_some();
-        let tcp_shard_count = if has_tcp {
-            match shared_config.sharding {
-                ConnectionSharding::PerWorker => {
-                    let live = lattice.active_workers();
-                    if live > 0 {
-                        live
-                    } else {
-                        lattice.config().allowed_cpus.len().max(1)
-                    }
-                }
-                ConnectionSharding::Fixed(n) => n.get(),
-                ConnectionSharding::PerConnection => 0,
-            }
-        } else {
-            0
-        };
-
         #[cfg(feature = "http3")]
         let has_udp = shared_config.udp_bind.is_some();
         #[cfg(not(feature = "http3"))]
         let has_udp = false;
 
-        let initial_components = usize::from(has_tcp) + tcp_shard_count + usize::from(has_udp);
-        let barrier = StopBarrier::new(initial_components, Arc::clone(&notify_sink));
+        let initial_components = usize::from(has_tcp) + usize::from(has_udp);
+        let barrier = StopBarrier::new(initial_components);
+        let final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>> = Arc::new(OnceLock::new());
+        let escalated_flag = Arc::new(AtomicBool::new(false));
 
-        // 1. Construct TCP shards and prepare ALL sockets (TCP + UDP) BEFORE attaching any source to
-        //    the lattice or starting AsyncIo operations, so a bind failure leaks zero resources.
-        let mut tcp_shards = Vec::with_capacity(tcp_shard_count);
-        for shard_idx in 0..tcp_shard_count {
-            tcp_shards.push(ConnGroupSource::new(
-                shard_idx as u32,
-                false,
-                Arc::clone(&shared_config),
-                service.clone(),
-                Arc::downgrade(io),
-                clock.clone(),
-                Arc::clone(&frame_sink),
-                Arc::clone(&counters),
-                Arc::clone(&barrier),
-            ));
-        }
-
+        // 1. Prepare ALL sockets (TCP + UDP) BEFORE attaching any source to the lattice or
+        //    starting AsyncIo operations, so a bind failure leaks zero resources.
         let (listener, tcp_addr) = if let Some(std_listener) = prebound_listener {
             let (src, local_addr) = TcpListenerSource::from_listener(
                 std_listener,
@@ -944,10 +933,10 @@ impl EuhedralHttpServer {
                 Arc::downgrade(lattice),
                 Arc::downgrade(io),
                 clock.clone(),
-                Arc::clone(&frame_sink),
                 Arc::clone(&counters),
                 Arc::clone(&barrier),
-                tcp_shards.clone(),
+                Arc::clone(&final_conns),
+                Arc::clone(&escalated_flag),
             )?;
             (Some(src), Some(local_addr))
         } else if let Some(bind_addr) = shared_config.tcp_bind {
@@ -958,10 +947,10 @@ impl EuhedralHttpServer {
                 Arc::downgrade(lattice),
                 Arc::downgrade(io),
                 clock.clone(),
-                Arc::clone(&frame_sink),
                 Arc::clone(&counters),
                 Arc::clone(&barrier),
-                tcp_shards.clone(),
+                Arc::clone(&final_conns),
+                Arc::clone(&escalated_flag),
             )?;
             (Some(src), Some(local_addr))
         } else {
@@ -976,7 +965,6 @@ impl EuhedralHttpServer {
                 service,
                 io,
                 clock.clone(),
-                Arc::clone(&frame_sink),
                 Arc::clone(&counters),
                 Arc::clone(&barrier),
             )?;
@@ -991,28 +979,13 @@ impl EuhedralHttpServer {
         // 2. Attach sources to the lattice; on any error, cleanly stop/detach already-attached
         //    sources before returning `Err`.
         lattice
-            .add_upstream(notify_sink.delegate())
-            .map_err(|err| io::Error::other(format!("attach server notify sink: {err}")))?;
-
-        for (shard_idx, shard) in tcp_shards.iter().enumerate() {
-            if let Err(err) = lattice.add_upstream(shard.clone()) {
-                for s in &tcp_shards[..shard_idx] {
-                    s.post_control(ShardControl::DrainOrStop(StopPolicy::immediate()));
-                }
-                notify_sink.complete_gracefully();
-                return Err(io::Error::other(format!(
-                    "attach TCP shard {shard_idx}: {err}"
-                )));
-            }
-        }
+            .add_upstream(barrier.clone())
+            .map_err(|err| io::Error::other(format!("attach server stop barrier: {err}")))?;
 
         let mut listener_attached = false;
         if let Some(src) = &listener {
             if let Err(err) = lattice.add_upstream(src.clone()) {
-                for s in &tcp_shards {
-                    s.post_control(ShardControl::DrainOrStop(StopPolicy::immediate()));
-                }
-                notify_sink.complete_gracefully();
+                barrier.complete();
                 return Err(io::Error::other(format!("attach TCP listener: {err}")));
             }
             listener_attached = true;
@@ -1024,12 +997,8 @@ impl EuhedralHttpServer {
         {
             if listener_attached && let Some(l) = &listener {
                 l.stop_with(StopPolicy::immediate());
-            } else {
-                for s in &tcp_shards {
-                    s.post_control(ShardControl::DrainOrStop(StopPolicy::immediate()));
-                }
             }
-            notify_sink.complete_gracefully();
+            barrier.complete();
             return Err(io::Error::other(format!("attach QUIC endpoint: {err}")));
         }
         #[cfg(not(feature = "http3"))]
@@ -1047,7 +1016,8 @@ impl EuhedralHttpServer {
         let default_stop_policy = shared_config.stop_policy;
         let control = Box::new(ServerControlImpl {
             listener,
-            tcp_shards,
+            final_conns,
+            escalated_flag,
             #[cfg(feature = "http3")]
             quic,
         });

@@ -2163,6 +2163,12 @@ impl H1ServerConn {
         !self.active_request && self.parser.is_idle()
     }
 
+    /// Returns `true` when zero partial request header or body bytes are buffered in the parser.
+    #[inline]
+    pub(crate) fn parser_is_idle(&self) -> bool {
+        self.parser.is_idle()
+    }
+
     /// Feeds incoming bytes into the request parser, updating connection persistence state.
     pub fn feed(&mut self, piece: &Piece) -> Result<(usize, H1RequestEvent), H1ParseError> {
         let res = self.parser.feed(piece);
@@ -2222,6 +2228,41 @@ impl H1ServerConn {
         if head.status >= 200 {
             self.active_request = false;
             self.current_is_head = false;
+        }
+        Ok(())
+    }
+
+    /// Encodes a fixed-length response using explicit per-request `HEAD`, HTTP version, and
+    /// keep-alive metadata so pipelined responses preserve each request's framing rules.
+    pub(crate) fn encode_pipelined_response(
+        &mut self,
+        head: &ResponseHead,
+        body: PieceChain,
+        is_head_request: bool,
+        request_version: Version,
+        keep_alive: bool,
+        out: &mut PieceChain,
+    ) -> Result<(), WriteError> {
+        if !keep_alive {
+            self.mark_closing();
+        }
+        let mode = if !keep_alive {
+            ConnectionMode::Close
+        } else if request_version == Version::Http10 {
+            ConnectionMode::KeepAlive
+        } else {
+            ConnectionMode::Unspecified
+        };
+        encode_response_fixed(
+            head,
+            body,
+            is_head_request,
+            mode,
+            &mut self.head_scratch,
+            out,
+        )?;
+        if head.status >= 200 {
+            self.active_request = false;
         }
         Ok(())
     }

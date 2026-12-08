@@ -42,8 +42,7 @@ use euhedral_net::message::{KnownHeader, Method, Scheme, Version};
 use euhedral_net::piece::{Piece, PieceChain};
 use euhedral_net::proto::h1::{H1Limits, TrailerPolicy};
 use euhedral_net::server::{
-    ConnectionSharding, EuhedralHttpServer, HttpServerConfig, HttpServerConfigError,
-    HttpServerHandle, StopPolicy,
+    EuhedralHttpServer, HttpServerConfig, HttpServerConfigError, HttpServerHandle, StopPolicy,
 };
 
 #[cfg(feature = "http2")]
@@ -1338,31 +1337,25 @@ fn run_h1_four_shapes_suite<S: Read + Write>(
 // ---------------------------------------------------------------------------
 
 #[test]
-fn h1_plain_four_shapes_alt_svc_and_sharding_modes() {
-    for sharding in [
-        ConnectionSharding::PerWorker,
-        ConnectionSharding::PerConnection,
-    ] {
-        let service = TestService::new();
-        let mut cfg = tcp_config(loopback_ephemeral());
-        cfg.sharding = sharding;
-        cfg.h1.trailer_policy = TrailerPolicy::Accept {
-            max_bytes: 4096,
-            max_headers: 16,
-        };
-        cfg.alt_svc = Some(HeaderValue::from_bytes(b"h3=\":443\"; ma=86400").unwrap());
-        let rig = ServerRig::start(cfg, service.clone());
+fn h1_plain_four_shapes_and_alt_svc() {
+    let service = TestService::new();
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h1.trailer_policy = TrailerPolicy::Accept {
+        max_bytes: 4096,
+        max_headers: 16,
+    };
+    cfg.alt_svc = Some(HeaderValue::from_bytes(b"h3=\":443\"; ma=86400").unwrap());
+    let rig = ServerRig::start(cfg, service.clone());
 
-        let tcp = TcpStream::connect(rig.tcp_addr()).expect("connect h1 tcp");
-        tcp.set_nodelay(true).unwrap();
-        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
-        tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let tcp = TcpStream::connect(rig.tcp_addr()).expect("connect h1 tcp");
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
 
-        run_h1_four_shapes_suite(tcp, &service, Some("h3=\":443\"; ma=86400"));
-        assert!(rig.handle.counters().accepted() >= 1);
-        assert!(rig.handle.counters().requests() >= 5);
-        rig.stop_now_and_verify();
-    }
+    run_h1_four_shapes_suite(tcp, &service, Some("h3=\":443\"; ma=86400"));
+    assert!(rig.handle.counters().accepted() >= 1);
+    assert!(rig.handle.counters().requests() >= 5);
+    rig.stop_now_and_verify();
 }
 
 #[test]
@@ -2816,7 +2809,6 @@ fn tcp_max_connections_burst_never_exceeds_cap() {
     let service = TestService::new();
     let mut cfg = tcp_config(loopback_ephemeral());
     cfg.max_connections = 2;
-    cfg.sharding = ConnectionSharding::PerWorker;
     let rig = ServerRig::start(cfg, service);
 
     // Hold 2 active connections at the cap.
@@ -3925,14 +3917,12 @@ fn h1_peer_eof_notifies_detached_preserves_half_closed_stream_and_fires_on_pipel
 
     let lattice = start_lattice();
     let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
-    let handle = EuhedralHttpServer::serve(
-        tcp_config(loopback_ephemeral()),
-        &lattice,
-        &io,
-        Clock::wall(),
-        service,
-    )
-    .expect("serve PeerEofTestService");
+    let mut cfg = tcp_config(loopback_ephemeral());
+    // Cap pipelining to 1 so sub-test (c) deterministically holds `/pipe` in `rx_leftover` until
+    // `/detached` finishes after the client's FIN.
+    cfg.max_h1_pipelined_requests = 1;
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+        .expect("serve PeerEofTestService");
     let addr = handle.tcp_addr().unwrap();
 
     // (a) DetachedResponder: client shutdown(Write) after request_ended fires on_peer_eof and
@@ -4433,6 +4423,116 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     handle.stop_now(stopped_frame);
     recv_patience(&stopped_rx, "backpressure server stop");
+    assert_eq!(io.pending(), 0);
+    drop(handle);
+    io.complete_gracefully();
+    lattice.close();
+}
+
+#[test]
+fn h1_pipelined_unary_requests_execute_out_of_order_and_reply_in_order() {
+    #[derive(Clone)]
+    struct PipelineGateService {
+        req1_tx: mpsc::Sender<DetachedResponder>,
+        req2_done_tx: mpsc::Sender<()>,
+    }
+
+    impl HttpService for PipelineGateService {
+        fn classify(&self, _head: &RequestHead) -> RouteDecision {
+            RouteDecision::Handle {
+                method: CommunicationMethod::SingleResponse,
+                ordered: true,
+                max_body_bytes: None,
+            }
+        }
+
+        fn execute_frame(
+            &self,
+            _header: &mut FrameHeader,
+            _method: CommunicationMethod,
+            inbound: &mut ServerInbound,
+            responder: &mut ServerResponder,
+        ) -> Result<(), FrameError> {
+            let ServerInbound::Request { head, .. } = inbound else {
+                return Ok(());
+            };
+            match head.target.as_slice() {
+                b"/p1" => {
+                    let detached = responder.take().expect("detach /p1");
+                    let _ = self.req1_tx.send(detached);
+                }
+                b"/p2" => {
+                    responder
+                        .respond(
+                            ResponseHead::new(200),
+                            PieceChain::single(Piece::from_static(b"resp2")),
+                        )
+                        .expect("respond /p2 immediately");
+                    let _ = self.req2_done_tx.send(());
+                }
+                _ => {
+                    let _ = responder.respond(ResponseHead::new(404), PieceChain::empty());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let (req1_tx, req1_rx) = mpsc::channel();
+    let (req2_done_tx, req2_done_rx) = mpsc::channel();
+    let service = PipelineGateService {
+        req1_tx,
+        req2_done_tx,
+    };
+    let lattice = start_lattice();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.max_h1_pipelined_requests = 4;
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+        .expect("serve pipelined server");
+
+    let mut tcp =
+        TcpStream::connect(handle.tcp_addr().expect("tcp_addr")).expect("connect pipelined tcp");
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+
+    // Send both requests back-to-back in one pipelined write.
+    write_all_eintr(
+        &mut tcp,
+        b"GET /p1 HTTP/1.1\r\nHost: localhost\r\n\r\n\
+          GET /p2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .expect("write pipelined requests");
+
+    // Deterministic out-of-order gate: /p2 executes and responds BEFORE /p1 replies!
+    let mut req1 = recv_patience(&req1_rx, "/p1 detached responder");
+    recv_patience(&req2_done_rx, "/p2 responded ahead of /p1");
+
+    // Now release /p1: Sequencer must deliver [resp1, resp2] strictly in arrival order.
+    req1.respond(
+        ResponseHead::new(200),
+        PieceChain::single(Piece::from_static(b"resp1")),
+    )
+    .expect("respond /p1 after /p2");
+
+    let mut buf = Vec::new();
+    let h1 = h1_read_head(&mut tcp, &mut buf);
+    assert_eq!(h1.status, 200);
+    let cl1: usize = h1.header("content-length").unwrap().parse().unwrap();
+    let b1 = h1_read_exact_body(&mut tcp, &mut buf, cl1);
+    assert_eq!(b1, b"resp1", "first response on wire must be resp1");
+
+    let h2 = h1_read_head(&mut tcp, &mut buf);
+    assert_eq!(h2.status, 200);
+    assert_eq!(h2.header("connection"), Some("close"));
+    let cl2: usize = h2.header("content-length").unwrap().parse().unwrap();
+    let b2 = h1_read_exact_body(&mut tcp, &mut buf, cl2);
+    assert_eq!(b2, b"resp2", "second response on wire must be resp2");
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop_now(stopped_frame);
+    recv_patience(&stopped_rx, "pipelined server stop via StopBarrier");
     assert_eq!(io.pending(), 0);
     drop(handle);
     io.complete_gracefully();

@@ -22,7 +22,7 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 | [`proto::h1`, `proto::h2`, `proto::h3`](src/proto/mod.rs) | Pure sans-IO HTTP/1.1 (bidirectional chunked, trailers, read-to-close), HTTP/2 + HPACK (RFC 9113/7541), and HTTP/3 + QPACK + `H3EndpointCore` (RFC 9114/9204 over `quinn-proto`). |
 | [`TlsServerConfig`, `TlsClientConfig`, `TlsOffloadMode`, `TlsDriver`](src/tls.rs) | Explicit-trust TLS 1.2/1.3, ALPN negotiation, and Linux kTLS (`SOL_TLS`) (`feature = "tls"`, enabled by default). |
 | [`DnsResolver`, `AsyncDnsResolver`, `DnsResolverConfig`](src/dns.rs) | Cancellable non-blocking DNS resolver over UDP and TCP. |
-| [`EuhedralHttpServer`, `HttpServerConfig`, `HttpServerHandle`, `StopPolicy`, `ConnectionSharding`](src/server/mod.rs) | Multi-protocol HTTP/1.1, HTTP/2 (`h2`/`h2c`), and HTTP/3 lattice server with a four-phase graceful stop (Linux, Android, Windows). |
+| [`EuhedralHttpServer`, `HttpServerConfig`, `HttpServerHandle`, `StopPolicy`](src/server/mod.rs) | Multi-protocol HTTP/1.1, HTTP/2 (`h2`/`h2c`), and HTTP/3 lattice server with a four-phase graceful stop (Linux, Android, Windows). |
 | [`EuhedralHttpClient`, `ClientConfig`, `CallOptions`, `ClientResponseHandler`, `ClientResponseSource`](src/client/mod.rs) | Streaming HTTP/1.1, HTTP/2, and HTTP/3 client with `ConnectionPool`/`CleanH1Conn`, `RedirectSanitizer`, caller `RetryPolicy`, and range validation. |
 
 ## Features
@@ -165,7 +165,7 @@ match outcome {
 ## The server (`EuhedralHttpServer`)
 
 `EuhedralHttpServer::serve` binds configured TCP (HTTP/1.1 + HTTP/2, plain or TLS/kTLS) and UDP
-(HTTP/3 over QUIC) endpoints, spreads connections over workers with `ConnectionSharding::PerWorker`, formats server-generated 4xx/5xx errors via a
+(HTTP/3 over QUIC) endpoints, formats server-generated 4xx/5xx errors via a
 caller-supplied `ErrorReplyFormatter`, and shuts down via a four-phase `StopPolicy` cascade.
 `EuhedralHttpServer::serve_with_listener` adopts a caller-owned pre-bound `std::net::TcpListener`
 (for socket activation, custom socket options, or pre-reserved ports); `config.tcp_bind` must be

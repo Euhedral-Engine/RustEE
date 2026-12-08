@@ -1,22 +1,22 @@
 //! Non-blocking TCP listener `LatticeSource` for [`EuhedralHttpServer`](super::EuhedralHttpServer).
 //!
 //! Accepts connections via `AsyncIo::accept_frame_with`, applies `TCP_NODELAY`, enforces
-//! `max_connections`, and distributes sockets round-robin to pre-attached `ConnGroupSource<H>`
-//! shards (zero `add_upstream` locks under `PerWorker` / `Fixed`) or spawns isolated
-//! single-connection sources under `PerConnection`.
+//! `max_connections`, and spawns + attaches one per-connection [`TcpConnSource`] directly to
+//! `ControlPlaneLattice`.
 
 use std::io;
+use std::mem::take;
 use std::net::{SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Arc, OnceLock, Weak};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{FrameSink, LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
 use euhedral_graph::clock::Clock;
 use euhedral_io::{AsyncIo, Cancelled, IoFrame, OpId, OpOptions, OwnedSock, RawSock};
 
@@ -25,8 +25,9 @@ use crate::station::{Drive, Station};
 #[cfg(feature = "tls")]
 use crate::tls::TlsServerConfig;
 
-use super::conn::{ConnGroupSource, ShardControl};
-use super::{ConnectionSharding, HttpServerConfig, HttpServerCounters, StopBarrier, StopPolicy};
+use super::conn::{ConnControl, TcpConnSource};
+use super::tls_io::raw_sock;
+use super::{HttpServerConfig, HttpServerCounters, StopBarrier, StopPolicy};
 
 #[cfg(unix)]
 #[inline]
@@ -38,18 +39,6 @@ fn raw_listener(listener: &TcpListener) -> RawSock {
 #[inline]
 fn raw_listener(listener: &TcpListener) -> RawSock {
     listener.as_raw_socket()
-}
-
-#[cfg(unix)]
-#[inline]
-fn raw_sock(sock: &OwnedSock) -> RawSock {
-    sock.as_raw_fd()
-}
-
-#[cfg(windows)]
-#[inline]
-fn raw_sock(sock: &OwnedSock) -> RawSock {
-    sock.as_raw_socket()
 }
 
 struct AcceptIoFrame<H: HttpService> {
@@ -131,13 +120,10 @@ struct ListenerState<H: HttpService> {
     lattice: Weak<ControlPlaneLattice>,
     io: Weak<AsyncIo>,
     clock: Clock,
-    notify_sink: Arc<dyn FrameSink>,
     counters: Arc<HttpServerCounters>,
     barrier: Arc<StopBarrier>,
-    shards: Vec<Arc<ConnGroupSource<H>>>,
-    per_conn_shards: Vec<Weak<ConnGroupSource<H>>>,
-    next_shard: usize,
-    next_per_conn_id: u32,
+    conns: Vec<Weak<TcpConnSource<H>>>,
+    next_conn_id: u32,
     accept_op: Option<OpId>,
     /// The generation of the armed back-off.
     backoff: Option<u64>,
@@ -148,6 +134,8 @@ struct ListenerState<H: HttpService> {
 
 pub(crate) struct TcpListenerSource<H: HttpService> {
     frame_seed: AtomicU64,
+    final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
+    escalated_flag: Arc<AtomicBool>,
     state: SourceCell<ListenerState<H>>,
     station: Station<Self>,
 }
@@ -161,10 +149,10 @@ impl<H: HttpService> TcpListenerSource<H> {
         lattice: Weak<ControlPlaneLattice>,
         io: Weak<AsyncIo>,
         clock: Clock,
-        notify_sink: Arc<dyn FrameSink>,
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
-        shards: Vec<Arc<ConnGroupSource<H>>>,
+        final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
+        escalated_flag: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
         let listener = TcpListener::bind(bind_addr)?;
         Self::from_listener(
@@ -174,10 +162,10 @@ impl<H: HttpService> TcpListenerSource<H> {
             lattice,
             io,
             clock,
-            notify_sink,
             counters,
             barrier,
-            shards,
+            final_conns,
+            escalated_flag,
         )
     }
 
@@ -189,10 +177,10 @@ impl<H: HttpService> TcpListenerSource<H> {
         lattice: Weak<ControlPlaneLattice>,
         io: Weak<AsyncIo>,
         clock: Clock,
-        notify_sink: Arc<dyn FrameSink>,
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
-        shards: Vec<Arc<ConnGroupSource<H>>>,
+        final_conns: Arc<OnceLock<Vec<Weak<TcpConnSource<H>>>>>,
+        escalated_flag: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, SocketAddr)> {
         let local_addr = listener.local_addr()?;
         #[cfg(feature = "tls")]
@@ -200,6 +188,8 @@ impl<H: HttpService> TcpListenerSource<H> {
 
         let source = Arc::new_cyclic(|me: &Weak<Self>| Self {
             frame_seed: AtomicU64::new(1),
+            final_conns,
+            escalated_flag,
             state: SourceCell::new(ListenerState {
                 listener: Some(listener),
                 config,
@@ -209,13 +199,10 @@ impl<H: HttpService> TcpListenerSource<H> {
                 lattice,
                 io,
                 clock: clock.clone(),
-                notify_sink,
                 counters,
                 barrier,
-                shards,
-                per_conn_shards: Vec::new(),
-                next_shard: 0,
-                next_per_conn_id: 1,
+                conns: Vec::new(),
+                next_conn_id: 1,
                 accept_op: None,
                 backoff: None,
                 stop_policy: None,
@@ -325,63 +312,42 @@ impl<H: HttpService> TcpListenerSource<H> {
     }
 
     fn dispatch_socket(&self, state: &mut ListenerState<H>, sock: OwnedSock) {
-        match state.config.sharding {
-            ConnectionSharding::PerWorker | ConnectionSharding::Fixed(_) => {
-                if state.shards.is_empty() {
-                    if let Some(io) = state.io.upgrade() {
-                        io.forget_socket(raw_sock(&sock));
-                    }
-                    state.counters.release_tcp_connection();
-                    return;
-                }
-                let idx = state.next_shard % state.shards.len();
-                state.next_shard = state.next_shard.wrapping_add(1);
-                state.shards[idx].post_control(ShardControl::AcceptSocket(sock));
+        // Prune dead weak handles first so memory scales only with live connections.
+        state.conns.retain(|w| w.strong_count() > 0);
+        let (Some(lattice), Some(service)) = (state.lattice.upgrade(), state.service.clone())
+        else {
+            if let Some(io) = state.io.upgrade() {
+                io.forget_socket(raw_sock(&sock));
             }
-            ConnectionSharding::PerConnection => {
-                // Prune dead weak handles first.
-                state.per_conn_shards.retain(|w| w.strong_count() > 0);
-                let (Some(lattice), Some(service)) =
-                    (state.lattice.upgrade(), state.service.clone())
-                else {
-                    if let Some(io) = state.io.upgrade() {
-                        io.forget_socket(raw_sock(&sock));
-                    }
-                    state.counters.release_tcp_connection();
-                    return;
-                };
+            state.counters.release_tcp_connection();
+            return;
+        };
 
-                let shard_id = state.next_per_conn_id;
-                state.next_per_conn_id = state.next_per_conn_id.wrapping_add(1);
-                state.barrier.add_component();
+        let conn_id = state.next_conn_id;
+        state.next_conn_id = conn_id.wrapping_add(1);
+        state.barrier.add_component();
 
-                let shard = ConnGroupSource::new(
-                    shard_id,
-                    true,
-                    Arc::clone(&state.config),
-                    service,
-                    state.io.clone(),
-                    state.clock.clone(),
-                    Arc::clone(&state.notify_sink),
-                    Arc::clone(&state.counters),
-                    Arc::clone(&state.barrier),
-                );
-                #[cfg(feature = "tls")]
-                if let Some(tls_cfg) = &state.current_tls {
-                    shard.post_control(ShardControl::ReloadTls(Arc::clone(tls_cfg)));
-                }
-                if lattice.add_upstream(shard.clone()).is_err() {
-                    if let Some(io) = state.io.upgrade() {
-                        io.forget_socket(raw_sock(&sock));
-                    }
-                    state.counters.release_tcp_connection();
-                    state.barrier.component_done();
-                    return;
-                }
-                shard.post_control(ShardControl::AcceptSocket(sock));
-                state.per_conn_shards.push(Arc::downgrade(&shard));
+        let conn = TcpConnSource::new(
+            conn_id,
+            Arc::clone(&state.config),
+            #[cfg(feature = "tls")]
+            state.current_tls.clone(),
+            service,
+            state.io.clone(),
+            state.clock.clone(),
+            Arc::clone(&state.counters),
+            Arc::clone(&state.barrier),
+        );
+        if lattice.add_upstream(conn.clone()).is_err() {
+            if let Some(io) = state.io.upgrade() {
+                io.forget_socket(raw_sock(&sock));
             }
+            state.counters.release_tcp_connection();
+            state.barrier.component_done();
+            return;
         }
+        conn.post_control(ConnControl::AcceptSocket(sock));
+        state.conns.push(Arc::downgrade(&conn));
     }
 
     fn finish_stop(&self, state: &mut ListenerState<H>) {
@@ -398,22 +364,27 @@ impl<H: HttpService> TcpListenerSource<H> {
         }
 
         let policy = state.stop_policy.unwrap_or_else(StopPolicy::immediate);
-        for shard in &state.shards {
-            shard.post_control(ShardControl::DrainOrStop(policy));
-            if state.escalated {
-                shard.post_control(ShardControl::EscalateNow);
+        state.conns.retain(|w| w.strong_count() > 0);
+        let conns = take(&mut state.conns);
+        for weak_conn in &conns {
+            if let Some(conn) = weak_conn.upgrade() {
+                conn.post_control(ConnControl::DrainOrStop(policy));
             }
         }
-        for weak_shard in state.per_conn_shards.drain(..) {
-            if let Some(shard) = weak_shard.upgrade() {
-                shard.post_control(ShardControl::DrainOrStop(policy));
-                if state.escalated {
-                    shard.post_control(ShardControl::EscalateNow);
+        let _ = self.final_conns.set(conns);
+        // Symmetric Dekker pair with `ServerControlImpl::escalate_now` (`escalated_flag.store`,
+        // `fence(SeqCst)`, `final_conns.get()`).
+        fence(Ordering::SeqCst);
+        if (state.escalated || self.escalated_flag.load(Ordering::SeqCst))
+            && let Some(frozen) = self.final_conns.get()
+        {
+            for weak_conn in frozen {
+                if let Some(conn) = weak_conn.upgrade() {
+                    conn.post_control(ConnControl::EscalateNow);
                 }
             }
         }
 
-        state.shards.clear();
         state.service = None;
         state.io = Weak::new();
         state.lattice = Weak::new();
@@ -443,10 +414,10 @@ impl<H: HttpService> Drive for TcpListenerSource<H> {
             #[cfg(feature = "tls")]
             ListenerEvent::ReloadTls(tls_cfg) => {
                 state.current_tls = Some(Arc::clone(&tls_cfg));
-                state.per_conn_shards.retain(|w| w.strong_count() > 0);
-                for weak_shard in &state.per_conn_shards {
-                    if let Some(shard) = weak_shard.upgrade() {
-                        shard.post_control(ShardControl::ReloadTls(Arc::clone(&tls_cfg)));
+                state.conns.retain(|w| w.strong_count() > 0);
+                for weak_conn in &state.conns {
+                    if let Some(conn) = weak_conn.upgrade() {
+                        conn.post_control(ConnControl::ReloadTls(Arc::clone(&tls_cfg)));
                     }
                 }
             }
@@ -465,9 +436,10 @@ impl<H: HttpService> Drive for TcpListenerSource<H> {
             }
             ListenerEvent::EscalateNow => {
                 state.escalated = true;
-                for weak_shard in &state.per_conn_shards {
-                    if let Some(shard) = weak_shard.upgrade() {
-                        shard.post_control(ShardControl::EscalateNow);
+                state.conns.retain(|w| w.strong_count() > 0);
+                for weak_conn in &state.conns {
+                    if let Some(conn) = weak_conn.upgrade() {
+                        conn.post_control(ConnControl::EscalateNow);
                     }
                 }
             }
