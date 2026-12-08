@@ -9,7 +9,7 @@ There are three calls. Each is thread safe and idempotent.
 ```mermaid
 sequenceDiagram
   participant U as Caller
-  participant G as StageGraph and<br/>GraphWorkPool
+  participant G as StageGraph and<br/>TrackedWorkPool
   participant S as WorkPool and<br/>WorkSources
   participant W as Lattice worker
 
@@ -25,7 +25,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   participant U as Caller
-  participant G as StageGraph and<br/>GraphWorkPool
+  participant G as StageGraph and<br/>TrackedWorkPool
   participant S as WorkPool and<br/>WorkSources
   participant W as Lattice worker
 
@@ -42,7 +42,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   participant U as Caller
-  participant G as StageGraph and<br/>GraphWorkPool
+  participant G as StageGraph and<br/>TrackedWorkPool
   participant S as WorkPool and<br/>WorkSources
   participant DL as Dead-letter queue
 

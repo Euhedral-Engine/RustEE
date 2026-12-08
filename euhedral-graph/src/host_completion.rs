@@ -6,6 +6,7 @@
 )]
 
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -52,7 +53,12 @@ impl HostCell {
         for node in self.parked.seal(sealed) {
             // SAFETY: the seal gave this thread the list, and each node is read before it is yielded.
             let parked = unsafe { Box::from_raw(node.as_ptr()) };
-            (parked.resume)(self.clone());
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(move || {
+                (parked.resume)(self.clone());
+            })) {
+                log::error!("HostCompletion::park callback panicked during settlement");
+                let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
+            }
         }
     }
 
@@ -82,6 +88,29 @@ impl HostCompletion {
             parked: TakeAllStack::new(),
         });
         (Self(cell.clone()), HostFire(Some(cell)))
+    }
+
+    /// Parks `resume` until the paired [`HostFire`] fires or drops; runs `resume(failed)` at once
+    /// on the calling thread if already settled (`failed` is `false` when fired and `true` when
+    /// dropped unfired). Thread safe.
+    ///
+    /// When parked before settlement, `resume` runs on the thread that fires or drops the
+    /// [`HostFire`], so keep it short and non-blocking. If a parked callback panics during
+    /// settlement, the panic is caught and logged so remaining parked callbacks still run and
+    /// dropping [`HostFire`] during unwind never aborts; if already settled, `resume` runs inline
+    /// on the calling thread.
+    pub fn park(&self, resume: impl FnOnce(bool) + Send + 'static) {
+        self.0.park(Box::new(move |cell| resume(cell.failed())));
+    }
+
+    /// Whether the paired [`HostFire`] has fired or been dropped. Thread safe; never blocks.
+    pub fn is_done(&self) -> bool {
+        self.0.done()
+    }
+
+    /// Whether the paired [`HostFire`] was dropped without firing. Thread safe; never blocks.
+    pub fn is_failed(&self) -> bool {
+        self.0.failed()
     }
 }
 

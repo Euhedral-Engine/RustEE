@@ -8,10 +8,11 @@ use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeSource, SourceCell};
 use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycler};
+use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::pool::PoolCapacityError;
 use euhedral_data_structures::queues::queue_utils::{MAX_SIZE, unsigned_multiply_high};
 
-use super::source::{Readiness, WorkSource};
+use super::source::{Readiness, WorkSource, WorkSourceSpec};
 use super::waiting::Deferrable;
 use crate::clock::Clock;
 
@@ -20,7 +21,7 @@ pub(crate) const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
 
-/// Why a [`WorkPool`] was not built.
+/// Why a [`WorkPool`] or [`WorkSource`] was not built.
 #[derive(Debug)]
 pub enum WorkPoolError {
     /// The pool needs at least one partition.
@@ -60,8 +61,9 @@ pub struct WorkPoolSpec<D, F> {
     clock: Clock,
     frame_capacity: usize,
     chunk_size: usize,
-    readiness: Option<Arc<Readiness<F>>>,
+    readiness: Option<Arc<Readiness>>,
     ordered: bool,
+    dead_letters: Option<DeadLetterHandle>,
     make_factory: Arc<MakeFactory<D, F>>,
 }
 
@@ -82,6 +84,7 @@ impl<D, F> WorkPoolSpec<D, F> {
             chunk_size: DEFAULT_CHUNK,
             readiness: None,
             ordered: false,
+            dead_letters: None,
             make_factory: Arc::new(make_factory),
         }
     }
@@ -101,10 +104,10 @@ impl<D, F> WorkPoolSpec<D, F> {
         self
     }
 
-    /// A check each partition calls once per request; see [`Readiness`].
+    /// A check each partition calls once per request while demand remains; see [`Readiness`].
     pub fn with_readiness(
         mut self,
-        readiness: impl Fn(usize, &mut dyn FnMut(TypedFrame<F>)) + Send + Sync + 'static,
+        readiness: impl Fn(usize, u64, &mut dyn FnMut(FrameBox)) + Send + Sync + 'static,
     ) -> Self {
         self.readiness = Some(Arc::new(readiness));
         self
@@ -116,6 +119,13 @@ impl<D, F> WorkPoolSpec<D, F> {
     /// promised only after submission: a frame offered again goes to the back.
     pub fn with_ordered(mut self) -> Self {
         self.ordered = true;
+        self
+    }
+
+    /// Receives alive frames still held in any partition when the pool completes or its sources
+    /// drop, with [`DeadLetterReason::SourceDropped`](euhedral_core::ingest::DeadLetterReason::SourceDropped).
+    pub fn with_dead_letters(mut self, handle: DeadLetterHandle) -> Self {
+        self.dead_letters = Some(handle);
         self
     }
 }
@@ -180,8 +190,9 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 ///
 /// [`offer`](Self::offer) gives a frame to the partition the caller names, from any thread. A frame that is ready
 /// runs on a lattice worker; one that waits is held until its wait is over; a killed frame is sent to a worker so its
-/// cleanup runs. [`complete`](Self::complete) refuses all further work and drops the frames still held, and nothing of
-/// them runs. Thread safe.
+/// cleanup runs. [`complete`](Self::complete) refuses all further work and releases the frames still held without
+/// running or finalizing them (sending alive frames to any [`DeadLetterHandle`] set via
+/// [`WorkPoolSpec::with_dead_letters`], or dropping them plainly). Thread safe.
 pub struct WorkPool<D, F> {
     sources: Box<[Arc<WorkSource<F>>]>,
     frames: FramePool<D, F>,
@@ -215,16 +226,18 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
             .map_err(WorkPoolError::FrameCapacity)?;
         let sources = (0..spec.partitions)
             .map(|partition| {
-                Arc::new(WorkSource::new(
+                let source_spec = WorkSourceSpec {
                     partition,
+                    timelines: spec.timelines,
+                    clock: spec.clock.clone(),
                     chunk_size,
-                    spec.timelines,
-                    spec.clock.clone(),
-                    spec.readiness.clone(),
-                    spec.ordered,
-                ))
+                    readiness: spec.readiness.clone(),
+                    ordered: spec.ordered,
+                    dead_letters: spec.dead_letters.clone(),
+                };
+                WorkSource::new(source_spec).map(Arc::new)
             })
-            .collect();
+            .collect::<Result<Box<[_]>, _>>()?;
         Ok(Self { sources, frames })
     }
 
@@ -247,21 +260,28 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         }
     }
 
+    /// The partition index `hash` maps to.
+    pub(crate) fn partition_for_hash(&self, hash: u64) -> usize {
+        unsigned_multiply_high(hash, self.sources.len() as u64) as usize
+    }
+
     /// Queues `frame` on the partition its routing hash picks: the high half of the hash times N. Hands it back
     /// as [`offer`](Self::offer) does.
     pub fn offer_by_hash(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
-        let hash = frame.header().routing_hash();
-        let partition = unsigned_multiply_high(hash, self.sources.len() as u64) as usize;
+        let partition = self.partition_for_hash(frame.header().routing_hash());
         self.offer(partition, frame)
     }
 
-    /// Refuses all further offers, completes every source and drops the frames still held, plainly: nothing of them
-    /// runs and nothing is finalized. Idempotent. A frame offered while this runs may be left in its queue until
-    /// `complete` is called again; a caller racing its own `complete` manages that. Thread safe. Its owner calls this
-    /// to release the sources' held work; closing the lattice does not.
+    /// Refuses all further offers, completes every source, and releases the frames still held without running or
+    /// finalizing them: each receives [`Deferrable::stranded`], alive frames go to any [`DeadLetterHandle`] set via
+    /// [`WorkPoolSpec::with_dead_letters`] with
+    /// [`DeadLetterReason::SourceDropped`](euhedral_core::ingest::DeadLetterReason::SourceDropped), and dead frames
+    /// (or all frames without a handle) are dropped plainly. Idempotent. A frame offered while this runs may be left
+    /// in its queue until `complete` is called again; a caller racing its own `complete` manages that. Thread safe.
+    /// Its owner calls this to release the sources' held work; closing the lattice does not.
     pub fn complete(&self) {
         for source in &self.sources {
-            source.close();
+            source.close_downstream();
         }
         for source in &self.sources {
             source.drop_held();
@@ -293,7 +313,7 @@ impl<D: 'static, F: Deferrable> FrameSink for WorkPool<D, F> {
 impl<D, F> Drop for WorkPool<D, F> {
     fn drop(&mut self) {
         for source in &self.sources {
-            source.close();
+            source.close_downstream();
         }
     }
 }

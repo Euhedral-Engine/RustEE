@@ -84,14 +84,13 @@ impl<F: Deferrable> Deferred<F> {
         }
     }
 
-    /// Lets go of every frame held: each is told it is stranded and dropped, and none runs.
-    pub(super) fn strand(&mut self) {
-        let frames = self.timelines.iter_mut().flat_map(BinaryHeap::drain);
-        for ByKey { mut frame, .. } in frames {
-            frame.stranded();
+    /// Lets go of every frame held, passing each to `on_frame`; none runs.
+    pub(super) fn drain_all(&mut self, mut on_frame: impl FnMut(TypedFrame<F>)) {
+        for ByKey { frame, .. } in self.timelines.iter_mut().flat_map(BinaryHeap::drain) {
+            on_frame(frame);
         }
-        for ByKey { mut frame, .. } in self.deadlines.drain() {
-            frame.stranded();
+        for ByKey { frame, .. } in self.deadlines.drain() {
+            on_frame(frame);
         }
     }
 
@@ -101,18 +100,19 @@ impl<F: Deferrable> Deferred<F> {
         &mut self,
         now: Instant,
         limit: u64,
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        out: &mut dyn FnMut(TypedFrame<F>),
+        mut stop: impl FnMut(&FrameBox) -> bool,
+        mut out: impl FnMut(FrameBox),
     ) -> (u64, bool) {
         let mut total = 0;
         for heap in &mut self.timelines {
-            let (released, stopped) = release_from(heap, now, limit - total, stop, out);
+            let (released, stopped) = release_from(heap, now, limit - total, &mut stop, &mut out);
             total += released;
             if stopped {
                 return (total, true);
             }
         }
-        let (released, stopped) = release_from(&mut self.deadlines, now, limit - total, stop, out);
+        let (released, stopped) =
+            release_from(&mut self.deadlines, now, limit - total, &mut stop, &mut out);
         (total + released, stopped)
     }
 }
@@ -121,8 +121,8 @@ fn release_from<K: Ord, F: Deferrable>(
     heap: &mut BinaryHeap<ByKey<K, F>>,
     now: Instant,
     limit: u64,
-    stop: &mut dyn FnMut(&FrameBox) -> bool,
-    out: &mut dyn FnMut(TypedFrame<F>),
+    stop: &mut impl FnMut(&FrameBox) -> bool,
+    out: &mut impl FnMut(FrameBox),
 ) -> (u64, bool) {
     let mut total = 0;
     while total < limit {
@@ -137,7 +137,7 @@ fn release_from<K: Ord, F: Deferrable>(
             return (total, true);
         }
         let ByKey { frame, .. } = heap.pop().expect("the top was just seen");
-        out(frame);
+        out(frame.into_box());
         total += 1;
     }
     (total, false)

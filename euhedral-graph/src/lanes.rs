@@ -113,13 +113,15 @@ impl FailureDomain {
         Arc::default()
     }
 
-    /// Marks the failure domain dead. Idempotent.
-    pub(crate) fn declare_dead(&self) {
+    /// Permanently marks this failure domain dead; every [`LanePool`] sharing it observes the
+    /// declaration. Cannot be undone. Idempotent, thread safe, never blocks.
+    pub fn declare_dead(&self) {
         self.dead.store(true, Ordering::Release);
     }
 
-    /// Whether [`declare_dead`](Self::declare_dead) was called.
-    pub(crate) fn is_dead(&self) -> bool {
+    /// Whether [`declare_dead`](Self::declare_dead) was called on this failure domain (directly or
+    /// through a [`LanePool`] over it). Thread safe; never blocks.
+    pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
 }

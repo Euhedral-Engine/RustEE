@@ -312,7 +312,7 @@ let spec = WorkPoolSpec::new(1, 1, Clock::wall(), |_recycler| {
     )
 })
 .with_ordered()
-.with_readiness(|_partition, _release| {});
+.with_readiness(|_partition, _limit, _release| {});
 let work = WorkPool::unattached(spec).unwrap();
 // Attach a receiver to each of `work.sources()` (`LatticeSource::add_downstream`); the lattice's workers then run the frame.
 let busy = Arc::new(Mutex::new(Vec::new()));
