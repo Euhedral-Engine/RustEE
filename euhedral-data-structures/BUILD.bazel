@@ -164,6 +164,37 @@ rust_test(
 )
 
 rust_test(
+    name = "free_index_stack_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "free_index_stack",
+    crate_root = "tests/free_index_stack.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_data_structures",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/free_index_stack.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "mpsc_queue_test",
     compile_data = glob(
         [
@@ -683,6 +714,68 @@ rust_test(
     srcs = glob(
         [
             "tests/queued_batch.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "size_class_pool_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "size_class_pool",
+    crate_root = "tests/size_class_pool.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_data_structures",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/size_class_pool.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "size_class_pool_alloc_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "size_class_pool_alloc",
+    crate_root = "tests/size_class_pool_alloc.rs",
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_data_structures",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/size_class_pool_alloc.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
