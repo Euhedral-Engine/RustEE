@@ -266,6 +266,8 @@ const OWNER_POLICY_SHIFT: u8 = 2;
 const OWNER_POLICY_MASK: u8 = 0b0000_1100;
 const POLICY_MARKED_BIT: u8 = 0b0001_0000;
 const ORIGIN_MARKED_BIT: u8 = 0b0010_0000;
+/// Set while the kill switch was lent by a pool rather than carried by the frame itself.
+const KILL_SWITCH_LENT_BIT: u8 = 0b0100_0000;
 const PLACEMENT_MASK: u8 = OWNER_POLICY_MASK | POLICY_MARKED_BIT | ORIGIN_MARKED_BIT;
 
 #[inline]
@@ -353,7 +355,7 @@ pub struct FrameHeader {
     owner_cpu: u16,
     origin_socket: u8,
     /// Bits `0..2`: `routing_policy`, `2..4`: `owner_policy`, bit `4`: `policy_marked`,
-    /// bit `5`: `origin_marked`.
+    /// bit `5`: `origin_marked`, bit `6`: the kill switch was lent.
     flags: u8,
 }
 
@@ -471,7 +473,8 @@ impl FrameHeader {
         self.origin_core = compact.core;
         self.origin_socket = compact.socket;
         self.owner_cpu = mark.owner_cpu;
-        self.flags = policy.level()
+        self.flags = (self.flags & KILL_SWITCH_LENT_BIT)
+            | policy.level()
             | (mark.owner_policy.level() << OWNER_POLICY_SHIFT)
             | if mark.policy_marked {
                 POLICY_MARKED_BIT
@@ -512,6 +515,27 @@ impl FrameHeader {
         self.kill_switch.as_ref()
     }
 
+    /// Lends `kill_switch` to a frame that has none or holds another lender's switch; a frame's own kill switch is
+    /// kept. Returns whether it was lent. [`return_kill_switch`](Self::return_kill_switch) takes a lent switch back.
+    #[inline]
+    pub fn lend_kill_switch(&mut self, kill_switch: Arc<AtomicBool>) -> bool {
+        if self.kill_switch.is_some() && self.flags & KILL_SWITCH_LENT_BIT == 0 {
+            return false;
+        }
+        self.kill_switch = Some(kill_switch);
+        self.flags |= KILL_SWITCH_LENT_BIT;
+        true
+    }
+
+    /// Drops the kill switch if it was lent, so a frame reused for new work does not carry the old lender's switch.
+    #[inline]
+    pub fn return_kill_switch(&mut self) {
+        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
+            self.kill_switch = None;
+            self.flags &= !KILL_SWITCH_LENT_BIT;
+        }
+    }
+
     /// False once the kill switch is set. A frame without one is always alive.
     #[inline]
     pub fn is_alive(&self) -> bool {
@@ -521,10 +545,13 @@ impl FrameHeader {
     }
 
     /// Sets the kill switch, stopping this frame and every frame sharing the switch. Does nothing
-    /// without one.
+    /// without one. A frame holding a lent switch is stopped alone: the lender's switch is left as it is.
     #[inline]
-    pub fn kill(&self) {
-        if let Some(kill_switch) = &self.kill_switch {
+    pub fn kill(&mut self) {
+        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
+            self.kill_switch = Some(Arc::new(AtomicBool::new(true)));
+            self.flags &= !KILL_SWITCH_LENT_BIT;
+        } else if let Some(kill_switch) = &self.kill_switch {
             kill_switch.store(true, Ordering::Release);
         }
     }
@@ -708,8 +735,8 @@ impl FrameBox {
 
     /// Hard stop for this frame and the work sharing its kill switch.
     #[inline]
-    pub fn kill(&self) {
-        self.header().kill();
+    pub fn kill(&mut self) {
+        self.header_mut().kill();
     }
 
     /// Runs [`Frame::execute`] on the inner frame.
@@ -863,7 +890,7 @@ impl<F: Frame> TypedFrame<F> {
     }
 
     #[inline]
-    pub fn kill(&self) {
+    pub fn kill(&mut self) {
         self.raw.kill();
     }
 

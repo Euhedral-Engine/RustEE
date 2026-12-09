@@ -51,7 +51,7 @@ fn a_killed_frame_is_skipped_but_still_returned() {
     let (count, task) = counter();
     let manager = FrameManager::<(), RunnableFrame>::new();
     let kill_switch = Arc::new(AtomicBool::new(false));
-    let frame =
+    let mut frame =
         RunnableFrame::with_recycler(1, task, Some(manager.recycler()), Some(kill_switch.clone()));
     frame.kill();
     assert!(kill_switch.load(Ordering::Acquire));

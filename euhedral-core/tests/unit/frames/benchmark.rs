@@ -52,7 +52,7 @@ fn random_seeds_spread_unordered_frames() {
 #[test]
 fn frames_share_the_kill_switch() {
     let kill_switch = Arc::new(AtomicBool::new(false));
-    let frames = BenchmarkFrame::generate_seeded(2, false, 7, 9, Some(kill_switch.clone()));
+    let mut frames = BenchmarkFrame::generate_seeded(2, false, 7, 9, Some(kill_switch.clone()));
     assert_eq!(frames[0].header().routing_hash(), 7 ^ mix(9));
     assert!(frames.iter().all(|frame| frame.is_alive()));
     frames[0].kill();

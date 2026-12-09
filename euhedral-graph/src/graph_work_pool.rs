@@ -126,6 +126,16 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
         }
     }
 
+    /// Kills the frames of the pool's kill switch; see [`WorkPool::kill`]. Thread safe.
+    pub fn kill(&self) {
+        self.pool.kill();
+    }
+
+    /// Clears only the pool's kill switch; see [`WorkPool::reset_kill_switch`]. Thread safe.
+    pub fn reset_kill_switch(&self) {
+        self.pool.reset_kill_switch();
+    }
+
     /// Refuses every offer and completes all sources at once. Idempotent and thread safe.
     pub fn complete(&self) {
         self.pool.complete();

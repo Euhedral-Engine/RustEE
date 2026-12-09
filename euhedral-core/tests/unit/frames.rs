@@ -103,6 +103,41 @@ fn routing_policy_is_configurable() {
 }
 
 #[test]
+fn a_lent_kill_switch_survives_placement_and_goes_back_after_it_and_an_own_switch_is_never_lent_over()
+ {
+    let lent = Arc::new(AtomicBool::new(false));
+    let mut frame = TestFrame::new(0x5001);
+    assert!(frame.header_mut().lend_kill_switch(lent.clone()));
+    let cpu = CpuInfo {
+        cpu: 1,
+        core: 0,
+        socket: 0,
+    };
+    let mark = PlacementMark {
+        owner_policy: RoutingPolicy::Anywhere,
+        owner_cpu: 1,
+        policy_marked: true,
+        origin_marked: true,
+    };
+    frame
+        .header_mut()
+        .place(mark, cpu, RoutingPolicy::CacheLocal);
+    frame.header_mut().unplace(|_| None);
+    frame
+        .header_mut()
+        .set_routing_policy(RoutingPolicy::Anywhere);
+    frame.header_mut().set_origin(None);
+    frame.header_mut().return_kill_switch();
+    assert!(frame.header().kill_switch().is_none());
+
+    let own = Arc::new(AtomicBool::new(false));
+    let mut owned = TestFrame::with_kill_switch(0x5002, Some(own.clone()));
+    assert!(!owned.header_mut().lend_kill_switch(lent));
+    owned.header_mut().return_kill_switch();
+    assert!(Arc::ptr_eq(owned.header().kill_switch().unwrap(), &own));
+}
+
+#[test]
 fn origin_is_settable_and_clearable() {
     let mut frame = TestFrame::new(0x5000);
     let cpu = CpuInfo {
@@ -117,8 +152,27 @@ fn origin_is_settable_and_clearable() {
 }
 
 #[test]
+fn a_lent_switch_is_replaced_by_the_next_lender_and_killing_a_lent_frame_leaves_the_lender_alone() {
+    let first = Arc::new(AtomicBool::new(false));
+    let second = Arc::new(AtomicBool::new(false));
+    let mut frame = TestFrame::new(0x5003);
+    assert!(frame.header_mut().lend_kill_switch(first.clone()));
+    assert!(frame.header_mut().lend_kill_switch(second.clone()));
+    assert!(Arc::ptr_eq(frame.header().kill_switch().unwrap(), &second));
+    first.store(true, Ordering::Release);
+    assert!(frame.is_alive(), "the earlier lender no longer reaches it");
+    frame.kill();
+    assert!(!frame.is_alive());
+    assert!(!second.load(Ordering::Acquire), "the lender is untouched");
+    assert!(
+        !frame.header_mut().lend_kill_switch(second),
+        "a killed frame keeps its own switch"
+    );
+}
+
+#[test]
 fn kill_without_a_kill_switch_does_nothing() {
-    let frame = TestFrame::new(0x6000);
+    let mut frame = TestFrame::new(0x6000);
     frame.kill();
     assert!(frame.is_alive());
 }
@@ -126,7 +180,7 @@ fn kill_without_a_kill_switch_does_nothing() {
 #[test]
 fn kill_sets_the_shared_switch() {
     let kill_switch = Arc::new(AtomicBool::new(false));
-    let frame = TestFrame::with_kill_switch(0x7000, Some(kill_switch.clone()));
+    let mut frame = TestFrame::with_kill_switch(0x7000, Some(kill_switch.clone()));
     let sibling = TestFrame::with_kill_switch(0x7001, Some(kill_switch.clone()));
 
     frame.kill();
