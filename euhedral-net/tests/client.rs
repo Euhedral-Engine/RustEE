@@ -1799,31 +1799,36 @@ fn client_stream_state_reaches_each_frame_and_is_dropped_once_after_the_call() {
             }),
         )
         .expect("bidi_stream_source_with_state accepted");
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let info = stream.conn_info().expect("a bidi stream has a readout");
     stream
         .send_pieces(PieceChain::single(Piece::from_static(b"state")))
         .unwrap();
 
-    // The request is still open, so the call stays on its connection while the readout is taken.
-    let deadline = std::time::Instant::now() + PATIENCE;
-    while info.request().is_err() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the call never reached a connection"
-        );
-        thread::yield_now();
-    }
-    let sample = loop {
-        if let Some(sample) = info.latest() {
-            break sample;
+    // The kernel readout exists on Linux and Android only.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // The request is still open, so the call stays on its connection while the readout is taken.
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while info.request().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the call never reached a connection"
+            );
+            thread::yield_now();
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the connection never published its readout"
-        );
-        thread::yield_now();
-    };
-    assert_eq!(sample.sequence, 1, "one request, one sample");
+        let sample = loop {
+            if let Some(sample) = info.latest() {
+                break sample;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the connection never published its readout"
+            );
+            thread::yield_now();
+        };
+        assert_eq!(sample.sequence, 1, "one request, one sample");
+    }
     stream.complete().unwrap();
 
     let mut frames = 0;
