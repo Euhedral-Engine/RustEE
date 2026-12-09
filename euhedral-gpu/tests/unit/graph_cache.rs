@@ -408,7 +408,13 @@ fn custom_eviction_policy_controls_victim_selection_and_respects_pins() {
         }
 
         fn on_remove(&mut self, slot: usize) {
+            let before = self.slots.len();
             self.slots.retain(|e| e.0 != slot);
+            assert_eq!(
+                self.slots.len() + 1,
+                before,
+                "on_remove must only be called for tracked non-evicted slots"
+            );
         }
 
         fn evict_victim(&mut self) -> Option<usize> {

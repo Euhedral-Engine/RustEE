@@ -761,6 +761,46 @@ fn a_crowd_of_sightings_does_not_forget_an_unrecordable_key() {
     );
 }
 
+/// Repeated `Seen -> Failed -> Seen` cycles never break FIFO order or grow `seen_order` past `2 * seen_limit`.
+#[test]
+fn seen_failed_seen_cycles_preserve_fifo_order_and_bound_seen_queue() {
+    let mut states = KeyStates::new(2, DEFAULT_FAILED_AGE_OUT_USES); // seen_limit = 8
+    let cycling = (1u16, 0u32, 0u64);
+    assert!(!states.see(cycling, 1).seen);
+
+    // Cycle `cycling` through Seen -> Failed -> Seen many times.
+    for round in 0..40u64 {
+        assert_eq!(states.record_failure(cycling, round + 1).count, 1);
+        states.note_recorded(cycling);
+        assert!(
+            states.seen_order.len() <= states.seen_limit.saturating_mul(2),
+            "round {round}: seen_order exceeded bound: {}",
+            states.seen_order.len()
+        );
+    }
+
+    // Fill the remaining seen_limit - 1 slots with keys 1..8, then insert key 8 (triggers 1 eviction).
+    // `cycling` was re-inserted most recently before 1..8, wait: keys 1..8 came AFTER `cycling` was
+    // re-inserted, so `cycling` is now the oldest live Seen entry unless we cycle `cycling` one more
+    // time after inserting 1..8. Cycle `cycling` AFTER 1..7 so key 1 is oldest and `cycling` is newest!
+    for k in 1..states.seen_limit as u64 {
+        assert!(!states.see((1, 0, k), 100).seen);
+    }
+    assert_eq!(states.record_failure(cycling, 100).count, 1);
+    states.note_recorded(cycling);
+    // Insert one more new key: key 1 (oldest) must be evicted, NOT `cycling` (newest)!
+    assert!(!states.see((1, 0, 999), 100).seen);
+    assert!(
+        states.see(cycling, 100).seen,
+        "re-inserted cycling key must not be prematurely evicted by stale queue entries"
+    );
+    assert!(
+        !states.see((1, 0, 1), 100).seen,
+        "true oldest key 1 should have been evicted in FIFO order"
+    );
+    assert!(states.seen_order.len() <= states.seen_limit.saturating_mul(2));
+}
+
 #[test]
 fn caching_off_runs_the_body_directly_and_holds_what_it_keeps() {
     let (gpu, lane, kernel, at) = rig();
@@ -1144,6 +1184,60 @@ fn graph_drops_on_eviction_retain_and_discard_happen_outside_the_cas_guard() {
         assert!(
             observed.load(Ordering::SeqCst),
             "failed-rerecord discarded graph dropped and re-entered cache outside guard"
+        );
+    }
+}
+
+/// `SharedGraphCache::retain` invokes `keep` outside the CAS guard so re-entrant cache queries
+/// never deadlock and a panicking `keep` leaves the cache unlocked and consistent.
+#[test]
+fn shared_retain_runs_predicate_outside_guard_and_survives_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let (gpu, lane, kernel, at) = rig();
+    let cache = SharedGraphCache::<FakeGpu, u64>::with_capacity(8);
+    let mut hold = GraphHold::new();
+    let mut b = body(&kernel, at, 1, 1);
+    for k in 0..6u64 {
+        assert_eq!(
+            cache.warm(&gpu, &lane, k, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+    }
+
+    // Re-entrant predicate querying len, contains, and stats must not deadlock.
+    let inspected = AtomicUsize::new(0);
+    let dropped = cache.retain(|&k| {
+        assert_eq!(cache.len(), 6);
+        assert!(cache.contains(&k));
+        let _ = cache.stats();
+        inspected.fetch_add(1, Ordering::Relaxed);
+        k % 2 == 0
+    });
+    assert_eq!(inspected.load(Ordering::Relaxed), 6);
+    assert_eq!(dropped, 3);
+    assert_eq!(cache.len(), 3);
+    for k in [0, 2, 4] {
+        assert!(cache.contains(&k));
+    }
+    for k in [1, 3, 5] {
+        assert!(!cache.contains(&k));
+    }
+
+    // Panicking predicate must leave the guard released and remaining entries intact.
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        cache.retain(|&k| {
+            assert!(k != 2, "predicate panic");
+            false
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(cache.len(), 3);
+    for k in [0, 2, 4] {
+        assert!(cache.contains(&k));
+        assert_eq!(
+            cache.run(&gpu, &lane, k, &mut b, &mut hold).unwrap(),
+            Ran::Replayed
         );
     }
 }

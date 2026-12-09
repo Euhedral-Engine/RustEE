@@ -11,6 +11,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::Hash;
+use std::hint::spin_loop;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,7 +88,8 @@ trait EvictionPolicy<K> {
     fn on_pin(&mut self, slot: usize);
     /// Returns a previously pinned slot to the evictable set.
     fn on_unpin(&mut self, slot: usize);
-    /// Permanently removes a slot on discard, `retain`, or eviction.
+    /// Permanently removes a slot on discard or `retain` (not called after `evict_victim`, which
+    /// already pops the victim).
     fn on_remove(&mut self, slot: usize);
     /// Pops and returns the least-preferred evictable slot, or `None` if all slots are pinned.
     fn evict_victim(&mut self) -> Option<usize>;
@@ -154,7 +156,7 @@ impl<K> EvictionPolicy<K> for LruEviction<K> {
 /// Per-key sighting and capture-failure metadata for [`SharedGraphCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyState {
-    Seen,
+    Seen(u64),
     Failed { count: u8, at: u64 },
     Unrecordable { at: u64 },
 }
@@ -186,7 +188,8 @@ struct MarkOutcome {
 /// after `age_out_uses` cache uses.
 struct KeyStates<K> {
     states: HashMap<K, KeyState>,
-    seen_order: VecDeque<K>,
+    seen_order: VecDeque<(K, u64)>,
+    next_seen_seq: u64,
     seen_count: usize,
     failed_count: usize,
     seen_limit: usize,
@@ -199,6 +202,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         Self {
             states: HashMap::new(),
             seen_order: VecDeque::new(),
+            next_seen_seq: 0,
             seen_count: 0,
             failed_count: 0,
             seen_limit: 0,
@@ -213,6 +217,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         Self {
             states: HashMap::with_capacity(limit),
             seen_order: VecDeque::with_capacity(limit),
+            next_seen_seq: 0,
             seen_count: 0,
             failed_count: 0,
             seen_limit: limit,
@@ -229,22 +234,29 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         if self.seen_limit == 0 {
             return;
         }
+        debug_assert!(
+            !matches!(self.states.get(&key), Some(KeyState::Seen(_))),
+            "insert_seen called for a key already in Seen state"
+        );
         while self.seen_count >= self.seen_limit {
-            let Some(oldest) = self.seen_order.pop_front() else {
+            let Some((oldest, seq)) = self.seen_order.pop_front() else {
                 break;
             };
-            if matches!(self.states.get(&oldest), Some(KeyState::Seen)) {
+            if matches!(self.states.get(&oldest), Some(KeyState::Seen(g)) if *g == seq) {
                 self.states.remove(&oldest);
                 self.seen_count -= 1;
             }
         }
-        // Compact stale non-Seen entries left behind by state transitions so the queue stays bounded.
+        // Compact stale entries left behind by state transitions so the queue stays bounded.
         if self.seen_order.len() >= self.seen_limit.saturating_mul(2) {
-            self.seen_order
-                .retain(|k| matches!(self.states.get(k), Some(KeyState::Seen)));
+            self.seen_order.retain(
+                |(k, seq)| matches!(self.states.get(k), Some(KeyState::Seen(g)) if g == seq),
+            );
         }
-        self.states.insert(key, KeyState::Seen);
-        self.seen_order.push_back(key);
+        let seq = self.next_seen_seq;
+        self.next_seen_seq = self.next_seen_seq.wrapping_add(1);
+        self.states.insert(key, KeyState::Seen(seq));
+        self.seen_order.push_back((key, seq));
         self.seen_count += 1;
     }
 
@@ -253,7 +265,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         let mut removed = 0usize;
         let age_out_uses = self.age_out_uses;
         self.states.retain(|_, state| match *state {
-            KeyState::Seen => true,
+            KeyState::Seen(_) => true,
             KeyState::Failed { at, .. } if now.saturating_sub(at) >= age_out_uses => {
                 removed += 1;
                 false
@@ -279,7 +291,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
                     aged_out: 0,
                 }
             }
-            Some(KeyState::Seen) => SeeOutcome {
+            Some(KeyState::Seen(_)) => SeeOutcome {
                 seen: true,
                 unrecordable: false,
                 aged_out: 0,
@@ -386,7 +398,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
                     aged_out: 0,
                 }
             }
-            prev @ (Some(KeyState::Seen) | None) => {
+            prev @ (Some(KeyState::Seen(_)) | None) => {
                 let mut aged_out = 0;
                 if self.failed_count >= self.failed_limit {
                     aged_out = self.sweep_expired(now);
@@ -398,7 +410,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
                         };
                     }
                 }
-                if matches!(prev, Some(KeyState::Seen)) {
+                if matches!(prev, Some(KeyState::Seen(_))) {
                     self.seen_count -= 1;
                 }
                 self.failed_count += 1;
@@ -440,7 +452,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
                     aged_out: 0,
                 }
             }
-            prev @ (Some(KeyState::Seen) | None) => {
+            prev @ (Some(KeyState::Seen(_)) | None) => {
                 let mut aged_out = 0;
                 if self.failed_count >= self.failed_limit {
                     aged_out = self.sweep_expired(now);
@@ -452,7 +464,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
                             .filter_map(|(&k, &s)| match s {
                                 KeyState::Failed { at, .. } => Some((0u8, at, k)),
                                 KeyState::Unrecordable { at } => Some((1u8, at, k)),
-                                KeyState::Seen => None,
+                                KeyState::Seen(_) => None,
                             })
                             .min_by_key(|&(tier, at, _)| (tier, at))
                             .map(|(_, _, k)| k);
@@ -462,7 +474,7 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
                         }
                     }
                 }
-                if matches!(prev, Some(KeyState::Seen)) {
+                if matches!(prev, Some(KeyState::Seen(_))) {
                     self.seen_count -= 1;
                 }
                 self.failed_count += 1;
@@ -578,12 +590,11 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         self.policy.on_hit(slot, key);
     }
 
-    fn remove_idle_slot(&mut self, slot: usize) -> G::Graph {
+    fn unlink_idle_slot(&mut self, slot: usize) -> G::Graph {
         let unlinked = self
             .idle
             .unlink(&mut self.entries, slot, |e| &mut e.idle_link);
         debug_assert!(unlinked, "idle slot must unlink from idle list");
-        self.policy.on_remove(slot);
         let key = self.entries[slot].key;
         if let Some(bucket) = self.by_key.get_mut(&key) {
             let unlinked_key = bucket
@@ -601,9 +612,14 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         entry.graph.expect("idle slot must hold a graph")
     }
 
+    fn remove_idle_slot(&mut self, slot: usize) -> G::Graph {
+        self.policy.on_remove(slot);
+        self.unlink_idle_slot(slot)
+    }
+
     fn evict_one(&mut self) -> Option<G::Graph> {
         let slot = self.policy.evict_victim()?;
-        Some(self.remove_idle_slot(slot))
+        Some(self.unlink_idle_slot(slot))
     }
 
     fn insert_idle(&mut self, key: K, graph: G::Graph) {
@@ -750,6 +766,22 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
             cursor = next;
         }
         removed
+    }
+
+    /// Collects distinct keys that currently have at least one idle instance.
+    fn idle_keys(&self) -> Vec<K> {
+        self.by_key
+            .iter()
+            .filter_map(|(&key, bucket)| (!bucket.free.is_empty()).then_some(key))
+            .collect()
+    }
+
+    /// Removes every currently idle instance of `key`, pushing removed graphs onto `out`.
+    fn drain_idle_key(&mut self, key: &K, out: &mut Vec<G::Graph>) {
+        while let Some(slot) = self.by_key.get(key).and_then(|bucket| bucket.free.front()) {
+            let graph = self.remove_idle_slot(slot);
+            out.push(graph);
+        }
     }
 }
 
@@ -935,7 +967,7 @@ impl<T> SpinCell<T> {
                     clippy::disallowed_methods,
                     reason = "JAVA-BACKOFF: short CAS guard around in-memory cache map and LRU operations"
                 )]
-                std::hint::spin_loop();
+                spin_loop();
             }
         }
         SpinGuard {
@@ -1554,11 +1586,21 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     /// Drops the free instances whose key `keep` refuses (an old shape, a released prepare); instances in use stay for
     /// the next call. Returns how many went.
     pub fn retain(&self, keep: impl Fn(&K) -> bool) -> usize {
-        // Declared before the guard so dropped graphs always drop strictly outside the guard, even on unwind.
+        let keys = {
+            let guard = self.state.acquire();
+            guard.core.idle_keys()
+        };
+        let rejected: Vec<K> = keys.into_iter().filter(|k| !keep(k)).collect();
+        if rejected.is_empty() {
+            return 0;
+        }
+        // Declared before the guard so dropped graphs always drop strictly outside the guard.
         let mut dropped = Vec::new();
         {
             let mut guard = self.state.acquire();
-            guard.core.retain(keep, &mut dropped);
+            for key in rejected {
+                guard.core.drain_idle_key(&key, &mut dropped);
+            }
         }
         let count = dropped.len();
         drop(dropped);
