@@ -5,7 +5,7 @@ runs on a lattice worker once it is ready. Thread safe.
 
 | Type | What it is |
 |---|---|
-| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill`, `reset`, `complete`. A `FrameSink` too. |
+| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill`, `reset_kill_switch`, `complete`. A `FrameSink` too. |
 | `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity, chunk size, ordering, readiness check and dead-letter handle. |
 | `WorkSource<F>` | One partition (`LatticeSource`), usable inside a `WorkPool` or standalone via `WorkSource::new(WorkSourceSpec)`. Supports `offer`, `close`, and `set_dead_letters`. |
 | `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size, ordering, readiness check and dead-letter handle. |
@@ -27,11 +27,11 @@ a frame that has none). Order is promised only after submission: a frame offered
 
 A pool takes a kill switch the caller owns (`WorkPoolSpec::with_kill_switch`). `kill()` sets it: every frame carrying it,
 wherever it is, goes to a worker so its `do_finally` runs and its body does not, and a frame offered while killed is
-killed too. `reset()` clears it: frames still in the pool that carry it run normally again, so call it only once your own
+killed too. `reset_kill_switch()` clears it (and never reopens a completed pool): frames still in the pool that carry it run normally again, so call it only once your own
 work has ended. Both are thread safe. The pool stays open, `complete` is unchanged and independent of the switch, and a frame with a
 kill switch of its own keeps it. Killing one frame stops only that frame, not the pool. A frame that moves to another
 pool is governed by that pool. `kill_switch()` returns the switch the pool was built with. `TrackedWorkPool` forwards
-`kill` and `reset`.
+`kill` and `reset_kill_switch`.
 
 `offer_by_hash` offers a frame to the partition its routing hash picks, so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 

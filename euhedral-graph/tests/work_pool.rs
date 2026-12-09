@@ -1085,7 +1085,7 @@ mod lattice {
         let mut finished = [kit.next(), kit.next()];
         finished.sort_by_key(|event| format!("{event:?}"));
         assert_eq!(finished, [Ev::Finally(1), Ev::Finally(2)]);
-        pool.reset();
+        pool.reset_kill_switch();
         pool.offer(0, kit.frame(3, None)).unwrap();
         assert_eq!(kit.next(), Ev::Ran(3));
         assert_eq!(kit.next(), Ev::Finally(3));
@@ -1099,7 +1099,7 @@ mod lattice {
     }
 
     #[test]
-    fn a_frame_reused_during_a_kill_is_killed_like_a_new_one_and_runs_after_reset() {
+    fn a_frame_reused_during_a_kill_is_killed_like_a_new_one_and_runs_after_reset_kill_switch() {
         let kit = Kit::new();
         let lattice = start_lattice();
         let spec = kit.spec(1, 0, Clock::wall()).with_kill_switch(switch());
@@ -1110,7 +1110,7 @@ mod lattice {
         pool.kill();
         pool.offer(0, pool.take_frame(2)).unwrap();
         assert_eq!(kit.next(), Ev::Finally(2));
-        pool.reset();
+        pool.reset_kill_switch();
         let reused = pool.take_frame(3);
         assert!(
             reused.header().kill_switch().is_none(),
@@ -1171,13 +1171,13 @@ fn a_kill_sends_queued_held_and_timeline_frames_out_killed_and_they_run_only_do_
 }
 
 #[test]
-fn an_offer_while_killed_is_killed_and_a_frame_offered_after_reset_runs_its_body() {
+fn an_offer_while_killed_is_killed_and_a_frame_offered_after_reset_kill_switch_runs_its_body() {
     let rig = rig_with_switch(false, &switch());
     rig.pool.kill();
     rig.pool.offer(0, rig.kit.frame(1, None)).unwrap();
     rig.request(0);
     assert_eq!(rig.sinks[0].dead(), [1]);
-    rig.pool.reset();
+    rig.pool.reset_kill_switch();
     rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [1, 2]);
@@ -1186,11 +1186,26 @@ fn an_offer_while_killed_is_killed_and_a_frame_offered_after_reset_runs_its_body
 }
 
 #[test]
+fn a_reset_of_the_kill_switch_does_not_reopen_a_completed_pool() {
+    let rig = rig_with_switch(false, &switch());
+    rig.pool.complete();
+    rig.pool.kill();
+    rig.pool.reset_kill_switch();
+    assert!(rig.pool.is_complete());
+    let refused = rig.pool.offer(0, rig.kit.frame(1, None)).unwrap_err();
+    assert_eq!(refused.header().id_hash(), 1);
+    assert!(
+        refused.header().kill_switch().is_none(),
+        "handed back untouched"
+    );
+}
+
+#[test]
 fn a_reset_lets_the_frames_still_in_the_pool_run_again() {
     let rig = rig_with_switch(false, &switch());
     rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
     rig.pool.kill();
-    rig.pool.reset();
+    rig.pool.reset_kill_switch();
     rig.kit.gauge.store(1, Ordering::Release);
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [1]);
@@ -1201,12 +1216,12 @@ fn a_reset_lets_the_frames_still_in_the_pool_run_again() {
 fn a_kill_while_killed_and_a_reset_while_not_killed_change_nothing_more() {
     let kill = switch();
     let rig = rig_with_switch(false, &kill);
-    rig.pool.reset();
+    rig.pool.reset_kill_switch();
     assert!(!kill.load(Ordering::Acquire));
     rig.pool.kill();
     rig.pool.kill();
     assert!(kill.load(Ordering::Acquire));
-    rig.pool.reset();
+    rig.pool.reset_kill_switch();
     assert!(!kill.load(Ordering::Acquire));
     assert!(!rig.pool.is_complete());
 }
@@ -1227,7 +1242,7 @@ fn a_frame_with_its_own_switch_is_governed_by_it_killed_or_not() {
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [2], "and it runs its body while killed");
     assert!(rig.sinks[0].dead().is_empty());
-    rig.pool.reset();
+    rig.pool.reset_kill_switch();
     own_kill.store(true, Ordering::Release);
     rig.request(0);
     assert_eq!(rig.sinks[0].dead(), [1], "its own switch still kills it");
@@ -1253,7 +1268,7 @@ fn a_frame_that_ran_in_one_pool_is_governed_by_the_pool_it_is_offered_to() {
         second.sinks[0].dead().is_empty(),
         "the first pool's kill does not reach them"
     );
-    first.pool.reset();
+    first.pool.reset_kill_switch();
     for id in [3, 4] {
         first.pool.offer(0, first.kit.frame(id, None)).unwrap();
     }
@@ -1295,7 +1310,8 @@ fn killing_one_frame_of_a_pool_leaves_its_other_frames_and_later_offers_running(
 }
 
 #[test]
-fn a_kill_in_an_ordered_pool_releases_the_chain_and_frames_after_reset_follow_in_order() {
+fn a_kill_in_an_ordered_pool_releases_the_chain_and_frames_after_reset_kill_switch_follow_in_order()
+{
     let rig = rig_with_switch(true, &switch());
     rig.pool.offer(0, rig.kit.frame(1, timeline(9))).unwrap();
     for id in [2, 3] {
@@ -1310,7 +1326,7 @@ fn a_kill_in_an_ordered_pool_releases_the_chain_and_frames_after_reset_follow_in
         [1, 2, 3],
         "the kill releases the chain"
     );
-    rig.pool.reset();
+    rig.pool.reset_kill_switch();
     for id in [4, 5, 6] {
         rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
     }

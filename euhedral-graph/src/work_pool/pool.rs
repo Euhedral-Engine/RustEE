@@ -126,7 +126,7 @@ impl<D, F> WorkPoolSpec<D, F> {
     }
 
     /// Gives the pool `kill_switch`, which the caller owns: every offered frame with no kill switch of its own
-    /// carries it. [`WorkPool::kill`] sets it and [`WorkPool::reset`] clears it.
+    /// carries it. [`WorkPool::kill`] sets it and [`WorkPool::reset_kill_switch`] clears it.
     pub fn with_kill_switch(mut self, kill_switch: Arc<AtomicBool>) -> Self {
         self.kill_switch = Some(kill_switch);
         self
@@ -203,7 +203,7 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 /// cleanup runs. [`complete`](Self::complete) refuses all further work and releases the frames still held without
 /// running or finalizing them (sending alive frames to any [`DeadLetterHandle`] set via
 /// [`WorkPoolSpec::with_dead_letters`], or dropping them plainly). [`kill`](Self::kill) kills the frames that carry the
-/// pool's kill switch without closing the pool; [`reset`](Self::reset) lets them run again. Thread safe.
+/// pool's kill switch without closing the pool; [`reset_kill_switch`](Self::reset_kill_switch) lets them run again. Thread safe.
 pub struct WorkPool<D, F> {
     sources: Box<[Arc<WorkSource<F>>]>,
     frames: FramePool<D, F>,
@@ -269,24 +269,23 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         frame
     }
 
-    /// Kills every frame that carries the pool's kill switch, wherever it is: each goes to a worker so its `do_finally`
-    /// runs and its body does not. Offers keep working and a frame offered while killed is killed too. One store; does
-    /// nothing without a kill switch. Thread safe.
+    /// Kills every frame that carries the pool's kill switch, wherever it is: each runs only its `do_finally`. A frame
+    /// offered while killed is killed too. Does nothing without a kill switch. Thread safe.
     pub fn kill(&self) {
         if let Some(switch) = &self.kill_switch {
             switch.store(true, Ordering::Release);
         }
     }
 
-    /// Clears the pool's kill switch, so frames that carry it and are still in the pool run normally. Call it only
-    /// once the work being killed has ended. One store; does nothing without a kill switch. Thread safe.
-    pub fn reset(&self) {
+    /// Clears the pool's kill switch, so frames still in the pool that carry it run normally; call it once the killed
+    /// work has ended. Clears only the kill switch and never reopens a completed pool. Thread safe.
+    pub fn reset_kill_switch(&self) {
         if let Some(switch) = &self.kill_switch {
             switch.store(false, Ordering::Release);
         }
     }
 
-    /// The pool's kill switch, if it was built with one.
+    /// The pool's kill switch, if it was built with one. Thread safe.
     pub fn kill_switch(&self) -> Option<&Arc<AtomicBool>> {
         self.kill_switch.as_ref()
     }
