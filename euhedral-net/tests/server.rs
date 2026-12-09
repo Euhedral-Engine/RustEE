@@ -28,7 +28,7 @@ use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
-#[cfg(feature = "http2")]
+#[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
 use euhedral_net::conn_info::ConnInfoHandle;
 use euhedral_net::error::{
     ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, RefuseReason,
@@ -4787,13 +4787,13 @@ fn stream_state_reaches_only_its_own_frames_and_is_dropped_after_its_last_frame_
 }
 
 /// Hands each stream's connection readout to the test and keeps the stream open.
-#[cfg(feature = "http2")]
+#[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
 #[derive(Clone)]
 struct InfoService {
     handles: Arc<Mutex<mpsc::Sender<ConnInfoHandle>>>,
 }
 
-#[cfg(feature = "http2")]
+#[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
 impl HttpService for InfoService {
     fn classify(&self, _head: &RequestHead) -> RouteDecision {
         RouteDecision::Handle {
