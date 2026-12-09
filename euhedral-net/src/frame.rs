@@ -206,11 +206,16 @@ impl ServerInbound {
     }
 }
 
-/// Offers `cmd` to the unbounded outbound queue, which never refuses.
+/// Offers `cmd` to the outbound queue. The queues the crate builds have no count limit and never
+/// refuse; a caller-supplied bounded queue can, and then `cmd` comes back so the caller can give
+/// its input and reserved bytes back.
 #[inline]
-fn enqueue(outbound: &Producer<OutboundCmd, Multi>, cmd: OutboundCmd) {
-    let refused = outbound.offer(cmd).is_err();
-    debug_assert!(!refused, "unbounded outbound queue refused a command");
+#[allow(
+    clippy::result_large_err,
+    reason = "a refused command is handed back by value, without heap allocation"
+)]
+fn enqueue(outbound: &Producer<OutboundCmd, Multi>, cmd: OutboundCmd) -> Result<(), OutboundCmd> {
+    outbound.offer(cmd)
 }
 
 /// Caller-originated outbound command sent through a shard's unbounded `MpscQueue`.
@@ -531,6 +536,11 @@ impl CancelHandle {
     /// attached [`StreamTxBudget`], and notifies the shard. Idempotent: calling more than once is
     /// a safe no-op.
     pub fn cancel(&self) {
+        self.cancel_first();
+    }
+
+    /// Like [`cancel`](Self::cancel); returns `true` for the call that set the kill switch.
+    pub(crate) fn cancel_first(&self) -> bool {
         let transitioned = self.inner.notify.trigger();
         fence(Ordering::SeqCst);
         if let Some(budget) = self.inner.tx_budget.get().and_then(Weak::upgrade) {
@@ -546,6 +556,7 @@ impl CancelHandle {
                 wake.wake();
             }
         }
+        transitioned
     }
 
     /// Returns `true` once cancellation has been triggered.
@@ -986,7 +997,15 @@ impl ResponderCore {
             body,
             end_stream: true,
         };
-        enqueue(&self.outbound, cmd);
+        if let Err(OutboundCmd::Respond { head, body, .. }) = enqueue(&self.outbound, cmd) {
+            let _ = self.state.compare_exchange(
+                RESPONDER_SENDING,
+                expected_state,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Err(Refused::new(RefuseReason::QueueFull, (head, body)));
+        }
         let _ = self.state.compare_exchange(
             RESPONDER_SENDING,
             RESPONDER_RESPONDED,
@@ -1025,7 +1044,15 @@ impl ResponderCore {
             token: self.token,
             head,
         };
-        enqueue(&self.outbound, cmd);
+        if let Err(OutboundCmd::OpenStream { head, .. }) = enqueue(&self.outbound, cmd) {
+            let _ = self.state.compare_exchange(
+                RESPONDER_STREAM_OPENED,
+                expected_state,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Err(Refused::new(RefuseReason::QueueFull, head));
+        }
         self.notify_wake();
         Ok(ServerStreamSender {
             token: self.token,
@@ -1074,7 +1101,15 @@ impl ResponderCore {
             headers,
             body,
         };
-        enqueue(&self.outbound, cmd);
+        if let Err(OutboundCmd::SendError { headers, body, .. }) = enqueue(&self.outbound, cmd) {
+            let _ = self.state.compare_exchange(
+                RESPONDER_SENDING,
+                expected_state,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            return Err(Refused::new(RefuseReason::QueueFull, (headers, body)));
+        }
         let _ = self.state.compare_exchange(
             RESPONDER_SENDING,
             RESPONDER_RESPONDED,
@@ -1732,13 +1767,18 @@ impl ServerStreamSender {
                 }
             }
         }
-        enqueue(
+        if let Err(OutboundCmd::SendPieces { pieces, .. }) = enqueue(
             &self.outbound,
             OutboundCmd::SendPieces {
                 token: self.token,
                 pieces,
             },
-        );
+        ) {
+            if let Some(budget) = &self.tx_budget {
+                budget.release(byte_len);
+            }
+            return Err(Refused::new(RefuseReason::QueueFull, pieces));
+        }
         self.notify_wake();
         Ok(())
     }
@@ -1753,13 +1793,16 @@ impl ServerStreamSender {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, trailers));
         }
-        enqueue(
+        if let Err(OutboundCmd::SendTrailers { trailers, .. }) = enqueue(
             &self.outbound,
             OutboundCmd::SendTrailers {
                 token: self.token,
                 trailers,
             },
-        );
+        ) {
+            self.closed.store(false, Ordering::SeqCst);
+            return Err(Refused::new(RefuseReason::QueueFull, trailers));
+        }
         if let Some(budget) = &self.tx_budget {
             budget.wake_waiter_unconditional();
         }
@@ -1778,7 +1821,10 @@ impl ServerStreamSender {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
-        enqueue(&self.outbound, OutboundCmd::Complete { token: self.token });
+        if enqueue(&self.outbound, OutboundCmd::Complete { token: self.token }).is_err() {
+            self.closed.store(false, Ordering::SeqCst);
+            return Err(Refused::new(RefuseReason::QueueFull, self));
+        }
         if let Some(budget) = &self.tx_budget {
             budget.wake_waiter_unconditional();
         }
@@ -1793,13 +1839,18 @@ impl ServerStreamSender {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
-        enqueue(
+        if enqueue(
             &self.outbound,
             OutboundCmd::Reset {
                 token: self.token,
                 error,
             },
-        );
+        )
+        .is_err()
+        {
+            self.closed.store(false, Ordering::SeqCst);
+            return Err(Refused::new(RefuseReason::QueueFull, self));
+        }
         if let Some(budget) = &self.tx_budget {
             budget.wake_waiter_unconditional();
         }
@@ -1830,54 +1881,59 @@ impl fmt::Debug for ServerStreamSender {
 }
 
 /// Lock-free pending outbound byte budget shared between [`ClientStreamHandle`] and the client
-/// actor draining `OutboundCmd::SendPieces`.
-#[derive(Debug)]
+/// actor draining `OutboundCmd::SendPieces`, with the same re-armable writability wakeup as the
+/// server's per-stream budget.
 pub struct PendingByteBudget {
-    pending: AtomicUsize,
-    limit: usize,
+    inner: StreamTxBudget,
 }
 
 impl PendingByteBudget {
-    /// Creates a byte budget capping queued outbound pieces at `limit` bytes.
-    #[inline]
-    pub const fn new(limit: usize) -> Self {
+    /// Creates a byte budget capping queued outbound pieces at `limit` bytes; `sink` receives
+    /// the frames registered with [`ClientStreamHandle::on_writable`].
+    pub fn new(limit: usize, sink: Option<Arc<dyn FrameSink>>) -> Self {
         Self {
-            pending: AtomicUsize::new(0),
-            limit,
+            inner: StreamTxBudget::new(limit, sink),
         }
     }
 
     /// Returns the configured byte cap.
     #[inline]
     pub const fn limit(&self) -> usize {
-        self.limit
+        self.inner.cap()
     }
 
     /// Returns currently reserved pending bytes.
     #[inline]
     pub fn pending(&self) -> usize {
-        self.pending.load(Ordering::Relaxed)
+        self.inner.unsent_bytes()
     }
 
-    /// Atomically reserves `bytes` if `pending + bytes <= limit`.
+    /// Atomically reserves `bytes` if `pending + bytes <= limit` and the budget is open.
     #[inline]
-    pub fn try_reserve(&self, bytes: usize) -> bool {
-        self.pending
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next = cur.checked_add(bytes)?;
-                if next <= self.limit { Some(next) } else { None }
-            })
-            .is_ok()
+    pub(crate) fn try_reserve(&self, bytes: usize) -> ReserveOutcome {
+        self.inner.try_reserve(bytes)
     }
 
-    /// Releases `bytes` after the owning actor drains them from the outbound queue.
+    /// Releases `bytes` after the owning actor drains them from the outbound queue, and wakes a
+    /// parked `on_writable` frame if enough is free now.
     #[inline]
     pub fn release(&self, bytes: usize) {
-        let _ = self
-            .pending
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(bytes))
-            });
+        self.inner.release(bytes);
+    }
+
+    /// Closes the budget at the end of the call, waking any parked `on_writable` frame.
+    #[inline]
+    pub(crate) fn close(&self) {
+        self.inner.close();
+    }
+}
+
+impl fmt::Debug for PendingByteBudget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingByteBudget")
+            .field("pending", &self.pending())
+            .field("limit", &self.limit())
+            .finish()
     }
 }
 
@@ -1931,17 +1987,19 @@ impl ClientStreamHandle {
         }
     }
 
-    /// Attaches the link that the connection binds when it takes the call.
-    pub(crate) fn with_conn_info_link(mut self, link: Arc<ConnInfoLink>) -> Self {
-        self.conn_info = Some(link);
+    /// Attaches the link that the connection marks when it takes the call; `None` for a call
+    /// that cannot run on a TCP connection.
+    pub(crate) fn with_conn_info_link(mut self, link: Option<Arc<ConnInfoLink>>) -> Self {
+        self.conn_info = link;
         self
     }
 
     /// A clonable readout of the kernel state of the TCP connection this stream's call runs on.
     ///
-    /// `None` when the stream was not opened through the client's bidi source. Until the call is
-    /// on a connection, [`ConnInfoHandle::request`] reports
-    /// [`ConnInfoError::NotConnected`](crate::conn_info::ConnInfoError::NotConnected).
+    /// `None` for a call that can only run on HTTP/3, which has no TCP connection. Until a
+    /// connection takes the call, [`ConnInfoHandle::request`] reports
+    /// [`ConnInfoError::NotConnected`](crate::conn_info::ConnInfoError::NotConnected); a call that
+    /// falls back from HTTP/3 reports it for as long as it runs on HTTP/3.
     pub fn conn_info(&self) -> Option<ConnInfoHandle> {
         let link = self.conn_info.as_ref()?;
         let wake = self.wake.as_ref()?;
@@ -1967,6 +2025,25 @@ impl ClientStreamHandle {
         self.cancel.is_canceled()
     }
 
+    /// Registers a re-armable wakeup frame fired once at least `min_free_bytes` of the call's
+    /// pending byte budget are free, or immediately if already so, or when the call is canceled
+    /// or aborted. A call that simply ends does not fire it; the response's last event is the
+    /// signal there.
+    ///
+    /// Returns `Err(frame)` untouched if the handle has no byte budget, if `min_free_bytes`
+    /// exceeds the budget's limit, if the budget has no wakeup sink, or if immediate dispatch to
+    /// the sink is refused.
+    pub fn on_writable(&self, min_free_bytes: usize, frame: FrameBox) -> Result<(), FrameBox> {
+        let Some(budget) = &self.byte_budget else {
+            return Err(frame);
+        };
+        budget.inner.on_writable(
+            min_free_bytes,
+            || self.is_canceled() || self.half_closed.load(Ordering::SeqCst),
+            frame,
+        )
+    }
+
     /// Enqueues request body `pieces` onto the outbound queue.
     ///
     /// Empty chains are a no-op returning `Ok(())`. On refusal (canceled, half-closed, pending
@@ -1982,18 +2059,29 @@ impl ClientStreamHandle {
             return Ok(());
         }
         let piece_bytes = pieces.len_bytes();
-        if let Some(budget) = &self.byte_budget
-            && !budget.try_reserve(piece_bytes)
-        {
-            return Err(Refused::new(RefuseReason::QueueFull, pieces));
+        if let Some(budget) = &self.byte_budget {
+            match budget.try_reserve(piece_bytes) {
+                ReserveOutcome::Reserved => {}
+                ReserveOutcome::Full => {
+                    return Err(Refused::new(RefuseReason::QueueFull, pieces));
+                }
+                ReserveOutcome::Closed => {
+                    return Err(Refused::new(RefuseReason::Closed, pieces));
+                }
+            }
         }
-        enqueue(
+        if let Err(OutboundCmd::SendPieces { pieces, .. }) = enqueue(
             &self.outbound,
             OutboundCmd::SendPieces {
                 token: self.token,
                 pieces,
             },
-        );
+        ) {
+            if let Some(budget) = &self.byte_budget {
+                budget.release(piece_bytes);
+            }
+            return Err(Refused::new(RefuseReason::QueueFull, pieces));
+        }
         self.notify_wake();
         Ok(())
     }
@@ -2008,13 +2096,16 @@ impl ClientStreamHandle {
         if self.half_closed.swap(true, Ordering::AcqRel) {
             return Err(Refused::new(RefuseReason::Closed, trailers));
         }
-        enqueue(
+        if let Err(OutboundCmd::SendTrailers { trailers, .. }) = enqueue(
             &self.outbound,
             OutboundCmd::SendTrailers {
                 token: self.token,
                 trailers,
             },
-        );
+        ) {
+            self.half_closed.store(false, Ordering::Release);
+            return Err(Refused::new(RefuseReason::QueueFull, trailers));
+        }
         self.notify_wake();
         Ok(())
     }
@@ -2030,17 +2121,28 @@ impl ClientStreamHandle {
         if self.half_closed.swap(true, Ordering::AcqRel) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
-        enqueue(&self.outbound, OutboundCmd::Complete { token: self.token });
+        if enqueue(&self.outbound, OutboundCmd::Complete { token: self.token }).is_err() {
+            self.half_closed.store(false, Ordering::Release);
+            return Err(Refused::new(RefuseReason::QueueFull, self));
+        }
         self.notify_wake();
         Ok(())
     }
 
     /// Cancels the stream immediately, setting the shared `kill_switch` and enqueuing a
-    /// `Reset(Canceled)` command.
+    /// `Reset(Canceled)` command. Only the call that cancels the stream queues the reset; later
+    /// calls do nothing.
     pub fn cancel(&self) {
         self.half_closed.store(true, Ordering::Release);
-        self.cancel.cancel();
-        enqueue(
+        if !self.cancel.cancel_first() {
+            return;
+        }
+        if let Some(budget) = &self.byte_budget {
+            budget.close();
+        }
+        // Best effort: a bounded caller-supplied queue that is full leaves the kill switch set,
+        // which the connection acts on at its next turn.
+        let _ = enqueue(
             &self.outbound,
             OutboundCmd::Reset {
                 token: self.token,
@@ -2052,15 +2154,24 @@ impl ClientStreamHandle {
 
     /// Aborts the stream with an explicit [`StreamClientError`] and sets the shared `kill_switch`.
     ///
+    /// On refusal (a caller-supplied bounded queue is full), returns `self` completely untouched
+    /// without setting `half_closed` or tripping `kill_switch`.
     pub fn error(self, cause: StreamClientError) -> Result<(), Refused<Self>> {
-        enqueue(
+        if enqueue(
             &self.outbound,
             OutboundCmd::Reset {
                 token: self.token,
                 error: cause.to_protocol_error(),
             },
-        );
+        )
+        .is_err()
+        {
+            return Err(Refused::new(RefuseReason::QueueFull, self));
+        }
         self.half_closed.store(true, Ordering::Release);
+        if let Some(budget) = &self.byte_budget {
+            budget.close();
+        }
         self.cancel.cancel();
         self.notify_wake();
         Ok(())
@@ -2656,7 +2767,10 @@ impl<C: HttpService> Frame for HttpFrame<C> {
         Self::return_to_pool(frame);
     }
 
-    fn recycle(frame: TypedFrame<Self>) {
+    fn recycle(mut frame: TypedFrame<Self>) {
+        // A frame dropped without running holds its stream's state through the responder; let go
+        // now, not when the pooled frame is next reused.
+        frame.responder = None;
         Self::return_to_pool(frame);
     }
 }

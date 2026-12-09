@@ -14,14 +14,15 @@ use std::os::fd::AsRawFd;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 
 #[test]
-fn send_queue_grows_when_the_peer_stops_reading() {
+fn queued_bytes_grow_when_the_peer_stops_reading() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
     let (_server, _) = listener.accept().expect("accept");
 
     let idle = io.tcp_conn_info(client.as_raw_fd()).expect("idle info");
-    assert_eq!(idle.send_queue_bytes, 0, "nothing was written yet");
+    assert_eq!(idle.queued_bytes, 0, "nothing was written yet");
+    assert_eq!(idle.unsent_bytes.unwrap_or(0), 0, "nothing was written yet");
 
     // The peer never reads, so its receive window closes and unacknowledged bytes stay queued.
     client.set_nonblocking(true).expect("nonblocking client");
@@ -35,8 +36,13 @@ fn send_queue_grows_when_the_peer_stops_reading() {
     }
     let full = io.tcp_conn_info(client.as_raw_fd()).expect("full info");
     assert!(
-        full.send_queue_bytes > 0,
-        "bytes the peer never read stay in the send queue"
+        full.queued_bytes > 0,
+        "bytes the peer never read stay queued"
+    );
+    assert!(
+        full.unsent_bytes
+            .is_none_or(|unsent| unsent <= full.queued_bytes),
+        "the unsent bytes are part of the queued ones"
     );
 
     let not_a_socket = std::fs::File::open("/dev/null").expect("open file");

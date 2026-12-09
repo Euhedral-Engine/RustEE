@@ -4468,6 +4468,11 @@ fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_se
         goaway_seen: false,
     };
     h2.flush_out();
+    // Shut the peer's stream window to zero before the request, so no body byte leaves until
+    // the window is opened below: the server reads this SETTINGS before the request.
+    h2.stream
+        .write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
+        .expect("send zero stream window");
     let sid = h2.send_request(Method::Get, "/stream", true);
 
     let mut detached = recv_patience(&stream_rx, "burst responder");
@@ -4475,32 +4480,36 @@ fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_se
         .open_stream(ResponseHead::new(200))
         .expect("open stream");
 
-    // One-byte sends against a stalled reader: only the byte budget may refuse, never a count.
+    // One-byte sends while no byte can leave: only the byte budget may refuse, never a count, so
+    // exactly CAP sends are accepted.
     let mut sent: usize = 0;
     loop {
         match sender.send_pieces(PieceChain::single(Piece::from_static(b"x"))) {
             Ok(()) => sent += 1,
             Err(refused) => {
                 assert_eq!(refused.reason, RefuseReason::QueueFull);
-                assert_eq!(
-                    sender.unsent_bytes(),
-                    CAP,
-                    "a refusal means the byte budget is exactly full"
-                );
                 break;
             }
         }
         assert!(sent <= 1 << 20, "byte budget never refused the burst");
     }
-    assert!(
-        sent > 1024,
-        "burst of {sent} sends was cut short by a count"
+    assert_eq!(
+        sent, CAP,
+        "the burst was refused before the byte budget was full"
     );
+    assert_eq!(sender.unsent_bytes(), CAP);
 
     let (wake_frame, wake_rx) = SignalFrame::pair();
     sender
         .on_writable(1024, wake_frame)
         .expect("arm on_writable");
+    // Open the stream window: the connection sends, and the freed bytes wake the sender.
+    let mut window_update = vec![0, 0, 4, 8, 0];
+    window_update.extend_from_slice(&sid.to_be_bytes());
+    window_update.extend_from_slice(&(CAP as u32).to_be_bytes());
+    h2.stream
+        .write_all(&window_update)
+        .expect("open stream window");
     let deadline = Instant::now() + PATIENCE;
     while wake_rx.try_recv().is_err() {
         assert!(Instant::now() < deadline, "on_writable never woke");
@@ -4529,6 +4538,7 @@ struct StateReport {
     opened_first: bool,
     bytes: usize,
     aborted: bool,
+    ended: bool,
 }
 
 #[cfg(feature = "http2")]
@@ -4538,6 +4548,7 @@ struct Tally {
     saw_open_first: Option<bool>,
     bytes: usize,
     aborted: bool,
+    ended: bool,
     sender: Option<ServerStreamSender>,
     reports: mpsc::Sender<StateReport>,
 }
@@ -4550,6 +4561,7 @@ impl Drop for Tally {
             opened_first: self.saw_open_first == Some(true),
             bytes: self.bytes,
             aborted: self.aborted,
+            ended: self.ended,
         });
     }
 }
@@ -4580,6 +4592,7 @@ impl HttpService for StateService {
             saw_open_first: None,
             bytes: 0,
             aborted: false,
+            ended: false,
             sender: None,
             reports: self.reports.lock().unwrap().clone(),
         }))
@@ -4612,6 +4625,7 @@ impl HttpService for StateService {
                     ServerInbound::StreamData { pieces, end_stream } => {
                         tally.bytes += pieces.len_bytes();
                         if *end_stream {
+                            tally.ended = true;
                             finish = tally.sender.take();
                         }
                         if tally.name == "/kill" && tally.bytes >= 2 {
@@ -4656,7 +4670,8 @@ fn send_h2_bytes<S: Read + Write>(
 
 #[cfg(feature = "http2")]
 #[test]
-fn stream_state_reaches_only_its_own_frames_and_drops_once_on_end_reset_kill_and_loss() {
+fn stream_state_reaches_only_its_own_frames_and_is_dropped_after_its_last_frame_on_end_reset_cancel_and_loss()
+ {
     let (report_tx, report_rx) = mpsc::channel();
     let service = StateService {
         reports: Arc::new(Mutex::new(report_tx)),
@@ -4704,13 +4719,15 @@ fn stream_state_reaches_only_its_own_frames_and_drops_once_on_end_reset_kill_and
                 name: "/end-a".to_owned(),
                 opened_first: true,
                 bytes: 3,
-                aborted: false
+                aborted: false,
+                ended: true,
             },
             StateReport {
                 name: "/end-b".to_owned(),
                 opened_first: true,
                 bytes: 5,
-                aborted: false
+                aborted: false,
+                ended: true,
             },
         ]
     );
@@ -4765,7 +4782,7 @@ fn stream_state_reaches_only_its_own_frames_and_drops_once_on_end_reset_kill_and
     lattice.close();
     assert!(
         report_rx.try_recv().is_err(),
-        "a state was dropped more than once"
+        "a stream's state was reported after the server stopped"
     );
 }
 

@@ -16,8 +16,8 @@ use euhedral_io::{
 #[cfg(feature = "tls")]
 use euhedral_io::{Cancelled, KtlsSock, LimitPassed, TlsRecordType, TlsRecvDone};
 
-#[cfg(feature = "tls")]
 use crate::conn_info::ConnInfoCell;
+#[cfg(feature = "tls")]
 use crate::error::StreamAbortReason;
 use crate::frame::HttpService;
 #[cfg(feature = "tls")]

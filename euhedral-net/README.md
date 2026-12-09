@@ -213,15 +213,16 @@ downstream frame. `ServerResponder`, `DetachedResponder`, and `ServerStreamSende
   from every frame of that stream (never another stream's). The client side passes one to
   `EuhedralHttpClient::bidi_stream_source_with_state`, and `ClientResponseFrame::with_state` reaches
   it. The value is dropped once, after the stream's last frame, when the stream ends, is reset or
-  killed by the app, or loses its connection. A stream that is only canceled (`CancelHandle::cancel`)
-  keeps its value until the stream is removed. Access never waits: it returns
+  canceled (`CancelHandle::cancel`), or loses its connection. Access never waits: it returns
   `StateAccessError::Busy` if another frame of an unordered stream holds the value.
 - Connection readout (`conn_info::ConnInfoHandle`, `Send + Sync`, `Clone`): from
   `ServerResponder::conn_info()` or `ClientStreamHandle::conn_info()`. `request()` asks the
-  connection's own turn to read the kernel's smoothed `rtt_us`, `min_rtt_us` and `send_queue_bytes`
-  (bytes written and not yet acknowledged, from `TCP_INFO` and `TIOCOUTQ`); `latest()` returns the
-  newest sample. Linux and Android only; HTTP/3 streams have no handle, and a connection that moved
-  to kernel TLS offload keeps its last sample.
+  connection to take a sample of the kernel's smoothed `rtt_us`, `min_rtt_us`, `unsent_bytes`
+  (written and not yet sent) and `queued_bytes` (written and not yet acknowledged, so unsent plus
+  in flight); `latest()` returns the newest sample, whose fields can come from two neighboring
+  samples. Linux and Android only, also on connections with kernel TLS offload. HTTP/3 streams have
+  no handle. A retried or redirected client call keeps its handle and reads the connection it
+  runs on now.
 - No body cap: `u64::MAX` in `H1Limits::max_body_bytes`, `H2Config::max_body_bytes` and
   `H3Config::max_body_bytes`, with `max_body_bytes: None` on the route, lets one long-lived stream
   carry any number of bytes. The counters saturate and never wrap. Only the time limits

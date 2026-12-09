@@ -64,7 +64,7 @@ Closing a connection never drops an in-flight `AsyncIo` operation or strands a c
 | `ConnectionPool`, DNS routing, retry/redirect state, `live_tcp_conns` | Plain state inside `ClientCoordinator<P>`'s `SourceCell`. |
 | `OutboundCmd` queues | Unbounded `MpscQueue::with_pool`; bytes are bounded by the per-stream byte budget, which returns `Err(Refused)` with caller input untouched. |
 | Per-stream application state (`StreamState`) | One `ClaimCell` in an `Arc` shared by the stream's frames and its table entry. Access is a non-waiting claim (`Busy` if held); the value is dropped when the last holder lets go after the stream is removed. |
-| Connection readout (`ConnInfoCell`) | The connection's own turn reads the socket when asked and publishes plain atomics; handles only set a request flag, wake the source and load the atomics. |
+| Connection readout (`ConnInfoCell`) | The connection's own turn reads the socket when asked and publishes plain atomics; handles only set a request flag, wake the source and load the atomics. A server connection has one cell for all its streams; a client call owns its cell and whichever connection runs the call fills it in, so a retried call keeps its readout. |
 | `ControlInbox` / `Station` inbox | Unbounded `MpscQueue::with_pool` carrying only bounded-cardinality control, I/O completion, and credit events. |
 | Waiter handles (`CancelHandle`, `DrainHandle`, `PeerEofHandle`, `StreamTxBudget`) | Atomic flags + inline `ClaimCell` slots + `WeakReadySink`. Zero `MpmcQueue` and zero `QueueIngestSink` anywhere in `euhedral-net/src/`. |
 | Frame lifecycle (`execute`, `do_finally`, `recycle`) | Invoked only by `euhedral-core` workers. Non-core `Drop` paths drop frames plainly without running finalizers. |

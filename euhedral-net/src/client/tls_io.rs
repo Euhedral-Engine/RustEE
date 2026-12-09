@@ -10,8 +10,8 @@ use euhedral_io::{AsyncIo, IoBuf, IoDone, IoDoneVectored, IoFrame, OwnedSock, Ve
 #[cfg(feature = "tls")]
 use euhedral_io::{KtlsSock, TlsRecvDone};
 
-#[cfg(feature = "tls")]
 use crate::conn_info::ConnInfoCell;
+#[cfg(feature = "tls")]
 use crate::piece::{Piece, PieceChain};
 use crate::proto::TlsCloseKind;
 #[cfg(feature = "tls")]

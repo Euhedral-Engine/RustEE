@@ -106,8 +106,11 @@ pub struct TcpConnInfo {
     pub rtt_us: u32,
     /// Minimum round-trip time seen in the kernel's window, in microseconds, if reported.
     pub min_rtt_us: Option<u32>,
-    /// Bytes in the kernel send queue (written and not yet acknowledged).
-    pub send_queue_bytes: u32,
+    /// Bytes written to the socket that the kernel has not sent yet, if the kernel reports it.
+    pub unsent_bytes: Option<u32>,
+    /// Bytes written to the socket and not yet acknowledged by the peer: the unsent bytes plus
+    /// those sent and still in flight.
+    pub queued_bytes: u32,
 }
 
 /// The platform's file handle, borrowed: what `AsyncIo` reads, writes and renames through.
@@ -4009,11 +4012,11 @@ impl AsyncIo {
     }
 
     /// Reads the kernel's view of one connected TCP socket: smoothed round-trip time, minimum
-    /// round-trip time and the bytes still in the kernel send queue.
+    /// round-trip time, the bytes not yet sent and the bytes not yet acknowledged.
     ///
-    /// Two syscalls: `getsockopt(TCP_INFO)` and `ioctl(TIOCOUTQ)`. Neither blocks. The send queue
-    /// is every byte written and not yet acknowledged by the peer (unsent and in flight).
-    /// `min_rtt_us` is `None` when the running kernel's `TCP_INFO` is too short to carry it.
+    /// Two syscalls: `getsockopt(TCP_INFO)` and `ioctl(TIOCOUTQ)`. Neither blocks.
+    /// `min_rtt_us` and `unsent_bytes` are `None` when the running kernel's `TCP_INFO` is too
+    /// short to carry them (or has no minimum yet, for `min_rtt_us`).
     /// `socket` is a `RawSock` or a `&KtlsSock`. Returns [`io::ErrorKind::Unsupported`] on Windows.
     ///
     /// # Errors
@@ -4026,6 +4029,7 @@ impl AsyncIo {
             // `struct tcp_info` read as host-endian words; the kernel fills a prefix of it.
             const WORDS: usize = 64;
             const RTT_WORD: usize = 17;
+            const NOTSENT_WORD: usize = 36;
             const MIN_RTT_WORD: usize = 37;
             let mut words = [0u32; WORDS];
             let mut len = size_of::<[u32; WORDS]>() as libc::socklen_t;
@@ -4054,6 +4058,8 @@ impl AsyncIo {
             let min_rtt_us = (written >= (MIN_RTT_WORD + 1) * size_of::<u32>())
                 .then_some(words[MIN_RTT_WORD])
                 .filter(|&min| min != u32::MAX);
+            let unsent_bytes =
+                (written >= (NOTSENT_WORD + 1) * size_of::<u32>()).then_some(words[NOTSENT_WORD]);
             let mut queued: libc::c_int = 0;
             // SAFETY: `queued` is a live `c_int`, the argument type `TIOCOUTQ` writes.
             let rc = unsafe { libc::ioctl(socket, libc::TIOCOUTQ as _, &raw mut queued) };
@@ -4063,7 +4069,8 @@ impl AsyncIo {
             Ok(TcpConnInfo {
                 rtt_us: words[RTT_WORD],
                 min_rtt_us,
-                send_queue_bytes: u32::try_from(queued).unwrap_or(0),
+                unsent_bytes,
+                queued_bytes: u32::try_from(queued).unwrap_or(0),
             })
         }
         #[cfg(windows)]

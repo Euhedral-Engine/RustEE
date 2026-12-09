@@ -205,7 +205,8 @@ pub struct HttpServerConfig {
     pub read_chunk: usize,
     /// Maximum `OutboundCmd` items drained per connection per pump turn.
     pub outbound_drain_batch: usize,
-    /// Per-stream cap in bytes on unsent outbound response body data (`None` disables the cap).
+    /// Per-stream cap in bytes on unsent outbound response body data. `None` sets no bound at
+    /// all: nothing but the peer's flow control limits what a stream may queue.
     pub max_stream_tx_bytes: Option<usize>,
     /// Maximum HTTP/1.1 pipelined unary requests in flight per connection (must be at least 1).
     pub max_h1_pipelined_requests: usize,

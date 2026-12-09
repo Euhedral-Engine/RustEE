@@ -532,6 +532,7 @@ pub(crate) struct ClientCoordinator<P: RetryPolicy> {
     next_call_id: AtomicU64,
     counters: Arc<ClientCounters>,
     max_pending_send_bytes: usize,
+    default_alpn: AlpnPreference,
     source_queue_capacity: NonZeroUsize,
     state: SourceCell<CoordinatorState<P>>,
     station: Station<Self>,
@@ -551,6 +552,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         stop_source: Arc<ClientStopSource>,
     ) -> Arc<Self> {
         let max_pending_send_bytes = config.max_pending_send_bytes;
+        let default_alpn = config.default_alpn;
         let source_queue_capacity =
             NonZeroUsize::new(config.source_queue_capacity).expect("validated > 0");
         Arc::new_cyclic(|me: &Weak<Self>| Self {
@@ -560,6 +562,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             next_call_id: AtomicU64::new(1),
             counters: Arc::clone(&counters),
             max_pending_send_bytes,
+            default_alpn,
             source_queue_capacity,
             state: SourceCell::new(CoordinatorState {
                 config,
@@ -2960,6 +2963,15 @@ pub struct EuhedralHttpClient<P: RetryPolicy = NoRetryPolicy> {
 }
 
 impl<P: RetryPolicy> EuhedralHttpClient<P> {
+    /// The link for a streaming call's connection readout, or `None` when the call can only run
+    /// on HTTP/3.
+    fn conn_info_link_for(&self, options: &CallOptions) -> Option<Arc<ConnInfoLink>> {
+        let alpn = options
+            .alpn_preference
+            .unwrap_or(self.inner.coordinator.default_alpn);
+        (alpn != AlpnPreference::Http3Only).then(ConnInfoLink::for_call)
+    }
+
     /// Validates `config`, creates the client coordinator, stop source, and optional owned
     /// [`AsyncDnsResolver`], and attaches them to `lattice`.
     ///
@@ -3328,8 +3340,11 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             .unwrap_or(self.inner.coordinator.max_pending_send_bytes)
             .max(1);
         let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
-        let budget = Arc::new(PendingByteBudget::new(byte_cap));
-        let conn_info = ConnInfoLink::unbound();
+        let budget = Arc::new(PendingByteBudget::new(
+            byte_cap,
+            Some(Arc::clone(&self.inner.cancel_sink)),
+        ));
+        let conn_info = self.conn_info_link_for(&options);
         let stream_handle = ClientStreamHandle::with_byte_budget(
             token,
             outbound_q.producer(),
@@ -3337,7 +3352,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             Some(Arc::clone(&wake)),
             Arc::clone(&budget),
         )
-        .with_conn_info_link(Arc::clone(&conn_info));
+        .with_conn_info_link(conn_info.clone());
         let source = ClientResponseSource::with_wake(
             token,
             self.inner.coordinator.source_queue_capacity,
@@ -3359,7 +3374,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 cancel_handle,
                 outbound_rx: Some(outbound_q.consumer()),
                 byte_budget: Some(budget),
-                conn_info: Some(Arc::clone(&conn_info)),
+                conn_info,
                 delivery,
             })));
         Ok((stream_handle, source))
@@ -3461,8 +3476,11 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             .unwrap_or(self.inner.coordinator.max_pending_send_bytes)
             .max(1);
         let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
-        let budget = Arc::new(PendingByteBudget::new(byte_cap));
-        let conn_info = ConnInfoLink::unbound();
+        let budget = Arc::new(PendingByteBudget::new(
+            byte_cap,
+            Some(Arc::clone(&self.inner.cancel_sink)),
+        ));
+        let conn_info = self.conn_info_link_for(&options);
         let stream_handle = ClientStreamHandle::with_byte_budget(
             token,
             outbound_q.producer(),
@@ -3470,7 +3488,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             Some(wake),
             Arc::clone(&budget),
         )
-        .with_conn_info_link(Arc::clone(&conn_info));
+        .with_conn_info_link(conn_info.clone());
         let delivery = direct_delivery(handler, call_hash, kill_switch, cancel_handle.clone());
         self.inner
             .coordinator
@@ -3483,7 +3501,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 cancel_handle,
                 outbound_rx: Some(outbound_q.consumer()),
                 byte_budget: Some(budget),
-                conn_info: Some(Arc::clone(&conn_info)),
+                conn_info,
                 delivery,
             })));
         Ok(stream_handle)
