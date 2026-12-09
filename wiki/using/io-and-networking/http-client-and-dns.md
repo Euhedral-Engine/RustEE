@@ -22,7 +22,8 @@ Unlike general-purpose HTTP clients, `EuhedralHttpClient` sets no security or re
 | `server_stream_source(head, body, opts, handler)` | Complete `PieceChain` | [`ClientResponseSource`](../../../euhedral-net/src/client/mod.rs) (`LatticeSource`) whose frames invoke `handler` | `Result<(CancelHandle, Arc<ClientResponseSource>), Refused<...>>` |
 | `bidi_stream_source(head, opts)` | Incremental via `ClientStreamHandle` | `ClientResponseSource` yielding `ClientResponseFrame` events, no `handler` | `Result<(ClientStreamHandle, Arc<ClientResponseSource>), Refused<...>>` |
 
-- **Outbound streaming and cancellation:** `ClientStreamHandle` has non-blocking `send_pieces`, `send_trailers`, `complete` and `cancel`. When the `max_outbound_cmds` or `max_pending_send_bytes` limit is full, they return your input in `Err(Refused<T>)`. `CancelHandle::cancel()` aborts the call wherever it is (DNS, connect, backoff or an open stream).
+- **Per-stream state and connection info:** `bidi_stream_source_with_state` puts a `StreamState` on a stream; `ClientResponseFrame::with_state` reaches it from each response frame, and it is dropped once after the call. `ClientStreamHandle::conn_info()` reads the connection's round-trip time and send-queue bytes once the call is on a connection.
+- **Outbound streaming and cancellation:** `ClientStreamHandle` has non-blocking `send_pieces`, `send_trailers`, `complete` and `cancel`. When the `max_pending_send_bytes` budget is full, they return your input in `Err(Refused<T>)`. `CancelHandle::cancel()` aborts the call wherever it is (DNS, connect, backoff or an open stream).
 - **TLS truncation:** A read-to-close HTTP/1.1 response over TLS must end with `close_notify`; a bare TCP close fails with `NetError::TlsTruncated`.
 - **Graceful stop:** `client.stop(stopped_frame)` refuses new calls, drains or cancels active calls, and offers `stopped_frame` when the client is idle.
 

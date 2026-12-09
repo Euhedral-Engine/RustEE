@@ -19,12 +19,6 @@ fn client_config_validates_zero_caps_and_zero_timeouts() {
     assert_eq!(c.validate(), Err(ClientConfigError::ZeroOutboundDrainBatch));
 
     let c = ClientConfig {
-        max_outbound_cmds: 0,
-        ..ClientConfig::default()
-    };
-    assert_eq!(c.validate(), Err(ClientConfigError::ZeroMaxOutboundCmds));
-
-    let c = ClientConfig {
         max_pending_send_bytes: 0,
         ..ClientConfig::default()
     };

@@ -34,6 +34,7 @@ use quinn_proto::{
     ServerConfig as QuinnServerConfig, TransportConfig,
 };
 
+use super::conn::open_stream_slot;
 use crate::error::{
     ErrorReply, ErrorReplyContext, ServerErrorOrigin, StreamAbortReason, invoke_error_formatter,
 };
@@ -47,6 +48,7 @@ use crate::piece::PieceChain;
 use crate::proto::h3::frame::H3ErrorCode;
 use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit};
 use crate::station::{ReadyQueue, WeakReadySink};
+use crate::stream_state::StateSlot;
 use crate::timeouts::Timeouts;
 use crate::tls::TlsServerConfig;
 
@@ -285,6 +287,7 @@ struct H3ActiveStream {
     responder_state: Arc<AtomicU8>,
     credit: Option<Arc<StreamCredit>>,
     subgraph_source: Option<Arc<StreamSourceHandle>>,
+    stream_state: Option<Arc<StateSlot>>,
 }
 
 impl H3ActiveStream {
@@ -310,6 +313,7 @@ struct H3StreamDispatch {
     responder_state: Arc<AtomicU8>,
     credit: Option<Arc<StreamCredit>>,
     subgraph_source: Option<Arc<StreamSourceHandle>>,
+    stream_state: Option<Arc<StateSlot>>,
 }
 
 fn clone_h3_dispatch(s: &H3ActiveStream) -> H3StreamDispatch {
@@ -326,6 +330,7 @@ fn clone_h3_dispatch(s: &H3ActiveStream) -> H3StreamDispatch {
         responder_state: Arc::clone(&s.responder_state),
         credit: s.credit.clone(),
         subgraph_source: s.subgraph_source.clone(),
+        stream_state: s.stream_state.clone(),
     }
 }
 
@@ -490,7 +495,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
 
         let control_q = MpscQueue::<QuicControl>::with_pool(32, 2);
         let frame_control_q = MpscQueue::<ControlEvent>::with_pool(32, 2);
-        let outbound_q = MpscQueue::<OutboundCmd>::bounded(config.max_outbound_cmds);
+        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
         let events_pending = Arc::new(AtomicU64::new(0));
         let wake: Arc<dyn ShardWake> = Arc::new(QuicWakeImpl {
             events_pending: Arc::clone(&events_pending),
@@ -1345,6 +1350,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             src
         });
 
+        let stream_state = open_stream_slot(state.service.as_ref(), &head);
         let stream = H3ActiveStream {
             token,
             handle,
@@ -1369,6 +1375,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             responder_state: ServerResponder::new_shared_state(),
             credit: Some(credit),
             subgraph_source,
+            stream_state,
         };
         let dispatch = clone_h3_dispatch(&stream);
         let key = (handle.0, stream_id);
@@ -1792,7 +1799,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
             Arc::clone(&dispatch.responder_state),
         )
         .with_peer_eof(dispatch.peer_eof_handle.clone())
-        .with_tx_budget(dispatch.tx_budget.clone());
+        .with_tx_budget(dispatch.tx_budget.clone())
+        .with_stream_slot(dispatch.stream_state.clone());
         let rng_seed = state.next_rng();
         let frame = checkout_http_frame(
             &mut state.frame_manager,

@@ -59,9 +59,6 @@ use quic::{QuicControl, QuicEndpointSource};
 /// Default number of outbound commands drained per connection on each pump turn.
 pub const DEFAULT_OUTBOUND_DRAIN_BATCH: usize = 32;
 
-/// Default bounded `OutboundCmd` queue capacity per connection or QUIC endpoint.
-pub const DEFAULT_MAX_OUTBOUND_CMDS: usize = 1024;
-
 /// Default read chunk size in bytes for TCP `recv_frame_with` / `recv_tls_frame_with`.
 pub const DEFAULT_READ_CHUNK: usize = 16 * 1024;
 
@@ -127,8 +124,6 @@ pub enum HttpServerConfigError {
     ZeroReadChunk,
     /// `outbound_drain_batch` was zero.
     ZeroOutboundDrainBatch,
-    /// `max_outbound_cmds` was zero.
-    ZeroMaxOutboundCmds,
     /// `max_stream_tx_bytes` was set to `Some(0)`.
     ZeroMaxStreamTxBytes,
     /// `max_h1_pipelined_requests` was zero.
@@ -167,7 +162,6 @@ impl fmt::Display for HttpServerConfigError {
             Self::ZeroOutboundDrainBatch => {
                 f.write_str("outbound_drain_batch must be at least 1, got 0")
             }
-            Self::ZeroMaxOutboundCmds => f.write_str("max_outbound_cmds must be at least 1, got 0"),
             Self::ZeroMaxStreamTxBytes => {
                 f.write_str("max_stream_tx_bytes must be at least 1 when set, got 0")
             }
@@ -211,8 +205,6 @@ pub struct HttpServerConfig {
     pub read_chunk: usize,
     /// Maximum `OutboundCmd` items drained per connection per pump turn.
     pub outbound_drain_batch: usize,
-    /// Bounded capacity of each connection or QUIC endpoint `OutboundCmd` queue.
-    pub max_outbound_cmds: usize,
     /// Per-stream cap in bytes on unsent outbound response body data (`None` disables the cap).
     pub max_stream_tx_bytes: Option<usize>,
     /// Maximum HTTP/1.1 pipelined unary requests in flight per connection (must be at least 1).
@@ -261,7 +253,6 @@ impl Default for HttpServerConfig {
             max_connections: 1024,
             read_chunk: DEFAULT_READ_CHUNK,
             outbound_drain_batch: DEFAULT_OUTBOUND_DRAIN_BATCH,
-            max_outbound_cmds: DEFAULT_MAX_OUTBOUND_CMDS,
             max_stream_tx_bytes: Some(DEFAULT_MAX_STREAM_TX_BYTES),
             max_h1_pipelined_requests: DEFAULT_MAX_H1_PIPELINED_REQUESTS,
             tcp_nodelay: true,
@@ -313,9 +304,6 @@ impl HttpServerConfig {
         if self.outbound_drain_batch == 0 {
             return Err(HttpServerConfigError::ZeroOutboundDrainBatch);
         }
-        if self.max_outbound_cmds == 0 {
-            return Err(HttpServerConfigError::ZeroMaxOutboundCmds);
-        }
         if self.max_stream_tx_bytes == Some(0) {
             return Err(HttpServerConfigError::ZeroMaxStreamTxBytes);
         }
@@ -365,7 +353,6 @@ impl fmt::Debug for HttpServerConfig {
             .field("max_connections", &self.max_connections)
             .field("read_chunk", &self.read_chunk)
             .field("outbound_drain_batch", &self.outbound_drain_batch)
-            .field("max_outbound_cmds", &self.max_outbound_cmds)
             .field("max_stream_tx_bytes", &self.max_stream_tx_bytes)
             .field("max_h1_pipelined_requests", &self.max_h1_pipelined_requests)
             .field("tcp_nodelay", &self.tcp_nodelay)

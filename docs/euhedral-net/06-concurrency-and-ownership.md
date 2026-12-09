@@ -14,7 +14,7 @@ flowchart TB
     end
 
     subgraph Source["One LatticeSource (TcpConnSource / ClientConnSource / Station)"]
-        OutQ["OutboundCmd (bounded MpscQueue)"]
+        OutQ["OutboundCmd (unbounded MpscQueue, bytes bounded by budget)"]
         CtrlQ["ControlInbox / Station MpscQueue (unbounded)"]
         KeySlot["KeySlot (at most 1 Key frame in flight)"]
         Cell["SourceCell (plain codec, TLS, Timeouts, BufferPool, FrameManager)"]
@@ -26,11 +26,11 @@ flowchart TB
         Req["request(demand): asynchronous drain + key push via fast_receiver()"]
     end
 
-    Caller -->|"offer (Err(Refused) if full)"| OutQ
+    Caller -->|"offer (byte budget refuses first)"| OutQ
     IoDone -->|"post event"| CtrlQ
     Req -->|"take Key if work or timer due"| KeySlot
     KeySlot -->|"Key::execute enters Cell"| Cell
-    OutQ -->|"bounded batch drain"| Cell
+    OutQ -->|"batch drain"| Cell
     CtrlQ -->|"drain QueuedBatch + due Timeouts"| Cell
     Cell -->|"emit ready HttpFrame / waiter"| Ready
     Ready -->|"unordered frames until stop(&frame)"| Pull
@@ -62,7 +62,9 @@ Closing a connection never drops an in-flight `AsyncIo` operation or strands a c
 | Protocol codecs, TLS driver, `BufferPool`, `FrameManager`, `Timeouts`, `H1Pipeline` | Plain state inside the owning source's `SourceCell`. Accessed only while that source's single `KeySlot` frame executes. |
 | `ReadyQueue` (`peeked` + `Consumer`) | `SourceCell<ReadyFrames>` entered during `pull`, `request`, or `try_complete_if_drained`. Multi-producer `offer` uses `PointerMpscQueue` + `ClosableCount`. |
 | `ConnectionPool`, DNS routing, retry/redirect state, `live_tcp_conns` | Plain state inside `ClientCoordinator<P>`'s `SourceCell`. |
-| `OutboundCmd` queues | Bounded `MpscQueue::bounded(cap)`. Full or closed queues return `Err(Refused)` with caller input untouched. |
+| `OutboundCmd` queues | Unbounded `MpscQueue::with_pool`; bytes are bounded by the per-stream byte budget, which returns `Err(Refused)` with caller input untouched. |
+| Per-stream application state (`StreamState`) | One `ClaimCell` in an `Arc` shared by the stream's frames and its table entry. Access is a non-waiting claim (`Busy` if held); the value is dropped when the last holder lets go after the stream is removed. |
+| Connection readout (`ConnInfoCell`) | The connection's own turn reads the socket when asked and publishes plain atomics; handles only set a request flag, wake the source and load the atomics. |
 | `ControlInbox` / `Station` inbox | Unbounded `MpscQueue::with_pool` carrying only bounded-cardinality control, I/O completion, and credit events. |
 | Waiter handles (`CancelHandle`, `DrainHandle`, `PeerEofHandle`, `StreamTxBudget`) | Atomic flags + inline `ClaimCell` slots + `WeakReadySink`. Zero `MpmcQueue` and zero `QueueIngestSink` anywhere in `euhedral-net/src/`. |
 | Frame lifecycle (`execute`, `do_finally`, `recycle`) | Invoked only by `euhedral-core` workers. Non-core `Drop` paths drop frames plainly without running finalizers. |

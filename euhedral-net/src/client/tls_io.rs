@@ -38,6 +38,15 @@ pub(crate) enum TcpTransport {
 }
 
 impl TcpTransport {
+    /// The connection's socket while this turn still owns it (not after a kernel-TLS cutover).
+    pub(crate) fn raw_socket(&self) -> Option<euhedral_io::RawSock> {
+        match self {
+            Self::Plain(sock) => sock.as_ref().map(raw_sock),
+            #[cfg(feature = "tls")]
+            Self::Tls { sock, .. } => sock.as_ref().map(raw_sock),
+        }
+    }
+
     #[inline]
     pub(crate) fn close_kind(&self) -> TlsCloseKind {
         match self {

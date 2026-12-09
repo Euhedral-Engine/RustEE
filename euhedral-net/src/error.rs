@@ -273,7 +273,7 @@ impl Error for StreamClientError {}
 /// Why a non-blocking stream or call boundary refused input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefuseReason {
-    /// The bounded outbound command queue is full.
+    /// The stream's outbound byte budget has no room for the data.
     QueueFull,
     /// The stream or connection is already closed, completed, or reset.
     Closed,
@@ -286,7 +286,7 @@ pub enum RefuseReason {
 impl fmt::Display for RefuseReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::QueueFull => f.write_str("bounded outbound queue is full"),
+            Self::QueueFull => f.write_str("outbound byte budget is full"),
             Self::Closed => f.write_str("stream is already closed"),
             Self::Canceled => f.write_str("stream is canceled"),
             Self::InvalidState => f.write_str("operation is invalid for current stream state"),

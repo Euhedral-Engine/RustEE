@@ -7,6 +7,7 @@
 //! directly through [`FrameManager::get`] via [`checkout_http_frame`] (overwriting `FrameHeader`
 //! on every reuse so unordered randomization never sticks to subsequent ordered streams).
 
+use std::any::Any;
 use std::fmt;
 use std::mem::{offset_of, size_of, take};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -24,11 +25,13 @@ use euhedral_data_structures::queues::{
 };
 use euhedral_data_structures::sync::ClaimCell;
 
+use crate::conn_info::{ConnInfoHandle, ConnInfoLink};
 use crate::error::{
     ProtocolError, RefuseReason, Refused, ServerErrorOrigin, StreamAbortReason, StreamClientError,
 };
 use crate::message::{HeaderList, RequestHead, ResponseHead};
 use crate::piece::PieceChain;
+use crate::stream_state::{StateAccessError, StateSlot, StreamState, with_slot};
 
 /// Four-shape HTTP request/response streaming taxonomy governing auto-completion and stream-credit
 /// behavior across HTTP/1.1, HTTP/2, and HTTP/3.
@@ -203,7 +206,16 @@ impl ServerInbound {
     }
 }
 
-/// Caller-originated outbound command sent through a shard's bounded `MpscQueue::bounded`.
+/// Offers `cmd` to the unbounded outbound queue, which never refuses.
+#[inline]
+fn enqueue(outbound: &Producer<OutboundCmd, Multi>, cmd: OutboundCmd) {
+    let refused = outbound.offer(cmd).is_err();
+    debug_assert!(!refused, "unbounded outbound queue refused a command");
+}
+
+/// Caller-originated outbound command sent through a shard's unbounded `MpscQueue`.
+///
+/// The queue has no count limit; bytes are bounded by the per-stream byte budget.
 #[derive(Debug)]
 pub enum OutboundCmd {
     /// Send a complete response head and body and finish the response stream.
@@ -974,28 +986,15 @@ impl ResponderCore {
             body,
             end_stream: true,
         };
-        match self.outbound.offer(cmd) {
-            Ok(()) => {
-                let _ = self.state.compare_exchange(
-                    RESPONDER_SENDING,
-                    RESPONDER_RESPONDED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                self.notify_wake();
-                Ok(())
-            }
-            Err(OutboundCmd::Respond { head, body, .. }) => {
-                let _ = self.state.compare_exchange(
-                    RESPONDER_SENDING,
-                    expected_state,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                Err(Refused::new(RefuseReason::QueueFull, (head, body)))
-            }
-            Err(_) => unreachable!("offered Respond command"),
-        }
+        enqueue(&self.outbound, cmd);
+        let _ = self.state.compare_exchange(
+            RESPONDER_SENDING,
+            RESPONDER_RESPONDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.notify_wake();
+        Ok(())
     }
 
     fn open_stream_from(
@@ -1026,31 +1025,18 @@ impl ResponderCore {
             token: self.token,
             head,
         };
-        match self.outbound.offer(cmd) {
-            Ok(()) => {
-                self.notify_wake();
-                Ok(ServerStreamSender {
-                    token: self.token,
-                    outbound: self.outbound.clone(),
-                    wake: self.wake.clone(),
-                    cancel: self.cancel.clone(),
-                    drain: self.drain.clone(),
-                    peer_eof: self.peer_eof.clone(),
-                    tx_budget: self.tx_budget.clone(),
-                    closed: Arc::new(AtomicBool::new(false)),
-                })
-            }
-            Err(OutboundCmd::OpenStream { head, .. }) => {
-                let _ = self.state.compare_exchange(
-                    RESPONDER_STREAM_OPENED,
-                    expected_state,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                Err(Refused::new(RefuseReason::QueueFull, head))
-            }
-            Err(_) => unreachable!("offered OpenStream command"),
-        }
+        enqueue(&self.outbound, cmd);
+        self.notify_wake();
+        Ok(ServerStreamSender {
+            token: self.token,
+            outbound: self.outbound.clone(),
+            wake: self.wake.clone(),
+            cancel: self.cancel.clone(),
+            drain: self.drain.clone(),
+            peer_eof: self.peer_eof.clone(),
+            tx_budget: self.tx_budget.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     #[allow(
@@ -1088,28 +1074,15 @@ impl ResponderCore {
             headers,
             body,
         };
-        match self.outbound.offer(cmd) {
-            Ok(()) => {
-                let _ = self.state.compare_exchange(
-                    RESPONDER_SENDING,
-                    RESPONDER_RESPONDED,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                self.notify_wake();
-                Ok(())
-            }
-            Err(OutboundCmd::SendError { headers, body, .. }) => {
-                let _ = self.state.compare_exchange(
-                    RESPONDER_SENDING,
-                    expected_state,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                Err(Refused::new(RefuseReason::QueueFull, (headers, body)))
-            }
-            Err(_) => unreachable!("offered SendError command"),
-        }
+        enqueue(&self.outbound, cmd);
+        let _ = self.state.compare_exchange(
+            RESPONDER_SENDING,
+            RESPONDER_RESPONDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.notify_wake();
+        Ok(())
     }
 
     #[inline]
@@ -1122,19 +1095,21 @@ impl ResponderCore {
 
 /// Per-stream server response handle passed into [`HttpService::execute_frame`].
 ///
-/// Enqueues responses onto the shard's bounded [`OutboundCmd`] queue without locking, or yields a
+/// Enqueues responses onto the shard's [`OutboundCmd`] queue without locking, or yields a
 /// single-owner [`DetachedResponder`] via [`ServerResponder::take`] for asynchronous lattice
 /// completion. Any refusal returns the caller's [`ResponseHead`], [`HeaderList`], and
 /// [`PieceChain`] untouched and leaves responder state unchanged so the caller can decide whether
 /// to retry or abort.
 pub struct ServerResponder {
     core: ResponderCore,
+    stream_state: Option<Arc<StateSlot>>,
+    conn_info: Option<Arc<ConnInfoLink>>,
 }
 
 impl ServerResponder {
     /// Constructs a new [`ServerResponder`] sharing `state` across all frames of one stream.
     ///
-    /// Caller responses go through bounded `outbound`, while frame failure signals route through
+    /// Caller responses go through `outbound`, while frame failure signals route through
     /// non-refusable `control_inbox` so failures are never silently dropped when `outbound` is full.
     #[allow(
         clippy::too_many_arguments,
@@ -1163,6 +1138,8 @@ impl ServerResponder {
                 tx_budget: None,
                 state,
             },
+            stream_state: None,
+            conn_info: None,
         }
     }
 
@@ -1183,6 +1160,43 @@ impl ServerResponder {
         }
         self.core.tx_budget = tx_budget;
         self
+    }
+
+    /// Attaches the stream's [`StreamState`] slot; this responder, not its detached handles, holds
+    /// it, so the value is released with the frame.
+    #[inline]
+    pub(crate) fn with_stream_slot(mut self, slot: Option<Arc<StateSlot>>) -> Self {
+        self.stream_state = slot;
+        self
+    }
+
+    /// Attaches the link to the connection's info readout.
+    #[inline]
+    pub(crate) fn with_conn_info_link(mut self, link: Arc<ConnInfoLink>) -> Self {
+        self.conn_info = Some(link);
+        self
+    }
+
+    /// A clonable readout of the kernel state of the TCP connection this stream runs on, or
+    /// `None` on a connection that has none (HTTP/3).
+    pub fn conn_info(&self) -> Option<ConnInfoHandle> {
+        let link = self.conn_info.as_ref()?;
+        let wake = self.core.wake.as_ref()?;
+        Some(ConnInfoHandle::new(Arc::clone(link), Arc::clone(wake)))
+    }
+
+    /// Runs `f` on this stream's [`StreamState`] as a `T`, without waiting.
+    ///
+    /// The state is the value [`HttpService::open_stream_state`] returned when the stream opened.
+    /// It is never seen by another stream's frames. Frames of an ordered stream run one after
+    /// another, so the access never reports [`StateAccessError::Busy`] there; a frame of an
+    /// unordered stream that finds the state in use by another frame gets `Busy` and `f` does not
+    /// run. Not callable after the frame returns: keep what you need from `f`.
+    pub fn with_state<T: Any, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Result<R, StateAccessError> {
+        with_slot(self.stream_state.as_ref(), f)
     }
 
     /// Creates an initial shared responder state (`Pending`) for a new stream.
@@ -1297,7 +1311,7 @@ impl ServerResponder {
     /// Sends a complete response head and body and finishes the response stream (`end_stream = true`)
     /// across any [`CommunicationMethod`].
     ///
-    /// On refusal (canceled, detached, already responded, or bounded outbound queue full), returns
+    /// On refusal (canceled, detached, or already responded), returns
     /// `(head, body)` untouched.
     #[allow(
         clippy::result_large_err,
@@ -1494,8 +1508,8 @@ impl DetachedResponder {
     /// Sends a complete response head and body and finishes the response stream (`end_stream = true`)
     /// across any [`CommunicationMethod`].
     ///
-    /// On refusal (canceled, already responded/failed, or bounded outbound queue full), returns
-    /// `(head, body)` untouched and preserves `DetachedResponder` state when the queue is full.
+    /// On refusal (canceled, or already responded/failed), returns
+    /// `(head, body)` untouched.
     #[allow(
         clippy::result_large_err,
         reason = "returns caller head and body by value without heap allocation on refusal"
@@ -1511,7 +1525,7 @@ impl DetachedResponder {
     /// Opens a server-streaming response head (`ServerStream` or `Bidi`) and returns a
     /// [`ServerStreamSender`] for sending incremental pieces and trailers.
     ///
-    /// On refusal (wrong communication method, canceled, already responded/failed, or queue full),
+    /// On refusal (wrong communication method, canceled, or already responded/failed),
     /// returns `head` untouched and preserves `DetachedResponder` state when the queue is full.
     pub fn open_stream(
         &mut self,
@@ -1694,7 +1708,7 @@ impl ServerStreamSender {
     /// Enqueues response body `pieces` without blocking.
     ///
     /// Empty piece chains are a no-op returning `Ok(())`. On refusal (canceled, closed,
-    /// per-stream TX byte cap exceeded, or bounded outbound queue full), returns `pieces`
+    /// or per-stream TX byte cap exceeded), returns `pieces`
     /// untouched without mutating reserved byte counts.
     pub fn send_pieces(&self, pieces: PieceChain) -> Result<(), Refused<PieceChain>> {
         if self.is_canceled() {
@@ -1718,28 +1732,20 @@ impl ServerStreamSender {
                 }
             }
         }
-        match self.outbound.offer(OutboundCmd::SendPieces {
-            token: self.token,
-            pieces,
-        }) {
-            Ok(()) => {
-                self.notify_wake();
-                Ok(())
-            }
-            Err(OutboundCmd::SendPieces { pieces, .. }) => {
-                if let Some(budget) = &self.tx_budget {
-                    budget.release(byte_len);
-                }
-                Err(Refused::new(RefuseReason::QueueFull, pieces))
-            }
-            Err(_) => unreachable!("offered SendPieces command"),
-        }
+        enqueue(
+            &self.outbound,
+            OutboundCmd::SendPieces {
+                token: self.token,
+                pieces,
+            },
+        );
+        self.notify_wake();
+        Ok(())
     }
 
     /// Enqueues trailing headers and closes the outbound response stream.
     ///
-    /// On refusal (canceled, already closed, or bounded outbound queue full), returns `trailers`
-    /// untouched and leaves the stream open if the queue was full.
+    /// On refusal (canceled or already closed), returns `trailers` untouched.
     pub fn send_trailers(&self, trailers: HeaderList) -> Result<(), Refused<HeaderList>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, trailers));
@@ -1747,29 +1753,24 @@ impl ServerStreamSender {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, trailers));
         }
-        match self.outbound.offer(OutboundCmd::SendTrailers {
-            token: self.token,
-            trailers,
-        }) {
-            Ok(()) => {
-                if let Some(budget) = &self.tx_budget {
-                    budget.wake_waiter_unconditional();
-                }
-                self.notify_wake();
-                Ok(())
-            }
-            Err(OutboundCmd::SendTrailers { trailers, .. }) => {
-                self.closed.store(false, Ordering::SeqCst);
-                Err(Refused::new(RefuseReason::QueueFull, trailers))
-            }
-            Err(_) => unreachable!("offered SendTrailers command"),
+        enqueue(
+            &self.outbound,
+            OutboundCmd::SendTrailers {
+                token: self.token,
+                trailers,
+            },
+        );
+        if let Some(budget) = &self.tx_budget {
+            budget.wake_waiter_unconditional();
         }
+        self.notify_wake();
+        Ok(())
     }
 
     /// Completes the outbound response stream cleanly without trailers.
     ///
-    /// On refusal (canceled, already closed, or bounded outbound queue full), returns `self`
-    /// untouched without mutating stream state.
+    /// On refusal (canceled or already closed), returns `self` untouched without mutating
+    /// stream state.
     pub fn complete(self) -> Result<(), Refused<Self>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, self));
@@ -1777,14 +1778,7 @@ impl ServerStreamSender {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
-        if self
-            .outbound
-            .offer(OutboundCmd::Complete { token: self.token })
-            .is_err()
-        {
-            self.closed.store(false, Ordering::SeqCst);
-            return Err(Refused::new(RefuseReason::QueueFull, self));
-        }
+        enqueue(&self.outbound, OutboundCmd::Complete { token: self.token });
         if let Some(budget) = &self.tx_budget {
             budget.wake_waiter_unconditional();
         }
@@ -1794,22 +1788,18 @@ impl ServerStreamSender {
 
     /// Aborts the outbound response stream with `error`.
     ///
-    /// On refusal (already closed or bounded outbound queue full), returns `self` untouched.
+    /// On refusal (already closed), returns `self` untouched.
     pub fn reset(self, error: ProtocolError) -> Result<(), Refused<Self>> {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
-        if self
-            .outbound
-            .offer(OutboundCmd::Reset {
+        enqueue(
+            &self.outbound,
+            OutboundCmd::Reset {
                 token: self.token,
                 error,
-            })
-            .is_err()
-        {
-            self.closed.store(false, Ordering::SeqCst);
-            return Err(Refused::new(RefuseReason::QueueFull, self));
-        }
+            },
+        );
         if let Some(budget) = &self.tx_budget {
             budget.wake_waiter_unconditional();
         }
@@ -1900,6 +1890,7 @@ pub struct ClientStreamHandle {
     cancel: CancelHandle,
     half_closed: Arc<AtomicBool>,
     byte_budget: Option<Arc<PendingByteBudget>>,
+    conn_info: Option<Arc<ConnInfoLink>>,
 }
 
 impl ClientStreamHandle {
@@ -1917,6 +1908,7 @@ impl ClientStreamHandle {
             cancel,
             half_closed: Arc::new(AtomicBool::new(false)),
             byte_budget: None,
+            conn_info: None,
         }
     }
 
@@ -1935,7 +1927,25 @@ impl ClientStreamHandle {
             cancel,
             half_closed: Arc::new(AtomicBool::new(false)),
             byte_budget: Some(byte_budget),
+            conn_info: None,
         }
+    }
+
+    /// Attaches the link that the connection binds when it takes the call.
+    pub(crate) fn with_conn_info_link(mut self, link: Arc<ConnInfoLink>) -> Self {
+        self.conn_info = Some(link);
+        self
+    }
+
+    /// A clonable readout of the kernel state of the TCP connection this stream's call runs on.
+    ///
+    /// `None` when the stream was not opened through the client's bidi source. Until the call is
+    /// on a connection, [`ConnInfoHandle::request`] reports
+    /// [`ConnInfoError::NotConnected`](crate::conn_info::ConnInfoError::NotConnected).
+    pub fn conn_info(&self) -> Option<ConnInfoHandle> {
+        let link = self.conn_info.as_ref()?;
+        let wake = self.wake.as_ref()?;
+        Some(ConnInfoHandle::new(Arc::clone(link), Arc::clone(wake)))
     }
 
     /// Returns this stream's [`StreamToken`].
@@ -1957,10 +1967,10 @@ impl ClientStreamHandle {
         self.cancel.is_canceled()
     }
 
-    /// Enqueues request body `pieces` onto the bounded outbound queue.
+    /// Enqueues request body `pieces` onto the outbound queue.
     ///
     /// Empty chains are a no-op returning `Ok(())`. On refusal (canceled, half-closed, pending
-    /// byte budget exceeded, or bounded outbound queue full), returns `pieces` untouched.
+    /// or pending byte budget exceeded), returns `pieces` untouched.
     pub fn send_pieces(&self, pieces: PieceChain) -> Result<(), Refused<PieceChain>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, pieces));
@@ -1977,27 +1987,20 @@ impl ClientStreamHandle {
         {
             return Err(Refused::new(RefuseReason::QueueFull, pieces));
         }
-        match self.outbound.offer(OutboundCmd::SendPieces {
-            token: self.token,
-            pieces,
-        }) {
-            Ok(()) => {
-                self.notify_wake();
-                Ok(())
-            }
-            Err(OutboundCmd::SendPieces { pieces, .. }) => {
-                if let Some(budget) = &self.byte_budget {
-                    budget.release(piece_bytes);
-                }
-                Err(Refused::new(RefuseReason::QueueFull, pieces))
-            }
-            Err(_) => unreachable!("offered SendPieces command"),
-        }
+        enqueue(
+            &self.outbound,
+            OutboundCmd::SendPieces {
+                token: self.token,
+                pieces,
+            },
+        );
+        self.notify_wake();
+        Ok(())
     }
 
     /// Enqueues request trailing headers and half-closes the request stream.
     ///
-    /// On refusal (canceled, already half-closed, or queue full), returns `trailers` untouched.
+    /// On refusal (canceled or already half-closed), returns `trailers` untouched.
     pub fn send_trailers(&self, trailers: HeaderList) -> Result<(), Refused<HeaderList>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, trailers));
@@ -2005,25 +2008,20 @@ impl ClientStreamHandle {
         if self.half_closed.swap(true, Ordering::AcqRel) {
             return Err(Refused::new(RefuseReason::Closed, trailers));
         }
-        match self.outbound.offer(OutboundCmd::SendTrailers {
-            token: self.token,
-            trailers,
-        }) {
-            Ok(()) => {
-                self.notify_wake();
-                Ok(())
-            }
-            Err(OutboundCmd::SendTrailers { trailers, .. }) => {
-                self.half_closed.store(false, Ordering::Release);
-                Err(Refused::new(RefuseReason::QueueFull, trailers))
-            }
-            Err(_) => unreachable!("offered SendTrailers command"),
-        }
+        enqueue(
+            &self.outbound,
+            OutboundCmd::SendTrailers {
+                token: self.token,
+                trailers,
+            },
+        );
+        self.notify_wake();
+        Ok(())
     }
 
     /// Half-closes the outbound request stream cleanly without trailers.
     ///
-    /// On refusal (canceled, already half-closed, or bounded outbound queue full), returns `self`
+    /// On refusal (canceled or already half-closed), returns `self`
     /// untouched without mutating stream state.
     pub fn complete(self) -> Result<(), Refused<Self>> {
         if self.is_canceled() {
@@ -2032,50 +2030,36 @@ impl ClientStreamHandle {
         if self.half_closed.swap(true, Ordering::AcqRel) {
             return Err(Refused::new(RefuseReason::Closed, self));
         }
-        if self
-            .outbound
-            .offer(OutboundCmd::Complete { token: self.token })
-            .is_err()
-        {
-            self.half_closed.store(false, Ordering::Release);
-            return Err(Refused::new(RefuseReason::QueueFull, self));
-        }
+        enqueue(&self.outbound, OutboundCmd::Complete { token: self.token });
         self.notify_wake();
         Ok(())
     }
 
-    /// Cancels the stream immediately, setting the shared `kill_switch` and best-effort enqueuing
-    /// a `Reset(Canceled)` command.
+    /// Cancels the stream immediately, setting the shared `kill_switch` and enqueuing a
+    /// `Reset(Canceled)` command.
     pub fn cancel(&self) {
         self.half_closed.store(true, Ordering::Release);
         self.cancel.cancel();
-        if self
-            .outbound
-            .offer(OutboundCmd::Reset {
+        enqueue(
+            &self.outbound,
+            OutboundCmd::Reset {
                 token: self.token,
                 error: ProtocolError::Canceled,
-            })
-            .is_ok()
-        {
-            self.notify_wake();
-        }
+            },
+        );
+        self.notify_wake();
     }
 
     /// Aborts the stream with an explicit [`StreamClientError`] and sets the shared `kill_switch`.
     ///
-    /// On refusal (`QueueFull`), returns `self` completely untouched without setting `half_closed`
-    /// or tripping `kill_switch`.
     pub fn error(self, cause: StreamClientError) -> Result<(), Refused<Self>> {
-        if self
-            .outbound
-            .offer(OutboundCmd::Reset {
+        enqueue(
+            &self.outbound,
+            OutboundCmd::Reset {
                 token: self.token,
                 error: cause.to_protocol_error(),
-            })
-            .is_err()
-        {
-            return Err(Refused::new(RefuseReason::QueueFull, self));
-        }
+            },
+        );
         self.half_closed.store(true, Ordering::Release);
         self.cancel.cancel();
         self.notify_wake();
@@ -2493,7 +2477,8 @@ pub enum RouteDecision {
         method: CommunicationMethod,
         /// `true` keeps frames of one stream ordered on one routing hash; `false` spreads them.
         ordered: bool,
-        /// Optional per-route body byte limit override.
+        /// Optional per-route body byte limit override. `None` adds no route limit, so only the
+        /// protocol limit applies (`u64::MAX` there means no cap at all, for a long-lived stream).
         max_body_bytes: Option<usize>,
     },
     /// Attach a dedicated per-stream [`StreamSourceHandle`] to `receiver`.
@@ -2542,6 +2527,16 @@ impl fmt::Debug for RouteDecision {
 pub trait HttpService: Clone + Send + Sync + 'static {
     /// Inspects the parsed request head before body frames are emitted.
     fn classify(&self, head: &RequestHead) -> RouteDecision;
+
+    /// Returns the state to attach to a stream that is opening, or `None` for none.
+    ///
+    /// Called once per stream, on the connection's thread, after [`classify`](Self::classify) chose
+    /// to handle it and before the stream's first frame. Every frame of the stream reaches the value
+    /// through [`ServerResponder::with_state`]; it is dropped after the stream's last frame.
+    fn open_stream_state(&self, head: &RequestHead) -> Option<StreamState> {
+        let _ = head;
+        None
+    }
 
     /// Executes one inbound request or stream frame on a lattice worker.
     fn execute_frame(

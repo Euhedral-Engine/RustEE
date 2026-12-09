@@ -234,7 +234,10 @@ pub struct H2Config {
     pub fair_quantum_bytes: u32,
     /// Maximum `1xx` interim responses accepted per client stream.
     pub max_interim_responses: usize,
-    /// Maximum cumulative body bytes accepted per inbound stream.
+    /// Maximum cumulative body bytes accepted per inbound stream (default 16 MiB).
+    ///
+    /// `u64::MAX` means no cap, for a long-lived stream whose body is not bounded; the counter
+    /// never wraps, and the stream is then limited only by flow control and its deadline.
     pub max_body_bytes: u64,
     /// Whether cleartext `h2c` prior-knowledge connections are enabled by the transport driver.
     pub enable_h2c_prior_knowledge: bool,

@@ -23,6 +23,7 @@ use euhedral_io::{KtlsSock, TlsRecordType, TlsRecvDone};
 #[cfg(feature = "tls")]
 use rustls_pki_types::ServerName;
 
+use crate::conn_info::ConnInfoCell;
 use crate::error::ProtocolError;
 use crate::frame::OutboundCmd;
 use crate::message::{ConnectionMode, HeaderList, ResponseHead};
@@ -192,6 +193,7 @@ pub(crate) struct ClientConnSource<P: RetryPolicy> {
     stop_source: Arc<ClientStopSource>,
     stop_notified: AtomicBool,
     idle_stale_flag: Arc<AtomicBool>,
+    info: Arc<ConnInfoCell>,
     frame_seed: AtomicU64,
     state: SourceCell<ConnState<P>>,
     station: Station<Self>,
@@ -217,6 +219,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 stop_source,
                 stop_notified: AtomicBool::new(false),
                 idle_stale_flag: Arc::clone(&idle_stale_flag),
+                info: ConnInfoCell::new(),
                 frame_seed: AtomicU64::new(seed),
                 state: SourceCell::new(ConnState {
                     conn_id,
@@ -803,6 +806,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         }
 
         let is_streaming = call.method.is_client_streaming();
+        if let Some(link) = &call.conn_info {
+            link.bind(&self.info);
+        }
         state.h1_call = Some(ActiveH1Call {
             call,
             request_body_done: !is_streaming,
@@ -950,6 +956,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             }
         };
 
+        if let Some(link) = &call.conn_info {
+            link.bind(&self.info);
+        }
         state.h2_call_to_stream.insert(call_id, stream_id);
         state.h2_streams.insert(
             stream_id,
@@ -980,6 +989,10 @@ impl<P: RetryPolicy> ClientConnSource<P> {
     }
 
     fn on_call_wake(self: &Arc<Self>, state: &mut ConnState<P>, call_id: u64) {
+        if let Some(io) = state.io.upgrade() {
+            self.info
+                .sample_if_requested(&io, state.transport.raw_socket());
+        }
         // 1. Connecting call canceled?
         if state
             .connecting

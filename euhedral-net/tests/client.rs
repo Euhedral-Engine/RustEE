@@ -42,6 +42,7 @@ use euhedral_net::message::{
 use euhedral_net::piece::{Piece, PieceChain};
 use euhedral_net::proto::h1::{H1Limits, TrailerPolicy};
 use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, HttpServerHandle};
+use euhedral_net::stream_state::StreamState;
 #[cfg(feature = "http3")]
 use euhedral_net::tls::TlsProtocolVersion;
 #[cfg(feature = "tls")]
@@ -1754,6 +1755,103 @@ fn bidi_stream_source_delivers_events_via_lattice_source_pull() {
     assert_eq!(body, b"PULL-ME");
 
     rig.shutdown_and_verify();
+}
+
+/// A client stream's state: counts the frames that reach it and reports once when dropped.
+struct CallProbe {
+    frames: usize,
+    dropped: mpsc::Sender<usize>,
+}
+
+impl Drop for CallProbe {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(self.frames);
+    }
+}
+
+#[test]
+fn client_stream_state_reaches_each_frame_and_is_dropped_once_after_the_call() {
+    let srv_cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    let rig = Rig::start(
+        vec![(srv_cfg, ClientTestService::default())],
+        ClientConfig::default(),
+        Clock::wall(),
+    );
+    let addr = rig.servers[0].tcp_addr().unwrap();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+
+    let req = RequestHead::new(Method::Post, Piece::from_static(b"/bidi"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").unwrap());
+    let (stream, source) = rig
+        .client
+        .bidi_stream_source_with_state(
+            req,
+            CallOptions::default()
+                .with_explicit_addr(addr)
+                .with_alpn(AlpnPreference::Http1Only),
+            StreamState::new(CallProbe {
+                frames: 0,
+                dropped: dropped_tx,
+            }),
+        )
+        .expect("bidi_stream_source_with_state accepted");
+    let info = stream.conn_info().expect("a bidi stream has a readout");
+    stream
+        .send_pieces(PieceChain::single(Piece::from_static(b"state")))
+        .unwrap();
+    stream.complete().unwrap();
+
+    let mut frames = 0;
+    let mut got_complete = false;
+    let mut requested = false;
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !got_complete {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out pulling ClientResponseSource frames"
+        );
+        let pulled = source.pull(
+            &mut |frame| {
+                let mut typed = frame
+                    .downcast::<ClientResponseFrame>()
+                    .expect("ClientResponseFrame");
+                typed
+                    .with_state::<CallProbe, _>(|probe| probe.frames += 1)
+                    .expect("the call's state reaches its frame");
+                frames += 1;
+                if let ClientResponseEvent::Complete { .. } = typed.take_event().expect("event") {
+                    got_complete = true;
+                }
+            },
+            &mut |_| false,
+            16,
+        );
+        if pulled > 0 && !requested {
+            // The head arrived, so the call is on its connection.
+            info.request().expect("the call is on a connection");
+            requested = true;
+        }
+        if pulled == 0 {
+            thread::yield_now();
+        }
+    }
+    assert!(frames >= 2, "head and completion are separate frames");
+    assert_eq!(
+        recv_patience(&dropped_rx, "the call's state dropped"),
+        frames,
+        "every frame ran against the one state"
+    );
+
+    drop(source);
+    rig.shutdown_and_verify();
+    assert!(
+        dropped_rx.try_recv().is_err(),
+        "the state was dropped more than once"
+    );
 }
 
 #[test]

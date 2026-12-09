@@ -80,7 +80,7 @@ pub struct H1Limits {
     /// Maximum number of header fields per head.
     pub max_headers: usize,
     /// Maximum cumulative decoded body bytes per message (`Content-Length`, chunked, or
-    /// read-to-close).
+    /// read-to-close). `u64::MAX` means no cap.
     pub max_body_bytes: u64,
     /// Whether `Transfer-Encoding: chunked` requests are accepted (`false` answers `411`).
     pub allow_chunked_requests: bool,
