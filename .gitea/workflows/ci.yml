@@ -276,6 +276,17 @@ jobs:
             cargo clippy --target x86_64-pc-windows-gnu -p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings
           fi
 
+      - name: Add the Android target (gitea)
+        if: runner.os == 'Linux'
+        run: |
+          eval "$(mise env -s bash)"
+          rustup target add aarch64-linux-android
+
+      # euhedral-net's HTTP/2 client builds for Android; its default features need the Android NDK, so they are left out.
+      - name: Check, Android target
+        if: runner.os == 'Linux'
+        run: cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2
+
       # An unresolved link or a bad doc attribute is an error here (the doc lints are not clippy's). A comment-only change
       # gets the same check in `lint`.
       - name: Rustdoc
