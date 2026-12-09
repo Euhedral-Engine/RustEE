@@ -24,6 +24,17 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = ["cargo", "miri", "test"]
+BASE_DEFINITION_TAG = " (base definition)"
+
+
+def matrix_commands(matrix, skip_base_definitions=False):
+    """Commands from an `affected.py` matrix, optionally skipping base-definition shards."""
+    return [
+        c
+        for entry in matrix["include"]
+        if not (skip_base_definitions and BASE_DEFINITION_TAG in entry.get("name", ""))
+        for c in entry["commands"].split("\n")
+    ]
 
 
 def build_command(command):
@@ -117,7 +128,7 @@ def main(argv=None):
         with open(args.miri_shards) as f:
             commands = [c for shard in json.load(f) for c in shard["commands"]]
     else:
-        commands = [c for entry in json.loads(args.matrix)["include"] for c in entry["commands"].split("\n")]
+        commands = matrix_commands(json.loads(args.matrix), skip_base_definitions=args.check_names)
     if args.check_names:
         problems = check_names(commands)
         print("\n".join(problems))

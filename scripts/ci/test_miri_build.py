@@ -87,6 +87,40 @@ class StaleNames(unittest.TestCase):
             ["cargo", "miri", "test", "-p", "x", "--features", "fake", "--lib", "--", "--list", "--format", "terse"],
         )
 
+    def test_check_names_skips_base_definition_entries_but_checks_pr_shards(self):
+        matrix = {
+            "include": [
+                {"name": "gpu: single-threaded (1)", "commands": "cargo miri test -p x --lib -- a::tests"},
+                {
+                    "name": "gpu: single-threaded (1) (base definition)",
+                    "commands": "cargo miri test -p x --lib -- deleted::tests",
+                },
+                {
+                    "name": "gpu: threads (base definition) (seeds 0..8)",
+                    "commands": "cargo miri test -p x --lib -- --exact deleted::tests::gone",
+                },
+            ]
+        }
+        # Builds still include base-definition shards so surviving tests run.
+        self.assertEqual(len(M.matrix_commands(matrix, skip_base_definitions=False)), 3)
+        # Name checks skip base-definition entries (both plain and seed-split) while checking PR shards.
+        checked = M.matrix_commands(matrix, skip_base_definitions=True)
+        self.assertEqual(checked, ["cargo miri test -p x --lib -- a::tests"])
+        self.assertEqual(M.check_names(checked, lambda _: self.TESTS), [])
+
+        # A stale name in a PR-defined shard still fails.
+        stale_matrix = {
+            "include": [
+                {"name": "gpu: single-threaded (1)", "commands": "cargo miri test -p x --lib -- stale::tests"},
+                {
+                    "name": "gpu: single-threaded (1) (base definition)",
+                    "commands": "cargo miri test -p x --lib -- deleted::tests",
+                },
+            ]
+        }
+        checked_stale = M.matrix_commands(stale_matrix, skip_base_definitions=True)
+        self.assertEqual(len(M.check_names(checked_stale, lambda _: self.TESTS)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

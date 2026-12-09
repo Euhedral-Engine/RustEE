@@ -19,7 +19,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 | [`lanes`](src/lanes.rs) | `open_shared_lanes`: a device's lanes as a typed pool that any worker submits to (`SharedLanes`), for an ordered `WorkPool` over its lanes. |
 | [`cuda::texture`](src/cuda/texture.rs) | `TexObject`, `View`: texture objects over pitched device memory (filter, address and coordinate modes). |
 | [`tensor_map`](src/tensor_map.rs), [`cuda::tensor_map`](src/cuda/tensor_map.rs) | `TensorMap`, `TiledMap`: the tensor map a kernel takes by value for the Tensor Memory Accelerator (compute capability 9.0 and newer); `TensorMap::tiled` encodes one, `TensorMap::fake` (feature `fake`) stands in without a driver. |
-| [`graph_cache`](src/graph_cache.rs) | `GraphCache`: an owned lane's graphs by key, `SharedGraphCache`: the same through a shared lane for any number of workers, `GraphBody`, `Ran`. |
+| [`graph_cache`](src/graph_cache/mod.rs) | `GraphCache`: an owned lane's graphs by key, `SharedGraphCache`: the same through a shared lane for any number of workers, `GraphBody`, `Ran`. |
 | [`hold`](src/hold.rs) | `GraphHold`: what the work of a run on a shared lane reads, held by the caller until the work ended. |
 | [`args`](src/args.rs) | `KernelArg`, `Args` (the typed argument builder, rewritable in place), `Launch` (geometry and the programmatic-launch flag), `Dim3`. |
 | [`error`](src/error.rs) | `GpuError`, the one error type. |
