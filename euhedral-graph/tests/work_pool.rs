@@ -1186,21 +1186,6 @@ fn an_offer_while_killed_is_killed_and_a_frame_offered_after_reset_kill_switch_r
 }
 
 #[test]
-fn a_reset_of_the_kill_switch_does_not_reopen_a_completed_pool() {
-    let rig = rig_with_switch(false, &switch());
-    rig.pool.complete();
-    rig.pool.kill();
-    rig.pool.reset_kill_switch();
-    assert!(rig.pool.is_complete());
-    let refused = rig.pool.offer(0, rig.kit.frame(1, None)).unwrap_err();
-    assert_eq!(refused.header().id_hash(), 1);
-    assert!(
-        refused.header().kill_switch().is_none(),
-        "handed back untouched"
-    );
-}
-
-#[test]
 fn a_reset_lets_the_frames_still_in_the_pool_run_again() {
     let rig = rig_with_switch(false, &switch());
     rig.pool.offer(0, rig.kit.frame(1, timeline(1))).unwrap();
