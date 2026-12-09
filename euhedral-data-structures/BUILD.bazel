@@ -53,6 +53,7 @@ rust_library(
             "tests/unit/queues/chunk_loom.rs",
             "tests/unit/queues/core.rs",
             "tests/unit/queues/plain_queue.rs",
+            "tests/unit/sync/arc_cell.rs",
             "tests/unit/sync/claim_cell.rs",
             "tests/unit/sync/claim_cell_loom.rs",
             "tests/unit/sync/lifecycle.rs",
