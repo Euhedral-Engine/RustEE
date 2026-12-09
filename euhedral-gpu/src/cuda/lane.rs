@@ -3,35 +3,30 @@
 //! The state workers share is atomic (the marker ring, see `ring`); the driver serializes the launches it gets on the
 //! stream. A retirement names the slot its callback fills (see `retire`), so nothing is claimed or queued.
 
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use euhedral_graph::{ControlError, LaneControl, LaneId, Marker, RetireSlot};
 
-use crate::api::check_pitched;
 use crate::{
-    Args, GpuError, GraphHold, Kernel, Lane, LaneEnqueue, LaneStream, Launch, MAX_ARGS,
-    POISONED_STATUS, RawStream,
+    Args, GpuError, GraphHold, Lane, LaneEnqueue, LaneStream, Launch, POISONED_STATUS, RawStream,
 };
 
-use euhedral_memory::PitchedCopy;
-use euhedral_memory::cuda::{CuStream, Memcpy2D};
+use euhedral_memory::cuda::CuStream;
 
-use super::launch::{issue, launch_call, supported};
 use super::stream::{CudaQueue, LaneFork};
 use super::{CudaEnqueue, CudaGpu, CudaKernel, from_cuda};
 
 /// What a submission to a shared CUDA lane enqueues.
 #[derive(Debug)]
 pub struct CudaLaneEnqueue<'a> {
-    queue: &'a CudaQueue,
-    /// The private stream lent to library calls, if one was (see `LaneFork`).
-    fork: &'a LaneFork<'a>,
+    inner: CudaEnqueue<'a>,
 }
 
-impl CudaLaneEnqueue<'_> {
-    fn gpu(&self) -> &CudaGpu {
-        &self.queue.gpu
+impl<'a> CudaLaneEnqueue<'a> {
+    fn new(queue: &'a CudaQueue, fork: &'a LaneFork<'a>) -> Self {
+        Self {
+            inner: CudaEnqueue::on_lane_direct(&queue.gpu, queue, fork),
+        }
     }
 }
 
@@ -44,37 +39,8 @@ impl LaneEnqueue for CudaLaneEnqueue<'_> {
         launch: Launch,
         args: &Args,
     ) -> Result<(), GpuError> {
-        kernel.check_shared(&launch)?;
-        if let Some(expected) = kernel.parameter_sizes()
-            && (expected.len() != args.len()
-                || expected
-                    .iter()
-                    .zip(args.sizes())
-                    .any(|(e, g)| *e as usize != g))
-        {
-            let got: Vec<usize> = args.sizes().collect();
-            return Err(GpuError::Args(format!(
-                "{}: expected sizes {expected:?}, got {got:?}",
-                kernel.name()
-            )));
-        }
-        let fns = &self.gpu().fns;
-        supported(fns, &launch)?;
-        // The argument addresses go on the stack: a launch allocates nothing.
-        let mut pointers = [std::ptr::null_mut::<c_void>(); MAX_ARGS];
-        if args.pointers_into(&mut pointers).is_none() {
-            return Err(GpuError::Args(format!(
-                "{}: {} arguments, at most {MAX_ARGS}",
-                kernel.name(),
-                args.len()
-            )));
-        }
-        let (func, params, stream) = (kernel.raw(), pointers.as_mut_ptr(), self.fork.current());
-        // SAFETY: the caller's contract (arguments match the kernel; addresses valid until retired); the pointers
-        // address `args`, which outlives the call; the context is current (`Lane::submit`).
-        self.gpu().check(launch_call(&launch), unsafe {
-            issue(fns, func, &launch, stream, params)
-        })
+        // SAFETY: caller upholds the `LaneEnqueue::launch` contract.
+        unsafe { self.inner.launch(kernel, launch, args) }
     }
 
     unsafe fn copy_to_device(
@@ -83,11 +49,8 @@ impl LaneEnqueue for CudaLaneEnqueue<'_> {
         src: *const u8,
         bytes: usize,
     ) -> Result<(), GpuError> {
-        let f = self.gpu().device().driver.fns.memcpy_htod_async;
-        // SAFETY: the caller's contract (valid ranges untouched until retired); the context is current.
-        self.gpu().check("cuMemcpyHtoDAsync", unsafe {
-            f(dst, src.cast::<c_void>(), bytes, self.fork.current())
-        })
+        // SAFETY: caller upholds the `LaneEnqueue::copy_to_device` contract.
+        unsafe { self.inner.copy_to_device(dst, src, bytes) }
     }
 
     unsafe fn copy_to_host(
@@ -96,19 +59,13 @@ impl LaneEnqueue for CudaLaneEnqueue<'_> {
         src: u64,
         bytes: usize,
     ) -> Result<(), GpuError> {
-        let f = self.gpu().device().driver.fns.memcpy_dtoh_async;
-        // SAFETY: as above.
-        self.gpu().check("cuMemcpyDtoHAsync", unsafe {
-            f(dst.cast::<c_void>(), src, bytes, self.fork.current())
-        })
+        // SAFETY: caller upholds the `LaneEnqueue::copy_to_host` contract.
+        unsafe { self.inner.copy_to_host(dst, src, bytes) }
     }
 
     unsafe fn copy_on_device(&mut self, dst: u64, src: u64, bytes: usize) -> Result<(), GpuError> {
-        let f = self.gpu().device().driver.fns.memcpy_dtod_async;
-        // SAFETY: as above.
-        self.gpu().check("cuMemcpyDtoDAsync", unsafe {
-            f(dst, src, bytes, self.fork.current())
-        })
+        // SAFETY: caller upholds the `LaneEnqueue::copy_on_device` contract.
+        unsafe { self.inner.copy_on_device(dst, src, bytes) }
     }
 
     unsafe fn copy_pitched_on_device(
@@ -120,42 +77,16 @@ impl LaneEnqueue for CudaLaneEnqueue<'_> {
         row_bytes: usize,
         rows: usize,
     ) -> Result<(), GpuError> {
-        check_pitched(dst_pitch, src_pitch, row_bytes, rows)?;
-        if rows == 0 || row_bytes == 0 {
-            return Ok(());
+        // SAFETY: caller upholds the `LaneEnqueue::copy_pitched_on_device` contract.
+        unsafe {
+            self.inner
+                .copy_pitched_on_device(dst, dst_pitch, src, src_pitch, row_bytes, rows)
         }
-        let stream = self.fork.current();
-        if rows == 1 || (dst_pitch == row_bytes && src_pitch == row_bytes) {
-            let f = self.gpu().device().driver.fns.memcpy_dtod_async;
-            // SAFETY: as above; the rows are contiguous, so the range is `rows * row_bytes`.
-            return self.gpu().check("cuMemcpyDtoDAsync", unsafe {
-                f(dst, src, row_bytes * rows, stream)
-            });
-        }
-        let description = Memcpy2D::pitched(
-            true,
-            true,
-            &PitchedCopy {
-                src,
-                src_pitch: src_pitch as u64,
-                dst,
-                dst_pitch: dst_pitch as u64,
-                row_bytes: row_bytes as u64,
-                rows: rows as u64,
-            },
-        );
-        let f = self.gpu().device().driver.fns.memcpy_2d_async;
-        // SAFETY: as above, for every row; the description outlives the call, which reads it before it returns.
-        self.gpu()
-            .check("cuMemcpy2DAsync", unsafe { f(&description, stream) })
     }
 
     unsafe fn memset(&mut self, dst: u64, value: u8, bytes: usize) -> Result<(), GpuError> {
-        let f = self.gpu().device().driver.fns.memset_d8_async;
-        // SAFETY: as above.
-        self.gpu().check("cuMemsetD8Async", unsafe {
-            f(dst, value, bytes, self.fork.current())
-        })
+        // SAFETY: caller upholds the `LaneEnqueue::memset` contract.
+        unsafe { self.inner.memset(dst, value, bytes) }
     }
 }
 
@@ -163,7 +94,7 @@ impl LaneStream for CudaLaneEnqueue<'_> {
     type Raw = CuStream;
 
     fn raw_stream(&self) -> Option<RawStream<'_, CuStream>> {
-        self.fork.private().map(RawStream::new)
+        self.inner.raw_stream()
     }
 }
 
@@ -191,10 +122,7 @@ impl Lane for CudaQueue {
         self.gpu.poison.check()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
         let fork = LaneFork::new(self);
-        let result = f(&mut CudaLaneEnqueue {
-            queue: self,
-            fork: &fork,
-        });
+        let result = f(&mut CudaLaneEnqueue::new(self, &fork));
         fork.finish()?;
         result
     }
@@ -233,10 +161,7 @@ impl Lane for CudaQueue {
             self.await_now(self.raw, marker)?;
         }
         let fork = LaneFork::new(self);
-        let result = f(&mut CudaLaneEnqueue {
-            queue: self,
-            fork: &fork,
-        });
+        let result = f(&mut CudaLaneEnqueue::new(self, &fork));
         // The lane joins the private stream before the marker is recorded: the marker covers the library work too.
         fork.finish()?;
         let result = result?;

@@ -388,6 +388,47 @@ fn the_capacity_counts_instances_and_a_full_cache_evicts_the_least_recently_used
     assert!(!cache.contains(&(1, 0, 1)), "the least recently used went");
 }
 
+/// Exact global LRU eviction holds across capacities above 8 regardless of key hashing.
+#[test]
+fn exact_global_lru_eviction_across_capacities_above_eight() {
+    const CAP: usize = 16;
+    let (gpu, lane, kernel, at) = rig();
+    let cache = SharedGraphCache::<FakeGpu, u64>::with_capacity(CAP);
+    let mut hold = GraphHold::new();
+    let mut b = body(&kernel, at, 1, 0);
+
+    for k in 0..CAP as u64 {
+        assert_eq!(
+            cache.warm(&gpu, &lane, k, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+    }
+    // Refresh keys 0..8 so 8..16 are globally the least recently used across the whole cache.
+    for k in 0..(CAP / 2) as u64 {
+        assert_eq!(
+            cache.run(&gpu, &lane, k, &mut b, &mut hold).unwrap(),
+            Ran::Replayed
+        );
+    }
+    // Insert 8 new keys: keys 8..16 must be evicted, while 0..8 remain.
+    for k in 100..(100 + (CAP / 2) as u64) {
+        assert_eq!(
+            cache.warm(&gpu, &lane, k, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+    }
+    assert_eq!(cache.len(), CAP);
+    for k in 0..(CAP / 2) as u64 {
+        assert!(cache.contains(&k), "recently used key {k} must stay");
+    }
+    for k in (CAP / 2) as u64..CAP as u64 {
+        assert!(!cache.contains(&k), "globally oldest key {k} must evict");
+    }
+    for k in 100..(100 + (CAP / 2) as u64) {
+        assert!(cache.contains(&k), "newly warmed key {k} must stay");
+    }
+}
+
 /// One failed recording is transient: the key is recorded at its next sighting and replays after.
 #[test]
 fn a_capture_that_fails_once_runs_the_work_and_the_key_records_at_a_later_sighting() {
@@ -519,12 +560,17 @@ fn a_marked_keys_instance_replays_while_its_shape_matches_and_goes_when_it_chang
     let mut hold = GraphHold::new();
     let mut b = body(&kernel, at, 2, 1);
     cache.warm(&gpu, &lane, KEY, &mut b, &mut hold).unwrap();
-    assert!(
-        cache
-            .sightings
-            .mark_unrecordable(tag_of(&KEY), cache.uses())
-            .newly_unrecordable
-    );
+    {
+        let mut guard = cache.state.acquire();
+        let now = guard.uses();
+        assert!(
+            guard
+                .core
+                .key_states
+                .mark_unrecordable(KEY, now)
+                .newly_unrecordable
+        );
+    }
     assert_eq!(
         cache.run(&gpu, &lane, KEY, &mut b, &mut hold).unwrap(),
         Ran::Replayed
@@ -539,35 +585,16 @@ fn a_marked_keys_instance_replays_while_its_shape_matches_and_goes_when_it_chang
     assert_eq!(cache.stats().failed_rerecords, 0, "no capture was tried");
 }
 
-/// Eight other keys' words in a key's probe make its count the bound at once.
-#[test]
-fn a_full_probe_counts_a_key_at_the_bound() {
-    let sightings = Sightings::new(8, DEFAULT_FAILED_AGE_OUT_USES); // one probe covers the table
-    for k in 0..8u64 {
-        assert_eq!(sightings.failed_recording(k * 1000 + 1, 1).count, 1);
-    }
-    assert_eq!(
-        sightings.failed_recording(424_242, 1).count,
-        MAX_FAILED_RECORDINGS
-    );
-    assert_eq!(
-        sightings.failed_recording(1, 1).count,
-        2,
-        "a counted key is still counted"
-    );
-}
-
-/// A success clears the count of consecutive failures; a key with no word gets none.
+/// A success clears the count of consecutive failures; a key with no entry gets none.
 #[test]
 fn a_recording_that_succeeds_clears_the_keys_count() {
-    let sightings = Sightings::new(64, DEFAULT_FAILED_AGE_OUT_USES);
-    let key = tag_of(&KEY);
-    sightings.recorded(key); // no word: nothing to clear
-    assert_eq!(sightings.failed_recording(key, 1).count, 1);
-    assert_eq!(sightings.failed_recording(key, 2).count, 2);
-    sightings.recorded(key);
-    assert_eq!(sightings.failed_recording(key, 3).count, 1);
-    assert_eq!(sightings.failed_recording(key, 4).count, 2);
+    let mut states = KeyStates::new(16, DEFAULT_FAILED_AGE_OUT_USES);
+    states.note_recorded(KEY);
+    assert_eq!(states.record_failure(KEY, 1).count, 1);
+    assert_eq!(states.record_failure(KEY, 2).count, 2);
+    states.note_recorded(KEY);
+    assert_eq!(states.record_failure(KEY, 3).count, 1);
+    assert_eq!(states.record_failure(KEY, 4).count, 2);
 }
 
 /// Failures separated by successes never mark the key.
@@ -598,25 +625,26 @@ fn failures_apart_do_not_add_up() {
 /// Threads counting one key at the same instant lose no update, and each count up to the bound is handed out once.
 #[test]
 fn threads_failing_one_key_together_lose_no_update() {
-    use std::sync::Barrier;
     const THREADS: usize = 3;
-    let rounds = if cfg!(miri) { 5 } else { 20_000 };
-    // Fresh tables and keys per round, so a round starts from no word; the barrier releases the threads together.
-    let tables: Vec<Sightings> = (0..rounds)
-        .map(|_| Sightings::new(16, DEFAULT_FAILED_AGE_OUT_USES))
+    let rounds = if cfg!(miri) { 5 } else { 2_000 };
+    let tables: Vec<SpinCell<KeyStates<(u16, u32, u64)>>> = (0..rounds)
+        .map(|_| SpinCell::new(KeyStates::new(4, DEFAULT_FAILED_AGE_OUT_USES)))
         .collect();
-    let start = Barrier::new(THREADS);
-    let results: Vec<Vec<u64>> = std::thread::scope(|scope| {
+    let gate = RoundGate::new(THREADS);
+    let results: Vec<Vec<u64>> = thread::scope(|scope| {
+        let _abort = AbortOnDrop(&gate);
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
                 scope.spawn(|| {
-                    tables
-                        .iter()
-                        .map(|table| {
-                            start.wait();
-                            table.failed_recording(tag_of(&KEY), 1).count
-                        })
-                        .collect::<Vec<u64>>()
+                    let _abort = AbortOnDrop(&gate);
+                    let mut out = Vec::with_capacity(rounds);
+                    for (round, table) in tables.iter().enumerate() {
+                        if !gate.wait(round) {
+                            break;
+                        }
+                        out.push(table.acquire().record_failure(KEY, 1).count);
+                    }
+                    out
                 })
             })
             .collect();
@@ -686,36 +714,51 @@ fn a_bodys_own_capture_error_is_returned_not_absorbed() {
 /// The counts of failed recordings are per key, and survive other keys' failures.
 #[test]
 fn failed_recordings_are_counted_per_key() {
-    let sightings = Sightings::new(64, DEFAULT_FAILED_AGE_OUT_USES);
-    let (a, b) = (tag_of(&(1u16, 1u32, 1u64)), tag_of(&(2u16, 2u32, 2u64)));
-    assert_eq!(sightings.failed_recording(a, 1).count, 1);
-    assert_eq!(sightings.failed_recording(b, 1).count, 1);
-    assert_eq!(sightings.failed_recording(a, 1).count, 2);
-    let third = sightings.failed_recording(a, 1);
+    let mut states = KeyStates::new(16, DEFAULT_FAILED_AGE_OUT_USES);
+    let (a, b) = ((1u16, 1u32, 1u64), (2u16, 2u32, 2u64));
+    assert_eq!(states.record_failure(a, 1).count, 1);
+    assert_eq!(states.record_failure(b, 1).count, 1);
+    assert_eq!(states.record_failure(a, 1).count, 2);
+    let third = states.record_failure(a, 1);
     assert_eq!(third.count, 3);
     assert!(third.newly_unrecordable, "reaching the bound marks once");
-    let sat = sightings.failed_recording(a, 1);
+    let sat = states.record_failure(a, 1);
     assert_eq!(sat.count, 3, "saturates");
     assert!(!sat.newly_unrecordable, "already marked");
-    assert_eq!(sightings.failed_recording(b, 1).count, 2);
-    assert!(!sightings.mark_unrecordable(a, 1).newly_unrecordable);
-    assert!(sightings.mark_unrecordable(b, 1).newly_unrecordable);
+    assert_eq!(states.record_failure(b, 1).count, 2);
+    assert!(!states.mark_unrecordable(a, 1).newly_unrecordable);
+    assert!(states.mark_unrecordable(b, 1).newly_unrecordable);
     assert!(
-        !sightings.mark_unrecordable(b, 1).newly_unrecordable,
+        !states.mark_unrecordable(b, 1).newly_unrecordable,
         "marked once"
     );
 }
 
-/// An unrecordable mark is not forgotten by a crowd of other keys' sightings.
+/// An unrecordable mark is not forgotten by a crowd of other keys' sightings, and key-state memory stays bounded.
 #[test]
 fn a_crowd_of_sightings_does_not_forget_an_unrecordable_key() {
-    let sightings = Sightings::new(16, DEFAULT_FAILED_AGE_OUT_USES);
-    let bad = tag_of(&(9u16, 9u32, 9u64));
-    sightings.mark_unrecordable(bad, 1);
-    for key in 0..(if cfg!(miri) { 200 } else { 50_000u64 }) {
-        sightings.see(tag_of(&(1u16, 1u32, key)), 1);
+    let mut states = KeyStates::new(4, DEFAULT_FAILED_AGE_OUT_USES);
+    let bad = (9u16, 9u32, 9u64);
+    states.mark_unrecordable(bad, 1);
+    let crowd = if cfg!(miri) { 200 } else { 50_000u64 };
+    for key in 0..crowd {
+        let out = states.see((1u16, 1u32, key), 1);
+        assert!(!out.unrecordable);
     }
-    assert_eq!(sightings.see(bad, 1).0 & UNRECORDABLE, UNRECORDABLE);
+    assert!(
+        states.see(bad, 1).unrecordable,
+        "unrecordable key must survive plain sightings churn"
+    );
+    assert!(
+        states.states.len() <= states.seen_limit + states.failed_limit,
+        "key-state map must stay bounded: len={} limit={}",
+        states.states.len(),
+        states.seen_limit + states.failed_limit
+    );
+    assert!(
+        states.seen_order.len() <= states.seen_limit.saturating_mul(2),
+        "seen queue must stay bounded"
+    );
 }
 
 #[test]
@@ -810,7 +853,7 @@ fn workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits(
     let cache = SharedGraphCache::<FakeGpu, _>::with_capacity(16);
     let barrier = Barrier::new(N);
     let round = |expect: Ran, warm: bool| {
-        let ran = std::thread::scope(|scope| {
+        let ran = thread::scope(|scope| {
             let threads: Vec<_> = (0..N)
                 .map(|_| {
                     scope.spawn(|| {
@@ -850,6 +893,259 @@ fn workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits(
             ..Default::default()
         }
     );
+}
+
+/// When every cached instance is checked out (pinned), another worker runs directly without waiting or evicting.
+#[test]
+fn all_pinned_cache_runs_directly_without_waiting_or_evicting() {
+    let (gpu, lane, kernel, at) = rig();
+    let cache = SharedGraphCache::<FakeGpu, u64>::with_capacity(2);
+    {
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 1, 1);
+        assert_eq!(
+            cache.warm(&gpu, &lane, 1, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+        assert_eq!(
+            cache.warm(&gpu, &lane, 2, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+    }
+
+    let entered = RoundGate::new(3);
+    let release = RoundGate::new(3);
+
+    struct GatedBody<'a> {
+        inner: Adds<'a>,
+        entered: &'a RoundGate,
+        release: &'a RoundGate,
+    }
+
+    impl GraphBody<FakeGpu> for GatedBody<'_> {
+        fn enqueue<E: Enqueue<Kernel = FakeKernel>>(
+            &mut self,
+            enq: &mut E,
+        ) -> Result<(), GpuError> {
+            assert!(self.entered.wait(0));
+            assert!(self.release.wait(0));
+            self.inner.enqueue(enq)
+        }
+    }
+
+    let (ran_a, ran_b, ran_c) = thread::scope(|scope| {
+        let _abort_e = AbortOnDrop(&entered);
+        let _abort_r = AbortOnDrop(&release);
+        let h1 = scope.spawn(|| {
+            let _abort_e = AbortOnDrop(&entered);
+            let _abort_r = AbortOnDrop(&release);
+            let mut hold = GraphHold::new();
+            let mut b = GatedBody {
+                inner: body(&kernel, at, 1, 1),
+                entered: &entered,
+                release: &release,
+            };
+            cache.run(&gpu, &lane, 1, &mut b, &mut hold).unwrap()
+        });
+        let h2 = scope.spawn(|| {
+            let _abort_e = AbortOnDrop(&entered);
+            let _abort_r = AbortOnDrop(&release);
+            let mut hold = GraphHold::new();
+            let mut b = GatedBody {
+                inner: body(&kernel, at, 1, 1),
+                entered: &entered,
+                release: &release,
+            };
+            cache.run(&gpu, &lane, 2, &mut b, &mut hold).unwrap()
+        });
+        // Wait until both slots are checked out and pinned inside their update passes.
+        assert!(entered.wait(0));
+        assert!(cache.contains(&1) && cache.contains(&2));
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 1, 1);
+        let third = cache.warm(&gpu, &lane, 3, &mut b, &mut hold).unwrap();
+        assert!(release.wait(0));
+        (h1.join().unwrap(), h2.join().unwrap(), third)
+    });
+
+    assert_eq!(ran_a, Ran::Replayed);
+    assert_eq!(ran_b, Ran::Replayed);
+    assert_eq!(ran_c, Ran::Direct, "all slots were pinned");
+    assert!(cache.contains(&1) && cache.contains(&2) && !cache.contains(&3));
+    assert_eq!(cache.len(), 2);
+}
+
+/// Evicted, retained, and discarded graphs drop strictly outside the CAS guard so a `Drop`
+/// implementation that inspects the cache never deadlocks.
+#[test]
+fn graph_drops_on_eviction_retain_and_discard_happen_outside_the_cas_guard() {
+    struct ReenterOnDrop {
+        cache: Arc<SharedGraphCache<FakeGpu, u64>>,
+        key: u64,
+        observed: Arc<AtomicBool>,
+    }
+
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            let _ = self.cache.len();
+            let _ = self.cache.contains(&self.key);
+            let _ = self.cache.stats();
+            self.observed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct KeepingBody<'a> {
+        inner: Adds<'a>,
+        cache: Arc<SharedGraphCache<FakeGpu, u64>>,
+        key: u64,
+        observed: Arc<AtomicBool>,
+        library: bool,
+    }
+
+    impl GraphBody<FakeGpu> for KeepingBody<'_> {
+        fn enqueue<E: Enqueue<Kernel = FakeKernel>>(
+            &mut self,
+            enq: &mut E,
+        ) -> Result<(), GpuError> {
+            if self.library {
+                let _ = enq.raw_stream();
+            }
+            self.inner.enqueue(enq)?;
+            enq.keep_with(|| ReenterOnDrop {
+                cache: self.cache.clone(),
+                key: self.key,
+                observed: self.observed.clone(),
+            });
+            Ok(())
+        }
+    }
+
+    let (gpu, lane, kernel, at) = rig();
+
+    // Case 1: eviction during reserve drops the evicted graph outside the CAS guard.
+    {
+        let cache = Arc::new(SharedGraphCache::<FakeGpu, u64>::with_capacity(1));
+        let observed = Arc::new(AtomicBool::new(false));
+        {
+            let mut hold = GraphHold::new();
+            let mut b = KeepingBody {
+                inner: body(&kernel, at, 1, 1),
+                cache: cache.clone(),
+                key: 1,
+                observed: observed.clone(),
+                library: false,
+            };
+            assert_eq!(
+                cache.warm(&gpu, &lane, 1, &mut b, &mut hold).unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert!(!observed.load(Ordering::SeqCst), "graph still cached");
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 1, 1);
+        assert_eq!(
+            cache.warm(&gpu, &lane, 2, &mut b, &mut hold).unwrap(),
+            Ran::Recorded
+        );
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "evicted graph dropped and re-entered cache outside guard"
+        );
+    }
+
+    // Case 2: retain drops refused graphs outside the CAS guard.
+    {
+        let cache = Arc::new(SharedGraphCache::<FakeGpu, u64>::with_capacity(4));
+        let observed = Arc::new(AtomicBool::new(false));
+        {
+            let mut hold = GraphHold::new();
+            let mut b = KeepingBody {
+                inner: body(&kernel, at, 1, 1),
+                cache: cache.clone(),
+                key: 10,
+                observed: observed.clone(),
+                library: false,
+            };
+            assert_eq!(
+                cache.warm(&gpu, &lane, 10, &mut b, &mut hold).unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert!(!observed.load(Ordering::SeqCst));
+        assert_eq!(cache.retain(|_| false), 1);
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "retained-out graph dropped and re-entered cache outside guard"
+        );
+    }
+
+    // Case 3: discard on library-stream detection drops the discarded graph outside the CAS guard.
+    {
+        let cache = Arc::new(SharedGraphCache::<FakeGpu, u64>::with_capacity(4));
+        let observed = Arc::new(AtomicBool::new(false));
+        {
+            let mut hold = GraphHold::new();
+            let mut b = KeepingBody {
+                inner: body(&kernel, at, 1, 1),
+                cache: cache.clone(),
+                key: 20,
+                observed: observed.clone(),
+                library: false,
+            };
+            assert_eq!(
+                cache.warm(&gpu, &lane, 20, &mut b, &mut hold).unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert!(!observed.load(Ordering::SeqCst));
+        let mut hold = GraphHold::new();
+        let mut b = Library {
+            inner: body(&kernel, at, 1, 1),
+            library: true,
+        };
+        assert_eq!(
+            cache.run(&gpu, &lane, 20, &mut b, &mut hold).unwrap(),
+            Ran::Direct
+        );
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "discarded graph dropped and re-entered cache outside guard"
+        );
+    }
+
+    // Case 4: discard after MAX_FAILED_RECORDINGS failed re-records drops outside the CAS guard.
+    {
+        let cache = Arc::new(SharedGraphCache::<FakeGpu, u64>::with_capacity(4));
+        let observed = Arc::new(AtomicBool::new(false));
+        {
+            let mut hold = GraphHold::new();
+            let mut b = KeepingBody {
+                inner: body(&kernel, at, 1, 1),
+                cache: cache.clone(),
+                key: 30,
+                observed: observed.clone(),
+                library: false,
+            };
+            assert_eq!(
+                cache.warm(&gpu, &lane, 30, &mut b, &mut hold).unwrap(),
+                Ran::Recorded
+            );
+        }
+        assert!(!observed.load(Ordering::SeqCst));
+        let mut hold = GraphHold::new();
+        let mut b = body(&kernel, at, 2, 1);
+        for _ in 0..MAX_FAILED_RECORDINGS {
+            gpu.fail_next_recording();
+            assert_eq!(
+                cache.run(&gpu, &lane, 30, &mut b, &mut hold).unwrap(),
+                Ran::Direct
+            );
+        }
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "failed-rerecord discarded graph dropped and re-entered cache outside guard"
+        );
+    }
 }
 
 /// A run inside `submit_marked`: a refused marker comes before any recording or replay.
@@ -1113,12 +1409,17 @@ fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_sha
 
     // KEY_A: only 2 uses elapse (< AGE_OUT) before shape changes -> still unrecordable, instance discarded.
     cache.warm(&gpu, &lane, KEY_A, &mut b, &mut hold).unwrap();
-    assert!(
-        cache
-            .sightings
-            .mark_unrecordable(tag_of(&KEY_A), cache.uses())
-            .newly_unrecordable
-    );
+    {
+        let mut guard = cache.state.acquire();
+        let now = guard.uses();
+        assert!(
+            guard
+                .core
+                .key_states
+                .mark_unrecordable(KEY_A, now)
+                .newly_unrecordable
+        );
+    }
     for _ in 0..(AGE_OUT - 1) {
         assert_eq!(
             cache.run(&gpu, &lane, KEY_A, &mut b, &mut hold).unwrap(),
@@ -1137,12 +1438,17 @@ fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_sha
     // KEY_B: AGE_OUT uses elapse before shape changes -> ages out and re-records.
     b.launches = 2;
     cache.warm(&gpu, &lane, KEY_B, &mut b, &mut hold).unwrap();
-    assert!(
-        cache
-            .sightings
-            .mark_unrecordable(tag_of(&KEY_B), cache.uses())
-            .newly_unrecordable
-    );
+    {
+        let mut guard = cache.state.acquire();
+        let now = guard.uses();
+        assert!(
+            guard
+                .core
+                .key_states
+                .mark_unrecordable(KEY_B, now)
+                .newly_unrecordable
+        );
+    }
     for _ in 0..AGE_OUT {
         assert_eq!(
             cache.run(&gpu, &lane, KEY_B, &mut b, &mut hold).unwrap(),
@@ -1162,19 +1468,19 @@ fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_sha
     assert_eq!(cache.stats().rerecords, 1);
 }
 
-/// Cleared and aged-out slots in the failed-recordings table are reused across many more keys than the table has slots.
+/// Cleared and aged-out failure entries are reclaimed across many more keys than the table bound.
 #[test]
 fn cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_holds() {
-    // Part 1: cleared slots from succeeded recordings are reused across 64 distinct keys in an 8-slot table.
-    let sightings = Sightings::new(8, 100);
+    // Part 1: cleared entries from succeeded recordings are reused across 64 distinct keys with bound 8.
+    let mut states = KeyStates::new(2, 100);
     for key in 0..64u64 {
-        let tag = tag_of(&(1u16, 0u32, key));
-        assert_eq!(sightings.failed_recording(tag, 1).count, 1);
-        assert_eq!(sightings.failed_recording(tag, 1).count, 2);
-        sightings.recorded(tag);
+        let k = (1u16, 0u32, key);
+        assert_eq!(states.record_failure(k, 1).count, 1);
+        assert_eq!(states.record_failure(k, 1).count, 2);
+        states.note_recorded(k);
     }
 
-    // Part 2: aged-out unrecordable slots are reused across 40 keys in an 8-slot failed table (capacity 2 * 4 = 8).
+    // Part 2: aged-out unrecordable entries are reclaimed across 40 keys with capacity 2 (bound 8).
     const AGE_OUT: u64 = 4;
     const HELPER: (u16, u32, u64) = (9, 9, 9);
     const TOTAL_KEYS: u64 = 40;
@@ -1200,7 +1506,7 @@ fn cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_
                 );
             }
         }
-        // Advance AGE_OUT uses so every unrecordable entry in the batch can be reused by the next batch.
+        // Advance AGE_OUT uses so every unrecordable entry in the batch can be reclaimed by the next batch.
         for _ in 0..AGE_OUT {
             assert_eq!(
                 cache.run(&gpu, &lane, HELPER, &mut b, &mut hold).unwrap(),
@@ -1213,10 +1519,10 @@ fn cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_
     assert_eq!(stats.unrecordable_keys, TOTAL_KEYS);
     assert!(
         stats.aged_out_unrecordable >= TOTAL_KEYS - 8,
-        "expired slots beyond the 8-slot table must be reclaimed: {stats:?}"
+        "expired entries beyond the bound must be reclaimed: {stats:?}"
     );
 
-    // Warming every key after aging out succeeds and flushes any remaining expired unrecordable slots.
+    // Warming every key after aging out succeeds and flushes any remaining expired unrecordable entries.
     for k in 0..TOTAL_KEYS {
         let key = (1u16, 0u32, k);
         assert_eq!(
@@ -1227,7 +1533,7 @@ fn cleared_and_aged_out_failed_slots_are_reused_across_more_keys_than_the_table_
     assert_eq!(cache.stats().aged_out_unrecordable, TOTAL_KEYS);
 }
 
-/// Deadline-bounded round barrier for multi-threaded `Sightings` tests.
+/// Deadline-bounded round barrier for multi-threaded tests.
 struct RoundGate {
     state: Mutex<(usize, usize)>,
     ready: Condvar,
@@ -1299,337 +1605,21 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-/// Counts how many slots in `sightings.failed` currently hold a non-empty entry for `tag`.
-fn slots_for(sightings: &Sightings, tag: u64) -> usize {
-    let key_tag = fold_tag(tag);
-    sightings
-        .failed
-        .iter()
-        .filter(|slot| {
-            let Some(snap) = slot.read_bounded(Ordering::Acquire, MAX_READ_RETRIES) else {
-                return false;
-            };
-            state_of(snap.word) != STATE_EMPTY && tag_of_word(snap.word) == key_tag
-        })
-        .count()
-}
-
-/// Deterministic white-box interleavings proving a key can never persist in two slots of its probe window, lose a
-/// failure count, double-count `unrecordable_keys`, or lose/double-count `aged_out_unrecordable`.
-#[test]
-fn duplicate_slot_race_keeps_one_slot_and_counts_every_failure() {
-    const AGE_OUT: u64 = 4;
-    // All three tags hash to start = 0 in an 8-slot table while remaining distinct after folding.
-    const OTHER_A: u64 = 8;
-    const TARGET: u64 = 16;
-    const OTHER_B: u64 = 24;
-
-    // Case 1: slot 0 holds OTHER_A while thread 1 scans and picks slot 1; before thread 1's claim, OTHER_A is
-    // cleared and thread 2 inserts TARGET into slot 0. Thread 1 must retract slot 1 and increment slot 0 to 2.
-    {
-        let s = Sightings::new(8, AGE_OUT);
-        assert_eq!(s.failed_recording(OTHER_A, 1).count, 1);
-        let mut fired = false;
-        let out = s.failed_recording_inner(TARGET, 1, |chosen_step| {
-            if !fired {
-                fired = true;
-                assert_eq!(chosen_step, 1);
-                s.recorded(OTHER_A);
-                let r2 = s.failed_recording(TARGET, 1);
-                assert_eq!(r2.count, 1);
-                assert!(!r2.newly_unrecordable);
-            }
-        });
-        assert!(fired);
-        assert_eq!(out.count, 2, "both failures must accumulate on one slot");
-        assert!(!out.newly_unrecordable);
-        assert_eq!(out.aged_out, 0);
-        assert_eq!(slots_for(&s, TARGET), 1, "TARGET must occupy only one slot");
-        let third = s.failed_recording(TARGET, 1);
-        assert_eq!(third.count, MAX_FAILED_RECORDINGS);
-        assert!(third.newly_unrecordable);
-        assert_eq!(s.is_unrecordable(TARGET, 1 + AGE_OUT), (false, 1));
-    }
-
-    // Case 2: same slot-0 free race for mark_unrecordable -- newly_unrecordable is counted once and TARGET ages out once.
-    {
-        let s = Sightings::new(8, AGE_OUT);
-        assert_eq!(s.failed_recording(OTHER_A, 1).count, 1);
-        let mut fired = false;
-        let out = s.mark_unrecordable_inner(TARGET, 1, |chosen_step| {
-            if !fired {
-                fired = true;
-                assert_eq!(chosen_step, 1);
-                s.recorded(OTHER_A);
-                let m2 = s.mark_unrecordable(TARGET, 1);
-                assert!(m2.newly_unrecordable);
-            }
-        });
-        assert!(fired);
-        assert!(!out.newly_unrecordable, "already marked by slot-0 winner");
-        assert_eq!(out.aged_out, 0);
-        assert_eq!(slots_for(&s, TARGET), 1);
-        assert_eq!(s.is_unrecordable(TARGET, 1 + AGE_OUT), (false, 1));
-    }
-
-    // Case 3: reverse order -- thread 1 picked empty slot 0 and paused, while TARGET settled as unrecordable in
-    // slot 1 without touching slot 0. Thread 1's verification scan must see slot 1, retract slot 0, and return already
-    // unrecordable without double-counting.
-    {
-        let s = Sightings::new(8, AGE_OUT);
-        let mut fired = false;
-        let out = s.failed_recording_inner(TARGET, 1, |chosen_step| {
-            if !fired {
-                fired = true;
-                assert_eq!(chosen_step, 0);
-                let planted = pack_word(STATE_UNRECORDABLE, fold_tag(TARGET));
-                assert!(s.failed[1].try_update(0, planted, 1).is_some());
-            }
-        });
-        assert!(fired);
-        assert_eq!(out.count, MAX_FAILED_RECORDINGS);
-        assert!(!out.newly_unrecordable);
-        assert_eq!(out.aged_out, 0);
-        assert_eq!(slots_for(&s, TARGET), 1);
-        let slot0 = s.failed[0]
-            .read_bounded(Ordering::Acquire, MAX_READ_RETRIES)
-            .unwrap();
-        assert_eq!(state_of(slot0.word), STATE_EMPTY);
-        assert_eq!(s.is_unrecordable(TARGET, 1 + AGE_OUT), (false, 1));
-    }
-
-    // Case 4: thread 1 claims slot 1 by reclaiming an expired unrecordable OTHER_B, then retracts slot 1 because
-    // TARGET appeared at slot 0 -- the reclaimed OTHER_B age-out is preserved and counted exactly once.
-    {
-        let s = Sightings::new(8, AGE_OUT);
-        assert_eq!(s.failed_recording(OTHER_A, 1 + AGE_OUT).count, 1);
-        // Plant expired UNRECORDABLE(OTHER_B) in slot 1 (stamp = 1, expired at 1 + AGE_OUT).
-        let expired_b = pack_word(STATE_UNRECORDABLE, fold_tag(OTHER_B));
-        assert!(s.failed[1].try_update(0, expired_b, 1).is_some());
-        let mut fired = false;
-        let out = s.failed_recording_inner(TARGET, 1 + AGE_OUT, |chosen_step| {
-            if !fired {
-                fired = true;
-                assert_eq!(chosen_step, 1);
-                s.recorded(OTHER_A);
-                let r2 = s.failed_recording(TARGET, 1 + AGE_OUT);
-                assert_eq!(r2.count, 1);
-                assert_eq!(r2.aged_out, 0);
-            }
-        });
-        assert!(fired);
-        assert_eq!(out.count, 2);
-        assert_eq!(out.aged_out, 1, "expired OTHER_B age-out must not be lost");
-        assert_eq!(slots_for(&s, TARGET), 1);
-        assert_eq!(slots_for(&s, OTHER_B), 0);
-    }
-}
-
-/// Concurrent threads clearing slot 0 while failing another key on the same probe window never leave duplicate slots
-/// or lose failure counts.
-#[test]
-fn concurrent_slot_zero_churn_and_failed_recordings_never_duplicate_or_lose_counts() {
-    const AGE_OUT: u64 = 4;
-    const OTHER: u64 = 8;
-    const TARGET: u64 = 16;
-    let rounds = if cfg!(miri) { 5 } else { 2_000 };
-    let tables: Vec<Sightings> = (0..rounds)
-        .map(|_| {
-            let s = Sightings::new(8, AGE_OUT);
-            assert_eq!(s.failed_recording(OTHER, 1).count, 1);
-            s
-        })
-        .collect();
-    let gate = RoundGate::new(4);
-    let outcomes: Vec<Vec<FailedOutcome>> = thread::scope(|scope| {
-        let _abort = AbortOnDrop(&gate);
-        let h_clear = scope.spawn(|| {
-            let _abort = AbortOnDrop(&gate);
-            for (round, table) in tables.iter().enumerate() {
-                if !gate.wait(round) {
-                    break;
-                }
-                table.recorded(OTHER);
-            }
-        });
-        let handles: Vec<_> = (0..3)
-            .map(|_| {
-                scope.spawn(|| {
-                    let _abort = AbortOnDrop(&gate);
-                    let mut out = Vec::with_capacity(rounds);
-                    for (round, table) in tables.iter().enumerate() {
-                        if !gate.wait(round) {
-                            break;
-                        }
-                        out.push(table.failed_recording(TARGET, 1));
-                    }
-                    out
-                })
-            })
-            .collect();
-        h_clear.join().unwrap();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    for (round, table) in tables.iter().enumerate() {
-        assert_eq!(
-            slots_for(table, TARGET),
-            1,
-            "round {round}: TARGET must occupy exactly one slot"
-        );
-        let mut counts: Vec<u64> = outcomes.iter().map(|r| r[round].count).collect();
-        counts.sort_unstable();
-        assert_eq!(counts, [1, 2, 3], "round {round}: lost or duplicated count");
-        let newly: u64 = outcomes
-            .iter()
-            .map(|r| u64::from(r[round].newly_unrecordable))
-            .sum();
-        assert_eq!(
-            newly, 1,
-            "round {round}: newly_unrecordable must count once"
-        );
-        assert_eq!(
-            table.is_unrecordable(TARGET, 1 + AGE_OUT),
-            (false, 1),
-            "round {round}: TARGET must age out once"
-        );
-    }
-}
-
-/// Reusing a single slot past 1024 cycles never prematurely expires a fresh entry, never bricks expiration, and
-/// rejects stale writers from earlier epochs.
-#[test]
-fn slot_reuse_past_generation_wraparound_never_bricks_or_prematurely_expires() {
-    const AGE_OUT: u64 = 4;
-    const CYCLES: u64 = 1_500;
-    const KEY_A: u64 = 8;
-    const KEY_B: u64 = 16;
-
-    let s = Sightings::new(8, AGE_OUT);
-    let initial_seq = s.failed[0]
-        .read_bounded(Ordering::Acquire, MAX_READ_RETRIES)
-        .unwrap()
-        .seq;
-    let mut stale_seq_at_zero = None;
-
-    for cycle in 0..CYCLES {
-        let key = if cycle % 2 == 0 { KEY_A } else { KEY_B };
-        let now = 1 + cycle * AGE_OUT;
-        let marked = s.mark_unrecordable(key, now);
-        assert!(
-            marked.newly_unrecordable,
-            "cycle {cycle}: mark should succeed"
-        );
-        assert_eq!(marked.aged_out, 0, "cycle {cycle}: slot was already empty");
-        if cycle == 0 {
-            stale_seq_at_zero = Some(
-                s.failed[0]
-                    .read_bounded(Ordering::Acquire, MAX_READ_RETRIES)
-                    .unwrap()
-                    .seq,
-            );
-        }
-        assert_eq!(
-            s.is_unrecordable(key, now),
-            (true, 0),
-            "cycle {cycle}: fresh entry must not prematurely expire"
-        );
-        assert_eq!(
-            s.is_unrecordable(key, now + AGE_OUT - 1),
-            (true, 0),
-            "cycle {cycle}: entry must remain unrecordable before AGE_OUT"
-        );
-        assert_eq!(
-            s.is_unrecordable(key, now + AGE_OUT),
-            (false, 1),
-            "cycle {cycle}: expired entry must still age out"
-        );
-
-        // After 600 reuse cycles (mid-wraparound window for a 10-bit counter), a stale writer holding an earlier
-        // sequence number must fail its update without touching the slot.
-        if cycle == 600 {
-            let fresh_now = now + AGE_OUT + 1;
-            assert!(s.mark_unrecordable(KEY_A, fresh_now).newly_unrecordable);
-            let stale_word = pack_word(STATE_UNRECORDABLE, fold_tag(KEY_B));
-            assert!(
-                s.failed[0].try_update(initial_seq, stale_word, 1).is_none(),
-                "stale writer from epoch 0 must be rejected"
-            );
-            assert!(
-                s.failed[0]
-                    .try_update(stale_seq_at_zero.unwrap(), stale_word, 1)
-                    .is_none(),
-                "stale writer from cycle 0 must be rejected"
-            );
-            assert_eq!(s.is_unrecordable(KEY_A, fresh_now), (true, 0));
-            assert_eq!(s.is_unrecordable(KEY_A, fresh_now + AGE_OUT), (false, 1));
-        }
-    }
-}
-
-/// When an expired unrecordable slot is concurrently reclaimed or cleared between `check_unrecordable`'s word and
-/// stamp loads, `check_unrecordable` re-reads the fresh slot instead of falsely returning `unrecordable = true`.
-#[test]
-fn check_unrecordable_re_reads_slot_when_expired_entry_is_concurrently_reclaimed() {
-    const AGE_OUT: u64 = 4;
-    const KEY_A: u64 = 8;
-    const OTHER: u64 = 16;
-
-    // Subcase 1: another key reclaims the expired slot for OTHER between word load and stamp load.
-    {
-        let s = Sightings::new(8, AGE_OUT);
-        assert!(s.mark_unrecordable(KEY_A, 1).newly_unrecordable);
-        let mut fired = false;
-        let key_tag = fold_tag(KEY_A);
-        let (unrecordable, aged_out) = s.check_unrecordable_inner(KEY_A, 1 + AGE_OUT, |word| {
-            if !fired && state_of(word) == STATE_UNRECORDABLE && tag_of_word(word) == key_tag {
-                fired = true;
-                let out = s.failed_recording(OTHER, 1 + AGE_OUT);
-                assert_eq!(out.count, 1);
-                assert_eq!(out.aged_out, 1);
-            }
-        });
-        assert!(fired);
-        assert!(
-            !unrecordable,
-            "reclaimed expired slot must not report unrecordable = true"
-        );
-        assert_eq!(aged_out, 0, "reclaimer already counted the age-out");
-    }
-
-    // Subcase 2: another reader clears the expired slot between word load and stamp load.
-    {
-        let s = Sightings::new(8, AGE_OUT);
-        assert!(s.mark_unrecordable(KEY_A, 1).newly_unrecordable);
-        let mut fired = false;
-        let key_tag = fold_tag(KEY_A);
-        let (unrecordable, aged_out) = s.check_unrecordable_inner(KEY_A, 1 + AGE_OUT, |word| {
-            if !fired && state_of(word) == STATE_UNRECORDABLE && tag_of_word(word) == key_tag {
-                fired = true;
-                assert_eq!(s.is_unrecordable(KEY_A, 1 + AGE_OUT), (false, 1));
-            }
-        });
-        assert!(fired);
-        assert!(!unrecordable);
-        assert_eq!(aged_out, 0);
-    }
-}
-
 /// Concurrent threads hitting one expired unrecordable key age it out and count the age-out exactly once.
 #[test]
 fn concurrent_age_out_of_one_unrecordable_key_counts_once() {
     const THREADS: usize = 4;
     const AGE_OUT: u64 = 4;
     let rounds = if cfg!(miri) { 5 } else { 2_000 };
-    let key = tag_of(&KEY);
-    let tables: Vec<Sightings> = (0..rounds)
+    let tables: Vec<SpinCell<KeyStates<(u16, u32, u64)>>> = (0..rounds)
         .map(|_| {
-            let s = Sightings::new(16, AGE_OUT);
-            assert!(s.mark_unrecordable(key, 1).newly_unrecordable);
-            s
+            let mut s = KeyStates::new(4, AGE_OUT);
+            assert!(s.mark_unrecordable(KEY, 1).newly_unrecordable);
+            SpinCell::new(s)
         })
         .collect();
     let gate = RoundGate::new(THREADS);
-    let results: Vec<Vec<(u64, u64)>> = thread::scope(|scope| {
+    let results: Vec<Vec<(bool, u64)>> = thread::scope(|scope| {
         let _abort = AbortOnDrop(&gate);
         let handles: Vec<_> = (0..THREADS)
             .map(|_| {
@@ -1640,7 +1630,8 @@ fn concurrent_age_out_of_one_unrecordable_key_counts_once() {
                         if !gate.wait(round) {
                             break;
                         }
-                        out.push(table.see(key, 1 + AGE_OUT));
+                        let see = table.acquire().see(KEY, 1 + AGE_OUT);
+                        out.push((see.unrecordable, see.aged_out));
                     }
                     out
                 })
@@ -1651,10 +1642,9 @@ fn concurrent_age_out_of_one_unrecordable_key_counts_once() {
     for round in 0..rounds {
         let mut total_aged = 0u64;
         for thread in &results {
-            let (flags, aged) = thread[round];
-            assert_eq!(
-                flags & UNRECORDABLE,
-                0,
+            let (unrecordable, aged) = thread[round];
+            assert!(
+                !unrecordable,
                 "round {round}: expired key must not read as unrecordable"
             );
             total_aged += aged;

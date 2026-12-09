@@ -299,7 +299,7 @@ jobs:
         if: runner.os == 'Linux' && needs.changes.outputs.euhedral_gpu == 'true'
         env:
           RUSTFLAGS: --cfg loom
-        run: cargo test -p euhedral-gpu --release --lib -- ring::loom instances::loom handles::loom
+        run: cargo test -p euhedral-gpu --release --lib -- ring::loom handles::loom
 
       # The build without debug assertions: a hit replayed as recorded runs no pass of the body.
       - name: Replay as recorded, release (euhedral-gpu)

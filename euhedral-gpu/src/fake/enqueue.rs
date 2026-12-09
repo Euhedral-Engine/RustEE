@@ -155,7 +155,16 @@ pub struct FakeEnqueue<'a> {
     pub(crate) hold: Option<&'a mut GraphHold>,
 }
 
-impl FakeEnqueue<'_> {
+impl<'a> FakeEnqueue<'a> {
+    /// A direct run on a shared lane with no hold.
+    pub(crate) fn on_lane_direct(lane: &'a FakeQueue) -> Self {
+        Self {
+            target: Some(Real::Lane(lane)),
+            rec: None,
+            hold: None,
+        }
+    }
+
     fn push(&self, op: QOp) {
         if let Some(target) = &self.target {
             target.push(op);

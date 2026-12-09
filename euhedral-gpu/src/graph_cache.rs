@@ -1,36 +1,23 @@
-//! A lane's cache of recorded graphs: the same sequence of operations run for each unit of work, recorded once and updated and
-//! replayed after. [`GraphCache`] is an owned lane's (one owner, `&mut`); [`SharedGraphCache`] is the cache of shared lanes,
-//! for any number of workers through `&self`.
+//! Recorded-graph caches keyed by caller-defined keys.
 //!
-//! A lane that runs the same short sequence of launches for each unit of work (a stage of several kernels) records it as a graph the
-//! first time and replays it after, giving each replay the unit's own arguments. The cache is one lane's: a graph is replayed with
-//! `&mut`, so the lane that owns a graph owns its executable and nothing is locked. A graph that several lanes need is one graph
-//! per lane. Keep the cache in the lane's state next to its submitter and call [`GraphCache::run`] from the lane's items (a
-//! lane context's `parts()` lends both).
+//! - [`GraphCache`]: single-owner cache for an owned lane (`&mut self`, not thread safe).
+//! - [`SharedGraphCache`]: concurrent cache for shared lanes (`&self`, thread safe, `Send + Sync`).
 //!
-//! - **A hit**: the body runs as an *update pass* (it touches no device: launch *n* of the pass gives launch *n* of the graph its
-//!   arguments, per node) and the graph is replayed on the lane's stream. An update does not touch a replay in flight.
-//! - **A miss** (a new key): the body runs for real, once, and is recorded; the driver instantiates and uploads the executable.
-//! - **A changed shape** (the body under a known key no longer matches the recording's fingerprint): the body runs for real and
-//!   the graph is recorded again, in place when the driver can update the executable, else as a new one.
-//! - **A warm-up** ([`GraphCache::warm`]) only records: it runs the body for real on units nobody reads, ahead of the first
-//!   unit, so no unit pays the instantiation. A key already recorded is left as it is.
-//! - **Drops**: [`GraphCache::retain`] moves the graphs whose key went stale to a list, and [`GraphCache::free_stale`] drops it. A
-//!   lane calls it from the continuation of the retirement armed after its last replay, when nothing of the stale graphs is in
-//!   flight (a driver frees an executable once its launches end, so the drop finds nothing to wait for either way).
-//!
-//! The body is one piece of code for all three passes (direct, record, update): it enqueues through [`Enqueue`], so its launches
-//! line up one to one with the recording.
+//! A recurring sequence of launches and copies is described once via [`GraphBody`]. A cache hit updates the recorded
+//! graph with the unit's arguments and replays it; a miss records the sequence while running it for real; a changed
+//! shape re-records it.
 
-use std::collections::HashMap;
+use std::cell::{Cell, UnsafeCell};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::marker::PhantomData;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use euhedral_data_structures::collections::{ListHead, ListLink, Slab};
 use euhedral_graph::Marker;
 
-use crate::instances::{InstancePool, tag_of};
 use crate::{Enqueue, Gpu, GpuError, Graph, GraphHold, Lane, Sequence, Stream};
 
 /// The enqueue body of a recurring sequence: the same code serves a direct run, a recording and an update.
@@ -74,39 +61,719 @@ pub struct GraphStats {
     pub aged_out_unrecordable: u64,
 }
 
+/// The most graphs a cache keeps by default.
+pub const DEFAULT_GRAPHS: usize = 128;
+
+/// Consecutive failed recordings or re-records of a key after which it is marked unrecordable.
+///
+/// One transient capture refusal does not cost a key its replay; a key that keeps failing stops paying for captures
+/// that run its work and are discarded.
+pub const MAX_FAILED_RECORDINGS: u64 = 3;
+const _: () = assert!(MAX_FAILED_RECORDINGS >= 1 && MAX_FAILED_RECORDINGS <= u8::MAX as u64);
+
+/// Default number of cache uses after which a failed-recording or unrecordable entry in [`SharedGraphCache`] ages out.
+///
+/// Callers that want a shorter or longer aging period pass it to [`SharedGraphCache::with_capacity_and_age_out`].
+pub const DEFAULT_FAILED_AGE_OUT_USES: u64 = 1024;
+const _: () = assert!(DEFAULT_FAILED_AGE_OUT_USES >= 1);
+
+/// Eviction policy seam for [`CacheCore`]. All methods run under exclusive `&mut self` access.
+trait EvictionPolicy<K> {
+    /// Registers a newly inserted idle slot.
+    fn on_insert(&mut self, slot: usize, key: &K);
+    /// Records an access on an existing slot.
+    fn on_hit(&mut self, slot: usize, key: &K);
+    /// Excludes a checked-out slot from victim selection while preserving policy state.
+    fn on_pin(&mut self, slot: usize);
+    /// Returns a previously pinned slot to the evictable set.
+    fn on_unpin(&mut self, slot: usize);
+    /// Permanently removes a slot on discard, `retain`, or eviction.
+    fn on_remove(&mut self, slot: usize);
+    /// Pops and returns the least-preferred evictable slot, or `None` if all slots are pinned.
+    fn evict_victim(&mut self) -> Option<usize>;
+}
+
+/// Exact global `O(1)` least-recently-used eviction over dense slab slot indices.
+struct LruEviction<K> {
+    links: Vec<ListLink>,
+    order: ListHead,
+    _key: PhantomData<fn(&K)>,
+}
+
+impl<K> LruEviction<K> {
+    fn with_capacity(capacity: usize) -> Self {
+        let mut links = Vec::with_capacity(capacity);
+        links.resize_with(capacity, ListLink::new);
+        Self {
+            links,
+            order: ListHead::new(),
+            _key: PhantomData,
+        }
+    }
+
+    fn ensure_slot(&mut self, slot: usize) {
+        if slot >= self.links.len() {
+            self.links.resize_with(slot + 1, ListLink::new);
+        }
+    }
+}
+
+impl<K> EvictionPolicy<K> for LruEviction<K> {
+    fn on_insert(&mut self, slot: usize, _key: &K) {
+        self.ensure_slot(slot);
+        let pushed = self.order.push_back(&mut self.links, slot, |l| l);
+        debug_assert!(pushed, "newly inserted slot must link into LRU list");
+    }
+
+    fn on_hit(&mut self, slot: usize, _key: &K) {
+        if self.links.get(slot).is_some_and(ListLink::is_linked) {
+            let moved = self.order.move_to_back(&mut self.links, slot, |l| l);
+            debug_assert!(moved, "linked slot must move to back of LRU list");
+        }
+    }
+
+    fn on_pin(&mut self, slot: usize) {
+        let _ = self.order.unlink(&mut self.links, slot, |l| l);
+    }
+
+    fn on_unpin(&mut self, slot: usize) {
+        self.ensure_slot(slot);
+        let pushed = self.order.push_back(&mut self.links, slot, |l| l);
+        debug_assert!(pushed, "unpinned slot must link into LRU list");
+    }
+
+    fn on_remove(&mut self, slot: usize) {
+        let _ = self.order.unlink(&mut self.links, slot, |l| l);
+    }
+
+    fn evict_victim(&mut self) -> Option<usize> {
+        self.order.pop_front(&mut self.links, |l| l)
+    }
+}
+
+/// Per-key sighting and capture-failure metadata for [`SharedGraphCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyState {
+    Seen,
+    Failed { count: u8, at: u64 },
+    Unrecordable { at: u64 },
+}
+
+#[derive(Clone, Copy)]
+struct SeeOutcome {
+    seen: bool,
+    unrecordable: bool,
+    aged_out: u64,
+}
+
+#[derive(Clone, Copy)]
+struct FailedOutcome {
+    count: u64,
+    newly_unrecordable: bool,
+    aged_out: u64,
+}
+
+#[derive(Clone, Copy)]
+struct MarkOutcome {
+    newly_unrecordable: bool,
+    aged_out: u64,
+}
+
+/// Bounded plain tracking of first sightings, consecutive capture failures, and unrecordable marks.
+///
+/// Plain `Seen` entries are evicted in FIFO order within `seen_limit` and never evict `Failed` or
+/// `Unrecordable` entries. Failed/unrecordable entries are bounded by `failed_limit` and age out
+/// after `age_out_uses` cache uses.
+struct KeyStates<K> {
+    states: HashMap<K, KeyState>,
+    seen_order: VecDeque<K>,
+    seen_count: usize,
+    failed_count: usize,
+    seen_limit: usize,
+    failed_limit: usize,
+    age_out_uses: u64,
+}
+
+impl<K: Copy + Eq + Hash> KeyStates<K> {
+    fn empty() -> Self {
+        Self {
+            states: HashMap::new(),
+            seen_order: VecDeque::new(),
+            seen_count: 0,
+            failed_count: 0,
+            seen_limit: 0,
+            failed_limit: 0,
+            age_out_uses: DEFAULT_FAILED_AGE_OUT_USES,
+        }
+    }
+
+    fn new(capacity: usize, age_out_uses: u64) -> Self {
+        debug_assert!(age_out_uses >= 1, "age_out_uses must be positive");
+        let limit = capacity.saturating_mul(4).max(8);
+        Self {
+            states: HashMap::with_capacity(limit),
+            seen_order: VecDeque::with_capacity(limit),
+            seen_count: 0,
+            failed_count: 0,
+            seen_limit: limit,
+            failed_limit: limit,
+            age_out_uses,
+        }
+    }
+
+    fn is_expired(&self, at: u64, now: u64) -> bool {
+        now.saturating_sub(at) >= self.age_out_uses
+    }
+
+    fn insert_seen(&mut self, key: K) {
+        if self.seen_limit == 0 {
+            return;
+        }
+        while self.seen_count >= self.seen_limit {
+            let Some(oldest) = self.seen_order.pop_front() else {
+                break;
+            };
+            if matches!(self.states.get(&oldest), Some(KeyState::Seen)) {
+                self.states.remove(&oldest);
+                self.seen_count -= 1;
+            }
+        }
+        // Compact stale non-Seen entries left behind by state transitions so the queue stays bounded.
+        if self.seen_order.len() >= self.seen_limit.saturating_mul(2) {
+            self.seen_order
+                .retain(|k| matches!(self.states.get(k), Some(KeyState::Seen)));
+        }
+        self.states.insert(key, KeyState::Seen);
+        self.seen_order.push_back(key);
+        self.seen_count += 1;
+    }
+
+    fn sweep_expired(&mut self, now: u64) -> u64 {
+        let mut aged_out = 0u64;
+        let mut removed = 0usize;
+        let age_out_uses = self.age_out_uses;
+        self.states.retain(|_, state| match *state {
+            KeyState::Seen => true,
+            KeyState::Failed { at, .. } if now.saturating_sub(at) >= age_out_uses => {
+                removed += 1;
+                false
+            }
+            KeyState::Unrecordable { at } if now.saturating_sub(at) >= age_out_uses => {
+                removed += 1;
+                aged_out += 1;
+                false
+            }
+            KeyState::Failed { .. } | KeyState::Unrecordable { .. } => true,
+        });
+        self.failed_count -= removed;
+        aged_out
+    }
+
+    fn see(&mut self, key: K, now: u64) -> SeeOutcome {
+        match self.states.get(&key).copied() {
+            None => {
+                self.insert_seen(key);
+                SeeOutcome {
+                    seen: false,
+                    unrecordable: false,
+                    aged_out: 0,
+                }
+            }
+            Some(KeyState::Seen) => SeeOutcome {
+                seen: true,
+                unrecordable: false,
+                aged_out: 0,
+            },
+            Some(KeyState::Failed { at, .. }) => {
+                if self.is_expired(at, now) {
+                    self.states.remove(&key);
+                    self.failed_count -= 1;
+                    self.insert_seen(key);
+                }
+                SeeOutcome {
+                    seen: true,
+                    unrecordable: false,
+                    aged_out: 0,
+                }
+            }
+            Some(KeyState::Unrecordable { at }) => {
+                if self.is_expired(at, now) {
+                    self.states.remove(&key);
+                    self.failed_count -= 1;
+                    self.insert_seen(key);
+                    SeeOutcome {
+                        seen: true,
+                        unrecordable: false,
+                        aged_out: 1,
+                    }
+                } else {
+                    SeeOutcome {
+                        seen: true,
+                        unrecordable: true,
+                        aged_out: 0,
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_unrecordable(&mut self, key: K, now: u64) -> (bool, u64) {
+        match self.states.get(&key).copied() {
+            Some(KeyState::Unrecordable { at }) => {
+                if self.is_expired(at, now) {
+                    self.states.remove(&key);
+                    self.failed_count -= 1;
+                    self.insert_seen(key);
+                    (false, 1)
+                } else {
+                    (true, 0)
+                }
+            }
+            Some(KeyState::Failed { at, .. }) if self.is_expired(at, now) => {
+                self.states.remove(&key);
+                self.failed_count -= 1;
+                self.insert_seen(key);
+                (false, 0)
+            }
+            _ => (false, 0),
+        }
+    }
+
+    fn record_failure(&mut self, key: K, now: u64) -> FailedOutcome {
+        match self.states.get(&key).copied() {
+            Some(KeyState::Unrecordable { at }) => {
+                if !self.is_expired(at, now) {
+                    return FailedOutcome {
+                        count: MAX_FAILED_RECORDINGS,
+                        newly_unrecordable: false,
+                        aged_out: 0,
+                    };
+                }
+                let newly = 1 == MAX_FAILED_RECORDINGS;
+                let next_state = if newly {
+                    KeyState::Unrecordable { at: now }
+                } else {
+                    KeyState::Failed { count: 1, at: now }
+                };
+                self.states.insert(key, next_state);
+                FailedOutcome {
+                    count: 1,
+                    newly_unrecordable: newly,
+                    aged_out: 1,
+                }
+            }
+            Some(KeyState::Failed { count, at }) => {
+                let next_count = if self.is_expired(at, now) {
+                    1
+                } else {
+                    u64::from(count)
+                        .saturating_add(1)
+                        .min(MAX_FAILED_RECORDINGS)
+                };
+                let newly = next_count >= MAX_FAILED_RECORDINGS;
+                let next_state = if newly {
+                    KeyState::Unrecordable { at: now }
+                } else {
+                    KeyState::Failed {
+                        count: next_count as u8,
+                        at: now,
+                    }
+                };
+                self.states.insert(key, next_state);
+                FailedOutcome {
+                    count: next_count,
+                    newly_unrecordable: newly,
+                    aged_out: 0,
+                }
+            }
+            prev @ (Some(KeyState::Seen) | None) => {
+                let mut aged_out = 0;
+                if self.failed_count >= self.failed_limit {
+                    aged_out = self.sweep_expired(now);
+                    if self.failed_count >= self.failed_limit {
+                        return FailedOutcome {
+                            count: MAX_FAILED_RECORDINGS,
+                            newly_unrecordable: false,
+                            aged_out,
+                        };
+                    }
+                }
+                if matches!(prev, Some(KeyState::Seen)) {
+                    self.seen_count -= 1;
+                }
+                self.failed_count += 1;
+                let newly = 1 == MAX_FAILED_RECORDINGS;
+                let next_state = if newly {
+                    KeyState::Unrecordable { at: now }
+                } else {
+                    KeyState::Failed { count: 1, at: now }
+                };
+                self.states.insert(key, next_state);
+                FailedOutcome {
+                    count: 1,
+                    newly_unrecordable: newly,
+                    aged_out,
+                }
+            }
+        }
+    }
+
+    fn mark_unrecordable(&mut self, key: K, now: u64) -> MarkOutcome {
+        match self.states.get(&key).copied() {
+            Some(KeyState::Unrecordable { at }) => {
+                if !self.is_expired(at, now) {
+                    return MarkOutcome {
+                        newly_unrecordable: false,
+                        aged_out: 0,
+                    };
+                }
+                self.states.insert(key, KeyState::Unrecordable { at: now });
+                MarkOutcome {
+                    newly_unrecordable: true,
+                    aged_out: 1,
+                }
+            }
+            Some(KeyState::Failed { .. }) => {
+                self.states.insert(key, KeyState::Unrecordable { at: now });
+                MarkOutcome {
+                    newly_unrecordable: true,
+                    aged_out: 0,
+                }
+            }
+            prev @ (Some(KeyState::Seen) | None) => {
+                let mut aged_out = 0;
+                if self.failed_count >= self.failed_limit {
+                    aged_out = self.sweep_expired(now);
+                    if self.failed_count >= self.failed_limit {
+                        // Prefer reclaiming a transient failure over a live unrecordable entry.
+                        let victim = self
+                            .states
+                            .iter()
+                            .filter_map(|(&k, &s)| match s {
+                                KeyState::Failed { at, .. } => Some((0u8, at, k)),
+                                KeyState::Unrecordable { at } => Some((1u8, at, k)),
+                                KeyState::Seen => None,
+                            })
+                            .min_by_key(|&(tier, at, _)| (tier, at))
+                            .map(|(_, _, k)| k);
+                        if let Some(v) = victim {
+                            self.states.remove(&v);
+                            self.failed_count -= 1;
+                        }
+                    }
+                }
+                if matches!(prev, Some(KeyState::Seen)) {
+                    self.seen_count -= 1;
+                }
+                self.failed_count += 1;
+                self.states.insert(key, KeyState::Unrecordable { at: now });
+                MarkOutcome {
+                    newly_unrecordable: true,
+                    aged_out,
+                }
+            }
+        }
+    }
+
+    fn note_recorded(&mut self, key: K) {
+        if matches!(self.states.get(&key), Some(KeyState::Failed { .. })) {
+            self.states.remove(&key);
+            self.failed_count -= 1;
+            self.insert_seen(key);
+        } else if !self.states.contains_key(&key) {
+            self.insert_seen(key);
+        }
+    }
+}
+
 struct Entry<G: Gpu, K> {
     key: K,
-    graph: G::Graph,
-    link: ListLink,
+    /// `None` while checked out so the slot index stays stable across checkout and return.
+    graph: Option<G::Graph>,
+    /// Link inside `KeyBucket::free` while idle.
+    key_link: ListLink,
+    /// Link inside `CacheCore::idle` while idle.
+    idle_link: ListLink,
+}
+
+#[derive(Default)]
+struct KeyBucket {
+    free: ListHead,
+    in_use: usize,
+}
+
+/// Unified plain graph-cache core behind both [`GraphCache`] and [`SharedGraphCache`].
+///
+/// Every method that removes or evicts graphs returns them to the caller instead of dropping them
+/// inside the core so [`GraphCache`] can defer drops on its stale list and [`SharedGraphCache`]
+/// can drop graphs strictly outside its CAS guard.
+struct CacheCore<G: Gpu, K, E = LruEviction<K>> {
+    entries: Slab<Entry<G, K>>,
+    idle: ListHead,
+    by_key: HashMap<K, KeyBucket>,
+    recording: usize,
+    capacity: usize,
+    policy: E,
+    key_states: KeyStates<K>,
+}
+
+impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self::with_policy(
+            capacity,
+            LruEviction::with_capacity(capacity),
+            KeyStates::empty(),
+        )
+    }
+
+    fn with_key_tracking(capacity: usize, failed_age_out_uses: u64) -> Self {
+        let capacity = capacity.max(1);
+        Self::with_policy(
+            capacity,
+            LruEviction::with_capacity(capacity),
+            KeyStates::new(capacity, failed_age_out_uses),
+        )
+    }
+}
+
+impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
+    fn with_policy(capacity: usize, policy: E, key_states: KeyStates<K>) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            entries: Slab::with_capacity(capacity),
+            idle: ListHead::new(),
+            by_key: HashMap::with_capacity(capacity),
+            recording: 0,
+            capacity,
+            policy,
+            key_states,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len() + self.recording
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    fn peek_free_slot(&self, key: &K) -> Option<usize> {
+        self.by_key.get(key)?.free.front()
+    }
+
+    fn graph_mut(&mut self, slot: usize) -> &mut G::Graph {
+        self.entries[slot]
+            .graph
+            .as_mut()
+            .expect("idle slot must hold a graph")
+    }
+
+    fn note_hit(&mut self, slot: usize, key: &K) {
+        self.policy.on_hit(slot, key);
+    }
+
+    fn remove_idle_slot(&mut self, slot: usize) -> G::Graph {
+        let unlinked = self
+            .idle
+            .unlink(&mut self.entries, slot, |e| &mut e.idle_link);
+        debug_assert!(unlinked, "idle slot must unlink from idle list");
+        self.policy.on_remove(slot);
+        let key = self.entries[slot].key;
+        if let Some(bucket) = self.by_key.get_mut(&key) {
+            let unlinked_key = bucket
+                .free
+                .unlink(&mut self.entries, slot, |e| &mut e.key_link);
+            debug_assert!(unlinked_key, "idle slot must unlink from key bucket");
+            if bucket.free.is_empty() && bucket.in_use == 0 {
+                self.by_key.remove(&key);
+            }
+        }
+        let entry = self
+            .entries
+            .remove(slot)
+            .expect("idle slot must exist in slab");
+        entry.graph.expect("idle slot must hold a graph")
+    }
+
+    fn evict_one(&mut self) -> Option<G::Graph> {
+        let slot = self.policy.evict_victim()?;
+        Some(self.remove_idle_slot(slot))
+    }
+
+    fn insert_idle(&mut self, key: K, graph: G::Graph) {
+        let slot = self.entries.insert(Entry {
+            key,
+            graph: Some(graph),
+            key_link: ListLink::new(),
+            idle_link: ListLink::new(),
+        });
+        let pushed_idle = self
+            .idle
+            .push_back(&mut self.entries, slot, |e| &mut e.idle_link);
+        debug_assert!(pushed_idle, "new slot must link into idle list");
+        let pushed_key =
+            self.by_key
+                .entry(key)
+                .or_default()
+                .free
+                .push_back(&mut self.entries, slot, |e| &mut e.key_link);
+        debug_assert!(pushed_key, "new slot must link into key bucket");
+        self.policy.on_insert(slot, &key);
+    }
+
+    /// Inserts a newly recorded graph for single-owner use, returning any evicted graph.
+    fn insert(&mut self, key: K, graph: G::Graph) -> Option<G::Graph> {
+        let evicted = if self.len() >= self.capacity {
+            self.evict_one()
+        } else {
+            None
+        };
+        debug_assert!(self.len() < self.capacity);
+        self.insert_idle(key, graph);
+        evicted
+    }
+
+    /// Checks out one idle instance of `key`, pinning its slot against eviction.
+    fn checkout(&mut self, key: &K) -> Option<(usize, G::Graph)> {
+        let slot = {
+            let bucket = self.by_key.get_mut(key)?;
+            let slot = bucket
+                .free
+                .pop_front(&mut self.entries, |e| &mut e.key_link)?;
+            bucket.in_use += 1;
+            slot
+        };
+        let unlinked = self
+            .idle
+            .unlink(&mut self.entries, slot, |e| &mut e.idle_link);
+        debug_assert!(unlinked, "checked-out slot must unlink from idle list");
+        self.policy.on_hit(slot, key);
+        self.policy.on_pin(slot);
+        let graph = self.entries[slot]
+            .graph
+            .take()
+            .expect("idle slot must hold a graph");
+        Some((slot, graph))
+    }
+
+    /// Returns a checked-out instance to its stable slot and unpins it.
+    fn return_instance(&mut self, slot: usize, graph: G::Graph) {
+        let key = {
+            let entry = &mut self.entries[slot];
+            debug_assert!(entry.graph.is_none(), "checked-out slot must be empty");
+            entry.graph = Some(graph);
+            entry.key
+        };
+        let pushed_idle = self
+            .idle
+            .push_back(&mut self.entries, slot, |e| &mut e.idle_link);
+        debug_assert!(pushed_idle, "returned slot must link into idle list");
+        if let Some(bucket) = self.by_key.get_mut(&key) {
+            debug_assert!(bucket.in_use > 0);
+            bucket.in_use -= 1;
+            let pushed_key = bucket
+                .free
+                .push_back(&mut self.entries, slot, |e| &mut e.key_link);
+            debug_assert!(pushed_key, "returned slot must link into key bucket");
+        }
+        self.policy.on_unpin(slot);
+    }
+
+    /// Permanently removes a checked-out slot (the caller owns and drops its graph).
+    fn discard_instance(&mut self, slot: usize) {
+        let entry = self
+            .entries
+            .remove(slot)
+            .expect("checked-out slot must exist in slab");
+        debug_assert!(entry.graph.is_none(), "discarded slot must be checked out");
+        self.policy.on_remove(slot);
+        if let Some(bucket) = self.by_key.get_mut(&entry.key) {
+            debug_assert!(bucket.in_use > 0);
+            bucket.in_use -= 1;
+            if bucket.free.is_empty() && bucket.in_use == 0 {
+                self.by_key.remove(&entry.key);
+            }
+        }
+    }
+
+    /// Reserves capacity for an in-flight recording.
+    ///
+    /// Returns `None` if every slot is currently checked out or recording. Returns `Some(evicted)`
+    /// on success; the caller must drop `evicted` outside any guard.
+    fn reserve(&mut self) -> Option<Option<G::Graph>> {
+        if self.len() < self.capacity {
+            self.recording += 1;
+            return Some(None);
+        }
+        let evicted = self.evict_one()?;
+        self.recording += 1;
+        Some(Some(evicted))
+    }
+
+    /// Fills a previously reserved slot with a newly recorded graph.
+    fn fill_reservation(&mut self, key: K, graph: G::Graph) {
+        debug_assert!(self.recording > 0);
+        self.recording -= 1;
+        debug_assert!(self.len() < self.capacity);
+        self.insert_idle(key, graph);
+    }
+
+    /// Releases a previously reserved slot without inserting a graph.
+    fn cancel_reservation(&mut self) {
+        debug_assert!(self.recording > 0);
+        self.recording -= 1;
+    }
+
+    /// Removes every idle graph whose key `keep` refuses, pushing removed graphs onto `out`.
+    ///
+    /// Runs in a single `O(n)` pass without scratch allocations; a panic inside `keep` leaves the
+    /// cache completely consistent.
+    fn retain(&mut self, keep: impl Fn(&K) -> bool, out: &mut Vec<G::Graph>) -> usize {
+        let mut cursor = self.idle.front();
+        let mut removed = 0;
+        while let Some(slot) = cursor {
+            let (next, key) = {
+                let entry = &self.entries[slot];
+                (entry.idle_link.next(), entry.key)
+            };
+            if !keep(&key) {
+                let graph = self.remove_idle_slot(slot);
+                out.push(graph);
+                removed += 1;
+            }
+            cursor = next;
+        }
+        removed
+    }
 }
 
 /// One lane's graphs, by key.
 ///
-/// Lookup, hit replay, and FIFO eviction at capacity run in `O(1)` time via a preallocated `HashMap`, [`Slab`], and
-/// intrusive [`ListHead`]; [`retain`](Self::retain) runs in a single `O(n)` pass without allocating a scratch buffer
-/// (and without growing the preallocated stale list while `stale() + dropped <= capacity`).
+/// Plain single-owner cache (`&mut self`, not thread safe). Evicts the least recently used graph
+/// when at capacity, moving evicted and retained graphs to the stale list until [`free_stale`](Self::free_stale)
+/// drops them.
 pub struct GraphCache<G: Gpu, K> {
-    index: HashMap<K, usize>,
-    entries: Slab<Entry<G, K>>,
-    order: ListHead,
+    core: CacheCore<G, K>,
     stale: Vec<G::Graph>,
     enabled: bool,
-    capacity: usize,
     stats: GraphStats,
 }
 
 impl<G: Gpu, K> fmt::Debug for GraphCache<G, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GraphCache")
-            .field("graphs", &self.entries.len())
+            .field("graphs", &self.core.entries.len())
             .field("stale", &self.stale.len())
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
 }
-
-/// The most graphs a cache keeps by default.
-pub const DEFAULT_GRAPHS: usize = 128;
 
 impl<G: Gpu, K: Copy + Eq + Hash> Default for GraphCache<G, K> {
     fn default() -> Self {
@@ -119,18 +786,14 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
         Self::with_capacity(DEFAULT_GRAPHS)
     }
 
-    /// A cache of at most `graphs` graphs (clamped to at least 1): at the bound, the oldest graph goes to the stale
-    /// list for the next one. The backing tables are sized for `capacity`, so a lane that stays within the bound
-    /// allocates nothing on hits after its graphs are recorded.
+    /// A cache of at most `graphs` graphs (clamped to at least 1): at the bound, the least
+    /// recently used graph moves to the stale list.
     pub fn with_capacity(graphs: usize) -> Self {
         let capacity = graphs.max(1);
         GraphCache {
-            index: HashMap::with_capacity(capacity),
-            entries: Slab::with_capacity(capacity),
-            order: ListHead::new(),
+            core: CacheCore::new(capacity),
             stale: Vec::with_capacity(capacity),
             enabled: true,
-            capacity,
             stats: GraphStats::default(),
         }
     }
@@ -146,15 +809,15 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
 
     /// The graphs held.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.core.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.core.is_empty()
     }
 
     pub fn contains(&self, key: &K) -> bool {
-        self.index.contains_key(key)
+        self.core.contains(key)
     }
 
     /// Runs the sequence `body` on `stream` under `key`.
@@ -167,25 +830,24 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
     ) -> Result<Ran, GpuError> {
         if !self.enabled {
             stream.submit(|enq| body.enqueue(enq))?;
-            self.stats.directs += 1;
+            self.stats.directs = self.stats.directs.saturating_add(1);
             return Ok(Ran::Direct);
         }
-        if let Some(&slot) = self.index.get(&key) {
-            let entry = &mut self.entries[slot];
-            return match gpu.update(&mut entry.graph, |seq| {
-                seq.submit(0, |enq| body.enqueue(enq))
-            }) {
+        if let Some(slot) = self.core.peek_free_slot(&key) {
+            let graph = self.core.graph_mut(slot);
+            return match gpu.update(graph, |seq| seq.submit(0, |enq| body.enqueue(enq))) {
                 Ok(()) => {
-                    entry.graph.replay(stream)?;
-                    self.stats.replays += 1;
+                    graph.replay(stream)?;
+                    self.core.note_hit(slot, &key);
+                    self.stats.replays = self.stats.replays.saturating_add(1);
                     Ok(Ran::Replayed)
                 }
                 Err(GpuError::ShapeChanged { .. }) => {
-                    // The body is not the recorded sequence any more: record it again (in place when the driver can).
-                    gpu.rerecord(&mut entry.graph, &mut [&mut *stream], |seq| {
+                    gpu.rerecord(graph, &mut [&mut *stream], |seq| {
                         seq.submit(0, |enq| body.enqueue(enq))
                     })?;
-                    self.stats.rerecords += 1;
+                    self.core.note_hit(slot, &key);
+                    self.stats.rerecords = self.stats.rerecords.saturating_add(1);
                     Ok(Ran::Rerecorded)
                 }
                 Err(other) => Err(other),
@@ -194,32 +856,10 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
         let graph = gpu.record(&mut [&mut *stream], |seq| {
             seq.submit(0, |enq| body.enqueue(enq))
         })?;
-        if self.entries.len() >= self.capacity {
-            // A bound, not a policy: the oldest graph goes (it is the least likely to be the next unit's).
-            let oldest = self
-                .order
-                .pop_front(&mut self.entries, |e| &mut e.link)
-                .expect("full cache must have a front entry");
-            let old = self
-                .entries
-                .remove(oldest)
-                .expect("front entry must exist in slab");
-            let removed = self.index.remove(&old.key);
-            debug_assert_eq!(removed, Some(oldest));
-            self.stale.push(old.graph);
+        if let Some(evicted) = self.core.insert(key, graph) {
+            self.stale.push(evicted);
         }
-        let slot = self.entries.insert(Entry {
-            key,
-            graph,
-            link: ListLink::new(),
-        });
-        let pushed = self
-            .order
-            .push_back(&mut self.entries, slot, |e| &mut e.link);
-        debug_assert!(pushed, "newly inserted slab slot must push to order list");
-        let prev = self.index.insert(key, slot);
-        debug_assert!(prev.is_none(), "miss key must not already be indexed");
-        self.stats.records += 1;
+        self.stats.records = self.stats.records.saturating_add(1);
         Ok(Ran::Recorded)
     }
 
@@ -238,28 +878,9 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
         self.run(gpu, stream, key, body)
     }
 
-    /// Moves the graphs whose key `keep` refuses to the stale list (an old shape, a released prepare) in a single `O(n)`
-    /// pass without allocating a scratch buffer (and without growing `stale` while `stale() + dropped <= capacity`).
+    /// Moves the graphs whose key `keep` refuses to the stale list in a single `O(n)` pass.
     pub fn retain(&mut self, keep: impl Fn(&K) -> bool) {
-        let mut cursor = self.order.front();
-        while let Some(slot) = cursor {
-            let (next, key) = {
-                let entry = &self.entries[slot];
-                (entry.link.next(), entry.key)
-            };
-            if !keep(&key) {
-                let unlinked = self.order.unlink(&mut self.entries, slot, |e| &mut e.link);
-                debug_assert!(unlinked, "slot walked from order list must unlink");
-                let removed = self.index.remove(&key);
-                debug_assert_eq!(removed, Some(slot));
-                let old = self
-                    .entries
-                    .remove(slot)
-                    .expect("slot walked from order list must exist in slab");
-                self.stale.push(old.graph);
-            }
-            cursor = next;
-        }
+        self.core.retain(keep, &mut self.stale);
     }
 
     /// Drops the stale graphs; returns how many. Call it from the continuation of the retirement armed after the lane's last
@@ -279,750 +900,274 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
 /// The shared lane type of a backend's streams.
 type LaneOf<G> = <<G as Gpu>::Stream as Stream>::Lane;
 
-/// What a run remembers of a key besides its instances: whether it was seen, and whether recording it failed.
-const SEEN: u64 = 1;
-const UNRECORDABLE: u64 = 2;
-
-/// The consecutive failed recordings or re-records of a key after which it is unrecordable. One transient refusal by the driver (another thread's work
-/// in the context can invalidate a capture) does not cost the key its replay; a key that keeps failing stops paying for
-/// recordings that run its work and are thrown away. At most 3: a key's count shares the three state bits (`61..64`) of
-/// `FailedSlot::word` with the empty and claiming states.
-pub const MAX_FAILED_RECORDINGS: u64 = 3;
-const _: () = assert!(MAX_FAILED_RECORDINGS >= 1 && MAX_FAILED_RECORDINGS <= 3);
-
-/// Default number of cache uses after which a failed-recording or unrecordable entry in [`SharedGraphCache`] ages out.
-///
-/// Callers that want a shorter or longer aging period pass it to [`SharedGraphCache::with_capacity_and_age_out`].
-pub const DEFAULT_FAILED_AGE_OUT_USES: u64 = 1024;
-const _: () = assert!(DEFAULT_FAILED_AGE_OUT_USES >= 1);
-
-/// Bit layout of `FailedSlot::word`:
-/// `[state: 3 bits (61..64) | tag: 61 bits (0..61)]`.
-///
-/// States:
-/// - `0`: empty
-/// - `1..=2`: consecutive failed recordings (`< MAX_FAILED_RECORDINGS`)
-/// - `3`: unrecordable (`MAX_FAILED_RECORDINGS`)
-/// - `4`: claiming (tentative insert while verifying uniqueness across the probe window)
-const STATE_SHIFT: u32 = 61;
-const SLOT_TAG_MASK: u64 = (1 << STATE_SHIFT) - 1;
-const TAG_62_MASK: u64 = (1 << 62) - 1;
-
-const STATE_EMPTY: u64 = 0;
-const STATE_UNRECORDABLE: u64 = MAX_FAILED_RECORDINGS;
-const STATE_CLAIMING: u64 = 4;
-
-const _: () = assert!(STATE_UNRECORDABLE < STATE_CLAIMING && STATE_CLAIMING <= 7);
-
-/// Bounded reader retry limit for [`FailedSlot::read_bounded`]. Keeps hot-path reads non-blocking
-/// if a writer is preempted mid-update while immediately retrying a concurrently completed transition.
-const MAX_READ_RETRIES: usize = 8;
-
-/// Consecutive scans a writer tolerates the same `STATE_CLAIMING` sequence before canceling a
-/// preempted claimer so updates remain lock-free without canceling an active verification scan.
-const STUCK_CLAIM_SCANS: usize = 64;
-
-const fn fold_tag(tag: u64) -> u64 {
-    (tag ^ (tag >> STATE_SHIFT)) & SLOT_TAG_MASK
+/// Short-hold CAS guard around in-memory cache state; never held across device calls or graph drops.
+struct SpinCell<T> {
+    held: AtomicBool,
+    value: UnsafeCell<T>,
 }
 
-const fn state_of(word: u64) -> u64 {
-    word >> STATE_SHIFT
+// SAFETY: `SpinCell` enforces exclusive access via `held` with Acquire/Release ordering;
+// `T: Send` is required because `T` is mutated from multiple threads.
+unsafe impl<T: Send> Sync for SpinCell<T> {}
+
+struct SpinGuard<'a, T> {
+    cell: &'a SpinCell<T>,
+    _not_send: PhantomData<*mut ()>,
 }
 
-const fn tag_of_word(word: u64) -> u64 {
-    word & SLOT_TAG_MASK
-}
-
-const fn pack_word(state: u64, slot_tag: u64) -> u64 {
-    (state << STATE_SHIFT) | (slot_tag & SLOT_TAG_MASK)
-}
-
-/// Consistent snapshot of a settled [`FailedSlot`].
-#[derive(Clone, Copy)]
-struct SlotSnapshot {
-    seq: u64,
-    word: u64,
-    stamp: u64,
-}
-
-/// One slot in the failed-recordings and unrecordable table.
-///
-/// A 64-bit seqlock (`seq`) pairs `word` and `stamp` atomically without locks or generation wraparound:
-/// - Even `seq`: settled state where `word` and `stamp` belong to the same write.
-/// - Odd `seq`: writer-owned transient state; the thread that won `seq.compare_exchange(s, s + 1)`
-///   exclusively owns `word` and `stamp` for two non-panicking stores and publishes `s + 2`.
-///
-/// # Memory-ordering proof
-/// - **Writers (`try_update`):** claim ownership with `seq.compare_exchange(s, s + 1, Acquire, Relaxed)`
-///   (synchronizing with the prior writer's `SeqCst` publish of `s`), issue `fence(Release)`, store
-///   `word` and `stamp` (`Relaxed`), and publish `seq.store(s + 2, SeqCst)`. Only the CAS winner writes
-///   `word`/`stamp`, and the 64-bit monotonic `seq` never wraps across slot reuse cycles, so a preempted
-///   writer from any earlier epoch fails the CAS and can never overwrite a later epoch's `stamp`.
-/// - **Readers (`read_bounded`):** load `s1 = seq.load(load_ord)` (synchronizing with the writer's
-///   `SeqCst` release store of `s1`, so `word` and `stamp` cannot be older than `s1`), load `word` and
-///   `stamp` (`Relaxed`), issue `fence(Acquire)`, and load `s2 = seq.load(Relaxed)`. If either `word` or
-///   `stamp` observed a store from `s1 + 1` or later, that writer's `fence(Release)` synchronizes with
-///   the reader's `fence(Acquire)`, ordering the writer's `seq` transition to `s1 + 1` before `s2` and
-///   forcing `s2 != s1`. Thus even `s1 == s2` proves `(word, stamp)` is an atomic snapshot of epoch `s1`.
-/// - **Non-blocking:** `read_bounded` makes at most `MAX_READ_RETRIES` reads without waiting or spinning
-///   and returns `None` if a writer is still mid-transition.
-struct FailedSlot {
-    seq: AtomicU64,
-    word: AtomicU64,
-    stamp: AtomicU64,
-}
-
-impl FailedSlot {
-    fn empty() -> Self {
+impl<T> SpinCell<T> {
+    fn new(value: T) -> Self {
         Self {
-            seq: AtomicU64::new(0),
-            word: AtomicU64::new(0),
-            stamp: AtomicU64::new(0),
+            held: AtomicBool::new(false),
+            value: UnsafeCell::new(value),
         }
     }
 
-    fn read_bounded(&self, load_ord: Ordering, max_retries: usize) -> Option<SlotSnapshot> {
-        self.read_bounded_with_hook(load_ord, max_retries, |_| {})
-    }
-
-    fn read_bounded_with_hook(
-        &self,
-        load_ord: Ordering,
-        max_retries: usize,
-        mut on_after_word: impl FnMut(u64),
-    ) -> Option<SlotSnapshot> {
-        for _ in 0..max_retries {
-            let s1 = self.seq.load(load_ord);
-            if s1 & 1 != 0 {
-                continue;
-            }
-            let word = self.word.load(Ordering::Relaxed);
-            on_after_word(word);
-            let stamp = self.stamp.load(Ordering::Relaxed);
-            fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Relaxed);
-            if s1 == s2 {
-                return Some(SlotSnapshot {
-                    seq: s1,
-                    word,
-                    stamp,
-                });
+    #[inline]
+    fn acquire(&self) -> SpinGuard<'_, T> {
+        while self
+            .held
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            while self.held.load(Ordering::Relaxed) {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "JAVA-BACKOFF: short CAS guard around in-memory cache map and LRU operations"
+                )]
+                std::hint::spin_loop();
             }
         }
-        None
-    }
-
-    /// Atomically transitions a settled slot from `expected_seq` to `(new_word, new_stamp)`,
-    /// returning the published even sequence number on success.
-    ///
-    /// The final `SeqCst` store establishes Dekker-style store-load visibility with the verification
-    /// `SeqCst` probe scan in [`Sightings::try_claim_and_promote`] so concurrent claims at
-    /// different probe steps always observe each other.
-    fn try_update(&self, expected_seq: u64, new_word: u64, new_stamp: u64) -> Option<u64> {
-        debug_assert!(expected_seq & 1 == 0, "expected_seq must be even");
-        self.seq
-            .compare_exchange(
-                expected_seq,
-                expected_seq + 1,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .ok()?;
-        fence(Ordering::Release);
-        self.word.store(new_word, Ordering::Relaxed);
-        self.stamp.store(new_stamp, Ordering::Relaxed);
-        let next_seq = expected_seq + 2;
-        self.seq.store(next_seq, Ordering::SeqCst);
-        Some(next_seq)
+        SpinGuard {
+            cell: self,
+            _not_send: PhantomData,
+        }
     }
 }
 
-/// Outcome of the claim-verify-promote insert in [`Sightings::try_claim_and_promote`].
-enum ClaimResult {
-    Promoted { aged_out: u64 },
-    Retry { aged_out: u64 },
-}
+impl<T> Deref for SpinGuard<'_, T> {
+    type Target = T;
 
-/// Tracks repeated sightings of the same `STATE_CLAIMING` sequence and cancels a preempted claimer
-/// after [`STUCK_CLAIM_SCANS`] scans so writers stay lock-free.
-fn track_stuck_claim(
-    stuck: &mut Option<(usize, u64, usize)>,
-    slot: &FailedSlot,
-    idx: usize,
-    seq: u64,
-) {
-    if let Some((prev_idx, prev_seq, seen)) = *stuck
-        && prev_idx == idx
-        && prev_seq == seq
-    {
-        if seen >= STUCK_CLAIM_SCANS {
-            let _ = slot.try_update(seq, 0, 0);
-            *stuck = None;
-        } else {
-            *stuck = Some((idx, seq, seen + 1));
-        }
-    } else {
-        *stuck = Some((idx, seq, 1));
+    #[inline]
+    fn deref(&self) -> &T {
+        // SAFETY: `SpinGuard` holds `cell.held == true`, granting exclusive access to `cell.value`.
+        unsafe { &*self.cell.value.get() }
     }
 }
 
-/// Result of recording a failed capture in [`Sightings`].
-struct FailedOutcome {
-    count: u64,
-    newly_unrecordable: bool,
-    aged_out: u64,
+impl<T> DerefMut for SpinGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: `SpinGuard` holds `cell.held == true`, granting exclusive access to `cell.value`.
+        unsafe { &mut *self.cell.value.get() }
+    }
 }
 
-/// Result of marking a key unrecordable in [`Sightings`].
-struct MarkOutcome {
-    newly_unrecordable: bool,
-    aged_out: u64,
+impl<T> Drop for SpinGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cell.held.store(false, Ordering::Release);
+    }
 }
 
-/// Java's per-key sightings (`Capture.sightings`, `Capture.unrecordable`) in fixed lock-free tables: a key is recorded on
-/// its second sighting, a key whose recordings failed [`MAX_FAILED_RECORDINGS`] times in a row is not recorded again until
-/// its entry ages out, and one that asked for the library stream is marked unrecordable at once. The sightings table is
-/// separate from the failed-recordings table, so a crowd of ordinary sightings never forgets an unrecordable mark. Entries
-/// in the failed-recordings table age out after `age_out_uses` uses of the cache, and cleared or expired slots are reused
-/// across keys so the table does not permanently fill.
-struct Sightings {
-    seen: Box<[AtomicU64]>,
-    failed: Box<[FailedSlot]>,
-    age_out_uses: u64,
+struct SharedState<G: Gpu, K> {
+    core: CacheCore<G, K>,
+    stats: GraphStats,
 }
 
-impl Sightings {
-    const PROBES: usize = 8;
+impl<G: Gpu, K> SharedState<G, K> {
+    fn uses(&self) -> u64 {
+        self.stats
+            .replays
+            .saturating_add(self.stats.records)
+            .saturating_add(self.stats.rerecords)
+            .saturating_add(self.stats.directs)
+    }
 
-    fn new(slots: usize, age_out_uses: u64) -> Self {
-        debug_assert!(age_out_uses >= 1, "age_out_uses must be positive");
-        let n = slots
-            .max(Self::PROBES)
-            .checked_next_power_of_two()
-            .unwrap_or(1usize << (usize::BITS - 1));
-        Self {
-            seen: (0..n).map(|_| AtomicU64::new(0)).collect(),
-            failed: (0..n).map(|_| FailedSlot::empty()).collect(),
-            age_out_uses,
+    fn note_aged_out(&mut self, count: u64) {
+        if count > 0 {
+            self.stats.aged_out_unrecordable =
+                self.stats.aged_out_unrecordable.saturating_add(count);
         }
     }
 
-    fn age_out_uses(&self) -> u64 {
-        self.age_out_uses
-    }
-
-    fn is_expired(&self, word: u64, stamp: u64, now: u64) -> bool {
-        let state = state_of(word);
-        if state == STATE_EMPTY || state == STATE_CLAIMING {
-            return false;
+    fn apply_mark(&mut self, outcome: MarkOutcome) {
+        self.note_aged_out(outcome.aged_out);
+        if outcome.newly_unrecordable {
+            self.stats.unrecordable_keys = self.stats.unrecordable_keys.saturating_add(1);
         }
-        now.saturating_sub(stamp) >= self.age_out_uses
     }
 
-    /// Whether `tag` is in `table`; with `insert`, it is put in an empty slot of its probe if it was not, and at its first
-    /// probe (forgetting what was there) when the probe is full.
-    fn find(table: &[AtomicU64], tag: u64, insert: bool) -> bool {
-        let mask = table.len() - 1;
-        let start = (tag as usize) & mask;
-        for step in 0..Self::PROBES {
-            let slot = &table[(start + step) & mask];
-            let mut seen = slot.load(Ordering::Relaxed);
-            if seen == 0 && insert {
-                match slot.compare_exchange(0, tag + 1, Ordering::Relaxed, Ordering::Relaxed) {
-                    Ok(_) => return false,
-                    Err(now) => seen = now,
-                }
+    fn apply_failed(&mut self, outcome: FailedOutcome) {
+        self.note_aged_out(outcome.aged_out);
+        if outcome.newly_unrecordable {
+            self.stats.unrecordable_keys = self.stats.unrecordable_keys.saturating_add(1);
+        }
+    }
+}
+
+enum LookupOutcome<T> {
+    Hit { slot: usize, graph: T },
+    Direct,
+    Record,
+}
+
+/// Checked-out graph instance: returns to its slot on drop unless consumed by `finish_*` or `discard`.
+struct Lease<'a, G: Gpu, K: Copy + Eq + Hash + Send> {
+    cache: &'a SharedGraphCache<G, K>,
+    slot: usize,
+    graph: Option<G::Graph>,
+}
+
+impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
+    fn get(&mut self) -> &mut G::Graph {
+        self.graph
+            .as_mut()
+            .expect("active lease must hold its graph")
+    }
+
+    fn finish_replay(mut self) {
+        let graph = self.graph.take().expect("active lease must hold its graph");
+        let mut guard = self.cache.state.acquire();
+        guard.core.return_instance(self.slot, graph);
+        guard.stats.replays = guard.stats.replays.saturating_add(1);
+    }
+
+    fn finish_rerecord(mut self, key: K) {
+        let graph = self.graph.take().expect("active lease must hold its graph");
+        let mut guard = self.cache.state.acquire();
+        guard.core.return_instance(self.slot, graph);
+        guard.core.key_states.note_recorded(key);
+        guard.stats.rerecords = guard.stats.rerecords.saturating_add(1);
+    }
+
+    fn discard(mut self) {
+        let graph = self.graph.take();
+        {
+            let mut guard = self.cache.state.acquire();
+            guard.core.discard_instance(self.slot);
+        }
+        // Drop strictly outside the CAS guard.
+        drop(graph);
+    }
+
+    fn discard_and_mark_unrecordable(mut self, key: K) {
+        let graph = self.graph.take();
+        {
+            let mut guard = self.cache.state.acquire();
+            guard.core.discard_instance(self.slot);
+            let now = guard.uses().saturating_add(1);
+            let outcome = guard.core.key_states.mark_unrecordable(key, now);
+            guard.apply_mark(outcome);
+        }
+        // Drop strictly outside the CAS guard.
+        drop(graph);
+    }
+
+    fn finish_failed_rerecord(mut self, key: K, entered: bool) {
+        let graph = self.graph.take().expect("active lease must hold its graph");
+        let discarded = {
+            let mut guard = self.cache.state.acquire();
+            guard.stats.failed_rerecords = guard.stats.failed_rerecords.saturating_add(1);
+            let now = guard.uses().saturating_add(1);
+            let outcome = guard.core.key_states.record_failure(key, now);
+            guard.apply_failed(outcome);
+            if entered {
+                guard.stats.directs = guard.stats.directs.saturating_add(1);
             }
-            if seen == tag + 1 {
-                return true;
-            }
-        }
-        if insert {
-            table[start].store(tag + 1, Ordering::Relaxed);
-        }
-        false
-    }
-
-    /// Inserts a new entry for `key_tag` at `my_step` using a claim-verify-promote `STATE_CLAIMING` protocol so
-    /// `key_tag` can never settle in two slots of its probe window simultaneously:
-    /// 1. Publish `STATE_CLAIMING(key_tag)` at `my_step` (`SeqCst`).
-    /// 2. Scan all other slots in `0..PROBES` with `SeqCst`: retract on any live `key_tag`, any
-    ///    lower-step `STATE_CLAIMING(key_tag)`, or any mid-write slot; cancel any higher-step
-    ///    `STATE_CLAIMING(key_tag)`; clear any expired duplicate of `key_tag`.
-    /// 3. Promote `my_step` from `STATE_CLAIMING(key_tag)` to `target_state`.
-    fn try_claim_and_promote(
-        &self,
-        start: usize,
-        my_step: usize,
-        expected: SlotSnapshot,
-        key_tag: u64,
-        target_state: u64,
-        now: u64,
-    ) -> ClaimResult {
-        let table = &self.failed;
-        let mask = table.len() - 1;
-        let my_idx = (start + my_step) & mask;
-        let my_slot = &table[my_idx];
-
-        let claiming_word = pack_word(STATE_CLAIMING, key_tag);
-        let Some(my_seq) = my_slot.try_update(expected.seq, claiming_word, now) else {
-            return ClaimResult::Retry { aged_out: 0 };
-        };
-        // Overwriting an expired unrecordable entry ages it out once right here; no later reader
-        // can observe the overwritten epoch again.
-        let mut aged_out = u64::from(
-            state_of(expected.word) == STATE_UNRECORDABLE
-                && self.is_expired(expected.word, expected.stamp, now),
-        );
-
-        for other_step in 0..Self::PROBES {
-            if other_step == my_step {
-                continue;
-            }
-            let other_idx = (start + other_step) & mask;
-            let other_slot = &table[other_idx];
-            let conflict = loop {
-                let Some(other) = other_slot.read_bounded(Ordering::SeqCst, MAX_READ_RETRIES)
-                else {
-                    break true;
-                };
-                let other_state = state_of(other.word);
-                if other_state == STATE_EMPTY || tag_of_word(other.word) != key_tag {
-                    break false;
-                }
-                if other_state == STATE_CLAIMING {
-                    if other_step < my_step {
-                        break true;
-                    }
-                    if other_slot.try_update(other.seq, 0, 0).is_some() {
-                        break false;
-                    }
-                    continue;
-                }
-                if self.is_expired(other.word, other.stamp, now) {
-                    if other_slot.try_update(other.seq, 0, 0).is_some() {
-                        if other_state == STATE_UNRECORDABLE {
-                            aged_out += 1;
-                        }
-                        break false;
-                    }
-                    continue;
-                }
-                break true;
-            };
-            if conflict {
-                let _ = my_slot.try_update(my_seq, 0, 0);
-                return ClaimResult::Retry { aged_out };
-            }
-        }
-
-        let final_word = pack_word(target_state, key_tag);
-        if my_slot.try_update(my_seq, final_word, now).is_some() {
-            ClaimResult::Promoted { aged_out }
-        } else {
-            ClaimResult::Retry { aged_out }
-        }
-    }
-
-    /// Checks whether `tag` is currently unrecordable at cache use `now`, expiring any aged-out unrecordable slot for `tag`
-    /// and returning `(is_unrecordable, aged_out)`.
-    fn check_unrecordable(&self, tag: u64, now: u64) -> (bool, u64) {
-        self.check_unrecordable_inner(tag, now, |_| {})
-    }
-
-    fn check_unrecordable_inner(
-        &self,
-        tag: u64,
-        now: u64,
-        mut on_after_word: impl FnMut(u64),
-    ) -> (bool, u64) {
-        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
-        let key_tag = fold_tag(tag);
-        let table = &self.failed;
-        let mask = table.len() - 1;
-        let start = (tag as usize) & mask;
-        let mut unrecordable = false;
-        let mut aged_out = 0u64;
-        for step in 0..Self::PROBES {
-            let slot = &table[(start + step) & mask];
-            let Some(snap) = slot.read_bounded_with_hook(
-                Ordering::Acquire,
-                MAX_READ_RETRIES,
-                &mut on_after_word,
-            ) else {
-                continue;
-            };
-            if state_of(snap.word) != STATE_UNRECORDABLE || tag_of_word(snap.word) != key_tag {
-                continue;
-            }
-            if self.is_expired(snap.word, snap.stamp, now) {
-                if slot.try_update(snap.seq, 0, 0).is_some() {
-                    aged_out += 1;
-                }
+            if outcome.count >= MAX_FAILED_RECORDINGS {
+                guard.core.discard_instance(self.slot);
+                Some(graph)
             } else {
-                unrecordable = true;
+                guard.core.return_instance(self.slot, graph);
+                None
             }
-        }
-        (unrecordable, aged_out)
-    }
-
-    /// The flags the key had before this sighting (which counts), plus any unrecordable entries aged out while checking.
-    fn see(&self, tag: u64, now: u64) -> (u64, u64) {
-        let (is_bad, aged_out) = self.check_unrecordable(tag, now);
-        let bad = if is_bad { UNRECORDABLE } else { 0 };
-        let seen = if Self::find(&self.seen, tag, true) {
-            SEEN
-        } else {
-            0
         };
-        (bad | seen, aged_out)
+        // Drop strictly outside the CAS guard.
+        drop(discarded);
     }
+}
 
-    /// Marks `tag` unrecordable at cache use `now`.
-    fn mark_unrecordable(&self, tag: u64, now: u64) -> MarkOutcome {
-        self.mark_unrecordable_inner(tag, now, |_| {})
-    }
-
-    fn mark_unrecordable_inner(
-        &self,
-        tag: u64,
-        now: u64,
-        mut on_before_claim: impl FnMut(usize),
-    ) -> MarkOutcome {
-        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
-        let key_tag = fold_tag(tag);
-        let table = &self.failed;
-        let mask = table.len() - 1;
-        let start = (tag as usize) & mask;
-        let mut total_aged_out = 0u64;
-        let mut stuck_claim: Option<(usize, u64, usize)> = None;
-        loop {
-            let mut first_reusable: Option<(usize, SlotSnapshot)> = None;
-            let mut own_expired: Option<(usize, SlotSnapshot)> = None;
-            let mut first_transient: Option<(usize, SlotSnapshot)> = None;
-            let mut start_snap: Option<SlotSnapshot> = None;
-            let mut start_claim: Option<SlotSnapshot> = None;
-            let mut retry = false;
-            for step in 0..Self::PROBES {
-                let idx = (start + step) & mask;
-                let slot = &table[idx];
-                let Some(snap) = slot.read_bounded(Ordering::Acquire, MAX_READ_RETRIES) else {
-                    retry = true;
-                    break;
-                };
-                let state = state_of(snap.word);
-                if step == 0 {
-                    if state == STATE_CLAIMING {
-                        start_claim = Some(snap);
-                    } else {
-                        start_snap = Some(snap);
-                    }
-                }
-                if state == STATE_EMPTY {
-                    if first_reusable.is_none() {
-                        first_reusable = Some((idx, snap));
-                    }
-                    continue;
-                }
-                if state == STATE_CLAIMING {
-                    if tag_of_word(snap.word) == key_tag {
-                        track_stuck_claim(&mut stuck_claim, slot, idx, snap.seq);
-                        retry = true;
-                        break;
-                    }
-                    continue;
-                }
-                if self.is_expired(snap.word, snap.stamp, now) {
-                    if tag_of_word(snap.word) == key_tag && own_expired.is_none() {
-                        own_expired = Some((idx, snap));
-                    }
-                    if first_reusable.is_none() {
-                        first_reusable = Some((idx, snap));
-                    }
-                    continue;
-                }
-                if tag_of_word(snap.word) == key_tag {
-                    if state == STATE_UNRECORDABLE {
-                        return MarkOutcome {
-                            newly_unrecordable: false,
-                            aged_out: total_aged_out,
-                        };
-                    }
-                    let next = pack_word(STATE_UNRECORDABLE, key_tag);
-                    if slot.try_update(snap.seq, next, now).is_some() {
-                        return MarkOutcome {
-                            newly_unrecordable: true,
-                            aged_out: total_aged_out,
-                        };
-                    }
-                    retry = true;
-                    break;
-                }
-                if state < STATE_UNRECORDABLE && first_transient.is_none() {
-                    first_transient = Some((idx, snap));
-                }
-            }
-            if retry {
-                continue;
-            }
-            let Some((idx, expected)) = own_expired
-                .or(first_reusable)
-                .or(first_transient)
-                .or_else(|| start_snap.map(|snap| (start, snap)))
-            else {
-                if let Some(claim) = start_claim {
-                    track_stuck_claim(&mut stuck_claim, &table[start], start, claim.seq);
-                }
-                continue;
-            };
-            stuck_claim = None;
-            let my_step = idx.wrapping_sub(start) & mask;
-            on_before_claim(my_step);
-            match self.try_claim_and_promote(
-                start,
-                my_step,
-                expected,
-                key_tag,
-                STATE_UNRECORDABLE,
-                now,
-            ) {
-                ClaimResult::Promoted { aged_out } => {
-                    return MarkOutcome {
-                        newly_unrecordable: true,
-                        aged_out: total_aged_out + aged_out,
-                    };
-                }
-                ClaimResult::Retry { aged_out } => {
-                    total_aged_out += aged_out;
-                }
-            }
-        }
-    }
-
-    /// Whether `tag` is currently marked unrecordable at cache use `now`, plus any aged-out unrecordable entries cleared.
-    fn is_unrecordable(&self, tag: u64, now: u64) -> (bool, u64) {
-        self.check_unrecordable(tag, now)
-    }
-
-    /// Counts a failed recording of `tag` (a recording or a re-record) at cache use `now`, returning the updated consecutive
-    /// failure count (saturated at [`MAX_FAILED_RECORDINGS`]), whether this failure transitioned the key to unrecordable, and
-    /// any expired unrecordable entry reclaimed while claiming a slot.
-    ///
-    /// Empty and expired slots in the probe window are reused. When all eight slots of the probe hold live entries for other
-    /// keys, the table cannot track the key and reports [`MAX_FAILED_RECORDINGS`] without evicting those entries.
-    fn failed_recording(&self, tag: u64, now: u64) -> FailedOutcome {
-        self.failed_recording_inner(tag, now, |_| {})
-    }
-
-    fn failed_recording_inner(
-        &self,
-        tag: u64,
-        now: u64,
-        mut on_before_claim: impl FnMut(usize),
-    ) -> FailedOutcome {
-        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
-        let key_tag = fold_tag(tag);
-        let table = &self.failed;
-        let mask = table.len() - 1;
-        let start = (tag as usize) & mask;
-        let mut total_aged_out = 0u64;
-        let mut stuck_claim: Option<(usize, u64, usize)> = None;
-        loop {
-            let mut first_reusable: Option<(usize, SlotSnapshot)> = None;
-            let mut own_expired: Option<(usize, SlotSnapshot)> = None;
-            let mut retry = false;
-            for step in 0..Self::PROBES {
-                let idx = (start + step) & mask;
-                let slot = &table[idx];
-                let Some(snap) = slot.read_bounded(Ordering::Acquire, MAX_READ_RETRIES) else {
-                    retry = true;
-                    break;
-                };
-                let state = state_of(snap.word);
-                if state == STATE_EMPTY {
-                    if first_reusable.is_none() {
-                        first_reusable = Some((idx, snap));
-                    }
-                    continue;
-                }
-                if state == STATE_CLAIMING {
-                    if tag_of_word(snap.word) == key_tag {
-                        track_stuck_claim(&mut stuck_claim, slot, idx, snap.seq);
-                        retry = true;
-                        break;
-                    }
-                    continue;
-                }
-                if self.is_expired(snap.word, snap.stamp, now) {
-                    if tag_of_word(snap.word) == key_tag && own_expired.is_none() {
-                        own_expired = Some((idx, snap));
-                    }
-                    if first_reusable.is_none() {
-                        first_reusable = Some((idx, snap));
-                    }
-                    continue;
-                }
-                if tag_of_word(snap.word) == key_tag {
-                    if state >= MAX_FAILED_RECORDINGS {
-                        return FailedOutcome {
-                            count: MAX_FAILED_RECORDINGS,
-                            newly_unrecordable: false,
-                            aged_out: total_aged_out,
-                        };
-                    }
-                    let next_count = (state + 1).min(MAX_FAILED_RECORDINGS);
-                    let next = pack_word(next_count, key_tag);
-                    if slot.try_update(snap.seq, next, now).is_some() {
-                        return FailedOutcome {
-                            count: next_count,
-                            newly_unrecordable: next_count == MAX_FAILED_RECORDINGS,
-                            aged_out: total_aged_out,
-                        };
-                    }
-                    retry = true;
-                    break;
-                }
-            }
-            if retry {
-                continue;
-            }
-            stuck_claim = None;
-            let Some((idx, expected)) = own_expired.or(first_reusable) else {
-                return FailedOutcome {
-                    count: MAX_FAILED_RECORDINGS,
-                    newly_unrecordable: false,
-                    aged_out: total_aged_out,
-                };
-            };
-            let my_step = idx.wrapping_sub(start) & mask;
-            on_before_claim(my_step);
-            match self.try_claim_and_promote(start, my_step, expected, key_tag, 1, now) {
-                ClaimResult::Promoted { aged_out } => {
-                    return FailedOutcome {
-                        count: 1,
-                        newly_unrecordable: 1 == MAX_FAILED_RECORDINGS,
-                        aged_out: total_aged_out + aged_out,
-                    };
-                }
-                ClaimResult::Retry { aged_out } => {
-                    total_aged_out += aged_out;
-                }
-            }
-        }
-    }
-
-    /// A recording of `tag` succeeded: clears any non-unrecordable failure entry for `tag` so its slot can be reused.
-    /// Scans the full probe window so cleared slots never hide later entries in the probe.
-    fn recorded(&self, tag: u64) {
-        debug_assert!(tag <= TAG_62_MASK, "a tag is 62 bits");
-        let key_tag = fold_tag(tag);
-        let table = &self.failed;
-        let mask = table.len() - 1;
-        let start = (tag as usize) & mask;
-        for step in 0..Self::PROBES {
-            let slot = &table[(start + step) & mask];
-            let Some(snap) = slot.read_bounded(Ordering::Acquire, MAX_READ_RETRIES) else {
-                continue;
-            };
-            let state = state_of(snap.word);
-            if state > STATE_EMPTY
-                && state < STATE_UNRECORDABLE
-                && tag_of_word(snap.word) == key_tag
-            {
-                let _ = slot.try_update(snap.seq, 0, 0);
-            }
+impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Lease<'_, G, K> {
+    fn drop(&mut self) {
+        if let Some(graph) = self.graph.take() {
+            let mut guard = self.cache.state.acquire();
+            guard.core.return_instance(self.slot, graph);
         }
     }
 }
 
-/// Graphs by key for any number of workers running on shared lanes, through `&self`, without a lock.
+/// In-flight recording reservation: cancels on drop unless consumed by `fill` or `cancel_with_failure`.
+struct Reservation<'a, G: Gpu, K: Copy + Eq + Hash + Send> {
+    cache: &'a SharedGraphCache<G, K>,
+    active: bool,
+}
+
+impl<G: Gpu, K: Copy + Eq + Hash + Send> Reservation<'_, G, K> {
+    fn fill(mut self, key: K, graph: G::Graph) {
+        self.active = false;
+        let mut guard = self.cache.state.acquire();
+        guard.core.fill_reservation(key, graph);
+        guard.core.key_states.note_recorded(key);
+        guard.stats.records = guard.stats.records.saturating_add(1);
+    }
+
+    fn cancel_with_failure(mut self, key: K, entered: bool) {
+        self.active = false;
+        let mut guard = self.cache.state.acquire();
+        guard.core.cancel_reservation();
+        guard.stats.failed_records = guard.stats.failed_records.saturating_add(1);
+        let now = guard.uses().saturating_add(1);
+        let outcome = guard.core.key_states.record_failure(key, now);
+        guard.apply_failed(outcome);
+        if entered {
+            guard.stats.directs = guard.stats.directs.saturating_add(1);
+        }
+    }
+}
+
+impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Reservation<'_, G, K> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = self.cache.state.acquire();
+            guard.core.cancel_reservation();
+        }
+    }
+}
+
+/// Graphs by key for any number of workers running on shared lanes, through `&self`.
 ///
-/// The owned [`GraphCache`] is one lane's: its graphs are replayed with `&mut`, by the lane's owner. A stage on a shared
-/// [`Lane`] runs on whichever worker the lattice gives it, and a key can be running on several at once, so the graphs
-/// are *instances*, pooled by key in `InstancePool`:
+/// Thread safe (`Send + Sync`). Workers running the same key concurrently each use their own graph
+/// instance without waiting for another worker's replay.
 ///
-/// - **First sighting of a key**: the body runs directly (as Java's `StageGraph` runs a quantum stage by stage the first
-///   time it sees its capture key). **Second sighting**: it is recorded (the recording runs the work for real). A
-///   warm-up ([`warm`](Self::warm)) records at once.
-/// - **A hit**: a free instance of the key is taken by one compare-and-set (the entry is claimed, not locked), updated with
-///   the unit's arguments and replayed on the lane. The instance goes back to the table once the replay is enqueued. With
-///   [`set_replay_as_recorded`](Self::set_replay_as_recorded) on, the update is skipped: the instance is replayed with the
-///   arguments it holds.
-/// - **A second concurrent user of a key** finds the instance taken and does not wait or spin: it takes another free
-///   instance of the key, or records one of its own and pools it for the next. The instances of a key settle at the peak
-///   number of workers that ran it at once, up to its home set's size (at most 8 per associative set, `4..=7` for smaller
-///   sets at uneven capacities above 8, or `capacity` when `capacity <= 8`), and a run after warm-up allocates nothing.
-/// - **A changed shape** (the body under a known key no longer matches the recording's fingerprint) runs for real and
-///   records again, in place when the driver can update the executable.
-/// - **Capacity counts instances**, not keys. The pool is set-associative with at most 8 slots per set (one set covering
-///   the full capacity when `capacity <= 8`, giving exact global LRU; balanced sets of `4..=8` slots for larger
-///   capacities so lookup, reservation, and eviction stay `O(1)`): a full set evicts its least recently used free
-///   instance (Java's `MAX_CAPTURES` is least recently used too). If every instance in the key's set is in use, the unit
-///   runs directly: nothing is recorded to be thrown away. Dropping an instance is safe whatever its launches are doing:
-///   the driver frees an executable once they end.
-/// - **A capture that fails** (the work still ran, for real) is not an error: the unit is [`Ran::Direct`], the failure is
-///   counted ([`GraphStats::failed_records`]), and the key is recorded again at its next sighting. So is a failure to
-///   instantiate the recorded graph (out of memory included). A re-record that fails the same way is [`Ran::Direct`] too
-///   ([`GraphStats::failed_rerecords`]); the instance keeps its old recording, so the key's next run finds the shape
-///   changed and tries again. Recordings and re-records of a key share one count of *consecutive* failures, cleared by a
-///   success (freeing its slot for reuse). At [`MAX_FAILED_RECORDINGS`] the key is marked unrecordable
-///   ([`GraphStats::unrecordable_keys`]): the instance that failed to re-record is dropped, no unit of the key pays a
-///   capture while the mark is live (a free instance whose shape has changed is dropped and the unit runs directly), and a
-///   unit with no free instance runs directly. A free instance of a marked key whose shape still matches keeps replaying.
-///   Failed-recording and unrecordable entries age out after `failed_age_out_uses` uses of the cache
-///   ([`DEFAULT_FAILED_AGE_OUT_USES`] by default, configurable through
-///   [`with_capacity_and_age_out`](Self::with_capacity_and_age_out)): an aged-out unrecordable mark is counted in
-///   [`GraphStats::aged_out_unrecordable`], its slot is reused, and the key receives a fresh set of recording attempts. The
-///   entries live in a fixed lock-free table: when all eight slots of a key's probe hold live entries for other keys, a
-///   failed recording reports [`MAX_FAILED_RECORDINGS`] without evicting those entries. A failure that is not a capture's
-///   (a call refused before the body ran, a lost device) is an error, and so is an error of the body itself.
-/// - **A body that does library work** (it asks for [`LaneStream::raw_stream`](crate::LaneStream::raw_stream)) cannot be
-///   replayed or recorded: a pass has no stream to lend, so the library call would be skipped. A probe pass before the
-///   recording, and the update pass of a hit, find the request out; the key is then marked unrecordable and its units run
-///   directly with the call made (if the mark later ages out, the host-only probe detects the request again without
-///   attempting a device capture).
-///
-/// **A replay never launches on the lane.** With several threads submitting to one stream, a `cuGraphLaunch` can overtake
-/// the `cuStreamWaitEvent` its own thread issued just before it (seen with driver 615.71.09 on CUDA 13.4: a graph's work
-/// ran before what it waited for, in tens of overlapping runs out of a hundred; a plain launch, one submitter per stream, or
-/// a wait and a launch locked together do not do it, and neither does reusing an instance whose launch is pending). So
-/// each worker forks a stream of its own from the lane for its replay (an event recorded on the lane and awaited by the
-/// private stream), makes its cross-lane waits and the launch there, and joins the lane back (an event recorded on the
-/// private stream and awaited by the lane); the lane's marker is recorded after that join. The private streams are
-/// stocked per lane and reused: one is created only when more workers overlap than ever did. The waits are therefore an argument of the run
-/// ([`run_after`](Self::run_after)), not something the stage enqueues on the lane first.
-///
-/// **Why the instance may go back once the replay is enqueued.** A launch's parameters are fixed when it is issued (an
-/// update applies to the next launch), and the driver orders every launch of one executable behind the previous one,
-/// whichever stream it is on; a stress test of overlapping quanta that returns an instance at once passes. What the replay
-/// reads that the instance does not own are the recording's host buffers: the run adds a handle to them to the caller's
-/// [`GraphHold`], which the caller holds in its quantum and drops in `Stage::retired`, after the device work ended, so the
-/// instance, the cache and the lane may all be gone by then without the work losing them.
-///
-/// **Markers.** Run it inside [`Lane::submit_marked`]: the marker is claimed before the run, any `Busy` comes before any
-/// recording or replay, and the marker is recorded behind it (the closure's enqueue argument is not needed: the run reaches
-/// the lane through `lane`).
+/// - **First sighting of a key**: runs directly. **Second sighting**: records the body while
+///   running it for real. [`warm`](Self::warm) records immediately.
+/// - **Hits**: take an idle instance of the key, update its arguments (unless
+///   [`set_replay_as_recorded`](Self::set_replay_as_recorded) is enabled), replay it on the lane,
+///   and return it to the cache once enqueued.
+/// - **Capacity**: counts instances across all keys. A full cache evicts the globally least
+///   recently used idle instance; if every slot is currently checked out or recording, the unit
+///   runs directly.
+/// - **Capture failures**: a failed recording or re-record is not an error (the unit runs directly
+///   and counts in [`GraphStats`]). After [`MAX_FAILED_RECORDINGS`] consecutive failures, or if a
+///   body requests [`LaneStream::raw_stream`](crate::LaneStream::raw_stream), the key is marked
+///   unrecordable until [`failed_age_out_uses`](Self::failed_age_out_uses) cache uses elapse.
+/// - **Ordering and holds**: pass cross-lane waits to [`run_after`](Self::run_after) and retain the
+///   caller's [`GraphHold`] until the device work retires. Run inside [`Lane::submit_marked`] so a
+///   full marker ring refuses before any recording or replay.
 pub struct SharedGraphCache<G: Gpu, K> {
-    pool: InstancePool<K, G::Graph>,
-    sightings: Sightings,
+    state: SpinCell<SharedState<G, K>>,
+    capacity: usize,
+    failed_age_out_uses: u64,
     enabled: AtomicBool,
     replay_as_recorded: AtomicBool,
-    replays: AtomicU64,
-    records: AtomicU64,
-    rerecords: AtomicU64,
-    failed_rerecords: AtomicU64,
-    failed_records: AtomicU64,
-    unrecordable_keys: AtomicU64,
-    aged_out_unrecordable: AtomicU64,
-    directs: AtomicU64,
 }
 
-impl<G: Gpu, K> std::fmt::Debug for SharedGraphCache<G, K> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<G: Gpu, K> fmt::Debug for SharedGraphCache<G, K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SharedGraphCache")
-            .field("pool", &self.pool)
-            .field("failed_age_out_uses", &self.sightings.age_out_uses())
+            .field("capacity", &self.capacity)
+            .field("failed_age_out_uses", &self.failed_age_out_uses)
             .finish_non_exhaustive()
     }
 }
@@ -1058,19 +1203,16 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
                 "failed_age_out_uses must be at least 1, got {failed_age_out_uses}"
             )));
         }
+        let capacity = instances.max(1);
         Ok(Self {
-            pool: InstancePool::new(instances),
-            sightings: Sightings::new(instances.saturating_mul(4), failed_age_out_uses),
+            state: SpinCell::new(SharedState {
+                core: CacheCore::with_key_tracking(capacity, failed_age_out_uses),
+                stats: GraphStats::default(),
+            }),
+            capacity,
+            failed_age_out_uses,
             enabled: AtomicBool::new(true),
             replay_as_recorded: AtomicBool::new(false),
-            replays: AtomicU64::new(0),
-            records: AtomicU64::new(0),
-            rerecords: AtomicU64::new(0),
-            failed_rerecords: AtomicU64::new(0),
-            failed_records: AtomicU64::new(0),
-            unrecordable_keys: AtomicU64::new(0),
-            aged_out_unrecordable: AtomicU64::new(0),
-            directs: AtomicU64::new(0),
         })
     }
 
@@ -1098,40 +1240,31 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     }
 
     pub fn stats(&self) -> GraphStats {
-        GraphStats {
-            replays: self.replays.load(Ordering::Relaxed),
-            records: self.records.load(Ordering::Relaxed),
-            rerecords: self.rerecords.load(Ordering::Relaxed),
-            failed_rerecords: self.failed_rerecords.load(Ordering::Relaxed),
-            failed_records: self.failed_records.load(Ordering::Relaxed),
-            unrecordable_keys: self.unrecordable_keys.load(Ordering::Relaxed),
-            aged_out_unrecordable: self.aged_out_unrecordable.load(Ordering::Relaxed),
-            directs: self.directs.load(Ordering::Relaxed),
-        }
+        self.state.acquire().stats
     }
 
     /// The instances held, in use or not, and those being recorded.
     pub fn len(&self) -> usize {
-        self.pool.len()
+        self.state.acquire().core.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pool.len() == 0
+        self.len() == 0
     }
 
     /// The most instances the cache keeps.
     pub fn capacity(&self) -> usize {
-        self.pool.capacity()
+        self.capacity
     }
 
     /// Cache uses after which a failed-recording or unrecordable entry ages out.
     pub fn failed_age_out_uses(&self) -> u64 {
-        self.sightings.age_out_uses()
+        self.failed_age_out_uses
     }
 
     /// Whether `key` has an instance (in use or not; one still being recorded does not count).
     pub fn contains(&self, key: &K) -> bool {
-        self.pool.contains(tag_of(key))
+        self.state.acquire().core.contains(key)
     }
 
     /// Runs the sequence `body` on `lane` under `key`, adding what the work reads to `hold` (see the type's docs).
@@ -1157,14 +1290,14 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         body: &mut B,
         hold: &mut GraphHold,
     ) -> Result<Ran, GpuError> {
-        self.run_inner(gpu, lane, waits, key, body, hold, false)
+        self.execute(gpu, lane, waits, key, body, hold, false)
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "one body behind run, run_after and warm"
+        reason = "shared implementation behind run, run_after and warm"
     )]
-    fn run_inner<B: GraphBody<G>>(
+    fn execute<B: GraphBody<G>>(
         &self,
         gpu: &G,
         lane: &LaneOf<G>,
@@ -1177,153 +1310,185 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         if !self.enabled.load(Ordering::Relaxed) {
             return self.direct(lane, waits, body, hold);
         }
-        let tag = tag_of(&key);
-        if let Some(mut lease) = self.pool.take(&key, tag) {
-            if self.replay_as_recorded.load(Ordering::Relaxed) {
-                let graph = lease.get();
-                if cfg!(debug_assertions) {
-                    // The check of the caller's promise: the pass the release build skips, comparing only.
-                    let asked = std::cell::Cell::new(false);
-                    let same = gpu.unchanged(graph, |seq| {
-                        let done = seq.submit(0, |enq| body.enqueue(enq));
-                        asked.set(seq.library_stream_requested());
-                        done
-                    });
-                    // A backend that cannot compare falls back to the update pass: it catches a changed shape only.
-                    let same = match same {
-                        Ok(None) => {
-                            asked.set(false);
-                            gpu.update(graph, |seq| {
-                                let done = seq.submit(0, |enq| body.enqueue(enq));
-                                asked.set(seq.library_stream_requested());
-                                done
-                            })
-                            .map(|()| Some(true))
-                        }
-                        other => other,
-                    };
-                    assert!(
-                        !asked.get(),
-                        "SharedGraphCache replay_as_recorded: a hit's body asks for a library stream, which a \
-                         replay cannot make; the key does not cover that the body does library work"
-                    );
-                    match same {
-                        Ok(Some(true) | None) => {}
-                        Ok(Some(false)) => panic!(
-                            "SharedGraphCache replay_as_recorded: a hit's body has other arguments than the \
-                             recording; the key does not cover every argument"
-                        ),
-                        Err(GpuError::ShapeChanged { .. }) => panic!(
-                            "SharedGraphCache replay_as_recorded: a hit's body has another shape than the \
-                             recording; the key does not cover the shape"
-                        ),
-                        Err(other) => return Err(other),
-                    }
+        let lookup = {
+            let mut guard = self.state.acquire();
+            if let Some((slot, graph)) = guard.core.checkout(&key) {
+                LookupOutcome::Hit { slot, graph }
+            } else {
+                let now = guard.uses();
+                let see = guard.core.key_states.see(key, now);
+                guard.note_aged_out(see.aged_out);
+                if see.unrecordable || (!see.seen && !record_now) {
+                    LookupOutcome::Direct
+                } else {
+                    LookupOutcome::Record
                 }
-                graph.replay_on(lane, waits, hold)?;
-                self.replays.fetch_add(1, Ordering::Relaxed);
-                return Ok(Ran::Replayed);
             }
-            let asked = std::cell::Cell::new(false);
-            let updated = gpu.update(lease.get(), |seq| {
-                let done = seq.submit(0, |enq| body.enqueue(enq));
-                asked.set(seq.library_stream_requested());
-                done
-            });
-            if asked.get() {
-                // The body does library work, which a pass cannot make (it has no stream to lend) and a replay would
-                // skip: it is not replayable. Nothing ran (an update touches no device): the unit runs directly, now and
-                // every time.
-                lease.discard();
-                self.mark_unrecordable(tag);
-                return self.direct(lane, waits, body, hold);
+        };
+        match lookup {
+            LookupOutcome::Hit { slot, graph } => {
+                let lease = Lease {
+                    cache: self,
+                    slot,
+                    graph: Some(graph),
+                };
+                self.run_hit(gpu, lane, waits, key, body, hold, lease)
             }
-            let graph = lease.get();
-            return match updated {
-                Ok(()) => {
-                    graph.replay_on(lane, waits, hold)?;
-                    self.replays.fetch_add(1, Ordering::Relaxed);
-                    Ok(Ran::Replayed)
-                }
-                Err(GpuError::ShapeChanged { .. }) => {
-                    // The body is not the recorded sequence any more: record it again (in place when the driver can).
-                    wait_all(lane, waits)?;
-                    let (unrecordable, aged_out) = self.sightings.is_unrecordable(tag, self.uses());
-                    self.note_aged_out(aged_out);
-                    if unrecordable {
-                        // A marked key pays no capture: this instance is out of date and goes, and the unit runs
-                        // directly. (An instance whose shape still matches keeps replaying.)
-                        lease.discard();
-                        return self.direct(lane, &[], body, hold);
-                    }
-                    let (entered, body_error) =
-                        (std::cell::Cell::new(false), std::cell::Cell::new(false));
-                    let again = gpu.rerecord_on(graph, &[lane], hold, |seq| {
-                        entered.set(true);
-                        let done = seq.submit(0, |enq| body.enqueue(enq));
-                        body_error.set(done.is_err());
-                        done
-                    });
-                    match again {
-                        Ok(_) => {
-                            self.sightings.recorded(tag);
-                            self.rerecords.fetch_add(1, Ordering::Relaxed);
-                            Ok(Ran::Rerecorded)
-                        }
-                        Err(GpuError::Capture(_)) if !body_error.get() => {
-                            // Only the recording failed, and a failed re-record replaces nothing: the instance keeps
-                            // its old recording, so the next run of the key finds the change again and tries again,
-                            // until the bound of failures, when the instance goes and the key is marked.
-                            self.failed_rerecords.fetch_add(1, Ordering::Relaxed);
-                            let outcome = self
-                                .sightings
-                                .failed_recording(tag, self.uses().saturating_add(1));
-                            self.note_aged_out(outcome.aged_out);
-                            if outcome.newly_unrecordable {
-                                self.unrecordable_keys.fetch_add(1, Ordering::Relaxed);
-                            }
-                            if outcome.count >= MAX_FAILED_RECORDINGS {
-                                lease.discard();
-                            }
-                            if entered.get() {
-                                // The body ran for real, unaffected by the failed capture: the unit is done.
-                                self.directs.fetch_add(1, Ordering::Relaxed);
-                                Ok(Ran::Direct)
-                            } else {
-                                // The capture failed before the body ran: the unit has not run.
-                                self.direct(lane, &[], body, hold)
-                            }
-                        }
-                        Err(other) => Err(other),
-                    }
-                }
-                Err(other) => Err(other),
-            };
+            LookupOutcome::Direct => self.direct(lane, waits, body, hold),
+            LookupOutcome::Record => self.run_record(gpu, lane, waits, key, body, hold),
         }
-        // No free instance of the key: the first sighting runs directly, the second records.
-        let (flags, aged_out) = self.sightings.see(tag, self.uses());
-        self.note_aged_out(aged_out);
-        if flags & UNRECORDABLE != 0 || (flags & SEEN == 0 && !record_now) {
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "hit execution path with checked-out lease"
+    )]
+    fn run_hit<B: GraphBody<G>>(
+        &self,
+        gpu: &G,
+        lane: &LaneOf<G>,
+        waits: &[Marker],
+        key: K,
+        body: &mut B,
+        hold: &mut GraphHold,
+        mut lease: Lease<'_, G, K>,
+    ) -> Result<Ran, GpuError> {
+        if self.replay_as_recorded.load(Ordering::Relaxed) {
+            let graph = lease.get();
+            if cfg!(debug_assertions) {
+                let asked = Cell::new(false);
+                let same = gpu.unchanged(graph, |seq| {
+                    let done = seq.submit(0, |enq| body.enqueue(enq));
+                    asked.set(seq.library_stream_requested());
+                    done
+                });
+                let same = match same {
+                    Ok(None) => {
+                        asked.set(false);
+                        gpu.update(graph, |seq| {
+                            let done = seq.submit(0, |enq| body.enqueue(enq));
+                            asked.set(seq.library_stream_requested());
+                            done
+                        })
+                        .map(|()| Some(true))
+                    }
+                    other => other,
+                };
+                assert!(
+                    !asked.get(),
+                    "SharedGraphCache replay_as_recorded: a hit's body asks for a library stream, which a \
+                     replay cannot make; the key does not cover that the body does library work"
+                );
+                match same {
+                    Ok(Some(true) | None) => {}
+                    Ok(Some(false)) => panic!(
+                        "SharedGraphCache replay_as_recorded: a hit's body has other arguments than the \
+                         recording; the key does not cover every argument"
+                    ),
+                    Err(GpuError::ShapeChanged { .. }) => panic!(
+                        "SharedGraphCache replay_as_recorded: a hit's body has another shape than the \
+                         recording; the key does not cover the shape"
+                    ),
+                    Err(other) => return Err(other),
+                }
+            }
+            graph.replay_on(lane, waits, hold)?;
+            lease.finish_replay();
+            return Ok(Ran::Replayed);
+        }
+
+        let asked = Cell::new(false);
+        let updated = gpu.update(lease.get(), |seq| {
+            let done = seq.submit(0, |enq| body.enqueue(enq));
+            asked.set(seq.library_stream_requested());
+            done
+        });
+        if asked.get() {
+            lease.discard_and_mark_unrecordable(key);
             return self.direct(lane, waits, body, hold);
         }
-        // A body that does library work cannot be recorded (the recording pass runs it for real, with no stream to lend, so
-        // the library call would be skipped without a word): a probe pass, which touches no device, finds out first.
-        let asked = std::cell::Cell::new(false);
+        match updated {
+            Ok(()) => {
+                lease.get().replay_on(lane, waits, hold)?;
+                lease.finish_replay();
+                Ok(Ran::Replayed)
+            }
+            Err(GpuError::ShapeChanged { .. }) => {
+                wait_all(lane, waits)?;
+                let unrecordable = {
+                    let mut guard = self.state.acquire();
+                    let now = guard.uses();
+                    let (unrec, aged) = guard.core.key_states.check_unrecordable(key, now);
+                    guard.note_aged_out(aged);
+                    unrec
+                };
+                if unrecordable {
+                    lease.discard();
+                    return self.direct(lane, &[], body, hold);
+                }
+                let (entered, body_error) = (Cell::new(false), Cell::new(false));
+                let again = gpu.rerecord_on(lease.get(), &[lane], hold, |seq| {
+                    entered.set(true);
+                    let done = seq.submit(0, |enq| body.enqueue(enq));
+                    body_error.set(done.is_err());
+                    done
+                });
+                match again {
+                    Ok(_) => {
+                        lease.finish_rerecord(key);
+                        Ok(Ran::Rerecorded)
+                    }
+                    Err(GpuError::Capture(_)) if !body_error.get() => {
+                        let ran_body = entered.get();
+                        lease.finish_failed_rerecord(key, ran_body);
+                        if ran_body {
+                            Ok(Ran::Direct)
+                        } else {
+                            self.direct(lane, &[], body, hold)
+                        }
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn run_record<B: GraphBody<G>>(
+        &self,
+        gpu: &G,
+        lane: &LaneOf<G>,
+        waits: &[Marker],
+        key: K,
+        body: &mut B,
+        hold: &mut GraphHold,
+    ) -> Result<Ran, GpuError> {
+        let asked = Cell::new(false);
         gpu.fingerprint(1, |seq| {
             let done = seq.submit(0, |enq| body.enqueue(enq));
             asked.set(seq.library_stream_requested());
             done
         })?;
         if asked.get() {
-            self.mark_unrecordable(tag);
+            self.mark_unrecordable(key);
             return self.direct(lane, waits, body, hold);
         }
-        // A slot is reserved first; with none free, the unit runs directly (nothing is recorded to be thrown away).
-        let Some(slot) = self.pool.reserve(tag) else {
+        let reserved = {
+            let mut guard = self.state.acquire();
+            guard.core.reserve()
+        };
+        let Some(evicted) = reserved else {
             return self.direct(lane, waits, body, hold);
         };
+        // Arm the reservation before dropping the evicted graph so an unwind in Drop still cancels.
+        let reservation = Reservation {
+            cache: self,
+            active: true,
+        };
+        drop(evicted);
+
         wait_all(lane, waits)?;
-        let (entered, body_error) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        let (entered, body_error) = (Cell::new(false), Cell::new(false));
         let recorded = gpu.record_on(&[lane], hold, |seq| {
             entered.set(true);
             let done = seq.submit(0, |enq| body.enqueue(enq));
@@ -1332,29 +1497,15 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         });
         match recorded {
             Ok(graph) => {
-                self.sightings.recorded(tag);
-                self.records.fetch_add(1, Ordering::Relaxed);
-                slot.fill(key, graph);
+                reservation.fill(key, graph);
                 Ok(Ran::Recorded)
             }
             Err(GpuError::Capture(_)) if !body_error.get() => {
-                // Only the recording failed. The key is recorded again at its next sighting; after the bound of failed
-                // recordings its units run directly until the mark ages out.
-                self.failed_records.fetch_add(1, Ordering::Relaxed);
-                let outcome = self
-                    .sightings
-                    .failed_recording(tag, self.uses().saturating_add(1));
-                self.note_aged_out(outcome.aged_out);
-                if outcome.newly_unrecordable {
-                    self.unrecordable_keys.fetch_add(1, Ordering::Relaxed);
-                }
-                drop(slot);
-                if entered.get() {
-                    // The body ran for real, unaffected by the failed capture: the unit is done.
-                    self.directs.fetch_add(1, Ordering::Relaxed);
+                let ran_body = entered.get();
+                reservation.cancel_with_failure(key, ran_body);
+                if ran_body {
                     Ok(Ran::Direct)
                 } else {
-                    // The capture failed before the body ran (the shadow could not be started): the unit has not run.
                     self.direct(lane, &[], body, hold)
                 }
             }
@@ -1362,31 +1513,11 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         }
     }
 
-    /// Total completed uses of this cache, derived from its existing counters with no extra atomic update on replay hits.
-    fn uses(&self) -> u64 {
-        self.replays
-            .load(Ordering::Relaxed)
-            .saturating_add(self.records.load(Ordering::Relaxed))
-            .saturating_add(self.rerecords.load(Ordering::Relaxed))
-            .saturating_add(self.directs.load(Ordering::Relaxed))
-    }
-
-    fn note_aged_out(&self, count: u64) {
-        if count > 0 {
-            self.aged_out_unrecordable
-                .fetch_add(count, Ordering::Relaxed);
-        }
-    }
-
-    /// Marks the key unrecordable, and counts it once.
-    fn mark_unrecordable(&self, tag: u64) {
-        let outcome = self
-            .sightings
-            .mark_unrecordable(tag, self.uses().saturating_add(1));
-        self.note_aged_out(outcome.aged_out);
-        if outcome.newly_unrecordable {
-            self.unrecordable_keys.fetch_add(1, Ordering::Relaxed);
-        }
+    fn mark_unrecordable(&self, key: K) {
+        let mut guard = self.state.acquire();
+        let now = guard.uses().saturating_add(1);
+        let outcome = guard.core.key_states.mark_unrecordable(key, now);
+        guard.apply_mark(outcome);
     }
 
     /// The body as direct launches on the lane, after `waits`.
@@ -1399,7 +1530,8 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     ) -> Result<Ran, GpuError> {
         wait_all(lane, waits)?;
         lane.submit_held(hold, |enq| body.enqueue(enq))?;
-        self.directs.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.state.acquire();
+        guard.stats.directs = guard.stats.directs.saturating_add(1);
         Ok(Ran::Direct)
     }
 
@@ -1416,13 +1548,21 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         if self.enabled.load(Ordering::Relaxed) && self.contains(&key) {
             return Ok(Ran::Present);
         }
-        self.run_inner(gpu, lane, &[], key, body, hold, true)
+        self.execute(gpu, lane, &[], key, body, hold, true)
     }
 
     /// Drops the free instances whose key `keep` refuses (an old shape, a released prepare); instances in use stay for
     /// the next call. Returns how many went.
     pub fn retain(&self, keep: impl Fn(&K) -> bool) -> usize {
-        self.pool.retain(keep)
+        // Declared before the guard so dropped graphs always drop strictly outside the guard, even on unwind.
+        let mut dropped = Vec::new();
+        {
+            let mut guard = self.state.acquire();
+            guard.core.retain(keep, &mut dropped);
+        }
+        let count = dropped.len();
+        drop(dropped);
+        count
     }
 }
 
@@ -1438,7 +1578,7 @@ fn wait_all<L: Lane>(lane: &L, waits: &[Marker]) -> Result<(), GpuError> {
 #[path = "../tests/unit/graph_cache.rs"]
 mod tests;
 
-/// The shared cache over the fake device: instances by key, taken by claim, the hold of what the work reads.
+/// The shared cache over the fake device: instances by key, taken by checkout, the hold of what the work reads.
 #[cfg(all(test, feature = "fake"))]
 #[path = "../tests/unit/graph_cache/shared_tests.rs"]
 mod shared_tests;

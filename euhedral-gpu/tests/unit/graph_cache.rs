@@ -212,18 +212,18 @@ fn the_cache_is_bounded() {
 }
 
 #[test]
-fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
+fn many_entries_lookup_lru_eviction_and_retain_preserve_order_without_leaks() {
     const CAP: usize = 64;
     let (gpu, mut stream, kernel) = rig();
     let mut cache = GraphCache::<FakeGpu, u64>::with_capacity(CAP);
-    let initial_slab_cap = cache.entries.capacity();
+    let initial_slab_cap = cache.core.entries.capacity();
     let mut body = Steps {
         kernel: &kernel,
         launches: 1,
         value: 0,
     };
 
-    // Fill to capacity.
+    // Fill to capacity: LRU order front..back is 0..CAP.
     for k in 0..CAP as u64 {
         assert_eq!(
             cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
@@ -233,7 +233,7 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
     assert_eq!(cache.len(), CAP);
     assert_eq!(cache.stale(), 0);
 
-    // Warm hits replay without evicting or changing FIFO order.
+    // Replaying keys in reverse order refreshes recency so CAP-1 becomes LRU and 0 becomes MRU.
     for k in (0..CAP as u64).rev() {
         assert!(cache.contains(&k));
         assert_eq!(
@@ -242,8 +242,28 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
         );
     }
 
-    // Insert another CAP keys: keys 0..CAP are evicted in FIFO order.
-    for k in (CAP as u64)..(2 * CAP as u64) {
+    // Insert CAP/2 new keys: the least recently used half (CAP/2..CAP) evicts first while 0..CAP/2 stay.
+    let half = (CAP / 2) as u64;
+    for k in (CAP as u64)..(CAP as u64 + half) {
+        assert_eq!(
+            cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
+            Ran::Recorded
+        );
+    }
+    assert_eq!(cache.len(), CAP);
+    assert_eq!(cache.stale(), half as usize);
+    for k in half..CAP as u64 {
+        assert!(
+            !cache.contains(&k),
+            "least recently used key {k} should evict"
+        );
+    }
+    for k in 0..half {
+        assert!(cache.contains(&k), "recently replayed key {k} should stay");
+    }
+
+    // Insert the second half of new keys: keys 0..CAP/2 now evict.
+    for k in (CAP as u64 + half)..(2 * CAP as u64) {
         assert_eq!(
             cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
             Ran::Recorded
@@ -253,7 +273,7 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
     assert_eq!(cache.stale(), CAP);
     assert_eq!(cache.free_stale(), CAP);
     for k in 0..CAP as u64 {
-        assert!(!cache.contains(&k), "oldest key {k} should be evicted");
+        assert!(!cache.contains(&k), "old key {k} should be evicted");
     }
     for k in (CAP as u64)..(2 * CAP as u64) {
         assert!(cache.contains(&k), "recent key {k} should remain");
@@ -275,7 +295,7 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
         );
     }
 
-    // Fill back to CAP and insert 3 more keys: the 3 oldest surviving `kept` keys must evict first.
+    // Fill back to CAP and insert 3 more keys: the 3 least recently used surviving `kept` keys evict first.
     let fill_start = 1_000u64;
     let to_fill = CAP - kept.len();
     for offset in 0..(to_fill + 3) as u64 {
@@ -296,12 +316,13 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
         assert!(cache.contains(&k), "newer retained key {k} should stay");
     }
     assert_eq!(
-        cache.entries.capacity(),
+        cache.core.entries.capacity(),
         initial_slab_cap,
         "slab reuses freed slots without reallocating"
     );
-    assert_eq!(cache.index.len(), cache.len());
-    assert_eq!(cache.order.len(), cache.len());
+    assert_eq!(cache.core.by_key.len(), cache.len());
+    assert_eq!(cache.core.idle.len(), cache.len());
+    assert_eq!(cache.core.policy.order.len(), cache.len());
 }
 
 #[test]
@@ -343,8 +364,9 @@ fn retain_panic_leaves_cache_consistent() {
         });
     }));
     assert!(panicked.is_err());
-    assert_eq!(cache.index.len(), cache.len());
-    assert_eq!(cache.order.len(), cache.len());
+    assert_eq!(cache.core.by_key.len(), cache.len());
+    assert_eq!(cache.core.idle.len(), cache.len());
+    assert_eq!(cache.core.policy.order.len(), cache.len());
     // Keys 0, 2 were kept; key 1 was removed to stale; keys 3, 4, 5 were untouched before the panic.
     assert!(!cache.contains(&1));
     for k in [0, 2, 3, 4, 5] {
@@ -355,4 +377,86 @@ fn retain_panic_leaves_cache_consistent() {
         );
     }
     assert_eq!(cache.free_stale(), 1);
+}
+
+#[test]
+fn custom_eviction_policy_controls_victim_selection_and_respects_pins() {
+    /// Test policy that evicts the unpinned slot with the largest key.
+    #[derive(Default)]
+    struct MaxKeyPolicy {
+        /// `(slot, key, pinned)`
+        slots: Vec<(usize, u64, bool)>,
+    }
+
+    impl EvictionPolicy<u64> for MaxKeyPolicy {
+        fn on_insert(&mut self, slot: usize, key: &u64) {
+            self.slots.push((slot, *key, false));
+        }
+
+        fn on_hit(&mut self, _slot: usize, _key: &u64) {}
+
+        fn on_pin(&mut self, slot: usize) {
+            if let Some(entry) = self.slots.iter_mut().find(|e| e.0 == slot) {
+                entry.2 = true;
+            }
+        }
+
+        fn on_unpin(&mut self, slot: usize) {
+            if let Some(entry) = self.slots.iter_mut().find(|e| e.0 == slot) {
+                entry.2 = false;
+            }
+        }
+
+        fn on_remove(&mut self, slot: usize) {
+            self.slots.retain(|e| e.0 != slot);
+        }
+
+        fn evict_victim(&mut self) -> Option<usize> {
+            let pos = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, pinned))| !pinned)
+                .max_by_key(|(_, (_, key, _))| *key)
+                .map(|(i, _)| i)?;
+            Some(self.slots.swap_remove(pos).0)
+        }
+    }
+
+    let (gpu, mut stream, kernel) = rig();
+    let mut body = Steps {
+        kernel: &kernel,
+        launches: 1,
+        value: 0,
+    };
+    let mut record = || {
+        gpu.record(&mut [&mut stream], |seq| {
+            seq.submit(0, |enq| body.enqueue(enq))
+        })
+        .unwrap()
+    };
+
+    let mut core = CacheCore::<FakeGpu, u64, MaxKeyPolicy>::with_policy(
+        3,
+        MaxKeyPolicy::default(),
+        KeyStates::empty(),
+    );
+    assert!(core.insert(10, record()).is_none());
+    assert!(core.insert(30, record()).is_none());
+    assert!(core.insert(20, record()).is_none());
+
+    // Inserting key 5 evicts key 30 (largest key), not oldest key 10.
+    assert!(core.insert(5, record()).is_some());
+    assert!(!core.contains(&30));
+    assert!(core.contains(&10) && core.contains(&20) && core.contains(&5));
+
+    // Pin key 20 (now largest): reserving a slot must skip pinned key 20 and evict key 10.
+    let (pinned_slot, pinned_graph) = core.checkout(&20).unwrap();
+    let evicted = core.reserve().expect("unpinned slot available");
+    assert!(evicted.is_some());
+    assert!(!core.contains(&10));
+    assert!(core.contains(&20) && core.contains(&5));
+    core.fill_reservation(1, record());
+    core.return_instance(pinned_slot, pinned_graph);
+    assert!(core.contains(&20) && core.contains(&5) && core.contains(&1));
 }
