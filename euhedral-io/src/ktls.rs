@@ -334,6 +334,13 @@ pub(crate) mod unix {
     };
     use crate::udp::unix::{addr_from_sockaddr, sockaddr_from_addr};
 
+    // `SOL_TLS` is defined by libc for Linux only; Android kernels use the same value
+    // (`include/linux/socket.h`).
+    #[cfg(target_os = "linux")]
+    const SOL_TLS: libc::c_int = libc::SOL_TLS;
+    #[cfg(target_os = "android")]
+    const SOL_TLS: libc::c_int = 282;
+
     // Constants from `/usr/include/linux/tls.h`.
     const TLS_TX: libc::c_int = 1;
     const TLS_RX: libc::c_int = 2;
@@ -451,7 +458,7 @@ pub(crate) mod unix {
                 let rc = unsafe {
                     libc::setsockopt(
                         fd,
-                        libc::SOL_TLS,
+                        SOL_TLS,
                         optname,
                         std::ptr::from_ref(&info).cast(),
                         size_of::<Tls12CryptoInfoAesGcm128>() as libc::socklen_t,
@@ -487,7 +494,7 @@ pub(crate) mod unix {
                 let rc = unsafe {
                     libc::setsockopt(
                         fd,
-                        libc::SOL_TLS,
+                        SOL_TLS,
                         optname,
                         std::ptr::from_ref(&info).cast(),
                         size_of::<Tls12CryptoInfoAesGcm256>() as libc::socklen_t,
@@ -523,7 +530,7 @@ pub(crate) mod unix {
                 let rc = unsafe {
                     libc::setsockopt(
                         fd,
-                        libc::SOL_TLS,
+                        SOL_TLS,
                         optname,
                         std::ptr::from_ref(&info).cast(),
                         size_of::<Tls12CryptoInfoChaCha20Poly1305>() as libc::socklen_t,
@@ -686,7 +693,7 @@ pub(crate) mod unix {
         unsafe {
             let ptr = base.cast::<libc::cmsghdr>();
             let mut chdr: libc::cmsghdr = zeroed();
-            chdr.cmsg_level = libc::SOL_TLS;
+            chdr.cmsg_level = SOL_TLS;
             chdr.cmsg_type = TLS_SET_RECORD_TYPE;
             chdr.cmsg_len = cmsg_len as _;
             ptr.write(chdr);
@@ -719,9 +726,7 @@ pub(crate) mod unix {
             // SAFETY: `CMSG_LEN(0)` is pure header-length arithmetic.
             let hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
             let data_len = (chdr.cmsg_len as usize).saturating_sub(hdr_len);
-            if chdr.cmsg_level == libc::SOL_TLS
-                && chdr.cmsg_type == TLS_GET_RECORD_TYPE
-                && data_len >= 1
+            if chdr.cmsg_level == SOL_TLS && chdr.cmsg_type == TLS_GET_RECORD_TYPE && data_len >= 1
             {
                 // SAFETY: `data_len >= 1` within `cmsg`.
                 let data = unsafe { libc::CMSG_DATA(cmsg) };
