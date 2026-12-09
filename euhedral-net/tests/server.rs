@@ -4628,6 +4628,14 @@ impl HttpService for StateService {
                             tally.ended = true;
                             finish = tally.sender.take();
                         }
+                        // Tells the peer its bytes were seen, so its reset or loss cannot overtake them.
+                        if (tally.name == "/reset" && tally.bytes >= 4
+                            || tally.name == "/lost" && tally.bytes >= 3)
+                            && let Some(sender) = &tally.sender
+                        {
+                            let _ =
+                                sender.send_pieces(PieceChain::single(Piece::from_static(b"k")));
+                        }
                         if tally.name == "/kill" && tally.bytes >= 2 {
                             kill = tally.sender.as_ref().map(|s| s.cancel_handle());
                         }
@@ -4736,8 +4744,8 @@ fn stream_state_reaches_only_its_own_frames_and_is_dropped_after_its_last_frame_
     // Reset: the peer's reset cancels the stream, and the state is dropped once.
     let r = c.send_request(Method::Post, "/reset", false);
     send_h2_bytes(&mut c, r, 4, false);
-    c.drive_until("reset stream is opened by the app", |c| {
-        c.streams.get(&r).is_some_and(|s| s.status == Some(200))
+    c.drive_until("the app has seen the reset stream's bytes", |c| {
+        c.streams.get(&r).is_some_and(|s| !s.body.is_empty())
     });
     c.h2.reset_stream(r, euhedral_net::proto::h2::frame::H2ErrorCode::Cancel)
         .expect("reset stream");
@@ -4761,8 +4769,8 @@ fn stream_state_reaches_only_its_own_frames_and_is_dropped_after_its_last_frame_
     let mut lost = connect();
     let l = lost.send_request(Method::Post, "/lost", false);
     send_h2_bytes(&mut lost, l, 3, false);
-    lost.drive_until("lost stream is opened by the app", |c| {
-        c.streams.get(&l).is_some_and(|s| s.status == Some(200))
+    lost.drive_until("the app has seen the lost stream's bytes", |c| {
+        c.streams.get(&l).is_some_and(|s| !s.body.is_empty())
     });
     drop(c);
     drop(lost);
