@@ -604,6 +604,9 @@ def comment_only_files(root, base, head, three_dot, files):
     return quiet
 
 
+BASE_DEFINITION_TAG = " (base definition)"
+
+
 def shard_problems(shards):
     """What is wrong with the shard list: a shard needs a unique name, a crate, `seeds` (a positive whole number) and
     commands that are `cargo miri test` runs (the toolchain is the job's)."""
@@ -612,6 +615,8 @@ def shard_problems(shards):
         name = s.get("name")
         if not name or name in names:
             problems.append(f"shard name missing or repeated: {name!r}")
+        if isinstance(name, str) and BASE_DEFINITION_TAG in name:
+            problems.append(f"{name!r}: shard name may not contain reserved tag {BASE_DEFINITION_TAG!r}")
         names.add(name)
         if not s.get("crate"):
             problems.append(f"{name}: no crate")
@@ -642,7 +647,7 @@ def miri_selection(graph, files, shards, old_shards=(), comment_only=frozenset()
     mine = {s["name"]: s for s in shards}
     # A shard the base tip has that the pull request dropped or changed still runs with the base's definition.
     kept = [
-        o if o["name"] not in mine else dict(o, name=o["name"] + " (base definition)")
+        o if o["name"] not in mine else dict(o, name=o["name"] + BASE_DEFINITION_TAG)
         for o in (old_shards if tip_shards is None else tip_shards)
         if mine.get(o["name"]) != o
     ]

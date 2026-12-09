@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Tests for miri_build.py: run with `python3 scripts/ci/test_miri_build.py`."""
 
+import io
 import json
 import os
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import miri_build as M  # noqa: E402
@@ -87,10 +90,11 @@ class StaleNames(unittest.TestCase):
             ["cargo", "miri", "test", "-p", "x", "--features", "fake", "--lib", "--", "--list", "--format", "terse"],
         )
 
-    def test_check_names_skips_base_definition_entries_but_checks_pr_shards(self):
+    def test_check_names_skips_valid_base_definition_entries_only(self):
         matrix = {
             "include": [
                 {"name": "gpu: single-threaded (1)", "commands": "cargo miri test -p x --lib -- a::tests"},
+                {"name": "gpu: threads (seeds 0..8)", "commands": "cargo miri test -p x --lib -- b::tests"},
                 {
                     "name": "gpu: single-threaded (1) (base definition)",
                     "commands": "cargo miri test -p x --lib -- deleted::tests",
@@ -102,10 +106,16 @@ class StaleNames(unittest.TestCase):
             ]
         }
         # Builds still include base-definition shards so surviving tests run.
-        self.assertEqual(len(M.matrix_commands(matrix, skip_base_definitions=False)), 3)
-        # Name checks skip base-definition entries (both plain and seed-split) while checking PR shards.
+        self.assertEqual(len(M.matrix_commands(matrix, skip_base_definitions=False)), 4)
+        # Name checks skip valid base-definition entries (plain and seed-split) while checking PR shards.
         checked = M.matrix_commands(matrix, skip_base_definitions=True)
-        self.assertEqual(checked, ["cargo miri test -p x --lib -- a::tests"])
+        self.assertEqual(
+            checked,
+            [
+                "cargo miri test -p x --lib -- a::tests",
+                "cargo miri test -p x --lib -- b::tests",
+            ],
+        )
         self.assertEqual(M.check_names(checked, lambda _: self.TESTS), [])
 
         # A stale name in a PR-defined shard still fails.
@@ -120,6 +130,55 @@ class StaleNames(unittest.TestCase):
         }
         checked_stale = M.matrix_commands(stale_matrix, skip_base_definitions=True)
         self.assertEqual(len(M.check_names(checked_stale, lambda _: self.TESTS)), 1)
+
+    def test_spoofed_base_definition_entries_are_not_skipped_and_fail_shards_check(self):
+        # Standalone spoof (no matching non-base-definition entry), embedded tag, and double tag are all checked.
+        spoofed_matrix = {
+            "include": [
+                {"name": "legit", "commands": "cargo miri test -p x --lib -- a::tests"},
+                {
+                    "name": "unpaired (base definition)",
+                    "commands": "cargo miri test -p x --lib -- spoofed_unpaired::tests",
+                },
+                {
+                    "name": "legit (base definition) extra",
+                    "commands": "cargo miri test -p x --lib -- spoofed_embedded::tests",
+                },
+                {
+                    "name": "legit (base definition) (base definition)",
+                    "commands": "cargo miri test -p x --lib -- spoofed_double::tests",
+                },
+            ]
+        }
+        checked = M.matrix_commands(spoofed_matrix, skip_base_definitions=True)
+        self.assertEqual(len(checked), 4)
+        self.assertEqual(len(M.check_names(checked, lambda _: self.TESTS)), 3)
+
+        # Paired spoofing in miri-shards.json is rejected upfront by main(--check-names).
+        with tempfile.TemporaryDirectory() as tmp:
+            shards_path = os.path.join(tmp, "miri-shards.json")
+            shards = [
+                {"name": "foo", "crate": "x", "seeds": 1, "commands": ["cargo miri test -p x --lib -- a::tests"]},
+                {
+                    "name": "foo (base definition)",
+                    "crate": "x",
+                    "seeds": 1,
+                    "commands": ["cargo miri test -p x --lib -- bogus::tests"],
+                },
+            ]
+            with open(shards_path, "w") as f:
+                json.dump(shards, f)
+            matrix = {
+                "include": [
+                    {"name": "foo", "commands": "cargo miri test -p x --lib -- a::tests"},
+                    {"name": "foo (base definition)", "commands": "cargo miri test -p x --lib -- bogus::tests"},
+                ]
+            }
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = M.main(["--check-names", "--matrix", json.dumps(matrix), "--miri-shards", shards_path])
+            self.assertEqual(rc, 1)
+            self.assertIn("foo (base definition)", buf.getvalue())
 
 
 if __name__ == "__main__":

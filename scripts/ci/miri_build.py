@@ -18,6 +18,7 @@ Prints one command per line.
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -25,15 +26,48 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = ["cargo", "miri", "test"]
 BASE_DEFINITION_TAG = " (base definition)"
+SEEDS_SUFFIX_RE = re.compile(r" \(seeds \d+\.\.\d+\)$")
+
+
+def strip_seeds_suffix(name):
+    """Removes a trailing ` (seeds lo..hi)` suffix appended by `affected.py`."""
+    return SEEDS_SUFFIX_RE.sub("", name)
+
+
+def is_base_definition_entry(entry, non_base_names):
+    """True only for genuine base-definition entries synthesized by `affected.py`."""
+    stripped = strip_seeds_suffix(entry.get("name", ""))
+    if not stripped.endswith(BASE_DEFINITION_TAG):
+        return False
+    base_name = stripped[: -len(BASE_DEFINITION_TAG)]
+    return (
+        bool(base_name)
+        and BASE_DEFINITION_TAG not in base_name
+        and base_name in non_base_names
+    )
 
 
 def matrix_commands(matrix, skip_base_definitions=False):
     """Commands from an `affected.py` matrix, optionally skipping base-definition shards."""
+    entries = matrix["include"]
+    if skip_base_definitions:
+        non_base_names = {
+            strip_seeds_suffix(entry.get("name", ""))
+            for entry in entries
+            if BASE_DEFINITION_TAG not in strip_seeds_suffix(entry.get("name", ""))
+        }
+        entries = [
+            entry for entry in entries if not is_base_definition_entry(entry, non_base_names)
+        ]
+    return [c for entry in entries for c in entry["commands"].split("\n")]
+
+
+def reserved_name_problems(shards):
+    """Rejects any shard in `miri-shards.json` whose name contains the reserved base-definition tag."""
     return [
-        c
-        for entry in matrix["include"]
-        if not (skip_base_definitions and BASE_DEFINITION_TAG in entry.get("name", ""))
-        for c in entry["commands"].split("\n")
+        f"shard name {shard.get('name')!r} may not contain reserved tag {BASE_DEFINITION_TAG!r}"
+        for shard in shards
+        if isinstance(shard.get("name"), str) and BASE_DEFINITION_TAG in shard["name"]
     ]
 
 
@@ -130,6 +164,11 @@ def main(argv=None):
     else:
         commands = matrix_commands(json.loads(args.matrix), skip_base_definitions=args.check_names)
     if args.check_names:
+        with open(args.miri_shards) as f:
+            reserved_errors = reserved_name_problems(json.load(f))
+        if reserved_errors:
+            print("\n".join(reserved_errors))
+            return 1
         problems = check_names(commands)
         print("\n".join(problems))
         return 1 if problems else 0
