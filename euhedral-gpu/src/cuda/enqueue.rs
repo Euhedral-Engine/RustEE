@@ -170,6 +170,24 @@ impl<'a> CudaEnqueue<'a> {
         }
     }
 
+    /// A direct run on a shared lane with no hold.
+    pub(crate) fn on_lane_direct(
+        gpu: &'a CudaGpu,
+        lane: &'a CudaQueue,
+        fork: &'a LaneFork<'a>,
+    ) -> Self {
+        Self {
+            gpu,
+            target: Some(Target {
+                dest: Dest::Lane(lane),
+                shadow: None,
+            }),
+            rec: None,
+            hold: None,
+            fork: Some(fork),
+        }
+    }
+
     /// The stream this run\'s operations go to: the lane\'s, or the private one once a library asked for a stream.
     fn real_stream(&self, target: &Target<'_>) -> CuStream {
         match (&target.dest, self.fork) {

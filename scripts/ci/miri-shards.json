@@ -317,7 +317,7 @@
   "seeds": 1,
   "commands": [
    "cargo miri test -p euhedral-gpu --lib -- ring::tests --skip ring::tests::many_threads_make_distinct_markers_and_all_complete",
-   "cargo miri test -p euhedral-gpu --features fake --lib -- instances::tests handles::tests hold::tests graph_cache::shared_tests --skip graph_cache::shared_tests::concurrent_age_out_of_one_unrecordable_key_counts_once --skip graph_cache::shared_tests::concurrent_slot_zero_churn_and_failed_recordings_never_duplicate_or_lose_counts --skip graph_cache::shared_tests::workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits --skip handles::tests::a_take_never_misses_and_a_give_is_never_refused_while_a_handle_is_stocked_and_the_population_fits --skip handles::tests::threads_never_hold_one_handle_at_once --skip instances::tests::many_threads_never_share_an_instance_and_never_wait"
+   "cargo miri test -p euhedral-gpu --features fake --lib -- handles::tests hold::tests graph_cache::key_state::tests graph_cache::shared:: --skip graph_cache::shared::concurrency_tests::all_pinned_cache_runs_directly_without_waiting_or_evicting --skip graph_cache::shared::concurrency_tests::concurrent_age_out_of_one_unrecordable_key_counts_once --skip graph_cache::shared::concurrency_tests::workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits --skip handles::tests::a_take_never_misses_and_a_give_is_never_refused_while_a_handle_is_stocked_and_the_population_fits --skip handles::tests::threads_never_hold_one_handle_at_once"
   ]
  },
  {
@@ -348,7 +348,7 @@
   "seeds": 4,
   "commands": [
    "cargo miri test -p euhedral-gpu --lib -- --exact ring::tests::many_threads_make_distinct_markers_and_all_complete",
-   "cargo miri test -p euhedral-gpu --features fake --lib -- --exact handles::tests::threads_never_hold_one_handle_at_once instances::tests::many_threads_never_share_an_instance_and_never_wait"
+   "cargo miri test -p euhedral-gpu --features fake --lib -- --exact handles::tests::threads_never_hold_one_handle_at_once"
   ]
  },
  {
@@ -358,7 +358,7 @@
   "commands": [
    "cargo miri test -p euhedral-gpu --test fake_shared_lane -- --exact many_parties_arming_at_once_each_see_exactly_their_own_retirement many_workers_submit_to_one_lane_and_every_marker_completes",
    "cargo miri test -p euhedral-gpu --test fake_streams -- --exact submitters_move_to_their_own_threads_and_stay_contiguous",
-   "cargo miri test -p euhedral-gpu --features fake --lib -- --exact handles::tests::a_take_never_misses_and_a_give_is_never_refused_while_a_handle_is_stocked_and_the_population_fits graph_cache::shared_tests::concurrent_age_out_of_one_unrecordable_key_counts_once graph_cache::shared_tests::concurrent_slot_zero_churn_and_failed_recordings_never_duplicate_or_lose_counts graph_cache::shared_tests::workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits"
+   "cargo miri test -p euhedral-gpu --features fake --lib -- --exact handles::tests::a_take_never_misses_and_a_give_is_never_refused_while_a_handle_is_stocked_and_the_population_fits graph_cache::shared::concurrency_tests::all_pinned_cache_runs_directly_without_waiting_or_evicting graph_cache::shared::concurrency_tests::concurrent_age_out_of_one_unrecordable_key_counts_once graph_cache::shared::concurrency_tests::workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits"
   ]
  },
  {

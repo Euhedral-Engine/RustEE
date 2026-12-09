@@ -44,6 +44,6 @@ RustEE ships no application kernels. Load kernels at setup time, never per frame
 Capture a recurring multi-kernel, multi-stream sequence once and replay it as one submission:
 
 - **Direct `Graph` API:** `gpu.record(&mut [&mut s0, &mut s1], |seq| ...)` runs and records the sequence. Later passes call `gpu.update(&mut graph, |seq| ...)` to change kernel arguments and `graph.replay(&mut stream)`. If control flow, geometry or kernel topology changed, `update` returns `Err(GpuError::ShapeChanged)` and leaves the graph as it was; call `gpu.rerecord(...)`. Host buffers read during replay must reside in **pinned memory** and be registered via `Enqueue::keep`, with a retirement armed after every replay.
-- **Single-lane [`GraphCache`](../../../euhedral-gpu/src/graph_cache.rs) vs. multi-worker [`SharedGraphCache`](../../../euhedral-gpu/src/graph_cache.rs):**
+- **Single-lane [`GraphCache`](../../../euhedral-gpu/src/graph_cache/owned.rs) vs. multi-worker [`SharedGraphCache`](../../../euhedral-gpu/src/graph_cache/shared.rs):**
   - `GraphCache` (`&mut self`, default capacity `128`) serves one owned `Stream`.
   - `SharedGraphCache` (`&self`) serves concurrent `StageGraph` workers over shared `Lane`s and is safe to share across threads. Stages hold the returned [`GraphHold`](../../../euhedral-gpu/src/hold.rs) inside the quantum and drop it in `Stage::retired`. Enable `set_replay_as_recorded(true)` only when the cache key uniquely determines every argument and shape.

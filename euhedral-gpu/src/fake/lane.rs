@@ -10,8 +10,6 @@ use crate::{
     RawStream,
 };
 
-use crate::api::check_pitched;
-
 use super::enqueue::Real;
 use super::stream::FakeQueue;
 use super::{FakeEnqueue, FakeGpu, FakeKernel, QOp};
@@ -19,14 +17,14 @@ use super::{FakeEnqueue, FakeGpu, FakeKernel, QOp};
 /// What a submission to a shared fake lane enqueues.
 #[derive(Debug)]
 pub struct FakeLaneEnqueue<'a> {
-    queue: &'a FakeQueue,
+    inner: FakeEnqueue<'a>,
 }
 
-impl FakeLaneEnqueue<'_> {
-    fn push(&self, op: QOp) {
-        self.queue
-            .gpu
-            .push(self.queue.global(), self.queue.lane.0, op);
+impl<'a> FakeLaneEnqueue<'a> {
+    fn new(queue: &'a FakeQueue) -> Self {
+        Self {
+            inner: FakeEnqueue::on_lane_direct(queue),
+        }
     }
 }
 
@@ -39,9 +37,8 @@ impl LaneEnqueue for FakeLaneEnqueue<'_> {
         launch: Launch,
         args: &Args,
     ) -> Result<(), GpuError> {
-        kernel.check_shared(&launch)?;
-        self.push(kernel.queued_launch(launch, args.clone()));
-        Ok(())
+        // SAFETY: caller upholds the `LaneEnqueue::launch` contract.
+        unsafe { self.inner.launch(kernel, launch, args) }
     }
 
     unsafe fn copy_to_device(
@@ -50,12 +47,8 @@ impl LaneEnqueue for FakeLaneEnqueue<'_> {
         src: *const u8,
         bytes: usize,
     ) -> Result<(), GpuError> {
-        self.push(QOp::ToDevice {
-            dst,
-            src: src as usize,
-            bytes,
-        });
-        Ok(())
+        // SAFETY: caller upholds the `LaneEnqueue::copy_to_device` contract.
+        unsafe { self.inner.copy_to_device(dst, src, bytes) }
     }
 
     unsafe fn copy_to_host(
@@ -64,17 +57,13 @@ impl LaneEnqueue for FakeLaneEnqueue<'_> {
         src: u64,
         bytes: usize,
     ) -> Result<(), GpuError> {
-        self.push(QOp::ToHost {
-            dst: dst as usize,
-            src,
-            bytes,
-        });
-        Ok(())
+        // SAFETY: caller upholds the `LaneEnqueue::copy_to_host` contract.
+        unsafe { self.inner.copy_to_host(dst, src, bytes) }
     }
 
     unsafe fn copy_on_device(&mut self, dst: u64, src: u64, bytes: usize) -> Result<(), GpuError> {
-        self.push(QOp::OnDevice { dst, src, bytes });
-        Ok(())
+        // SAFETY: caller upholds the `LaneEnqueue::copy_on_device` contract.
+        unsafe { self.inner.copy_on_device(dst, src, bytes) }
     }
 
     unsafe fn copy_pitched_on_device(
@@ -86,21 +75,16 @@ impl LaneEnqueue for FakeLaneEnqueue<'_> {
         row_bytes: usize,
         rows: usize,
     ) -> Result<(), GpuError> {
-        check_pitched(dst_pitch, src_pitch, row_bytes, rows)?;
-        self.push(QOp::OnDevicePitched {
-            dst,
-            dst_pitch,
-            src,
-            src_pitch,
-            row_bytes,
-            rows,
-        });
-        Ok(())
+        // SAFETY: caller upholds the `LaneEnqueue::copy_pitched_on_device` contract.
+        unsafe {
+            self.inner
+                .copy_pitched_on_device(dst, dst_pitch, src, src_pitch, row_bytes, rows)
+        }
     }
 
     unsafe fn memset(&mut self, dst: u64, value: u8, bytes: usize) -> Result<(), GpuError> {
-        self.push(QOp::Memset { dst, value, bytes });
-        Ok(())
+        // SAFETY: caller upholds the `LaneEnqueue::memset` contract.
+        unsafe { self.inner.memset(dst, value, bytes) }
     }
 }
 
@@ -125,10 +109,7 @@ impl LaneStream for FakeLaneEnqueue<'_> {
     type Raw = FakeRawStream;
 
     fn raw_stream(&self) -> Option<RawStream<'_, FakeRawStream>> {
-        Some(RawStream::new(FakeRawStream {
-            lane: self.queue.lane,
-            global: self.queue.global(),
-        }))
+        self.inner.raw_stream()
     }
 }
 
@@ -202,7 +183,7 @@ impl Lane for FakeQueue {
         f: impl FnOnce(&mut FakeLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
         self.gpu.alive()?;
-        f(&mut FakeLaneEnqueue { queue: self })
+        f(&mut FakeLaneEnqueue::new(self))
     }
 
     fn submit_held<R>(
@@ -237,7 +218,7 @@ impl Lane for FakeQueue {
         for &marker in waits {
             self.await_now(marker)?;
         }
-        let result = f(&mut FakeLaneEnqueue { queue: self })?;
+        let result = f(&mut FakeLaneEnqueue::new(self))?;
         let value = self.gpu.push_reserved_mark(self.global(), self.lane.0);
         reservation.kept = true;
         Ok((result, Marker::new(Timeline::id(self), self.lane, value)))

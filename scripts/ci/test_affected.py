@@ -693,6 +693,8 @@ class Miri(unittest.TestCase):
             {**good, "commands": []},
             {**good, "crate": ""},
             {**good, "canary": False},
+            {**good, "name": "a (base definition)"},
+            {**good, "name": "a (base definition) extra"},
         ]:
             self.assertTrue(A.shard_problems([bad]), bad)
         self.assertTrue(A.shard_problems([good, good]), "a name is used once")

@@ -1,7 +1,8 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use crate::fake::{FakeGpu, FakeKernel, FakeStream};
-use crate::{Args, Dim3, Launch, Module, StreamOptions};
+use crate::fake::{FakeGpu, FakeKernel, FakeModule, FakeStream};
+use crate::{Args, Dim3, Enqueue, Launch, Module, StreamOptions};
 
 use super::*;
 
@@ -34,8 +35,7 @@ fn rig() -> (Arc<FakeGpu>, FakeStream, FakeKernel) {
     let (_pool, mut streams) = gpu
         .open_lanes(&["lane"], StreamOptions::default())
         .expect("a lane");
-    let module =
-        crate::fake::FakeModule::from_source(&gpu, "steps", &Default::default()).expect("a module");
+    let module = FakeModule::from_source(&gpu, "steps", &Default::default()).expect("a module");
     let kernel = module.kernel("steps").expect("a kernel");
     (gpu, streams.remove(0), kernel)
 }
@@ -212,18 +212,18 @@ fn the_cache_is_bounded() {
 }
 
 #[test]
-fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
+fn many_entries_lookup_lru_eviction_and_retain_preserve_order_without_leaks() {
     const CAP: usize = 64;
     let (gpu, mut stream, kernel) = rig();
     let mut cache = GraphCache::<FakeGpu, u64>::with_capacity(CAP);
-    let initial_slab_cap = cache.entries.capacity();
+    let initial_slab_cap = cache.core.entries.capacity();
     let mut body = Steps {
         kernel: &kernel,
         launches: 1,
         value: 0,
     };
 
-    // Fill to capacity.
+    // Fill to capacity: LRU order front..back is 0..CAP.
     for k in 0..CAP as u64 {
         assert_eq!(
             cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
@@ -233,7 +233,7 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
     assert_eq!(cache.len(), CAP);
     assert_eq!(cache.stale(), 0);
 
-    // Warm hits replay without evicting or changing FIFO order.
+    // Replaying keys in reverse order refreshes recency so CAP-1 becomes LRU and 0 becomes MRU.
     for k in (0..CAP as u64).rev() {
         assert!(cache.contains(&k));
         assert_eq!(
@@ -242,8 +242,28 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
         );
     }
 
-    // Insert another CAP keys: keys 0..CAP are evicted in FIFO order.
-    for k in (CAP as u64)..(2 * CAP as u64) {
+    // Insert CAP/2 new keys: the least recently used half (CAP/2..CAP) evicts first while 0..CAP/2 stay.
+    let half = (CAP / 2) as u64;
+    for k in (CAP as u64)..(CAP as u64 + half) {
+        assert_eq!(
+            cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
+            Ran::Recorded
+        );
+    }
+    assert_eq!(cache.len(), CAP);
+    assert_eq!(cache.stale(), half as usize);
+    for k in half..CAP as u64 {
+        assert!(
+            !cache.contains(&k),
+            "least recently used key {k} should evict"
+        );
+    }
+    for k in 0..half {
+        assert!(cache.contains(&k), "recently replayed key {k} should stay");
+    }
+
+    // Insert the second half of new keys: keys 0..CAP/2 now evict.
+    for k in (CAP as u64 + half)..(2 * CAP as u64) {
         assert_eq!(
             cache.run(&gpu, &mut stream, k, &mut body).unwrap(),
             Ran::Recorded
@@ -253,7 +273,7 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
     assert_eq!(cache.stale(), CAP);
     assert_eq!(cache.free_stale(), CAP);
     for k in 0..CAP as u64 {
-        assert!(!cache.contains(&k), "oldest key {k} should be evicted");
+        assert!(!cache.contains(&k), "old key {k} should be evicted");
     }
     for k in (CAP as u64)..(2 * CAP as u64) {
         assert!(cache.contains(&k), "recent key {k} should remain");
@@ -275,7 +295,7 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
         );
     }
 
-    // Fill back to CAP and insert 3 more keys: the 3 oldest surviving `kept` keys must evict first.
+    // Fill back to CAP and insert 3 more keys: the 3 least recently used surviving `kept` keys evict first.
     let fill_start = 1_000u64;
     let to_fill = CAP - kept.len();
     for offset in 0..(to_fill + 3) as u64 {
@@ -296,12 +316,13 @@ fn many_entries_lookup_fifo_eviction_and_retain_preserve_order_without_leaks() {
         assert!(cache.contains(&k), "newer retained key {k} should stay");
     }
     assert_eq!(
-        cache.entries.capacity(),
+        cache.core.entries.capacity(),
         initial_slab_cap,
         "slab reuses freed slots without reallocating"
     );
-    assert_eq!(cache.index.len(), cache.len());
-    assert_eq!(cache.order.len(), cache.len());
+    assert_eq!(cache.core.by_key.len(), cache.len());
+    assert_eq!(cache.core.idle.len(), cache.len());
+    assert_eq!(cache.core.policy.order.len(), cache.len());
 }
 
 #[test]
@@ -324,8 +345,6 @@ fn failed_record_on_full_cache_preserves_existing_entries() {
 
 #[test]
 fn retain_panic_leaves_cache_consistent() {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     let (gpu, mut stream, kernel) = rig();
     let mut cache = GraphCache::<FakeGpu, u64>::with_capacity(8);
     let mut body = Steps {
@@ -343,8 +362,9 @@ fn retain_panic_leaves_cache_consistent() {
         });
     }));
     assert!(panicked.is_err());
-    assert_eq!(cache.index.len(), cache.len());
-    assert_eq!(cache.order.len(), cache.len());
+    assert_eq!(cache.core.by_key.len(), cache.len());
+    assert_eq!(cache.core.idle.len(), cache.len());
+    assert_eq!(cache.core.policy.order.len(), cache.len());
     // Keys 0, 2 were kept; key 1 was removed to stale; keys 3, 4, 5 were untouched before the panic.
     assert!(!cache.contains(&1));
     for k in [0, 2, 3, 4, 5] {

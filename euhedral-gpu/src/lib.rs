@@ -37,7 +37,6 @@ pub mod fake;
 mod graph_cache;
 mod handles;
 mod hold;
-mod instances;
 #[cfg(any(feature = "fake", feature = "cuda"))]
 mod kept;
 mod lanes;
