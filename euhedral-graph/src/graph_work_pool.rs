@@ -13,6 +13,9 @@ use crate::work_pool::{Deferrable, WorkPool, WorkSource};
 
 /// Set in the count once the pool refuses new admissions.
 const REFUSING: usize = 1 << (usize::BITS - 1);
+/// Set in the count from a kill until the last admitted unit retires.
+const KILLING: usize = 1 << (usize::BITS - 2);
+const COUNT: usize = KILLING - 1;
 
 /// A [`WorkPool`] with a live-unit counter, graceful vs. forced completion, and a dead-letter
 /// stranding rule for frames refused after completion. Thread safe.
@@ -21,12 +24,16 @@ const REFUSING: usize = 1 << (usize::BITS - 1);
 /// [`complete_gracefully`](Self::complete_gracefully) refuses new [`admit`](Self::admit) calls
 /// while already-admitted units keep running and offering frames; the underlying pool completes
 /// when the last admitted unit calls [`retire`](Self::retire).
+///
+/// [`kill`](Self::kill) sets the pool's kill switch and, once the last admitted unit retires, clears it and runs the
+/// hook of [`set_on_drained`](Self::set_on_drained); the pool then takes the next session's work.
 pub struct TrackedWorkPool<D, F> {
     pool: WorkPool<D, F>,
     /// Live admitted units, with [`REFUSING`] set once `complete_gracefully` was called.
     live: AtomicUsize,
     /// Where an alive frame refused by the completed pool goes, if the caller set one.
     dead_letters: OnceLock<DeadLetterHandle>,
+    on_drained: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
@@ -36,6 +43,44 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
             pool,
             live: AtomicUsize::new(0),
             dead_letters: OnceLock::new(),
+            on_drained: OnceLock::new(),
+        }
+    }
+
+    /// Sets once the hook [`kill`](Self::kill) runs when its drain ends; returns `Err(hook)` untouched if one is
+    /// already set. Thread safe.
+    pub fn set_on_drained(
+        &self,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(), Arc<dyn Fn() + Send + Sync>> {
+        self.on_drained.set(hook)
+    }
+
+    /// Kills the frames of the pool's kill switch and refuses new admissions and offers of frames without a switch of
+    /// their own until the drain ends: the last admitted unit retires (at once when none is live). Then the switch is
+    /// cleared, the hook runs, and the pool takes new work. Does nothing without a kill switch or during a kill; a pool
+    /// that is complete, or completing gracefully, is not reopened. Thread safe.
+    pub fn kill(&self) {
+        let Some(switch) = self.pool.kill_switch() else {
+            return;
+        };
+        switch.store(true, Ordering::Release);
+        let before = self.live.fetch_or(KILLING, Ordering::AcqRel);
+        if before & (KILLING | REFUSING) == 0 && before & COUNT == 0 {
+            self.drained();
+        }
+    }
+
+    /// Ends a drain: clears the switch, reopens admissions, then runs the hook.
+    fn drained(&self) {
+        if let Some(switch) = self.pool.kill_switch() {
+            switch.store(false, Ordering::Release);
+        }
+        self.live.fetch_and(!KILLING, Ordering::AcqRel);
+        if let Some(hook) = self.on_drained.get()
+            && !self.pool.is_complete()
+        {
+            hook();
         }
     }
 
@@ -68,7 +113,7 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
             return false;
         }
         let mut count = self.live.load(Ordering::Acquire);
-        while count & REFUSING == 0 && count + 1 < REFUSING {
+        while count & (REFUSING | KILLING) == 0 && count + 1 < KILLING {
             match self.live.compare_exchange_weak(
                 count,
                 count + 1,
@@ -91,7 +136,7 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     pub fn retire(&self) {
         let mut current = self.live.load(Ordering::Acquire);
         loop {
-            let count = current & !REFUSING;
+            let count = current & COUNT;
             assert!(
                 count > 0,
                 "TrackedWorkPool::retire called without a matching admit"
@@ -103,8 +148,10 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if current == REFUSING | 1 {
+                    if current & REFUSING != 0 && count == 1 {
                         self.pool.complete();
+                    } else if current & KILLING != 0 && count == 1 {
+                        self.drained();
                     }
                     return;
                 }
@@ -115,7 +162,7 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
 
     /// The number of admitted units not yet retired. Thread safe.
     pub fn live(&self) -> usize {
-        self.live.load(Ordering::Acquire) & !REFUSING
+        self.live.load(Ordering::Acquire) & COUNT
     }
 
     /// Refuses new [`admit`](Self::admit) calls and completes the underlying pool once
@@ -164,7 +211,7 @@ impl<D, F> fmt::Debug for TrackedWorkPool<D, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrackedWorkPool")
             .field("pool", &self.pool)
-            .field("live", &(self.live.load(Ordering::Relaxed) & !REFUSING))
+            .field("live", &(self.live.load(Ordering::Relaxed) & COUNT))
             .finish()
     }
 }

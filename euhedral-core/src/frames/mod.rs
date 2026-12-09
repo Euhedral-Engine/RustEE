@@ -473,7 +473,8 @@ impl FrameHeader {
         self.origin_core = compact.core;
         self.origin_socket = compact.socket;
         self.owner_cpu = mark.owner_cpu;
-        self.flags = policy.level()
+        self.flags = (self.flags & KILL_SWITCH_LENT_BIT)
+            | policy.level()
             | (mark.owner_policy.level() << OWNER_POLICY_SHIFT)
             | if mark.policy_marked {
                 POLICY_MARKED_BIT

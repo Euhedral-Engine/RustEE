@@ -1075,7 +1075,7 @@ mod lattice {
         let mut finished = [kit.next(), kit.next()];
         finished.sort_by_key(|event| format!("{event:?}"));
         assert_eq!(finished, [Ev::Finally(1), Ev::Finally(2)]);
-        pool.set_kill_switch(switch());
+        kill.store(false, Ordering::Release);
         pool.offer(0, kit.frame(3, None)).unwrap();
         assert_eq!(kit.next(), Ev::Ran(3));
         assert_eq!(kit.next(), Ev::Finally(3));
@@ -1089,24 +1089,25 @@ mod lattice {
     }
 
     #[test]
-    fn a_frame_reused_after_a_kill_does_not_carry_the_old_switch() {
+    fn a_frame_reused_during_a_kill_is_refused_like_a_new_one() {
         let kit = Kit::new();
         let lattice = start_lattice();
-        let old = switch();
-        let spec = kit.spec(1, 0, Clock::wall()).with_kill_switch(old.clone());
+        let kill = switch();
+        let spec = kit.spec(1, 0, Clock::wall()).with_kill_switch(kill.clone());
         let pool = WorkPool::attached(&lattice, spec).unwrap();
-        let first = pool.take_frame(1);
-        let serial = first.serial;
-        pool.offer(0, first).unwrap();
+        pool.offer(0, pool.take_frame(1)).unwrap();
         assert_eq!(kit.next(), Ev::Ran(1));
         assert_eq!(kit.next(), Ev::Finally(1));
-        old.store(true, Ordering::Release);
-        pool.set_kill_switch(switch());
+        kill.store(true, Ordering::Release);
         let again = pool.take_frame(2);
-        assert_eq!(again.serial, serial, "the pooled frame is reused");
-        pool.offer(0, again).unwrap();
-        assert_eq!(kit.next(), Ev::Ran(2));
-        assert_eq!(kit.next(), Ev::Finally(2));
+        assert!(
+            pool.offer(0, again).is_err(),
+            "refused while the kill lasts"
+        );
+        kill.store(false, Ordering::Release);
+        pool.offer(0, pool.take_frame(3)).unwrap();
+        assert_eq!(kit.next(), Ev::Ran(3));
+        assert_eq!(kit.next(), Ev::Finally(3));
         pool.complete();
         lattice.close();
     }
@@ -1159,25 +1160,28 @@ fn setting_the_pools_switch_sends_queued_held_and_timeline_frames_out_killed() {
 }
 
 #[test]
-fn a_pool_whose_switch_is_set_stays_open_and_a_fresh_switch_lets_new_frames_run() {
-    let old = switch();
-    let rig = rig_with_switch(false, &old);
+fn a_pool_whose_switch_is_set_refuses_frames_without_one_stays_open_and_takes_new_work_once_it_is_cleared()
+ {
+    let kill = switch();
+    let rig = rig_with_switch(false, &kill);
     rig.pool.offer(0, rig.kit.frame(1, timeline(9))).unwrap();
     rig.request(0);
-    old.store(true, Ordering::Release);
-    rig.pool
+    kill.store(true, Ordering::Release);
+    let refused = rig
+        .pool
         .offer(0, rig.kit.frame(2, None))
-        .expect("the pool still takes offers");
-    let fresh = switch();
-    rig.pool.set_kill_switch(fresh.clone());
-    rig.pool.offer(0, rig.kit.frame(3, None)).unwrap();
-    rig.request(0);
-    assert_eq!(rig.sinks[0].ids(), [1, 2, 3]);
-    assert_eq!(
-        rig.sinks[0].dead(),
-        [1, 2],
-        "the frames of the old switch stay dead"
+        .expect_err("refused while the switch is set");
+    assert!(
+        refused.header().kill_switch().is_none(),
+        "handed back untouched"
     );
+    rig.request(0);
+    assert_eq!(rig.sinks[0].dead(), [1]);
+    kill.store(false, Ordering::Release);
+    rig.pool.offer(0, refused).unwrap();
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2]);
+    assert_eq!(rig.sinks[0].dead(), [1], "the new frame runs");
     assert!(!rig.pool.is_complete());
     assert!(
         rig.pool
@@ -1185,10 +1189,6 @@ fn a_pool_whose_switch_is_set_stays_open_and_a_fresh_switch_lets_new_frames_run(
             .iter()
             .all(|source| !source.is_complete())
     );
-    fresh.store(true, Ordering::Release);
-    rig.pool.offer(0, rig.kit.frame(4, None)).unwrap();
-    rig.request(0);
-    assert_eq!(rig.sinks[0].dead(), [1, 2, 4]);
 }
 
 #[test]
@@ -1219,7 +1219,13 @@ fn a_kill_in_an_ordered_pool_releases_the_chain_and_the_next_sessions_frames_fol
     rig.request(0);
     assert!(rig.sinks[0].ids().is_empty(), "the front holds the chain");
     session.store(true, Ordering::Release);
-    rig.pool.set_kill_switch(switch());
+    rig.request(0);
+    assert_eq!(
+        rig.sinks[0].dead(),
+        [1, 2, 3],
+        "the kill releases the chain"
+    );
+    session.store(false, Ordering::Release);
     for id in [4, 5, 6] {
         rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
     }
@@ -2091,4 +2097,67 @@ fn host_completion_panicking_park_callback_wakes_other_waiters_frees_nodes_and_n
     assert!(completion.is_failed());
     assert_eq!(*lock(&ran), vec![(1, true)]);
     assert_eq!(drops.load(Ordering::SeqCst), 2, "every parked node freed");
+}
+
+fn tracked_with_switch() -> (TrackedWorkPool<u64, Job>, Kit, Arc<AtomicBool>, Gauge) {
+    let kit = Kit::new();
+    let kill = switch();
+    let spec = kit
+        .spec(1, 0, Clock::stepped(StepClock::new()))
+        .with_kill_switch(kill.clone());
+    let tracked = TrackedWorkPool::new(WorkPool::unattached(spec).unwrap());
+    let drained = Arc::new(AtomicU64::new(0));
+    let hook = drained.clone();
+    tracked
+        .set_on_drained(Arc::new(move || {
+            hook.fetch_add(1, Ordering::SeqCst);
+        }))
+        .unwrap_or_else(|_| unreachable!("the hook is set once"));
+    (tracked, kit, kill, drained)
+}
+
+#[test]
+fn a_kill_clears_the_switch_and_runs_the_hook_when_the_last_unit_retires_and_not_before() {
+    let (tracked, kit, kill, drained) = tracked_with_switch();
+    assert!(tracked.admit());
+    assert!(tracked.admit());
+    tracked.kill();
+    tracked.kill();
+    assert!(kill.load(Ordering::Acquire));
+    assert!(!tracked.admit(), "no admission during the kill");
+    assert!(tracked.offer(0, kit.frame(1, None)).is_err());
+    let (own, _own_kill) = kit.frame_with_switch(2, None);
+    tracked
+        .offer(0, own)
+        .expect("a frame with its own switch is not the kill's");
+    tracked.retire();
+    assert!(kill.load(Ordering::Acquire), "a unit is still live");
+    tracked.retire();
+    assert!(!kill.load(Ordering::Acquire));
+    assert_eq!(drained.load(Ordering::SeqCst), 1, "the hook ran once");
+    assert!(tracked.admit(), "the next session is admitted");
+    tracked.offer(0, kit.frame(3, None)).unwrap();
+    assert!(!tracked.is_complete());
+}
+
+#[test]
+fn a_kill_with_no_live_unit_drains_at_once() {
+    let (tracked, _kit, kill, drained) = tracked_with_switch();
+    tracked.kill();
+    assert!(!kill.load(Ordering::Acquire));
+    assert_eq!(drained.load(Ordering::SeqCst), 1);
+    assert!(tracked.admit());
+}
+
+#[test]
+fn a_pool_completed_during_a_kill_stays_complete_and_runs_no_hook() {
+    let (tracked, _kit, kill, drained) = tracked_with_switch();
+    assert!(tracked.admit());
+    tracked.kill();
+    tracked.complete();
+    tracked.retire();
+    assert!(tracked.is_complete());
+    assert!(!kill.load(Ordering::Acquire));
+    assert_eq!(drained.load(Ordering::SeqCst), 0);
+    assert!(!tracked.admit());
 }
