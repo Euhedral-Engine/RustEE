@@ -127,10 +127,8 @@ impl Kit {
         }
     }
 
-    /// A frame, and the switch that kills it.
-    fn frame_with_switch(&self, id: u64, wait: Option<Wait>) -> (TypedFrame<Job>, Arc<AtomicBool>) {
-        let kill = Arc::new(AtomicBool::new(false));
-        let job = Job {
+    fn job(&self, id: u64, wait: Option<Wait>) -> Job {
+        Job {
             id,
             serial: self.serials.fetch_add(1, Ordering::SeqCst),
             wait,
@@ -139,13 +137,19 @@ impl Kit {
             recycler: None,
             never_ready: false,
             dropped: self.dropped.clone(),
-        };
-        let header = FrameHeader::with_kill_switch(id, Some(kill.clone()));
-        (TypedFrame::new(header, job), kill)
+        }
     }
 
+    /// A frame, and the switch that kills it.
+    fn frame_with_switch(&self, id: u64, wait: Option<Wait>) -> (TypedFrame<Job>, Arc<AtomicBool>) {
+        let kill = Arc::new(AtomicBool::new(false));
+        let header = FrameHeader::with_kill_switch(id, Some(kill.clone()));
+        (TypedFrame::new(header, self.job(id, wait)), kill)
+    }
+
+    /// A frame with no kill switch.
     fn frame(&self, id: u64, wait: Option<Wait>) -> TypedFrame<Job> {
-        self.frame_with_switch(id, wait).0
+        TypedFrame::new(FrameHeader::new(id), self.job(id, wait))
     }
 
     fn spec(&self, partitions: usize, timelines: usize, clock: Clock) -> WorkPoolSpec<u64, Job> {
@@ -195,6 +199,7 @@ impl Kit {
 /// Records what a source pushes: the ids per receiver, and a trace shared by every receiver.
 struct Sink {
     ids: Mutex<Vec<u64>>,
+    dead: Mutex<Vec<u64>>,
     trace: Trace,
     completes: AtomicU64,
 }
@@ -203,6 +208,7 @@ impl Sink {
     fn new(trace: &Trace) -> Arc<Self> {
         Arc::new(Self {
             ids: Mutex::new(Vec::new()),
+            dead: Mutex::new(Vec::new()),
             trace: trace.clone(),
             completes: AtomicU64::new(0),
         })
@@ -210,6 +216,11 @@ impl Sink {
 
     fn ids(&self) -> Vec<u64> {
         lock(&self.ids).clone()
+    }
+
+    /// The ids that arrived killed.
+    fn dead(&self) -> Vec<u64> {
+        lock(&self.dead).clone()
     }
 }
 
@@ -221,6 +232,9 @@ impl LatticeReceiver for Sink {
     fn push(&self, frame: FrameBox) {
         let id = frame.header().id_hash();
         lock(&self.ids).push(id);
+        if !frame.is_alive() {
+            lock(&self.dead).push(id);
+        }
         lock(&self.trace).push(format!("out:{id}"));
     }
 
@@ -1047,6 +1061,57 @@ mod lattice {
     }
 
     #[test]
+    fn setting_the_pools_switch_runs_the_cleanup_of_held_frames_and_never_their_body() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let kill = switch();
+        let spec = kit.spec(1, 1, Clock::wall()).with_kill_switch(kill.clone());
+        let pool = WorkPool::attached(&lattice, spec).unwrap();
+        let hour = Instant::now() + Duration::from_secs(3600);
+        pool.offer(0, kit.frame(1, timeline(9))).unwrap();
+        pool.offer(0, kit.frame(2, Some(Wait::Until(hour))))
+            .unwrap();
+        kill.store(true, Ordering::Release);
+        let mut finished = [kit.next(), kit.next()];
+        finished.sort_by_key(|event| format!("{event:?}"));
+        assert_eq!(finished, [Ev::Finally(1), Ev::Finally(2)]);
+        pool.set_kill_switch(switch());
+        pool.offer(0, kit.frame(3, None)).unwrap();
+        assert_eq!(kit.next(), Ev::Ran(3));
+        assert_eq!(kit.next(), Ev::Finally(3));
+        assert!(!pool.is_complete());
+        pool.complete();
+        lattice.close();
+        assert!(
+            kit.seen.try_recv().is_err(),
+            "no body of a killed frame ran"
+        );
+    }
+
+    #[test]
+    fn a_frame_reused_after_a_kill_does_not_carry_the_old_switch() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let old = switch();
+        let spec = kit.spec(1, 0, Clock::wall()).with_kill_switch(old.clone());
+        let pool = WorkPool::attached(&lattice, spec).unwrap();
+        let first = pool.take_frame(1);
+        let serial = first.serial;
+        pool.offer(0, first).unwrap();
+        assert_eq!(kit.next(), Ev::Ran(1));
+        assert_eq!(kit.next(), Ev::Finally(1));
+        old.store(true, Ordering::Release);
+        pool.set_kill_switch(switch());
+        let again = pool.take_frame(2);
+        assert_eq!(again.serial, serial, "the pooled frame is reused");
+        pool.offer(0, again).unwrap();
+        assert_eq!(kit.next(), Ev::Ran(2));
+        assert_eq!(kit.next(), Ev::Finally(2));
+        pool.complete();
+        lattice.close();
+    }
+
+    #[test]
     fn a_killed_frame_in_the_queue_reaches_a_worker_that_skips_execute_and_runs_do_finally() {
         let kit = Kit::new();
         let lattice = start_lattice();
@@ -1059,6 +1124,116 @@ mod lattice {
         lattice.close();
         assert!(kit.seen.try_recv().is_err(), "execute never ran");
     }
+}
+
+fn switch() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+fn rig_with_switch(ordered: bool, kill: &Arc<AtomicBool>) -> Rig {
+    Rig::build(1, 1, |_, spec| {
+        let spec = spec.with_kill_switch(kill.clone());
+        if ordered { spec.with_ordered() } else { spec }
+    })
+}
+
+#[test]
+fn setting_the_pools_switch_sends_queued_held_and_timeline_frames_out_killed() {
+    let kill = switch();
+    let rig = rig_with_switch(false, &kill);
+    rig.pool.offer(0, rig.kit.frame(1, timeline(9))).unwrap();
+    rig.pool
+        .offer(
+            0,
+            rig.kit
+                .frame(2, Some(Wait::Until(rig.later(Duration::from_secs(3600))))),
+        )
+        .unwrap();
+    rig.request(0);
+    assert!(rig.sinks[0].ids().is_empty(), "both wait while alive");
+    rig.pool.offer(0, rig.kit.frame(3, None)).unwrap();
+    kill.store(true, Ordering::Release);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2, 3]);
+    assert_eq!(rig.sinks[0].dead(), [1, 2, 3]);
+}
+
+#[test]
+fn a_pool_whose_switch_is_set_stays_open_and_a_fresh_switch_lets_new_frames_run() {
+    let old = switch();
+    let rig = rig_with_switch(false, &old);
+    rig.pool.offer(0, rig.kit.frame(1, timeline(9))).unwrap();
+    rig.request(0);
+    old.store(true, Ordering::Release);
+    rig.pool
+        .offer(0, rig.kit.frame(2, None))
+        .expect("the pool still takes offers");
+    let fresh = switch();
+    rig.pool.set_kill_switch(fresh.clone());
+    rig.pool.offer(0, rig.kit.frame(3, None)).unwrap();
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2, 3]);
+    assert_eq!(
+        rig.sinks[0].dead(),
+        [1, 2],
+        "the frames of the old switch stay dead"
+    );
+    assert!(!rig.pool.is_complete());
+    assert!(
+        rig.pool
+            .sources()
+            .iter()
+            .all(|source| !source.is_complete())
+    );
+    fresh.store(true, Ordering::Release);
+    rig.pool.offer(0, rig.kit.frame(4, None)).unwrap();
+    rig.request(0);
+    assert_eq!(rig.sinks[0].dead(), [1, 2, 4]);
+}
+
+#[test]
+fn a_frame_with_its_own_switch_is_governed_by_it_and_not_by_the_pools() {
+    let pool_switch = switch();
+    let rig = rig_with_switch(false, &pool_switch);
+    let (own, own_kill) = rig.kit.frame_with_switch(1, timeline(9));
+    rig.pool.offer(0, own).unwrap();
+    pool_switch.store(true, Ordering::Release);
+    rig.request(0);
+    assert!(
+        rig.sinks[0].ids().is_empty(),
+        "the pool's switch does not kill it"
+    );
+    own_kill.store(true, Ordering::Release);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].dead(), [1]);
+}
+
+#[test]
+fn a_kill_in_an_ordered_pool_releases_the_chain_and_the_next_sessions_frames_follow_in_order() {
+    let session = switch();
+    let rig = rig_with_switch(true, &session);
+    rig.pool.offer(0, rig.kit.frame(1, timeline(9))).unwrap();
+    for id in [2, 3] {
+        rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
+    }
+    rig.request(0);
+    assert!(rig.sinks[0].ids().is_empty(), "the front holds the chain");
+    session.store(true, Ordering::Release);
+    rig.pool.set_kill_switch(switch());
+    for id in [4, 5, 6] {
+        rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
+    }
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(rig.sinks[0].dead(), [1, 2, 3]);
+}
+
+#[test]
+fn an_offer_the_pool_refuses_hands_the_frame_back_without_the_pools_switch() {
+    let rig = rig_with_switch(false, &switch());
+    rig.pool.complete();
+    let frame = rig.pool.offer(0, rig.kit.frame(1, None)).unwrap_err();
+    assert!(frame.header().kill_switch().is_none());
 }
 
 fn ordered(partitions: usize) -> Rig {

@@ -266,6 +266,8 @@ const OWNER_POLICY_SHIFT: u8 = 2;
 const OWNER_POLICY_MASK: u8 = 0b0000_1100;
 const POLICY_MARKED_BIT: u8 = 0b0001_0000;
 const ORIGIN_MARKED_BIT: u8 = 0b0010_0000;
+/// Set while the kill switch was lent by a pool rather than carried by the frame itself.
+const KILL_SWITCH_LENT_BIT: u8 = 0b0100_0000;
 const PLACEMENT_MASK: u8 = OWNER_POLICY_MASK | POLICY_MARKED_BIT | ORIGIN_MARKED_BIT;
 
 #[inline]
@@ -353,7 +355,7 @@ pub struct FrameHeader {
     owner_cpu: u16,
     origin_socket: u8,
     /// Bits `0..2`: `routing_policy`, `2..4`: `owner_policy`, bit `4`: `policy_marked`,
-    /// bit `5`: `origin_marked`.
+    /// bit `5`: `origin_marked`, bit `6`: the kill switch was lent.
     flags: u8,
 }
 
@@ -510,6 +512,27 @@ impl FrameHeader {
     #[inline]
     pub fn kill_switch(&self) -> Option<&Arc<AtomicBool>> {
         self.kill_switch.as_ref()
+    }
+
+    /// Lends `kill_switch` to a frame that has none; a frame with a kill switch keeps it. Returns whether it was lent.
+    /// [`return_kill_switch`](Self::return_kill_switch) takes a lent switch back.
+    #[inline]
+    pub fn lend_kill_switch(&mut self, kill_switch: Arc<AtomicBool>) -> bool {
+        if self.kill_switch.is_some() {
+            return false;
+        }
+        self.kill_switch = Some(kill_switch);
+        self.flags |= KILL_SWITCH_LENT_BIT;
+        true
+    }
+
+    /// Drops the kill switch if it was lent, so a frame reused for new work does not carry the old lender's switch.
+    #[inline]
+    pub fn return_kill_switch(&mut self) {
+        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
+            self.kill_switch = None;
+            self.flags &= !KILL_SWITCH_LENT_BIT;
+        }
     }
 
     /// False once the kill switch is set. A frame without one is always alive.

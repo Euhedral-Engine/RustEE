@@ -4,6 +4,7 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
+   "cargo miri test -p euhedral-data-structures --lib -- sync::arc_cell::",
    "cargo miri test -p euhedral-data-structures --lib -- sync::take_all:: --skip sync::take_all::tests::pushes_racing_a_seal_are_either_taken_or_handed_back",
    "cargo miri test -p euhedral-data-structures --lib -- sync::claim_cell --skip sync::claim_cell::tests::a_second_claim_fails_while_the_first_is_held --skip sync::claim_cell::tests::a_wakeup_set_before_a_failed_claim_is_seen_after_the_holders_release --skip sync::claim_cell::tests::claims_from_8_threads_never_overlap --skip sync::claim_cell::tests::writes_under_one_claim_are_seen_by_the_next"
   ]
