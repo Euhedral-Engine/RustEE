@@ -4,8 +4,9 @@ use std::thread;
 use crate::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp};
 use crate::{Enqueue, GpuError, GraphHold, Lane, Module, StreamOptions};
 
+use euhedral_data_structures::sync::ClaimCell;
+
 use super::super::key_state::KeyStates;
-use super::super::spin_cell::SpinCell;
 use super::test_support::{AbortOnDrop, Adds, KEY, RoundGate, body, rig, word};
 use super::*;
 
@@ -14,8 +15,8 @@ use super::*;
 fn threads_failing_one_key_together_lose_no_update() {
     const THREADS: usize = 3;
     let rounds = if cfg!(miri) { 5 } else { 2_000 };
-    let tables: Vec<SpinCell<KeyStates<(u16, u32, u64)>>> = (0..rounds)
-        .map(|_| SpinCell::new(KeyStates::new(4, DEFAULT_FAILED_AGE_OUT_USES)))
+    let tables: Vec<ClaimCell<KeyStates<(u16, u32, u64)>>> = (0..rounds)
+        .map(|_| ClaimCell::new(KeyStates::new(4, DEFAULT_FAILED_AGE_OUT_USES)))
         .collect();
     let gate = RoundGate::new(THREADS);
     let results: Vec<Vec<u64>> = thread::scope(|scope| {
@@ -29,7 +30,7 @@ fn threads_failing_one_key_together_lose_no_update() {
                         if !gate.wait(round) {
                             break;
                         }
-                        out.push(table.acquire().record_failure(KEY, 1).count);
+                        out.push(claim_blocking(table).record_failure(KEY, 1).count);
                     }
                     out
                 })
@@ -185,11 +186,11 @@ fn concurrent_age_out_of_one_unrecordable_key_counts_once() {
     const THREADS: usize = 4;
     const AGE_OUT: u64 = 4;
     let rounds = if cfg!(miri) { 5 } else { 2_000 };
-    let tables: Vec<SpinCell<KeyStates<(u16, u32, u64)>>> = (0..rounds)
+    let tables: Vec<ClaimCell<KeyStates<(u16, u32, u64)>>> = (0..rounds)
         .map(|_| {
             let mut s = KeyStates::new(4, AGE_OUT);
             assert!(s.mark_unrecordable(KEY, 1).newly_unrecordable);
-            SpinCell::new(s)
+            ClaimCell::new(s)
         })
         .collect();
     let gate = RoundGate::new(THREADS);
@@ -204,7 +205,7 @@ fn concurrent_age_out_of_one_unrecordable_key_counts_once() {
                         if !gate.wait(round) {
                             break;
                         }
-                        let see = table.acquire().see(KEY, 1 + AGE_OUT);
+                        let see = claim_blocking(table).see(KEY, 1 + AGE_OUT);
                         out.push((see.unrecordable, see.aged_out));
                     }
                     out

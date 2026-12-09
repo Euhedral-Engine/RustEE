@@ -195,7 +195,7 @@ fn a_marked_keys_instance_replays_while_its_shape_matches_and_goes_when_it_chang
     let mut b = body(&kernel, at, 2, 1);
     cache.warm(&gpu, &lane, KEY, &mut b, &mut hold).unwrap();
     {
-        let mut guard = cache.state.acquire();
+        let mut guard = cache.acquire();
         let now = guard.uses();
         assert!(
             guard
@@ -463,7 +463,7 @@ fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_sha
     // KEY_A: only 2 uses elapse (< AGE_OUT) before shape changes -> still unrecordable, instance discarded.
     cache.warm(&gpu, &lane, KEY_A, &mut b, &mut hold).unwrap();
     {
-        let mut guard = cache.state.acquire();
+        let mut guard = cache.acquire();
         let now = guard.uses();
         assert!(
             guard
@@ -492,7 +492,7 @@ fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_sha
     b.launches = 2;
     cache.warm(&gpu, &lane, KEY_B, &mut b, &mut hold).unwrap();
     {
-        let mut guard = cache.state.acquire();
+        let mut guard = cache.acquire();
         let now = guard.uses();
         assert!(
             guard

@@ -12,7 +12,6 @@ mod eviction;
 mod key_state;
 mod owned;
 mod shared;
-mod spin_cell;
 
 use crate::{Enqueue, Gpu, GpuError};
 

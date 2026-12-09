@@ -5,16 +5,27 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use euhedral_core::utils::spin_wait::await_while;
+use euhedral_data_structures::sync::{ClaimCell, ClaimGuard};
 use euhedral_graph::Marker;
 
 use crate::{Gpu, GpuError, Graph, GraphHold, Lane, Sequence, Stream};
 
 use super::core::CacheCore;
 use super::key_state::{FailedOutcome, MarkOutcome};
-use super::spin_cell::SpinCell;
 use super::{
     DEFAULT_FAILED_AGE_OUT_USES, DEFAULT_GRAPHS, GraphBody, GraphStats, MAX_FAILED_RECORDINGS, Ran,
 };
+
+#[inline]
+fn claim_blocking<T>(cell: &ClaimCell<T>) -> ClaimGuard<'_, T> {
+    loop {
+        if let Some(guard) = cell.try_claim() {
+            return guard;
+        }
+        await_while(|| cell.is_claimed());
+    }
+}
 
 /// The shared lane type of a backend's streams.
 type LaneOf<G> = <<G as Gpu>::Stream as Stream>::Lane;
@@ -77,14 +88,14 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
 
     fn finish_replay(mut self) {
         let graph = self.graph.take().expect("active lease must hold its graph");
-        let mut guard = self.cache.state.acquire();
+        let mut guard = self.cache.acquire();
         guard.core.return_instance(self.slot, graph);
         guard.stats.replays = guard.stats.replays.saturating_add(1);
     }
 
     fn finish_rerecord(mut self, key: K) {
         let graph = self.graph.take().expect("active lease must hold its graph");
-        let mut guard = self.cache.state.acquire();
+        let mut guard = self.cache.acquire();
         guard.core.return_instance(self.slot, graph);
         guard.core.key_states.note_recorded(key);
         guard.stats.rerecords = guard.stats.rerecords.saturating_add(1);
@@ -93,7 +104,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
     fn discard(mut self) {
         let graph = self.graph.take();
         {
-            let mut guard = self.cache.state.acquire();
+            let mut guard = self.cache.acquire();
             guard.core.discard_instance(self.slot);
         }
         // Drop strictly outside the CAS guard.
@@ -103,7 +114,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
     fn discard_and_mark_unrecordable(mut self, key: K) {
         let graph = self.graph.take();
         {
-            let mut guard = self.cache.state.acquire();
+            let mut guard = self.cache.acquire();
             guard.core.discard_instance(self.slot);
             let now = guard.uses().saturating_add(1);
             let outcome = guard.core.key_states.mark_unrecordable(key, now);
@@ -116,7 +127,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
     fn finish_failed_rerecord(mut self, key: K, entered: bool) {
         let graph = self.graph.take().expect("active lease must hold its graph");
         let discarded = {
-            let mut guard = self.cache.state.acquire();
+            let mut guard = self.cache.acquire();
             guard.stats.failed_rerecords = guard.stats.failed_rerecords.saturating_add(1);
             let now = guard.uses().saturating_add(1);
             let outcome = guard.core.key_states.record_failure(key, now);
@@ -140,7 +151,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
 impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Lease<'_, G, K> {
     fn drop(&mut self) {
         if let Some(graph) = self.graph.take() {
-            let mut guard = self.cache.state.acquire();
+            let mut guard = self.cache.acquire();
             guard.core.return_instance(self.slot, graph);
         }
     }
@@ -155,7 +166,7 @@ struct Reservation<'a, G: Gpu, K: Copy + Eq + Hash + Send> {
 impl<G: Gpu, K: Copy + Eq + Hash + Send> Reservation<'_, G, K> {
     fn fill(mut self, key: K, graph: G::Graph) {
         self.active = false;
-        let mut guard = self.cache.state.acquire();
+        let mut guard = self.cache.acquire();
         guard.core.fill_reservation(key, graph);
         guard.core.key_states.note_recorded(key);
         guard.stats.records = guard.stats.records.saturating_add(1);
@@ -163,7 +174,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Reservation<'_, G, K> {
 
     fn cancel_with_failure(mut self, key: K, entered: bool) {
         self.active = false;
-        let mut guard = self.cache.state.acquire();
+        let mut guard = self.cache.acquire();
         guard.core.cancel_reservation();
         guard.stats.failed_records = guard.stats.failed_records.saturating_add(1);
         let now = guard.uses().saturating_add(1);
@@ -178,7 +189,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Reservation<'_, G, K> {
 impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Reservation<'_, G, K> {
     fn drop(&mut self) {
         if self.active {
-            let mut guard = self.cache.state.acquire();
+            let mut guard = self.cache.acquire();
             guard.core.cancel_reservation();
         }
     }
@@ -205,7 +216,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Reservation<'_, G, K> {
 ///   caller's [`GraphHold`] until the device work retires. Run inside [`Lane::submit_marked`] so a
 ///   full marker ring refuses before any recording or replay.
 pub struct SharedGraphCache<G: Gpu, K> {
-    state: SpinCell<SharedState<G, K>>,
+    state: ClaimCell<SharedState<G, K>>,
     capacity: usize,
     failed_age_out_uses: u64,
     enabled: AtomicBool,
@@ -254,7 +265,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         }
         let capacity = instances.max(1);
         Ok(Self {
-            state: SpinCell::new(SharedState {
+            state: ClaimCell::new(SharedState {
                 core: CacheCore::with_key_tracking(capacity, failed_age_out_uses),
                 stats: GraphStats::default(),
             }),
@@ -263,6 +274,11 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             enabled: AtomicBool::new(true),
             replay_as_recorded: AtomicBool::new(false),
         })
+    }
+
+    #[inline]
+    fn acquire(&self) -> ClaimGuard<'_, SharedState<G, K>> {
+        claim_blocking(&self.state)
     }
 
     /// Turns caching off or on.
@@ -289,12 +305,12 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     }
 
     pub fn stats(&self) -> GraphStats {
-        self.state.acquire().stats
+        self.acquire().stats
     }
 
     /// The instances held, in use or not, and those being recorded.
     pub fn len(&self) -> usize {
-        self.state.acquire().core.len()
+        self.acquire().core.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -313,7 +329,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
 
     /// Whether `key` has an instance (in use or not; one still being recorded does not count).
     pub fn contains(&self, key: &K) -> bool {
-        self.state.acquire().core.contains(key)
+        self.acquire().core.contains(key)
     }
 
     /// Runs the sequence `body` on `lane` under `key`, adding what the work reads to `hold` (see the type's docs).
@@ -360,7 +376,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             return self.direct(lane, waits, body, hold);
         }
         let lookup = {
-            let mut guard = self.state.acquire();
+            let mut guard = self.acquire();
             if let Some((slot, graph)) = guard.core.checkout(&key) {
                 LookupOutcome::Hit { slot, graph }
             } else {
@@ -465,7 +481,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             Err(GpuError::ShapeChanged { .. }) => {
                 wait_all(lane, waits)?;
                 let unrecordable = {
-                    let mut guard = self.state.acquire();
+                    let mut guard = self.acquire();
                     let now = guard.uses();
                     let (unrec, aged) = guard.core.key_states.check_unrecordable(key, now);
                     guard.note_aged_out(aged);
@@ -523,7 +539,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
             return self.direct(lane, waits, body, hold);
         }
         let reserved = {
-            let mut guard = self.state.acquire();
+            let mut guard = self.acquire();
             guard.core.reserve()
         };
         let Some(evicted) = reserved else {
@@ -563,7 +579,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     }
 
     fn mark_unrecordable(&self, key: K) {
-        let mut guard = self.state.acquire();
+        let mut guard = self.acquire();
         let now = guard.uses().saturating_add(1);
         let outcome = guard.core.key_states.mark_unrecordable(key, now);
         guard.apply_mark(outcome);
@@ -579,7 +595,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     ) -> Result<Ran, GpuError> {
         wait_all(lane, waits)?;
         lane.submit_held(hold, |enq| body.enqueue(enq))?;
-        let mut guard = self.state.acquire();
+        let mut guard = self.acquire();
         guard.stats.directs = guard.stats.directs.saturating_add(1);
         Ok(Ran::Direct)
     }
@@ -604,7 +620,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     /// the next call. Returns how many went.
     pub fn retain(&self, keep: impl Fn(&K) -> bool) -> usize {
         let keys = {
-            let guard = self.state.acquire();
+            let guard = self.acquire();
             guard.core.idle_keys()
         };
         let rejected: Vec<K> = keys.into_iter().filter(|k| !keep(k)).collect();
@@ -614,7 +630,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         // Declared before the guard so dropped graphs always drop strictly outside the guard.
         let mut dropped = Vec::new();
         {
-            let mut guard = self.state.acquire();
+            let mut guard = self.acquire();
             for key in rejected {
                 guard.core.drain_idle_key(&key, &mut dropped);
             }
