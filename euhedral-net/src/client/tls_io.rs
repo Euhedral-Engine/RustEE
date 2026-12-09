@@ -10,6 +10,7 @@ use euhedral_io::{AsyncIo, IoBuf, IoDone, IoDoneVectored, IoFrame, OwnedSock, Ve
 #[cfg(feature = "tls")]
 use euhedral_io::{KtlsSock, TlsRecvDone};
 
+use crate::conn_info::ConnInfoCell;
 #[cfg(feature = "tls")]
 use crate::piece::{Piece, PieceChain};
 use crate::proto::TlsCloseKind;
@@ -38,6 +39,29 @@ pub(crate) enum TcpTransport {
 }
 
 impl TcpTransport {
+    /// Takes the connection's info sample if one was asked for, on the plain socket or, after a
+    /// kernel-TLS cutover, on the driver's kernel socket.
+    pub(crate) fn sample_conn_info(&self, cell: &ConnInfoCell, io: &AsyncIo) {
+        if !cell.is_requested() {
+            return;
+        }
+        match self {
+            Self::Plain(sock) => {
+                if let Some(sock) = sock {
+                    cell.sample_if_requested(io, raw_sock(sock));
+                }
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls { sock, driver, .. } => {
+                if let Some(sock) = sock {
+                    cell.sample_if_requested(io, raw_sock(sock));
+                } else if let Some(ktls) = driver.ktls_sock() {
+                    cell.sample_if_requested(io, ktls);
+                }
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn close_kind(&self) -> TlsCloseKind {
         match self {

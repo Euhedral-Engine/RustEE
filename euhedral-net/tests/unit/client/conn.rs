@@ -111,6 +111,7 @@ fn make_post_call(call_id: u64, errors: Arc<AtomicUsize>) -> CallState {
         cancel_handle: cancel.clone(),
         outbound_rx: None,
         byte_budget: None,
+        conn_info: None,
         delivery: direct_delivery(CountingHandler { errors }, call_id ^ 0x4242, kill, cancel),
         started_at: Instant::now(),
         deadline_at: None,

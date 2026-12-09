@@ -803,6 +803,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         }
 
         let is_streaming = call.method.is_client_streaming();
+        if let Some(link) = &call.conn_info {
+            link.place();
+        }
         state.h1_call = Some(ActiveH1Call {
             call,
             request_body_done: !is_streaming,
@@ -810,6 +813,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             is_read_to_close: false,
             accounting: BodyAccounting::unbounded(),
         });
+        Self::sample_call_conn_info(state, call_id);
 
         if is_streaming {
             self.drain_call_outbound(state, call_id);
@@ -950,6 +954,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             }
         };
 
+        if let Some(link) = &call.conn_info {
+            link.place();
+        }
         state.h2_call_to_stream.insert(call_id, stream_id);
         state.h2_streams.insert(
             stream_id,
@@ -958,6 +965,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 accounting: BodyAccounting::unbounded(),
             },
         );
+        Self::sample_call_conn_info(state, call_id);
         if is_streaming {
             self.drain_call_outbound(state, call_id);
         }
@@ -979,7 +987,31 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         }
     }
 
+    /// Takes the call's connection-info sample if its handle asked for one.
+    fn sample_call_conn_info(state: &ConnState<P>, call_id: u64) {
+        let link = state
+            .h1_call
+            .as_ref()
+            .filter(|active| active.call.call_id == call_id)
+            .and_then(|active| active.call.conn_info.as_ref());
+        #[cfg(feature = "http2")]
+        let link = link.or_else(|| {
+            let stream_id = state.h2_call_to_stream.get(&call_id)?;
+            state.h2_streams.get(stream_id)?.call.conn_info.as_ref()
+        });
+        let Some(link) = link else {
+            return;
+        };
+        if !link.cell().is_requested() {
+            return;
+        }
+        if let Some(io) = state.io.upgrade() {
+            state.transport.sample_conn_info(link.cell(), &io);
+        }
+    }
+
     fn on_call_wake(self: &Arc<Self>, state: &mut ConnState<P>, call_id: u64) {
+        Self::sample_call_conn_info(state, call_id);
         // 1. Connecting call canceled?
         if state
             .connecting

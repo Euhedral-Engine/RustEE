@@ -5,6 +5,7 @@
 //! explicitly supplied by the caller (`ES-5`, `ES-11`): this crate ships zero hardcoded retry
 //! schedules and zero implicit TLS root certificates.
 
+use std::any::Any;
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -28,6 +29,7 @@ use crate::proto::h1::{H1ConnError, H1Limits, H1LimitsError, H1ParseError};
 use crate::proto::h2::{H2Config, H2ConfigError};
 #[cfg(feature = "http3")]
 use crate::proto::h3::{H3Config, H3ConfigError};
+use crate::stream_state::{StateAccessError, StateSlot, with_slot};
 #[cfg(feature = "http3")]
 use crate::tls::QuicClientConfig;
 #[cfg(feature = "tls")]
@@ -77,9 +79,6 @@ pub const DEFAULT_CLIENT_READ_CHUNK: usize = 16 * 1024;
 
 /// Default maximum outbound commands drained per active client stream per turn.
 pub const DEFAULT_CLIENT_OUTBOUND_DRAIN_BATCH: usize = 32;
-
-/// Default bounded capacity of a streaming client request's `OutboundCmd` queue.
-pub const DEFAULT_CLIENT_MAX_OUTBOUND_CMDS: usize = 1024;
 
 /// Default maximum pending outbound request body bytes queued on a `ClientStreamHandle` (`1 MiB`).
 pub const DEFAULT_CLIENT_MAX_PENDING_SEND_BYTES: usize = 1024 * 1024;
@@ -227,8 +226,6 @@ pub enum ClientConfigError {
     ZeroReadChunk,
     /// `outbound_drain_batch` was zero.
     ZeroOutboundDrainBatch,
-    /// `max_outbound_cmds` was zero.
-    ZeroMaxOutboundCmds,
     /// `max_pending_send_bytes` was zero.
     ZeroMaxPendingSendBytes,
     /// `source_queue_capacity` was zero.
@@ -252,9 +249,6 @@ impl fmt::Display for ClientConfigError {
             Self::ZeroReadChunk => f.write_str("ClientConfig.read_chunk must be >= 1, got 0"),
             Self::ZeroOutboundDrainBatch => {
                 f.write_str("ClientConfig.outbound_drain_batch must be >= 1, got 0")
-            }
-            Self::ZeroMaxOutboundCmds => {
-                f.write_str("ClientConfig.max_outbound_cmds must be >= 1, got 0")
             }
             Self::ZeroMaxPendingSendBytes => {
                 f.write_str("ClientConfig.max_pending_send_bytes must be >= 1, got 0")
@@ -330,8 +324,6 @@ pub struct ClientConfig<P: RetryPolicy = NoRetryPolicy> {
     pub read_chunk: usize,
     /// Maximum outbound stream commands drained per stream turn.
     pub outbound_drain_batch: usize,
-    /// Bounded command queue capacity for each `ClientStreamHandle`.
-    pub max_outbound_cmds: usize,
     /// Maximum queued outbound body bytes per `ClientStreamHandle`.
     pub max_pending_send_bytes: usize,
     /// Maximum informational `1xx` responses accepted on a single call.
@@ -379,7 +371,6 @@ impl<P: RetryPolicy> ClientConfig<P> {
             write_timeout: Some(Duration::from_secs(30)),
             read_chunk: DEFAULT_CLIENT_READ_CHUNK,
             outbound_drain_batch: DEFAULT_CLIENT_OUTBOUND_DRAIN_BATCH,
-            max_outbound_cmds: DEFAULT_CLIENT_MAX_OUTBOUND_CMDS,
             max_pending_send_bytes: DEFAULT_CLIENT_MAX_PENDING_SEND_BYTES,
             max_interim_responses: DEFAULT_CLIENT_MAX_INTERIM_RESPONSES,
             source_queue_capacity: DEFAULT_CLIENT_SOURCE_QUEUE_CAPACITY,
@@ -419,9 +410,6 @@ impl<P: RetryPolicy> ClientConfig<P> {
         if self.outbound_drain_batch == 0 {
             return Err(ClientConfigError::ZeroOutboundDrainBatch);
         }
-        if self.max_outbound_cmds == 0 {
-            return Err(ClientConfigError::ZeroMaxOutboundCmds);
-        }
         if self.max_pending_send_bytes == 0 {
             return Err(ClientConfigError::ZeroMaxPendingSendBytes);
         }
@@ -456,7 +444,6 @@ impl<P: RetryPolicy> fmt::Debug for ClientConfig<P> {
             .field("write_timeout", &self.write_timeout)
             .field("read_chunk", &self.read_chunk)
             .field("outbound_drain_batch", &self.outbound_drain_batch)
-            .field("max_outbound_cmds", &self.max_outbound_cmds)
             .field("max_pending_send_bytes", &self.max_pending_send_bytes)
             .field("max_interim_responses", &self.max_interim_responses)
             .field("source_queue_capacity", &self.source_queue_capacity)
@@ -501,8 +488,6 @@ pub struct CallOptions {
     pub max_retry_drain_bytes: u64,
     /// TLS profile key isolating pooled connections across distinct TLS contexts.
     pub tls_profile: TlsProfileId,
-    /// Optional per-call override for `ClientStreamHandle` bounded command queue capacity.
-    pub stream_outbound_cmds: Option<usize>,
     /// Optional per-call override for `ClientStreamHandle` pending outbound byte cap.
     pub stream_max_pending_send_bytes: Option<usize>,
 }
@@ -522,7 +507,6 @@ impl Default for CallOptions {
             strict_framing_overrun: false,
             max_retry_drain_bytes: DEFAULT_MAX_RETRY_DRAIN_BYTES,
             tls_profile: TlsProfileId::new(0),
-            stream_outbound_cmds: None,
             stream_max_pending_send_bytes: None,
         }
     }
@@ -624,13 +608,38 @@ pub enum ClientResponseEvent {
 #[derive(Debug)]
 pub struct ClientResponseFrame {
     event: Option<ClientResponseEvent>,
+    state: Option<Arc<StateSlot>>,
 }
 
 impl ClientResponseFrame {
     /// Wraps `event` in a new [`ClientResponseFrame`].
     #[inline]
     pub const fn new(event: ClientResponseEvent) -> Self {
-        Self { event: Some(event) }
+        Self {
+            event: Some(event),
+            state: None,
+        }
+    }
+
+    pub(crate) const fn with_slot(
+        event: ClientResponseEvent,
+        state: Option<Arc<StateSlot>>,
+    ) -> Self {
+        Self {
+            event: Some(event),
+            state,
+        }
+    }
+
+    /// Runs `f` on the [`StreamState`](crate::stream_state::StreamState) the call was started with,
+    /// as a `T`, without waiting.
+    ///
+    /// Reports `Busy` if another frame of the call is using the state at that moment.
+    pub fn with_state<T: Any, R>(
+        &self,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Result<R, StateAccessError> {
+        with_slot(self.state.as_ref(), f)
     }
 
     /// Borrows the carried event, if not yet taken.

@@ -179,7 +179,6 @@ zero or invalid bounds):
 - `max_connections`: `1024`
 - `read_chunk`: `16 KiB` (`DEFAULT_READ_CHUNK`)
 - `outbound_drain_batch`: `32` (`DEFAULT_OUTBOUND_DRAIN_BATCH`)
-- `max_outbound_cmds`: `1024` (`DEFAULT_MAX_OUTBOUND_CMDS`)
 - `max_stream_tx_bytes`: `Some(1 MiB)` (`Some(DEFAULT_MAX_STREAM_TX_BYTES)`); `None` disables the
   cap; `Some(0)` is refused at startup (`ZeroMaxStreamTxBytes`)
 - `max_h1_pipelined_requests`: `16` (`DEFAULT_MAX_H1_PIPELINED_REQUESTS`); `0` is refused at
@@ -207,6 +206,27 @@ downstream frame. `ServerResponder`, `DetachedResponder`, and `ServerStreamSende
   returns `Err(Refused { reason: RefuseReason::QueueFull, .. })` with the caller's `PieceChain`
   untouched when unsent bytes would exceed `max_stream_tx_bytes`. Inspect `unsent_bytes()` /
   `max_tx_bytes()` and register a re-armable wakeup frame with `on_writable(min_free_bytes, frame)`.
+  Bytes are the only outbound bound: the command queue behind the senders has no count limit, so a
+  burst of small sends is refused only when the byte budget is full.
+- Per-stream state (`stream_state::StreamState`): `HttpService::open_stream_state(&head)` returns a
+  value for each inbound stream, and `ServerResponder::with_state::<T, _>(|state| ..)` reaches it
+  from every frame of that stream (never another stream's). The client side passes one to
+  `EuhedralHttpClient::bidi_stream_source_with_state`, and `ClientResponseFrame::with_state` reaches
+  it. The value is dropped once, after the stream's last frame, when the stream ends, is reset or
+  canceled (`CancelHandle::cancel`), or loses its connection. Access never waits: it returns
+  `StateAccessError::Busy` if another frame of an unordered stream holds the value.
+- Connection readout (`conn_info::ConnInfoHandle`, `Send + Sync`, `Clone`): from
+  `ServerResponder::conn_info()` or `ClientStreamHandle::conn_info()`. `request()` asks the
+  connection to take a sample of the kernel's smoothed `rtt_us`, `min_rtt_us`, `unsent_bytes`
+  (written and not yet sent) and `queued_bytes` (written and not yet acknowledged, so unsent plus
+  in flight); `latest()` returns the newest sample, whose fields can come from two neighboring
+  samples. Linux and Android only, also on connections with kernel TLS offload. HTTP/3 streams have
+  no handle. A retried or redirected client call keeps its handle and reads the connection it
+  runs on now.
+- No body cap: `u64::MAX` in `H1Limits::max_body_bytes`, `H2Config::max_body_bytes` and
+  `H3Config::max_body_bytes`, with `max_body_bytes: None` on the route, lets one long-lived stream
+  carry any number of bytes. The counters saturate and never wrap. Only the time limits
+  (`CallOptions::deadline` and the server timeouts) still end such a stream.
 
 ```no_run
 use std::net::SocketAddr;
@@ -284,7 +304,6 @@ bounds):
 
 - `read_chunk`: `16 KiB` (`DEFAULT_CLIENT_READ_CHUNK`)
 - `outbound_drain_batch`: `32` (`DEFAULT_CLIENT_OUTBOUND_DRAIN_BATCH`)
-- `max_outbound_cmds`: `1024` (`DEFAULT_CLIENT_MAX_OUTBOUND_CMDS`)
 - `max_pending_send_bytes`: `1 MiB` (`DEFAULT_CLIENT_MAX_PENDING_SEND_BYTES`)
 - `max_interim_responses`: `4` (`DEFAULT_CLIENT_MAX_INTERIM_RESPONSES`)
 - `source_queue_capacity`: `64` (`DEFAULT_CLIENT_SOURCE_QUEUE_CAPACITY`, per `ClientResponseSource`)

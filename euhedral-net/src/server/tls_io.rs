@@ -16,6 +16,7 @@ use euhedral_io::{
 #[cfg(feature = "tls")]
 use euhedral_io::{Cancelled, KtlsSock, LimitPassed, TlsRecordType, TlsRecvDone};
 
+use crate::conn_info::ConnInfoCell;
 #[cfg(feature = "tls")]
 use crate::error::StreamAbortReason;
 use crate::frame::HttpService;
@@ -318,6 +319,29 @@ pub(crate) enum TcpTransport {
 }
 
 impl TcpTransport {
+    /// Takes the connection's info sample if one was asked for, on the plain socket or, after a
+    /// kernel-TLS cutover, on the driver's kernel socket.
+    pub(crate) fn sample_conn_info(&self, cell: &ConnInfoCell, io: &AsyncIo) {
+        if !cell.is_requested() {
+            return;
+        }
+        match self {
+            Self::Plain(sock) => {
+                if let Some(sock) = sock {
+                    cell.sample_if_requested(io, raw_sock(sock));
+                }
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls { sock, driver, .. } => {
+                if let Some(sock) = sock {
+                    cell.sample_if_requested(io, raw_sock(sock));
+                } else if let Some(ktls) = driver.ktls_sock() {
+                    cell.sample_if_requested(io, ktls);
+                }
+            }
+        }
+    }
+
     pub(crate) fn writes_plain_directly(&self) -> bool {
         match self {
             Self::Plain(_) => true,

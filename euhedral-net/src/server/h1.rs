@@ -21,7 +21,9 @@ use crate::message::{KnownHeader, Method, RequestHead, ResponseHead, Version};
 use crate::piece::{Piece, PieceChain};
 use crate::proto::h1::{H1ParseError, H1RequestEvent, RequestBodyFraming};
 
-use super::conn::{ActiveStream, TcpConn, TcpConnSource, TcpConnState, clone_stream_dispatch};
+use super::conn::{
+    ActiveStream, TcpConn, TcpConnSource, TcpConnState, clone_stream_dispatch, open_stream_slot,
+};
 
 /// One concluded HTTP/1.1 pipelined response emitted in strict request arrival order by
 /// [`euhedral_graph::sequencer::Sequencer`].
@@ -738,6 +740,7 @@ impl<H: HttpService> TcpConnSource<H> {
             ensure_h1_pipeline(conn, max_pipelined).register()
         };
 
+        let stream_state = open_stream_slot(state.service.as_ref(), &head);
         let stream = ActiveStream {
             token,
             #[cfg(feature = "http2")]
@@ -769,6 +772,7 @@ impl<H: HttpService> TcpConnSource<H> {
             responder_state: ServerResponder::new_shared_state(),
             credit: None,
             subgraph_source: None,
+            stream_state,
         };
         let dispatch = clone_stream_dispatch(&stream);
 
@@ -861,6 +865,7 @@ impl<H: HttpService> TcpConnSource<H> {
             src
         });
 
+        let stream_state = open_stream_slot(state.service.as_ref(), &head);
         let stream = ActiveStream {
             token,
             #[cfg(feature = "http2")]
@@ -890,6 +895,7 @@ impl<H: HttpService> TcpConnSource<H> {
             responder_state: ServerResponder::new_shared_state(),
             credit: None,
             subgraph_source,
+            stream_state,
         };
         let dispatch = clone_stream_dispatch(&stream);
 

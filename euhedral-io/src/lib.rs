@@ -99,6 +99,20 @@ pub use vectored::{
     INLINE_IO_SLICES, IoDoneVectored, MAX_IO_SLICES, OwnedSlice, VectoredBuf, VectoredBufIter,
 };
 
+/// Kernel readout of one TCP connection from [`AsyncIo::tcp_conn_info`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpConnInfo {
+    /// Smoothed round-trip time in microseconds.
+    pub rtt_us: u32,
+    /// Minimum round-trip time seen in the kernel's window, in microseconds, if reported.
+    pub min_rtt_us: Option<u32>,
+    /// Bytes written to the socket that the kernel has not sent yet, if the kernel reports it.
+    pub unsent_bytes: Option<u32>,
+    /// Bytes written to the socket and not yet acknowledged by the peer: the unsent bytes plus
+    /// those sent and still in flight.
+    pub queued_bytes: u32,
+}
+
 /// The platform's file handle, borrowed: what `AsyncIo` reads, writes and renames through.
 #[cfg(unix)]
 pub type RawFile = std::os::fd::RawFd;
@@ -3994,6 +4008,75 @@ impl AsyncIo {
             self.engine
                 .transport()
                 .set_tcp_nodelay(raw_sock(socket), nodelay)
+        }
+    }
+
+    /// Reads the kernel's view of one connected TCP socket: smoothed round-trip time, minimum
+    /// round-trip time, the bytes not yet sent and the bytes not yet acknowledged.
+    ///
+    /// Two syscalls: `getsockopt(TCP_INFO)` and `ioctl(TIOCOUTQ)`. Neither blocks.
+    /// `min_rtt_us` and `unsent_bytes` are `None` when the running kernel's `TCP_INFO` is too
+    /// short to carry them (or has no minimum yet, for `min_rtt_us`).
+    /// `socket` is a `RawSock` or a `&KtlsSock`. Returns [`io::ErrorKind::Unsupported`] on Windows.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error if `socket` is not a TCP socket or is invalid.
+    pub fn tcp_conn_info(&self, socket: impl AsTxSock) -> io::Result<TcpConnInfo> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let socket = ktls::raw_tx_sock(&socket) as RawSock;
+            // `struct tcp_info` read as host-endian words; the kernel fills a prefix of it.
+            const WORDS: usize = 64;
+            const RTT_WORD: usize = 17;
+            const NOTSENT_WORD: usize = 36;
+            const MIN_RTT_WORD: usize = 37;
+            let mut words = [0u32; WORDS];
+            let mut len = size_of::<[u32; WORDS]>() as libc::socklen_t;
+            // SAFETY: `words` is a live, writable buffer of `len` bytes, aligned for `u32`; the
+            // kernel writes at most `len` bytes and updates `len` to the count it wrote.
+            let rc = unsafe {
+                libc::getsockopt(
+                    socket,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_INFO,
+                    words.as_mut_ptr().cast(),
+                    &raw mut len,
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let written = len as usize;
+            if written < (RTT_WORD + 1) * size_of::<u32>() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TCP_INFO has no round-trip time on this kernel",
+                ));
+            }
+            // The kernel reports `u32::MAX` until it has a minimum, which is no reading.
+            let min_rtt_us = (written >= (MIN_RTT_WORD + 1) * size_of::<u32>())
+                .then_some(words[MIN_RTT_WORD])
+                .filter(|&min| min != u32::MAX);
+            let unsent_bytes =
+                (written >= (NOTSENT_WORD + 1) * size_of::<u32>()).then_some(words[NOTSENT_WORD]);
+            let mut queued: libc::c_int = 0;
+            // SAFETY: `queued` is a live `c_int`, the argument type `TIOCOUTQ` writes.
+            let rc = unsafe { libc::ioctl(socket, libc::TIOCOUTQ as _, &raw mut queued) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(TcpConnInfo {
+                rtt_us: words[RTT_WORD],
+                min_rtt_us,
+                unsent_bytes,
+                queued_bytes: u32::try_from(queued).unwrap_or(0),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let _ = socket;
+            Err(io::Error::from(io::ErrorKind::Unsupported))
         }
     }
 

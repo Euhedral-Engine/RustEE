@@ -27,6 +27,7 @@ use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::AsyncIo;
 
+use crate::conn_info::ConnInfoLink;
 use crate::dns::{AsyncDnsResolver, DnsCancelHandle, DnsError, DnsResolver, codec};
 use crate::error::{RefuseReason, Refused};
 use crate::frame::{
@@ -36,6 +37,7 @@ use crate::frame::{
 use crate::message::{RequestHead, Scheme};
 use crate::piece::PieceChain;
 use crate::station::{Drive, Post, ReadyQueue, Station, WeakReadySink};
+use crate::stream_state::StreamState;
 use crate::timeouts::Timer;
 
 use super::conn::{ClientConnSource, ConnEvent};
@@ -238,6 +240,7 @@ pub(crate) struct NewCallRequest {
     cancel_handle: CancelHandle,
     outbound_rx: Option<Consumer<OutboundCmd, Single>>,
     byte_budget: Option<Arc<PendingByteBudget>>,
+    conn_info: Option<Arc<ConnInfoLink>>,
     delivery: Box<dyn ResponseDelivery>,
 }
 
@@ -528,8 +531,8 @@ pub(crate) struct ClientCoordinator<P: RetryPolicy> {
     intake: ClosableCount,
     next_call_id: AtomicU64,
     counters: Arc<ClientCounters>,
-    max_outbound_cmds: usize,
     max_pending_send_bytes: usize,
+    default_alpn: AlpnPreference,
     source_queue_capacity: NonZeroUsize,
     state: SourceCell<CoordinatorState<P>>,
     station: Station<Self>,
@@ -548,8 +551,8 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         pool: ConnectionPool<PoolConnRef, u64>,
         stop_source: Arc<ClientStopSource>,
     ) -> Arc<Self> {
-        let max_outbound_cmds = config.max_outbound_cmds;
         let max_pending_send_bytes = config.max_pending_send_bytes;
+        let default_alpn = config.default_alpn;
         let source_queue_capacity =
             NonZeroUsize::new(config.source_queue_capacity).expect("validated > 0");
         Arc::new_cyclic(|me: &Weak<Self>| Self {
@@ -558,8 +561,8 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             intake: ClosableCount::new(),
             next_call_id: AtomicU64::new(1),
             counters: Arc::clone(&counters),
-            max_outbound_cmds,
             max_pending_send_bytes,
+            default_alpn,
             source_queue_capacity,
             state: SourceCell::new(CoordinatorState {
                 config,
@@ -917,6 +920,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                     cancel_handle: req.cancel_handle,
                     outbound_rx: req.outbound_rx,
                     byte_budget: req.byte_budget,
+                    conn_info: req.conn_info,
                     delivery: req.delivery,
                     started_at: now,
                     deadline_at,
@@ -2959,6 +2963,15 @@ pub struct EuhedralHttpClient<P: RetryPolicy = NoRetryPolicy> {
 }
 
 impl<P: RetryPolicy> EuhedralHttpClient<P> {
+    /// The link for a streaming call's connection readout, or `None` when the call can only run
+    /// on HTTP/3.
+    fn conn_info_link_for(&self, options: &CallOptions) -> Option<Arc<ConnInfoLink>> {
+        let alpn = options
+            .alpn_preference
+            .unwrap_or(self.inner.coordinator.default_alpn);
+        (alpn != AlpnPreference::Http3Only).then(ConnInfoLink::for_call)
+    }
+
     /// Validates `config`, creates the client coordinator, stop source, and optional owned
     /// [`AsyncDnsResolver`], and attaches them to `lattice`.
     ///
@@ -3222,6 +3235,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 cancel_handle: cancel_handle.clone(),
                 outbound_rx: None,
                 byte_budget: None,
+                conn_info: None,
                 delivery,
             })));
         Ok((cancel_handle, source))
@@ -3245,8 +3259,62 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         options: CallOptions,
     ) -> Result<(ClientStreamHandle, Arc<ClientResponseSource>), Refused<(RequestHead, CallOptions)>>
     {
+        self.start_bidi_source(request, options, None)
+            .map_err(|refused| {
+                let (request, options, _) = refused.payload;
+                Refused::new(refused.reason, (request, options))
+            })
+    }
+
+    /// Like [`bidi_stream_source`](Self::bidi_stream_source), attaching `state` to the call.
+    ///
+    /// Every [`super::ClientResponseFrame`] of the call reaches the value through
+    /// [`with_state`](super::ClientResponseFrame::with_state). It is dropped after the call's last
+    /// frame, however the call ends. Retries and redirects keep the same value. A refusal returns
+    /// `state` untouched.
+    #[allow(
+        clippy::result_large_err,
+        clippy::type_complexity,
+        reason = "refusal contract returns untouched caller inputs by value"
+    )]
+    pub fn bidi_stream_source_with_state(
+        &self,
+        request: RequestHead,
+        options: CallOptions,
+        state: StreamState,
+    ) -> Result<
+        (ClientStreamHandle, Arc<ClientResponseSource>),
+        Refused<(RequestHead, CallOptions, StreamState)>,
+    > {
+        self.start_bidi_source(request, options, Some(state))
+            .map_err(|refused| {
+                let (request, options, state) = refused.payload;
+                Refused::new(
+                    refused.reason,
+                    (request, options, state.expect("state was supplied")),
+                )
+            })
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        clippy::type_complexity,
+        reason = "refusal contract returns untouched caller inputs by value"
+    )]
+    fn start_bidi_source(
+        &self,
+        request: RequestHead,
+        options: CallOptions,
+        state: Option<StreamState>,
+    ) -> Result<
+        (ClientStreamHandle, Arc<ClientResponseSource>),
+        Refused<(RequestHead, CallOptions, Option<StreamState>)>,
+    > {
         let Some(_intake_guard) = self.inner.coordinator.try_enter_intake() else {
-            return Err(Refused::new(RefuseReason::Closed, (request, options)));
+            return Err(Refused::new(
+                RefuseReason::Closed,
+                (request, options, state),
+            ));
         };
         let call_id = self
             .inner
@@ -3267,29 +3335,34 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             Some(Arc::clone(&wake)),
             Some(Arc::clone(&self.inner.cancel_sink)),
         );
-        let cmd_cap = options
-            .stream_outbound_cmds
-            .unwrap_or(self.inner.coordinator.max_outbound_cmds)
-            .max(1);
         let byte_cap = options
             .stream_max_pending_send_bytes
             .unwrap_or(self.inner.coordinator.max_pending_send_bytes)
             .max(1);
-        let outbound_q = MpscQueue::<OutboundCmd>::bounded(cmd_cap);
-        let budget = Arc::new(PendingByteBudget::new(byte_cap));
+        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
+        let budget = Arc::new(PendingByteBudget::new(
+            byte_cap,
+            Some(Arc::clone(&self.inner.cancel_sink)),
+        ));
+        let conn_info = self.conn_info_link_for(&options);
         let stream_handle = ClientStreamHandle::with_byte_budget(
             token,
             outbound_q.producer(),
             cancel_handle.clone(),
             Some(Arc::clone(&wake)),
             Arc::clone(&budget),
-        );
+        )
+        .with_conn_info_link(conn_info.clone());
         let source = ClientResponseSource::with_wake(
             token,
             self.inner.coordinator.source_queue_capacity,
             Some(wake),
         );
-        let delivery = raw_source_delivery(call_hash, Arc::clone(&source));
+        let delivery = raw_source_delivery(
+            call_hash,
+            Arc::clone(&source),
+            state.map(StreamState::into_slot),
+        );
         self.inner
             .coordinator
             .post(CoordEvent::StartCall(Box::new(NewCallRequest {
@@ -3301,6 +3374,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 cancel_handle,
                 outbound_rx: Some(outbound_q.consumer()),
                 byte_budget: Some(budget),
+                conn_info,
                 delivery,
             })));
         Ok((stream_handle, source))
@@ -3355,6 +3429,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 cancel_handle: cancel_handle.clone(),
                 outbound_rx: None,
                 byte_budget: None,
+                conn_info: None,
                 delivery,
             })));
         Ok(cancel_handle)
@@ -3396,23 +3471,24 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             Some(Arc::clone(&wake)),
             Some(Arc::clone(&self.inner.cancel_sink)),
         );
-        let cmd_cap = options
-            .stream_outbound_cmds
-            .unwrap_or(self.inner.coordinator.max_outbound_cmds)
-            .max(1);
         let byte_cap = options
             .stream_max_pending_send_bytes
             .unwrap_or(self.inner.coordinator.max_pending_send_bytes)
             .max(1);
-        let outbound_q = MpscQueue::<OutboundCmd>::bounded(cmd_cap);
-        let budget = Arc::new(PendingByteBudget::new(byte_cap));
+        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
+        let budget = Arc::new(PendingByteBudget::new(
+            byte_cap,
+            Some(Arc::clone(&self.inner.cancel_sink)),
+        ));
+        let conn_info = self.conn_info_link_for(&options);
         let stream_handle = ClientStreamHandle::with_byte_budget(
             token,
             outbound_q.producer(),
             cancel_handle.clone(),
             Some(wake),
             Arc::clone(&budget),
-        );
+        )
+        .with_conn_info_link(conn_info.clone());
         let delivery = direct_delivery(handler, call_hash, kill_switch, cancel_handle.clone());
         self.inner
             .coordinator
@@ -3425,6 +3501,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
                 cancel_handle,
                 outbound_rx: Some(outbound_q.consumer()),
                 byte_budget: Some(budget),
+                conn_info,
                 delivery,
             })));
         Ok(stream_handle)

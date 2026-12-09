@@ -23,8 +23,8 @@ flowchart TB
     Quic -.->|"AttachSubgraph"| Sub
     Sub <-->|"pull / request"| Lattice
 
-    Lattice -->|"OutboundCmd (bounded MpscQueue)"| Conn
-    Lattice -->|"OutboundCmd (bounded MpscQueue)"| Quic
+    Lattice -->|"OutboundCmd (unbounded MpscQueue)"| Conn
+    Lattice -->|"OutboundCmd (unbounded MpscQueue)"| Quic
     Lattice -->|"ControlEvent::StreamCreditReplenished"| Conn
     Lattice -->|"ControlEvent::StreamCreditReplenished"| Quic
 ```

@@ -21,6 +21,7 @@ use euhedral_io::{AsyncIo, Cancelled, IoDone, IoDoneVectored, LimitPassed, OpId,
 #[cfg(feature = "tls")]
 use euhedral_io::{KtlsSock, TlsRecvDone};
 
+use crate::conn_info::{ConnInfoCell, ConnInfoLink};
 use crate::error::{
     ErrorReply, ErrorReplyContext, ServerErrorOrigin, StreamAbortReason, invoke_error_formatter,
 };
@@ -37,6 +38,7 @@ use crate::proto::h2::frame::{CLIENT_PREFACE, H2ErrorCode};
 #[cfg(feature = "http2")]
 use crate::proto::h2::{H2Conn, H2Event, H2Role};
 use crate::station::{ReadyQueue, WeakReadySink};
+use crate::stream_state::{StateSlot, StreamState};
 use crate::timeouts::Timeouts;
 #[cfg(feature = "tls")]
 use crate::tls::{TlsPhase, TlsServerConfig};
@@ -145,6 +147,7 @@ pub(crate) struct ActiveStream {
     pub(crate) responder_state: Arc<AtomicU8>,
     pub(crate) credit: Option<Arc<StreamCredit>>,
     pub(crate) subgraph_source: Option<Arc<StreamSourceHandle>>,
+    pub(crate) stream_state: Option<Arc<StateSlot>>,
 }
 
 impl ActiveStream {
@@ -404,6 +407,8 @@ pub(crate) struct TcpConnSource<H: HttpService> {
     frame_control_tx: Producer<ControlEvent, Multi>,
     outbound_tx: Producer<OutboundCmd, Multi>,
     wake: Arc<dyn ShardWake>,
+    info: Arc<ConnInfoCell>,
+    info_link: Arc<ConnInfoLink>,
     /// Timeouts are armed only once a stop has started, so before it an idle visit reads only.
     stop: Arc<StopBarrier>,
     barrier_notified: AtomicBool,
@@ -424,12 +429,14 @@ impl<H: HttpService> TcpConnSource<H> {
     ) -> Arc<Self> {
         let control_q = MpscQueue::<ConnControl>::with_pool(16, 2);
         let frame_control_q = MpscQueue::<ControlEvent>::with_pool(16, 2);
-        let outbound_q = MpscQueue::<OutboundCmd>::bounded(config.max_outbound_cmds);
+        let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
         let events_pending = Arc::new(AtomicU64::new(0));
         let wake: Arc<dyn ShardWake> = Arc::new(ConnWakeImpl {
             events_pending: Arc::clone(&events_pending),
         });
 
+        let info = ConnInfoCell::new();
+        let info_link = ConnInfoLink::bound(Arc::clone(&info));
         let ready = Arc::new(ReadyQueue::new());
         let ready_sink: Arc<dyn FrameSink> = Arc::new(WeakReadySink::new(&ready));
 
@@ -449,6 +456,8 @@ impl<H: HttpService> TcpConnSource<H> {
                 frame_control_tx: frame_control_q.producer(),
                 outbound_tx: outbound_q.producer(),
                 wake,
+                info,
+                info_link,
                 stop: barrier,
                 barrier_notified: AtomicBool::new(false),
                 state: SourceCell::new(TcpConnState {
@@ -1058,11 +1067,14 @@ impl<H: HttpService> TcpConnSource<H> {
             return;
         }
         let gen_id = token.stream_gen_id();
-        if let Some(conn) = state.conn.as_ref()
-            && let Some(stream) = conn.streams.get(&gen_id)
+        if let Some(conn) = state.conn.as_mut()
+            && let Some(stream) = conn.streams.get_mut(&gen_id)
             && stream.cancel_handle.is_canceled()
         {
             stream.close_tx_budget();
+            // Frames of a canceled stream are skipped, so the table's hold is the last one that
+            // can outlive them: let go of it so the state drops with the stream's last frame.
+            stream.stream_state = None;
         }
     }
 
@@ -1184,7 +1196,9 @@ impl<H: HttpService> TcpConnSource<H> {
             Arc::clone(&dispatch.responder_state),
         )
         .with_peer_eof(dispatch.peer_eof_handle.clone())
-        .with_tx_budget(dispatch.tx_budget.clone());
+        .with_tx_budget(dispatch.tx_budget.clone())
+        .with_stream_slot(dispatch.stream_state.clone())
+        .with_conn_info_link(Arc::clone(&self.info_link));
         let rng_seed = state.next_rng();
         let frame = checkout_http_frame(
             &mut state.frame_manager,
@@ -1231,6 +1245,10 @@ impl<H: HttpService> TcpConnSource<H> {
             }
             return;
         };
+
+        if let Some(conn) = state.conn.as_ref() {
+            conn.transport.sample_conn_info(&self.info, &io);
+        }
 
         // 1. Poll H2 outbound frames into `tx_plain` and check H2 drain completion.
         #[cfg(feature = "http2")]
@@ -1429,6 +1447,15 @@ pub(crate) struct StreamDispatchInfo {
     pub(crate) responder_state: Arc<AtomicU8>,
     pub(crate) credit: Option<Arc<StreamCredit>>,
     pub(crate) subgraph_source: Option<Arc<StreamSourceHandle>>,
+    pub(crate) stream_state: Option<Arc<StateSlot>>,
+}
+
+/// Asks the service for the state of the stream opening with `head`.
+pub(crate) fn open_stream_slot<H: HttpService>(
+    service: Option<&H>,
+    head: &RequestHead,
+) -> Option<Arc<StateSlot>> {
+    service?.open_stream_state(head).map(StreamState::into_slot)
 }
 
 pub(crate) fn clone_stream_dispatch(stream: &ActiveStream) -> StreamDispatchInfo {
@@ -1445,6 +1472,7 @@ pub(crate) fn clone_stream_dispatch(stream: &ActiveStream) -> StreamDispatchInfo
         responder_state: Arc::clone(&stream.responder_state),
         credit: stream.credit.clone(),
         subgraph_source: stream.subgraph_source.clone(),
+        stream_state: stream.stream_state.clone(),
     }
 }
 

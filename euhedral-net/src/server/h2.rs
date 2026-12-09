@@ -20,7 +20,9 @@ use crate::piece::{Piece, PieceChain};
 use crate::proto::h2::H2Event;
 use crate::proto::h2::frame::H2ErrorCode;
 
-use super::conn::{ActiveStream, ConnProto, TcpConnSource, TcpConnState, clone_stream_dispatch};
+use super::conn::{
+    ActiveStream, ConnProto, TcpConnSource, TcpConnState, clone_stream_dispatch, open_stream_slot,
+};
 
 impl<H: HttpService> TcpConnSource<H> {
     pub(crate) fn feed_h2_piece(&self, state: &mut TcpConnState<H>, piece: Piece) {
@@ -448,6 +450,7 @@ impl<H: HttpService> TcpConnSource<H> {
             src
         });
 
+        let stream_state = open_stream_slot(state.service.as_ref(), &head);
         let stream = ActiveStream {
             token,
             h2_stream_id: Some(stream_id),
@@ -475,6 +478,7 @@ impl<H: HttpService> TcpConnSource<H> {
             responder_state: ServerResponder::new_shared_state(),
             credit: Some(Arc::clone(&credit)),
             subgraph_source,
+            stream_state,
         };
         let dispatch = clone_stream_dispatch(&stream);
 

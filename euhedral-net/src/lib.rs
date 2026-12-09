@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod conn_info;
 pub mod dns;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod error;
@@ -22,6 +23,7 @@ pub mod proto;
 pub mod server;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod station;
+pub mod stream_state;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 mod timeouts;
 #[cfg(feature = "tls")]

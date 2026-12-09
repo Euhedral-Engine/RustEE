@@ -326,6 +326,8 @@ pub struct H3Config {
     /// Maximum unknown / GREASE frame payload bytes to skip (default 64 KiB).
     pub max_unknown_frame_bytes: u64,
     /// Maximum cumulative body bytes accepted per inbound stream (default 16 MiB).
+    ///
+    /// `u64::MAX` means no cap; the counter never wraps.
     pub max_body_bytes: u64,
     /// Maximum `1xx` interim responses accepted per client stream (default 4).
     pub max_interim_responses: usize,

@@ -28,6 +28,8 @@ use euhedral_graph::clock::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_hardware_utils::affinity;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
+#[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
+use euhedral_net::conn_info::ConnInfoHandle;
 use euhedral_net::error::{
     ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, RefuseReason,
     ServerErrorOrigin,
@@ -4424,6 +4426,628 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
     handle.stop_now(stopped_frame);
     recv_patience(&stopped_rx, "backpressure server stop");
     assert_eq!(io.pending(), 0);
+    drop(handle);
+    io.complete_gracefully();
+    lattice.close();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_sender() {
+    let (stream_tx, stream_rx) = mpsc::channel();
+    let service = BackpressureStreamService {
+        tx: Arc::new(Mutex::new(stream_tx)),
+    };
+    let lattice = start_lattice();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+
+    const CAP: usize = 8 * 1024;
+    let mut cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        max_stream_tx_bytes: Some(CAP),
+        ..HttpServerConfig::default()
+    };
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+        .expect("serve burst service");
+
+    let tcp = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let h2_cfg = H2Config {
+        initial_stream_window_bytes: 4096,
+        stream_window_update_threshold: 2048,
+        ..H2Config::default()
+    };
+    let mut h2 = H2LoopbackClient {
+        stream: tcp,
+        h2: H2Conn::new(H2Role::Client, h2_cfg).expect("h2 client"),
+        events: Vec::new(),
+        streams: HashMap::new(),
+        goaway_seen: false,
+    };
+    h2.flush_out();
+    // Shut the peer's stream window to zero before the request, so no body byte leaves until
+    // the window is opened below: the server reads this SETTINGS before the request.
+    h2.stream
+        .write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0])
+        .expect("send zero stream window");
+    let sid = h2.send_request(Method::Get, "/stream", true);
+
+    let mut detached = recv_patience(&stream_rx, "burst responder");
+    let sender = detached
+        .open_stream(ResponseHead::new(200))
+        .expect("open stream");
+
+    // One-byte sends while no byte can leave: only the byte budget may refuse, never a count, so
+    // exactly CAP sends are accepted.
+    let mut sent: usize = 0;
+    loop {
+        match sender.send_pieces(PieceChain::single(Piece::from_static(b"x"))) {
+            Ok(()) => sent += 1,
+            Err(refused) => {
+                assert_eq!(refused.reason, RefuseReason::QueueFull);
+                break;
+            }
+        }
+        assert!(sent <= 1 << 20, "byte budget never refused the burst");
+    }
+    assert_eq!(
+        sent, CAP,
+        "the burst was refused before the byte budget was full"
+    );
+    assert_eq!(sender.unsent_bytes(), CAP);
+
+    let (wake_frame, wake_rx) = SignalFrame::pair();
+    sender
+        .on_writable(1024, wake_frame)
+        .expect("arm on_writable");
+    // Open the stream window: the connection sends, and the freed bytes wake the sender.
+    let mut window_update = vec![0, 0, 4, 8, 0];
+    window_update.extend_from_slice(&sid.to_be_bytes());
+    window_update.extend_from_slice(&(CAP as u32).to_be_bytes());
+    h2.stream
+        .write_all(&window_update)
+        .expect("open stream window");
+    let deadline = Instant::now() + PATIENCE;
+    while wake_rx.try_recv().is_err() {
+        assert!(Instant::now() < deadline, "on_writable never woke");
+        h2.pump_once();
+    }
+    sender.complete().expect("complete stream");
+    h2.drive_until("burst stream completes", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.ended)
+    });
+    assert_eq!(h2.streams[&sid].body.len(), sent);
+    drop(h2);
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop_now(stopped_frame);
+    recv_patience(&stopped_rx, "burst server stop");
+    drop(handle);
+    io.complete_gracefully();
+    lattice.close();
+}
+
+/// What a stream's state saw, reported when the state is dropped.
+#[cfg(feature = "http2")]
+#[derive(Debug, PartialEq, Eq)]
+struct StateReport {
+    name: String,
+    opened_first: bool,
+    bytes: usize,
+    aborted: bool,
+    ended: bool,
+}
+
+#[cfg(feature = "http2")]
+struct Tally {
+    name: String,
+    opened: bool,
+    saw_open_first: Option<bool>,
+    bytes: usize,
+    aborted: bool,
+    ended: bool,
+    sender: Option<ServerStreamSender>,
+    reports: mpsc::Sender<StateReport>,
+}
+
+#[cfg(feature = "http2")]
+impl Drop for Tally {
+    fn drop(&mut self) {
+        let _ = self.reports.send(StateReport {
+            name: std::mem::take(&mut self.name),
+            opened_first: self.saw_open_first == Some(true),
+            bytes: self.bytes,
+            aborted: self.aborted,
+            ended: self.ended,
+        });
+    }
+}
+
+#[cfg(feature = "http2")]
+#[derive(Clone)]
+struct StateService {
+    reports: Arc<Mutex<mpsc::Sender<StateReport>>>,
+}
+
+#[cfg(feature = "http2")]
+impl HttpService for StateService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::Bidi,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn open_stream_state(
+        &self,
+        head: &RequestHead,
+    ) -> Option<euhedral_net::stream_state::StreamState> {
+        Some(euhedral_net::stream_state::StreamState::new(Tally {
+            name: head_path(head).to_owned(),
+            opened: false,
+            saw_open_first: None,
+            bytes: 0,
+            aborted: false,
+            ended: false,
+            sender: None,
+            reports: self.reports.lock().unwrap().clone(),
+        }))
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        let sender = if matches!(inbound, ServerInbound::StreamOpen { .. }) {
+            Some(
+                responder
+                    .open_stream(ResponseHead::new(200))
+                    .map_err(|_| FrameError::failed("open_stream refused"))?,
+            )
+        } else {
+            None
+        };
+        let mut kill = None;
+        let mut finish = None;
+        responder
+            .with_state::<Tally, _>(|tally| {
+                let is_open = matches!(inbound, ServerInbound::StreamOpen { .. });
+                tally.saw_open_first.get_or_insert(is_open);
+                tally.opened |= is_open;
+                match inbound {
+                    ServerInbound::StreamData { pieces, end_stream } => {
+                        tally.bytes += pieces.len_bytes();
+                        if *end_stream {
+                            tally.ended = true;
+                            finish = tally.sender.take();
+                        }
+                        // Tells the peer its bytes were seen, so its reset or loss cannot overtake them.
+                        if (tally.name == "/reset" && tally.bytes >= 4
+                            || tally.name == "/lost" && tally.bytes >= 3)
+                            && let Some(sender) = &tally.sender
+                        {
+                            let _ =
+                                sender.send_pieces(PieceChain::single(Piece::from_static(b"k")));
+                        }
+                        if tally.name == "/kill" && tally.bytes >= 2 {
+                            kill = tally.sender.as_ref().map(|s| s.cancel_handle());
+                        }
+                    }
+                    ServerInbound::StreamAborted { .. } => tally.aborted = true,
+                    _ => {}
+                }
+                if sender.is_some() {
+                    tally.sender = sender;
+                }
+            })
+            .map_err(|_| FrameError::failed("stream state unreachable"))?;
+        if let Some(sender) = finish {
+            let _ = sender.complete();
+        }
+        if let Some(cancel) = kill {
+            cancel.cancel();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "http2")]
+fn send_h2_bytes<S: Read + Write>(
+    client: &mut H2LoopbackClient<S>,
+    sid: u32,
+    len: usize,
+    end_stream: bool,
+) {
+    client
+        .h2
+        .send_data(
+            sid,
+            PieceChain::single(Piece::from(vec![7u8; len])),
+            end_stream,
+        )
+        .expect("send h2 data");
+    client.flush_out();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn stream_state_reaches_only_its_own_frames_and_is_dropped_after_its_last_frame_on_end_reset_cancel_and_loss()
+ {
+    let (report_tx, report_rx) = mpsc::channel();
+    let service = StateService {
+        reports: Arc::new(Mutex::new(report_tx)),
+    };
+    let lattice = start_lattice();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+    let mut cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+        .expect("serve state service");
+    let addr = handle.tcp_addr().unwrap();
+    let connect = || {
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+        H2LoopbackClient::new(tcp)
+    };
+    let mut reports = Vec::new();
+
+    // End: two interleaved streams must each see only their own bytes.
+    let mut c = connect();
+    let a = c.send_request(Method::Post, "/end-a", false);
+    let b = c.send_request(Method::Post, "/end-b", false);
+    send_h2_bytes(&mut c, a, 1, false);
+    send_h2_bytes(&mut c, b, 5, false);
+    send_h2_bytes(&mut c, a, 2, true);
+    send_h2_bytes(&mut c, b, 0, true);
+    c.drive_until("both streams end", |c| {
+        c.streams.get(&a).is_some_and(|s| s.ended) && c.streams.get(&b).is_some_and(|s| s.ended)
+    });
+    reports.push(recv_patience(&report_rx, "state of the first ended stream"));
+    reports.push(recv_patience(
+        &report_rx,
+        "state of the second ended stream",
+    ));
+    reports.sort_by(|x, y| x.name.cmp(&y.name));
+    assert_eq!(
+        reports,
+        vec![
+            StateReport {
+                name: "/end-a".to_owned(),
+                opened_first: true,
+                bytes: 3,
+                aborted: false,
+                ended: true,
+            },
+            StateReport {
+                name: "/end-b".to_owned(),
+                opened_first: true,
+                bytes: 5,
+                aborted: false,
+                ended: true,
+            },
+        ]
+    );
+    reports.clear();
+
+    // Reset: the peer's reset cancels the stream, and the state is dropped once.
+    let r = c.send_request(Method::Post, "/reset", false);
+    send_h2_bytes(&mut c, r, 4, false);
+    c.drive_until("the app has seen the reset stream's bytes", |c| {
+        c.streams.get(&r).is_some_and(|s| !s.body.is_empty())
+    });
+    c.h2.reset_stream(r, euhedral_net::proto::h2::frame::H2ErrorCode::Cancel)
+        .expect("reset stream");
+    c.flush_out();
+    reports.push(recv_patience(&report_rx, "state of the reset stream"));
+    assert_eq!(reports[0].name, "/reset");
+    assert!(reports[0].opened_first);
+    assert_eq!(reports[0].bytes, 4);
+    reports.clear();
+
+    // Kill: the application resets the stream from inside a frame.
+    let k = c.send_request(Method::Post, "/kill", false);
+    send_h2_bytes(&mut c, k, 2, false);
+    reports.push(recv_patience(&report_rx, "state of the killed stream"));
+    assert_eq!(reports[0].name, "/kill");
+    assert!(reports[0].opened_first);
+    assert_eq!(reports[0].bytes, 2);
+    reports.clear();
+
+    // Connection loss: the whole connection goes away with a stream open.
+    let mut lost = connect();
+    let l = lost.send_request(Method::Post, "/lost", false);
+    send_h2_bytes(&mut lost, l, 3, false);
+    lost.drive_until("the app has seen the lost stream's bytes", |c| {
+        c.streams.get(&l).is_some_and(|s| !s.body.is_empty())
+    });
+    drop(c);
+    drop(lost);
+    reports.push(recv_patience(
+        &report_rx,
+        "state of the stream on a lost connection",
+    ));
+    assert_eq!(reports[0].name, "/lost");
+    assert!(reports[0].opened_first);
+    assert_eq!(reports[0].bytes, 3);
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop_now(stopped_frame);
+    recv_patience(&stopped_rx, "state server stop");
+    drop(handle);
+    io.complete_gracefully();
+    lattice.close();
+    assert!(
+        report_rx.try_recv().is_err(),
+        "a stream's state was reported after the server stopped"
+    );
+}
+
+/// Hands each stream's connection readout to the test and keeps the stream open.
+#[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
+#[derive(Clone)]
+struct InfoService {
+    handles: Arc<Mutex<mpsc::Sender<ConnInfoHandle>>>,
+}
+
+#[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
+impl HttpService for InfoService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::Bidi,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        if matches!(inbound, ServerInbound::StreamOpen { .. }) {
+            let handle = responder
+                .conn_info()
+                .ok_or(FrameError::failed("no connection info on TCP"))?;
+            let _ = self.handles.lock().unwrap().send(handle);
+            let _ = responder
+                .open_stream(ResponseHead::new(200))
+                .map_err(|_| FrameError::failed("open_stream refused"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
+#[test]
+fn server_stream_reads_its_connection_info_on_request() {
+    let (handle_tx, handle_rx) = mpsc::channel();
+    let service = InfoService {
+        handles: Arc::new(Mutex::new(handle_tx)),
+    };
+    let lattice = start_lattice();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+    let mut cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+        .expect("serve info service");
+    let tcp = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut client = H2LoopbackClient::new(tcp);
+    let sid = client.send_request(Method::Post, "/info", false);
+    client.drive_until("info stream is opened by the app", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.status == Some(200))
+    });
+    let info = recv_patience(&handle_rx, "connection info handle");
+    assert!(
+        info.latest().is_none(),
+        "nothing is sampled before a request"
+    );
+    info.request().expect("server streams are on a connection");
+    let deadline = Instant::now() + PATIENCE;
+    let sample = loop {
+        if let Some(sample) = info.latest() {
+            break sample;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the connection never took the requested sample"
+        );
+        std::thread::yield_now();
+    };
+    assert_eq!(sample.sequence, 1);
+    assert!(sample.min_rtt_us.is_some(), "this kernel reports min_rtt");
+
+    drop(client);
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop_now(stopped_frame);
+    recv_patience(&stopped_rx, "info server stop");
+    drop(handle);
+    io.complete_gracefully();
+    lattice.close();
+}
+
+/// Counts a bidi stream's request bytes; at the target it acknowledges and hands its sender to
+/// the test, which then streams the response.
+#[cfg(feature = "http2")]
+struct UploadCount {
+    bytes: usize,
+    sender: Option<ServerStreamSender>,
+}
+
+#[cfg(feature = "http2")]
+#[derive(Clone)]
+struct LongBidiService {
+    target: usize,
+    senders: Arc<Mutex<mpsc::Sender<ServerStreamSender>>>,
+}
+
+#[cfg(feature = "http2")]
+impl HttpService for LongBidiService {
+    fn classify(&self, _head: &RequestHead) -> RouteDecision {
+        RouteDecision::Handle {
+            method: CommunicationMethod::Bidi,
+            ordered: true,
+            max_body_bytes: None,
+        }
+    }
+
+    fn open_stream_state(
+        &self,
+        _head: &RequestHead,
+    ) -> Option<euhedral_net::stream_state::StreamState> {
+        Some(euhedral_net::stream_state::StreamState::new(UploadCount {
+            bytes: 0,
+            sender: None,
+        }))
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        inbound: &mut ServerInbound,
+        responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        let opened = if matches!(inbound, ServerInbound::StreamOpen { .. }) {
+            Some(
+                responder
+                    .open_stream(ResponseHead::new(200))
+                    .map_err(|_| FrameError::failed("open_stream refused"))?,
+            )
+        } else {
+            None
+        };
+        let added = match inbound {
+            ServerInbound::StreamData { pieces, .. } => pieces.len_bytes(),
+            _ => 0,
+        };
+        let target = self.target;
+        let reached = responder
+            .with_state::<UploadCount, _>(|count| {
+                if opened.is_some() {
+                    count.sender = opened;
+                }
+                count.bytes += added;
+                if count.bytes >= target {
+                    count.sender.take()
+                } else {
+                    None
+                }
+            })
+            .map_err(|_| FrameError::failed("stream state unreachable"))?;
+        if let Some(sender) = reached {
+            let _ = sender.send_pieces(PieceChain::single(Piece::from_static(b"!")));
+            let _ = self.senders.lock().unwrap().send(sender);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped() {
+    const TARGET: usize = 17 * 1024 * 1024;
+    const PIECE: usize = 64 * 1024;
+    let (sender_tx, sender_rx) = mpsc::channel();
+    let service = LongBidiService {
+        target: TARGET,
+        senders: Arc::new(Mutex::new(sender_tx)),
+    };
+    let lattice = start_lattice();
+    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+    let mut cfg = HttpServerConfig {
+        tcp_bind: Some(loopback_ephemeral()),
+        ..HttpServerConfig::default()
+    };
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.h2.max_body_bytes = u64::MAX;
+    assert!(
+        TARGET as u64 > H2Config::default().max_body_bytes,
+        "the test must exceed the default cap"
+    );
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+        .expect("serve long bidi service");
+
+    let tcp = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let h2_cfg = H2Config {
+        max_body_bytes: u64::MAX,
+        ..H2Config::default()
+    };
+    let mut client = H2LoopbackClient {
+        stream: tcp,
+        h2: H2Conn::new(H2Role::Client, h2_cfg).expect("h2 client"),
+        events: Vec::new(),
+        streams: HashMap::new(),
+        goaway_seen: false,
+    };
+    client.flush_out();
+    let sid = client.send_request(Method::Post, "/long", false);
+
+    // Upload past the default cap; the server acknowledges once it has counted every byte.
+    for _ in 0..TARGET / PIECE {
+        client
+            .h2
+            .send_data(
+                sid,
+                PieceChain::single(Piece::from(vec![1u8; PIECE])),
+                false,
+            )
+            .expect("queue upload");
+    }
+    client.drive_until("server counted the whole upload", |c| {
+        c.streams.get(&sid).is_some_and(|s| !s.body.is_empty())
+    });
+    assert_eq!(client.streams[&sid].body, b"!");
+
+    // Download past the default cap on the same stream.
+    let sender = recv_patience(&sender_rx, "response sender");
+    let mut sent = 0;
+    let mut pending = PieceChain::single(Piece::from(vec![2u8; PIECE]));
+    while sent < TARGET {
+        match sender.send_pieces(pending) {
+            Ok(()) => {
+                sent += PIECE;
+                pending = PieceChain::single(Piece::from(vec![2u8; PIECE]));
+            }
+            Err(refused) => {
+                assert_eq!(refused.reason, RefuseReason::QueueFull);
+                pending = refused.payload;
+                client.pump_once();
+            }
+        }
+    }
+    sender.complete().expect("complete response");
+    client.drive_until("whole download arrives", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.ended)
+    });
+    let stream = &client.streams[&sid];
+    assert!(!stream.reset, "the stream must not be reset by a body cap");
+    assert_eq!(stream.body.len(), 1 + TARGET);
+
+    drop(client);
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    handle.stop_now(stopped_frame);
+    recv_patience(&stopped_rx, "long bidi server stop");
     drop(handle);
     io.complete_gracefully();
     lattice.close();

@@ -14,6 +14,7 @@ use euhedral_core::generics::{
 use euhedral_core::impls::{DefaultExecutor, FrameManager};
 use euhedral_data_structures::queues::{MpscQueue, PointerMpscQueue};
 
+use crate::conn_info::{ConnInfoError, ConnInfoLink};
 use crate::error::{ProtocolError, RefuseReason, ServerErrorOrigin, StreamClientError};
 use crate::message::{HeaderList, HeaderValue, KnownHeader, Method, RequestHead, ResponseHead};
 use crate::piece::{Piece, PieceChain};
@@ -21,9 +22,9 @@ use crate::piece::{Piece, PieceChain};
 use super::{
     CancelHandle, ClientStreamHandle, CommunicationMethod, ControlEvent, DetachedResponder,
     DrainHandle, FrameNotifySlot, HttpFrame, HttpFrameDispatch, HttpService, OutboundCmd,
-    PeerEofHandle, RESPONDER_DETACHED, RESPONDER_FAILED, RESPONDER_PENDING, RESPONDER_SENDING,
-    ReserveOutcome, RouteDecision, ServerInbound, ServerResponder, ShardWake, StreamCredit,
-    StreamSourceHandle, StreamToken, StreamTxBudget, checkout_http_frame,
+    PeerEofHandle, PendingByteBudget, RESPONDER_DETACHED, RESPONDER_FAILED, RESPONDER_PENDING,
+    RESPONDER_SENDING, ReserveOutcome, RouteDecision, ServerInbound, ServerResponder, ShardWake,
+    StreamCredit, StreamSourceHandle, StreamToken, StreamTxBudget, checkout_http_frame,
     checkout_http_frame_reuse_headers,
 };
 
@@ -678,6 +679,106 @@ fn fail_from_frame_delivers_via_control_inbox_even_when_outbound_is_full() {
 }
 
 #[test]
+fn repeated_client_cancel_queues_one_reset() {
+    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
+    let mut out_rx = outbound.consumer();
+    let token = StreamToken::new(3, 9);
+    let cancel = CancelHandle::new(Arc::new(AtomicBool::new(false)));
+    let handle = ClientStreamHandle::new(token, outbound.producer(), cancel.clone(), None);
+
+    handle.cancel();
+    handle.cancel();
+    handle.cancel();
+
+    assert!(cancel.is_canceled());
+    assert!(matches!(
+        out_rx.poll(),
+        Some(OutboundCmd::Reset {
+            error: ProtocolError::Canceled,
+            ..
+        })
+    ));
+    assert!(
+        out_rx.poll().is_none(),
+        "a second cancel queued another reset"
+    );
+}
+
+#[test]
+fn client_on_writable_fires_when_the_connection_releases_bytes() {
+    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
+    let sink = RecordingSink::new(8);
+    let sink_dyn: Arc<dyn FrameSink> = sink.clone();
+    let budget = Arc::new(PendingByteBudget::new(8, Some(sink_dyn)));
+    let cancel = CancelHandle::new(Arc::new(AtomicBool::new(false)));
+    let handle = ClientStreamHandle::with_byte_budget(
+        StreamToken::new(4, 1),
+        outbound.producer(),
+        cancel,
+        None,
+        Arc::clone(&budget),
+    );
+
+    handle
+        .send_pieces(PieceChain::single(Piece::from_static(b"12345678")))
+        .expect("fills the budget");
+    let refused = handle
+        .send_pieces(PieceChain::single(Piece::from_static(b"9")))
+        .expect_err("budget is full");
+    assert_eq!(refused.reason, RefuseReason::QueueFull);
+
+    handle
+        .on_writable(4, BenchmarkFrame::new(1, None).into_box())
+        .expect("parked while the budget is full");
+    assert_eq!(sink.count.load(Ordering::Acquire), 0, "woke while full");
+
+    budget.release(2);
+    assert_eq!(
+        sink.count.load(Ordering::Acquire),
+        0,
+        "woke below the threshold"
+    );
+    budget.release(2);
+    assert_eq!(
+        sink.count.load(Ordering::Acquire),
+        1,
+        "the connection's release never woke the sender"
+    );
+}
+
+#[test]
+fn conn_info_of_a_call_is_shared_by_every_connection_that_runs_it() {
+    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
+    let wake: Arc<dyn ShardWake> = Arc::new(CountingWake::default());
+    let link = ConnInfoLink::for_call();
+    let handle = ClientStreamHandle::new(
+        StreamToken::new(5, 1),
+        outbound.producer(),
+        CancelHandle::new(Arc::new(AtomicBool::new(false))),
+        Some(wake),
+    )
+    .with_conn_info_link(Some(Arc::clone(&link)));
+    let info = handle.conn_info().expect("a TCP-capable call has a handle");
+
+    assert_eq!(info.request(), Err(ConnInfoError::NotConnected));
+    link.place();
+    assert_eq!(info.request(), Ok(()));
+    assert!(link.cell().is_requested());
+    // A retry places the call on a second connection: the same handle still reads the same cell.
+    link.place();
+    assert_eq!(info.request(), Ok(()));
+
+    let h3_only = ClientStreamHandle::new(
+        StreamToken::new(6, 1),
+        outbound.producer(),
+        CancelHandle::new(Arc::new(AtomicBool::new(false))),
+        None,
+    )
+    .with_conn_info_link(None);
+    assert!(h3_only.conn_info().is_none());
+}
+
+#[test]
 fn on_cancel_and_on_drain_fire_once_before_or_after_registration() {
     let sink = RecordingSink::new(8);
     let kill = Arc::new(AtomicBool::new(false));
@@ -1224,93 +1325,10 @@ fn detached_responder_single_owner_refusal_retry_and_async_frame_completion() {
         other => panic!("expected async Respond, got {other:?}"),
     }
 
-    // 2. QueueFull on DetachedResponder (respond, open_stream, send_error) preserves payload and
-    //    keeps RESPONDER_DETACHED intact so retry succeeds once outbound drains.
-    let mut filler = make_responder(
-        StreamToken::new(4, 99),
-        CommunicationMethod::SingleResponse,
-        &outbound,
-        &control,
-        None,
-        Arc::new(AtomicBool::new(false)),
-    );
-    filler
-        .respond(ResponseHead::new(200), PieceChain::empty())
-        .expect("fill 1-slot outbound queue");
-
-    let mut r_stream = make_responder(
-        StreamToken::new(4, 2),
-        CommunicationMethod::ServerStream,
-        &outbound,
-        &control,
-        Some(wake.clone()),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let mut d_stream = r_stream.take().expect("detach ServerStream");
-
-    let r_refused = d_stream
-        .respond(
-            ResponseHead::new(202),
-            PieceChain::single(Piece::from_static(b"keep-me")),
-        )
-        .expect_err("queue full");
-    assert_eq!(r_refused.reason, RefuseReason::QueueFull);
-    let (ret_head, ret_body) = r_refused.into_payload();
-    assert_eq!(ret_head.status, 202);
-    assert_eq!(ret_body, PieceChain::single(Piece::from_static(b"keep-me")));
-    assert!(!d_stream.has_responded());
-
-    let o_refused = d_stream
-        .open_stream(ResponseHead::new(200))
-        .expect_err("queue full");
-    assert_eq!(o_refused.reason, RefuseReason::QueueFull);
-    assert_eq!(o_refused.into_payload().status, 200);
-    assert!(!d_stream.has_responded());
-
-    let mut err_headers = HeaderList::new();
-    err_headers.push(
-        KnownHeader::RetryAfter,
-        HeaderValue::from_static("5").unwrap(),
-    );
-    let e_refused = d_stream
-        .send_error(
-            503,
-            ServerErrorOrigin::ServiceUnavailable,
-            err_headers.clone(),
-            PieceChain::single(Piece::from_static(b"busy")),
-        )
-        .expect_err("queue full");
-    assert_eq!(e_refused.reason, RefuseReason::QueueFull);
-    let (ret_headers, ret_err_body) = e_refused.into_payload();
-    assert_eq!(ret_headers, err_headers);
-    assert_eq!(
-        ret_err_body,
-        PieceChain::single(Piece::from_static(b"busy"))
-    );
-    assert!(!d_stream.has_responded());
-
-    // Drain filler slot -> open_stream via downstream frame now succeeds!
-    let _ = out_rx.poll();
-    let outbound_wide = MpscQueue::<OutboundCmd>::bounded(8);
+    // 2. Async open_stream and send_error inside TypedFrame execution.
+    let outbound_wide = MpscQueue::<OutboundCmd>::with_pool(8, 2);
     let mut out_wide_rx = outbound_wide.consumer();
-    // Retry on the 1-slot queue directly first to prove retry on the exact same DetachedResponder:
-    let sender = d_stream
-        .open_stream(ResponseHead::new(200))
-        .expect("retry open_stream succeeds after drain");
-    assert!(d_stream.has_responded());
-    assert!(matches!(
-        out_rx.poll(),
-        Some(OutboundCmd::OpenStream { .. })
-    ));
-    sender.complete().expect("complete succeeds");
-    let _ = out_rx.poll();
-    drop(d_stream);
-    assert!(
-        ctrl_rx.poll().is_none(),
-        "dropping DetachedResponder after open_stream must not emit ResponderDropped"
-    );
 
-    // Verify async open_stream and async send_error inside TypedFrame execution.
     let mut r_open = make_responder(
         StreamToken::new(4, 3),
         CommunicationMethod::Bidi,
@@ -1775,9 +1793,8 @@ fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
     assert_eq!(budget.unsent_bytes(), 10);
     assert_eq!(budget.release(10), 0);
 
-    // Wire into ServerStreamSender with bounded(2) outbound queue so both budget cap and
-    // outbound queue rollback are tested.
-    let outbound = MpscQueue::<OutboundCmd>::bounded(2);
+    // Wire into a ServerStreamSender.
+    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
     let mut out_rx = outbound.consumer();
     let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
     let kill = Arc::new(AtomicBool::new(false));
@@ -1837,18 +1854,10 @@ fn stream_tx_budget_reserve_rollback_and_rearmable_on_writable() {
     assert_eq!(err.payload.len_bytes(), 5);
     assert_eq!(sender.unsent_bytes(), 6);
 
-    // Reserve 2 more (fills outbound bounded(2) queue with unsent=8), then attempt 2 more ->
-    // outbound offer fails and rolls back unsent_bytes back to 8!
+    // Reserve 2 more (unsent=8).
     sender
         .send_pieces(PieceChain::single(Piece::from_static(b"78")))
         .expect("send 2 bytes");
-    assert_eq!(sender.unsent_bytes(), 8);
-
-    let err_q = sender
-        .send_pieces(PieceChain::single(Piece::from_static(b"90")))
-        .expect_err("outbound queue full must refuse and roll back");
-    assert_eq!(err_q.reason, RefuseReason::QueueFull);
-    assert_eq!(err_q.payload.len_bytes(), 2);
     assert_eq!(sender.unsent_bytes(), 8);
 
     // Drain outbound queue slots; unsent remains 8 until release().

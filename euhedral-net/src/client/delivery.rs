@@ -20,10 +20,12 @@ use euhedral_core::generics::{LatticeSource, SourceCell};
 use euhedral_data_structures::queues::{Consumer, Single};
 use euhedral_io::{OwnedSock, RawSock};
 
+use crate::conn_info::ConnInfoLink;
 use crate::frame::{CancelHandle, CommunicationMethod, OutboundCmd, PendingByteBudget};
 use crate::message::{Authority, HeaderValue, KnownHeader, RequestHead, ResponseHead, Scheme};
 use crate::piece::{Piece, PieceChain};
 use crate::station::ReadyQueue;
+use crate::stream_state::StateSlot;
 #[cfg(all(feature = "tls", any(feature = "http2", feature = "http3")))]
 use crate::tls::TlsError;
 
@@ -212,6 +214,7 @@ impl<R: ClientResponseHandler> ResponseFrameEncoder for HandlerEventEncoder<R> {
 
 struct RawEventEncoder {
     call_hash: u64,
+    state: Option<Arc<StateSlot>>,
 }
 
 impl ResponseFrameEncoder for RawEventEncoder {
@@ -219,7 +222,7 @@ impl ResponseFrameEncoder for RawEventEncoder {
     fn encode(&self, event: ClientResponseEvent) -> FrameBox {
         FrameBox::new(
             FrameHeader::new(self.call_hash),
-            ClientResponseFrame::new(event),
+            ClientResponseFrame::with_slot(event, self.state.clone()),
         )
     }
 }
@@ -353,9 +356,10 @@ pub(crate) fn source_handler_delivery<R: ClientResponseHandler>(
 pub(crate) fn raw_source_delivery(
     call_hash: u64,
     source: Arc<ClientResponseSource>,
+    state: Option<Arc<StateSlot>>,
 ) -> Box<dyn ResponseDelivery> {
     Box::new(BufferedSourceDelivery {
-        encoder: RawEventEncoder { call_hash },
+        encoder: RawEventEncoder { call_hash, state },
         source,
         pending: VecDeque::new(),
     })
@@ -376,6 +380,7 @@ pub(crate) struct CallState {
     pub(crate) cancel_handle: CancelHandle,
     pub(crate) outbound_rx: Option<Consumer<OutboundCmd, Single>>,
     pub(crate) byte_budget: Option<Arc<PendingByteBudget>>,
+    pub(crate) conn_info: Option<Arc<ConnInfoLink>>,
     pub(crate) delivery: Box<dyn ResponseDelivery>,
     pub(crate) started_at: Instant,
     pub(crate) deadline_at: Option<Instant>,

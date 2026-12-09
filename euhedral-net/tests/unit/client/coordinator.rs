@@ -386,7 +386,7 @@ fn direct_ready_delivery_skips_stale_interim_after_head_and_runs_ordered_events(
 #[test]
 fn buffered_source_delivery_buffers_and_flushes_on_capacity_free() {
     let source = ClientResponseSource::new(StreamToken::new(0, 9), NonZeroUsize::new(1).unwrap());
-    let mut delivery = raw_source_delivery(0x1234, Arc::clone(&source));
+    let mut delivery = raw_source_delivery(0x1234, Arc::clone(&source), None);
     let unused_ready = ReadyQueue::new();
 
     delivery.deliver(
@@ -558,6 +558,7 @@ fn make_pending_call(
         cancel_handle: cancel.clone(),
         outbound_rx: None,
         byte_budget: None,
+        conn_info: None,
         delivery: direct_delivery(
             ErrorCountingHandler {
                 stopped_errors,
@@ -583,7 +584,7 @@ fn make_pending_call(
 #[test]
 fn buffered_source_delivery_abort_on_stop_completes_undrained_source() {
     let source = ClientResponseSource::new(StreamToken::new(0, 12), NonZeroUsize::new(1).unwrap());
-    let mut delivery = raw_source_delivery(0x5678, Arc::clone(&source));
+    let mut delivery = raw_source_delivery(0x5678, Arc::clone(&source), None);
     let unused_ready = ReadyQueue::new();
 
     delivery.deliver(
@@ -896,6 +897,7 @@ fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
         cancel_handle: cancel,
         outbound_rx: None,
         byte_budget: None,
+        conn_info: None,
         delivery,
     })));
     drop(guard);
