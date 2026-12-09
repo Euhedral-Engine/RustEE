@@ -22,14 +22,16 @@ given, is called once per `request()` while demand remains (`limit > 0`) and han
 `WorkPoolSpec::with_ordered` (or `WorkSourceSpec::with_ordered`) makes delivery ordered per partition: each partition
 hands out its frames in the order offered, and a front frame that is alive and not ready holds the frames behind it, in
 its own partition only, until it is ready. A killed front goes out at once, so a frame that holds what its wait still
-guards must carry no kill flag. Order is promised only after submission: a frame offered again goes to the back.
+guards must carry no kill flag of its own, and the pool must not be killed while it waits (the pool lends its switch to
+a frame that has none). Order is promised only after submission: a frame offered again goes to the back.
 
 A pool takes a kill switch the caller owns (`WorkPoolSpec::with_kill_switch`). `kill()` sets it: every frame carrying it,
 wherever it is, goes to a worker so its `do_finally` runs and its body does not, and a frame offered while killed is
 killed too. `reset()` clears it: frames still in the pool that carry it run normally again, so call it only once your own
-work has ended. Each is one store, from any thread; neither refuses, waits or calls back. The pool stays open,
-`complete` is unchanged and independent of the switch, and a frame with a kill switch of its own keeps it.
-`TrackedWorkPool` forwards both.
+work has ended. Both are thread safe. The pool stays open, `complete` is unchanged and independent of the switch, and a frame with a
+kill switch of its own keeps it. Killing one frame stops only that frame, not the pool. A frame that moves to another
+pool is governed by that pool. `kill_switch()` returns the switch the pool was built with. `TrackedWorkPool` forwards
+`kill` and `reset`.
 
 `offer_by_hash` offers a frame to the partition its routing hash picks, so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 

@@ -248,7 +248,7 @@ fn one_builder_composes_independent_pools() {
     let mut second_manager =
         pipeline.compose_fanned_out(sink.clone(), collect(&second_output), second_switch.clone());
 
-    let first = first_manager.get_or_create(3);
+    let mut first = first_manager.get_or_create(3);
     let second = second_manager.get_or_create(5);
     assert!(first.recycler.as_ref().unwrap().belongs_to(&first_manager));
     assert!(
@@ -318,7 +318,7 @@ fn killing_a_later_stage_ends_the_chain_without_advancing() {
     let outcome = outcome_of(&mut root);
 
     execute(root);
-    let intermediate = sink.poll().unwrap();
+    let mut intermediate = sink.poll().unwrap();
     intermediate.kill();
     intermediate.do_finally();
 
@@ -403,7 +403,7 @@ fn a_reused_chain_shares_its_kill_switch() {
         .compose_fanned_out(sink.clone(), |_| {}, kill_switch.clone());
     execute_pipeline(manager.get_or_create(10), &sink);
 
-    let second = manager.get_or_create(20);
+    let mut second = manager.get_or_create(20);
     second.kill();
     assert!(kill_switch.load(Ordering::Acquire));
     assert!(!second.is_alive());

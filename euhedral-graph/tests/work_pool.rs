@@ -200,6 +200,7 @@ impl Kit {
 struct Sink {
     ids: Mutex<Vec<u64>>,
     dead: Mutex<Vec<u64>>,
+    kept: Mutex<Vec<FrameBox>>,
     trace: Trace,
     completes: AtomicU64,
 }
@@ -209,6 +210,7 @@ impl Sink {
         Arc::new(Self {
             ids: Mutex::new(Vec::new()),
             dead: Mutex::new(Vec::new()),
+            kept: Mutex::new(Vec::new()),
             trace: trace.clone(),
             completes: AtomicU64::new(0),
         })
@@ -216,6 +218,14 @@ impl Sink {
 
     fn ids(&self) -> Vec<u64> {
         lock(&self.ids).clone()
+    }
+
+    /// The frames that arrived, handed over once.
+    fn take_kept(&self) -> Vec<TypedFrame<Job>> {
+        std::mem::take(&mut *lock(&self.kept))
+            .into_iter()
+            .map(|frame| frame.downcast::<Job>().unwrap_or_else(|_| unreachable!()))
+            .collect()
     }
 
     /// The ids that arrived killed.
@@ -236,6 +246,7 @@ impl LatticeReceiver for Sink {
             lock(&self.dead).push(id);
         }
         lock(&self.trace).push(format!("out:{id}"));
+        lock(&self.kept).push(frame);
     }
 
     fn on_complete(&self) {
@@ -1100,7 +1111,12 @@ mod lattice {
         pool.offer(0, pool.take_frame(2)).unwrap();
         assert_eq!(kit.next(), Ev::Finally(2));
         pool.reset();
-        pool.offer(0, pool.take_frame(3)).unwrap();
+        let reused = pool.take_frame(3);
+        assert!(
+            reused.header().kill_switch().is_none(),
+            "a reused frame carries no lent switch"
+        );
+        pool.offer(0, reused).unwrap();
         assert_eq!(kit.next(), Ev::Ran(3));
         assert_eq!(kit.next(), Ev::Finally(3));
         pool.complete();
@@ -1215,6 +1231,67 @@ fn a_frame_with_its_own_switch_is_governed_by_it_killed_or_not() {
     own_kill.store(true, Ordering::Release);
     rig.request(0);
     assert_eq!(rig.sinks[0].dead(), [1], "its own switch still kills it");
+}
+
+#[test]
+fn a_frame_that_ran_in_one_pool_is_governed_by_the_pool_it_is_offered_to() {
+    let first = rig_with_switch(false, &switch());
+    let second = rig_with_switch(false, &switch());
+    for id in [1, 2] {
+        first.pool.offer(0, first.kit.frame(id, None)).unwrap();
+    }
+    first.request(0);
+    let frames = first.sinks[0].take_kept();
+    assert_eq!(frames.len(), 2);
+    for frame in frames {
+        second.pool.offer(0, frame).unwrap();
+    }
+    first.pool.kill();
+    second.request(0);
+    assert_eq!(second.sinks[0].ids(), [1, 2]);
+    assert!(
+        second.sinks[0].dead().is_empty(),
+        "the first pool's kill does not reach them"
+    );
+    first.pool.reset();
+    for id in [3, 4] {
+        first.pool.offer(0, first.kit.frame(id, None)).unwrap();
+    }
+    first.request(0);
+    for frame in first.sinks[0].take_kept() {
+        second.pool.offer(0, frame).unwrap();
+    }
+    second.pool.kill();
+    second.request(0);
+    assert_eq!(
+        second.sinks[0].dead(),
+        [3, 4],
+        "the second pool's kill does"
+    );
+}
+
+#[test]
+fn killing_one_frame_of_a_pool_leaves_its_other_frames_and_later_offers_running() {
+    let kill = switch();
+    let rig = rig_with_switch(false, &kill);
+    rig.pool.offer(0, rig.kit.frame(1, None)).unwrap();
+    rig.pool.offer(0, rig.kit.frame(2, timeline(9))).unwrap();
+    rig.request(0);
+    let mut frames = rig.sinks[0].take_kept();
+    assert_eq!(frames.len(), 1);
+    frames[0].kill();
+    assert!(!frames[0].is_alive());
+    assert!(
+        !kill.load(Ordering::Acquire),
+        "the pool's switch is not set"
+    );
+    rig.pool.offer(0, rig.kit.frame(3, None)).unwrap();
+    rig.kit.gauge.store(9, Ordering::Release);
+    rig.request(0);
+    let mut ids = rig.sinks[0].ids();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 3]);
+    assert!(rig.sinks[0].dead().is_empty());
 }
 
 #[test]

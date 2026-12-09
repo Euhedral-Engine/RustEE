@@ -515,11 +515,11 @@ impl FrameHeader {
         self.kill_switch.as_ref()
     }
 
-    /// Lends `kill_switch` to a frame that has none; a frame with a kill switch keeps it. Returns whether it was lent.
-    /// [`return_kill_switch`](Self::return_kill_switch) takes a lent switch back.
+    /// Lends `kill_switch` to a frame that has none or holds another lender's switch; a frame's own kill switch is
+    /// kept. Returns whether it was lent. [`return_kill_switch`](Self::return_kill_switch) takes a lent switch back.
     #[inline]
     pub fn lend_kill_switch(&mut self, kill_switch: Arc<AtomicBool>) -> bool {
-        if self.kill_switch.is_some() {
+        if self.kill_switch.is_some() && self.flags & KILL_SWITCH_LENT_BIT == 0 {
             return false;
         }
         self.kill_switch = Some(kill_switch);
@@ -545,10 +545,13 @@ impl FrameHeader {
     }
 
     /// Sets the kill switch, stopping this frame and every frame sharing the switch. Does nothing
-    /// without one.
+    /// without one. A frame holding a lent switch is stopped alone: the lender's switch is left as it is.
     #[inline]
-    pub fn kill(&self) {
-        if let Some(kill_switch) = &self.kill_switch {
+    pub fn kill(&mut self) {
+        if self.flags & KILL_SWITCH_LENT_BIT != 0 {
+            self.kill_switch = Some(Arc::new(AtomicBool::new(true)));
+            self.flags &= !KILL_SWITCH_LENT_BIT;
+        } else if let Some(kill_switch) = &self.kill_switch {
             kill_switch.store(true, Ordering::Release);
         }
     }
@@ -732,8 +735,8 @@ impl FrameBox {
 
     /// Hard stop for this frame and the work sharing its kill switch.
     #[inline]
-    pub fn kill(&self) {
-        self.header().kill();
+    pub fn kill(&mut self) {
+        self.header_mut().kill();
     }
 
     /// Runs [`Frame::execute`] on the inner frame.
@@ -887,7 +890,7 @@ impl<F: Frame> TypedFrame<F> {
     }
 
     #[inline]
-    pub fn kill(&self) {
+    pub fn kill(&mut self) {
         self.raw.kill();
     }
 

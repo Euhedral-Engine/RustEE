@@ -104,7 +104,7 @@ fn a_pooled_batch_returns_when_finished_or_killed() {
     run(batch.into_box());
     assert_eq!(manager.recycle_queue_size(), 1);
 
-    let killed = ArrayFrame::with_recycler(
+    let mut killed = ArrayFrame::with_recycler(
         9,
         vec![Recording::new(2, &log).into_box()],
         Some(manager.recycler()),

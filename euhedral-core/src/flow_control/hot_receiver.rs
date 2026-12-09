@@ -61,7 +61,7 @@ where
         match refused {
             Some(Response::Cancel(frame)) => frame.into().recycle(),
             Some(Response::Terminate(frame)) => {
-                let frame = frame.into();
+                let mut frame = frame.into();
                 frame.kill();
                 frame.recycle();
             }

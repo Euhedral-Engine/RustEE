@@ -254,7 +254,11 @@ fn a_killed_wrapper_drops_its_frame_without_the_handler_and_leaves_the_frames_sw
     );
     let wrappers = pull_all(&sink);
     assert_eq!(wrappers.len(), 1);
-    wrappers[0].header().kill();
+    wrappers[0]
+        .header()
+        .kill_switch()
+        .unwrap()
+        .store(true, Ordering::Release);
     assert!(!wrappers[0].is_alive());
 
     run(wrappers);
