@@ -5,7 +5,7 @@ runs on a lattice worker once it is ready. Thread safe.
 
 | Type | What it is |
 |---|---|
-| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill_switch`, `complete`. A `FrameSink` too. |
+| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill`, `reset`, `complete`. A `FrameSink` too. |
 | `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity, chunk size, ordering, readiness check and dead-letter handle. |
 | `WorkSource<F>` | One partition (`LatticeSource`), usable inside a `WorkPool` or standalone via `WorkSource::new(WorkSourceSpec)`. Supports `offer`, `close`, and `set_dead_letters`. |
 | `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size, ordering, readiness check and dead-letter handle. |
@@ -24,13 +24,12 @@ hands out its frames in the order offered, and a front frame that is alive and n
 its own partition only, until it is ready. A killed front goes out at once, so a frame that holds what its wait still
 guards must carry no kill flag. Order is promised only after submission: a frame offered again goes to the back.
 
-A pool takes a kill switch the caller owns (`WorkPoolSpec::with_kill_switch`). Every frame offered with no kill switch
-of its own carries it; setting it kills those frames wherever they are, and each goes to a worker so its `do_finally`
-runs. While it is set, `offer` hands back a frame that has no switch of its own, untouched. The pool stays open and
-`complete` is unchanged; clearing the switch lets new frames run. A frame with a kill switch of its own keeps it.
-`TrackedWorkPool::kill` sets the switch and, once the last admitted unit retires, clears it and runs the hook given to
-`set_on_drained`; admissions are refused until then, and a kill during a kill does nothing. A killed frame that waits
-behind a frame that is alive and not due leaves when that frame does, so its unit retires after it.
+A pool takes a kill switch the caller owns (`WorkPoolSpec::with_kill_switch`). `kill()` sets it: every frame carrying it,
+wherever it is, goes to a worker so its `do_finally` runs and its body does not, and a frame offered while killed is
+killed too. `reset()` clears it: frames still in the pool that carry it run normally again, so call it only once your own
+work has ended. Each is one store, from any thread; neither refuses, waits or calls back. The pool stays open,
+`complete` is unchanged and independent of the switch, and a frame with a kill switch of its own keeps it.
+`TrackedWorkPool` forwards both.
 
 `offer_by_hash` offers a frame to the partition its routing hash picks, so the same hash always picks the same partition. As a `FrameSink`, the pool takes a frame of its own type by its hash and hands back any other frame.
 
