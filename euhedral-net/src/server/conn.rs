@@ -1067,11 +1067,14 @@ impl<H: HttpService> TcpConnSource<H> {
             return;
         }
         let gen_id = token.stream_gen_id();
-        if let Some(conn) = state.conn.as_ref()
-            && let Some(stream) = conn.streams.get(&gen_id)
+        if let Some(conn) = state.conn.as_mut()
+            && let Some(stream) = conn.streams.get_mut(&gen_id)
             && stream.cancel_handle.is_canceled()
         {
             stream.close_tx_budget();
+            // Frames of a canceled stream are skipped, so the table's hold is the last one that
+            // can outlive them: let go of it so the state drops with the stream's last frame.
+            stream.stream_state = None;
         }
     }
 
@@ -1244,8 +1247,7 @@ impl<H: HttpService> TcpConnSource<H> {
         };
 
         if let Some(conn) = state.conn.as_ref() {
-            self.info
-                .sample_if_requested(&io, conn.transport.raw_socket());
+            conn.transport.sample_conn_info(&self.info, &io);
         }
 
         // 1. Poll H2 outbound frames into `tx_plain` and check H2 drain completion.

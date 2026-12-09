@@ -1803,11 +1803,31 @@ fn client_stream_state_reaches_each_frame_and_is_dropped_once_after_the_call() {
     stream
         .send_pieces(PieceChain::single(Piece::from_static(b"state")))
         .unwrap();
+
+    // The request is still open, so the call stays on its connection while the readout is taken.
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while info.request().is_err() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the call never reached a connection"
+        );
+        thread::yield_now();
+    }
+    let sample = loop {
+        if let Some(sample) = info.latest() {
+            break sample;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the connection never published its readout"
+        );
+        thread::yield_now();
+    };
+    assert_eq!(sample.sequence, 1, "one request, one sample");
     stream.complete().unwrap();
 
     let mut frames = 0;
     let mut got_complete = false;
-    let mut requested = false;
     let deadline = std::time::Instant::now() + PATIENCE;
     while !got_complete {
         assert!(
@@ -1830,11 +1850,6 @@ fn client_stream_state_reaches_each_frame_and_is_dropped_once_after_the_call() {
             &mut |_| false,
             16,
         );
-        if pulled > 0 && !requested {
-            // The head arrived, so the call is on its connection.
-            info.request().expect("the call is on a connection");
-            requested = true;
-        }
         if pulled == 0 {
             thread::yield_now();
         }

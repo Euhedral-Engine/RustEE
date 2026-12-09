@@ -990,8 +990,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
 
     fn on_call_wake(self: &Arc<Self>, state: &mut ConnState<P>, call_id: u64) {
         if let Some(io) = state.io.upgrade() {
-            self.info
-                .sample_if_requested(&io, state.transport.raw_socket());
+            state.transport.sample_conn_info(&self.info, &io);
         }
         // 1. Connecting call canceled?
         if state

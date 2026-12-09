@@ -4014,14 +4014,15 @@ impl AsyncIo {
     /// Two syscalls: `getsockopt(TCP_INFO)` and `ioctl(TIOCOUTQ)`. Neither blocks. The send queue
     /// is every byte written and not yet acknowledged by the peer (unsent and in flight).
     /// `min_rtt_us` is `None` when the running kernel's `TCP_INFO` is too short to carry it.
-    /// Returns [`io::ErrorKind::Unsupported`] on Windows.
+    /// `socket` is a `RawSock` or a `&KtlsSock`. Returns [`io::ErrorKind::Unsupported`] on Windows.
     ///
     /// # Errors
     ///
     /// Returns the operating system's error if `socket` is not a TCP socket or is invalid.
-    pub fn tcp_conn_info(&self, socket: RawSock) -> io::Result<TcpConnInfo> {
+    pub fn tcp_conn_info(&self, socket: impl AsTxSock) -> io::Result<TcpConnInfo> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
+            let socket = ktls::raw_tx_sock(&socket) as RawSock;
             // `struct tcp_info` read as host-endian words; the kernel fills a prefix of it.
             const WORDS: usize = 64;
             const RTT_WORD: usize = 17;
@@ -4049,8 +4050,10 @@ impl AsyncIo {
                     "TCP_INFO has no round-trip time on this kernel",
                 ));
             }
-            let min_rtt_us =
-                (written >= (MIN_RTT_WORD + 1) * size_of::<u32>()).then_some(words[MIN_RTT_WORD]);
+            // The kernel reports `u32::MAX` until it has a minimum, which is no reading.
+            let min_rtt_us = (written >= (MIN_RTT_WORD + 1) * size_of::<u32>())
+                .then_some(words[MIN_RTT_WORD])
+                .filter(|&min| min != u32::MAX);
             let mut queued: libc::c_int = 0;
             // SAFETY: `queued` is a live `c_int`, the argument type `TIOCOUTQ` writes.
             let rc = unsafe { libc::ioctl(socket, libc::TIOCOUTQ as _, &raw mut queued) };

@@ -4615,7 +4615,7 @@ impl HttpService for StateService {
                             finish = tally.sender.take();
                         }
                         if tally.name == "/kill" && tally.bytes >= 2 {
-                            kill = tally.sender.take();
+                            kill = tally.sender.as_ref().map(|s| s.cancel_handle());
                         }
                     }
                     ServerInbound::StreamAborted { .. } => tally.aborted = true,
@@ -4629,8 +4629,8 @@ impl HttpService for StateService {
         if let Some(sender) = finish {
             let _ = sender.complete();
         }
-        if let Some(sender) = kill {
-            let _ = sender.reset(ProtocolError::Canceled);
+        if let Some(cancel) = kill {
+            cancel.cancel();
         }
         Ok(())
     }

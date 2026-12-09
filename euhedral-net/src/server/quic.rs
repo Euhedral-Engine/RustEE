@@ -634,6 +634,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                         && stream.cancel_handle.is_canceled()
                     {
                         stream.close_tx_budget();
+                        stream.stream_state = None;
                     }
                 }
             }

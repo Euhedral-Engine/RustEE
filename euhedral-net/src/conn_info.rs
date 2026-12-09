@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use euhedral_io::{AsyncIo, RawSock};
+use euhedral_io::{AsTxSock, AsyncIo};
 
 use crate::frame::ShardWake;
 
@@ -64,14 +64,16 @@ impl ConnInfoCell {
         })
     }
 
-    /// Takes a sample if one was asked for. Called from the connection's own turn only.
-    pub(crate) fn sample_if_requested(&self, io: &AsyncIo, socket: Option<RawSock>) {
+    /// Called from the connection's own turn only, which owns the socket.
+    pub(crate) fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    /// Takes a sample on `socket` if one was asked for.
+    pub(crate) fn sample_if_requested(&self, io: &AsyncIo, socket: impl AsTxSock) {
         if !self.requested.swap(false, Ordering::AcqRel) {
             return;
         }
-        let Some(socket) = socket else {
-            return;
-        };
         let Ok(info) = io.tcp_conn_info(socket) else {
             return;
         };
@@ -119,6 +121,8 @@ impl ConnInfoLink {
         })
     }
 
+    /// Binds the first connection the call runs on; a call retried onto another connection keeps
+    /// reading the first one (a retry after bytes were committed is refused for streaming bodies).
     pub(crate) fn bind(&self, cell: &Arc<ConnInfoCell>) {
         let _ = self.cell.set(Arc::clone(cell));
     }
