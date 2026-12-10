@@ -1066,6 +1066,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                 }
                 OutboundCmd::Respond { .. }
                 | OutboundCmd::OpenStream { .. }
+                | OutboundCmd::CloseConnection { .. }
                 | OutboundCmd::SendError { .. } => {}
             }
         }

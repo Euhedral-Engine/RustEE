@@ -218,6 +218,21 @@ fn enqueue(outbound: &Producer<OutboundCmd, Multi>, cmd: OutboundCmd) -> Result<
     outbound.offer(cmd)
 }
 
+/// Asks the shard to close the connection `token` belongs to; refused only when a caller-supplied
+/// bounded queue is full.
+fn enqueue_close(
+    outbound: &Producer<OutboundCmd, Multi>,
+    token: StreamToken,
+    wake: Option<&Arc<dyn ShardWake>>,
+) -> Result<(), RefuseReason> {
+    enqueue(outbound, OutboundCmd::CloseConnection { token })
+        .map_err(|_| RefuseReason::QueueFull)?;
+    if let Some(wake) = wake {
+        wake.wake();
+    }
+    Ok(())
+}
+
 /// Caller-originated outbound command sent through a shard's unbounded `MpscQueue`.
 ///
 /// The queue has no count limit; bytes are bounded by the per-stream byte budget.
@@ -252,6 +267,8 @@ pub enum OutboundCmd {
         token: StreamToken,
         error: ProtocolError,
     },
+    /// Close the connection the stream belongs to; every stream on it ends.
+    CloseConnection { token: StreamToken },
     /// Send a caller-supplied error response.
     SendError {
         token: StreamToken,
@@ -1372,6 +1389,17 @@ impl ServerResponder {
         self.core.open_stream_from(RESPONDER_PENDING, head)
     }
 
+    /// Closes the connection this stream belongs to, as [`ServerStreamSender::close_connection`]
+    /// does; the stream need not have responded.
+    #[inline]
+    pub fn close_connection(&self) -> Result<(), RefuseReason> {
+        enqueue_close(
+            &self.core.outbound,
+            self.core.token,
+            self.core.wake.as_ref(),
+        )
+    }
+
     /// Sends an explicit error response. On refusal, returns `(headers, body)` untouched.
     #[allow(
         clippy::result_large_err,
@@ -1567,6 +1595,17 @@ impl DetachedResponder {
         head: ResponseHead,
     ) -> Result<ServerStreamSender, Refused<ResponseHead>> {
         self.core.open_stream_from(RESPONDER_DETACHED, head)
+    }
+
+    /// Closes the connection this stream belongs to, as [`ServerStreamSender::close_connection`]
+    /// does; the stream need not have responded.
+    #[inline]
+    pub fn close_connection(&self) -> Result<(), RefuseReason> {
+        enqueue_close(
+            &self.core.outbound,
+            self.core.token,
+            self.core.wake.as_ref(),
+        )
     }
 
     /// Sends an explicit error response. On refusal, returns `(headers, body)` untouched.
@@ -1781,6 +1820,19 @@ impl ServerStreamSender {
         }
         self.notify_wake();
         Ok(())
+    }
+
+    /// Closes the connection this stream belongs to, ending every stream on it.
+    ///
+    /// HTTP/2 queues `GOAWAY` and HTTP/3 closes with `H3_NO_ERROR`; HTTP/1.1 stops answering. Bytes
+    /// already queued are flushed, then the transport closes and the server's connection slot is
+    /// freed. Each other stream sees its cancel handle fire and, for a client-streaming request
+    /// still open, [`ServerInbound::StreamAborted`] with [`StreamAbortReason::LocalCancel`].
+    /// Ignored once the stream has ended on its connection; asking twice is harmless. Refuses only
+    /// with [`RefuseReason::QueueFull`] on a full caller-supplied queue. Thread safe.
+    #[inline]
+    pub fn close_connection(&self) -> Result<(), RefuseReason> {
+        enqueue_close(&self.outbound, self.token, self.wake.as_ref())
     }
 
     /// Enqueues trailing headers and closes the outbound response stream.

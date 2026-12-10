@@ -1512,11 +1512,16 @@ impl<H: HttpService> QuicEndpointSource<H> {
             | OutboundCmd::SendTrailers { token, .. }
             | OutboundCmd::Complete { token }
             | OutboundCmd::Reset { token, .. }
+            | OutboundCmd::CloseConnection { token }
             | OutboundCmd::SendError { token, .. } => *token,
         };
         let Some(&key) = state.token_to_stream.get(&token) else {
             return;
         };
+        if matches!(cmd, OutboundCmd::CloseConnection { .. }) {
+            self.on_close_conn(state, ConnectionHandle(key.0));
+            return;
+        }
         let Some((handle, stream_id)) = state.streams.get(&key).map(|s| (s.handle, s.stream_id))
         else {
             return;
@@ -1645,6 +1650,8 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 force_remove = true;
                 cancel_stream = true;
             }
+            // Taken out before dispatch by the connection's `on_outbound_cmd`.
+            OutboundCmd::CloseConnection { .. } => {}
             OutboundCmd::SendError {
                 status,
                 headers,
@@ -1921,6 +1928,24 @@ impl<H: HttpService> QuicEndpointSource<H> {
         self.process_endpoint_events(state, &mut events);
 
         self.begin_udp_close(state, true);
+    }
+
+    /// Closes the QUIC connection `handle` with `H3_NO_ERROR` and ends its streams.
+    fn on_close_conn(self: &Arc<Self>, state: &mut QuicState<H>, handle: ConnectionHandle) {
+        let now = state.now();
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        state.core.close_connection(
+            handle,
+            now,
+            H3ErrorCode::NoError,
+            Bytes::from_static(b"closed-by-service"),
+            &mut events,
+            &mut transmits,
+        );
+        self.abort_connection_streams(state, handle, StreamAbortReason::LocalCancel);
+        self.flush_transmits(state, &mut transmits);
+        self.process_endpoint_events(state, &mut events);
     }
 
     fn begin_udp_close(&self, state: &mut QuicState<H>, cancel_sends: bool) {

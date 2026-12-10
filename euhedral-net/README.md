@@ -290,6 +290,35 @@ fn start_server(
 }
 ```
 
+### Closing the connection of a stream
+
+`close_connection()` on `ServerResponder`, `DetachedResponder` or `ServerStreamSender` (all
+`Send + Sync`) closes the connection the stream belongs to, where `reset` ends only the stream.
+The service decides when; the server runs no timer for it. HTTP/2 queues `RST_STREAM` for each
+open stream and then `GOAWAY`, HTTP/3 closes the QUIC connection with `H3_NO_ERROR`, and HTTP/1.1
+stops answering. Bytes already queued are written (bounded by `write_limit`), then the transport
+closes and the `max_connections` slot is free. It returns `Err(RefuseReason::QueueFull)` only when
+a caller-supplied bounded command queue is full. Use it for a peer the service has judged dead
+(for example on its own `Clock`), since `idle_limit` is the HTTP/1.1 keep-alive limit only.
+
+Every other stream on the connection ends the same way: its `CancelHandle` fires, its sends are
+refused with `Canceled`, and a client-streaming request still open receives
+`ServerInbound::StreamAborted { reason: StreamAbortReason::LocalCancel }`.
+
+| State when a close is asked | Result |
+|---|---|
+| Open, several streams | All streams end as above; connection closes after the flush. |
+| Open, only this stream | Same, with no other stream to notify. |
+| Open, no stream | No handle exists to ask with. |
+| Close already asked (second ask, or ask from another stream) | Ignored; the first close is under way. |
+| Peer closed or reset the connection first | Ignored; the streams already ended with `PeerClosed`. |
+| Stream already ended (response complete, reset) | Ignored; the connection is left alone. |
+| Server draining (`stop`) | Closes now; the drain no longer waits for these streams. |
+| Server escalated (`stop_now`, drain limit) | Ignored; the connection is already being torn down. |
+| Racing a read timeout | The first to run wins; the other is ignored. |
+
+A handle never reaches another connection: connection ids are not reused.
+
 ## The client (`EuhedralHttpClient<P>`)
 
 `EuhedralHttpClient<P>` is parameterized over `P: RetryPolicy` (defaulting to `NoRetryPolicy`;

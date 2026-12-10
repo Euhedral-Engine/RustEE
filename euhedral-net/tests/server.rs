@@ -5162,3 +5162,192 @@ fn h1_pipelined_unary_requests_execute_out_of_order_and_reply_in_order() {
     io.complete_gracefully();
     lattice.close();
 }
+
+// ---------------------------------------------------------------------------
+// A service closing the connection of one of its streams
+// ---------------------------------------------------------------------------
+
+fn wait_active_tcp(rig: &ServerRig, expected: u64, what: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    while rig.handle.counters().active_tcp_connections() != expected {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        std::thread::yield_now();
+    }
+}
+
+fn read_until_peer_closed(stream: &mut TcpStream) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match read_eintr(stream, &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+fn connect_h2c(rig: &ServerRig) -> H2LoopbackClient<TcpStream> {
+    let tcp = TcpStream::connect(rig.tcp_addr()).expect("connect h2c");
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    H2LoopbackClient::new(tcp)
+}
+
+#[cfg(feature = "http2")]
+fn open_parked_h2(
+    client: &mut H2LoopbackClient<TcpStream>,
+    service: &TestService,
+) -> (u32, ServerStreamSender) {
+    let parked_rx = service.set_parked_gate();
+    let sid = client.send_request(Method::Get, "/parked", true);
+    (sid, recv_patience(&parked_rx, "parked stream opened"))
+}
+
+#[cfg(feature = "http2")]
+fn h2c_cap_two_config() -> HttpServerConfig {
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.max_connections = 2;
+    cfg
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_closing_silent_connections_frees_their_slots_for_a_third_client() {
+    let service = TestService::new();
+    let rig = ServerRig::start(h2c_cap_two_config(), service.clone());
+
+    let mut silent = Vec::new();
+    for _ in 0..2 {
+        let mut client = connect_h2c(&rig);
+        let (_sid, sender) = open_parked_h2(&mut client, &service);
+        silent.push((client, sender));
+    }
+    assert_eq!(rig.handle.counters().active_tcp_connections(), 2);
+
+    for (client, sender) in &mut silent {
+        sender.close_connection().expect("close silent connection");
+        client.drive_until("GOAWAY from the closed connection", |c| c.goaway_seen);
+        read_until_peer_closed(&mut client.stream);
+    }
+    wait_active_tcp(&rig, 0, "both closed connections give their slots back");
+
+    let mut third = connect_h2c(&rig);
+    let sid = third.send_request(Method::Post, "/unary", false);
+    third
+        .h2
+        .send_data(sid, PieceChain::single(Piece::from_static(b"hi")), true)
+        .unwrap();
+    third.drive_until("third client answered", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.ended)
+    });
+    assert_eq!(third.streams[&sid].body, b"unary:hi");
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_close_ends_every_other_stream_on_the_connection() {
+    let service = TestService::new();
+    let rig = ServerRig::start(h2c_cap_two_config(), service.clone());
+
+    let mut client = connect_h2c(&rig);
+    let (sid_a, sender_a) = open_parked_h2(&mut client, &service);
+    let (sid_b, sender_b) = open_parked_h2(&mut client, &service);
+    let (cancel_tx, cancel_rx) = mpsc::channel();
+    sender_b
+        .cancel_handle()
+        .on_cancel(SignalFrame::from_tx(cancel_tx))
+        .expect("register cancel callback");
+
+    sender_a.close_connection().expect("close from stream A");
+
+    recv_patience(&cancel_rx, "stream B cancel callback");
+    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
+    for sid in [sid_a, sid_b] {
+        client.drive_until("both streams reset", |c| {
+            c.streams.get(&sid).is_some_and(|s| s.reset)
+        });
+    }
+    assert!(sender_b.is_canceled());
+    assert_eq!(
+        sender_b
+            .send_pieces(PieceChain::single(Piece::from_static(b"late")))
+            .unwrap_err()
+            .reason,
+        RefuseReason::Canceled
+    );
+    read_until_peer_closed(&mut client.stream);
+    wait_active_tcp(&rig, 0, "closed connection gives its slot back");
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_close_twice_and_after_the_peer_left_are_harmless() {
+    let service = TestService::new();
+    let rig = ServerRig::start(h2c_cap_two_config(), service.clone());
+
+    let mut client = connect_h2c(&rig);
+    let (_sid, sender) = open_parked_h2(&mut client, &service);
+    sender.close_connection().expect("first close");
+    sender.close_connection().expect("second close");
+    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
+    read_until_peer_closed(&mut client.stream);
+    wait_active_tcp(&rig, 0, "closed connection gives its slot back");
+    sender.close_connection().expect("close after the close");
+
+    let mut leaver = connect_h2c(&rig);
+    let (_sid, sender) = open_parked_h2(&mut leaver, &service);
+    drop(leaver);
+    wait_active_tcp(&rig, 0, "peer's own close gives the slot back");
+    sender
+        .close_connection()
+        .expect("close after the peer left");
+
+    let mut next = connect_h2c(&rig);
+    let sid = next.send_request(Method::Post, "/unary", false);
+    next.h2
+        .send_data(sid, PieceChain::single(Piece::from_static(b"ok")), true)
+        .unwrap();
+    next.drive_until("new connection untouched by the stale closes", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.ended)
+    });
+    assert_eq!(next.streams[&sid].body, b"unary:ok");
+
+    rig.stop_now_and_verify();
+}
+
+#[test]
+fn h1_close_ends_the_connection_without_completing_the_response() {
+    let service = TestService::new();
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.max_connections = 1;
+    let rig = ServerRig::start(cfg, service.clone());
+
+    let parked_rx = service.set_parked_gate();
+    let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(&mut tcp, b"GET /parked HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let sender = recv_patience(&parked_rx, "h1 parked stream opened");
+
+    sender.close_connection().expect("close h1 connection");
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match read_eintr(&mut tcp, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+    assert!(
+        !seen.ends_with(b"0\r\n\r\n"),
+        "the response must not be completed by the close: {seen:?}"
+    );
+    wait_active_tcp(&rig, 0, "closed h1 connection gives its slot back");
+
+    rig.stop_now_and_verify();
+}

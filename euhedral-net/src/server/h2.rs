@@ -719,6 +719,8 @@ impl<H: HttpService> TcpConnSource<H> {
                 force_remove = true;
                 cancel_stream = true;
             }
+            // Taken out before dispatch by the connection's `on_outbound_cmd`.
+            OutboundCmd::CloseConnection { .. } => {}
             OutboundCmd::SendError {
                 status,
                 headers,

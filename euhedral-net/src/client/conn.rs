@@ -1242,6 +1242,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                     }
                     OutboundCmd::Respond { .. }
                     | OutboundCmd::OpenStream { .. }
+                    | OutboundCmd::CloseConnection { .. }
                     | OutboundCmd::SendError { .. } => {}
                 }
             } else {
@@ -1286,6 +1287,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                         }
                         OutboundCmd::Respond { .. }
                         | OutboundCmd::OpenStream { .. }
+                        | OutboundCmd::CloseConnection { .. }
                         | OutboundCmd::SendError { .. } => {}
                     }
                 }
