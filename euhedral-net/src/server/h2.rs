@@ -719,6 +719,8 @@ impl<H: HttpService> TcpConnSource<H> {
                 force_remove = true;
                 cancel_stream = true;
             }
+            // Taken out before dispatch by the connection's `on_outbound_cmd`.
+            OutboundCmd::CloseConnection { .. } | OutboundCmd::AbortConnection { .. } => {}
             OutboundCmd::SendError {
                 status,
                 headers,
@@ -829,7 +831,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     }
                 }
             }
-            if h2.is_drained() && !h2.has_pending_write() {
+            if (h2.is_drained() || conn.close_when_flushed) && !h2.has_pending_write() {
                 conn.closing_after_tx = true;
             }
         }

@@ -175,6 +175,8 @@ pub(crate) struct TcpConn {
     pub(crate) in_flight_rx_canceling: bool,
     pub(crate) in_flight_tx: Option<OpId>,
     pub(crate) closing_after_tx: bool,
+    /// A service asked to close; `closing_after_tx` is set once HTTP/2 has written its queue.
+    pub(crate) close_when_flushed: bool,
     pub(crate) peer_eof: bool,
     pub(crate) abort_now: bool,
     pub(crate) h1_pipeline: Option<H1Pipeline>,
@@ -298,6 +300,22 @@ impl TcpConn {
             && self.h1_deferred_barrier.is_none()
             && self.tx_plain.is_empty()
             && self.tx_wire.is_empty()
+    }
+
+    /// Takes every stream off the connection and drops its pending HTTP/1.1 and credit state.
+    fn detach_streams(&mut self) -> Vec<ActiveStream> {
+        let streams = take(&mut self.streams).into_values().collect();
+        self.h1_barrier_gen = None;
+        self.h1_reading_body_gen = None;
+        self.h1_deferred_barrier = None;
+        self.h1_pipeline_stopped = true;
+        if let Some(pipeline) = &mut self.h1_pipeline {
+            pipeline.discard_all();
+        }
+        #[cfg(feature = "http2")]
+        self.h2_id_to_gen.clear();
+        self.clear_pending_tx_credits();
+        streams
     }
 
     pub(crate) fn can_remove(&self) -> bool {
@@ -673,6 +691,7 @@ impl<H: HttpService> TcpConnSource<H> {
             in_flight_rx_canceling: false,
             in_flight_tx: None,
             closing_after_tx: false,
+            close_when_flushed: false,
             peer_eof: false,
             abort_now: false,
             h1_pipeline: None,
@@ -962,28 +981,65 @@ impl<H: HttpService> TcpConnSource<H> {
         let Some(conn) = state.conn.as_mut() else {
             return;
         };
-        let abort_streams: Vec<ActiveStream> = take(&mut conn.streams).into_values().collect();
-        conn.h1_barrier_gen = None;
-        conn.h1_reading_body_gen = None;
-        conn.h1_deferred_barrier = None;
-        conn.h1_pipeline_stopped = true;
-        if let Some(pipeline) = &mut conn.h1_pipeline {
-            pipeline.discard_all();
-        }
-        #[cfg(feature = "http2")]
-        conn.h2_id_to_gen.clear();
-        conn.clear_pending_tx_credits();
+        let streams = conn.detach_streams();
         conn.abort_now = true;
         conn.closing_after_tx = true;
         cancel_all_ops(conn, io.as_deref());
+        self.end_streams(state, streams, reason);
+    }
 
-        for stream in abort_streams {
+    /// Closes the connection of stream `gen_id` once what is queued is written. Ignored when the
+    /// connection is already closing.
+    fn on_close_conn(&self, state: &mut TcpConnState<H>, gen_id: u32) {
+        let Some(conn) = state.conn.as_mut() else {
+            return;
+        };
+        if conn.closing_after_tx || conn.close_when_flushed {
+            return;
+        }
+        #[cfg(feature = "http2")]
+        let own_h2_id = conn.streams.get(&gen_id).and_then(|s| s.h2_stream_id);
+        #[cfg(not(feature = "http2"))]
+        let _ = gen_id;
+        #[cfg(feature = "http2")]
+        if let ConnProto::Http2(h2) = &mut conn.proto {
+            for sid in h2.active_stream_ids() {
+                if Some(sid) != own_h2_id {
+                    let _ = h2.reset_stream(sid, H2ErrorCode::Cancel);
+                }
+            }
+            h2.finalize_graceful_shutdown();
+            conn.close_when_flushed = true;
+        }
+        conn.closing_after_tx = !conn.close_when_flushed;
+        let streams = conn.detach_streams();
+        self.end_streams(state, streams, StreamAbortReason::LocalCancel);
+    }
+
+    /// Closes the connection at once. Ignored when it is already aborting.
+    fn on_abort_conn(&self, state: &mut TcpConnState<H>) {
+        if state.conn.as_ref().is_some_and(|c| !c.abort_now) {
+            self.abort_conn(state, StreamAbortReason::LocalCancel);
+        }
+    }
+
+    fn end_streams(
+        &self,
+        state: &mut TcpConnState<H>,
+        streams: Vec<ActiveStream>,
+        reason: StreamAbortReason,
+    ) {
+        for stream in streams {
             stream.close_tx_budget();
             stream.cancel_handle.cancel();
             if stream.method.is_client_streaming() && !stream.request_ended {
-                self.emit_stream_frame(
+                // The stream's own kill switch is set above, and a frame carrying it would be
+                // dropped unrun: the notice rides a live switch of its own.
+                let mut dispatch = clone_stream_dispatch(&stream);
+                dispatch.kill_switch = Arc::new(AtomicBool::new(false));
+                self.emit_stream_frame_from_dispatch(
                     state,
-                    &stream,
+                    &dispatch,
                     ServerInbound::StreamAborted { reason },
                     true,
                     0,
@@ -1112,6 +1168,18 @@ impl<H: HttpService> TcpConnSource<H> {
             return;
         }
         let gen_id = token.stream_gen_id();
+
+        match cmd {
+            OutboundCmd::CloseConnection { .. } => {
+                self.on_close_conn(state, gen_id);
+                return;
+            }
+            OutboundCmd::AbortConnection { .. } => {
+                self.on_abort_conn(state);
+                return;
+            }
+            _ => {}
+        }
 
         let is_h1 = state
             .conn
@@ -1484,6 +1552,8 @@ fn outbound_cmd_token(cmd: &OutboundCmd) -> StreamToken {
         | OutboundCmd::SendTrailers { token, .. }
         | OutboundCmd::Complete { token }
         | OutboundCmd::Reset { token, .. }
+        | OutboundCmd::CloseConnection { token }
+        | OutboundCmd::AbortConnection { token }
         | OutboundCmd::SendError { token, .. } => *token,
     }
 }

@@ -218,6 +218,20 @@ fn enqueue(outbound: &Producer<OutboundCmd, Multi>, cmd: OutboundCmd) -> Result<
     outbound.offer(cmd)
 }
 
+/// Offers a connection-level `cmd` to the shard; refused only when a caller-supplied bounded queue
+/// is full.
+fn enqueue_conn_cmd(
+    outbound: &Producer<OutboundCmd, Multi>,
+    cmd: OutboundCmd,
+    wake: Option<&Arc<dyn ShardWake>>,
+) -> Result<(), RefuseReason> {
+    enqueue(outbound, cmd).map_err(|_| RefuseReason::QueueFull)?;
+    if let Some(wake) = wake {
+        wake.wake();
+    }
+    Ok(())
+}
+
 /// Caller-originated outbound command sent through a shard's unbounded `MpscQueue`.
 ///
 /// The queue has no count limit; bytes are bounded by the per-stream byte budget.
@@ -252,6 +266,11 @@ pub enum OutboundCmd {
         token: StreamToken,
         error: ProtocolError,
     },
+    /// Flush what is queued, then close the connection the stream belongs to; every stream on it
+    /// ends.
+    CloseConnection { token: StreamToken },
+    /// Drop unsent data and close the connection the stream belongs to at once.
+    AbortConnection { token: StreamToken },
     /// Send a caller-supplied error response.
     SendError {
         token: StreamToken,
@@ -1372,6 +1391,26 @@ impl ServerResponder {
         self.core.open_stream_from(RESPONDER_PENDING, head)
     }
 
+    /// Closes the connection this stream belongs to, as [`ServerStreamSender::close_connection`]
+    /// does; the stream need not have responded.
+    #[inline]
+    pub fn close_connection(&self) -> Result<(), RefuseReason> {
+        let cmd = OutboundCmd::CloseConnection {
+            token: self.core.token,
+        };
+        enqueue_conn_cmd(&self.core.outbound, cmd, self.core.wake.as_ref())
+    }
+
+    /// Aborts the connection this stream belongs to, as [`ServerStreamSender::abort_connection`]
+    /// does.
+    #[inline]
+    pub fn abort_connection(&self) -> Result<(), RefuseReason> {
+        let cmd = OutboundCmd::AbortConnection {
+            token: self.core.token,
+        };
+        enqueue_conn_cmd(&self.core.outbound, cmd, self.core.wake.as_ref())
+    }
+
     /// Sends an explicit error response. On refusal, returns `(headers, body)` untouched.
     #[allow(
         clippy::result_large_err,
@@ -1567,6 +1606,26 @@ impl DetachedResponder {
         head: ResponseHead,
     ) -> Result<ServerStreamSender, Refused<ResponseHead>> {
         self.core.open_stream_from(RESPONDER_DETACHED, head)
+    }
+
+    /// Closes the connection this stream belongs to, as [`ServerStreamSender::close_connection`]
+    /// does; the stream need not have responded.
+    #[inline]
+    pub fn close_connection(&self) -> Result<(), RefuseReason> {
+        let cmd = OutboundCmd::CloseConnection {
+            token: self.core.token,
+        };
+        enqueue_conn_cmd(&self.core.outbound, cmd, self.core.wake.as_ref())
+    }
+
+    /// Aborts the connection this stream belongs to, as [`ServerStreamSender::abort_connection`]
+    /// does.
+    #[inline]
+    pub fn abort_connection(&self) -> Result<(), RefuseReason> {
+        let cmd = OutboundCmd::AbortConnection {
+            token: self.core.token,
+        };
+        enqueue_conn_cmd(&self.core.outbound, cmd, self.core.wake.as_ref())
     }
 
     /// Sends an explicit error response. On refusal, returns `(headers, body)` untouched.
@@ -1781,6 +1840,34 @@ impl ServerStreamSender {
         }
         self.notify_wake();
         Ok(())
+    }
+
+    /// Closes the connection this stream belongs to, ending every stream on it.
+    ///
+    /// What this stream queued before the call is written first, then HTTP/2 sends `GOAWAY`,
+    /// HTTP/3 closes with `H3_NO_ERROR`, and the transport closes, freeing the server's connection
+    /// slot. The wait for the write is bounded only by `HttpServerConfig::write_limit`; use
+    /// [`abort_connection`](Self::abort_connection) for a peer that stopped reading. Every other
+    /// stream on the connection is canceled: its cancel handle fires and a client-streaming
+    /// request still open receives [`ServerInbound::StreamAborted`] with
+    /// [`StreamAbortReason::LocalCancel`]. Works whether or not this stream has responded or
+    /// ended. `Ok` means the close was accepted; it does nothing when the connection is already
+    /// closing or the peer is already gone, so asking twice is harmless. Refuses only with
+    /// [`RefuseReason::QueueFull`] on a full caller-supplied queue. Thread safe.
+    #[inline]
+    pub fn close_connection(&self) -> Result<(), RefuseReason> {
+        let cmd = OutboundCmd::CloseConnection { token: self.token };
+        enqueue_conn_cmd(&self.outbound, cmd, self.wake.as_ref())
+    }
+
+    /// Closes the connection this stream belongs to at once, dropping unsent data and canceling
+    /// every stream on it, so the connection slot is free whether or not the peer reads.
+    ///
+    /// Same acceptance rules as [`close_connection`](Self::close_connection). Thread safe.
+    #[inline]
+    pub fn abort_connection(&self) -> Result<(), RefuseReason> {
+        let cmd = OutboundCmd::AbortConnection { token: self.token };
+        enqueue_conn_cmd(&self.outbound, cmd, self.wake.as_ref())
     }
 
     /// Enqueues trailing headers and closes the outbound response stream.
