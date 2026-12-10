@@ -1404,7 +1404,7 @@ impl<H: HttpService> TcpConnSource<H> {
                 return;
             }
             // Taken out before dispatch by the connection's `on_outbound_cmd`.
-            OutboundCmd::CloseConnection { .. } => {}
+            OutboundCmd::CloseConnection { .. } | OutboundCmd::AbortConnection { .. } => {}
             OutboundCmd::SendError {
                 status,
                 headers,
@@ -1506,7 +1506,7 @@ impl<H: HttpService> TcpConnSource<H> {
                 }
             }
             // Taken out before dispatch by the connection's `on_outbound_cmd`.
-            OutboundCmd::CloseConnection { .. } => {}
+            OutboundCmd::CloseConnection { .. } | OutboundCmd::AbortConnection { .. } => {}
             OutboundCmd::SendError {
                 status,
                 headers,

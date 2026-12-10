@@ -1513,12 +1513,16 @@ impl<H: HttpService> QuicEndpointSource<H> {
             | OutboundCmd::Complete { token }
             | OutboundCmd::Reset { token, .. }
             | OutboundCmd::CloseConnection { token }
+            | OutboundCmd::AbortConnection { token }
             | OutboundCmd::SendError { token, .. } => *token,
         };
         let Some(&key) = state.token_to_stream.get(&token) else {
             return;
         };
-        if matches!(cmd, OutboundCmd::CloseConnection { .. }) {
+        if matches!(
+            cmd,
+            OutboundCmd::CloseConnection { .. } | OutboundCmd::AbortConnection { .. }
+        ) {
             self.on_close_conn(state, ConnectionHandle(key.0));
             return;
         }
@@ -1651,7 +1655,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 cancel_stream = true;
             }
             // Taken out before dispatch by the connection's `on_outbound_cmd`.
-            OutboundCmd::CloseConnection { .. } => {}
+            OutboundCmd::CloseConnection { .. } | OutboundCmd::AbortConnection { .. } => {}
             OutboundCmd::SendError {
                 status,
                 headers,

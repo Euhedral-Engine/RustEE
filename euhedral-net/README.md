@@ -292,30 +292,34 @@ fn start_server(
 
 ### Closing the connection of a stream
 
-`close_connection()` on `ServerResponder`, `DetachedResponder` or `ServerStreamSender` (all
-`Send + Sync`) closes the connection the stream belongs to, where `reset` ends only the stream.
-The service decides when; the server runs no timer for it. HTTP/2 queues `RST_STREAM` for each
-open stream and then `GOAWAY`, HTTP/3 closes the QUIC connection with `H3_NO_ERROR`, and HTTP/1.1
-stops answering. Bytes already queued are written (bounded by `write_limit`), then the transport
-closes and the `max_connections` slot is free. It returns `Err(RefuseReason::QueueFull)` only when
-a caller-supplied bounded command queue is full. Use it for a peer the service has judged dead
-(for example on its own `Clock`), since `idle_limit` is the HTTP/1.1 keep-alive limit only.
+`close_connection()` and `abort_connection()` on `ServerResponder`, `DetachedResponder` and
+`ServerStreamSender` (all `Send + Sync`) end the connection the stream belongs to, where `reset`
+ends only the stream. The service decides when; the server runs no timer for it. Both work after
+the stream has responded or ended, and return `Ok` once the command is accepted: whether it
+changes anything is in the table. `Err(RefuseReason::QueueFull)` only when a caller-supplied
+bounded command queue is full.
 
-Every other stream on the connection ends the same way: its `CancelHandle` fires, its sends are
-refused with `Canceled`, and a client-streaming request still open receives
+`close_connection()` writes what is queued first (the caller's own earlier sends included), then
+HTTP/2 sends `GOAWAY`, HTTP/3 closes with `H3_NO_ERROR`, and HTTP/1.1 stops answering; the
+transport closes and the `max_connections` slot is free. It waits for the peer to take the bytes,
+bounded only by `write_limit`, so a peer that never reads holds the slot when that is `None`.
+`abort_connection()` drops unsent data and closes at once; use it for a peer the service has judged
+dead (for example on its own `Clock`). `idle_limit` is the HTTP/1.1 keep-alive limit only.
+
+Every other stream on the connection is canceled: its `CancelHandle` fires, its sends are refused
+with `Canceled`, and a client-streaming request still open receives
 `ServerInbound::StreamAborted { reason: StreamAbortReason::LocalCancel }`.
 
-| State when a close is asked | Result |
-|---|---|
-| Open, several streams | All streams end as above; connection closes after the flush. |
-| Open, only this stream | Same, with no other stream to notify. |
-| Open, no stream | No handle exists to ask with. |
-| Close already asked (second ask, or ask from another stream) | Ignored; the first close is under way. |
-| Peer closed or reset the connection first | Ignored; the streams already ended with `PeerClosed`. |
-| Stream already ended (response complete, reset) | Ignored; the connection is left alone. |
-| Server draining (`stop`) | Closes now; the drain no longer waits for these streams. |
-| Server escalated (`stop_now`, drain limit) | Ignored; the connection is already being torn down. |
-| Racing a read timeout | The first to run wins; the other is ignored. |
+| State when asked | `close_connection()` | `abort_connection()` |
+|---|---|---|
+| Open, several streams | Others canceled; queued bytes written, then closed. | Everything dropped, closed now. |
+| Open, only this stream | Queued bytes written, then closed. | Closed now. |
+| Stream already responded or ended | Same as open. | Same as open. |
+| Close already asked | Ignored. | Closes now, unless already aborting. |
+| Peer closed or reset first | Ignored; streams ended with `PeerClosed`. | Ignored. |
+| Server draining (`stop`) | Closes; the drain no longer waits for it. | Closes now. |
+| Server escalated (`stop_now`) | Ignored; already torn down. | Ignored. |
+| Racing a read timeout | The first to run wins. | The first to run wins. |
 
 A handle never reaches another connection: connection ids are not reused.
 

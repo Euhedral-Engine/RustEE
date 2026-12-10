@@ -175,6 +175,8 @@ pub(crate) struct TcpConn {
     pub(crate) in_flight_rx_canceling: bool,
     pub(crate) in_flight_tx: Option<OpId>,
     pub(crate) closing_after_tx: bool,
+    /// A service asked to close; `closing_after_tx` is set once HTTP/2 has written its queue.
+    pub(crate) close_when_flushed: bool,
     pub(crate) peer_eof: bool,
     pub(crate) abort_now: bool,
     pub(crate) h1_pipeline: Option<H1Pipeline>,
@@ -689,6 +691,7 @@ impl<H: HttpService> TcpConnSource<H> {
             in_flight_rx_canceling: false,
             in_flight_tx: None,
             closing_after_tx: false,
+            close_when_flushed: false,
             peer_eof: false,
             abort_now: false,
             h1_pipeline: None,
@@ -985,25 +988,39 @@ impl<H: HttpService> TcpConnSource<H> {
         self.end_streams(state, streams, reason);
     }
 
-    /// Closes the connection of stream `gen_id` after flushing what is queued. Ignored once that
-    /// stream is gone from the connection or the connection is already closing.
+    /// Closes the connection of stream `gen_id` once what is queued is written. Ignored when the
+    /// connection is already closing.
     fn on_close_conn(&self, state: &mut TcpConnState<H>, gen_id: u32) {
         let Some(conn) = state.conn.as_mut() else {
             return;
         };
-        if conn.closing_after_tx || !conn.streams.contains_key(&gen_id) {
+        if conn.closing_after_tx || conn.close_when_flushed {
             return;
         }
         #[cfg(feature = "http2")]
+        let own_h2_id = conn.streams.get(&gen_id).and_then(|s| s.h2_stream_id);
+        #[cfg(not(feature = "http2"))]
+        let _ = gen_id;
+        #[cfg(feature = "http2")]
         if let ConnProto::Http2(h2) = &mut conn.proto {
             for sid in h2.active_stream_ids() {
-                let _ = h2.reset_stream(sid, H2ErrorCode::Cancel);
+                if Some(sid) != own_h2_id {
+                    let _ = h2.reset_stream(sid, H2ErrorCode::Cancel);
+                }
             }
             h2.finalize_graceful_shutdown();
+            conn.close_when_flushed = true;
         }
+        conn.closing_after_tx = !conn.close_when_flushed;
         let streams = conn.detach_streams();
-        conn.closing_after_tx = true;
         self.end_streams(state, streams, StreamAbortReason::LocalCancel);
+    }
+
+    /// Closes the connection at once. Ignored when it is already aborting.
+    fn on_abort_conn(&self, state: &mut TcpConnState<H>) {
+        if state.conn.as_ref().is_some_and(|c| !c.abort_now) {
+            self.abort_conn(state, StreamAbortReason::LocalCancel);
+        }
     }
 
     fn end_streams(
@@ -1016,9 +1033,13 @@ impl<H: HttpService> TcpConnSource<H> {
             stream.close_tx_budget();
             stream.cancel_handle.cancel();
             if stream.method.is_client_streaming() && !stream.request_ended {
-                self.emit_stream_frame(
+                // The stream's own kill switch is set above, and a frame carrying it would be
+                // dropped unrun: the notice rides a live switch of its own.
+                let mut dispatch = clone_stream_dispatch(&stream);
+                dispatch.kill_switch = Arc::new(AtomicBool::new(false));
+                self.emit_stream_frame_from_dispatch(
                     state,
-                    &stream,
+                    &dispatch,
                     ServerInbound::StreamAborted { reason },
                     true,
                     0,
@@ -1148,9 +1169,16 @@ impl<H: HttpService> TcpConnSource<H> {
         }
         let gen_id = token.stream_gen_id();
 
-        if matches!(cmd, OutboundCmd::CloseConnection { .. }) {
-            self.on_close_conn(state, gen_id);
-            return;
+        match cmd {
+            OutboundCmd::CloseConnection { .. } => {
+                self.on_close_conn(state, gen_id);
+                return;
+            }
+            OutboundCmd::AbortConnection { .. } => {
+                self.on_abort_conn(state);
+                return;
+            }
+            _ => {}
         }
 
         let is_h1 = state
@@ -1525,6 +1553,7 @@ fn outbound_cmd_token(cmd: &OutboundCmd) -> StreamToken {
         | OutboundCmd::Complete { token }
         | OutboundCmd::Reset { token, .. }
         | OutboundCmd::CloseConnection { token }
+        | OutboundCmd::AbortConnection { token }
         | OutboundCmd::SendError { token, .. } => *token,
     }
 }

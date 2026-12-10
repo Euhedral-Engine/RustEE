@@ -32,7 +32,7 @@ use euhedral_io::{AsyncIo, AsyncIoOptions};
 use euhedral_net::conn_info::ConnInfoHandle;
 use euhedral_net::error::{
     ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, RefuseReason,
-    ServerErrorOrigin,
+    ServerErrorOrigin, StreamAbortReason,
 };
 use euhedral_net::frame::{
     CommunicationMethod, DetachedResponder, HttpService, RouteDecision, ServerInbound,
@@ -339,6 +339,7 @@ struct ServiceGates {
     hung_drain_fired: Mutex<Option<mpsc::Sender<()>>>,
     hung_cancel_fired: Mutex<Option<mpsc::Sender<()>>>,
     hung_kill_switch: Mutex<Option<Arc<AtomicBool>>>,
+    aborted: Mutex<Option<mpsc::Sender<StreamAbortReason>>>,
     subgraph_delivered: Arc<AtomicUsize>,
     subgraph_sink: Mutex<Option<Arc<QueueIngestSink>>>,
 }
@@ -355,6 +356,7 @@ impl Default for ServiceGates {
             hung_drain_fired: Mutex::new(None),
             hung_cancel_fired: Mutex::new(None),
             hung_kill_switch: Mutex::new(None),
+            aborted: Mutex::new(None),
             subgraph_delivered: Arc::new(AtomicUsize::new(0)),
             subgraph_sink: Mutex::new(None),
         }
@@ -473,6 +475,12 @@ impl TestService {
     fn set_server_stream_gate(&self) -> mpsc::Receiver<ServerStreamSender> {
         let (tx, rx) = mpsc::channel();
         *self.inner.gates.server_stream_sender.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    fn set_aborted_gate(&self) -> mpsc::Receiver<StreamAbortReason> {
+        let (tx, rx) = mpsc::channel();
+        *self.inner.gates.aborted.lock().unwrap() = Some(tx);
         rx
     }
 
@@ -998,7 +1006,10 @@ impl HttpService for TestService {
                 }
                 Ok(())
             }
-            (_, ServerInbound::StreamAborted { .. }) => {
+            (_, ServerInbound::StreamAborted { reason }) => {
+                if let Some(tx) = self.inner.gates.aborted.lock().unwrap().take() {
+                    let _ = tx.send(*reason);
+                }
                 self.inner.client_streams.lock().unwrap().remove(&token);
                 self.inner.bidi_senders.lock().unwrap().remove(&token);
                 self.inner.bidi_unary.lock().unwrap().remove(&token);
@@ -1968,6 +1979,7 @@ struct H3LoopbackClient {
     core: H3EndpointCore,
     handle: quinn_proto::ConnectionHandle,
     connected: bool,
+    conn_lost: bool,
     goaway_seen: bool,
     streams: HashMap<u64, H3StreamState>,
 }
@@ -2013,6 +2025,7 @@ impl H3LoopbackClient {
             core,
             handle,
             connected: false,
+            conn_lost: false,
             goaway_seen: false,
             streams: HashMap::new(),
         };
@@ -2052,6 +2065,10 @@ impl H3LoopbackClient {
             match ev {
                 H3EndpointEvent::Connected { .. } => {
                     self.connected = true;
+                }
+                H3EndpointEvent::ConnectionLost { .. }
+                | H3EndpointEvent::ConnectionDrained { .. } => {
+                    self.conn_lost = true;
                 }
                 H3EndpointEvent::H3 { event, .. } => match event {
                     H3Event::ResponseHeaders { stream_id, head } => {
@@ -2106,7 +2123,6 @@ impl H3LoopbackClient {
                     }
                     _ => {}
                 },
-                _ => {}
             }
         }
     }
@@ -4350,6 +4366,7 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
             sock,
             core,
             handle: c_handle,
+            conn_lost: false,
             connected: false,
             goaway_seen: false,
             streams: HashMap::new(),
@@ -5266,11 +5283,10 @@ fn h2c_close_ends_every_other_stream_on_the_connection() {
 
     recv_patience(&cancel_rx, "stream B cancel callback");
     client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
-    for sid in [sid_a, sid_b] {
-        client.drive_until("both streams reset", |c| {
-            c.streams.get(&sid).is_some_and(|s| s.reset)
-        });
-    }
+    let _ = sid_a;
+    client.drive_until("the other stream reset", |c| {
+        c.streams.get(&sid_b).is_some_and(|s| s.reset)
+    });
     assert!(sender_b.is_canceled());
     assert_eq!(
         sender_b
@@ -5344,10 +5360,167 @@ fn h1_close_ends_the_connection_without_completing_the_response() {
         }
     }
     assert!(
-        !seen.ends_with(b"0\r\n\r\n"),
-        "the response must not be completed by the close: {seen:?}"
+        seen.starts_with(b"HTTP/1.1 200") && !seen.ends_with(b"0\r\n\r\n"),
+        "the opened head arrives and the response is not completed by the close: {seen:?}"
     );
     wait_active_tcp(&rig, 0, "closed h1 connection gives its slot back");
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_bytes_sent_before_a_close_reach_the_peer() {
+    let service = TestService::new();
+    let rig = ServerRig::start(h2c_cap_two_config(), service.clone());
+
+    let mut client = connect_h2c(&rig);
+    let (sid, sender) = open_parked_h2(&mut client, &service);
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"last-words")))
+        .expect("send before close");
+    sender.close_connection().expect("close after send");
+
+    client.drive_until("body sent before the close", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.body == b"last-words")
+    });
+    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
+    read_until_peer_closed(&mut client.stream);
+    wait_active_tcp(&rig, 0, "closed connection gives its slot back");
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_close_after_the_response_still_closes_the_connection() {
+    let service = TestService::new();
+    let rig = ServerRig::start(h2c_cap_two_config(), service.clone());
+
+    let detached_rx = service.set_detached_gate();
+    let mut client = connect_h2c(&rig);
+    let sid = client.send_request(Method::Get, "/gated-detached", true);
+    let mut detached = recv_patience(&detached_rx, "detached responder");
+    detached
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"done")),
+        )
+        .expect("respond");
+    client.drive_until("response", |c| c.streams.get(&sid).is_some_and(|s| s.ended));
+    assert_eq!(client.streams[&sid].body, b"done");
+
+    detached.close_connection().expect("close after response");
+    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
+    read_until_peer_closed(&mut client.stream);
+    wait_active_tcp(&rig, 0, "closed connection gives its slot back");
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_close_cancels_a_client_streaming_sibling_with_local_cancel() {
+    let service = TestService::new();
+    let rig = ServerRig::start(h2c_cap_two_config(), service.clone());
+
+    let mut client = connect_h2c(&rig);
+    let (_sid, sender) = open_parked_h2(&mut client, &service);
+    let bidi = client.send_request(Method::Post, "/bidi", false);
+    client
+        .h2
+        .send_data(bidi, PieceChain::single(Piece::from_static(b"one")), false)
+        .unwrap();
+    client.drive_until("bidi sibling is live on the server", |c| {
+        c.streams.get(&bidi).is_some_and(|s| s.body == b"echo:one")
+    });
+    let aborted_rx = service.set_aborted_gate();
+
+    sender.close_connection().expect("close");
+    let reason = recv_patience(&aborted_rx, "StreamAborted on the bidi sibling");
+    assert_eq!(reason, StreamAbortReason::LocalCancel);
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_abort_frees_the_slot_of_a_peer_that_never_reads() {
+    let service = TestService::new();
+    let mut cfg = h2c_cap_two_config();
+    cfg.max_connections = 1;
+    cfg.write_limit = None;
+    let rig = ServerRig::start(cfg, service.clone());
+
+    let tcp = TcpStream::connect(rig.tcp_addr()).expect("connect h2c");
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut client = H2LoopbackClient::new(tcp);
+    let (_sid, sender) = open_parked_h2(&mut client, &service);
+    // More than the peer's initial window, and the peer reads nothing: the graceful close
+    // cannot finish writing.
+    sender
+        .send_pieces(PieceChain::single(Piece::from_bytes(Bytes::from(vec![
+            7u8;
+            200_000
+        ]))))
+        .expect("send beyond the peer window");
+    sender.close_connection().expect("graceful close");
+    sender.abort_connection().expect("abort");
+    wait_active_tcp(&rig, 0, "abort frees the slot of a peer that never reads");
+
+    let mut third = connect_h2c(&rig);
+    let sid = third.send_request(Method::Post, "/unary", false);
+    third
+        .h2
+        .send_data(sid, PieceChain::single(Piece::from_static(b"hi")), true)
+        .unwrap();
+    third.drive_until("third client answered", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.ended)
+    });
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http3")]
+fn h3_rig_with_parked_stream(seed: u8) -> (ServerRig, H3LoopbackClient, u64, ServerStreamSender) {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([seed; 32], [seed + 1; 32], b"EuhedralTestCA-Close");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let parked_rx = service.set_parked_gate();
+    let rig = ServerRig::start(udp_config(loopback_ephemeral(), quic_tls), service);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+    let sid = client.send_request(Method::Get, "/parked", true);
+    let sender = recv_patience(&parked_rx, "h3 parked stream opened");
+    (rig, client, sid, sender)
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_close_ends_the_connection_and_keeps_bytes_sent_before_it() {
+    let (rig, mut client, sid, sender) = h3_rig_with_parked_stream(0x81);
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"last-words")))
+        .expect("send before close");
+    sender.close_connection().expect("close");
+
+    client.drive_until("bytes sent before the close", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.body == b"last-words")
+    });
+    client.drive_until("h3 connection closed", |c| c.conn_lost);
+    assert!(sender.is_canceled());
+    drop(client);
+
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_abort_ends_the_connection() {
+    let (rig, mut client, _sid, sender) = h3_rig_with_parked_stream(0x91);
+    sender.abort_connection().expect("abort");
+    client.drive_until("h3 connection closed", |c| c.conn_lost);
+    drop(client);
 
     rig.stop_now_and_verify();
 }
