@@ -5524,3 +5524,31 @@ fn h3_abort_ends_the_connection() {
 
     rig.stop_now_and_verify();
 }
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_close_after_the_response_still_closes_the_connection() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0xa1; 32], [0xa2; 32], b"EuhedralTestCA-Close");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let detached_rx = service.set_detached_gate();
+    let rig = ServerRig::start(udp_config(loopback_ephemeral(), quic_tls), service);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+    let sid = client.send_request(Method::Get, "/gated-detached", true);
+    let mut detached = recv_patience(&detached_rx, "h3 detached responder");
+    detached
+        .respond(
+            ResponseHead::new(200),
+            PieceChain::single(Piece::from_static(b"done")),
+        )
+        .expect("respond");
+    client.drive_until("response", |c| c.streams.get(&sid).is_some_and(|s| s.ended));
+    assert_eq!(client.streams[&sid].body, b"done");
+
+    detached.close_connection().expect("close after response");
+    client.drive_until("h3 connection closed", |c| c.conn_lost);
+    drop(client);
+
+    rig.stop_now_and_verify();
+}

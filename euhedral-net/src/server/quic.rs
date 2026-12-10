@@ -339,6 +339,11 @@ struct PendingUdpSend {
     transmit: H3Transmit,
 }
 
+struct LiveConn {
+    first_gen: u32,
+    closed: bool,
+}
+
 struct QuicState<H: HttpService> {
     config: Arc<HttpServerConfig>,
     service: Option<H>,
@@ -362,6 +367,9 @@ struct QuicState<H: HttpService> {
     drain_limit: Option<u64>,
     streams: BTreeMap<(usize, u64), H3ActiveStream>,
     token_to_stream: HashMap<StreamToken, (usize, u64)>,
+    /// Live connections by handle: the first stream generation of the connection and whether a
+    /// service already closed it. Handles are reused, so a token older than the generation is stale.
+    live_conns: HashMap<usize, LiveConn>,
     has_pending_tx_credits: bool,
     next_stream_gen: u32,
     frame_manager: FrameManager<(), HttpFrame<H>>,
@@ -542,6 +550,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     drain_limit: None,
                     streams: BTreeMap::new(),
                     token_to_stream: HashMap::new(),
+                    live_conns: HashMap::new(),
                     has_pending_tx_credits: false,
                     next_stream_gen: 1,
                     frame_manager: FrameManager::with_capacity(64)
@@ -929,7 +938,14 @@ impl<H: HttpService> QuicEndpointSource<H> {
     ) {
         for ev in events.drain(..) {
             match ev {
-                H3EndpointEvent::Connected { .. } => {
+                H3EndpointEvent::Connected { handle } => {
+                    state.live_conns.insert(
+                        handle.0,
+                        LiveConn {
+                            first_gen: state.next_stream_gen,
+                            closed: false,
+                        },
+                    );
                     state.counters.inc_accepted();
                     state.counters.inc_quic_connection();
                 }
@@ -937,6 +953,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
                 }
                 H3EndpointEvent::ConnectionDrained { handle } => {
+                    state.live_conns.remove(&handle.0);
                     self.abort_connection_streams(state, handle, StreamAbortReason::PeerClosed);
                     state.counters.dec_quic_connection();
                 }
@@ -1516,16 +1533,30 @@ impl<H: HttpService> QuicEndpointSource<H> {
             | OutboundCmd::AbortConnection { token }
             | OutboundCmd::SendError { token, .. } => *token,
         };
-        let Some(&key) = state.token_to_stream.get(&token) else {
-            return;
-        };
         if matches!(
             cmd,
             OutboundCmd::CloseConnection { .. } | OutboundCmd::AbortConnection { .. }
         ) {
-            self.on_close_conn(state, ConnectionHandle(key.0));
+            // Keyed on the connection, so it works after the stream has ended.
+            let handle = ConnectionHandle(token.conn_slot() as usize);
+            let Some(conn) = state.live_conns.get_mut(&handle.0) else {
+                return;
+            };
+            // A token minted before this connection was accepted belongs to an earlier one.
+            if token.stream_gen_id().wrapping_sub(conn.first_gen) > u32::MAX / 2 {
+                return;
+            }
+            let abort = matches!(cmd, OutboundCmd::AbortConnection { .. });
+            if conn.closed && !abort {
+                return;
+            }
+            conn.closed = true;
+            self.on_close_conn(state, handle);
             return;
         }
+        let Some(&key) = state.token_to_stream.get(&token) else {
+            return;
+        };
         let Some((handle, stream_id)) = state.streams.get(&key).map(|s| (s.handle, s.stream_id))
         else {
             return;
