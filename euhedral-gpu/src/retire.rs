@@ -25,46 +25,6 @@ use std::time::Instant;
 
 use crate::{GpuError, POISONED_STATUS, RetireTicket, Stream};
 
-/// A frame that runs a closure once and owns whatever the closure moved in, such as a submitter (and a graph) it
-/// carries from one frame to the next.
-///
-/// [`RunnableFrame`](euhedral_core::frames::RunnableFrame) runs a shared `Fn`, which cannot give away what it holds;
-/// this runs an `FnOnce` through `&mut self`, so the closure may own a submitter and hand it on, with no lock or
-/// atomic to take it out of. A frame dropped without running drops the closure, and what it owns, where it is
-/// dropped.
-pub struct OnceFrame {
-    run: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl OnceFrame {
-    /// An ordered frame of lane `id_hash` that runs `run` once.
-    pub fn new(id_hash: u64, run: impl FnOnce() + Send + 'static) -> TypedFrame<Self> {
-        TypedFrame::new(
-            FrameHeader::new(id_hash),
-            Self {
-                run: Some(Box::new(run)),
-            },
-        )
-    }
-}
-
-impl std::fmt::Debug for OnceFrame {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OnceFrame")
-            .field("pending", &self.run.is_some())
-            .finish()
-    }
-}
-
-impl Frame for OnceFrame {
-    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
-        if let Some(run) = self.run.take() {
-            run();
-        }
-        Ok(())
-    }
-}
-
 /// A stream (and the state that travelled with it) handed back with the error that stopped [`retire_into`] or
 /// [`retire_into_with`] from arming the retirement.
 #[derive(Debug)]

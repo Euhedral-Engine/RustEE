@@ -25,7 +25,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 | [`error`](src/error.rs) | `GpuError`, the one error type. |
 | [`poison`](src/poison.rs) | `Poison`: a device's first fault, set once. |
 | [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. |
-| [`retire`](src/retire.rs) | `retire_into`: a retirement whose continuation waits in a work pool and runs on a worker once the device's callback marks it. |
+| [`retire`](src/retire.rs) | `retire_into`: a retirement whose continuation waits in a work pool and runs on a worker once the device's callback marks it. `OnceFrame` (the core frame, re-exported) runs an `FnOnce(bool)` that owns what it carries: `true` when it ran, `false` when it was killed or dropped unrun. |
 | [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `cache_key`: compiled modules keyed by a content hash. |
 | [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, a stepped device with no wall clock, and its streams, modules and graphs. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. |

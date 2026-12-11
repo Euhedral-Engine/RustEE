@@ -59,6 +59,7 @@ pub use api::{
 };
 pub use args::{ArgMismatch, Args, Dim3, KernelArg, Launch, MAX_ALIGN, MAX_ARGS};
 pub use error::GpuError;
+pub use euhedral_core::frames::OnceFrame;
 pub use graph_cache::{
     DEFAULT_FAILED_AGE_OUT_USES, DEFAULT_GRAPHS, GraphBody, GraphCache, GraphStats,
     MAX_FAILED_RECORDINGS, Ran, SharedGraphCache,
@@ -68,8 +69,7 @@ pub use lanes::{SharedLanes, open_shared_lanes};
 pub use module_cache::{CacheKey, KeyMaterial, ModuleCache, cache_key};
 pub use poison::Poison;
 pub use retire::{
-    Continuation, OnceFrame, Parcel, RetireError, RetirePool, retire_into, retire_into_with,
-    retire_pool_spec,
+    Continuation, Parcel, RetireError, RetirePool, retire_into, retire_into_with, retire_pool_spec,
 };
 pub use shape::{CopyKind, Fingerprint, ShapeHasher};
 pub use spans::Span;

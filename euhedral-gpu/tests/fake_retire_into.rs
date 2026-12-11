@@ -9,11 +9,13 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use euhedral_core::generics::LatticeSource;
+use euhedral_core::frames::{FrameBox, FrameHeader};
+use euhedral_core::generics::{AbstractExecutor as _, FrameSink, LatticeSource};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink as _, QueueIngestSink};
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Continuation, Gpu, GpuError, LaneEnqueue, Launch, Module,
+    Args, CompileOptions, Continuation, Gpu, GpuError, LaneEnqueue, Launch, Module, OnceFrame,
     POISONED_STATUS, RetireError, RetirePool, RetireTicket, Stream, StreamOptions,
     open_shared_lanes, retire_into, retire_into_with, retire_pool_spec,
 };
@@ -709,5 +711,59 @@ fn a_stranded_continuation_is_leaked_when_the_dead_letter_queue_completed_first(
         drops.load(Ordering::Relaxed),
         0,
         "the state was leaked, not dropped"
+    );
+}
+
+fn once_calls() -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    (Arc::default(), Arc::default())
+}
+
+fn once_record(
+    ran: &Arc<AtomicUsize>,
+    not_ran: &Arc<AtomicUsize>,
+) -> impl FnOnce(bool) + Send + 'static {
+    let (ran, not_ran) = (ran.clone(), not_ran.clone());
+    move |did_run| {
+        let count = if did_run { &ran } else { &not_ran };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct Refuser;
+
+impl FrameSink for Refuser {
+    fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        Err(frame)
+    }
+}
+
+#[test]
+fn a_once_frame_refused_by_a_boundary_is_called_with_false_when_the_caller_drops_it() {
+    let (ran, not_ran) = once_calls();
+    let refused = Refuser
+        .offer(OnceFrame::new(1, once_record(&ran, &not_ran)).into_box())
+        .expect_err("the boundary refuses");
+    assert_eq!(
+        (ran.load(Ordering::Relaxed), not_ran.load(Ordering::Relaxed)),
+        (0, 0)
+    );
+    drop(refused);
+    assert_eq!(
+        (ran.load(Ordering::Relaxed), not_ran.load(Ordering::Relaxed)),
+        (0, 1)
+    );
+}
+
+#[test]
+fn a_killed_once_frame_is_called_with_false_once_when_an_executor_finishes_it() {
+    let (ran, not_ran) = once_calls();
+    let switch = Arc::new(AtomicBool::new(false));
+    let header = FrameHeader::with_kill_switch(1, Some(switch));
+    let mut frame = OnceFrame::with_header(header, once_record(&ran, &not_ran));
+    frame.kill();
+    DefaultExecutor::new().run(frame.into_box());
+    assert_eq!(
+        (ran.load(Ordering::Relaxed), not_ran.load(Ordering::Relaxed)),
+        (0, 1)
     );
 }
