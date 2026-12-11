@@ -1822,11 +1822,11 @@ fn tracked_work_pool_admit_retire_live_complete_gracefully_and_offer() {
     // Existing live units can still offer frames before retiring.
     tracked.offer(1, kit.frame(3, None)).unwrap();
 
-    tracked.retire();
+    assert!(tracked.retire());
     assert_eq!(tracked.live(), 1);
     assert!(!tracked.is_complete());
 
-    tracked.retire();
+    assert!(tracked.retire());
     assert_eq!(tracked.live(), 0);
     assert!(tracked.is_complete());
     assert!(tracked.sources().iter().all(|s| s.is_complete()));
@@ -2052,31 +2052,50 @@ fn tracked_work_pool_frame_sink_refuses_wrong_type_and_bad_timeline_untouched_an
 }
 
 #[test]
-fn tracked_work_pool_unmatched_retire_panics_without_corrupting_state() {
+fn tracked_work_pool_unmatched_retire_is_refused_without_changing_state() {
     let kit = Kit::new();
     let clock = Clock::stepped(StepClock::new());
     let tracked = TrackedWorkPool::new(WorkPool::unattached(kit.spec(1, 0, clock)).unwrap());
 
-    // Open pool with live == 0: unmatched retire panics without mutating live or REFUSING.
-    let res = catch_unwind(AssertUnwindSafe(|| tracked.retire()));
-    assert!(res.is_err(), "unmatched retire must panic");
+    // Open pool with live == 0: the refusal moves no count and completes nothing.
+    assert!(!tracked.retire(), "unmatched retire must be refused");
     assert_eq!(tracked.live(), 0);
     assert!(!tracked.is_complete());
     assert!(tracked.admit(), "pool must still accept admits");
     assert_eq!(tracked.live(), 1);
-    tracked.retire();
+    assert!(tracked.retire());
+    assert_eq!(tracked.live(), 0);
+    assert!(!tracked.retire(), "a second retire has no admit left");
     assert_eq!(tracked.live(), 0);
 
-    // Gracefully completed pool with REFUSING set and live == 0: unmatched retire must not flip
-    // REFUSING or wrap live().
+    // Gracefully completed pool with REFUSING set and live == 0: an unmatched retire must not
+    // flip REFUSING or wrap live().
     tracked.complete_gracefully();
     assert!(tracked.is_complete());
     assert!(!tracked.admit());
-    let res = catch_unwind(AssertUnwindSafe(|| tracked.retire()));
-    assert!(res.is_err(), "unmatched retire after complete must panic");
+    assert!(
+        !tracked.retire(),
+        "unmatched retire after complete must be refused"
+    );
     assert_eq!(tracked.live(), 0);
     assert!(tracked.is_complete());
     assert!(!tracked.admit(), "REFUSING bit must remain set");
+}
+
+#[test]
+fn tracked_work_pool_unmatched_retire_before_graceful_completion_still_completes_on_last_retire() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let tracked = TrackedWorkPool::new(WorkPool::unattached(kit.spec(1, 0, clock)).unwrap());
+
+    assert!(!tracked.retire());
+    assert!(tracked.admit());
+    tracked.complete_gracefully();
+    assert!(!tracked.is_complete());
+    assert!(tracked.retire());
+    assert!(tracked.is_complete());
+    assert!(!tracked.retire());
+    assert_eq!(tracked.live(), 0);
 }
 
 struct DropCount(Arc<AtomicU64>);
