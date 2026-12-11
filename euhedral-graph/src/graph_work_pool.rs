@@ -87,7 +87,8 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     /// [`complete_gracefully`](Self::complete_gracefully).
     ///
     /// Returns `false` and changes nothing (no count moves, no completion fires) when no admitted
-    /// unit is live, that is, without a matching [`admit`](Self::admit). Thread safe.
+    /// unit is live. While other units are live it cannot tell an unmatched call from a matched
+    /// one: it retires one of them. Thread safe.
     #[must_use]
     pub fn retire(&self) -> bool {
         let mut current = self.live.load(Ordering::Acquire);
