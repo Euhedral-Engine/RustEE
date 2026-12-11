@@ -2386,6 +2386,14 @@ fn server_stream_send_pieces_refuses_a_chain_larger_than_the_cap_as_too_large() 
     assert_eq!(full.reason, RefuseReason::QueueFull);
     assert_eq!(full.payload.len_bytes(), 1);
     assert_eq!(sender.unsent_bytes(), 10);
+
+    // A closed budget says Closed, not TooLarge, even for a chain larger than the cap.
+    budget.close();
+    let closed = sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"12345678901")))
+        .expect_err("a closed budget refuses");
+    assert_eq!(closed.reason, RefuseReason::Closed);
+    assert_eq!(closed.payload.len_bytes(), 11);
 }
 
 #[test]
@@ -2414,4 +2422,12 @@ fn client_send_pieces_refuses_a_chain_larger_than_the_limit_as_too_large() {
         .send_pieces(PieceChain::single(Piece::from_static(b"12345678")))
         .expect("a chain equal to the limit fits an empty budget");
     assert_eq!(budget.pending(), 8);
+
+    // A closed budget says Closed, not TooLarge, even for a chain larger than the limit.
+    budget.close();
+    let closed = handle
+        .send_pieces(PieceChain::single(Piece::from_static(b"123456789")))
+        .expect_err("a closed budget refuses");
+    assert_eq!(closed.reason, RefuseReason::Closed);
+    assert_eq!(closed.into_payload().len_bytes(), 9);
 }
