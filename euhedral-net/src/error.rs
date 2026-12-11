@@ -273,8 +273,10 @@ impl Error for StreamClientError {}
 /// Why a non-blocking stream or call boundary refused input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefuseReason {
-    /// The stream's outbound byte budget has no room for the data.
+    /// The stream's outbound byte budget has no room for the data right now; retry later.
     QueueFull,
+    /// The data is larger than the stream's whole outbound byte budget, so it can never fit.
+    TooLarge,
     /// The stream or connection is already closed, completed, or reset.
     Closed,
     /// The stream or call has been canceled.
@@ -287,6 +289,7 @@ impl fmt::Display for RefuseReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::QueueFull => f.write_str("outbound byte budget is full"),
+            Self::TooLarge => f.write_str("data is larger than the outbound byte budget"),
             Self::Closed => f.write_str("stream is already closed"),
             Self::Canceled => f.write_str("stream is canceled"),
             Self::InvalidState => f.write_str("operation is invalid for current stream state"),

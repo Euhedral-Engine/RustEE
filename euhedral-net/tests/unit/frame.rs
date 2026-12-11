@@ -2340,3 +2340,78 @@ fn stream_source_handle_request_drains_both_ordered_and_unordered_frames() {
     assert_eq!(f2.header().id_hash(), 402);
     assert!(!f2.header().is_ordered());
 }
+
+#[test]
+fn server_stream_send_pieces_refuses_a_chain_larger_than_the_cap_as_too_large() {
+    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
+    let budget = Arc::new(StreamTxBudget::new(10, None));
+    let mut responder = make_responder(
+        StreamToken::new(2, 1),
+        CommunicationMethod::ServerStream,
+        &outbound,
+        &control,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget)));
+    let sender = responder
+        .open_stream(ResponseHead::new(200))
+        .expect("open_stream");
+    assert!(matches!(
+        out_rx.poll(),
+        Some(OutboundCmd::OpenStream { .. })
+    ));
+
+    // 11 bytes can never fit a 10-byte cap: refused as TooLarge before any reservation.
+    let refused = sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"12345678901")))
+        .expect_err("a chain larger than the cap never fits");
+    assert_eq!(refused.reason, RefuseReason::TooLarge);
+    assert_eq!(refused.payload.len_bytes(), 11);
+    assert_eq!(sender.unsent_bytes(), 0);
+    assert!(out_rx.poll().is_none(), "nothing was enqueued");
+
+    // Equal to the cap on an empty budget is accepted.
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"1234567890")))
+        .expect("a chain equal to the cap fits an empty budget");
+    assert_eq!(sender.unsent_bytes(), 10);
+
+    // Fits the cap but not the free budget right now: still QueueFull, payload returned.
+    let full = sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"x")))
+        .expect_err("the budget is full for now");
+    assert_eq!(full.reason, RefuseReason::QueueFull);
+    assert_eq!(full.payload.len_bytes(), 1);
+    assert_eq!(sender.unsent_bytes(), 10);
+}
+
+#[test]
+fn client_send_pieces_refuses_a_chain_larger_than_the_limit_as_too_large() {
+    let outbound = MpscQueue::<OutboundCmd>::with_pool(8, 2);
+    let mut out_rx = outbound.consumer();
+    let budget = Arc::new(PendingByteBudget::new(8, None));
+    let cancel = CancelHandle::new(Arc::new(AtomicBool::new(false)));
+    let handle = ClientStreamHandle::with_byte_budget(
+        StreamToken::new(4, 1),
+        outbound.producer(),
+        cancel,
+        None,
+        Arc::clone(&budget),
+    );
+
+    let refused = handle
+        .send_pieces(PieceChain::single(Piece::from_static(b"123456789")))
+        .expect_err("a chain larger than the limit never fits");
+    assert_eq!(refused.reason, RefuseReason::TooLarge);
+    assert_eq!(refused.into_payload().len_bytes(), 9);
+    assert_eq!(budget.pending(), 0);
+    assert!(out_rx.poll().is_none(), "nothing was enqueued");
+
+    handle
+        .send_pieces(PieceChain::single(Piece::from_static(b"12345678")))
+        .expect("a chain equal to the limit fits an empty budget");
+    assert_eq!(budget.pending(), 8);
+}
