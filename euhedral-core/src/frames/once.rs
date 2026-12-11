@@ -1,12 +1,13 @@
 use super::{Frame, FrameError, FrameHeader, TypedFrame};
 
-/// A frame that calls a continuation exactly once and says whether the frame ran.
+/// A frame that calls a continuation at most once and says whether the frame ran.
 ///
-/// The continuation gets `true` when the frame executes. It gets `false`, once, when a killed frame is
-/// finalized on a worker without having run. It is never called when a boundary refuses the frame, when
-/// the frame is dropped, or when it is leaked: a refused frame goes back to its caller untouched, and
-/// dropping a frame only drops the continuation and what it captured. The continuation owns what it
-/// captured, so it may carry a value from one frame to the next, and it runs where the frame ends.
+/// The continuation gets `true` when the frame executes, and `false`, once, when an executor skips the
+/// frame because it was killed. Every other way the frame ends without running (a discard on an error
+/// path, a boundary's refusal, a drop, a leak) calls nothing: a refused frame goes back to its caller
+/// untouched, and dropping a frame only drops the continuation and what it captured. The continuation
+/// owns what it captured, so it may carry a value from one frame to the next, and it runs where the
+/// frame ends.
 ///
 /// The continuation is stored in the frame: no allocation beyond the frame's own. Thread safe: the
 /// frame is held by one thread at a time.
