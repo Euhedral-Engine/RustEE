@@ -82,20 +82,19 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
         false
     }
 
-    /// Retires one admitted unit (or rolls back an `admit` whose work never started). Completes
-    /// the underlying pool when the last admitted unit retires after
+    /// Retires one admitted unit (or rolls back an `admit` whose work never started) and returns
+    /// `true`. Completes the underlying pool when the last admitted unit retires after
     /// [`complete_gracefully`](Self::complete_gracefully).
     ///
-    /// Panics without mutating the count if called with no matching [`admit`](Self::admit). Thread
-    /// safe.
-    pub fn retire(&self) {
+    /// Returns `false` and changes nothing (no count moves, no completion fires) when no admitted
+    /// unit is live, that is, without a matching [`admit`](Self::admit). Thread safe.
+    #[must_use]
+    pub fn retire(&self) -> bool {
         let mut current = self.live.load(Ordering::Acquire);
         loop {
-            let count = current & !REFUSING;
-            assert!(
-                count > 0,
-                "TrackedWorkPool::retire called without a matching admit"
-            );
+            if current & !REFUSING == 0 {
+                return false;
+            }
             match self.live.compare_exchange_weak(
                 current,
                 current - 1,
@@ -106,7 +105,7 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
                     if current == REFUSING | 1 {
                         self.pool.complete();
                     }
-                    return;
+                    return true;
                 }
                 Err(now) => current = now,
             }
