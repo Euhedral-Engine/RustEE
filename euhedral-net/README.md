@@ -203,8 +203,9 @@ downstream frame. `ServerResponder`, `DetachedResponder`, and `ServerStreamSende
   distinct from `CancelHandle`, allowing half-closed HTTP/1.1 streaming responses to finish unless
   the service chooses to stop.
 - Per-stream TX backpressure (`frame::StreamTxBudget`, `Send + Sync`): `ServerStreamSender::send_pieces`
-  returns `Err(Refused { reason: RefuseReason::QueueFull, .. })` with the caller's `PieceChain`
-  untouched when unsent bytes would exceed `max_stream_tx_bytes`. Inspect `unsent_bytes()` /
+  returns `Err(Refused { reason, .. })` with the caller's `PieceChain` untouched:
+  `RefuseReason::TooLarge` when the chain is larger than `max_stream_tx_bytes` (it can never fit),
+  and `RefuseReason::QueueFull` when unsent bytes would exceed the cap right now. Inspect `unsent_bytes()` /
   `max_tx_bytes()` and register a re-armable wakeup frame with `on_writable(min_free_bytes, frame)`.
   Bytes are the only outbound bound: the command queue behind the senders has no count limit, so a
   burst of small sends is refused only when the byte budget is full.
