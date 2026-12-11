@@ -738,7 +738,7 @@ impl FrameSink for Refuser {
 }
 
 #[test]
-fn a_once_frame_refused_by_a_boundary_is_called_with_false_when_the_caller_drops_it() {
+fn a_once_frame_refused_by_a_boundary_calls_nothing_even_when_the_caller_drops_it() {
     let (ran, not_ran) = once_calls();
     let refused = Refuser
         .offer(OnceFrame::new(1, once_record(&ran, &not_ran)).into_box())
@@ -750,7 +750,7 @@ fn a_once_frame_refused_by_a_boundary_is_called_with_false_when_the_caller_drops
     drop(refused);
     assert_eq!(
         (ran.load(Ordering::Relaxed), not_ran.load(Ordering::Relaxed)),
-        (0, 1)
+        (0, 0)
     );
 }
 

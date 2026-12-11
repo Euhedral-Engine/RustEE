@@ -15,7 +15,7 @@ their **lifecycle events**: a frame's `do_finally` can hand the next frame to a 
 
 | Module | Main types |
 |---|---|
-| [`frames`](src/frames/mod.rs) | `Frame`, `FrameHeader`, `FrameError`; stock frames: `RunnableFrame`, `OnceFrame` (calls an `FnOnce(bool)` exactly once: `true` when it ran, `false` when it was killed or dropped unrun), `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `DummyFrame`, `BenchmarkFrame`; stepped frames: `StepFrame`, `Stepper`, `NextStep`; typed pipelines: `PipelineFrame`, `PipelineBuilder`, `Outcome`, `Status`. |
+| [`frames`](src/frames/mod.rs) | `Frame`, `FrameHeader`, `FrameError`; stock frames: `RunnableFrame`, `OnceFrame` (calls an `FnOnce(bool)` at most once: `true` when it ran, `false` when a killed frame was finalized unrun), `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `DummyFrame`, `BenchmarkFrame`; stepped frames: `StepFrame`, `Stepper`, `NextStep`; typed pipelines: `PipelineFrame`, `PipelineBuilder`, `Outcome`, `Status`. |
 | [`generics`](src/generics/mod.rs) | The interfaces frames flow through: `LatticeSource`, `LatticeReceiver` (with `serialize`), `LatticeTerminal`, `LatticeInterceptor`, `FrameSink`, `FramePusher`; `SourceCell` and `SourceGuard` (a source's plain state), `DownstreamSlot` (a source's receiver); `CloneableObject` and `AbstractExecutor`. |
 | [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink`, `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`). |
 | [`control_plane`](src/control_plane/mod.rs) | `ControlPlaneLattice` (with `LatticeError`, `UtilizationSource`). |

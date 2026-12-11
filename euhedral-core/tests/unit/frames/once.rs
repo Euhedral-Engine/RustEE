@@ -56,7 +56,7 @@ fn executing_twice_calls_the_continuation_once_and_dropping_after_adds_nothing()
 }
 
 #[test]
-fn a_killed_frame_finishes_with_false_once_through_do_finally() {
+fn a_killed_frame_finalized_on_an_executor_calls_false_once() {
     let calls = Arc::new(Calls::default());
     let kill_switch = Arc::new(AtomicBool::new(false));
     let header = FrameHeader::with_kill_switch(1, Some(kill_switch));
@@ -68,20 +68,20 @@ fn a_killed_frame_finishes_with_false_once_through_do_finally() {
 }
 
 #[test]
-fn a_frame_dropped_unrun_calls_the_continuation_once_with_false() {
+fn a_frame_dropped_unrun_calls_nothing() {
     let calls = Arc::new(Calls::default());
     drop(OnceFrame::new(1, calls.record()));
-    assert_eq!(calls.seen(), (0, 1));
+    assert_eq!(calls.seen(), (0, 0));
 }
 
 #[test]
-fn a_refusing_boundary_calls_nothing_and_the_callers_drop_calls_false_once() {
+fn a_refused_frame_calls_nothing_even_when_the_caller_drops_it() {
     let calls = Arc::new(Calls::default());
     let frame = OnceFrame::new(1, calls.record()).into_box();
     let returned = Refuser.offer(frame).expect_err("the boundary refuses");
     assert_eq!(calls.seen(), (0, 0));
     drop(returned);
-    assert_eq!(calls.seen(), (0, 1));
+    assert_eq!(calls.seen(), (0, 0));
 }
 
 #[test]
