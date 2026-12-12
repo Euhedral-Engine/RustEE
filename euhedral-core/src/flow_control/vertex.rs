@@ -352,7 +352,7 @@ impl LatticeVertex {
     /// Sets or clears the drain flag. While it is set, demand is ignored, new upstreams wait, and
     /// the mapping may change.
     pub fn set_drain(&self, drain: bool) {
-        self.edge.drain_flag().store(drain, Ordering::Release);
+        self.edge.drain_flag().store(drain, Ordering::SeqCst);
     }
 
     /// Java's `drain.getOpaque()` in `serviceable`.

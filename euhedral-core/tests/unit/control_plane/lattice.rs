@@ -10,6 +10,7 @@ use euhedral_hardware_utils::util::CpuSet;
 #[allow(clippy::disallowed_types, reason = "test fixture")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 /// Two sockets of two cores each; core `c` has CPUs `2c` and `2c + 1` and sits on socket `c / 2`.
 fn two_sockets() -> euhedral_hardware_utils::topology::Topology {
@@ -608,7 +609,7 @@ fn is_drained_waits_for_every_shard() {
 #[test]
 fn close_shuts_everything_down_for_good() {
     let fixture = Fixture::started(&ALL);
-    fixture.lattice.close();
+    fixture.lattice.close().wait();
 
     assert!(fixture.source.closed.load(Ordering::SeqCst));
     assert!(
@@ -639,48 +640,159 @@ fn close_shuts_everything_down_for_good() {
     ));
     fixture.lattice.update(&utilization(&SOCKET_0, 4.0));
     assert_eq!(fixture.template.spawned().len(), 4);
-    fixture.lattice.close();
+    assert!(fixture.lattice.close().is_finished());
 }
 
 #[test]
-fn close_waits_for_held_routes_before_closing_shards() {
+fn a_close_after_frames_never_waits_forever_on_routes_that_never_retire() {
     let fixture = Fixture::new(&ALL, |config| {
         config.shutdown_timeout = Duration::from_millis(10);
     });
     fixture.source.set(utilization(&ALL, 8.0));
     fixture.lattice.start().unwrap();
+    for id in 0..8 {
+        fixture.push(hashed(id, id));
+    }
     let held = fixture.lattice.controller.hold_routing();
 
-    fixture.lattice.close();
+    let closing = fixture.lattice.close();
+    eventually("the shutdown to finish with a route still held", || {
+        closing.is_finished()
+    });
+    assert!(fixture.source.closed.load(Ordering::SeqCst));
     assert!(
         fixture
             .template
             .spawned()
             .iter()
-            .all(|clone| !clone.is_closed())
+            .all(|clone| clone.is_closed())
     );
-
     drop(held);
-    eventually("the shards to close", || {
+}
+
+#[test]
+fn close_from_a_thread_holding_a_route_returns_before_the_shutdown() {
+    let fixture = Fixture::new(&ALL, |config| {
+        config.shutdown_timeout = Duration::from_secs(3600);
+    });
+    fixture.source.set(utilization(&ALL, 8.0));
+    fixture.lattice.start().unwrap();
+    // A worker mid-push holds its route: the shutdown waits for it, the caller does not.
+    let held = fixture.lattice.controller.hold_routing();
+
+    let closing = fixture.lattice.close();
+    assert!(!closing.is_finished());
+    assert!(fixture.drained());
+    drop(held);
+    eventually("the shutdown to finish once the route retires", || {
+        closing.is_finished()
+    });
+    assert!(
         fixture
             .template
             .spawned()
             .iter()
             .all(|clone| clone.is_closed())
-    });
+    );
 }
 
 #[test]
-fn dropping_the_lattice_closes_it() {
+fn close_gracefully_on_a_drained_lattice_finishes_without_waiting_out_its_bound() {
     let fixture = Fixture::started(&ALL);
+    let closing = fixture.lattice.close_gracefully(Duration::from_secs(3600));
+    eventually("the graceful shutdown to finish", || closing.is_finished());
+    assert!(
+        fixture
+            .template
+            .spawned()
+            .iter()
+            .all(|clone| clone.is_closed())
+    );
+}
+
+#[test]
+fn close_gracefully_on_a_lattice_that_never_drains_closes_it_hard() {
+    let fixture = Fixture::started(&ALL);
+    let stuck = fixture.clone_on(3);
+    stuck.drained.store(false, Ordering::SeqCst);
+    stuck.buffered.store(5, Ordering::SeqCst);
+
+    let closing = fixture.lattice.close_gracefully(Duration::from_millis(1));
+    eventually("the hard shutdown to finish", || closing.is_finished());
+    assert!(stuck.is_closed());
+    assert_eq!(stuck.buffered.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn close_during_a_graceful_wait_ends_it_and_shares_the_shutdown() {
+    let fixture = Fixture::started(&ALL);
+    fixture.clone_on(3).drained.store(false, Ordering::SeqCst);
+    let graceful = fixture.lattice.close_gracefully(Duration::from_secs(3600));
+    assert!(fixture.drained());
+    assert!(!graceful.is_finished());
+
+    let hard = fixture.lattice.close();
+    eventually("the close to end the graceful wait", || hard.is_finished());
+    assert!(graceful.is_finished());
+    assert!(fixture.clone_on(3).is_closed());
+}
+
+#[test]
+fn a_clear_that_ends_during_a_graceful_close_leaves_ingest_stopped() {
+    let fixture = Fixture::started(&ALL);
+    fixture.clone_on(3).drained.store(false, Ordering::SeqCst);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let lattice = Arc::clone(&fixture.lattice);
+    let clearing = thread::spawn(move || {
+        let _ = lattice.clear(Duration::from_secs(10), || {
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the clear never reached its callback");
+
+    let closing = fixture.lattice.close_gracefully(Duration::from_secs(3600));
+    release_tx.send(()).unwrap();
+    clearing.join().unwrap();
+    assert!(fixture.drained());
+    assert!(!closing.is_finished());
+    fixture.lattice.close();
+    eventually("the shutdown to finish", || closing.is_finished());
+}
+
+#[test]
+fn dropping_the_lattice_closes_it_without_waiting() {
+    let fixture = Fixture::new(&ALL, |config| {
+        config.shutdown_timeout = Duration::from_secs(3600);
+    });
+    fixture.source.set(utilization(&ALL, 8.0));
+    fixture.lattice.start().unwrap();
+    let held = fixture.lattice.controller.hold_routing();
     let Fixture {
         source,
         template,
         lattice,
     } = fixture;
-    drop(lattice);
-    assert!(source.closed.load(Ordering::SeqCst));
-    assert!(template.spawned().iter().all(|clone| clone.is_closed()));
+
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let dropping = thread::spawn(move || {
+        drop(lattice);
+        dropped_tx.send(()).unwrap();
+    });
+    dropped_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("dropping the lattice never returned");
+    dropping.join().unwrap();
+    assert!(!template.spawned().iter().any(|clone| clone.is_closed()));
+
+    drop(held);
+    eventually("the dropped lattice to close", || {
+        source.closed.load(Ordering::SeqCst)
+            && template.spawned().iter().all(|clone| clone.is_closed())
+    });
 }
 
 #[test]
@@ -800,7 +912,7 @@ fn the_placement_policy_can_only_be_set_before_the_lattice_starts() {
         Err(LatticeError::Running)
     ));
     // A closed lattice may still have frames winding down: refused too.
-    fixture.lattice.close();
+    fixture.lattice.close().wait();
     assert!(matches!(
         fixture.lattice.set_placement_policy(|_, _| false),
         Err(LatticeError::Closed)
@@ -1067,7 +1179,7 @@ fn concurrent_updates_and_close_drain_cleanly_without_deadlock() {
 
     let lattice_for_close = Arc::clone(&fixture.lattice);
     let closer = thread::spawn(move || {
-        lattice_for_close.close();
+        lattice_for_close.close().wait();
         close_done_tx.send(()).unwrap();
     });
 

@@ -97,10 +97,10 @@ for id in 0..100 {
 }
 
 sink.complete_gracefully();
-while !sink.is_complete() || !lattice.is_drained() {
+while !sink.is_complete() {
     std::thread::sleep(Duration::from_millis(1));
 }
-lattice.close();
+lattice.close_gracefully(Duration::from_secs(10)).wait();
 ```
 
 ### Lifecycle Rules and Refusals
@@ -108,4 +108,4 @@ lattice.close();
 - **Placement policy before start:** [`ControlPlaneLattice::set_placement_policy`](../../euhedral-core/src/control_plane/lattice.rs) (typically built with [`PlacementPicker::into_policy`](../../euhedral-core/src/control_plane/placement.rs)) must be configured **before** calling `start()` or the first `add_upstream(...)`. Calling it afterward fails with `LatticeError::Running` (or `LatticeError::Closed`). The callback is `Fn(&mut FrameBox, &CpuSet) -> bool + Send + Sync` and must not lock or block.
 - **Startup and topology tracking:** The first `add_upstream` (or explicit `start()`) waits up to `LatticeConfig::startup_timeout` (default `60 s`) for the workers, and returns `LatticeError::StartTimedOut` on failure. While running, the lattice follows CPU changes such as cgroup `cpuset` updates; it waits up to `shutdown_timeout` (`60 s`) for affected work to drain.
 - **Clearing caches (`clear`):** `lattice.clear(timeout, f)` pauses ingest, drops all buffered frames **without running finalizers** (returning the count), runs `f`, and reopens ingest. Pause upstream sources before calling `clear`.
-- **Graceful shutdown (`close`):** Complete all sources (`complete_gracefully()`) and wait for `lattice.is_drained()` before calling `lattice.close()`. Dropping `ControlPlaneLattice` invokes `close()` automatically and idempotently, waiting up to `shutdown_timeout`.
+- **Closing (`close`, `close_gracefully`):** Both return a `CloseHandle` at once, from any thread, a lattice worker included, and both stop ingest at once. `close()` shuts the lattice down without waiting for work in flight: frames still queued are dropped with no lifecycle call. `close_gracefully(bound)` first waits up to `bound` for the lattice to drain, then shuts down the same way. Either waits up to `shutdown_timeout` in all for frames already routed and for the workers. Sources still attached are not completed. A repeat call, or a `close()` during a graceful wait, returns a handle on the same shutdown and ends the wait. `handle.wait()` blocks until the shutdown has finished and `handle.is_finished()` asks without blocking; a lattice worker must not call `wait()`. The handle is `Clone`, `Send` and `Sync`. Dropping `ControlPlaneLattice` calls `close()` and does not wait. For a clean end, complete the sources (`complete_gracefully()`) first, then `close_gracefully(bound).wait()`.

@@ -653,13 +653,18 @@ impl ControlPlaneShard {
         log::info!(target: &self.name, "shutdown complete");
     }
 
-    /// Closes the shard and every clone right away.
+    /// Closes the shard and every clone right away, waiting up to the shutdown timeout for their
+    /// workers.
     pub fn close(&self) {
+        self.close_by(self.deadline());
+    }
+
+    /// Closes the shard and every clone right away, waiting until `deadline` for their workers.
+    pub fn close_by(&self, deadline: Instant) {
         let Some(stopped) = self.stop(None) else {
             return;
         };
         log::info!(target: &self.name, "closing");
-        let deadline = self.deadline();
         if let Some(distributor) = stopped.distributor {
             distributor.close();
         }

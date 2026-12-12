@@ -196,5 +196,5 @@ fn a_stepped_frame_advanced_into_the_pool_is_queued_on_the_partition_its_new_has
     );
 
     pool.complete();
-    lattice.close();
+    lattice.close().wait();
 }

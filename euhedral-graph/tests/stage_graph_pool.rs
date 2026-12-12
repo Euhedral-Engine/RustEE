@@ -124,7 +124,7 @@ fn a_graph_attaches_its_partitions_at_build_and_keeps_them_while_idle() {
     graph.complete();
     let refused = graph.start(9, Vec::new(), Some(0)).unwrap_err();
     assert_eq!((refused.quantum, refused.error), (9, GraphError::Closed));
-    lattice.close();
+    lattice.close().wait();
 }
 
 fn one_stage_spec() -> StageGraphSpec {
@@ -180,7 +180,7 @@ fn a_graph_with_small_reuse_counts_and_a_small_chunk_runs_every_quantum() {
         assert_eq!((done, outcome), (quantum, QuantumOutcome::Completed));
     }
     graph.complete();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]
@@ -201,7 +201,7 @@ fn a_graph_with_reuse_off_builds_and_runs_every_quantum() {
         assert_eq!((done, outcome), (quantum, QuantumOutcome::Completed));
     }
     graph.complete();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]
@@ -225,5 +225,5 @@ fn a_graph_refuses_a_reuse_count_its_pool_cannot_hold_before_it_attaches_a_sourc
         handles,
         "a refused graph attaches no source"
     );
-    lattice.close();
+    lattice.close().wait();
 }

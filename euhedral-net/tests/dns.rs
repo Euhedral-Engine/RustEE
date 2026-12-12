@@ -141,7 +141,7 @@ impl Fixture {
             "no AsyncIo operations left pending after resolver stop"
         );
         self.io.complete_gracefully();
-        self.lattice.close();
+        self.lattice.close().wait();
     }
 }
 
@@ -1157,5 +1157,5 @@ fn delivers_ordered_and_unordered_outcomes_and_stop_after_immediate_drop_without
         .expect("stop waiter drained before resolver source completed");
     assert_eq!(fixture.io.pending(), 0);
     fixture.io.complete_gracefully();
-    fixture.lattice.close();
+    fixture.lattice.close().wait();
 }

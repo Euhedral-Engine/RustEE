@@ -1874,7 +1874,7 @@ fn kill_all_and_complete_with_in_flight_direct_op_drains_and_marks_complete() {
     assert!(!engine3.is_complete());
     engine3.kill_all_and_complete();
     assert!(engine3.is_complete());
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]

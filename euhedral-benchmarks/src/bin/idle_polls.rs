@@ -347,5 +347,5 @@ fn main() {
     for source in lane_sources.iter().chain(&push_sources) {
         source.complete();
     }
-    lattice.close();
+    lattice.close().wait();
 }

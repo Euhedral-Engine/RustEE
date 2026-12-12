@@ -669,7 +669,7 @@ impl<P: RetryPolicy> Rig<P> {
         drop(self.client);
         drop(self.servers);
         self.io.complete_gracefully();
-        self.lattice.close();
+        self.lattice.close().wait();
     }
 }
 
@@ -1954,7 +1954,7 @@ fn stopped_client_refuses_calls_returning_caller_inputs_untouched() {
     assert_eq!(rig.io.pending(), 0);
     drop(rig.client);
     rig.io.complete_gracefully();
-    rig.lattice.close();
+    rig.lattice.close().wait();
 }
 
 #[test]
@@ -2280,7 +2280,7 @@ fn client_stop_then_drop_with_in_flight_call_delivers_error_and_stop_waiter() {
     }
     assert_eq!(rig.io.pending(), 0);
     rig.io.complete_gracefully();
-    rig.lattice.close();
+    rig.lattice.close().wait();
 }
 
 #[test]
@@ -2305,7 +2305,7 @@ fn client_repeated_stop_after_completion_delivers_second_waiter_immediately() {
     assert_eq!(rig.io.pending(), 0);
     drop(rig.client);
     rig.io.complete_gracefully();
-    rig.lattice.close();
+    rig.lattice.close().wait();
 }
 
 #[test]

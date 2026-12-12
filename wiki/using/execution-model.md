@@ -21,7 +21,7 @@ Do not re-implement what the runtime does for every frame or source visit:
 
 1. **Synchronize state shared across frames.** State shared by unordered frames, different routing hashes or outside threads needs atomics or queues.
 2. **Handle refusals.** When an offer or submission returns `Err(frame)` or `Err(Refused { error, then, buf })`, nothing was queued or started. You own the returned value again.
-3. **Drain before closing a lattice.** Complete all sources and wait for [`ControlPlaneLattice::is_drained()`](../../euhedral-core/src/control_plane/lattice.rs) before `close()`. Frames still buffered at `close` or `clear` are dropped without a finalizer.
+3. **Drain before closing a lattice.** Complete all sources, then close with [`ControlPlaneLattice::close_gracefully(bound)`](../../euhedral-core/src/control_plane/lattice.rs), which waits up to `bound` for the lattice to drain. Frames still buffered at `close` or `clear` are dropped without a finalizer.
 4. **Release guards promptly.** Drop a [`QuantumRef`](../../euhedral-graph/src/stage_graph.rs) once no downstream quantum needs it. A leaked reference blocks retirement.
 5. **Keep finalizers short and non-blocking.** `do_finally` and `do_finally_with_error` run on the worker that ran `execute`, or on the thread that canceled or refused the frame. Never drop a GPU `Stream` submitter inside a frame or finalizer.
 6. **Keep locks off the hot path.** Take no blocking lock in `Frame::execute`, finalizers or `LatticeSource::{request, pull}`. See [`../internals/concurrency/lock-policy-and-hot-scope.md`](../internals/concurrency/lock-policy-and-hot-scope.md).

@@ -437,7 +437,7 @@ pub fn run_fork(
     for source in &sources {
         euhedral_core::generics::LatticeSource::complete(&**source);
     }
-    lattice.close();
+    lattice.close().wait();
     result
 }
 

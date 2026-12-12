@@ -4,10 +4,10 @@ use crate::config::{CacheConfig, LatticeConfig};
 use crate::control_plane::testing::{
     PATIENCE, PinnedTurn, SINGLE_CORE, SMT_CORE, pinned_turn, wait_until,
 };
-use crate::control_plane::{CacheDirectory, ControlPlaneLattice};
+use crate::control_plane::{CacheDirectory, CloseHandle, ControlPlaneLattice};
 use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, LatticeNode, UpstreamRegistry};
-use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
+use crate::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use crate::impls::DefaultExecutor;
 use crate::ingest::{ArrayIngestSink, IngestSink};
 use crate::metrics::{HistogramSnapshot, MetricsRegistry, MetricsSnapshot};
@@ -18,7 +18,7 @@ use euhedral_hardware_utils::util::CpuSet;
 use std::num::NonZeroU64;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -373,7 +373,7 @@ fn a_default_lattice_runs_frames_end_to_end() {
     let source = Arc::new(LatticeHotSource::new());
     lattice.add_upstream(source.clone()).unwrap();
     if lattice.active_workers() == 0 {
-        lattice.close();
+        lattice.close().wait();
         return;
     }
 
@@ -398,7 +398,7 @@ fn a_default_lattice_runs_frames_end_to_end() {
         runs.iter()
             .all(|(executor, ran_on, _)| executor == ran_on && cpus.contains(&ran_on.unwrap()))
     );
-    lattice.close();
+    lattice.close().wait();
 }
 
 /// Hang-guard ceiling for [`Blocking`]; strictly longer than [`PATIENCE`] so a held blocker never
@@ -415,8 +415,150 @@ struct BlockerGuard {
 impl Drop for BlockerGuard {
     fn drop(&mut self) {
         self.release.store(true, Ordering::Release);
-        self.lattice.close();
+        self.lattice.close().wait();
     }
+}
+
+/// A started single-core lattice whose shutdown waits up to `shutdown_timeout`, and its source, or
+/// `None` if no worker started.
+fn closing_lattice(
+    cpu: usize,
+    shutdown_timeout: Duration,
+) -> Option<(Arc<ControlPlaneLattice>, Arc<LatticeHotSource>)> {
+    let mut config = LatticeConfig::with_executor(DefaultExecutor::new());
+    config.name = "closing".into();
+    config.allowed_cpus = [cpu].into_iter().collect();
+    config.startup_timeout = PATIENCE;
+    config.shutdown_timeout = shutdown_timeout;
+    let lattice = ControlPlaneLattice::new(config).unwrap();
+    let source = Arc::new(LatticeHotSource::new());
+    lattice.add_upstream(source.clone()).unwrap();
+    if lattice.active_workers() == 0 {
+        lattice.close().wait();
+        return None;
+    }
+    Some((lattice, source))
+}
+
+/// Closes its lattice from the worker that runs it and keeps the handle.
+struct Closing {
+    lattice: Weak<ControlPlaneLattice>,
+    handle: Arc<Mutex<Option<CloseHandle>>>,
+}
+
+impl Frame for Closing {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        if let Some(lattice) = self.lattice.upgrade() {
+            *self.handle.lock().unwrap() = Some(lattice.close());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn close_from_a_worker_returns_at_once_and_the_shutdown_finishes_on_its_own_thread() {
+    let Some((_, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+    // Longer than the hang guard: a close that waited for its own worker would fail it.
+    let Some((lattice, source)) = closing_lattice(cpu, BLOCKER_CEILING) else {
+        return;
+    };
+    let handle = Arc::new(Mutex::new(None));
+    source.accept(FrameBox::new(
+        FrameHeader::new(0x50),
+        Closing {
+            lattice: Arc::downgrade(&lattice),
+            handle: handle.clone(),
+        },
+    ));
+    wait_until("close to return on the worker", || {
+        handle.lock().unwrap().is_some()
+    });
+    let closing = handle.lock().unwrap().clone().unwrap();
+    wait_until("the shutdown to finish", || closing.is_finished());
+    assert_eq!(lattice.active_workers(), 0);
+}
+
+/// Counts how each of its frames ended: run, finished, or freed.
+#[derive(Default)]
+struct Ends {
+    ran: AtomicU64,
+    finished: AtomicU64,
+    freed: AtomicU64,
+}
+
+struct Counting(Arc<Ends>);
+
+impl Frame for Counting {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.0.ran.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.0.finished.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+        frame.0.finished.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        self.0.freed.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn a_hard_close_frees_the_queued_frames_it_does_not_run_with_no_lifecycle_call() {
+    let Some((_, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+    let Some((lattice, source)) = closing_lattice(cpu, Duration::from_millis(10)) else {
+        return;
+    };
+    let started = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let _guard = BlockerGuard {
+        release: release.clone(),
+        lattice: lattice.clone(),
+    };
+    source.accept(FrameBox::new(
+        FrameHeader::new(0x60),
+        Blocking {
+            started: started.clone(),
+            release: release.clone(),
+            finished: Arc::new(AtomicBool::new(false)),
+        },
+    ));
+    wait_until("the blocker to start", || started.load(Ordering::Acquire));
+    let ends = Arc::new(Ends::default());
+    for id in 0..8 {
+        source.accept(FrameBox::new(
+            FrameHeader::new(0x61 + id),
+            Counting(ends.clone()),
+        ));
+    }
+
+    let closing = lattice.close();
+    wait_until(
+        "the shutdown to finish with the worker still blocked",
+        || closing.is_finished(),
+    );
+    // The blocked worker clears its own queue once its frame returns, and may first run the frame
+    // it takes next; every other frame is freed with no lifecycle call.
+    release.store(true, Ordering::Release);
+    wait_until("the queued frames to be freed", || {
+        ends.freed.load(Ordering::Acquire) == 8
+    });
+    assert_eq!(
+        ends.finished.load(Ordering::Acquire),
+        ends.ran.load(Ordering::Acquire)
+    );
 }
 
 /// Waits in `execute` until released (or [`BLOCKER_CEILING`] elapses), like a frame whose source
@@ -503,7 +645,7 @@ fn running_lattice(
     let source = Arc::new(LatticeHotSource::new());
     lattice.add_upstream(source.clone()).unwrap();
     if lattice.active_workers() == 0 {
-        lattice.close();
+        lattice.close().wait();
         return None;
     }
     Some((lattice, source))
@@ -540,14 +682,14 @@ fn two_lattices_on_one_cpu_close_independently() {
         return;
     };
     let Some((second, second_source)) = running_lattice(FragmentConfig::default(), &[cpu]) else {
-        first.close();
+        first.close().wait();
         return;
     };
     run_counted(&first_source, 50);
     run_counted(&second_source, 50);
 
     // Closing one lattice leaves the other's worker on the shared executor running.
-    first.close();
+    first.close().wait();
     assert_eq!(second.active_workers(), 1);
     run_counted(&second_source, 50);
 
@@ -556,10 +698,10 @@ fn two_lattices_on_one_cpu_close_independently() {
     if let Some((third, third_source)) = &third {
         run_counted(third_source, 50);
         run_counted(&second_source, 50);
-        third.close();
+        third.close().wait();
     }
     run_counted(&second_source, 50);
-    second.close();
+    second.close().wait();
 
     // The last lattice to close took the executor with it.
     wait_until("the CPU's executor to close", || {
@@ -625,7 +767,7 @@ fn a_polling_lattice_runs_the_frames_queued_behind_one_that_blocks() {
     wait_until("the blocker to finish after release", || {
         blocker_finished.load(Ordering::Acquire)
     });
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]
@@ -671,7 +813,7 @@ fn a_polling_lattice_runs_ordered_frames_on_their_own_cpu_in_sequence_while_othe
     wait_until("every frame to run", || {
         done.load(Ordering::Acquire) == 4 * per_stream
     });
-    lattice.close();
+    lattice.close().wait();
     for (stream, &owner) in streams.iter().zip(cpus) {
         assert_eq!(
             stream.faults.load(Ordering::Acquire),
@@ -743,7 +885,7 @@ fn cache_local_frames_behind_a_blocking_one_stay_on_their_core_in_both_modes() {
             thread::sleep(Duration::from_millis(1));
         }
         if lattice.active_workers() < 2 {
-            lattice.close();
+            lattice.close().wait();
             return;
         }
         let started = Arc::new(AtomicBool::new(false));
@@ -775,7 +917,7 @@ fn cache_local_frames_behind_a_blocking_one_stay_on_their_core_in_both_modes() {
         thread::sleep(Duration::from_millis(100));
         release.store(true, Ordering::Release);
         wait_until("every frame to run", || ran_on.lock().unwrap().len() == 64);
-        lattice.close();
+        lattice.close().wait();
         let ran_on = ran_on.lock().unwrap().clone();
         assert!(
             ran_on
@@ -855,7 +997,7 @@ fn a_metered_lattice_reports_every_workers_meters_until_closed() {
         );
     }
 
-    lattice.close();
+    lattice.close().wait();
     assert!(registry.is_empty());
     assert!(lattice.metrics().unwrap().meters().is_empty());
 }
@@ -958,7 +1100,7 @@ struct CloseLattice(Arc<ControlPlaneLattice>);
 
 impl Drop for CloseLattice {
     fn drop(&mut self) {
-        self.0.close();
+        self.0.close().wait();
     }
 }
 
@@ -1201,7 +1343,7 @@ fn metrics_overhead_per_frame() {
             } else {
                 off.push(per_frame);
             }
-            lattice.close();
+            lattice.close().wait();
         }
         let (off, on) = (median(off), median(on));
         eprintln!(
@@ -1285,7 +1427,7 @@ fn a_placement_policy_also_places_the_frames_a_worker_pulls_from_a_sink() {
             thread::sleep(Duration::from_millis(1));
         }
         if lattice.active_workers() < 2 {
-            lattice.close();
+            lattice.close().wait();
             return;
         }
         for id in 0..FRAMES {
@@ -1301,7 +1443,7 @@ fn a_placement_policy_also_places_the_frames_a_worker_pulls_from_a_sink() {
             ran.lock().unwrap().len() == FRAMES as usize
         });
         let active = lattice.active_workers();
-        lattice.close();
+        lattice.close().wait();
         let ran = ran.lock().unwrap().clone();
         // What a failure prints: the sets, the lattice and the platform, and where each kind of frame ran, by CPU and thread.
         let mut seen = std::collections::BTreeMap::new();

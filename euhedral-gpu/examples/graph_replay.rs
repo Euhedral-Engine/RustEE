@@ -427,7 +427,7 @@ fn run() -> Result<(), String> {
     // Shut down: nothing is pending once the last frame ran. The streams and the graph come home to be dropped here.
     upload_pool.complete();
     pool.complete();
-    lattice.close();
+    lattice.close().wait();
     drop((upload_pool, pool));
     drop(outcome.parts);
     drop(shared);

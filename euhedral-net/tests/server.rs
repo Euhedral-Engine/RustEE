@@ -274,7 +274,7 @@ impl ServerRig {
         drop(self.handle);
         self.io.complete_gracefully();
         self.subgraph_sink.complete_gracefully();
-        self.lattice.close();
+        self.lattice.close().wait();
     }
 }
 
@@ -2819,7 +2819,7 @@ fn dropping_handle_after_stop_still_delivers_stopped_frame_on_drain_complete() {
     drop(tcp);
     io.complete_gracefully();
     subgraph_sink.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]
@@ -2919,7 +2919,7 @@ fn partial_startup_udp_bind_failure_leaks_no_tcp_listener_or_ops() {
 
     drop(occupied_udp);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 // ---------------------------------------------------------------------------
@@ -3865,7 +3865,7 @@ fn serve_with_listener_validates_config_serves_h1_h2_ipv6_and_rolls_back_on_erro
     }
 
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[derive(Clone)]
@@ -4085,7 +4085,7 @@ fn h1_peer_eof_notifies_detached_preserves_half_closed_stream_and_fires_on_pipel
     assert_eq!(io.pending(), 0);
     drop(handle);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[derive(Clone)]
@@ -4445,7 +4445,7 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
     assert_eq!(io.pending(), 0);
     drop(handle);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[cfg(feature = "http2")]
@@ -4544,7 +4544,7 @@ fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_se
     recv_patience(&stopped_rx, "burst server stop");
     drop(handle);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 /// What a stream's state saw, reported when the state is dropped.
@@ -4804,7 +4804,7 @@ fn stream_state_reaches_only_its_own_frames_and_is_dropped_after_its_last_frame_
     recv_patience(&stopped_rx, "state server stop");
     drop(handle);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
     assert!(
         report_rx.try_recv().is_err(),
         "a stream's state was reported after the server stopped"
@@ -4897,7 +4897,7 @@ fn server_stream_reads_its_connection_info_on_request() {
     recv_patience(&stopped_rx, "info server stop");
     drop(handle);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 /// Counts a bidi stream's request bytes; at the target it acknowledges and hands its sender to
@@ -5067,7 +5067,7 @@ fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped(
     recv_patience(&stopped_rx, "long bidi server stop");
     drop(handle);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]
@@ -5177,7 +5177,7 @@ fn h1_pipelined_unary_requests_execute_out_of_order_and_reply_in_order() {
     assert_eq!(io.pending(), 0);
     drop(handle);
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 // ---------------------------------------------------------------------------

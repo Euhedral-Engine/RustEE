@@ -20,7 +20,8 @@ pub(crate) use cache::locality_allows;
 pub use cache::{CacheDirectory, ControlPlaneCache};
 pub use fragment::{ControlPlaneFragment, FragmentError};
 pub use lattice::{
-    CacheReset, ControlPlaneLattice, LatticeError, UtilizationListener, UtilizationSource,
+    CacheReset, CloseHandle, ControlPlaneLattice, LatticeError, UtilizationListener,
+    UtilizationSource,
 };
 pub use placement::PlacementPicker;
 pub use shard::{ControlPlaneShard, RebalanceTimedOut};
