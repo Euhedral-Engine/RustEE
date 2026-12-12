@@ -2262,8 +2262,7 @@ fn work_source_drops_what_it_held_before_the_callback_when_the_receiver_panics()
             .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
             .is_ok()
     );
-    let outcome = catch_unwind(AssertUnwindSafe(|| source.complete()));
-    assert!(outcome.is_err(), "the panic goes on");
+    source.complete();
     assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly once");
     assert_eq!(seen.load(Ordering::SeqCst), 3, "its three frames were gone");
 }
@@ -2283,8 +2282,7 @@ fn a_panicking_pool_callback_does_not_delay_the_sources_own_callback() {
             .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
             .is_ok()
     );
-    let outcome = catch_unwind(AssertUnwindSafe(|| source.complete()));
-    assert!(outcome.is_err(), "the panic goes on");
+    source.complete();
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the source's own ran");
 }
 

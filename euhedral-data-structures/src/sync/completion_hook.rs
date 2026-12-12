@@ -92,23 +92,6 @@ impl CompletionHook {
     }
 }
 
-/// Fires its hook when dropped, on a normal return and on unwinding alike.
-#[must_use = "dropping the guard at once fires the hook"]
-pub struct FireOnDrop<'a>(&'a CompletionHook);
-
-impl CompletionHook {
-    /// A guard that fires the hook when it drops, so the callback runs even if the code between panics.
-    pub fn fire_on_drop(&self) -> FireOnDrop<'_> {
-        FireOnDrop(self)
-    }
-}
-
-impl Drop for FireOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.fire();
-    }
-}
-
 impl Default for CompletionHook {
     fn default() -> Self {
         Self::new()

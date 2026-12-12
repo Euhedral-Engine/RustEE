@@ -6,7 +6,6 @@ use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink, SingleUseSource};
 use euhedral_data_structures::sync::Callback;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -189,8 +188,7 @@ fn a_receiver_that_panics_in_on_complete_still_gets_the_callback_run() {
     source.clone().add_downstream(Arc::new(Panicking));
     let fired = Arc::new(AtomicUsize::new(0));
     assert!(source.on_complete(counting(&fired)).is_ok());
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| source.complete()));
-    assert!(outcome.is_err());
+    source.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1);
 }
 
@@ -204,8 +202,7 @@ fn a_panicking_callback_leaves_the_hot_source_retired_and_the_receiver_told() {
             .on_complete(Box::new(|| panic!("callback failed")))
             .is_ok()
     );
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| source.complete()));
-    assert!(outcome.is_err(), "the panic goes on");
+    source.complete();
     assert_eq!(
         receiver.0.load(Ordering::SeqCst),
         1,
@@ -233,8 +230,7 @@ fn queue_source_closes_publication_before_the_callback_when_the_receiver_panics(
             }))
             .is_ok()
     );
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| sink.complete()));
-    assert!(outcome.is_err(), "the panic goes on");
+    sink.complete();
     assert_eq!(refused.load(Ordering::SeqCst), 1, "closed before it ran");
 }
 
@@ -271,8 +267,7 @@ fn single_use_source_runs_the_callback_after_the_release_when_the_receiver_panic
             }))
             .is_ok()
     );
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| source.complete()));
-    assert!(outcome.is_err(), "the panic goes on");
+    source.complete();
     assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly once");
     assert_eq!(
         seen.load(Ordering::SeqCst),

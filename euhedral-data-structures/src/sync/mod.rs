@@ -22,7 +22,7 @@ mod owned;
 mod take_all;
 
 pub use claim_cell::{ClaimCell, ClaimGuard};
-pub use completion_hook::{Callback, CompletionHook, FireOnDrop};
+pub use completion_hook::{Callback, CompletionHook};
 pub use lifecycle::{ColdGuard, HotGuard, HotScope, LifecycleMutex, LifecycleRwLock};
 pub use owned::Owned;
 pub use take_all::{Link, Linked, Sealed, TakeAllStack, Taken};

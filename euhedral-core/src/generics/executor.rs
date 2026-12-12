@@ -187,6 +187,20 @@ fn log_finalizer_panic(panic: Box<dyn Any + Send>) {
     log::error!("Frame finalizer panicked: {}", panic_failure(panic));
 }
 
+/// Runs `step`, a source's completion work that calls user code (a receiver's `on_complete` or a completion
+/// callback). A panic is logged like a frame's and goes no further, so the worker running it keeps going.
+pub fn contain_completion_panic(step: impl FnOnce()) {
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(step)) {
+        log_completion_panic(panic);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_completion_panic(panic: Box<dyn Any + Send>) {
+    log::error!("Source completion panicked: {}", panic_failure(panic));
+}
+
 #[cold]
 #[inline(never)]
 fn panic_failure(panic: Box<dyn Any + Send>) -> Failure {

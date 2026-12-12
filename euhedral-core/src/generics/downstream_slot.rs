@@ -1,6 +1,6 @@
 //! The one receiver a source pushes to.
 
-use super::{AbstractExecutor, LatticeReceiver, LatticeSource};
+use super::{AbstractExecutor, LatticeReceiver, LatticeSource, contain_completion_panic};
 use crate::flow_control::UpstreamInterceptor;
 use crate::frames::{Failure, FrameBox};
 use crate::impls::DefaultExecutor;
@@ -303,7 +303,7 @@ impl DownstreamSlot {
     ///
     /// It does not run the callback of [`on_complete`](Self::on_complete): the source calls
     /// [`fire_completion`](Self::fire_completion) once it has released what it holds, also if the receiver
-    /// panics: a source that holds something releases it, fires, then lets the panic go on.
+    /// panics: a source that holds something releases it, then fires.
     pub fn complete(&self) -> bool {
         if self
             .complete
@@ -321,17 +321,21 @@ impl DownstreamSlot {
         true
     }
 
-    /// Completes the slot, then runs the callback, also if the receiver panics: for a source with nothing left
-    /// to release.
+    /// Completes the slot, then runs the callback: for a source with nothing left to release. A panic from the
+    /// receiver is logged and goes no further.
     pub fn complete_and_fire(&self) -> bool {
-        let _fire = self.hook.fire_on_drop();
-        self.complete()
+        let mut completed = false;
+        contain_completion_panic(|| completed = self.complete());
+        self.fire_completion();
+        completed
     }
 
     /// Runs the callback of [`on_complete`](Self::on_complete), once. The source calls it when its own release
-    /// has finished.
+    /// has finished. A panic from the callback is logged and goes no further.
     pub fn fire_completion(&self) {
-        self.hook.fire();
+        contain_completion_panic(|| {
+            self.hook.fire();
+        });
     }
 
     /// Runs `callback` once the source calls [`fire_completion`](Self::fire_completion), at once if it already

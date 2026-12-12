@@ -1,12 +1,13 @@
 //! The lattice source that serves one partition.
 
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
+    contain_completion_panic,
 };
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
@@ -270,13 +271,12 @@ impl<F> WorkSource<F> {
         self.dead_letters.set(handle)
     }
 
-    /// Closes the downstream slot without draining held frames yet.
-    /// If the receiver panics, the held frames are released and the callbacks run before the panic leaves.
+    /// Closes the downstream slot without draining held frames yet. A panic from the receiver is logged and goes
+    /// no further.
     pub(super) fn close_downstream(&self) {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.downstream.complete())) {
-            self.drop_held();
-            resume_unwind(panic);
-        }
+        contain_completion_panic(|| {
+            self.downstream.complete();
+        });
     }
 
     /// Runs `notify` when the source has released what it holds, once. Meant for the pool, once, as it is built.
@@ -284,15 +284,13 @@ impl<F> WorkSource<F> {
         self.released.register(notify)
     }
 
-    /// Runs the pool's notification, then the source's callback, also if the first panics.
+    /// Runs the pool's notification, then the source's callback; a panic from either is logged and goes no
+    /// further.
     fn fire_completion(&self) {
-        let notified = catch_unwind(AssertUnwindSafe(|| {
+        contain_completion_panic(|| {
             self.released.fire();
-        }));
+        });
         self.downstream.fire_completion();
-        if let Err(panic) = notified {
-            resume_unwind(panic);
-        }
     }
 
     /// Releases the frames still held without running or finalizing them, then runs the completion callback.

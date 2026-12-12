@@ -20,6 +20,7 @@
 use crate::frames::{Failure, FrameBox, FrameError};
 use crate::generics::{
     AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource, SourceComplete,
+    contain_completion_panic,
 };
 use euhedral_data_structures::sync::{Callback, CompletionHook};
 use std::panic::{self, AssertUnwindSafe};
@@ -296,26 +297,21 @@ impl LatticeSource for LatticeHotSource {
     /// The source pushes regardless of demand.
     fn request(&self, _demand: u64) {}
 
-    /// Detaches the downstream and tells it the source is complete, then runs the completion callback, also if
-    /// the receiver panics; the panic then goes on.
+    /// Detaches the downstream and tells it the source is complete, then runs the completion callback. A panic
+    /// from the receiver or the callback is logged and goes no further.
     fn complete(&self) {
         let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
         // SAFETY: `&self` borrows the source.
-        let told = unsafe { link_in(word) }.map(|removed| {
+        if let Some(removed) = unsafe { link_in(word) } {
             // The swap made this call the link's remover.
             let receiver = removed.receiver.clone();
             self.retire(word);
-            panic::catch_unwind(AssertUnwindSafe(|| receiver.on_complete()))
-        });
-        let fired = if word == COMPLETE {
-            Ok(())
-        } else {
-            panic::catch_unwind(AssertUnwindSafe(|| {
+            contain_completion_panic(|| receiver.on_complete());
+        }
+        if word != COMPLETE {
+            contain_completion_panic(|| {
                 self.hook.fire();
-            }))
-        };
-        if let Err(panic) = told.unwrap_or(Ok(())).and(fired) {
-            panic::resume_unwind(panic);
+            });
         }
     }
 
