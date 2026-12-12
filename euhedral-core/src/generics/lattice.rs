@@ -1,4 +1,5 @@
 use crate::frames::{Failure, FrameBox};
+use euhedral_data_structures::sync::Callback;
 use std::any::Any;
 use std::sync::Arc;
 
@@ -103,19 +104,25 @@ pub trait LatticeSource: Send + Sync {
 
     fn is_complete(&self) -> bool;
 
-    /// Asks to be told when the source's completion has finished: [`is_complete`](Self::is_complete) has turned
-    /// true, however it was completed, gracefully or by force.
+    /// Asks to be told when the source has finished completing. `callback` runs once, on the thread that finishes
+    /// the completion: [`is_complete`](Self::is_complete) is true and the source's own release step has run. That
+    /// thread may be a worker inside a `pull` on this source, so a callback that pulls from or completes another
+    /// source enters it from there; it must not wait.
     ///
-    /// - `callback` runs exactly once, on the thread that finishes the completion, and must not wait.
-    /// - Registered after the completion has finished, it runs at once on the caller's thread.
-    /// - A later registration replaces an earlier one that has not run, which is dropped without running.
-    ///   Registrations are made one at a time.
-    /// - It does not finalize frames or run them; whatever the source still holds is released by its own paths.
+    /// - A graceful completion fires once the source is empty: nothing it owns is queued or in flight. That is the
+    ///   only fire that proves the source is empty, and the event a layer closes the one below on.
+    /// - A forced completion fires once the completion has finished and the source's synchronous release step
+    ///   (for example cancelling an untaken frame) has run. Frames it leaves queued by design stay queued, so a
+    ///   forced fire does not prove the source is empty.
+    /// - Registered after the fire, the callback runs at once on the caller's thread.
+    /// - A registration is refused, with the callback handed back unrun, when a callback is already registered
+    ///   or another registration is in progress. There is no replacing.
+    /// - The callback never finalizes or runs frames.
     ///
-    /// The default is the stub for a source with no completion to report: it drops `callback` and does nothing.
+    /// The default is the stub for a source without a completion event: it refuses every registration.
     /// Thread safe in every source that overrides it.
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        drop(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        Err(callback)
     }
 
     /// Internal fast-dispatch hook returning an erased `Arc` of a built-in source type.

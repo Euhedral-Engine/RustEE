@@ -5,6 +5,7 @@
 //! explicitly supplied by the caller (`ES-5`, `ES-11`): this crate ships zero hardcoded retry
 //! schedules and zero implicit TLS root certificates.
 
+use euhedral_data_structures::sync::Callback;
 use std::any::Any;
 use std::error::Error;
 use std::fmt;
@@ -748,8 +749,8 @@ impl LatticeSource for ClientResponseSource {
         self.inner.is_complete()
     }
 
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        self.inner.on_complete(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.inner.on_complete(callback)
     }
 }
 

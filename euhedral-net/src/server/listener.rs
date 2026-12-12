@@ -4,6 +4,7 @@
 //! `max_connections`, and spawns + attaches one per-connection [`TcpConnSource`] directly to
 //! `ControlPlaneLattice`.
 
+use euhedral_data_structures::sync::Callback;
 use std::io;
 use std::mem::take;
 use std::net::{SocketAddr, TcpListener};
@@ -473,8 +474,8 @@ impl<H: HttpService> LatticeSource for TcpListenerSource<H> {
         self.station.is_complete()
     }
 
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        self.station.on_complete(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.station.on_complete(callback)
     }
 }
 

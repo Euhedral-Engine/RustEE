@@ -11,6 +11,7 @@ use euhedral_data_structures::atomics::CachePadded;
 use euhedral_data_structures::queues::{
     Consumer, Multi, PointerMpscQueue, PointerSlot, Producer, Single,
 };
+use euhedral_data_structures::sync::Callback;
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use std::cell::{Cell, UnsafeCell};
@@ -673,15 +674,15 @@ impl LatticeSource for RepeatingSource {
     }
 
     fn complete(&self) {
-        self.downstream.complete();
+        self.downstream.complete_and_fire();
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
     }
 
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        self.downstream.on_complete(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

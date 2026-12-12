@@ -20,7 +20,7 @@
 
 use crate::frames::{Failure, FrameBox, FrameError};
 use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource};
-use euhedral_data_structures::sync::CompletionHook;
+use euhedral_data_structures::sync::{Callback, CompletionHook};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::Arc;
@@ -108,7 +108,7 @@ pub struct LatticeHotSource {
     downstream: AtomicPtr<Link>,
     /// Links that were installed and then removed, newest first.
     retired: AtomicPtr<Link>,
-    /// Fires at the first completion; a source reopened by `add_downstream` does not fire it again.
+    /// Fires at each completion; `add_downstream` re-arms it when it reopens a complete source.
     hook: CompletionHook,
 }
 
@@ -262,6 +262,10 @@ impl LatticeSource for LatticeHotSource {
                 downstream.on_error(Failure::from(AlreadyAttached));
                 return;
             }
+            if observed == COMPLETE {
+                // The source is live again: a registration now waits for the next completion.
+                self.hook.rearm();
+            }
             match self.downstream.compare_exchange(
                 observed,
                 link,
@@ -291,6 +295,8 @@ impl LatticeSource for LatticeHotSource {
     /// Detaches the downstream and tells it the source is complete.
     fn complete(&self) {
         let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
+        // Fires after the receiver is told, also if that panics.
+        let _fire = (word != COMPLETE).then(|| self.hook.fire_on_drop());
         // SAFETY: `&self` borrows the source.
         if let Some(removed) = unsafe { link_in(word) } {
             // The swap made this call the link's remover.
@@ -298,17 +304,14 @@ impl LatticeSource for LatticeHotSource {
             self.retire(word);
             receiver.on_complete();
         }
-        if word != COMPLETE {
-            self.hook.fire();
-        }
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.load(Ordering::Acquire) == COMPLETE
     }
 
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        self.hook.register(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.hook.register(callback)
     }
 }
 

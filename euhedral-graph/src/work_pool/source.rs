@@ -11,6 +11,7 @@ use euhedral_core::generics::{
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::sync::Callback;
 
 use super::pool::{DEFAULT_CHUNK, WorkPoolError};
 use super::waiting::{Deferrable, Deferred, Wait};
@@ -271,11 +272,14 @@ impl<F> WorkSource<F> {
         self.downstream.complete();
     }
 
-    /// Releases the frames still held without running or finalizing them. Call after closing the
-    /// downstream slot; a visit in flight holds the state and drains them as it leaves.
+    /// Releases the frames still held without running or finalizing them, then runs the completion callback.
+    /// Call after closing the downstream slot; a visit in flight holds the state, and the callback runs when it
+    /// leaves, after it has released them.
     pub(super) fn drop_held(&self) {
         if let Some(mut state) = self.state.try_enter() {
             (self.drain_fn)(&mut state, self.dead_letters.get());
+            drop(state);
+            self.downstream.fire_completion();
         }
     }
 
@@ -352,7 +356,7 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         self.downstream.is_complete()
     }
 
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        self.downstream.on_complete(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }

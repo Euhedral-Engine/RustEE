@@ -5,19 +5,41 @@ use euhedral_core::flow_control::LatticeHotSource;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink, SingleUseSource};
+use euhedral_data_structures::sync::Callback;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct Unit;
+/// A payload that counts how many of its frames were released.
+struct Unit(Option<Arc<AtomicUsize>>);
 
 impl Frame for Unit {}
 
+impl Drop for Unit {
+    fn drop(&mut self) {
+        if let Some(released) = &self.0 {
+            released.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 fn frame(id: u64) -> FrameBox {
-    FrameBox::new(FrameHeader::new(id), Unit)
+    FrameBox::new(FrameHeader::new(id), Unit(None))
+}
+
+/// A frame that bumps `released` when it is released.
+fn tracked(id: u64, released: &Arc<AtomicUsize>) -> FrameBox {
+    FrameBox::new(FrameHeader::new(id), Unit(Some(released.clone())))
+}
+
+/// A callback that records how many frames had been released when it ran.
+fn seeing(released: &Arc<AtomicUsize>, seen: &Arc<AtomicUsize>) -> Callback {
+    let (released, seen) = (released.clone(), seen.clone());
+    Box::new(move || seen.store(released.load(Ordering::SeqCst), Ordering::SeqCst))
 }
 
 /// A callback that counts its runs.
-fn counting(count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
+fn counting(count: &Arc<AtomicUsize>) -> Callback {
     let count = count.clone();
     Box::new(move || {
         count.fetch_add(1, Ordering::SeqCst);
@@ -51,7 +73,7 @@ fn queue_source_graceful_completion_fires_once_after_the_queue_drains() {
     let source = sink.delegate();
     source.clone().add_downstream(Arc::new(Told::default()));
     let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert!(sink.offer(frame(1)).is_ok());
     sink.complete_gracefully();
     assert_eq!(fired.load(Ordering::SeqCst), 0, "a frame is still queued");
@@ -68,47 +90,52 @@ fn queue_source_graceful_completion_fires_once_after_the_queue_drains() {
 }
 
 #[test]
-fn queue_source_forced_completion_fires_once_with_frames_left_queued() {
-    let sink = QueueIngestSink::new();
-    let source = sink.delegate();
-    let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
-    assert!(sink.offer(frame(1)).is_ok());
-    sink.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
-    sink.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
-}
-
-#[test]
 fn queue_source_registered_after_completion_fires_at_once() {
     let sink = QueueIngestSink::new();
     let source = sink.delegate();
     sink.complete();
     let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn queue_source_later_registration_replaces_the_earlier_one() {
+fn queue_source_forced_completion_fires_with_the_frames_left_queued() {
     let sink = QueueIngestSink::new();
     let source = sink.delegate();
-    let first = Arc::new(AtomicUsize::new(0));
-    let second = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&first));
-    source.on_complete(counting(&second));
+    let (released, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(9)));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+    assert!(sink.offer(tracked(1, &released)).is_ok());
     sink.complete();
-    assert_eq!(first.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.load(Ordering::SeqCst), 0, "a forced fire leaves them");
+}
+
+#[test]
+fn a_second_registration_is_refused_and_hands_the_callback_back() {
+    let sink = QueueIngestSink::new();
+    let source = sink.delegate();
+    let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    assert!(source.on_complete(counting(&first)).is_ok());
+    let refused = source.on_complete(counting(&second));
+    let callback = refused.expect_err("one registration at a time");
+    assert_eq!(
+        Arc::strong_count(&second),
+        2,
+        "the callback came back unrun"
+    );
+    sink.complete();
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    assert_eq!(second.load(Ordering::SeqCst), 0);
+    callback();
     assert_eq!(second.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn single_use_source_fires_once_when_its_frame_is_taken() {
+fn single_use_source_graceful_fire_follows_the_taken_frame() {
     let source = SingleUseSource::wrap(frame(1));
     source.clone().add_downstream(Arc::new(Told::default()));
     let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 0, "the frame is still there");
     assert_eq!(pull_all(&*source), 1);
     assert_eq!(fired.load(Ordering::SeqCst), 1);
@@ -117,30 +144,68 @@ fn single_use_source_fires_once_when_its_frame_is_taken() {
 }
 
 #[test]
-fn single_use_source_forced_completion_fires_once_and_late_registration_at_once() {
-    let source = SingleUseSource::wrap(frame(1));
-    let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+fn single_use_source_forced_fire_follows_the_cancel_of_the_untaken_frame() {
+    let released = Arc::new(AtomicUsize::new(0));
+    let source = SingleUseSource::wrap(tracked(1, &released));
+    let seen = Arc::new(AtomicUsize::new(9));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
     source.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
-    source.on_complete(counting(&fired));
-    assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
-    source.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 2);
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "released before the fire");
+    let late = Arc::new(AtomicUsize::new(0));
+    assert!(source.on_complete(counting(&late)).is_ok());
+    assert_eq!(late.load(Ordering::SeqCst), 1, "registered after: at once");
 }
 
 #[test]
 fn hot_source_fires_once_at_completion_with_or_without_a_receiver() {
     let source = Arc::new(LatticeHotSource::new());
     let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 0);
     source.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     source.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
-    source.on_complete(counting(&fired));
-    assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
+    let late = Arc::new(AtomicUsize::new(0));
+    assert!(source.on_complete(counting(&late)).is_ok());
+    assert_eq!(late.load(Ordering::SeqCst), 1, "registered after: at once");
+}
+
+#[test]
+fn hot_source_reopened_waits_for_the_next_completion() {
+    let source = Arc::new(LatticeHotSource::new());
+    source.complete();
+    source.clone().add_downstream(Arc::new(Told::default()));
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(source.on_complete(counting(&fired)).is_ok());
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "live again: not yet");
+    source.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
+struct Panicking;
+
+impl LatticeTerminal for Panicking {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for Panicking {
+    fn push(&self, _frame: FrameBox) {}
+    fn on_complete(&self) {
+        panic!("receiver failed");
+    }
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn a_receiver_that_panics_in_on_complete_still_gets_the_callback_run() {
+    let source = Arc::new(LatticeHotSource::new());
+    source.clone().add_downstream(Arc::new(Panicking));
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(source.on_complete(counting(&fired)).is_ok());
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| source.complete()));
+    assert!(outcome.is_err());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -150,9 +215,13 @@ fn hot_source_with_a_receiver_fires_after_the_receiver_is_told() {
     source.clone().add_downstream(receiver.clone());
     let seen = Arc::new(AtomicUsize::new(usize::MAX));
     let (told, record) = (receiver.clone(), seen.clone());
-    source.on_complete(Box::new(move || {
-        record.store(told.0.load(Ordering::SeqCst), Ordering::SeqCst);
-    }));
+    assert!(
+        source
+            .on_complete(Box::new(move || {
+                record.store(told.0.load(Ordering::SeqCst), Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
     source.complete();
     assert_eq!(
         seen.load(Ordering::SeqCst),
@@ -182,11 +251,14 @@ impl LatticeSource for Stubbed {
 }
 
 #[test]
-fn the_stub_drops_the_callback_without_running_it() {
+fn the_stub_refuses_and_hands_the_callback_back_unrun() {
     let source = Stubbed;
     let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+    let callback = source
+        .on_complete(counting(&fired))
+        .expect_err("the stub registers nothing");
     source.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 0);
-    assert_eq!(Arc::strong_count(&fired), 1, "the callback was dropped");
+    callback();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "it is the same callback");
 }

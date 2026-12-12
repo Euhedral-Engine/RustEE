@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::{FrameSink, LatticeSource};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
+use euhedral_data_structures::sync::Callback;
 
 use crate::sync::{AtomicUsize, Ordering};
 use crate::work_pool::{Deferrable, WorkPool, WorkSource};
@@ -139,6 +140,11 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     /// Refuses every offer and completes all sources at once. Idempotent and thread safe.
     pub fn complete(&self) {
         self.pool.complete();
+    }
+
+    /// See [`WorkPool::on_complete`]. Thread safe.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.pool.on_complete(callback)
     }
 
     /// Whether the underlying pool is complete. Thread safe.

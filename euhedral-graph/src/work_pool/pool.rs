@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::frames::{FrameBox, TypedFrame};
@@ -12,6 +12,7 @@ use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycle
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::pool::PoolCapacityError;
 use euhedral_data_structures::queues::queue_utils::{MAX_SIZE, unsigned_multiply_high};
+use euhedral_data_structures::sync::{Callback, ClaimCell};
 
 use super::source::{Readiness, WorkSource, WorkSourceSpec};
 use super::waiting::Deferrable;
@@ -21,6 +22,25 @@ use crate::clock::Clock;
 pub(crate) const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
+
+/// The callback of [`WorkPool::on_complete`] and how many sources have yet to report.
+struct Countdown {
+    left: AtomicUsize,
+    callback: ClaimCell<Option<Callback>>,
+}
+
+impl Countdown {
+    /// Counts one source out; the last runs the callback unless the registration was refused.
+    fn source_done(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(mut cell) = self.callback.try_claim()
+            && let Some(callback) = cell.take()
+        {
+            drop(cell);
+            callback();
+        }
+    }
+}
 
 /// Why a [`WorkPool`] or [`WorkSource`] was not built.
 #[derive(Debug)]
@@ -337,6 +357,31 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         for source in &self.sources {
             source.drop_held();
         }
+    }
+
+    /// Runs `callback` once every source has released what it holds (see [`WorkSource::on_complete`]), on the
+    /// thread of the last one to do so; at once if they all have. Hands the callback back, unrun, when a source
+    /// already has a callback or another registration is in progress. Thread safe; the callback must not wait.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        let countdown = Arc::new(Countdown {
+            left: AtomicUsize::new(self.sources.len()),
+            callback: ClaimCell::new(Some(callback)),
+        });
+        for source in &self.sources {
+            let counting = countdown.clone();
+            if source
+                .on_complete(Box::new(move || counting.source_done()))
+                .is_err()
+            {
+                // The registrations made so far find the callback gone.
+                let mut cell = countdown
+                    .callback
+                    .try_claim()
+                    .expect("no source has run it");
+                return Err(cell.take().expect("held until a source runs it"));
+            }
+        }
+        Ok(())
     }
 
     /// Whether [`complete`](Self::complete) was called (or the lattice completed the sources).

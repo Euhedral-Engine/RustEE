@@ -6,6 +6,7 @@
 //! ([`crate::Backend`]); an allocation holds the [`Claim`] that accounts for it, and dropping the claim gives the bytes
 //! back to the location.
 
+use euhedral_data_structures::sync::Callback;
 use std::fmt;
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -1509,15 +1510,15 @@ impl LatticeSource for GiveBacks {
     }
 
     fn complete(&self) {
-        self.downstream.complete();
+        self.downstream.complete_and_fire();
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
     }
 
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        self.downstream.on_complete(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

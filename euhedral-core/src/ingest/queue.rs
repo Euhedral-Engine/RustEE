@@ -9,7 +9,7 @@ use euhedral_data_structures::queues::partitioned::{
     PartitionedConsumer, PartitionedPointerMpscQueue, PartitionedProducer,
 };
 use euhedral_data_structures::queues::queue::{Multi, Single};
-use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope};
+use euhedral_data_structures::sync::{Callback, ClaimCell, ClaimGuard, HotScope};
 use std::any::Any;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
@@ -198,13 +198,25 @@ impl QueueSource {
             )
     }
 
-    /// Closes publication and completes the source, leaving what is queued.
+    /// Closes publication and completes the source, leaving what is queued, then runs its completion callback.
     pub(super) fn close(&self) {
+        self.close_unfired();
+        self.downstream.fire_completion();
+    }
+
+    /// Closes publication and completes the source without running its completion callback: the caller still
+    /// has queued frames to release, then calls [`fire_completion`](Self::fire_completion).
+    pub(super) fn close_unfired(&self) {
         self.entries.close();
         fence(Ordering::SeqCst);
         // Java forgets the demand (`lazySet(0)`) before it tells the receiver.
         self.demand.store(0, Ordering::Release);
         self.downstream.complete();
+    }
+
+    /// Runs the completion callback, once.
+    pub(super) fn fire_completion(&self) {
+        self.downstream.fire_completion();
     }
 
     /// Completes the source the way its owner does.
@@ -550,8 +562,8 @@ impl LatticeSource for QueueSource {
         self.downstream.is_complete()
     }
 
-    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
-        self.downstream.on_complete(callback);
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 
     #[doc(hidden)]

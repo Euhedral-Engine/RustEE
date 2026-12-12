@@ -8,6 +8,7 @@ use euhedral_data_structures::sync::{Callback, CompletionHook};
 use std::cell::UnsafeCell;
 use std::error::Error;
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -286,8 +287,12 @@ impl DownstreamSlot {
         }
     }
 
-    /// Completes the slot; the call that does so tells a live receiver `on_complete`, then runs the callback
-    /// of [`on_complete`](Self::on_complete). Returns whether this call completed it.
+    /// Completes the slot; the call that does so tells a live receiver `on_complete`. Returns whether this call
+    /// completed it.
+    ///
+    /// It does not run the callback of [`on_complete`](Self::on_complete): the source calls
+    /// [`fire_completion`](Self::fire_completion) once it has released what it holds. If the receiver panics, the
+    /// callback runs before the panic leaves.
     pub fn complete(&self) -> bool {
         if self
             .complete
@@ -299,17 +304,32 @@ impl DownstreamSlot {
         if self.live.swap(false, Ordering::SeqCst) {
             // SAFETY: the swap saw `live` set, which was after the receiver was written; nothing writes it again.
             if let Some(receiver) = unsafe { (*self.receiver.get()).as_ref() } {
+                let guard = self.hook.fire_on_drop();
                 receiver.on_complete();
+                mem::forget(guard);
             }
         }
-        self.hook.fire();
         true
     }
 
-    /// Runs `callback` once the slot has completed, at once if it already has. A later registration replaces an
-    /// earlier one that has not run. Thread safe; the callback runs on the completing thread and must not wait.
-    pub fn on_complete(&self, callback: Callback) {
-        self.hook.register(callback);
+    /// Completes the slot, then runs the callback: for a source with nothing left to release.
+    pub fn complete_and_fire(&self) -> bool {
+        let completed = self.complete();
+        self.fire_completion();
+        completed
+    }
+
+    /// Runs the callback of [`on_complete`](Self::on_complete), once. The source calls it when its own release
+    /// has finished.
+    pub fn fire_completion(&self) {
+        self.hook.fire();
+    }
+
+    /// Runs `callback` once the source calls [`fire_completion`](Self::fire_completion), at once if it already
+    /// has. Hands the callback back when one is registered or another registration is in progress. Thread safe;
+    /// the callback runs on the firing thread and must not wait.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.hook.register(callback)
     }
 
     #[inline]
