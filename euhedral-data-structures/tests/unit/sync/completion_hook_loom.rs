@@ -46,21 +46,25 @@ fn loom_two_registrations_racing_each_other_accept_one_and_refuse_the_other() {
             .iter()
             .map(|count| {
                 let (hook, count) = (hook.clone(), count.clone());
-                thread::spawn(move || hook.register(counting(&count)).is_ok())
+                thread::spawn(move || hook.register(counting(&count)).err())
             })
             .collect();
-        let accepted: Vec<bool> = registrants.into_iter().map(|t| t.join().unwrap()).collect();
+        let refused: Vec<Option<Callback>> =
+            registrants.into_iter().map(|t| t.join().unwrap()).collect();
         assert!(
-            accepted.iter().any(|&ok| ok),
+            refused.iter().any(Option::is_none),
             "a free hook accepts one of them"
         );
         assert!(hook.fire());
-        for (count, accepted) in counts.iter().zip(accepted) {
-            assert_eq!(
-                count.load(StdOrdering::SeqCst),
-                usize::from(accepted),
-                "an accepted callback ran once, a refused one never"
-            );
+        for (count, refused) in counts.iter().zip(refused) {
+            match refused {
+                None => assert_eq!(count.load(StdOrdering::SeqCst), 1, "accepted: ran once"),
+                Some(callback) => {
+                    assert_eq!(count.load(StdOrdering::SeqCst), 0, "refused: never ran");
+                    callback();
+                    assert_eq!(count.load(StdOrdering::SeqCst), 1, "it came back whole");
+                }
+            }
         }
     });
 }

@@ -72,21 +72,22 @@ fn queue_source_graceful_completion_fires_once_after_the_queue_drains() {
     let sink = QueueIngestSink::new();
     let source = sink.delegate();
     source.clone().add_downstream(Arc::new(Told::default()));
-    let fired = Arc::new(AtomicUsize::new(0));
-    assert!(source.on_complete(counting(&fired)).is_ok());
-    assert!(sink.offer(frame(1)).is_ok());
+    let (released, seen) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(9)));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+    assert!(sink.offer(tracked(1, &released)).is_ok());
     sink.complete_gracefully();
-    assert_eq!(fired.load(Ordering::SeqCst), 0, "a frame is still queued");
+    assert_eq!(seen.load(Ordering::SeqCst), 9, "a frame is still queued");
     assert_eq!(pull_all(&*source), 1);
     assert_eq!(
         pull_all(&*source),
         0,
         "the visit that finds it empty ends it"
     );
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "the frame was handed on");
+    assert_eq!(sink.size(), 0);
     sink.complete();
     source.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
+    assert_eq!(released.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -132,15 +133,16 @@ fn a_second_registration_is_refused_and_hands_the_callback_back() {
 
 #[test]
 fn single_use_source_graceful_fire_follows_the_taken_frame() {
-    let source = SingleUseSource::wrap(frame(1));
+    let released = Arc::new(AtomicUsize::new(0));
+    let source = SingleUseSource::wrap(tracked(1, &released));
     source.clone().add_downstream(Arc::new(Told::default()));
-    let fired = Arc::new(AtomicUsize::new(0));
-    assert!(source.on_complete(counting(&fired)).is_ok());
-    assert_eq!(fired.load(Ordering::SeqCst), 0, "the frame is still there");
+    let seen = Arc::new(AtomicUsize::new(9));
+    assert!(source.on_complete(seeing(&released, &seen)).is_ok());
+    assert_eq!(seen.load(Ordering::SeqCst), 9, "the frame is still there");
     assert_eq!(pull_all(&*source), 1);
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "it was taken and dropped");
     source.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
+    assert_eq!(released.load(Ordering::SeqCst), 1, "never twice");
 }
 
 #[test]

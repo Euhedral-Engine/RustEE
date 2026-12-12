@@ -501,9 +501,17 @@ fn pull_decrements_pending_before_invoking_consumer() {
     );
 }
 
-fn counting(count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
-    let count = count.clone();
+/// A callback that counts its runs, after checking that no operation of `io` is still pending.
+fn counting(io: &Arc<AsyncIo>, count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
+    let (io, count) = (Arc::downgrade(io), count.clone());
     Box::new(move || {
+        if let Some(io) = io.upgrade() {
+            assert_eq!(
+                io.pending(),
+                0,
+                "the callback ran with an operation pending"
+            );
+        }
         count.fetch_add(1, Ordering::SeqCst);
     })
 }
@@ -521,7 +529,7 @@ fn on_complete_waits_for_the_pending_operation_of_a_graceful_completion() {
         .clone()
         .add_downstream(Arc::new(RecordingReceiver::default()));
     let fired = Arc::new(AtomicUsize::new(0));
-    assert!(io.on_complete(counting(&fired)).is_ok());
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
 
     let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
     io.recv(
@@ -561,13 +569,13 @@ fn on_complete_waits_for_the_pending_operation_of_a_graceful_completion() {
 fn on_complete_fires_once_after_a_forced_completion_and_at_once_when_registered_late() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
     let fired = Arc::new(AtomicUsize::new(0));
-    assert!(io.on_complete(counting(&fired)).is_ok());
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 0);
     io.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     io.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
-    assert!(io.on_complete(counting(&fired)).is_ok());
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
 }
 
@@ -575,7 +583,7 @@ fn on_complete_fires_once_after_a_forced_completion_and_at_once_when_registered_
 fn on_complete_fires_at_once_when_a_graceful_completion_has_nothing_pending() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
     let fired = Arc::new(AtomicUsize::new(0));
-    assert!(io.on_complete(counting(&fired)).is_ok());
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
     io.complete_gracefully();
     assert_eq!(fired.load(Ordering::SeqCst), 1);
 }

@@ -708,11 +708,12 @@ impl<T: Transport> StageEngineShared<T> {
         }
     }
 
-    /// Fires the completion once the graph has completed, and after a forced close once the give-up drain
-    /// has finished. A graph completes when its last quantum retires, so a graceful or kill fire has none live.
+    /// Fires the completion once the graph has completed, and after a forced close or a kill once a give-up drain
+    /// that began after it has finished. A graph completes when its last quantum retires, so a graceful or kill fire has none live.
     fn try_fire_completion(&self) {
+        let hard = self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
         if self.graph_reported.load(Ordering::SeqCst)
-            && (!self.forced_closed.load(Ordering::SeqCst) || self.given_up.load(Ordering::SeqCst))
+            && (!hard || self.given_up.load(Ordering::SeqCst))
         {
             self.completion.fire();
         }
@@ -768,9 +769,10 @@ impl<T: Transport> StageEngineShared<T> {
                 return;
             };
             self.give_up_needed.store(false, Ordering::SeqCst);
-            // Read once inside the claim: a drain that began after the forced close has given up every frame
-            // offered before it.
-            let forced = self.forced_closed.load(Ordering::SeqCst);
+            // Read once inside the claim: a drain that began after the forced close or the kill has given up
+            // every frame offered before it.
+            let forced =
+                self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
             let dead_letters = self.dead_letters.as_ref();
             let mut drained = 0usize;
             ready.drain_all(|frame| {

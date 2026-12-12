@@ -2603,6 +2603,18 @@ fn graceful_shutdown_completes_immediately_with_long_deadline_op_finished_early(
         DefaultExecutor::new().run(frame);
     }
 
+    let raw_live = Arc::new(AtomicUsize::new(usize::MAX));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (probe, record, runs) = (Arc::downgrade(&engine), raw_live.clone(), fired.clone());
+    assert!(
+        engine
+            .on_complete(Box::new(move || {
+                record.store(probe.upgrade().unwrap().graph.live(), Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+
     // Begin graceful shutdown while the op is in flight, then complete it early.
     engine.complete_gracefully();
     assert!(!engine.is_complete());
@@ -2620,6 +2632,10 @@ fn graceful_shutdown_completes_immediately_with_long_deadline_op_finished_early(
     assert_eq!(engine.pending(), 0);
     assert!(engine.is_complete());
     assert!(rx.is_completed());
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "the callback ran once");
+    // The orphaned timer is the one quantum the graph still counts: graceful completion ends the graph over it.
+    assert_eq!(engine.live(), 0);
+    assert_eq!(raw_live.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -2924,6 +2940,64 @@ fn a_forced_close_that_loses_the_give_up_claim_fires_when_the_holder_has_given_u
     let handed = engine.pull(
         &mut |frame| {
             engine.complete();
+            seen_inside = Some(seen.runs.load(Ordering::SeqCst));
+            drop(frame);
+        },
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(handed, 1);
+    assert_eq!(seen_inside, Some(0), "the holder's drain had not run yet");
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "fired once, after it");
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0, "nothing left");
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+    assert!(
+        seen.released.load(Ordering::SeqCst),
+        "the given-up frames were gone"
+    );
+}
+
+#[test]
+fn a_kill_that_loses_the_give_up_claim_fires_when_the_holder_has_given_up() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+    let seen = Arc::new(Seen::default());
+    let released = [
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    ];
+    for (id, flag) in [7, 8].into_iter().zip(&released) {
+        transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+        engine
+            .start_quantum(blocking_unit_quantum(id, DropTracker(flag.clone())), None)
+            .unwrap();
+    }
+    let all_released = released.clone();
+    assert!(
+        engine
+            .on_complete(probing(&engine, &seen, move || {
+                all_released.iter().all(|flag| flag.load(Ordering::SeqCst))
+            }))
+            .is_ok()
+    );
+    // Retire both into `completed`, handing neither out.
+    while engine.live() > 0 {
+        let mut step_frames = Vec::new();
+        source.pull(&mut |fr| step_frames.push(fr), &mut |_| false, u64::MAX);
+        for fr in step_frames {
+            DefaultExecutor::new().run(fr);
+        }
+    }
+    assert_eq!(engine.pending(), 2);
+    // The consumer closes the engine while the pull holds the ready queue, so the give-up drain cannot enter.
+    let mut seen_inside = None;
+    let handed = engine.pull(
+        &mut |frame| {
+            engine.kill_all_and_complete();
             seen_inside = Some(seen.runs.load(Ordering::SeqCst));
             drop(frame);
         },
