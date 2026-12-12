@@ -152,10 +152,11 @@ lattice.close_gracefully(Duration::from_secs(10)).wait();
 
 `close()` and `close_gracefully(bound)` stop ingest and return a `CloseHandle` at once, from any
 thread, a lattice worker included. `close()` does not wait for the lattice to drain: queued frames
-that no worker has taken are dropped with no lifecycle call. `close_gracefully` first waits up to `bound` for the lattice
-to drain. Sources still attached are not completed. `handle.wait()` blocks until the shutdown has
-finished (a lattice worker must not call it) and `handle.is_finished()` asks without blocking; the
-handle is `Clone`, `Send` and `Sync`. Dropping the lattice calls `close()` and does not wait.
+are dropped with no lifecycle call, though a worker still inside a frame may run more when that
+frame returns. `close_gracefully` first waits up to `bound` for the lattice to drain. Sources
+still attached are not completed. `handle.wait()` blocks until the shutdown has finished (a
+lattice worker must not call it) and `handle.is_finished()` asks without blocking; the handle is
+`Clone`, `Send` and `Sync`. Dropping the lattice calls `close()` and does not wait.
 
 The ingest sinks, all ready-made `LatticeSource`s:
 
