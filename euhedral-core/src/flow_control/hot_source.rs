@@ -8,7 +8,7 @@
 //!
 //! A receiver that is detached may still be in the hands of a pusher that read it just before, and Java's collector
 //! keeps it alive; here the receiver stays in its [`Link`] until the source drops. The link is installed once, removed
-//! once (by `complete`), and then pushed onto the `retired` stack, which is read again only when the source drops. A
+//! once (by `complete`), and then kept in `retired`, which is read again only when the source drops. A
 //! complete source stays complete and refuses a new downstream.
 
 // The links the source installed are freed only when it drops, so a pusher may read one through a shared reference.
@@ -35,11 +35,9 @@ type AfterEach = Box<dyn Fn() + Send + Sync>;
 /// The `downstream` word of a completed source. Never the address of a link: no allocation sits at address 8.
 const COMPLETE: *mut Link = ptr::without_provenance_mut(8);
 
-/// A receiver the source installed. Its allocation lives until the source drops.
+/// The receiver the source installed. Its allocation lives until the source drops.
 struct Link {
     receiver: FastReceiver,
-    /// The link retired before this one. Stored once, before this link is published on `retired`.
-    next: AtomicPtr<Link>,
 }
 
 // A pusher on any thread reads `receiver` through a shared reference to the link.
@@ -108,7 +106,7 @@ pub struct LatticeHotSource {
     after_each: Option<AfterEach>,
     /// Null, a published link, or [`COMPLETE`].
     downstream: AtomicPtr<Link>,
-    /// Links that were installed and then removed, newest first.
+    /// The link that was installed and then removed, once, by the call that completed the source.
     retired: AtomicPtr<Link>,
     /// Fires when the source completes.
     hook: CompletionHook,
@@ -205,22 +203,8 @@ impl LatticeHotSource {
 
     /// Keeps `link`, which this call has just removed from `downstream`, until the source drops.
     fn retire(&self, link: *mut Link) {
-        // SAFETY: the caller removed the link from `downstream`, so it is no one's but the stack's from here on, and
-        // it is kept until the source drops.
-        let link_ref = unsafe { &*link };
-        let mut head = self.retired.load(Ordering::Relaxed);
-        loop {
-            link_ref.next.store(head, Ordering::Relaxed);
-            match self.retired.compare_exchange_weak(
-                head,
-                link,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(observed) => head = observed,
-            }
-        }
+        // Only the call whose swap removed the link gets here, and the source reads `retired` only when it drops.
+        self.retired.store(link, Ordering::Relaxed);
     }
 }
 
@@ -232,16 +216,14 @@ impl Drop for LatticeHotSource {
         } else {
             installed
         };
-        for head in [
+        for link in [
             installed,
             std::mem::replace(self.retired.get_mut(), ptr::null_mut()),
         ] {
-            let mut next = head;
-            while !next.is_null() {
-                // SAFETY: `&mut self` means no pusher or lifecycle call is running. Each link is either installed
-                // or on the stack, never both, and was made by `Box::into_raw`.
-                let link = unsafe { Box::from_raw(next) };
-                next = link.next.load(Ordering::Relaxed);
+            if !link.is_null() {
+                // SAFETY: `&mut self` means no pusher or lifecycle call is running. The link is either installed
+                // or retired, never both, and was made by `Box::into_raw`.
+                drop(unsafe { Box::from_raw(link) });
             }
         }
     }
@@ -254,7 +236,6 @@ impl LatticeSource for LatticeHotSource {
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
         let link = Box::into_raw(Box::new(Link {
             receiver: FastReceiver::from_receiver(downstream.clone()),
-            next: AtomicPtr::new(ptr::null_mut()),
         }));
         let mut observed = self.downstream.load(Ordering::Acquire);
         loop {

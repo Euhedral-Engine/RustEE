@@ -22,6 +22,7 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{
     AbstractExecutor, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
+    contain_completion_panic,
 };
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::DeadLetterHandle;
@@ -716,7 +717,9 @@ impl<T: Transport> StageEngineShared<T> {
         if self.graph_reported.load(Ordering::SeqCst)
             && (!hard || self.given_up.load(Ordering::SeqCst))
         {
-            self.completion.fire();
+            contain_completion_panic(|| {
+                self.completion.fire();
+            });
         }
     }
 

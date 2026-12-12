@@ -271,12 +271,9 @@ impl<F> WorkSource<F> {
         self.dead_letters.set(handle)
     }
 
-    /// Closes the downstream slot without draining held frames yet. A panic from the receiver is logged and goes
-    /// no further.
+    /// Closes the downstream slot without draining held frames yet.
     pub(super) fn close_downstream(&self) {
-        contain_completion_panic(|| {
-            self.downstream.complete();
-        });
+        self.downstream.complete();
     }
 
     /// Runs `notify` when the source has released what it holds, once. Meant for the pool, once, as it is built.

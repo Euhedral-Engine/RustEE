@@ -3,9 +3,10 @@ use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
 use crate::frames::FrameHeader;
 use crate::generics::LatticeTerminal;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Barrier, Mutex, Weak};
 use std::thread;
+use std::time::{Duration, Instant};
 
 fn attached() -> (Arc<LatticeHotSource>, Arc<TestReceiver>) {
     let source = Arc::new(LatticeHotSource::new());
@@ -285,22 +286,29 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
     source.clone().add_downstream(first.clone());
     let kept = Arc::downgrade(&first);
     drop(first);
-    let mut refused = Vec::new();
+    let late = Arc::new(Tally::default());
+    let started = AtomicBool::new(false);
 
     thread::scope(|scope| {
         let pusher = scope.spawn(|| {
             for id in 0..FRAMES {
                 source.accept(Counted::new(id, &outcomes));
+                if id == FRAMES / 4 {
+                    started.store(true, Ordering::SeqCst);
+                }
             }
         });
-        // The receiver is owned by the source alone once attached.
-        for _ in 0..CYCLES {
-            source.complete();
-            let late = Arc::new(Tally::default());
-            source.clone().add_downstream(late.clone());
-            refused.push(late);
+        // The pusher is mid-run when the source completes. The receiver is owned by the source alone once attached.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !started.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "the pusher never reached its first frames"
+            );
             thread::yield_now();
         }
+        source.complete();
+        source.clone().add_downstream(late.clone());
         pusher.join().unwrap();
     });
 
@@ -311,13 +319,12 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
         tally.pushes.load(Ordering::SeqCst),
         outcomes.finished.load(Ordering::SeqCst)
     );
+    assert!(tally.pushes.load(Ordering::SeqCst) > 0);
     assert_eq!(tally.completes.load(Ordering::SeqCst), 1);
     assert_eq!(tally.upstreams.load(Ordering::SeqCst), 1);
     assert_eq!(tally.errors.load(Ordering::SeqCst), 0);
-    for late in &refused {
-        assert_eq!(late.errors.load(Ordering::SeqCst), 1);
-        assert_eq!(late.upstreams.load(Ordering::SeqCst), 0);
-    }
+    assert_eq!(late.errors.load(Ordering::SeqCst), 1);
+    assert_eq!(late.upstreams.load(Ordering::SeqCst), 0);
 }
 
 #[test]

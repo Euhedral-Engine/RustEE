@@ -299,11 +299,10 @@ impl DownstreamSlot {
     }
 
     /// Completes the slot; the call that does so tells a live receiver `on_complete`. Returns whether this call
-    /// completed it.
+    /// completed it. A panic from the receiver is logged and goes no further.
     ///
     /// It does not run the callback of [`on_complete`](Self::on_complete): the source calls
-    /// [`fire_completion`](Self::fire_completion) once it has released what it holds, also if the receiver
-    /// panics: a source that holds something releases it, then fires.
+    /// [`fire_completion`](Self::fire_completion) once it has released what it holds.
     pub fn complete(&self) -> bool {
         if self
             .complete
@@ -315,17 +314,16 @@ impl DownstreamSlot {
         if self.live.swap(false, Ordering::SeqCst) {
             // SAFETY: the swap saw `live` set, which was after the receiver was written; nothing writes it again.
             if let Some(receiver) = unsafe { (*self.receiver.get()).as_ref() } {
-                receiver.on_complete();
+                contain_completion_panic(|| receiver.on_complete());
             }
         }
         true
     }
 
-    /// Completes the slot, then runs the callback: for a source with nothing left to release. A panic from the
-    /// receiver is logged and goes no further.
+    /// Completes the slot, then runs the callback: for a source with nothing left to release. Returns what
+    /// [`complete`](Self::complete) does.
     pub fn complete_and_fire(&self) -> bool {
-        let mut completed = false;
-        contain_completion_panic(|| completed = self.complete());
+        let completed = self.complete();
         self.fire_completion();
         completed
     }

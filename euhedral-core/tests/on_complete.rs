@@ -3,7 +3,7 @@
 
 use euhedral_core::flow_control::LatticeHotSource;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink, SingleUseSource};
 use euhedral_data_structures::sync::Callback;
 use std::sync::Arc;
@@ -250,6 +250,19 @@ fn hot_source_fires_after_the_receiver_is_told() {
     );
     source.complete();
     assert_eq!(seen.load(Ordering::SeqCst), 1, "the receiver was told");
+}
+
+#[test]
+fn complete_and_fire_with_a_panicking_receiver_returns_true_and_fires_once() {
+    let slot = DownstreamSlot::new();
+    let source: Arc<dyn LatticeSource> = Arc::new(LatticeHotSource::new());
+    slot.attach(source, Arc::new(Panicking));
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(slot.on_complete(counting(&fired)).is_ok());
+    assert!(slot.complete_and_fire(), "this call completed it");
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert!(!slot.complete_and_fire(), "the second call did not");
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
 }
 
 #[test]

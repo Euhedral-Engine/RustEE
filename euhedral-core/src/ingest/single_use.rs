@@ -7,7 +7,7 @@
 #![allow(unsafe_code, reason = "the compare-and-set winner owns the frame")]
 
 use crate::frames::{FrameBox, FrameError};
-use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource, contain_completion_panic};
+use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::sync::Callback;
 use std::any::Any;
 use std::cell::UnsafeCell;
@@ -213,9 +213,7 @@ impl LatticeSource for SingleUseSource {
     /// Completes the source, cancelling the frame if it was not taken.
     fn complete(&self) {
         // The callback runs after the release even if the receiver panics.
-        contain_completion_panic(|| {
-            self.downstream.complete();
-        });
+        self.downstream.complete();
         self.cancel_untaken();
         self.downstream.fire_completion();
     }

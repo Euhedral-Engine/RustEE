@@ -3,7 +3,7 @@ use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};
 use crate::frames::{
     Chain, FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, TypedFrame,
 };
-use crate::generics::{FrameSink, LatticeSource, contain_completion_panic};
+use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
 use euhedral_data_structures::pool::{PoolRecycler, SinglePool};
 use std::cell::UnsafeCell;
@@ -163,7 +163,7 @@ impl Shared {
     /// Ends the source once no chain is left: completes it, cancels what a kill left queued, then runs its
     /// completion callback.
     fn end(&self) {
-        contain_completion_panic(|| self.source.close_unfired());
+        self.source.close_unfired();
         self.cancel_queued(&self.source);
         self.source.fire_completion();
     }

@@ -2883,6 +2883,39 @@ fn a_graceful_close_fires_the_callback_with_nothing_pending_and_no_quantum_live(
     assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "never twice");
 }
 
+/// A receiver that panics when told the source completed.
+struct PanickingReceiver;
+
+impl LatticeTerminal for PanickingReceiver {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for PanickingReceiver {
+    fn push(&self, _frame: FrameBox) {}
+
+    fn on_complete(&self) {
+        panic!("receiver failed");
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn a_forced_close_with_a_panicking_receiver_returns_and_fires_once() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    source.clone().add_downstream(Arc::new(PanickingReceiver));
+    let seen = Arc::new(Seen::default());
+    assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
+    engine.complete();
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
+    engine.complete();
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "never twice");
+}
+
 #[test]
 fn the_graph_completing_by_itself_reaches_the_completion_callback() {
     let transport = FakeTransport::new();

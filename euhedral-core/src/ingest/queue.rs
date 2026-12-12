@@ -2,7 +2,6 @@ use super::IngestSink;
 use crate::frames::{FrameBox, FrameError};
 use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverKind, FrameSink, LatticeReceiver, LatticeSource,
-    contain_completion_panic,
 };
 use euhedral_data_structures::atomics::{CachePadded, ClosableCount, Leaving};
 use euhedral_data_structures::queues::PointerSlot;
@@ -201,7 +200,7 @@ impl QueueSource {
 
     /// Closes publication and completes the source, leaving what is queued, then runs its completion callback.
     pub(super) fn close(&self) {
-        contain_completion_panic(|| self.close_unfired());
+        self.close_unfired();
         self.downstream.fire_completion();
     }
 

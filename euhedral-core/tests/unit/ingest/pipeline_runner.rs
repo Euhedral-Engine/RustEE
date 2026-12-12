@@ -517,7 +517,7 @@ fn a_failing_downstream_completion_still_cancels_queued_chains() {
         .delegate()
         .add_downstream(Arc::new(FailingCompletion));
     let outcome = runner.submit(1).unwrap();
-    assert!(panic::catch_unwind(AssertUnwindSafe(|| runner.complete())).is_err());
+    runner.complete();
     assert_eq!(status(outcome), Status::Cancelled);
     assert_eq!(runner.size(), 0);
     assert!(runner.is_complete());
