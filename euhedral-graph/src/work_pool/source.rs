@@ -1,7 +1,7 @@
 //! The lattice source that serves one partition.
 
 use std::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
@@ -11,7 +11,7 @@ use euhedral_core::generics::{
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
-use euhedral_data_structures::sync::Callback;
+use euhedral_data_structures::sync::{Callback, CompletionHook};
 
 use super::pool::{DEFAULT_CHUNK, WorkPoolError};
 use super::waiting::{Deferrable, Deferred, Wait};
@@ -137,6 +137,8 @@ pub struct WorkSource<F> {
     partition: usize,
     timelines: usize,
     downstream: DownstreamSlot,
+    /// The pool's own notification: fires where `downstream`'s callback does, and is never the user's slot.
+    released: CompletionHook,
     clock: Clock,
     readiness: Option<Arc<Readiness>>,
     ordered: bool,
@@ -162,6 +164,7 @@ impl<F: Deferrable> WorkSource<F> {
             partition: spec.partition,
             timelines: spec.timelines,
             downstream: DownstreamSlot::new(),
+            released: CompletionHook::new(),
             clock: spec.clock,
             readiness: spec.readiness,
             ordered: spec.ordered,
@@ -268,8 +271,22 @@ impl<F> WorkSource<F> {
     }
 
     /// Closes the downstream slot without draining held frames yet.
+    /// If the receiver panics, the callbacks run before the panic leaves, with the held frames not yet released.
     pub(super) fn close_downstream(&self) {
-        self.downstream.complete();
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.downstream.complete())) {
+            self.fire_completion();
+            resume_unwind(panic);
+        }
+    }
+
+    /// Runs `notify` when the source has released what it holds, once. Meant for the pool, once, as it is built.
+    pub(super) fn on_released(&self, notify: Callback) -> Result<(), Callback> {
+        self.released.register(notify)
+    }
+
+    fn fire_completion(&self) {
+        self.released.fire();
+        self.downstream.fire_completion();
     }
 
     /// Releases the frames still held without running or finalizing them, then runs the completion callback.
@@ -279,7 +296,7 @@ impl<F> WorkSource<F> {
         if let Some(mut state) = self.state.try_enter() {
             (self.drain_fn)(&mut state, self.dead_letters.get());
             drop(state);
-            self.downstream.fire_completion();
+            self.fire_completion();
         }
     }
 

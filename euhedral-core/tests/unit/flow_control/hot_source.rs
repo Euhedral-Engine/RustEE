@@ -182,6 +182,40 @@ fn a_complete_source_reopens_with_a_new_downstream() {
 }
 
 #[test]
+fn a_reopen_while_the_completion_has_not_fired_is_refused_and_changes_nothing() {
+    let source = Arc::new(LatticeHotSource::new());
+    // The state between the swap that completes the source and the fire that follows it.
+    source.downstream.store(COMPLETE, Ordering::SeqCst);
+    let fired = Arc::new(AtomicUsize::new(0));
+    let count = fired.clone();
+    assert!(
+        source
+            .on_complete(Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+
+    let early = TestReceiver::new();
+    source.clone().add_downstream(early.clone());
+    assert_eq!(early.errors(), ["the source already has a downstream"]);
+    assert!(early.upstream.lock().unwrap().is_none());
+    assert!(source.is_complete());
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        0,
+        "the registration still waits"
+    );
+
+    assert!(source.hook.fire());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    let late = TestReceiver::new();
+    source.clone().add_downstream(late.clone());
+    assert!(late.errors().is_empty());
+    assert!(!source.is_complete(), "once fired, the reopen works");
+}
+
+#[test]
 fn has_nothing_to_pull_and_ignores_demand() {
     let (source, receiver) = attached();
     source.request(u64::MAX);

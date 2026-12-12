@@ -200,8 +200,11 @@ impl QueueSource {
 
     /// Closes publication and completes the source, leaving what is queued, then runs its completion callback.
     pub(super) fn close(&self) {
-        self.close_unfired();
+        let closed = panic::catch_unwind(AssertUnwindSafe(|| self.close_unfired()));
         self.downstream.fire_completion();
+        if let Err(panic) = closed {
+            panic::resume_unwind(panic);
+        }
     }
 
     /// Closes publication and completes the source without running its completion callback: the caller still

@@ -8,7 +8,6 @@ use euhedral_data_structures::sync::{Callback, CompletionHook};
 use std::cell::UnsafeCell;
 use std::error::Error;
 use std::fmt;
-use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -291,8 +290,8 @@ impl DownstreamSlot {
     /// completed it.
     ///
     /// It does not run the callback of [`on_complete`](Self::on_complete): the source calls
-    /// [`fire_completion`](Self::fire_completion) once it has released what it holds. If the receiver panics, the
-    /// callback runs before the panic leaves.
+    /// [`fire_completion`](Self::fire_completion) once it has released what it holds, also if the receiver
+    /// panics: a source that holds something releases it, fires, then lets the panic go on.
     pub fn complete(&self) -> bool {
         if self
             .complete
@@ -304,19 +303,17 @@ impl DownstreamSlot {
         if self.live.swap(false, Ordering::SeqCst) {
             // SAFETY: the swap saw `live` set, which was after the receiver was written; nothing writes it again.
             if let Some(receiver) = unsafe { (*self.receiver.get()).as_ref() } {
-                let guard = self.hook.fire_on_drop();
                 receiver.on_complete();
-                mem::forget(guard);
             }
         }
         true
     }
 
-    /// Completes the slot, then runs the callback: for a source with nothing left to release.
+    /// Completes the slot, then runs the callback, also if the receiver panics: for a source with nothing left
+    /// to release.
     pub fn complete_and_fire(&self) -> bool {
-        let completed = self.complete();
-        self.fire_completion();
-        completed
+        let _fire = self.hook.fire_on_drop();
+        self.complete()
     }
 
     /// Runs the callback of [`on_complete`](Self::on_complete), once. The source calls it when its own release

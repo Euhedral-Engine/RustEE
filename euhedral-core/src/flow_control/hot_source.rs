@@ -247,7 +247,8 @@ impl Drop for LatticeHotSource {
 
 impl LatticeSource for LatticeHotSource {
     /// Attaches `downstream` if the source has none, or reopens a complete source with it. Otherwise
-    /// `downstream` is told of the error and the current one is kept.
+    /// `downstream` is told of the error and the current one is kept: also while a completion has swapped the
+    /// source complete and not yet fired its callback.
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
         let link = Box::into_raw(Box::new(Link {
             receiver: FastReceiver::from_receiver(downstream.clone()),
@@ -263,6 +264,13 @@ impl LatticeSource for LatticeHotSource {
                 return;
             }
             if observed == COMPLETE {
+                if !self.hook.is_fired() {
+                    // The completion is still firing: the reopen would be lost to it.
+                    // SAFETY: the link was made above and no compare-and-set installed it.
+                    drop(unsafe { Box::from_raw(link) });
+                    downstream.on_error(Failure::from(AlreadyAttached));
+                    return;
+                }
                 // The source is live again: a registration now waits for the next completion.
                 self.hook.rearm();
             }
@@ -295,8 +303,11 @@ impl LatticeSource for LatticeHotSource {
     /// Detaches the downstream and tells it the source is complete.
     fn complete(&self) {
         let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
-        // Fires after the receiver is told, also if that panics.
-        let _fire = (word != COMPLETE).then(|| self.hook.fire_on_drop());
+        if word != COMPLETE {
+            // Nothing is held to release, so the fire comes before the receiver is told; a reopen from there
+            // finds it fired.
+            self.hook.fire();
+        }
         // SAFETY: `&self` borrows the source.
         if let Some(removed) = unsafe { link_in(word) } {
             // The swap made this call the link's remover.

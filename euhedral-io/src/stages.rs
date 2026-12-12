@@ -709,7 +709,8 @@ impl<T: Transport> StageEngineShared<T> {
     }
 
     /// Fires the completion once the graph has completed, and after a forced close or a kill once a give-up drain
-    /// that began after it has finished. A graph completes when its last quantum retires, so a graceful or kill fire has none live.
+    /// that began after it has finished. A graph completes when its last quantum retires, so a graceful fire has no
+    /// quantum live, except a deadline timer when the close completed the graph over it.
     fn try_fire_completion(&self) {
         let hard = self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
         if self.graph_reported.load(Ordering::SeqCst)

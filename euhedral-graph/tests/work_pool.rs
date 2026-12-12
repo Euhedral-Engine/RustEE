@@ -2320,7 +2320,7 @@ fn work_pool_fires_once_after_every_source_dropped_what_it_held() {
 }
 
 #[test]
-fn work_pool_and_source_refuse_a_second_registration_and_hand_the_callback_back() {
+fn work_pool_refuses_a_second_registration_and_hands_the_callback_back() {
     let rig = Rig::new(2, 1);
     let (seen, runs) = (gauge(), gauge());
     assert!(
@@ -2333,13 +2333,37 @@ fn work_pool_and_source_refuse_a_second_registration_and_hand_the_callback_back(
         .pool
         .on_complete(seeing_drops(&rig.kit.dropped, &seen, &spare))
         .expect_err("the pool holds one");
-    let on_source = rig.pool.sources()[0]
-        .on_complete(seeing_drops(&rig.kit.dropped, &seen, &spare))
-        .expect_err("the pool's countdown holds the source's slot");
-    assert_eq!(spare.load(Ordering::SeqCst), 0, "neither ran");
+    assert_eq!(spare.load(Ordering::SeqCst), 0, "it did not run");
     rig.pool.complete();
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     refused();
-    on_source();
-    assert_eq!(spare.load(Ordering::SeqCst), 2, "both came back whole");
+    assert_eq!(spare.load(Ordering::SeqCst), 1, "it came back whole");
+}
+
+#[test]
+fn work_pool_registration_leaves_every_source_registration_free() {
+    let rig = Rig::new(2, 1);
+    let (seen, on_second, on_pool, on_first) = (gauge(), gauge(), gauge(), gauge());
+    assert!(
+        rig.pool.sources()[1]
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &on_second))
+            .is_ok()
+    );
+    assert!(
+        rig.pool
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &on_pool))
+            .is_ok()
+    );
+    assert!(
+        rig.pool.sources()[0]
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &on_first))
+            .is_ok(),
+        "the pool took no source's slot"
+    );
+    rig.pool.sources()[1].complete();
+    assert_eq!(on_second.load(Ordering::SeqCst), 1);
+    assert_eq!(on_pool.load(Ordering::SeqCst), 0, "a source is still open");
+    rig.pool.sources()[0].complete();
+    assert_eq!(on_first.load(Ordering::SeqCst), 1);
+    assert_eq!(on_pool.load(Ordering::SeqCst), 1, "every source released");
 }

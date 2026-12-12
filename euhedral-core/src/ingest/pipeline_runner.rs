@@ -164,9 +164,9 @@ impl Shared {
     /// completion callback.
     fn end(&self) {
         let closed = panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired()));
-        self.cancel_queued(&self.source);
+        let cancelled = panic::catch_unwind(AssertUnwindSafe(|| self.cancel_queued(&self.source)));
         self.source.fire_completion();
-        if let Err(panic) = closed {
+        if let Err(panic) = closed.and(cancelled) {
             panic::resume_unwind(panic);
         }
     }
