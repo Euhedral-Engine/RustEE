@@ -147,8 +147,18 @@ while done.load(Ordering::Relaxed) < 1000 {
     std::thread::sleep(Duration::from_millis(1));
 }
 sink.complete_gracefully(); // completes once the lattice has drained the queue
-lattice.close();
+lattice.close_gracefully(Duration::from_secs(10)).wait();
 ```
+
+`close()` and `close_gracefully(bound)` stop ingest and return a `CloseHandle` at once, from any
+thread, a lattice worker included. `close()` is instant and best effort: it waits for nothing,
+queued frames are dropped with no lifecycle call, and a worker still inside a frame finishes that
+call on its own (it may run a frame it had already taken). `close_gracefully(bound)` first waits
+up to `bound` for the lattice to drain, then closes the same way; `bound` is the only deadline.
+Sources still attached are not completed. `handle.wait()` blocks until the shutdown has finished
+(an `update` must not call it) and `handle.is_finished()` asks without blocking; the handle is
+`Clone`, `Send` and `Sync`. Dropping the lattice starts a hard close unless one is running, and
+does not wait.
 
 The ingest sinks, all ready-made `LatticeSource`s:
 
@@ -217,7 +227,7 @@ for chain in 0..4 {
 let finished: Vec<u64> = results.iter().take(4).collect();
 assert_eq!(finished, [10; 4]);
 sink.complete_gracefully();
-lattice.close();
+lattice.close().wait();
 ```
 
 `PipelineRunner` packages this pattern for typed stages. A `fan_out` stage may run in parallel
@@ -246,7 +256,7 @@ let outcome = loop {
 };
 assert_eq!(outcome.status(), Status::Success);
 runner.complete_gracefully();
-lattice.close();
+lattice.close().wait();
 ```
 
 ### Greedy mode and poll mode
@@ -316,7 +326,7 @@ for meter in snapshot.service_time_summaries() {
 }
 let frames: u64 = snapshot.frames_counters().filter_map(|meter| meter.counter()).sum();
 println!("{frames} frames run");
-lattice.close();
+lattice.close().wait();
 ```
 
 ## Build and test

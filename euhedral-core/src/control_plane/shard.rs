@@ -572,7 +572,7 @@ impl ControlPlaneShard {
     /// Closes `clone` once no routing generation reaches its `retiring` handle.
     fn retire_clone(&self, clone: ObjectClone, retiring: Option<Arc<LatticeEdge>>) {
         let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
-        let retire = move || close_clone(&name, &clone, Instant::now() + timeout);
+        let retire = move || close_clone(&name, &clone, spin_wait::deadline_after(timeout));
         match retiring {
             Some(handle) => handle.defer_retirement(Box::new(retire)),
             None => retire(),
@@ -641,7 +641,7 @@ impl ControlPlaneShard {
                 if !clone.is_drained() {
                     log::error!(target: &name, "the clone on core {core} timed out; forcing shutdown");
                 }
-                close_clone(&name, &clone, Instant::now() + timeout);
+                close_clone(&name, &clone, spin_wait::deadline_after(timeout));
             });
         }
         if let Some(distributor) = stopped.distributor {
@@ -653,18 +653,24 @@ impl ControlPlaneShard {
         log::info!(target: &self.name, "shutdown complete");
     }
 
-    /// Closes the shard and every clone right away.
+    /// Closes the shard and every clone right away: tells their workers to stop and frees what
+    /// their caches hold, without waiting for a worker still inside a frame.
     pub fn close(&self) {
         let Some(stopped) = self.stop(None) else {
             return;
         };
         log::info!(target: &self.name, "closing");
-        let deadline = self.deadline();
         if let Some(distributor) = stopped.distributor {
             distributor.close();
         }
         let clones: Vec<_> = stopped.clones.into_iter().map(|(_, clone)| clone).collect();
-        close_clones(&self.name, &clones, deadline);
+        for clone in &clones {
+            close_workers(&self.name, clone);
+        }
+        let now = Instant::now();
+        for clone in &clones {
+            clear_clone(&self.name, clone, now);
+        }
         // Queued drain tasks still run: each closes its clone once it sees the shard has stopped.
         if let Some(pool) = stopped.pool {
             pool.shutdown();
@@ -761,7 +767,7 @@ impl ControlPlaneShard {
     }
 
     fn deadline(&self) -> Instant {
-        Instant::now() + self.shutdown_timeout
+        spin_wait::deadline_after(self.shutdown_timeout)
     }
 }
 
@@ -857,20 +863,6 @@ fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
     close_workers(name, clone);
     workers_stopped(name, clone, deadline);
     clear_clone(name, clone, deadline);
-}
-
-/// Closes every clone, waits until `deadline` for all their workers to stop, and then clears
-/// each clone, whether or not every worker has stopped.
-fn close_clones(name: &str, clones: &[ObjectClone], deadline: Instant) {
-    for clone in clones {
-        close_workers(name, clone);
-    }
-    for clone in clones {
-        workers_stopped(name, clone, deadline);
-    }
-    for clone in clones {
-        clear_clone(name, clone, deadline);
-    }
 }
 
 /// Closes `clone`, which tells its workers to stop.

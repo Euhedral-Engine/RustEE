@@ -259,5 +259,5 @@ fn fast_receiver_control_plane_lattice_executes_pushed_frames() {
     source.complete();
     assert!(source.slot.fast_receiver().is_none());
     assert!(interceptor.is_complete());
-    lattice.close();
+    lattice.close().wait();
 }

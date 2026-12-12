@@ -21,8 +21,8 @@ use euhedral_hardware_utils::topology::{
 use euhedral_hardware_utils::util::CpuSet;
 use std::error::Error;
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -120,6 +120,31 @@ impl Error for LatticeError {
     }
 }
 
+/// A handle on a lattice's shutdown, from [`close`](ControlPlaneLattice::close) or
+/// [`close_gracefully`](ControlPlaneLattice::close_gracefully). Clones share the one shutdown; every
+/// method may be called from any thread.
+#[derive(Clone, Debug)]
+pub struct CloseHandle {
+    /// Set by `close`: ends a graceful wait at once.
+    hard: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+impl CloseHandle {
+    /// Whether the shutdown has finished.
+    pub fn is_finished(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// Waits until the shutdown has finished. A
+    /// [`CloneableObject::update`](crate::generics::CloneableObject::update) must not call it: the
+    /// shutdown first waits for updates in progress to end. A lattice worker may: a graceful
+    /// close it waits on runs out its bound at most.
+    pub fn wait(&self) {
+        spin_wait::await_while(|| !self.is_finished());
+    }
+}
+
 /// What a [`clear`](ControlPlaneLattice::clear) dropped, and how many workers remain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheReset {
@@ -163,7 +188,7 @@ impl UpdateGate {
     }
 
     fn is_closed(&self) -> bool {
-        self.state.load(Ordering::Acquire) & GATE_CLOSED_BIT != 0
+        self.state.load(Ordering::SeqCst) & GATE_CLOSED_BIT != 0
     }
 
     #[cfg(test)]
@@ -288,7 +313,7 @@ pub struct ControlPlaneLattice {
     /// CPUs it is given.
     placement: Arc<Placement>,
     shards: Vec<Arc<ControlPlaneShard>>,
-    pool: TaskPool,
+    pool: Arc<TaskPool>,
     /// Cold lifecycle state (`handles`, `active` mirror).
     lifecycle: LifecycleMutex<LifecycleState>,
     /// Atomic mirrors of the lattice's lifecycle flags.
@@ -300,7 +325,9 @@ pub struct ControlPlaneLattice {
     /// Held to start: whether the lattice started.
     started: LifecycleMutex<bool>,
     /// Lock-free active-update gate drained by `close` and `clear`.
-    gate: UpdateGate,
+    gate: Arc<UpdateGate>,
+    /// The shutdown the first close starts.
+    closing: CloseHandle,
     this: Weak<ControlPlaneLattice>,
 }
 
@@ -350,7 +377,7 @@ impl ControlPlaneLattice {
             Some(placement.clone()),
         );
         let lattice = Arc::new_cyclic(|this| Self {
-            pool: TaskPool::new(&name, sockets),
+            pool: Arc::new(TaskPool::new(&name, sockets)),
             name,
             config,
             source: source.clone(),
@@ -371,7 +398,11 @@ impl ControlPlaneLattice {
             }),
             mapper,
             started: LifecycleMutex::new(false),
-            gate: UpdateGate::new(),
+            gate: Arc::new(UpdateGate::new()),
+            closing: CloseHandle {
+                hard: Arc::new(AtomicBool::new(false)),
+                done: Arc::new(AtomicBool::new(false)),
+            },
             this: this.clone(),
         });
         let listener = Arc::downgrade(&lattice);
@@ -414,7 +445,7 @@ impl ControlPlaneLattice {
         self.update(&utilization);
 
         log::trace!(target: &self.name, "awaiting readiness");
-        let deadline = Instant::now() + self.config.startup_timeout;
+        let deadline = spin_wait::deadline_after(self.config.startup_timeout);
         spin_wait::await_while(|| !self.ready() && Instant::now() < deadline);
         if !self.ready() {
             return Err(LatticeError::StartTimedOut);
@@ -659,7 +690,7 @@ impl ControlPlaneLattice {
         state.active = active.clone();
         let active_slice = active.into_boxed_slice();
         if first || retired.is_empty() {
-            self.controller.set_drain(false);
+            self.reopen_ingest();
             self.primed.store(true, Ordering::Release);
             self.rebalancing.store(false, Ordering::Release);
             return Some(active_slice);
@@ -686,11 +717,21 @@ impl ControlPlaneLattice {
     /// Reopens ingest once the retired shards are shut down.
     fn finish_rebalance(&self) {
         let _state = self.lifecycle.lock();
-        if !self.gate.is_closed() {
-            self.controller.set_drain(false);
-        }
+        self.reopen_ingest();
         self.rebalancing.store(false, Ordering::Release);
         log::info!(target: &self.name, "rebalance complete");
+    }
+
+    /// Reopens global ingest unless the lattice is closing. The drain flag and the gate are both
+    /// written and read SeqCst, so a close that races in leaves ingest stopped.
+    fn reopen_ingest(&self) {
+        if self.gate.is_closed() {
+            return;
+        }
+        self.controller.set_drain(false);
+        if self.gate.is_closed() {
+            self.controller.set_drain(true);
+        }
     }
 
     /// The sockets of `topology` this lattice has a shard for.
@@ -752,7 +793,7 @@ impl ControlPlaneLattice {
         let _resetting = self.gate.begin_reset()?;
         self.gate.wait_until_drained();
 
-        let deadline = Instant::now() + timeout;
+        let deadline = spin_wait::deadline_after(timeout);
         spin_wait::await_while(|| self.is_rebalancing() && Instant::now() < deadline);
         if self.is_rebalancing() {
             return Err(LatticeError::RebalanceTimedOut(RebalanceTimedOut {
@@ -801,72 +842,98 @@ impl ControlPlaneLattice {
         self.shards.iter().all(|shard| shard.is_drained())
     }
 
-    /// Closes the lattice for good: stops following the source, and closes the shards once no
-    /// frame can still route to them, waiting up to the shutdown timeout for that. Sources still attached are not
-    /// completed: their queued work stays in them until their owner completes them or attaches them to another lattice.
-    pub fn close(&self) {
+    /// Closes the lattice for good, best effort, and returns at once, from any thread, a lattice
+    /// worker's included. Ingest stops now. A thread of its own then stops following the source,
+    /// closes routing and the shards, tells the workers to stop and frees the frames still queued
+    /// without running or finishing them. It waits for neither routes nor workers: a worker still
+    /// inside a frame finishes that call on its own. Sources still attached are not completed:
+    /// their work stays in them. A second call, or a call during
+    /// [`close_gracefully`](Self::close_gracefully), returns a handle on the same shutdown and ends
+    /// its graceful wait.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shutdown thread cannot be started, as [`std::thread::spawn`] does.
+    pub fn close(&self) -> CloseHandle {
+        self.closing.hard.store(true, Ordering::Release);
+        self.begin_close(Duration::ZERO)
+    }
+
+    /// Closes the lattice as [`close`](Self::close) does, except that the shutdown first waits up
+    /// to `bound`, its only deadline, for the lattice to drain ([`is_drained`](Self::is_drained)).
+    /// Returns at once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the shutdown thread cannot be started, as [`std::thread::spawn`] does.
+    pub fn close_gracefully(&self, bound: Duration) -> CloseHandle {
+        self.begin_close(bound)
+    }
+
+    fn begin_close(&self, bound: Duration) -> CloseHandle {
         if !self.gate.begin_close() {
-            return;
+            return self.closing.clone();
         }
-        self.gate.wait_until_drained();
+        self.controller.set_drain(true);
         if let Some(mut state) = self.update_state.try_claim() {
             state.cached_topology = None;
             state.active = Box::default();
         }
         log::info!(target: &self.name, "closing");
-        self.source.close();
-
-        let (closed, done) = mpsc::channel();
-        let shards = self.shards.clone();
-        let close_shards = move || {
+        let began = Instant::now();
+        let name = self.name.clone();
+        let (gate, source) = (self.gate.clone(), self.source.clone());
+        let (controller, shards) = (self.controller.clone(), self.shards.clone());
+        let (pool, closing) = (self.pool.clone(), self.closing.clone());
+        // The shutdown never runs on the caller's thread, which may be a worker or the monitor.
+        let shut_down = move || {
+            gate.wait_until_drained();
+            spin_wait::await_while(|| {
+                !closing.hard.load(Ordering::Acquire)
+                    && began.elapsed() < bound
+                    && !shards.iter().all(|shard| shard.is_drained())
+            });
+            if panic::catch_unwind(AssertUnwindSafe(|| source.close())).is_err() {
+                log::error!(target: &name, "the utilization source panicked while closing");
+            }
+            // Routes still held are not waited for: the shards close under them.
+            controller.close_after_routes_retire(|| {});
             for shard in &shards {
                 shard.close();
             }
-            let _ = closed.send(());
+            pool.shutdown();
+            log::info!(target: &name, "closed");
         };
-        let name = self.name.clone();
-        self.controller.close_after_routes_retire(move || {
-            // The last route can retire on a worker mid-push, and closing a shard waits for its
-            // workers, so the shards close on a thread of their own.
-            let task = Arc::new(LifecycleMutex::new(Some(close_shards)));
-            let spawned = {
-                let task = task.clone();
-                thread::Builder::new()
-                    .name(format!("{name}-close"))
-                    .spawn(move || run_once(&task))
-            };
-            if spawned.is_err() {
-                run_once(&task);
+        let log_name = self.name.clone();
+        let done = Arc::clone(&self.closing.done);
+        // The handle finishes however the shutdown ends, so `wait` never hangs on a panic.
+        let run = move || {
+            if panic::catch_unwind(AssertUnwindSafe(shut_down)).is_err() {
+                log::error!(target: &log_name, "the shutdown panicked");
             }
-        });
-
-        let timeout = self.config.shutdown_timeout;
-        if !timeout.is_zero() && done.recv_timeout(timeout).is_err() {
-            log::warn!(target: &self.name, "close is waiting for admitted routes to retire");
-        }
-        self.pool.shutdown();
-        log::info!(target: &self.name, "closed");
+            done.store(true, Ordering::Release);
+        };
+        thread::Builder::new()
+            .name(format!("{}-close", self.name))
+            .spawn(run)
+            .expect("failed to spawn thread");
+        self.closing.clone()
     }
 }
 
 impl Drop for ControlPlaneLattice {
+    /// Starts a hard shutdown unless one is already running, which keeps its graceful bound.
     fn drop(&mut self) {
-        self.close();
+        self.begin_close(Duration::ZERO);
     }
 }
 
-/// Reopens ingest when dropped, so a failed reset still reopens it.
+/// Reopens ingest when dropped, so a failed reset still reopens it, unless the lattice is closing.
 struct Reopen<'a>(&'a ControlPlaneLattice);
 
 impl Drop for Reopen<'_> {
     fn drop(&mut self) {
-        self.0.controller.set_drain(false);
-    }
-}
-
-fn run_once(task: &LifecycleMutex<Option<impl FnOnce()>>) {
-    if let Some(task) = task.lock().take() {
-        task();
+        self.0.reopen_ingest();
     }
 }
 

@@ -1024,7 +1024,7 @@ mod lattice {
         let again = pool.take_frame(8);
         assert_eq!((again.serial, again.id), (serial, 8));
         pool.complete();
-        lattice.close();
+        lattice.close().wait();
     }
 
     #[test]
@@ -1041,7 +1041,7 @@ mod lattice {
         assert_eq!(kit.next(), Ev::Ran(1));
         assert_eq!(kit.next(), Ev::Finally(1));
         pool.complete();
-        lattice.close();
+        lattice.close().wait();
         assert!(
             pool.sources().iter().all(|s| Arc::strong_count(s) == 1),
             "the lattice still holds a source of the completed pool"
@@ -1068,7 +1068,7 @@ mod lattice {
             assert!(pool.sources().iter().all(|source| !source.is_complete()));
         }
         pool.complete();
-        lattice.close();
+        lattice.close().wait();
     }
 
     #[test]
@@ -1091,7 +1091,7 @@ mod lattice {
         assert_eq!(kit.next(), Ev::Finally(3));
         assert!(!pool.is_complete());
         pool.complete();
-        lattice.close();
+        lattice.close().wait();
         assert!(
             kit.seen.try_recv().is_err(),
             "no body of a killed frame ran"
@@ -1120,7 +1120,7 @@ mod lattice {
         assert_eq!(kit.next(), Ev::Ran(3));
         assert_eq!(kit.next(), Ev::Finally(3));
         pool.complete();
-        lattice.close();
+        lattice.close().wait();
         assert!(kit.seen.try_recv().is_err(), "no body of frame 2 ran");
     }
 
@@ -1134,7 +1134,7 @@ mod lattice {
         pool.offer(1, frame).unwrap();
         assert_eq!(kit.next(), Ev::Finally(5));
         pool.complete();
-        lattice.close();
+        lattice.close().wait();
         assert!(kit.seen.try_recv().is_err(), "execute never ran");
     }
 }

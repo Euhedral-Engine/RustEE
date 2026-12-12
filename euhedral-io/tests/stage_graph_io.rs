@@ -203,7 +203,7 @@ fn attached_runs_io_on_lattice_and_returns_none_from_source() {
     assert_eq!(io.pending(), 0);
     assert!(io.is_complete());
 
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn attached_add_downstream_delivers_already_attached_error() {
     );
 
     io.complete_gracefully();
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]
@@ -449,7 +449,7 @@ fn unattached_add_upstream_on_lattice_runs_io_without_completing_on_attach() {
 
     io.complete_gracefully();
     assert!(io.is_complete());
-    lattice.close();
+    lattice.close().wait();
 }
 
 #[test]

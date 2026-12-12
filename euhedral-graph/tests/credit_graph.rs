@@ -1333,7 +1333,7 @@ fn run(pack_cost: Duration) -> Option<Outcome> {
     ctx.stages.complete();
     ctx.dispatches.complete();
     ctx.sents.complete();
-    lattice.close();
+    lattice.close().wait();
     let closed_in = closing.elapsed();
 
     let c = &ctx.counts;
@@ -1621,5 +1621,5 @@ fn cache_local_unordered_chain_stays_on_predecessors_core() {
     );
 
     drop(graph);
-    lattice.close();
+    lattice.close().wait();
 }
