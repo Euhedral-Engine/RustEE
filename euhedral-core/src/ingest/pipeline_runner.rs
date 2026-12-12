@@ -147,11 +147,11 @@ impl Shared {
             .is_ok()
     }
 
-    /// Counts a chain out; the last one after admission closed completes the source.
+    /// Counts a chain out; the last one after admission closed ends the source.
     #[inline]
     fn chain_finished(&self) {
         if self.admission.fetch_sub(1, Ordering::AcqRel) - 1 == ADMISSION_CLOSED {
-            self.source.close();
+            self.end();
         }
     }
 
@@ -160,20 +160,31 @@ impl Shared {
         self.admission.fetch_or(ADMISSION_CLOSED, Ordering::AcqRel) & !ADMISSION_CLOSED == 0
     }
 
+    /// Ends the source once no chain is left: completes it, cancels what a kill left queued, then runs its
+    /// completion callback.
+    fn end(&self) {
+        self.source.close_unfired();
+        self.cancel_queued(&self.source);
+        self.source.fire_completion();
+    }
+
     fn complete_gracefully(&self) {
         if self.close_admission() {
-            self.source.close();
+            self.end();
         }
     }
 
-    /// Kills every chain, closes admission and the source, then cancels whatever is queued.
+    /// Kills every chain, closes admission and the source, then cancels whatever is queued. The kill counts as
+    /// a chain until then, so the source ends after the last running chain and this cancel, whichever is later.
     fn kill(&self) {
         // Sequentially consistent, as a volatile write is: a drain that holds the queue reads it
         // after letting go, and the kill's own claim attempt must not both miss it.
         self.kill_switch.store(true, Ordering::SeqCst);
+        self.admission.fetch_add(1, Ordering::AcqRel);
         self.close_admission();
-        let closed = panic::catch_unwind(AssertUnwindSafe(|| self.source.close()));
+        let closed = panic::catch_unwind(AssertUnwindSafe(|| self.source.close_unfired()));
         self.cancel_queued(&self.source);
+        self.chain_finished();
         if let Err(panic) = closed {
             panic::resume_unwind(panic);
         }

@@ -13,6 +13,7 @@ use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, T
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
+use euhedral_data_structures::sync::Callback;
 use euhedral_graph::testing::StepClock;
 use euhedral_graph::{Clock, Gate, HostFire, Timeline};
 
@@ -2602,6 +2603,18 @@ fn graceful_shutdown_completes_immediately_with_long_deadline_op_finished_early(
         DefaultExecutor::new().run(frame);
     }
 
+    let raw_live = Arc::new(AtomicUsize::new(usize::MAX));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (probe, record, runs) = (Arc::downgrade(&engine), raw_live.clone(), fired.clone());
+    assert!(
+        engine
+            .on_complete(Box::new(move || {
+                record.store(probe.upgrade().unwrap().graph.live(), Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+
     // Begin graceful shutdown while the op is in flight, then complete it early.
     engine.complete_gracefully();
     assert!(!engine.is_complete());
@@ -2619,6 +2632,10 @@ fn graceful_shutdown_completes_immediately_with_long_deadline_op_finished_early(
     assert_eq!(engine.pending(), 0);
     assert!(engine.is_complete());
     assert!(rx.is_completed());
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "the callback ran once");
+    // The orphaned timer is the one quantum the graph still counts: graceful completion ends the graph over it.
+    assert_eq!(engine.live(), 0);
+    assert_eq!(raw_live.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -2799,4 +2816,280 @@ fn reap_drains_bounded_batches_without_redundant_idle_polls_and_wakes_on_deadlin
         .unwrap_err();
     assert!(LimitPassed::is(&err), "expected LimitPassed, got {err:?}");
     assert_eq!(engine.pending(), 0);
+}
+
+/// What a completion callback saw of the engine and of the frames it owned when it ran.
+#[derive(Default)]
+struct Seen {
+    runs: AtomicUsize,
+    live: AtomicUsize,
+    pending: AtomicUsize,
+    released: AtomicBool,
+}
+
+/// A callback that records the engine's live quanta and pending operations, and whether `released` was set.
+fn probing(
+    engine: &Arc<IoStageEngine<FakeTransport>>,
+    seen: &Arc<Seen>,
+    released: impl Fn() -> bool + Send + 'static,
+) -> Callback {
+    let (engine, seen) = (Arc::downgrade(engine), seen.clone());
+    Box::new(move || {
+        let engine = engine.upgrade().expect("the engine outlives its callback");
+        seen.live.store(engine.live(), Ordering::SeqCst);
+        seen.pending.store(engine.pending(), Ordering::SeqCst);
+        seen.released.store(released(), Ordering::SeqCst);
+        seen.runs.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+fn blocking_unit_quantum(id: u64, then_drop: DropTracker) -> IoQuantum {
+    IoQuantum::blocking(
+        BlockingOpKind::Single {
+            op: PrimitiveOp::SyncFile {
+                file: id as usize,
+                data_only: true,
+            },
+            fills: false,
+        },
+        None,
+        Then::Unit(Box::new(move |_| result_frame(id, then_drop))),
+    )
+}
+
+#[test]
+fn a_graceful_close_fires_the_callback_with_nothing_pending_and_no_quantum_live() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+    engine
+        .start_quantum(blocking_unit_quantum(7, DropTracker(Arc::default())), None)
+        .unwrap();
+    let seen = Arc::new(Seen::default());
+    assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
+    engine.complete_gracefully();
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 0, "an operation is open");
+    let frames = drive_unattached(&source, &rx, &[7]);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "once, at the end");
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0, "no quantum was live");
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
+    assert!(rx.is_completed());
+    engine.complete_gracefully();
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "never twice");
+}
+
+/// A receiver that panics when told the source completed.
+struct PanickingReceiver;
+
+impl LatticeTerminal for PanickingReceiver {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for PanickingReceiver {
+    fn push(&self, _frame: FrameBox) {}
+
+    fn on_complete(&self) {
+        panic!("receiver failed");
+    }
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn a_forced_close_with_a_panicking_receiver_returns_and_fires_once() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    source.clone().add_downstream(Arc::new(PanickingReceiver));
+    let seen = Arc::new(Seen::default());
+    assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
+    engine.complete();
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
+    engine.complete();
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "never twice");
+}
+
+#[test]
+fn the_graph_completing_by_itself_reaches_the_completion_callback() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let seen = Arc::new(Seen::default());
+    assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
+    assert!(!engine.shared.graph_completed.load(Ordering::SeqCst));
+    // The third way `is_complete` reports: only the graph's own source completed.
+    engine.graph.complete_gracefully();
+    assert!(engine.is_complete());
+    assert!(!engine.shared.graph_completed.load(Ordering::SeqCst));
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_forced_close_that_loses_the_give_up_claim_fires_when_the_holder_has_given_up() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+    let seen = Arc::new(Seen::default());
+    let released = [
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    ];
+    for (id, flag) in [7, 8].into_iter().zip(&released) {
+        transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+        engine
+            .start_quantum(blocking_unit_quantum(id, DropTracker(flag.clone())), None)
+            .unwrap();
+    }
+    let all_released = released.clone();
+    assert!(
+        engine
+            .on_complete(probing(&engine, &seen, move || {
+                all_released.iter().all(|flag| flag.load(Ordering::SeqCst))
+            }))
+            .is_ok()
+    );
+    // Retire both into `completed`, handing neither out.
+    while engine.live() > 0 {
+        let mut step_frames = Vec::new();
+        source.pull(&mut |fr| step_frames.push(fr), &mut |_| false, u64::MAX);
+        for fr in step_frames {
+            DefaultExecutor::new().run(fr);
+        }
+    }
+    assert_eq!(engine.pending(), 2);
+    // The consumer closes the engine while the pull holds the ready queue, so the give-up drain cannot enter.
+    let mut seen_inside = None;
+    let handed = engine.pull(
+        &mut |frame| {
+            engine.complete();
+            seen_inside = Some(seen.runs.load(Ordering::SeqCst));
+            drop(frame);
+        },
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(handed, 1);
+    assert_eq!(seen_inside, Some(0), "the holder's drain had not run yet");
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "fired once, after it");
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0, "nothing left");
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+    assert!(
+        seen.released.load(Ordering::SeqCst),
+        "the given-up frames were gone"
+    );
+}
+
+#[test]
+fn a_kill_that_loses_the_give_up_claim_fires_when_the_holder_has_given_up() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+    let seen = Arc::new(Seen::default());
+    let released = [
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    ];
+    for (id, flag) in [7, 8].into_iter().zip(&released) {
+        transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+        engine
+            .start_quantum(blocking_unit_quantum(id, DropTracker(flag.clone())), None)
+            .unwrap();
+    }
+    let all_released = released.clone();
+    assert!(
+        engine
+            .on_complete(probing(&engine, &seen, move || {
+                all_released.iter().all(|flag| flag.load(Ordering::SeqCst))
+            }))
+            .is_ok()
+    );
+    // Retire both into `completed`, handing neither out.
+    while engine.live() > 0 {
+        let mut step_frames = Vec::new();
+        source.pull(&mut |fr| step_frames.push(fr), &mut |_| false, u64::MAX);
+        for fr in step_frames {
+            DefaultExecutor::new().run(fr);
+        }
+    }
+    assert_eq!(engine.pending(), 2);
+    // The consumer closes the engine while the pull holds the ready queue, so the give-up drain cannot enter.
+    let mut seen_inside = None;
+    let handed = engine.pull(
+        &mut |frame| {
+            engine.kill_all_and_complete();
+            seen_inside = Some(seen.runs.load(Ordering::SeqCst));
+            drop(frame);
+        },
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(handed, 1);
+    assert_eq!(seen_inside, Some(0), "the holder's drain had not run yet");
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "fired once, after it");
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0, "nothing left");
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+    assert!(
+        seen.released.load(Ordering::SeqCst),
+        "the given-up frames were gone"
+    );
+}
+
+#[test]
+fn a_kill_fires_the_callback_only_after_the_cancelled_operation_ended() {
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let tracker = DropTracker(dropped.clone());
+    engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 31 },
+            IoBuf {
+                bytes: vec![0; 8],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(move |_| {
+                let _keep = tracker;
+                panic!("killed direct op must not invoke continuation");
+            })),
+            None,
+            None,
+        )
+        .unwrap();
+    let seen = Arc::new(Seen::default());
+    assert!(
+        engine
+            .on_complete(probing(&engine, &seen, {
+                let dropped = dropped.clone();
+                move || dropped.load(Ordering::SeqCst)
+            }))
+            .is_ok()
+    );
+    engine.kill_all_and_complete();
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 0, "the operation is open");
+    transport.complete_next_direct(Err(Cancelled::error(0)));
+    source.request(1);
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+    assert!(seen.released.load(Ordering::SeqCst), "its buffer was freed");
 }

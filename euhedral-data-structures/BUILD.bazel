@@ -55,6 +55,8 @@ rust_library(
             "tests/unit/queues/plain_queue.rs",
             "tests/unit/sync/claim_cell.rs",
             "tests/unit/sync/claim_cell_loom.rs",
+            "tests/unit/sync/completion_hook.rs",
+            "tests/unit/sync/completion_hook_loom.rs",
             "tests/unit/sync/lifecycle.rs",
             "tests/unit/sync/take_all.rs",
             "tests/unit/sync/take_all_loom.rs",

@@ -203,6 +203,8 @@ struct Sink {
     kept: Mutex<Vec<FrameBox>>,
     trace: Trace,
     completes: AtomicU64,
+    /// Panics when told the source completed.
+    panics: AtomicBool,
 }
 
 impl Sink {
@@ -213,6 +215,7 @@ impl Sink {
             kept: Mutex::new(Vec::new()),
             trace: trace.clone(),
             completes: AtomicU64::new(0),
+            panics: AtomicBool::new(false),
         })
     }
 
@@ -251,6 +254,7 @@ impl LatticeReceiver for Sink {
 
     fn on_complete(&self) {
         self.completes.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panics.load(Ordering::SeqCst), "receiver failed");
     }
 
     fn on_error(&self, _error: Failure) {}
@@ -2202,4 +2206,203 @@ fn host_completion_panicking_park_callback_wakes_other_waiters_frees_nodes_and_n
     assert!(completion.is_failed());
     assert_eq!(*lock(&ran), vec![(1, true)]);
     assert_eq!(drops.load(Ordering::SeqCst), 2, "every parked node freed");
+}
+
+/// A callback that records how many frames had been dropped when it ran, and how often it ran.
+fn seeing_drops(dropped: &Gauge, seen: &Gauge, runs: &Gauge) -> Box<dyn FnOnce() + Send> {
+    let (dropped, seen, runs) = (dropped.clone(), seen.clone(), runs.clone());
+    Box::new(move || {
+        seen.store(dropped.load(Ordering::SeqCst), Ordering::SeqCst);
+        runs.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+fn gauge() -> Gauge {
+    Arc::new(AtomicU64::new(0))
+}
+
+#[test]
+fn work_source_fires_after_it_dropped_what_it_held_and_at_once_when_registered_late() {
+    let rig = rig_holding_frames();
+    let source = rig.pool.sources()[0].clone();
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "an offer is not a completion"
+    );
+    source.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 3, "its three frames were gone");
+    source.complete();
+    source.close();
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "never twice");
+    let late = gauge();
+    assert!(
+        source
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &late))
+            .is_ok()
+    );
+    assert_eq!(late.load(Ordering::SeqCst), 1, "registered after: at once");
+}
+
+#[test]
+fn work_source_drops_what_it_held_before_the_callback_when_the_receiver_panics() {
+    let rig = rig_holding_frames();
+    let source = rig.pool.sources()[0].clone();
+    rig.sinks[0].panics.store(true, Ordering::SeqCst);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    source.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly once");
+    assert_eq!(seen.load(Ordering::SeqCst), 3, "its three frames were gone");
+}
+
+#[test]
+fn a_panicking_pool_callback_does_not_delay_the_sources_own_callback() {
+    let rig = Rig::new(1, 0);
+    assert!(
+        rig.pool
+            .on_complete(Box::new(|| panic!("pool callback failed")))
+            .is_ok()
+    );
+    let source = rig.pool.sources()[0].clone();
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    source.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the source's own ran");
+}
+
+#[test]
+fn work_source_with_a_visit_in_flight_fires_when_the_visit_has_released_the_rest() {
+    let rig = rig_holding_frames();
+    let source = rig.pool.sources()[0].clone();
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    let visited = source.clone();
+    let (inside, entered) = channel();
+    let (leave, leaving) = channel::<()>();
+    let mut delivered = Vec::new();
+    let held = &mut delivered;
+    std::thread::scope(|scope| {
+        let leave = leave;
+        scope.spawn(move || {
+            visited.pull(
+                &mut |frame| {
+                    held.push(frame);
+                    inside.send(()).unwrap();
+                    leaving
+                        .recv_timeout(HANG)
+                        .expect("the test never let the visit end");
+                },
+                &mut |_| false,
+                1,
+            );
+        });
+        entered
+            .recv_timeout(HANG)
+            .expect("the visit delivered a frame");
+        source.complete();
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            0,
+            "the visit still holds the rest"
+        );
+        leave.send(()).unwrap();
+    });
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the visit's exit fired it");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        2,
+        "the rest was dropped first, not the delivered frame"
+    );
+    drop(delivered);
+}
+
+#[test]
+fn work_pool_fires_once_after_every_source_dropped_what_it_held() {
+    let rig = rig_holding_frames();
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        rig.pool
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    rig.pool.sources()[0].complete();
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "one partition is still open"
+    );
+    rig.pool.sources()[1].complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 4, "every frame was gone");
+    rig.pool.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "never twice");
+}
+
+#[test]
+fn work_pool_refuses_a_second_registration_and_hands_the_callback_back() {
+    let rig = Rig::new(2, 1);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        rig.pool
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    let spare = gauge();
+    let refused = rig
+        .pool
+        .on_complete(seeing_drops(&rig.kit.dropped, &seen, &spare))
+        .expect_err("the pool holds one");
+    assert_eq!(spare.load(Ordering::SeqCst), 0, "it did not run");
+    rig.pool.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    refused();
+    assert_eq!(spare.load(Ordering::SeqCst), 1, "it came back whole");
+}
+
+#[test]
+fn work_pool_registration_leaves_every_source_registration_free() {
+    let rig = Rig::new(2, 1);
+    let (seen, on_second, on_pool, on_first) = (gauge(), gauge(), gauge(), gauge());
+    assert!(
+        rig.pool.sources()[1]
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &on_second))
+            .is_ok()
+    );
+    assert!(
+        rig.pool
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &on_pool))
+            .is_ok()
+    );
+    assert!(
+        rig.pool.sources()[0]
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &on_first))
+            .is_ok(),
+        "the pool took no source's slot"
+    );
+    rig.pool.sources()[1].complete();
+    assert_eq!(on_second.load(Ordering::SeqCst), 1);
+    assert_eq!(on_pool.load(Ordering::SeqCst), 0, "a source is still open");
+    rig.pool.sources()[0].complete();
+    assert_eq!(on_first.load(Ordering::SeqCst), 1);
+    assert_eq!(on_pool.load(Ordering::SeqCst), 1, "every source released");
 }

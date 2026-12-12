@@ -1,4 +1,5 @@
 use crate::frames::{Failure, FrameBox};
+use euhedral_data_structures::sync::Callback;
 use std::any::Any;
 use std::sync::Arc;
 
@@ -102,6 +103,30 @@ pub trait LatticeSource: Send + Sync {
     fn complete(&self);
 
     fn is_complete(&self) -> bool;
+
+    /// Asks to be told when the source has finished completing. `callback` runs once, on the thread that finishes
+    /// the completion: [`is_complete`](Self::is_complete) is true and the source's own release step has run. That
+    /// thread may be a worker inside a `pull` on this source, so a callback that pulls from or completes another
+    /// source enters it from there; it must not wait.
+    ///
+    /// - A graceful completion fires once the source is empty: nothing it owns is queued or in flight. That is the
+    ///   only fire that proves the source is empty, and the event a layer closes the one below on.
+    /// - A forced completion fires once the completion has finished and the source's synchronous release step
+    ///   (for example cancelling an untaken frame) has run. Frames it leaves queued by design stay queued, so a
+    ///   forced fire does not prove the source is empty.
+    /// - A panic from the callback, or from a receiver's `on_complete` during the completion, is caught and logged
+    ///   on the completing thread and does not unwind into the worker. The source finishes its own steps (its
+    ///   release, telling the receiver, the fire) first. A fire after a panic is not proof of empty.
+    /// - Registered after the fire, the callback runs at once on the caller's thread.
+    /// - A registration is refused, with the callback handed back unrun, when a callback is already registered
+    ///   or another registration is in progress. There is no replacing.
+    /// - The callback never finalizes or runs frames.
+    ///
+    /// The default is the stub for a source without a completion event: it refuses every registration.
+    /// Thread safe in every source that overrides it.
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        Err(callback)
+    }
 
     /// Internal fast-dispatch hook returning an erased `Arc` of a built-in source type.
     /// External implementations inherit the default `None` and dispatch through

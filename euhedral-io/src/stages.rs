@@ -22,11 +22,12 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{
     AbstractExecutor, DownstreamSlot, KeyPacing, LatticeReceiver, LatticeSource, SourceCell,
+    contain_completion_panic,
 };
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
-use euhedral_data_structures::sync::ClaimCell;
+use euhedral_data_structures::sync::{Callback, ClaimCell, CompletionHook};
 use euhedral_graph::{
     Clock, EdgeKind, GraphRuntime, HostCompletion, LanePool, QuantumOutcome, RetryCounts, Stage,
     StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted, Timeline,
@@ -632,6 +633,12 @@ struct StageEngineShared<T: Transport> {
     completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
     reap_gate: SourceCell<()>,
     compat_downstream: DownstreamSlot,
+    /// Fires when the graph has completed and, after a forced close, the ready frames are given up.
+    completion: CompletionHook,
+    /// The graph has reported its completion.
+    graph_reported: AtomicBool,
+    /// A give-up drain that began after the forced close has finished.
+    given_up: AtomicBool,
     dead_letters: Option<DeadLetterHandle>,
     graph: OnceLock<Weak<StageGraph<IoQuantum, dyn Timeline>>>,
 }
@@ -702,6 +709,25 @@ impl<T: Transport> StageEngineShared<T> {
         }
     }
 
+    /// Fires the completion once the graph has completed, and after a forced close or a kill once a give-up drain
+    /// that began after it has finished. A graph completes when its last quantum retires, so a graceful fire has no
+    /// quantum live, except a deadline timer when the close completed the graph over it.
+    fn try_fire_completion(&self) {
+        let hard = self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
+        if self.graph_reported.load(Ordering::SeqCst)
+            && (!hard || self.given_up.load(Ordering::SeqCst))
+        {
+            contain_completion_panic(|| {
+                self.completion.fire();
+            });
+        }
+    }
+
+    fn graph_completed_event(&self) {
+        self.graph_reported.store(true, Ordering::SeqCst);
+        self.try_fire_completion();
+    }
+
     fn spawn_deadline_timer(&self, deadline: Instant, op_id: OpId) {
         let Some(graph) = self.graph.get().and_then(Weak::upgrade) else {
             return;
@@ -742,10 +768,15 @@ impl<T: Transport> StageEngineShared<T> {
     fn drain_completed_give_up(&self) {
         self.give_up_needed.store(true, Ordering::SeqCst);
         loop {
+            // A holder of the consumer sees `give_up_needed` when it lets go and drains again.
             let Some(mut ready) = self.completed_consumer.try_enter() else {
                 return;
             };
             self.give_up_needed.store(false, Ordering::SeqCst);
+            // Read once inside the claim: a drain that began after the forced close or the kill has given up
+            // every frame offered before it.
+            let forced =
+                self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
             let dead_letters = self.dead_letters.as_ref();
             let mut drained = 0usize;
             ready.drain_all(|frame| {
@@ -757,6 +788,10 @@ impl<T: Transport> StageEngineShared<T> {
                 self.pending.fetch_sub(drained, Ordering::SeqCst);
             }
             if !self.give_up_needed.load(Ordering::SeqCst) {
+                if forced {
+                    self.given_up.store(true, Ordering::SeqCst);
+                    self.try_fire_completion();
+                }
                 return;
             }
         }
@@ -3235,6 +3270,9 @@ impl<T: Transport> IoStageEngine<T> {
             completed_consumer: SourceCell::new(queue.consumer()),
             reap_gate: SourceCell::new(()),
             compat_downstream: DownstreamSlot::new(),
+            completion: CompletionHook::new(),
+            graph_reported: AtomicBool::new(false),
+            given_up: AtomicBool::new(false),
             dead_letters: options.dead_letters.clone(),
             graph: OnceLock::new(),
         });
@@ -3316,6 +3354,13 @@ impl<T: Transport> IoStageEngine<T> {
             let _ = graph.set_dead_letters(handle);
         }
         let _ = shared.graph.set(Arc::downgrade(&graph));
+        let reporting = Arc::downgrade(&shared);
+        let registered = graph.on_complete(Box::new(move || {
+            if let Some(shared) = reporting.upgrade() {
+                shared.graph_completed_event();
+            }
+        }));
+        debug_assert!(registered.is_ok(), "a new graph has no callback");
 
         Ok(Arc::new(Self {
             shared,
@@ -3869,6 +3914,11 @@ impl<T: Transport> IoStageEngine<T> {
         self.graph.complete();
         self.shared.compat_downstream.complete();
         self.shared.drain_completed_give_up();
+    }
+
+    /// Runs `callback` once the completion has finished, at once if it has; see [`LatticeSource::on_complete`].
+    pub(crate) fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.shared.completion.register(callback)
     }
 
     /// Cancels active direct operations and kills all running quanta, keeping work sources open

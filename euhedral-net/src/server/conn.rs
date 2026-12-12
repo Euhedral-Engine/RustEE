@@ -2,6 +2,7 @@
 //! `h2c`), userspace TLS 1.2/1.3, and race-free Linux kTLS (`SOL_TLS`) cutover on a single-writer
 //! `SourceCell` with zero hot-path locks.
 
+use euhedral_data_structures::sync::Callback;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::take;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -1495,6 +1496,10 @@ impl<H: HttpService> LatticeSource for TcpConnSource<H> {
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

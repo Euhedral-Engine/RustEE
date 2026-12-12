@@ -1,9 +1,10 @@
 //! The one receiver a source pushes to.
 
-use super::{AbstractExecutor, LatticeReceiver, LatticeSource};
+use super::{AbstractExecutor, LatticeReceiver, LatticeSource, contain_completion_panic};
 use crate::flow_control::UpstreamInterceptor;
 use crate::frames::{Failure, FrameBox};
 use crate::impls::DefaultExecutor;
+use euhedral_data_structures::sync::{Callback, CompletionHook};
 use std::cell::UnsafeCell;
 use std::error::Error;
 use std::fmt;
@@ -143,6 +144,18 @@ impl fmt::Display for AlreadyAttached {
 
 impl Error for AlreadyAttached {}
 
+/// Returned to a receiver that attaches to a source that has already completed and takes no new downstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceComplete;
+
+impl fmt::Display for SourceComplete {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the source is complete")
+    }
+}
+
+impl Error for SourceComplete {}
+
 /// A source's receiver, installed once, completed once, and read without a lock.
 ///
 /// - `attached` admits one receiver.
@@ -171,6 +184,8 @@ pub struct DownstreamSlot {
     receiver: UnsafeCell<Option<Arc<dyn LatticeReceiver>>>,
     /// Concrete dispatch target for `receiver`, written once alongside `receiver` before `live` is set.
     fast: UnsafeCell<FastTarget>,
+    /// Fires when the slot completes.
+    hook: CompletionHook,
 }
 
 // SAFETY: `receiver` and `fast` are written once, before the release store of `live` that every
@@ -178,6 +193,7 @@ pub struct DownstreamSlot {
 unsafe impl Sync for DownstreamSlot {}
 
 impl DownstreamSlot {
+    #[cfg(not(loom))]
     pub const fn new() -> Self {
         Self {
             attached: AtomicBool::new(false),
@@ -185,6 +201,20 @@ impl DownstreamSlot {
             live: AtomicBool::new(false),
             receiver: UnsafeCell::new(None),
             fast: UnsafeCell::new(FastTarget::Custom),
+            hook: CompletionHook::new(),
+        }
+    }
+
+    /// The hook's loom build is not `const`.
+    #[cfg(loom)]
+    pub fn new() -> Self {
+        Self {
+            attached: AtomicBool::new(false),
+            complete: AtomicBool::new(false),
+            live: AtomicBool::new(false),
+            receiver: UnsafeCell::new(None),
+            fast: UnsafeCell::new(FastTarget::Custom),
+            hook: CompletionHook::new(),
         }
     }
 
@@ -268,8 +298,11 @@ impl DownstreamSlot {
         }
     }
 
-    /// Completes the slot; the call that does so tells a live receiver `on_complete`. Returns
-    /// whether this call completed it.
+    /// Completes the slot; the call that does so tells a live receiver `on_complete`. Returns whether this call
+    /// completed it. A panic from the receiver is logged and goes no further.
+    ///
+    /// It does not run the callback of [`on_complete`](Self::on_complete): the source calls
+    /// [`fire_completion`](Self::fire_completion) once it has released what it holds.
     pub fn complete(&self) -> bool {
         if self
             .complete
@@ -281,10 +314,33 @@ impl DownstreamSlot {
         if self.live.swap(false, Ordering::SeqCst) {
             // SAFETY: the swap saw `live` set, which was after the receiver was written; nothing writes it again.
             if let Some(receiver) = unsafe { (*self.receiver.get()).as_ref() } {
-                receiver.on_complete();
+                contain_completion_panic(|| receiver.on_complete());
             }
         }
         true
+    }
+
+    /// Completes the slot, then runs the callback: for a source with nothing left to release. Returns what
+    /// [`complete`](Self::complete) does.
+    pub fn complete_and_fire(&self) -> bool {
+        let completed = self.complete();
+        self.fire_completion();
+        completed
+    }
+
+    /// Runs the callback of [`on_complete`](Self::on_complete), once. The source calls it when its own release
+    /// has finished. A panic from the callback is logged and goes no further.
+    pub fn fire_completion(&self) {
+        contain_completion_panic(|| {
+            self.hook.fire();
+        });
+    }
+
+    /// Runs `callback` once the source calls [`fire_completion`](Self::fire_completion), at once if it already
+    /// has. Hands the callback back when one is registered or another registration is in progress. Thread safe;
+    /// the callback runs on the firing thread and must not wait.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.hook.register(callback)
     }
 
     #[inline]

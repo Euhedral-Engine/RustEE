@@ -26,6 +26,7 @@
 //! for each that has nothing), and a source is attached to and detached from the lattice at run time (a lock of
 //! the registry and a pass over its handles, once per connection).
 
+use euhedral_data_structures::sync::Callback;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -268,7 +269,7 @@ impl ReadyQueue {
                 ready.peeked.is_none() && ready.rx.is_empty() && self.entries.close_if_empty();
             ready.release_seq_cst();
             if completed {
-                return downstream.complete();
+                return downstream.complete_and_fire();
             }
             if downstream.is_complete() || self.entries.is_closed() || self.entries.count() > 0 {
                 return false;
@@ -329,7 +330,7 @@ impl ReadyQueue {
             && self.entries.close_if_empty();
         ready.release_seq_cst();
         let completed_now = if completed {
-            downstream.complete()
+            downstream.complete_and_fire()
         } else if !downstream.is_complete()
             && self.finishing.load(Ordering::SeqCst)
             && !self.entries.is_closed()
@@ -378,7 +379,7 @@ impl ReadyQueue {
                 && self.entries.close_if_empty();
             ready.release_seq_cst();
             if completed {
-                return (pushed, downstream.complete());
+                return (pushed, downstream.complete_and_fire());
             }
         }
         // Pairs with `ready.release_seq_cst()` above so a concurrent `finish()` cannot be missed.
@@ -400,7 +401,7 @@ impl ReadyQueue {
     pub(crate) fn complete(&self, downstream: &DownstreamSlot) -> bool {
         self.finishing.store(true, Ordering::Release);
         self.entries.close();
-        downstream.complete()
+        downstream.complete_and_fire()
     }
 }
 
@@ -620,6 +621,10 @@ impl<T: Drive> Station<T> {
 
     pub(crate) fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    pub(crate) fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

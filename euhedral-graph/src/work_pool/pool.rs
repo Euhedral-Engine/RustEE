@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use euhedral_core::control_plane::{ControlPlaneLattice, LatticeError};
 use euhedral_core::frames::{FrameBox, TypedFrame};
@@ -12,6 +12,7 @@ use euhedral_core::impls::{DEFAULT_CAPACITY, FrameFactory, FrameManager, Recycle
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::pool::PoolCapacityError;
 use euhedral_data_structures::queues::queue_utils::{MAX_SIZE, unsigned_multiply_high};
+use euhedral_data_structures::sync::{Callback, CompletionHook};
 
 use super::source::{Readiness, WorkSource, WorkSourceSpec};
 use super::waiting::Deferrable;
@@ -21,6 +22,20 @@ use crate::clock::Clock;
 pub(crate) const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
+
+/// Counts the sources that have released what they hold; the last fires the pool's callback.
+struct Released {
+    left: AtomicUsize,
+    hook: CompletionHook,
+}
+
+impl Released {
+    fn source_released(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.hook.fire();
+        }
+    }
+}
 
 /// Why a [`WorkPool`] or [`WorkSource`] was not built.
 #[derive(Debug)]
@@ -206,6 +221,7 @@ impl<D: 'static, F: Deferrable> FramePool<D, F> {
 /// pool's kill switch without closing the pool; [`reset_kill_switch`](Self::reset_kill_switch) lets them run again. Thread safe.
 pub struct WorkPool<D, F> {
     sources: Box<[Arc<WorkSource<F>>]>,
+    released: Arc<Released>,
     frames: FramePool<D, F>,
     kill_switch: Option<Arc<AtomicBool>>,
 }
@@ -250,8 +266,22 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
                 WorkSource::new(source_spec).map(Arc::new)
             })
             .collect::<Result<Box<[_]>, _>>()?;
+        let released = Arc::new(Released {
+            left: AtomicUsize::new(sources.len()),
+            hook: CompletionHook::new(),
+        });
+        for source in &sources {
+            let counting = released.clone();
+            if source
+                .on_released(Box::new(move || counting.source_released()))
+                .is_err()
+            {
+                unreachable!("a new source has no registration");
+            }
+        }
         Ok(Self {
             sources,
+            released,
             frames,
             kill_switch: spec.kill_switch,
         })
@@ -337,6 +367,15 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         for source in &self.sources {
             source.drop_held();
         }
+    }
+
+    /// Runs `callback` once every source has released what it holds (see [`WorkSource::on_complete`]), on the
+    /// thread of the last one to do so; at once if they all have. Hands the callback back, unrun, when the pool
+    /// already has a callback or another registration is in progress. It uses no source's own registration, so
+    /// each source's [`WorkSource::on_complete`] stays free, and a refusal changes nothing. Thread safe; the
+    /// callback must not wait.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.released.hook.register(callback)
     }
 
     /// Whether [`complete`](Self::complete) was called (or the lattice completed the sources).

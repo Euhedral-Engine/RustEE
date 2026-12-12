@@ -12,6 +12,7 @@
 //!   caller's `stopped` frame from `StopBarrier` only after every `AsyncIo` operation has reaped
 //!   and every server `LatticeSource` has drained and completed.
 
+use euhedral_data_structures::sync::Callback;
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -665,6 +666,10 @@ impl LatticeSource for StopBarrier {
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

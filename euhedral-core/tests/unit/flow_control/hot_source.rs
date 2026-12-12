@@ -3,9 +3,10 @@ use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
 use crate::frames::FrameHeader;
 use crate::generics::LatticeTerminal;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Barrier, Mutex, Weak};
 use std::thread;
+use std::time::{Duration, Instant};
 
 fn attached() -> (Arc<LatticeHotSource>, Arc<TestReceiver>) {
     let source = Arc::new(LatticeHotSource::new());
@@ -168,17 +169,28 @@ fn rejects_a_second_downstream() {
 }
 
 #[test]
-fn a_complete_source_reopens_with_a_new_downstream() {
+fn a_complete_source_refuses_a_new_downstream_and_stays_complete() {
     let (source, first) = attached();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let count = fired.clone();
+    assert!(
+        source
+            .on_complete(Box::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
     source.complete();
 
-    let second = TestReceiver::new();
-    source.clone().add_downstream(second.clone());
-    assert!(!source.is_complete());
-    assert!(second.errors().is_empty());
+    let late = TestReceiver::new();
+    source.clone().add_downstream(late.clone());
+    assert_eq!(late.errors(), ["the source is complete"]);
+    assert!(late.upstream.lock().unwrap().is_none(), "left untouched");
+    assert!(source.is_complete());
     source.accept(frame(9));
-    assert_eq!(second.received(), [9]);
+    assert!(late.received().is_empty());
     assert!(first.received().is_empty());
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "exactly once");
 }
 
 #[test]
@@ -266,14 +278,59 @@ impl LatticeReceiver for Tally {
 const FRAMES: u64 = if cfg!(miri) { 200 } else { 100_000 };
 const CYCLES: usize = if cfg!(miri) { 6 } else { 100 };
 
+/// Frame at which the gated receiver holds its push open until the source has completed.
+const HELD_AT: u64 = FRAMES / 4;
+
+/// A tally whose push number `HELD_AT` stays inside the receiver until `completed` is set.
+struct Gated {
+    tally: Tally,
+    held: AtomicBool,
+    completed: AtomicBool,
+}
+
+impl LatticeTerminal for Gated {
+    fn add_upstream(&self, upstream: Arc<dyn LatticeSource>) {
+        self.tally.add_upstream(upstream);
+    }
+}
+
+impl LatticeReceiver for Gated {
+    fn push(&self, frame: FrameBox) {
+        if self.tally.pushes.load(Ordering::SeqCst) as u64 == HELD_AT {
+            self.held.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.completed.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never completed while a push held its receiver"
+                );
+                thread::yield_now();
+            }
+        }
+        self.tally.push(frame);
+    }
+
+    fn on_complete(&self) {
+        self.tally.on_complete();
+    }
+
+    fn on_error(&self, error: Failure) {
+        self.tally.on_error(error);
+    }
+}
+
 #[test]
 fn complete_while_accepting_never_frees_the_receiver_in_use() {
     let source = Arc::new(LatticeHotSource::new());
     let outcomes = Arc::new(Outcomes::default());
-    let first = Arc::new(Tally::default());
+    let first = Arc::new(Gated {
+        tally: Tally::default(),
+        held: AtomicBool::new(false),
+        completed: AtomicBool::new(false),
+    });
     source.clone().add_downstream(first.clone());
-    let mut kept: Vec<Weak<Tally>> = vec![Arc::downgrade(&first)];
-    drop(first);
+    let kept = Arc::downgrade(&first);
+    let late = Arc::new(Tally::default());
 
     thread::scope(|scope| {
         let pusher = scope.spawn(|| {
@@ -281,55 +338,44 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
                 source.accept(Counted::new(id, &outcomes));
             }
         });
-        // Each receiver is owned by the source alone once attached.
-        for _ in 0..CYCLES {
-            source.complete();
-            let receiver = Arc::new(Tally::default());
-            kept.push(Arc::downgrade(&receiver));
-            source.clone().add_downstream(receiver);
+        // The pusher is inside the first receiver's push when the source completes.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !first.held.load(Ordering::SeqCst) {
+            assert!(
+                !pusher.is_finished(),
+                "the pusher ended before it reached the held frame"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the pusher never reached the held frame"
+            );
             thread::yield_now();
         }
         source.complete();
+        source.clone().add_downstream(late.clone());
+        first.completed.store(true, Ordering::SeqCst);
         pusher.join().unwrap();
     });
+    drop(first);
 
-    // Every frame was delivered or failed, none lost.
+    // Frames 0..=HELD_AT reached the receiver; every later one failed with no downstream.
     assert_eq!(outcomes.total(), FRAMES as usize);
-    let tallies: Vec<Arc<Tally>> = kept.iter().map(|tally| tally.upgrade().unwrap()).collect();
-    let delivered: usize = tallies
-        .iter()
-        .map(|tally| tally.pushes.load(Ordering::SeqCst))
-        .sum();
-    assert_eq!(delivered, outcomes.finished.load(Ordering::SeqCst));
-    for tally in &tallies {
-        assert_eq!(tally.completes.load(Ordering::SeqCst), 1);
-        assert_eq!(tally.upstreams.load(Ordering::SeqCst), 1);
-        assert_eq!(tally.errors.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[test]
-fn a_complete_source_reopens_with_a_new_receiver() {
-    let source = Arc::new(LatticeHotSource::new());
-    let outcomes = Arc::new(Outcomes::default());
-    let mut receivers = Vec::new();
-    for round in 0..3 {
-        let receiver = Arc::new(Tally::default());
-        source.clone().add_downstream(receiver.clone());
-        assert!(!source.is_complete());
-        source.accept(Counted::new(round, &outcomes));
-        source.complete();
-        assert!(source.is_complete());
-        source.accept(Counted::new(round, &outcomes));
-        receivers.push(receiver);
-    }
-    for receiver in &receivers {
-        assert_eq!(receiver.pushes.load(Ordering::SeqCst), 1);
-        assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
-        assert_eq!(receiver.errors.load(Ordering::SeqCst), 0);
-    }
-    assert_eq!(outcomes.finished.load(Ordering::SeqCst), 3);
-    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        outcomes.finished.load(Ordering::SeqCst),
+        HELD_AT as usize + 1
+    );
+    assert_eq!(
+        outcomes.failed.load(Ordering::SeqCst),
+        (FRAMES - HELD_AT - 1) as usize
+    );
+    let first = kept.upgrade().unwrap();
+    let tally = &first.tally;
+    assert_eq!(tally.pushes.load(Ordering::SeqCst), HELD_AT as usize + 1);
+    assert_eq!(tally.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(tally.upstreams.load(Ordering::SeqCst), 1);
+    assert_eq!(tally.errors.load(Ordering::SeqCst), 0);
+    assert_eq!(late.errors.load(Ordering::SeqCst), 1);
+    assert_eq!(late.upstreams.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -440,26 +486,31 @@ fn attaching_and_completing_from_many_threads_leaves_every_receiver_told_at_most
 
 #[test]
 fn dropping_the_source_drops_every_receiver_it_kept() {
-    let source = Arc::new(LatticeHotSource::new());
-    let mut kept = Vec::new();
-    for _ in 0..3 {
-        let receiver = Arc::new(Tally::default());
-        kept.push(Arc::downgrade(&receiver));
-        source.clone().add_downstream(receiver);
-        source.complete();
-    }
-    // One attached and not completed, one refused.
+    // One receiver attached and not completed, one refused.
+    let live = Arc::new(LatticeHotSource::new());
     let attached = Arc::new(Tally::default());
-    kept.push(Arc::downgrade(&attached));
-    source.clone().add_downstream(attached);
+    let kept = Arc::downgrade(&attached);
+    live.clone().add_downstream(attached);
     let refused = Arc::new(Tally::default());
-    source.clone().add_downstream(refused.clone());
+    live.clone().add_downstream(refused.clone());
     assert_eq!(refused.errors.load(Ordering::SeqCst), 1);
-    assert!(kept.iter().all(|receiver| receiver.upgrade().is_some()));
+    assert!(kept.upgrade().is_some());
+    drop(live);
+    assert!(kept.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&refused), 1);
 
-    drop(source);
-
-    assert!(kept.iter().all(|receiver| receiver.upgrade().is_none()));
+    // One completed, one refused.
+    let done = Arc::new(LatticeHotSource::new());
+    let completed = Arc::new(Tally::default());
+    let kept = Arc::downgrade(&completed);
+    done.clone().add_downstream(completed);
+    done.complete();
+    let refused = Arc::new(Tally::default());
+    done.clone().add_downstream(refused.clone());
+    assert_eq!(refused.errors.load(Ordering::SeqCst), 1);
+    assert!(kept.upgrade().is_some());
+    drop(done);
+    assert!(kept.upgrade().is_none());
     assert_eq!(Arc::strong_count(&refused), 1);
 }
 
@@ -648,7 +699,7 @@ fn fast_receiver_dispatch_works_for_default_executor_and_interceptor() {
     assert_eq!(fates.lock().unwrap().len(), 3);
     assert!(matches!(fates.lock().unwrap()[2], (13, Fate::Failed(_))));
 
-    // Reopening with a built-in `UpstreamInterceptor` routes frames and propagates completion.
+    // A built-in `UpstreamInterceptor` routes frames and propagates completion.
     let registry = UpstreamRegistry::with_topology(4, CpuSet::new());
     let vertex = LatticeVertex::new(&registry, "hot-source-test", 1);
     let edge = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
@@ -658,6 +709,7 @@ fn fast_receiver_dispatch_works_for_default_executor_and_interceptor() {
     assert!(vertex.set_downstream_mapping(&[0], &[Some(edge)]));
     vertex.set_drain(false);
 
+    let hot = Arc::new(LatticeHotSource::new());
     let interceptor = vertex.ingest(hot.clone()).unwrap();
     assert!(!hot.is_complete());
     hot.accept(frame(21));

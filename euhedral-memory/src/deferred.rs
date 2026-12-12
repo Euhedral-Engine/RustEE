@@ -47,6 +47,7 @@
 //!
 //! The queue is lock-free. A `defer` makes one allocation (the boxed call) and a chunk of the queue per 64 calls (pooled).
 
+use euhedral_data_structures::sync::Callback;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
@@ -591,11 +592,15 @@ impl LatticeSource for DeferredCalls {
     /// Stops pushing frames and tells the downstream. The calls still queued stay for [`drain`](DeferredCalls::drain) and the
     /// drop.
     fn complete(&self) {
-        self.downstream.complete();
+        self.downstream.complete_and_fire();
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

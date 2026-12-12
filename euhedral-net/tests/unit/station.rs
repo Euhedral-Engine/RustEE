@@ -1,3 +1,4 @@
+use euhedral_data_structures::sync::Callback;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
@@ -58,6 +59,10 @@ impl LatticeSource for Owner {
 
     fn is_complete(&self) -> bool {
         self.station.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.station.on_complete(callback)
     }
 }
 
@@ -669,4 +674,23 @@ fn key_execute_checks_finishing_before_popping_next_event() {
         "finishing during Drive::run must not pop or discard the following queued event"
     );
     assert_eq!(inbox2.events.poll(), None);
+}
+
+#[test]
+fn station_fires_on_complete_once_and_at_once_when_registered_late() {
+    let owner = Owner::new(Clock::wall());
+    let fired = Arc::new(AtomicUsize::new(0));
+    let count = |fired: &Arc<AtomicUsize>| {
+        let fired = fired.clone();
+        Box::new(move || {
+            fired.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    assert!(owner.on_complete(count(&fired)).is_ok());
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "not before the completion");
+    owner.complete();
+    owner.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "once");
+    assert!(owner.on_complete(count(&fired)).is_ok());
+    assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
 }

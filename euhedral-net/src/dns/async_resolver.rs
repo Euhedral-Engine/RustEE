@@ -1,3 +1,4 @@
+use euhedral_data_structures::sync::Callback;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -426,6 +427,10 @@ impl LatticeSource for DnsActor {
 
     fn is_complete(&self) -> bool {
         self.station.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.station.on_complete(callback)
     }
 }
 

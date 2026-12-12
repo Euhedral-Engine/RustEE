@@ -6,6 +6,7 @@
 //! TCP/TLS connection runs independently in its own [`ClientConnSource<P>`] and each UDP family
 //! runs in its own [`ClientQuicSource<P>`] directly on `ControlPlaneLattice`.
 
+use euhedral_data_structures::sync::Callback;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -152,7 +153,7 @@ impl ClientStopSource {
             return false;
         }
         if self.cancel_waiters.try_close_if_empty() && self.stop_waiters.try_close_if_empty() {
-            self.downstream.complete()
+            self.downstream.complete_and_fire()
         } else {
             false
         }
@@ -208,11 +209,15 @@ impl LatticeSource for ClientStopSource {
     fn complete(&self) {
         self.cancel_waiters.close_now();
         self.stop_waiters.close_now();
-        self.downstream.complete();
+        self.downstream.complete_and_fire();
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 
@@ -864,6 +869,10 @@ impl<P: RetryPolicy> LatticeSource for ClientCoordinator<P> {
 
     fn is_complete(&self) -> bool {
         self.station.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.station.on_complete(callback)
     }
 }
 

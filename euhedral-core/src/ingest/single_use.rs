@@ -8,6 +8,7 @@
 
 use crate::frames::{FrameBox, FrameError};
 use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
+use euhedral_data_structures::sync::Callback;
 use std::any::Any;
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -211,13 +212,19 @@ impl LatticeSource for SingleUseSource {
 
     /// Completes the source, cancelling the frame if it was not taken.
     fn complete(&self) {
+        // The callback runs after the release even if the receiver panics.
         self.downstream.complete();
         self.cancel_untaken();
+        self.downstream.fire_completion();
     }
 
     #[inline]
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 
     #[doc(hidden)]

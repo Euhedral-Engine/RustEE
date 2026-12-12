@@ -50,7 +50,7 @@ use euhedral_core::generics::{AlreadyAttached, KeyPacing, LatticeReceiver, Latti
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
-use euhedral_data_structures::sync::HotScope;
+use euhedral_data_structures::sync::{Callback, HotScope};
 use euhedral_graph::{Clock, GraphError};
 #[cfg(windows)]
 use transport::Transport as _;
@@ -4397,6 +4397,25 @@ impl LatticeSource for AsyncIo {
         #[cfg(windows)]
         {
             self.engine.is_complete()
+        }
+    }
+
+    /// Runs `callback` once the completion has finished. A graceful one finishes when the last operation and
+    /// quantum have retired; a forced or kill one when the graph has completed and the ready frames are given
+    /// up. At once, on the caller, if it has; otherwise on the thread that finishes it, which may be a worker or
+    /// the thread that reaps the last operation, and the callback must not wait. A graph the lattice completes
+    /// from below (by completing its sources) fires with operations possibly pending and no give-up drain: that is
+    /// a forced fire, not proof of empty. A registration is refused, the callback handed back, while another is
+    /// registered.
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        match &self.inner {
+            AsyncIoInner::Uring(engine) => engine.on_complete(callback),
+            AsyncIoInner::Positional(engine) => engine.on_complete(callback),
+        }
+        #[cfg(windows)]
+        {
+            self.engine.on_complete(callback)
         }
     }
 }

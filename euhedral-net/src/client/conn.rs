@@ -2,6 +2,7 @@
 //! HTTP/2 independently across `ControlPlaneLattice` workers.
 
 #[cfg(feature = "http2")]
+use euhedral_data_structures::sync::Callback;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::io;
@@ -380,6 +381,10 @@ impl<P: RetryPolicy> LatticeSource for ClientConnSource<P> {
 
     fn is_complete(&self) -> bool {
         self.station.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.station.on_complete(callback)
     }
 }
 

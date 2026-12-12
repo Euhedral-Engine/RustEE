@@ -66,7 +66,9 @@
 use euhedral_data_structures::atomics::thread_random;
 use euhedral_data_structures::pool::{PoolCapacityError, PoolRecycler, SharedPool};
 use euhedral_data_structures::queues::queue_utils::unsigned_multiply_high;
-use euhedral_data_structures::sync::{HotScope, Link, Linked, Owned, Sealed, TakeAllStack};
+use euhedral_data_structures::sync::{
+    Callback, HotScope, Link, Linked, Owned, Sealed, TakeAllStack,
+};
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
@@ -1604,6 +1606,20 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     /// retirement, and the graph completes when the last one retires. Idempotent. Thread safe.
     pub fn complete_gracefully(&self) {
         self.core.pool.complete_gracefully();
+    }
+
+    /// Runs `callback` once the graph has completed and its sources have released their work: after the last
+    /// quantum retires following [`complete_gracefully`](Self::complete_gracefully) or
+    /// [`kill_all_and_complete`](Self::kill_all_and_complete), or once [`complete`](Self::complete) has released
+    /// the queued work (a quantum it stranded may be live). On the thread that finishes the completion, which may
+    /// be a lattice worker; at once, on the caller, if it has. Hands the callback back, unrun, when one is
+    /// already registered. Thread safe; the callback must not wait.
+    ///
+    /// # Errors
+    ///
+    /// The callback comes back when one is registered already or another registration is in progress.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.core.pool.on_complete(callback)
     }
 
     /// Sets where a frame goes that the graph refuses after a forced [`complete`](Self::complete): any frame refused

@@ -1,6 +1,7 @@
 //! Per-UDP-family QUIC / HTTP/3 `LatticeSource` (`ClientQuicSource<P>`) driving client HTTP/3
 //! connections, GRO/GSO datagram I/O, and QUIC timers independently on `ControlPlaneLattice`.
 
+use euhedral_data_structures::sync::Callback;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::mem::take;
@@ -499,6 +500,10 @@ impl<P: RetryPolicy> LatticeSource for ClientQuicSource<P> {
 
     fn is_complete(&self) -> bool {
         self.station.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.station.on_complete(callback)
     }
 }
 

@@ -500,3 +500,90 @@ fn pull_decrements_pending_before_invoking_consumer() {
         "pull must decrement pending before invoking consumer"
     );
 }
+
+/// A callback that counts its runs, after checking that no operation of `io` is still pending.
+fn counting(io: &Arc<AsyncIo>, count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
+    let (io, count) = (Arc::downgrade(io), count.clone());
+    Box::new(move || {
+        if let Some(io) = io.upgrade() {
+            assert_eq!(
+                io.pending(),
+                0,
+                "the callback ran with an operation pending"
+            );
+        }
+        count.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+#[test]
+fn on_complete_waits_for_the_pending_operation_of_a_graceful_completion() {
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let io = AsyncIo::unattached(options).expect("open unattached AsyncIo");
+    let source = io.source().expect("unattached AsyncIo exposes its source");
+    source
+        .clone()
+        .add_downstream(Arc::new(RecordingReceiver::default()));
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 16],
+            filled: 0,
+        },
+        Box::new(|_| {
+            FrameBox::new(
+                FrameHeader::new(78),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+    io.complete_gracefully();
+    assert_eq!(io.pending(), 1);
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "the recv is still pending");
+
+    theirs.write_all(b"done").expect("write done");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fired.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the callback never ran");
+        source.request(1);
+    }
+    assert_eq!(io.pending(), 0);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    io.complete_gracefully();
+    io.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
+}
+
+#[test]
+fn on_complete_fires_once_after_a_forced_completion_and_at_once_when_registered_late() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+    io.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    io.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+    assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
+}
+
+#[test]
+fn on_complete_fires_at_once_when_a_graceful_completion_has_nothing_pending() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+    io.complete_gracefully();
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}

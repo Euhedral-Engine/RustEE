@@ -3,6 +3,7 @@
 //! automatic `UdpGsoRejected` fallback, demand-driven `RecvStream` credit, and a single shared
 //! endpoint timer multiplexed via `IndexedHeap<Instant>`.
 
+use euhedral_data_structures::sync::Callback;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::mem::take;
@@ -2143,6 +2144,10 @@ impl<H: HttpService> LatticeSource for QuicEndpointSource<H> {
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

@@ -7,6 +7,7 @@
 //! directly through [`FrameManager::get`] via [`checkout_http_frame`] (overwriting `FrameHeader`
 //! on every reuse so unordered randomization never sticks to subsequent ordered streams).
 
+use euhedral_data_structures::sync::Callback;
 use std::any::Any;
 use std::fmt;
 use std::mem::{offset_of, size_of, take};
@@ -2493,7 +2494,7 @@ impl StreamSourceHandle {
             let drained_empty = local.peeked.is_none() && local.consumer.is_empty();
             if self.closed.load(Ordering::Acquire) && drained_empty && self.queued.close_if_empty()
             {
-                self.downstream.complete();
+                self.downstream.complete_and_fire();
             }
             let has_peeked = local.peeked.is_some();
             // Release guard with SeqCst fence (Dekker pattern): if another thread offered a frame,
@@ -2559,7 +2560,7 @@ impl LatticeSource for StreamSourceHandle {
             && local.consumer.is_empty()
             && self.queued.close_if_empty()
         {
-            self.downstream.complete();
+            self.downstream.complete_and_fire();
         }
         local.release_seq_cst();
         // Dekker re-check pairing with `finish()` / `enqueue_final()` and `request()`: if a
@@ -2600,11 +2601,15 @@ impl LatticeSource for StreamSourceHandle {
     fn complete(&self) {
         self.closed.store(true, Ordering::Release);
         self.queued.close();
-        self.downstream.complete();
+        self.downstream.complete_and_fire();
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 

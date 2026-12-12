@@ -9,9 +9,9 @@ mod lattice;
 mod source_cell;
 
 pub use cloneable::CloneableObject;
-pub use downstream_slot::{AlreadyAttached, DownstreamSlot, FastReceiverRef};
+pub use downstream_slot::{AlreadyAttached, DownstreamSlot, FastReceiverRef, SourceComplete};
 pub(crate) use downstream_slot::{FastReceiver, FastReceiverKind};
-pub use executor::AbstractExecutor;
+pub use executor::{AbstractExecutor, contain_completion_panic};
 pub use key_slot::{KeyPacing, KeyPacingError, KeySlot};
 pub use lattice::{LatticeInterceptor, LatticeReceiver, LatticeSource, LatticeTerminal};
 pub use source_cell::{SourceCell, SourceGuard};

@@ -7,10 +7,12 @@ use std::sync::{Arc, OnceLock};
 use euhedral_core::frames::{FrameBox, TypedFrame};
 use euhedral_core::generics::{
     DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
+    contain_completion_panic,
 };
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
+use euhedral_data_structures::sync::{Callback, CompletionHook};
 
 use super::pool::{DEFAULT_CHUNK, WorkPoolError};
 use super::waiting::{Deferrable, Deferred, Wait};
@@ -136,6 +138,8 @@ pub struct WorkSource<F> {
     partition: usize,
     timelines: usize,
     downstream: DownstreamSlot,
+    /// The pool's own notification: fires where `downstream`'s callback does, and is never the user's slot.
+    released: CompletionHook,
     clock: Clock,
     readiness: Option<Arc<Readiness>>,
     ordered: bool,
@@ -161,6 +165,7 @@ impl<F: Deferrable> WorkSource<F> {
             partition: spec.partition,
             timelines: spec.timelines,
             downstream: DownstreamSlot::new(),
+            released: CompletionHook::new(),
             clock: spec.clock,
             readiness: spec.readiness,
             ordered: spec.ordered,
@@ -271,11 +276,28 @@ impl<F> WorkSource<F> {
         self.downstream.complete();
     }
 
-    /// Releases the frames still held without running or finalizing them. Call after closing the
-    /// downstream slot; a visit in flight holds the state and drains them as it leaves.
+    /// Runs `notify` when the source has released what it holds, once. Meant for the pool, once, as it is built.
+    pub(super) fn on_released(&self, notify: Callback) -> Result<(), Callback> {
+        self.released.register(notify)
+    }
+
+    /// Runs the pool's notification, then the source's callback; a panic from either is logged and goes no
+    /// further.
+    fn fire_completion(&self) {
+        contain_completion_panic(|| {
+            self.released.fire();
+        });
+        self.downstream.fire_completion();
+    }
+
+    /// Releases the frames still held without running or finalizing them, then runs the completion callback.
+    /// Call after closing the downstream slot; a visit in flight holds the state, and the callback runs when it
+    /// leaves, after it has released them.
     pub(super) fn drop_held(&self) {
         if let Some(mut state) = self.state.try_enter() {
             (self.drain_fn)(&mut state, self.dead_letters.get());
+            drop(state);
+            self.fire_completion();
         }
     }
 
@@ -350,5 +372,9 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }

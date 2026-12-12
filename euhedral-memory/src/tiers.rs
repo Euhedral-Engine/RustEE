@@ -19,6 +19,7 @@
 //! (the source's `request` and `pull` do no heavy work of their own). Nothing takes a lock: residents are cells of
 //! atomics, moves and free slots go through lock-free queues.
 
+use euhedral_data_structures::sync::Callback;
 use std::cell::UnsafeCell;
 use std::cmp::Reverse;
 use std::convert::Infallible;
@@ -2290,11 +2291,15 @@ impl LatticeSource for Moves {
     }
 
     fn complete(&self) {
-        self.downstream.complete();
+        self.downstream.complete_and_fire();
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
+    }
+
+    fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        self.downstream.on_complete(callback)
     }
 }
 
