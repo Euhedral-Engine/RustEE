@@ -4,6 +4,8 @@ use crate::flow_control::testing::TestReceiver;
 use crate::frames::{Failure, Status};
 use crate::generics::{AbstractExecutor, CloneableObject, LatticeReceiver, LatticeTerminal};
 use crate::impls::DefaultExecutor;
+use euhedral_data_structures::sync::Callback;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -730,4 +732,90 @@ fn a_drain_that_fails_after_a_kill_still_cancels_the_chains_behind_it() {
     assert_eq!(status(behind), Status::Cancelled);
     assert_eq!(runner.size(), 0);
     assert!(runner.is_complete());
+}
+
+/// A callback that records, when it runs, whether each of `outcomes` had been set, as bits.
+fn seeing_outcomes(outcomes: Vec<Arc<OutcomeSlot>>, seen: &Arc<AtomicUsize>) -> Callback {
+    let seen = seen.clone();
+    Box::new(move || {
+        let bits = outcomes.iter().enumerate().fold(0, |bits, (at, outcome)| {
+            bits | (usize::from(outcome.is_set()) << at)
+        });
+        seen.store(bits + 1, Ordering::SeqCst);
+    })
+}
+
+#[test]
+fn a_kill_fires_the_completion_callback_after_it_cancelled_the_queued_chains() {
+    let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
+    let source = runner.delegate();
+    let (first, second) = (runner.submit(1).unwrap(), runner.submit(2).unwrap());
+    let seen = Arc::new(AtomicUsize::new(0));
+    assert!(
+        source
+            .on_complete(seeing_outcomes(vec![first.clone(), second.clone()], &seen))
+            .is_ok()
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    runner.complete();
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0b11 + 1,
+        "both cancelled first"
+    );
+    assert_eq!(status(first), Status::Cancelled);
+    assert_eq!(status(second), Status::Cancelled);
+}
+
+#[test]
+fn a_kill_fires_the_callback_only_once_the_running_chain_has_ended() {
+    let gate = Gate::new();
+    let entering = gate.clone();
+    let mut runner = PipelineRunner::new(
+        &PipelineFrame::<i32>::builder().fan_out(move |value| {
+            entering.pass();
+            value
+        }),
+        |_| panic!("a cancelled chain reached the consumer"),
+        true,
+    );
+    let source = executed(&runner);
+    let active = runner.submit(1).unwrap();
+    let queued = runner.submit(2).unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    assert!(
+        source
+            .on_complete(seeing_outcomes(vec![active.clone(), queued.clone()], &seen))
+            .is_ok()
+    );
+    thread::scope(|scope| {
+        let source = source.clone();
+        let requesting = scope.spawn(move || source.request(1));
+        gate.await_entered();
+        runner.complete();
+        assert_eq!(seen.load(Ordering::SeqCst), 0, "a chain is still running");
+        gate.release();
+        requesting.join().unwrap();
+    });
+    assert_eq!(seen.load(Ordering::SeqCst), 0b11 + 1, "both ended first");
+    assert_eq!(status(active), Status::Cancelled);
+    assert_eq!(status(queued), Status::Cancelled);
+}
+
+#[test]
+fn a_graceful_completion_fires_the_callback_when_the_last_chain_has_ended() {
+    let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
+    let source = executed(&runner);
+    let outcome = runner.submit(1).unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    assert!(
+        source
+            .on_complete(seeing_outcomes(vec![outcome.clone()], &seen))
+            .is_ok()
+    );
+    runner.complete_gracefully();
+    assert_eq!(seen.load(Ordering::SeqCst), 0, "a chain is still queued");
+    drive(&runner, &source);
+    assert_eq!(seen.load(Ordering::SeqCst), 1 + 1);
+    assert_eq!(status(outcome), Status::Success);
 }

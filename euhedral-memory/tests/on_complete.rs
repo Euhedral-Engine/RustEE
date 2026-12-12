@@ -16,13 +16,13 @@ fn counting(count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
 /// registration, never otherwise.
 fn assert_fires_once_per_registration(source: &dyn LatticeSource) {
     let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 0, "not before the completion");
     source.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1);
     source.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
 }
 

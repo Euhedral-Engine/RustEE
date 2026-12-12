@@ -686,11 +686,11 @@ fn station_fires_on_complete_once_and_at_once_when_registered_late() {
             fired.fetch_add(1, Ordering::SeqCst);
         }) as Box<dyn FnOnce() + Send>
     };
-    owner.on_complete(count(&fired));
+    assert!(owner.on_complete(count(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 0, "not before the completion");
     owner.complete();
     owner.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1, "once");
-    owner.on_complete(count(&fired));
+    assert!(owner.on_complete(count(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
 }

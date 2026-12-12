@@ -22,11 +22,11 @@ fn stream_source_fires_on_complete_once_and_at_once_when_registered_late() {
         None,
     );
     let fired = Arc::new(AtomicUsize::new(0));
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 0, "not before the completion");
     source.complete();
     source.complete();
     assert_eq!(fired.load(Ordering::SeqCst), 1, "once");
-    source.on_complete(counting(&fired));
+    assert!(source.on_complete(counting(&fired)).is_ok());
     assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
 }
