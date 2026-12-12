@@ -181,7 +181,21 @@ pub struct DownstreamSlot {
 unsafe impl Sync for DownstreamSlot {}
 
 impl DownstreamSlot {
+    #[cfg(not(loom))]
     pub const fn new() -> Self {
+        Self {
+            attached: AtomicBool::new(false),
+            complete: AtomicBool::new(false),
+            live: AtomicBool::new(false),
+            receiver: UnsafeCell::new(None),
+            fast: UnsafeCell::new(FastTarget::Custom),
+            hook: CompletionHook::new(),
+        }
+    }
+
+    /// The hook's loom build is not `const`.
+    #[cfg(loom)]
+    pub fn new() -> Self {
         Self {
             attached: AtomicBool::new(false),
             complete: AtomicBool::new(false),
