@@ -23,10 +23,6 @@ impl Drop for Unit {
     }
 }
 
-fn frame(id: u64) -> FrameBox {
-    FrameBox::new(FrameHeader::new(id), Unit(None))
-}
-
 /// A frame that bumps `released` when it is released.
 fn tracked(id: u64, released: &Arc<AtomicUsize>) -> FrameBox {
     FrameBox::new(FrameHeader::new(id), Unit(Some(released.clone())))
