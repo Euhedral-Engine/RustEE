@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
@@ -10,6 +11,7 @@ use euhedral_core::generics::{
     contain_completion_panic,
 };
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
+use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{Callback, CompletionHook};
@@ -144,6 +146,8 @@ pub struct WorkSource<F> {
     readiness: Option<Arc<Readiness>>,
     ordered: bool,
     dead_letters: OnceLock<DeadLetterHandle>,
+    /// Offers between their admission and the end of their push; closed when a graceful close starts.
+    offers: ClosableCount,
     producer: Producer<TypedFrame<F>, Multi>,
     state: SourceCell<Partition<F>>,
     drain_fn: fn(&mut Partition<F>, Option<&DeadLetterHandle>),
@@ -170,6 +174,7 @@ impl<F: Deferrable> WorkSource<F> {
             readiness: spec.readiness,
             ordered: spec.ordered,
             dead_letters,
+            offers: ClosableCount::new(),
             producer: queue.producer(),
             state: SourceCell::new(Partition {
                 incoming: queue.consumer(),
@@ -184,11 +189,13 @@ impl<F: Deferrable> WorkSource<F> {
         state.release_seq_cst();
         if self.downstream.is_complete() {
             self.drop_held();
+        } else if self.offers.is_closed() {
+            self.complete_if_empty();
         }
     }
 
-    /// Queues `frame` on this source. Hands it back untouched when the source is complete or the
-    /// frame waits on a timeline the source does not have. Thread safe.
+    /// Queues `frame` on this source. Hands it back untouched when the source is complete or closing
+    /// gracefully, or the frame waits on a timeline the source does not have. Thread safe.
     pub fn offer(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
         if self.downstream.is_complete() {
             return Err(frame);
@@ -198,7 +205,21 @@ impl<F: Deferrable> WorkSource<F> {
         {
             return Err(frame);
         }
-        self.producer.offer(frame)
+        let admitted = self.offers.enter();
+        let inside = Leaving::new(&self.offers);
+        inside.add(1);
+        let queued = if admitted {
+            self.producer.offer(frame)
+        } else {
+            Err(frame)
+        };
+        inside.leave_now();
+        // Dekker with `leave`: either the visit that saw this offer in flight sees the count drop, or this offer gets the claim.
+        fence(Ordering::SeqCst);
+        if self.offers.is_closed() {
+            self.complete_if_empty();
+        }
+        queued
     }
 
     /// One visit: hands `out` up to `demand` frames, and reports how many.
@@ -299,6 +320,36 @@ impl<F> WorkSource<F> {
             drop(state);
             self.fire_completion();
         }
+    }
+
+    /// Starts a graceful close: refuses new offers, keeps serving what is held, and completes the source (slot
+    /// and callback) once it holds nothing: at once if it holds nothing now. A frame waiting on a readiness that
+    /// never comes keeps it open; [`close`](Self::close) forces it. Idempotent and thread safe.
+    pub fn complete_gracefully(&self) {
+        self.stop_admitting();
+        self.complete_if_empty();
+    }
+
+    /// Refuses new offers. An offer already admitted is queued before the source can complete.
+    pub(super) fn stop_admitting(&self) {
+        self.offers.close();
+    }
+
+    /// Completes the source if admission is closed and nothing is held or being offered; otherwise the visit or
+    /// offer that finishes last calls it again.
+    pub(super) fn complete_if_empty(&self) {
+        if self.offers.count() != 0 || self.downstream.is_complete() {
+            return;
+        }
+        let Some(state) = self.state.try_enter() else {
+            return;
+        };
+        if !state.incoming.is_empty() || !state.deferred.is_empty() {
+            return;
+        }
+        self.downstream.complete();
+        drop(state);
+        self.fire_completion();
     }
 
     /// Refuses all further offers and visits, notifies downstream completion, and releases held
