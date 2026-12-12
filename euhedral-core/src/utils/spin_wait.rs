@@ -12,7 +12,7 @@ const PARK: Duration = Duration::from_micros(10);
 /// How far ahead [`deadline_after`] puts a deadline whose timeout does not fit in an [`Instant`].
 const FAR_AHEAD: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
-/// The instant `timeout` from now, or [`FAR_AHEAD`] from now when that does not fit.
+/// The instant `timeout` from now, or one about a hundred years from now when that does not fit.
 pub fn deadline_after(timeout: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(timeout)
