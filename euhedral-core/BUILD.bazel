@@ -81,6 +81,7 @@ rust_library(
             "tests/unit/frames/benchmark.rs",
             "tests/unit/frames/callback.rs",
             "tests/unit/frames/collection.rs",
+            "tests/unit/frames/once.rs",
             "tests/unit/frames/pipeline.rs",
             "tests/unit/frames/runnable.rs",
             "tests/unit/frames/step.rs",

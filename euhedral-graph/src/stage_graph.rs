@@ -1545,7 +1545,8 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
                 if let Some(runs) = &self.runs {
                     let _ = SharedPool::recycle(runs, run);
                 }
-                core.pool.retire();
+                let retired = core.pool.retire();
+                assert!(retired, "start admitted the quantum before it failed");
                 return Err(StartError { quantum, error });
             }
         };
@@ -3464,7 +3465,8 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         let cause = unsafe { self.cause.take() };
         let outcome = cause.unwrap_or(QuantumOutcome::Completed);
         let retired = catch_unwind(AssertUnwindSafe(|| (self.core.retire)(quantum, outcome)));
-        self.core.pool.retire();
+        let unit_retired = self.core.pool.retire();
+        assert!(unit_retired, "a started quantum holds one admitted unit");
         self.unbind();
         if let Err(panic) = retired {
             resume_unwind(panic);

@@ -1801,9 +1801,11 @@ impl ServerStreamSender {
 
     /// Enqueues response body `pieces` without blocking.
     ///
-    /// Empty piece chains are a no-op returning `Ok(())`. On refusal (canceled, closed,
-    /// or per-stream TX byte cap exceeded), returns `pieces`
-    /// untouched without mutating reserved byte counts.
+    /// Empty piece chains are a no-op returning `Ok(())`. On refusal (canceled, closed, a chain
+    /// larger than `max_tx_bytes()` as [`RefuseReason::TooLarge`], or a budget that is full for
+    /// now as [`RefuseReason::QueueFull`]), returns `pieces` untouched without mutating reserved
+    /// byte counts. `TooLarge` never clears: retry with smaller pieces. `QueueFull` clears as the
+    /// peer takes bytes: retry, or park with `on_writable`.
     pub fn send_pieces(&self, pieces: PieceChain) -> Result<(), Refused<PieceChain>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, pieces));
@@ -1816,6 +1818,9 @@ impl ServerStreamSender {
         }
         let byte_len = pieces.len_bytes();
         if let Some(budget) = &self.tx_budget {
+            if byte_len > budget.cap() && !budget.is_closed() {
+                return Err(Refused::new(RefuseReason::TooLarge, pieces));
+            }
             match budget.try_reserve(byte_len) {
                 ReserveOutcome::Reserved => {}
                 ReserveOutcome::Full => {
@@ -2133,8 +2138,9 @@ impl ClientStreamHandle {
 
     /// Enqueues request body `pieces` onto the outbound queue.
     ///
-    /// Empty chains are a no-op returning `Ok(())`. On refusal (canceled, half-closed, pending
-    /// or pending byte budget exceeded), returns `pieces` untouched.
+    /// Empty chains are a no-op returning `Ok(())`. On refusal (canceled, half-closed, a chain
+    /// larger than the byte limit as [`RefuseReason::TooLarge`], or a pending byte budget that is
+    /// full for now as [`RefuseReason::QueueFull`]), returns `pieces` untouched.
     pub fn send_pieces(&self, pieces: PieceChain) -> Result<(), Refused<PieceChain>> {
         if self.is_canceled() {
             return Err(Refused::new(RefuseReason::Canceled, pieces));
@@ -2147,6 +2153,9 @@ impl ClientStreamHandle {
         }
         let piece_bytes = pieces.len_bytes();
         if let Some(budget) = &self.byte_budget {
+            if piece_bytes > budget.limit() && !budget.inner.is_closed() {
+                return Err(Refused::new(RefuseReason::TooLarge, pieces));
+            }
             match budget.try_reserve(piece_bytes) {
                 ReserveOutcome::Reserved => {}
                 ReserveOutcome::Full => {
