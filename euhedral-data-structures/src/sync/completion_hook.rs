@@ -13,7 +13,6 @@ pub type Callback = Box<dyn FnOnce() + Send>;
 /// - One registered after runs at once, on the registering thread.
 /// - A registration is refused, and the callback handed back unrun, while another callback is registered or
 ///   while another registration is in progress. There is no replacing.
-/// - [`rearm`](Self::rearm) makes a hook that has fired wait for its next [`fire`](Self::fire).
 ///
 /// The callback runs after the hook has let go of it, so it may register again; it must not wait.
 pub struct CompletionHook {
@@ -74,17 +73,6 @@ impl CompletionHook {
         true
     }
 
-    /// Makes a hook that has fired wait for its next [`fire`](Self::fire). A callback registered since it
-    /// fired has already run.
-    pub fn rearm(&self) {
-        self.fired.store(false, Ordering::SeqCst);
-    }
-
-    /// Whether the hook has fired.
-    pub fn is_fired(&self) -> bool {
-        self.fired.load(Ordering::Acquire)
-    }
-
     /// A fire that found the slot claimed left the stored callback to the claimer's check.
     fn run_if_fired(&self) {
         if self.fired.load(Ordering::SeqCst) {
@@ -130,7 +118,7 @@ impl Default for CompletionHook {
 impl std::fmt::Debug for CompletionHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompletionHook")
-            .field("fired", &self.is_fired())
+            .field("fired", &self.fired.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }

@@ -271,10 +271,10 @@ impl<F> WorkSource<F> {
     }
 
     /// Closes the downstream slot without draining held frames yet.
-    /// If the receiver panics, the callbacks run before the panic leaves, with the held frames not yet released.
+    /// If the receiver panics, the held frames are released and the callbacks run before the panic leaves.
     pub(super) fn close_downstream(&self) {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.downstream.complete())) {
-            self.fire_completion();
+            self.drop_held();
             resume_unwind(panic);
         }
     }
@@ -284,9 +284,15 @@ impl<F> WorkSource<F> {
         self.released.register(notify)
     }
 
+    /// Runs the pool's notification, then the source's callback, also if the first panics.
     fn fire_completion(&self) {
-        self.released.fire();
+        let notified = catch_unwind(AssertUnwindSafe(|| {
+            self.released.fire();
+        }));
         self.downstream.fire_completion();
+        if let Err(panic) = notified {
+            resume_unwind(panic);
+        }
     }
 
     /// Releases the frames still held without running or finalizing them, then runs the completion callback.

@@ -203,6 +203,8 @@ struct Sink {
     kept: Mutex<Vec<FrameBox>>,
     trace: Trace,
     completes: AtomicU64,
+    /// Panics when told the source completed.
+    panics: AtomicBool,
 }
 
 impl Sink {
@@ -213,6 +215,7 @@ impl Sink {
             kept: Mutex::new(Vec::new()),
             trace: trace.clone(),
             completes: AtomicU64::new(0),
+            panics: AtomicBool::new(false),
         })
     }
 
@@ -251,6 +254,7 @@ impl LatticeReceiver for Sink {
 
     fn on_complete(&self) {
         self.completes.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panics.load(Ordering::SeqCst), "receiver failed");
     }
 
     fn on_error(&self, _error: Failure) {}
@@ -2245,6 +2249,43 @@ fn work_source_fires_after_it_dropped_what_it_held_and_at_once_when_registered_l
             .is_ok()
     );
     assert_eq!(late.load(Ordering::SeqCst), 1, "registered after: at once");
+}
+
+#[test]
+fn work_source_drops_what_it_held_before_the_callback_when_the_receiver_panics() {
+    let rig = rig_holding_frames();
+    let source = rig.pool.sources()[0].clone();
+    rig.sinks[0].panics.store(true, Ordering::SeqCst);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    let outcome = catch_unwind(AssertUnwindSafe(|| source.complete()));
+    assert!(outcome.is_err(), "the panic goes on");
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "exactly once");
+    assert_eq!(seen.load(Ordering::SeqCst), 3, "its three frames were gone");
+}
+
+#[test]
+fn a_panicking_pool_callback_does_not_delay_the_sources_own_callback() {
+    let rig = Rig::new(1, 0);
+    assert!(
+        rig.pool
+            .on_complete(Box::new(|| panic!("pool callback failed")))
+            .is_ok()
+    );
+    let source = rig.pool.sources()[0].clone();
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        source
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    let outcome = catch_unwind(AssertUnwindSafe(|| source.complete()));
+    assert!(outcome.is_err(), "the panic goes on");
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the source's own ran");
 }
 
 #[test]

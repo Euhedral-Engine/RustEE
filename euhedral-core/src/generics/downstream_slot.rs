@@ -144,6 +144,18 @@ impl fmt::Display for AlreadyAttached {
 
 impl Error for AlreadyAttached {}
 
+/// Returned to a receiver that attaches to a source that has already completed and takes no new downstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceComplete;
+
+impl fmt::Display for SourceComplete {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the source is complete")
+    }
+}
+
+impl Error for SourceComplete {}
+
 /// A source's receiver, installed once, completed once, and read without a lock.
 ///
 /// - `attached` admits one receiver.

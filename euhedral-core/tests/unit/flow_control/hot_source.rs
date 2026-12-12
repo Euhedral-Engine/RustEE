@@ -168,24 +168,8 @@ fn rejects_a_second_downstream() {
 }
 
 #[test]
-fn a_complete_source_reopens_with_a_new_downstream() {
+fn a_complete_source_refuses_a_new_downstream_and_stays_complete() {
     let (source, first) = attached();
-    source.complete();
-
-    let second = TestReceiver::new();
-    source.clone().add_downstream(second.clone());
-    assert!(!source.is_complete());
-    assert!(second.errors().is_empty());
-    source.accept(frame(9));
-    assert_eq!(second.received(), [9]);
-    assert!(first.received().is_empty());
-}
-
-#[test]
-fn a_reopen_while_the_completion_has_not_fired_is_refused_and_changes_nothing() {
-    let source = Arc::new(LatticeHotSource::new());
-    // The state between the swap that completes the source and the fire that follows it.
-    source.downstream.store(COMPLETE, Ordering::SeqCst);
     let fired = Arc::new(AtomicUsize::new(0));
     let count = fired.clone();
     assert!(
@@ -195,24 +179,17 @@ fn a_reopen_while_the_completion_has_not_fired_is_refused_and_changes_nothing() 
             }))
             .is_ok()
     );
+    source.complete();
 
-    let early = TestReceiver::new();
-    source.clone().add_downstream(early.clone());
-    assert_eq!(early.errors(), ["the source already has a downstream"]);
-    assert!(early.upstream.lock().unwrap().is_none());
-    assert!(source.is_complete());
-    assert_eq!(
-        fired.load(Ordering::SeqCst),
-        0,
-        "the registration still waits"
-    );
-
-    assert!(source.hook.fire());
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
     let late = TestReceiver::new();
     source.clone().add_downstream(late.clone());
-    assert!(late.errors().is_empty());
-    assert!(!source.is_complete(), "once fired, the reopen works");
+    assert_eq!(late.errors(), ["the source is complete"]);
+    assert!(late.upstream.lock().unwrap().is_none(), "left untouched");
+    assert!(source.is_complete());
+    source.accept(frame(9));
+    assert!(late.received().is_empty());
+    assert!(first.received().is_empty());
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "exactly once");
 }
 
 #[test]
@@ -306,8 +283,9 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
     let outcomes = Arc::new(Outcomes::default());
     let first = Arc::new(Tally::default());
     source.clone().add_downstream(first.clone());
-    let mut kept: Vec<Weak<Tally>> = vec![Arc::downgrade(&first)];
+    let kept = Arc::downgrade(&first);
     drop(first);
+    let mut refused = Vec::new();
 
     thread::scope(|scope| {
         let pusher = scope.spawn(|| {
@@ -315,55 +293,31 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
                 source.accept(Counted::new(id, &outcomes));
             }
         });
-        // Each receiver is owned by the source alone once attached.
+        // The receiver is owned by the source alone once attached.
         for _ in 0..CYCLES {
             source.complete();
-            let receiver = Arc::new(Tally::default());
-            kept.push(Arc::downgrade(&receiver));
-            source.clone().add_downstream(receiver);
+            let late = Arc::new(Tally::default());
+            source.clone().add_downstream(late.clone());
+            refused.push(late);
             thread::yield_now();
         }
-        source.complete();
         pusher.join().unwrap();
     });
 
     // Every frame was delivered or failed, none lost.
     assert_eq!(outcomes.total(), FRAMES as usize);
-    let tallies: Vec<Arc<Tally>> = kept.iter().map(|tally| tally.upgrade().unwrap()).collect();
-    let delivered: usize = tallies
-        .iter()
-        .map(|tally| tally.pushes.load(Ordering::SeqCst))
-        .sum();
-    assert_eq!(delivered, outcomes.finished.load(Ordering::SeqCst));
-    for tally in &tallies {
-        assert_eq!(tally.completes.load(Ordering::SeqCst), 1);
-        assert_eq!(tally.upstreams.load(Ordering::SeqCst), 1);
-        assert_eq!(tally.errors.load(Ordering::SeqCst), 0);
+    let tally = kept.upgrade().unwrap();
+    assert_eq!(
+        tally.pushes.load(Ordering::SeqCst),
+        outcomes.finished.load(Ordering::SeqCst)
+    );
+    assert_eq!(tally.completes.load(Ordering::SeqCst), 1);
+    assert_eq!(tally.upstreams.load(Ordering::SeqCst), 1);
+    assert_eq!(tally.errors.load(Ordering::SeqCst), 0);
+    for late in &refused {
+        assert_eq!(late.errors.load(Ordering::SeqCst), 1);
+        assert_eq!(late.upstreams.load(Ordering::SeqCst), 0);
     }
-}
-
-#[test]
-fn a_complete_source_reopens_with_a_new_receiver() {
-    let source = Arc::new(LatticeHotSource::new());
-    let outcomes = Arc::new(Outcomes::default());
-    let mut receivers = Vec::new();
-    for round in 0..3 {
-        let receiver = Arc::new(Tally::default());
-        source.clone().add_downstream(receiver.clone());
-        assert!(!source.is_complete());
-        source.accept(Counted::new(round, &outcomes));
-        source.complete();
-        assert!(source.is_complete());
-        source.accept(Counted::new(round, &outcomes));
-        receivers.push(receiver);
-    }
-    for receiver in &receivers {
-        assert_eq!(receiver.pushes.load(Ordering::SeqCst), 1);
-        assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
-        assert_eq!(receiver.errors.load(Ordering::SeqCst), 0);
-    }
-    assert_eq!(outcomes.finished.load(Ordering::SeqCst), 3);
-    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -474,26 +428,31 @@ fn attaching_and_completing_from_many_threads_leaves_every_receiver_told_at_most
 
 #[test]
 fn dropping_the_source_drops_every_receiver_it_kept() {
-    let source = Arc::new(LatticeHotSource::new());
-    let mut kept = Vec::new();
-    for _ in 0..3 {
-        let receiver = Arc::new(Tally::default());
-        kept.push(Arc::downgrade(&receiver));
-        source.clone().add_downstream(receiver);
-        source.complete();
-    }
-    // One attached and not completed, one refused.
+    // One receiver attached and not completed, one refused.
+    let live = Arc::new(LatticeHotSource::new());
     let attached = Arc::new(Tally::default());
-    kept.push(Arc::downgrade(&attached));
-    source.clone().add_downstream(attached);
+    let kept = Arc::downgrade(&attached);
+    live.clone().add_downstream(attached);
     let refused = Arc::new(Tally::default());
-    source.clone().add_downstream(refused.clone());
+    live.clone().add_downstream(refused.clone());
     assert_eq!(refused.errors.load(Ordering::SeqCst), 1);
-    assert!(kept.iter().all(|receiver| receiver.upgrade().is_some()));
+    assert!(kept.upgrade().is_some());
+    drop(live);
+    assert!(kept.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&refused), 1);
 
-    drop(source);
-
-    assert!(kept.iter().all(|receiver| receiver.upgrade().is_none()));
+    // One completed, one refused.
+    let done = Arc::new(LatticeHotSource::new());
+    let completed = Arc::new(Tally::default());
+    let kept = Arc::downgrade(&completed);
+    done.clone().add_downstream(completed);
+    done.complete();
+    let refused = Arc::new(Tally::default());
+    done.clone().add_downstream(refused.clone());
+    assert_eq!(refused.errors.load(Ordering::SeqCst), 1);
+    assert!(kept.upgrade().is_some());
+    drop(done);
+    assert!(kept.upgrade().is_none());
     assert_eq!(Arc::strong_count(&refused), 1);
 }
 
@@ -682,7 +641,7 @@ fn fast_receiver_dispatch_works_for_default_executor_and_interceptor() {
     assert_eq!(fates.lock().unwrap().len(), 3);
     assert!(matches!(fates.lock().unwrap()[2], (13, Fate::Failed(_))));
 
-    // Reopening with a built-in `UpstreamInterceptor` routes frames and propagates completion.
+    // A built-in `UpstreamInterceptor` routes frames and propagates completion.
     let registry = UpstreamRegistry::with_topology(4, CpuSet::new());
     let vertex = LatticeVertex::new(&registry, "hot-source-test", 1);
     let edge = LatticeEdge::new(&registry, Arc::new(AtomicBool::new(false)));
@@ -692,6 +651,7 @@ fn fast_receiver_dispatch_works_for_default_executor_and_interceptor() {
     assert!(vertex.set_downstream_mapping(&[0], &[Some(edge)]));
     vertex.set_drain(false);
 
+    let hot = Arc::new(LatticeHotSource::new());
     let interceptor = vertex.ingest(hot.clone()).unwrap();
     assert!(!hot.is_complete());
     hot.accept(frame(21));

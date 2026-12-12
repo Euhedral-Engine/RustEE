@@ -7,10 +7,9 @@
 //! complete.
 //!
 //! A receiver that is detached may still be in the hands of a pusher that read it just before, and Java's collector
-//! keeps it alive; here every receiver the source installs stays in a [`Link`] until the source drops. A link is
-//! installed once, removed once (by `complete`), and then pushed onto the `retired` stack, which only grows and is read
-//! again only when the source drops. A source attached `k` times holds `k` retired receivers, and what they own,
-//! until it drops.
+//! keeps it alive; here the receiver stays in its [`Link`] until the source drops. The link is installed once, removed
+//! once (by `complete`), and then pushed onto the `retired` stack, which is read again only when the source drops. A
+//! complete source stays complete and refuses a new downstream.
 
 // The links the source installed are freed only when it drops, so a pusher may read one through a shared reference.
 #![allow(
@@ -19,7 +18,9 @@
 )]
 
 use crate::frames::{Failure, FrameBox, FrameError};
-use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource};
+use crate::generics::{
+    AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource, SourceComplete,
+};
 use euhedral_data_structures::sync::{Callback, CompletionHook};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
@@ -108,7 +109,7 @@ pub struct LatticeHotSource {
     downstream: AtomicPtr<Link>,
     /// Links that were installed and then removed, newest first.
     retired: AtomicPtr<Link>,
-    /// Fires at each completion; `add_downstream` re-arms it when it reopens a complete source.
+    /// Fires when the source completes.
     hook: CompletionHook,
 }
 
@@ -246,9 +247,9 @@ impl Drop for LatticeHotSource {
 }
 
 impl LatticeSource for LatticeHotSource {
-    /// Attaches `downstream` if the source has none, or reopens a complete source with it. Otherwise
-    /// `downstream` is told of the error and the current one is kept: also while a completion has swapped the
-    /// source complete and not yet fired its callback.
+    /// Attaches `downstream` if the source has none. A source that has an attached downstream tells `downstream`
+    /// [`AlreadyAttached`] through `on_error`; a complete one, which stays complete, tells it [`SourceComplete`].
+    /// Either way the refused `downstream` is left untouched and the source unchanged.
     fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
         let link = Box::into_raw(Box::new(Link {
             receiver: FastReceiver::from_receiver(downstream.clone()),
@@ -256,33 +257,28 @@ impl LatticeSource for LatticeHotSource {
         }));
         let mut observed = self.downstream.load(Ordering::Acquire);
         loop {
-            // SAFETY: `self` borrows the source.
-            if unsafe { link_in(observed) }.is_some() {
-                // SAFETY: the link was made above and no compare-and-set installed it.
-                drop(unsafe { Box::from_raw(link) });
-                downstream.on_error(Failure::from(AlreadyAttached));
-                return;
-            }
-            if observed == COMPLETE {
-                if !self.hook.is_fired() {
-                    // The completion is still firing: the reopen would be lost to it.
-                    // SAFETY: the link was made above and no compare-and-set installed it.
-                    drop(unsafe { Box::from_raw(link) });
-                    downstream.on_error(Failure::from(AlreadyAttached));
-                    return;
+            let refusal = if observed == COMPLETE {
+                Failure::from(SourceComplete)
+            } else if !observed.is_null() {
+                Failure::from(AlreadyAttached)
+            } else {
+                match self.downstream.compare_exchange(
+                    observed,
+                    link,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => {
+                        observed = current;
+                        continue;
+                    }
                 }
-                // The source is live again: a registration now waits for the next completion.
-                self.hook.rearm();
-            }
-            match self.downstream.compare_exchange(
-                observed,
-                link,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(current) => observed = current,
-            }
+            };
+            // SAFETY: the link was made above and no compare-and-set installed it.
+            drop(unsafe { Box::from_raw(link) });
+            downstream.on_error(refusal);
+            return;
         }
         downstream.add_upstream(self);
     }
@@ -300,20 +296,26 @@ impl LatticeSource for LatticeHotSource {
     /// The source pushes regardless of demand.
     fn request(&self, _demand: u64) {}
 
-    /// Detaches the downstream and tells it the source is complete.
+    /// Detaches the downstream and tells it the source is complete, then runs the completion callback, also if
+    /// the receiver panics; the panic then goes on.
     fn complete(&self) {
         let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
-        if word != COMPLETE {
-            // Nothing is held to release, so the fire comes before the receiver is told; a reopen from there
-            // finds it fired.
-            self.hook.fire();
-        }
         // SAFETY: `&self` borrows the source.
-        if let Some(removed) = unsafe { link_in(word) } {
+        let told = unsafe { link_in(word) }.map(|removed| {
             // The swap made this call the link's remover.
             let receiver = removed.receiver.clone();
             self.retire(word);
-            receiver.on_complete();
+            panic::catch_unwind(AssertUnwindSafe(|| receiver.on_complete()))
+        });
+        let fired = if word == COMPLETE {
+            Ok(())
+        } else {
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                self.hook.fire();
+            }))
+        };
+        if let Err(panic) = told.unwrap_or(Ok(())).and(fired) {
+            panic::resume_unwind(panic);
         }
     }
 

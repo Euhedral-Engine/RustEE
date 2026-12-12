@@ -7,8 +7,8 @@ use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::ingest::{IngestSink, QueueIngestSink, SingleUseSource};
 use euhedral_data_structures::sync::Callback;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 /// A payload that counts how many of its frames were released.
 struct Unit(Option<Arc<AtomicUsize>>);
@@ -169,18 +169,6 @@ fn hot_source_fires_once_at_completion_with_or_without_a_receiver() {
     assert_eq!(late.load(Ordering::SeqCst), 1, "registered after: at once");
 }
 
-#[test]
-fn hot_source_reopened_waits_for_the_next_completion() {
-    let source = Arc::new(LatticeHotSource::new());
-    source.complete();
-    source.clone().add_downstream(Arc::new(Told::default()));
-    let fired = Arc::new(AtomicUsize::new(0));
-    assert!(source.on_complete(counting(&fired)).is_ok());
-    assert_eq!(fired.load(Ordering::SeqCst), 0, "live again: not yet");
-    source.complete();
-    assert_eq!(fired.load(Ordering::SeqCst), 1);
-}
-
 struct Panicking;
 
 impl LatticeTerminal for Panicking {
@@ -207,7 +195,51 @@ fn a_receiver_that_panics_in_on_complete_still_gets_the_callback_run() {
 }
 
 #[test]
-fn hot_source_fires_before_the_receiver_is_told() {
+fn a_panicking_callback_leaves_the_hot_source_retired_and_the_receiver_told() {
+    let source = Arc::new(LatticeHotSource::new());
+    let receiver = Arc::new(Told::default());
+    source.clone().add_downstream(receiver.clone());
+    assert!(
+        source
+            .on_complete(Box::new(|| panic!("callback failed")))
+            .is_ok()
+    );
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| source.complete()));
+    assert!(outcome.is_err(), "the panic goes on");
+    assert_eq!(
+        receiver.0.load(Ordering::SeqCst),
+        1,
+        "the receiver was told"
+    );
+    assert!(source.is_complete());
+    source.complete();
+    assert_eq!(receiver.0.load(Ordering::SeqCst), 1, "never twice");
+}
+
+#[test]
+fn queue_source_closes_publication_before_the_callback_when_the_receiver_panics() {
+    let sink = Arc::new(QueueIngestSink::new());
+    let source = sink.delegate();
+    source.clone().add_downstream(Arc::new(Panicking));
+    let refused = Arc::new(AtomicUsize::new(0));
+    let (late, count) = (sink.clone(), refused.clone());
+    assert!(
+        source
+            .on_complete(Box::new(move || {
+                let released = Arc::new(AtomicUsize::new(0));
+                if late.offer(tracked(1, &released)).is_err() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            }))
+            .is_ok()
+    );
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| sink.complete()));
+    assert!(outcome.is_err(), "the panic goes on");
+    assert_eq!(refused.load(Ordering::SeqCst), 1, "closed before it ran");
+}
+
+#[test]
+fn hot_source_fires_after_the_receiver_is_told() {
     let source = Arc::new(LatticeHotSource::new());
     let receiver = Arc::new(Told::default());
     source.clone().add_downstream(receiver.clone());
@@ -221,54 +253,7 @@ fn hot_source_fires_before_the_receiver_is_told() {
             .is_ok()
     );
     source.complete();
-    assert_eq!(seen.load(Ordering::SeqCst), 0, "the receiver was not told");
-    assert_eq!(receiver.0.load(Ordering::SeqCst), 1);
-}
-
-/// A receiver that reopens the source it was told is complete.
-struct Reopening {
-    source: OnceLock<Arc<LatticeHotSource>>,
-    next: Arc<Told>,
-}
-
-impl LatticeTerminal for Reopening {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for Reopening {
-    fn push(&self, _frame: FrameBox) {}
-    fn on_complete(&self) {
-        self.source
-            .get()
-            .expect("set before the completion")
-            .clone()
-            .add_downstream(self.next.clone());
-    }
-    fn on_error(&self, _error: Failure) {}
-}
-
-#[test]
-fn a_receiver_that_reopens_the_source_from_on_complete_leaves_it_live_and_waiting() {
-    let source = Arc::new(LatticeHotSource::new());
-    let next = Arc::new(Told::default());
-    let reopening = Arc::new(Reopening {
-        source: OnceLock::new(),
-        next: next.clone(),
-    });
-    assert!(reopening.source.set(source.clone()).is_ok());
-    source.clone().add_downstream(reopening);
-    let first = Arc::new(AtomicUsize::new(0));
-    assert!(source.on_complete(counting(&first)).is_ok());
-    source.complete();
-    assert_eq!(first.load(Ordering::SeqCst), 1);
-    assert!(!source.is_complete(), "the reopen took");
-    let second = Arc::new(AtomicUsize::new(0));
-    assert!(source.on_complete(counting(&second)).is_ok());
-    assert_eq!(second.load(Ordering::SeqCst), 0, "live: waits for the next");
-    source.complete();
-    assert_eq!(second.load(Ordering::SeqCst), 1);
-    assert_eq!(first.load(Ordering::SeqCst), 1, "never twice");
-    assert_eq!(next.0.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "the receiver was told");
 }
 
 #[test]

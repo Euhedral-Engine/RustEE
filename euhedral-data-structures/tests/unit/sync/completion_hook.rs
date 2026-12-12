@@ -75,25 +75,13 @@ fn a_second_registration_is_refused_and_the_first_stays() {
 }
 
 #[test]
-fn a_rearmed_hook_holds_a_new_registration_until_the_next_fire() {
-    let hook = CompletionHook::new();
-    assert!(hook.fire());
-    hook.rearm();
-    let count = Arc::new(AtomicUsize::new(0));
-    assert!(hook.register(counting(&count)).is_ok());
-    assert_eq!(count.load(StdOrdering::SeqCst), 0);
-    assert!(hook.fire());
-    assert_eq!(count.load(StdOrdering::SeqCst), 1);
-}
-
-#[test]
 fn the_drop_guard_fires_on_a_normal_exit_and_on_a_panic() {
     let hook = CompletionHook::new();
     let count = Arc::new(AtomicUsize::new(0));
     assert!(hook.register(counting(&count)).is_ok());
     drop(hook.fire_on_drop());
     assert_eq!(count.load(StdOrdering::SeqCst), 1);
-    hook.rearm();
+    let hook = CompletionHook::new();
     assert!(hook.register(counting(&count)).is_ok());
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = hook.fire_on_drop();

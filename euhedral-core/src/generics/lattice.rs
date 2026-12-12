@@ -115,9 +115,9 @@ pub trait LatticeSource: Send + Sync {
     ///   (for example cancelling an untaken frame) has run. Frames it leaves queued by design stay queued, so a
     ///   forced fire does not prove the source is empty.
     /// - A fire that follows a panic on the completing path (a receiver's `on_complete`, a frame's cancel) runs
-    ///   after the source's release step has been tried, where the source can order them; a source that cannot
-    ///   (the hot source fires before it tells the receiver, the work pool's source when the receiver panics
-    ///   before its frames are released) fires early. A fire after a panic is not proof of empty.
+    ///   after the source's release step has been tried, and the panic then goes on. A source whose release
+    ///   cannot run at that point (one whose release waits for a visit in flight, which fires when it leaves)
+    ///   fires after that release. A fire after a panic is not proof of empty.
     /// - Registered after the fire, the callback runs at once on the caller's thread.
     /// - A registration is refused, with the callback handed back unrun, when a callback is already registered
     ///   or another registration is in progress. There is no replacing.

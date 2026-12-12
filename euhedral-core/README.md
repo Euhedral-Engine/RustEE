@@ -174,7 +174,7 @@ The ingest sinks, all ready-made `LatticeSource`s:
   after the sink completed, plainly. The handler owns the frame it is given: it re-offers it to a
   sink or drops it. No lifecycle method is called on a dead-lettered frame.
 
-`LatticeHotSource` is a simpler source its owner pushes into by hand, without waiting for demand. Its hooks are `Fn + Send + Sync`.
+`LatticeHotSource` is a simpler source its owner pushes into by hand, without waiting for demand. Its hooks are `Fn + Send + Sync`. A complete hot source stays complete: `add_downstream` on it tells the new receiver `SourceComplete` through `on_error` and changes nothing.
 
 ### Graphs: frames chained through lifecycle events
 
