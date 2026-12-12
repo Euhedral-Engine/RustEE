@@ -66,13 +66,6 @@ pub(super) struct Deferred<F> {
     deadlines: BinaryHeap<ByKey<Instant, F>>,
 }
 
-impl<F> Deferred<F> {
-    /// Whether no frame is held.
-    pub(super) fn is_empty(&self) -> bool {
-        self.timelines.iter().all(BinaryHeap::is_empty) && self.deadlines.is_empty()
-    }
-}
-
 impl<F: Deferrable> Deferred<F> {
     pub(super) fn new(timelines: usize) -> Self {
         Self {

@@ -2417,7 +2417,7 @@ fn seeing_handed_out(sink: &Arc<Sink>, seen: &Gauge, runs: &Gauge) -> Box<dyn Fn
 }
 
 #[test]
-fn a_graceful_close_serves_every_queued_frame_then_fires_once_after_the_last_was_handed_out() {
+fn a_graceful_close_serves_every_queued_frame_then_ends_on_an_empty_visit_and_fires_once() {
     let rig = Rig::new(1, 0);
     let (seen, runs) = (gauge(), gauge());
     assert!(
@@ -2430,18 +2430,22 @@ fn a_graceful_close_serves_every_queued_frame_then_fires_once_after_the_last_was
     }
     rig.pool.complete_gracefully();
     rig.pool.complete_gracefully();
-    assert_eq!(runs.load(Ordering::SeqCst), 0, "three frames are held");
-    assert!(!rig.pool.is_complete());
+    assert!(!rig.pool.is_complete(), "asking does not end it");
     rig.pool.sources()[0].request(2);
     assert_eq!(
         rig.sinks[0].ids(),
         [1, 2],
         "the visit served what it was asked"
     );
-    assert_eq!(runs.load(Ordering::SeqCst), 0, "one frame is still held");
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [1, 2, 3]);
-    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the last visit still delivered"
+    );
+    rig.request(0);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the count reached zero");
     assert_eq!(
         seen.load(Ordering::SeqCst),
         3,
@@ -2468,32 +2472,42 @@ fn a_graceful_close_keeps_the_source_open_until_the_deferred_frame_is_ready_and_
     rig.request(0);
     rig.pool.complete_gracefully();
     rig.request(0);
+    rig.request(0);
     assert!(rig.sinks[0].ids().is_empty(), "the frame is not ready");
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     assert!(!rig.pool.is_complete());
     rig.kit.gauge.store(9, Ordering::SeqCst);
     rig.request(0);
     assert_eq!(rig.sinks[0].ids(), [1]);
+    rig.request(0);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(seen.load(Ordering::SeqCst), 1);
     assert!(rig.pool.is_complete());
 }
 
 #[test]
-fn an_offer_after_a_graceful_close_started_is_handed_back_untouched() {
-    let rig = Rig::new(2, 1);
+fn an_offer_during_a_graceful_close_is_delivered_and_one_after_the_end_is_handed_back() {
+    let rig = Rig::new(1, 1);
     rig.pool.offer(0, rig.kit.frame(1, None)).unwrap();
     rig.pool.complete_gracefully();
-    for partition in 0..2 {
-        let back = rig
-            .pool
-            .offer(partition, rig.kit.frame(7, timeline(1)))
-            .unwrap_err();
-        assert_eq!((back.id, back.wait), (7, timeline(1)));
-    }
-    assert!(rig.kit.seen.try_recv().is_err(), "no lifecycle method ran");
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
     rig.request(0);
-    assert_eq!(rig.sinks[0].ids(), [1], "only the frame held before");
+    rig.pool.offer(0, rig.kit.frame(3, None)).unwrap();
+    rig.request(0);
+    assert!(!rig.pool.is_complete(), "the last visit delivered");
+    rig.request(0);
+    assert!(rig.pool.is_complete());
+    assert_eq!(
+        rig.sinks[0].ids(),
+        [1, 2, 3],
+        "each accepted frame was served"
+    );
+    let back = rig
+        .pool
+        .offer(0, rig.kit.frame(7, timeline(1)))
+        .unwrap_err();
+    assert_eq!((back.id, back.wait), (7, timeline(1)));
+    assert!(stranded_ids(&rig.kit).is_empty(), "no lifecycle method ran");
 }
 
 #[test]
@@ -2506,6 +2520,7 @@ fn a_forced_complete_during_a_graceful_close_releases_what_is_held_and_fires_onc
             .is_ok()
     );
     rig.pool.complete_gracefully();
+    rig.request(1);
     assert_eq!(runs.load(Ordering::SeqCst), 0, "frames are held");
     rig.pool.complete();
     assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -2513,23 +2528,30 @@ fn a_forced_complete_during_a_graceful_close_releases_what_is_held_and_fires_onc
     assert_eq!(stranded_ids(&rig.kit), [1, 2, 3, 4]);
     rig.pool.complete_gracefully();
     rig.request(0);
+    rig.request(1);
     assert_eq!(runs.load(Ordering::SeqCst), 1, "never twice");
 }
 
 #[test]
-fn a_graceful_close_of_an_empty_pool_fires_at_once() {
+fn a_graceful_close_of_an_empty_pool_fires_on_each_sources_first_visit() {
     let rig = Rig::new(3, 0);
     let (seen, runs) = (gauge(), gauge());
-    rig.pool.complete_gracefully();
-    assert!(rig.pool.is_complete());
     assert!(
         rig.pool
             .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
             .is_ok()
     );
-    assert_eq!(runs.load(Ordering::SeqCst), 1, "registered after: at once");
     rig.pool.complete_gracefully();
+    rig.request(0);
+    rig.request(1);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "one partition is still open"
+    );
+    rig.request(2);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(rig.pool.is_complete());
     assert!(
         rig.sinks
             .iter()
@@ -2572,9 +2594,11 @@ impl Deferrable for Gated {
 }
 
 #[test]
-fn an_offer_that_passed_the_completion_check_as_the_close_started_is_handed_back() {
-    let source =
-        WorkSource::<Gated>::new(WorkSourceSpec::new(0, Clock::stepped(StepClock::new()))).unwrap();
+fn an_offer_that_passed_the_completion_check_as_the_source_ended_is_handed_back() {
+    let source = Arc::new(
+        WorkSource::<Gated>::new(WorkSourceSpec::new(0, Clock::stepped(StepClock::new()))).unwrap(),
+    );
+    source.clone().add_downstream(Sink::new(&Trace::default()));
     let runs = gauge();
     let counted = runs.clone();
     assert!(
@@ -2599,7 +2623,8 @@ fn an_offer_that_passed_the_completion_check_as_the_close_started_is_handed_back
             .recv_timeout(HANG)
             .expect("the offer never reached the frame");
         source.complete_gracefully();
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "it held nothing: complete");
+        source.request(1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "it held nothing: it ended");
         answer.send(()).unwrap();
         offered.join().unwrap()
     });

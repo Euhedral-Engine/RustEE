@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
@@ -146,8 +146,10 @@ pub struct WorkSource<F> {
     readiness: Option<Arc<Readiness>>,
     ordered: bool,
     dead_letters: OnceLock<DeadLetterHandle>,
-    /// Offers between their admission and the end of their push; closed when a graceful close starts.
-    offers: ClosableCount,
+    /// Offers entered and frames held (queued or deferred); its sign says whether admission has closed.
+    entries: ClosableCount,
+    /// A graceful close was asked for: the source ends when a visit leaves it with nothing held.
+    finish: AtomicBool,
     producer: Producer<TypedFrame<F>, Multi>,
     state: SourceCell<Partition<F>>,
     drain_fn: fn(&mut Partition<F>, Option<&DeadLetterHandle>),
@@ -174,7 +176,8 @@ impl<F: Deferrable> WorkSource<F> {
             readiness: spec.readiness,
             ordered: spec.ordered,
             dead_letters,
-            offers: ClosableCount::new(),
+            entries: ClosableCount::new(),
+            finish: AtomicBool::new(false),
             producer: queue.producer(),
             state: SourceCell::new(Partition {
                 incoming: queue.consumer(),
@@ -184,18 +187,27 @@ impl<F: Deferrable> WorkSource<F> {
         })
     }
 
-    /// Ends a visit. A close that found the visit in flight left the held frames to it.
-    fn leave(&self, state: SourceGuard<'_, Partition<F>>) {
+    /// Ends a visit. A close that found the visit in flight left the held frames to it. `delivered` is what the
+    /// visit handed out.
+    fn leave(&self, state: SourceGuard<'_, Partition<F>>, delivered: u64) {
         state.release_seq_cst();
         if self.downstream.is_complete() {
             self.drop_held();
-        } else if self.offers.is_closed() {
-            self.complete_if_empty();
+        } else if self.end_if_drained(delivered) {
+            self.downstream.complete();
+            self.fire_completion();
         }
     }
 
-    /// Queues `frame` on this source. Hands it back untouched when the source is complete or closing
-    /// gracefully, or the frame waits on a timeline the source does not have. Thread safe.
+    /// Closes admission, and so ends the source, if a graceful close was asked for, the visit that just left handed
+    /// out nothing, and no frame is held or being offered.
+    fn end_if_drained(&self, delivered: u64) -> bool {
+        self.finish.load(Ordering::Acquire) && delivered == 0 && self.entries.close_if_empty()
+    }
+
+    /// Queues `frame` on this source. Hands it back untouched when the source is complete or has ended, or the
+    /// frame waits on a timeline the source does not have. While a graceful close is under way an offer is
+    /// accepted until the source has really ended, and handed back after. Thread safe.
     pub fn offer(&self, frame: TypedFrame<F>) -> Result<(), TypedFrame<F>> {
         if self.downstream.is_complete() {
             return Err(frame);
@@ -205,21 +217,16 @@ impl<F: Deferrable> WorkSource<F> {
         {
             return Err(frame);
         }
-        let admitted = self.offers.enter();
-        let inside = Leaving::new(&self.offers);
-        inside.add(1);
-        let queued = if admitted {
-            self.producer.offer(frame)
-        } else {
-            Err(frame)
-        };
-        inside.leave_now();
-        // Dekker with `leave`: either the visit that saw this offer in flight sees the count drop, or this offer gets the claim.
-        fence(Ordering::SeqCst);
-        if self.offers.is_closed() {
-            self.complete_if_empty();
+        // The entry stays counted while the frame is held, and is left again if the offer refuses.
+        let admitted = self.entries.enter();
+        let entered = Leaving::new(&self.entries);
+        entered.add(1);
+        if !admitted {
+            return Err(frame);
         }
-        queued
+        self.producer.offer(frame)?;
+        entered.keep();
+        Ok(())
     }
 
     /// One visit: hands `out` up to `demand` frames, and reports how many.
@@ -233,7 +240,12 @@ impl<F: Deferrable> WorkSource<F> {
     ) -> u64 {
         let now = self.clock.now();
         let Partition { incoming, deferred } = state;
-        let (mut total, stopped) = deferred.release(now, demand, &mut stop, &mut out);
+        // Counted before each hand-over, so an `out` that panics still counts: the frame left.
+        let left = Leaving::new(&self.entries);
+        let (mut total, stopped) = deferred.release(now, demand, &mut stop, &mut |frame| {
+            left.add(1);
+            out(frame);
+        });
         if stopped {
             return total;
         }
@@ -258,6 +270,7 @@ impl<F: Deferrable> WorkSource<F> {
                         deferred.defer(frame, wait);
                         return;
                     }
+                    left.add(1);
                     out(frame.into_box());
                     total = total.saturating_add(1);
                 },
@@ -322,34 +335,12 @@ impl<F> WorkSource<F> {
         }
     }
 
-    /// Starts a graceful close: refuses new offers, keeps serving what is held, and completes the source (slot
-    /// and callback) once it holds nothing: at once if it holds nothing now. A frame waiting on a readiness that
-    /// never comes keeps it open; [`close`](Self::close) forces it. Idempotent and thread safe.
+    /// Starts a graceful close: the source ends, completing its slot and running its callback, once a visit
+    /// leaves it holding nothing. Frames offered until then are accepted and delivered; an offer after the end is
+    /// handed back untouched. A frame waiting on a readiness that never comes keeps it open; [`close`](Self::close)
+    /// forces it. Idempotent and thread safe.
     pub fn complete_gracefully(&self) {
-        self.stop_admitting();
-        self.complete_if_empty();
-    }
-
-    /// Refuses new offers. An offer already admitted is queued before the source can complete.
-    pub(super) fn stop_admitting(&self) {
-        self.offers.close();
-    }
-
-    /// Completes the source if admission is closed and nothing is held or being offered; otherwise the visit or
-    /// offer that finishes last calls it again.
-    pub(super) fn complete_if_empty(&self) {
-        if self.offers.count() != 0 || self.downstream.is_complete() {
-            return;
-        }
-        let Some(state) = self.state.try_enter() else {
-            return;
-        };
-        if !state.incoming.is_empty() || !state.deferred.is_empty() {
-            return;
-        }
-        self.downstream.complete();
-        drop(state);
-        self.fire_completion();
+        self.finish.store(true, Ordering::Release);
     }
 
     /// Refuses all further offers and visits, notifies downstream completion, and releases held
@@ -393,7 +384,7 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
             return 0;
         };
         let total = self.visit(&mut state, demand, stop, consumer, false);
-        self.leave(state);
+        self.leave(state, total);
         total
     }
 
@@ -407,14 +398,14 @@ impl<F: Deferrable> LatticeSource for WorkSource<F> {
         let Some(mut state) = self.state.try_enter() else {
             return;
         };
-        self.visit(
+        let delivered = self.visit(
             &mut state,
             demand,
             |_| false,
             |frame| receiver.push(frame),
             true,
         );
-        self.leave(state);
+        self.leave(state, delivered);
     }
 
     fn complete(&self) {

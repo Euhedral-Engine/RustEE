@@ -42,10 +42,11 @@ method: alive frames go to the optional `DeadLetterHandle` with `DeadLetterReaso
 all frames when no handle is set) are dropped plainly. A frame offered while `complete` runs may stay queued until
 `complete` is called again or the source drops.
 
-`complete_gracefully` closes from the top down instead: new offers are handed back untouched, the frames already held
-are still served, and each source completes once it holds nothing. The pool's `on_complete` then fires, so the caller
-closes the layer below. A frame waiting on a readiness that never comes keeps the pool open; `complete` forces it, and
-every callback still runs once. Both are idempotent and thread safe.
+`complete_gracefully` closes from the top down instead, as the queue ingest sink does: it only asks. Offers are accepted and
+delivered until a source has really ended, and handed back untouched after. A source ends when a visit hands out nothing
+and it holds nothing; the pool's `on_complete` then fires once every source has ended, so the caller closes the layer
+below. A frame waiting on a readiness that never comes keeps the pool open; `complete` forces it, and every callback
+still runs once. Both are idempotent and thread safe.
 
 ```rust,no_run
 use std::sync::Arc;

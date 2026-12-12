@@ -369,17 +369,13 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         }
     }
 
-    /// Starts a graceful close: refuses new offers (handed back untouched), keeps serving the frames already held,
-    /// and completes each source once it holds nothing. [`on_complete`](Self::on_complete) then fires once every
-    /// source has completed empty, at once if the pool holds nothing now. A frame waiting on a readiness that
-    /// never comes keeps the pool open: [`complete`](Self::complete) forces it, and releases what is held as
-    /// usual. Idempotent and thread safe.
+    /// Starts a graceful close: each source ends once a visit leaves it holding nothing, and the pool's
+    /// [`on_complete`](Self::on_complete) fires once every source has ended. Offers until a source ends are accepted
+    /// and delivered; after it, handed back untouched. A frame waiting on a readiness that never comes keeps the pool
+    /// open: [`complete`](Self::complete) forces it. Idempotent and thread safe.
     pub fn complete_gracefully(&self) {
         for source in &self.sources {
-            source.stop_admitting();
-        }
-        for source in &self.sources {
-            source.complete_if_empty();
+            source.complete_gracefully();
         }
     }
 
