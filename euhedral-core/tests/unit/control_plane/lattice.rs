@@ -644,9 +644,9 @@ fn close_shuts_everything_down_for_good() {
 }
 
 #[test]
-fn a_close_after_frames_never_waits_forever_on_routes_that_never_retire() {
+fn close_finishes_without_waiting_for_a_held_route_or_the_shutdown_timeout() {
     let fixture = Fixture::new(&ALL, |config| {
-        config.shutdown_timeout = Duration::from_millis(10);
+        config.shutdown_timeout = Duration::from_secs(3600);
     });
     fixture.source.set(utilization(&ALL, 8.0));
     fixture.lattice.start().unwrap();
@@ -668,32 +668,6 @@ fn a_close_after_frames_never_waits_forever_on_routes_that_never_retire() {
             .all(|clone| clone.is_closed())
     );
     drop(held);
-}
-
-#[test]
-fn close_from_a_thread_holding_a_route_returns_before_the_shutdown() {
-    let fixture = Fixture::new(&ALL, |config| {
-        config.shutdown_timeout = Duration::from_secs(3600);
-    });
-    fixture.source.set(utilization(&ALL, 8.0));
-    fixture.lattice.start().unwrap();
-    // A worker mid-push holds its route: the shutdown waits for it, the caller does not.
-    let held = fixture.lattice.controller.hold_routing();
-
-    let closing = fixture.lattice.close();
-    assert!(!closing.is_finished());
-    assert!(fixture.drained());
-    drop(held);
-    eventually("the shutdown to finish once the route retires", || {
-        closing.is_finished()
-    });
-    assert!(
-        fixture
-            .template
-            .spawned()
-            .iter()
-            .all(|clone| clone.is_closed())
-    );
 }
 
 #[test]
@@ -764,19 +738,6 @@ fn a_clear_that_ends_during_a_graceful_close_leaves_ingest_stopped() {
 }
 
 #[test]
-fn a_close_with_a_shutdown_timeout_too_long_for_the_clock_finishes() {
-    let fixture = Fixture::new(&ALL, |config| {
-        config.shutdown_timeout = Duration::MAX;
-    });
-    fixture.source.set(utilization(&ALL, 8.0));
-    fixture.lattice.start().unwrap();
-
-    let closing = fixture.lattice.close();
-    eventually("the shutdown to finish", || closing.is_finished());
-    assert!(fixture.clone_on(3).is_closed());
-}
-
-#[test]
 fn dropping_the_lattice_during_a_graceful_close_keeps_the_graceful_wait() {
     let fixture = Fixture::started(&ALL);
     let stuck = fixture.clone_on(3);
@@ -821,13 +782,14 @@ fn dropping_the_lattice_closes_it_without_waiting() {
         .recv_timeout(Duration::from_secs(10))
         .expect("dropping the lattice never returned");
     dropping.join().unwrap();
-    assert!(!template.spawned().iter().any(|clone| clone.is_closed()));
-
+    eventually(
+        "the dropped lattice to close with a route still held",
+        || {
+            source.closed.load(Ordering::SeqCst)
+                && template.spawned().iter().all(|clone| clone.is_closed())
+        },
+    );
     drop(held);
-    eventually("the dropped lattice to close", || {
-        source.closed.load(Ordering::SeqCst)
-            && template.spawned().iter().all(|clone| clone.is_closed())
-    });
 }
 
 #[test]

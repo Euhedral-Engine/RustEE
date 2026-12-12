@@ -653,14 +653,9 @@ impl ControlPlaneShard {
         log::info!(target: &self.name, "shutdown complete");
     }
 
-    /// Closes the shard and every clone right away, waiting up to the shutdown timeout for their
-    /// workers.
+    /// Closes the shard and every clone right away: tells their workers to stop and frees what
+    /// their caches hold, without waiting for a worker still inside a frame.
     pub fn close(&self) {
-        self.close_by(self.deadline());
-    }
-
-    /// Closes the shard and every clone right away, waiting until `deadline` for their workers.
-    pub fn close_by(&self, deadline: Instant) {
         let Some(stopped) = self.stop(None) else {
             return;
         };
@@ -669,7 +664,13 @@ impl ControlPlaneShard {
             distributor.close();
         }
         let clones: Vec<_> = stopped.clones.into_iter().map(|(_, clone)| clone).collect();
-        close_clones(&self.name, &clones, deadline);
+        for clone in &clones {
+            close_workers(&self.name, clone);
+        }
+        let now = Instant::now();
+        for clone in &clones {
+            clear_clone(&self.name, clone, now);
+        }
         // Queued drain tasks still run: each closes its clone once it sees the shard has stopped.
         if let Some(pool) = stopped.pool {
             pool.shutdown();
@@ -862,20 +863,6 @@ fn close_clone(name: &str, clone: &ObjectClone, deadline: Instant) {
     close_workers(name, clone);
     workers_stopped(name, clone, deadline);
     clear_clone(name, clone, deadline);
-}
-
-/// Closes every clone, waits until `deadline` for all their workers to stop, and then clears
-/// each clone, whether or not every worker has stopped.
-fn close_clones(name: &str, clones: &[ObjectClone], deadline: Instant) {
-    for clone in clones {
-        close_workers(name, clone);
-    }
-    for clone in clones {
-        workers_stopped(name, clone, deadline);
-    }
-    for clone in clones {
-        clear_clone(name, clone, deadline);
-    }
 }
 
 /// Closes `clone`, which tells its workers to stop.

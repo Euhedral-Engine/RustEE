@@ -136,9 +136,10 @@ impl CloseHandle {
         self.done.load(Ordering::Acquire)
     }
 
-    /// Waits until the shutdown has finished. Neither a lattice worker nor a
-    /// [`CloneableObject::update`](crate::generics::CloneableObject::update) may call it: the
-    /// shutdown waits for the workers to stop and for updates in progress to end.
+    /// Waits until the shutdown has finished. A
+    /// [`CloneableObject::update`](crate::generics::CloneableObject::update) must not call it: the
+    /// shutdown first waits for updates in progress to end. A lattice worker may: a graceful
+    /// close it waits on runs out its bound at most.
     pub fn wait(&self) {
         spin_wait::await_while(|| !self.is_finished());
     }
@@ -841,13 +842,14 @@ impl ControlPlaneLattice {
         self.shards.iter().all(|shard| shard.is_drained())
     }
 
-    /// Closes the lattice for good and returns at once, from any thread, a lattice worker's
-    /// included. Ingest stops now. A thread of its own then stops following the source, closes the
-    /// shards and frees the frames still queued in them without running or finishing them, waiting
-    /// up to the shutdown timeout in all for frames already routed and for the workers to stop.
-    /// Sources still attached are not completed: their work stays in them. A second call, or a
-    /// call during [`close_gracefully`](Self::close_gracefully), returns a handle on the same
-    /// shutdown and ends its graceful wait.
+    /// Closes the lattice for good, best effort, and returns at once, from any thread, a lattice
+    /// worker's included. Ingest stops now. A thread of its own then stops following the source,
+    /// closes routing and the shards, tells the workers to stop and frees the frames still queued
+    /// without running or finishing them. It waits for neither routes nor workers: a worker still
+    /// inside a frame finishes that call on its own. Sources still attached are not completed:
+    /// their work stays in them. A second call, or a call during
+    /// [`close_gracefully`](Self::close_gracefully), returns a handle on the same shutdown and ends
+    /// its graceful wait.
     ///
     /// # Panics
     ///
@@ -858,7 +860,8 @@ impl ControlPlaneLattice {
     }
 
     /// Closes the lattice as [`close`](Self::close) does, except that the shutdown first waits up
-    /// to `bound` for the lattice to drain ([`is_drained`](Self::is_drained)). Returns at once.
+    /// to `bound`, its only deadline, for the lattice to drain ([`is_drained`](Self::is_drained)).
+    /// Returns at once.
     ///
     /// # Panics
     ///
@@ -878,7 +881,7 @@ impl ControlPlaneLattice {
         }
         log::info!(target: &self.name, "closing");
         let began = Instant::now();
-        let (name, timeout) = (self.name.clone(), self.config.shutdown_timeout);
+        let name = self.name.clone();
         let (gate, source) = (self.gate.clone(), self.source.clone());
         let (controller, shards) = (self.controller.clone(), self.shards.clone());
         let (pool, closing) = (self.pool.clone(), self.closing.clone());
@@ -893,18 +896,10 @@ impl ControlPlaneLattice {
             if panic::catch_unwind(AssertUnwindSafe(|| source.close())).is_err() {
                 log::error!(target: &name, "the utilization source panicked while closing");
             }
-            let retired = Arc::new(AtomicBool::new(false));
-            let on_retired = retired.clone();
-            controller.close_after_routes_retire(move || on_retired.store(true, Ordering::Release));
-            let deadline = spin_wait::deadline_after(timeout);
-            spin_wait::await_while(|| {
-                !retired.load(Ordering::Acquire) && Instant::now() < deadline
-            });
-            if !retired.load(Ordering::Acquire) {
-                log::warn!(target: &name, "closing the shards while routes are still held");
-            }
+            // Routes still held are not waited for: the shards close under them.
+            controller.close_after_routes_retire(|| {});
             for shard in &shards {
-                shard.close_by(deadline);
+                shard.close();
             }
             pool.shutdown();
             log::info!(target: &name, "closed");

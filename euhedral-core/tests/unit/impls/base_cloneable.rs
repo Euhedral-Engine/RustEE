@@ -7,7 +7,7 @@ use crate::control_plane::testing::{
 use crate::control_plane::{CacheDirectory, CloseHandle, ControlPlaneLattice};
 use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, LatticeNode, UpstreamRegistry};
-use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
+use crate::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use crate::impls::DefaultExecutor;
 use crate::ingest::{ArrayIngestSink, IngestSink};
 use crate::metrics::{HistogramSnapshot, MetricsRegistry, MetricsSnapshot};
@@ -419,7 +419,7 @@ impl Drop for BlockerGuard {
     }
 }
 
-/// A started single-core lattice whose shutdown waits up to `shutdown_timeout`, and its source, or
+/// A started single-core lattice with the given `shutdown_timeout`, and its source, or
 /// `None` if no worker started.
 fn closing_lattice(
     cpu: usize,
@@ -461,7 +461,7 @@ fn close_from_a_worker_returns_at_once_and_the_shutdown_finishes_on_its_own_thre
         return;
     };
     let _turn = pinned_turn();
-    // Longer than the hang guard: a close that waited for its own worker would fail it.
+    // A shutdown timeout longer than the hang guard: a close that waited would fail it.
     let Some((lattice, source)) = closing_lattice(cpu, BLOCKER_CEILING) else {
         return;
     };
@@ -479,6 +479,90 @@ fn close_from_a_worker_returns_at_once_and_the_shutdown_finishes_on_its_own_thre
     let closing = handle.lock().unwrap().clone().unwrap();
     wait_until("the shutdown to finish", || closing.is_finished());
     assert_eq!(lattice.active_workers(), 0);
+}
+
+/// Counts how its frames ended: run, finished, or freed.
+#[derive(Default)]
+struct Ends {
+    ran: AtomicU64,
+    finished: AtomicU64,
+    freed: AtomicU64,
+}
+
+struct Counting(Arc<Ends>);
+
+impl Frame for Counting {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.0.ran.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.0.finished.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+        frame.0.finished.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for Counting {
+    fn drop(&mut self) {
+        self.0.freed.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[test]
+fn close_finishes_with_a_worker_stuck_in_a_frame_and_the_queued_frames_are_freed() {
+    let Some((_, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+    // A shutdown timeout longer than the hang guard: a close that waited would fail it.
+    let Some((lattice, source)) = closing_lattice(cpu, BLOCKER_CEILING) else {
+        return;
+    };
+    let (started, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let finished = Arc::new(AtomicBool::new(false));
+    let _guard = BlockerGuard {
+        release: release.clone(),
+        lattice: lattice.clone(),
+    };
+    source.accept(FrameBox::new(
+        FrameHeader::new(0x60),
+        Blocking {
+            started: started.clone(),
+            release: release.clone(),
+            finished: finished.clone(),
+        },
+    ));
+    wait_until("the blocker to start", || started.load(Ordering::Acquire));
+    let ends = Arc::new(Ends::default());
+    for id in 0..8 {
+        source.accept(FrameBox::new(
+            FrameHeader::new(0x61 + id),
+            Counting(ends.clone()),
+        ));
+    }
+
+    let closing = lattice.close();
+    wait_until("the close to finish with the worker stuck", || {
+        closing.is_finished()
+    });
+    assert!(!finished.load(Ordering::Acquire));
+
+    // The stuck worker finishes its call on its own; a frame it then takes may still run.
+    release.store(true, Ordering::Release);
+    wait_until("the queued frames to be freed", || {
+        ends.freed.load(Ordering::Acquire) == 8
+    });
+    assert_eq!(
+        ends.finished.load(Ordering::Acquire),
+        ends.ran.load(Ordering::Acquire)
+    );
 }
 
 /// Waits in `execute` until released (or [`BLOCKER_CEILING`] elapses), like a frame whose source

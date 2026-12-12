@@ -18,7 +18,8 @@ pub struct LatticeConfig {
     pub shard_name: String,
     /// The CPUs the lattice may place clones on.
     pub allowed_cpus: CpuSet,
-    /// How long shards and clones get to drain before they are closed.
+    /// How long shards and clones get to drain in a rebalance before they are closed. Closing
+    /// the lattice does not use it.
     pub shutdown_timeout: Duration,
     /// How long starting waits for every shard to become ready.
     pub startup_timeout: Duration,
