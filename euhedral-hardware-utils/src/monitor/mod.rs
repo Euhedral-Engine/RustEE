@@ -338,11 +338,32 @@ impl Shared {
     }
 
     fn begin_close(self: &Arc<Self>) {
-        // Atomically transition any non-closing state to Closing (or directly to Closed when no
-        // evaluation is in flight). Only the thread that wins this transition starts dispatcher
-        // shutdown.
-        let won = self
-            .lifecycle
+        if !self.claim_close() {
+            return;
+        }
+        self.unpark_poller();
+        let weak = Arc::downgrade(self);
+        self.dispatcher.begin_close(Some(Box::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.wake_close_waiters();
+            }
+        })));
+        self.wake_close_waiters();
+    }
+
+    /// Starts the shutdown without a lock or a wait, for the last handle's drop: nobody is left to
+    /// wake, and the poller and the dispatch thread finish on their own.
+    fn begin_close_detached(&self) {
+        if self.claim_close() {
+            self.unpark_poller();
+            self.dispatcher.close_detached();
+        }
+    }
+
+    /// Atomically moves any non-closing state to `Closing` (or straight to `Closed` when no
+    /// evaluation is in flight). Only the thread that wins starts the dispatcher shutdown.
+    fn claim_close(&self) -> bool {
+        self.lifecycle
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
                 if matches!(
                     decode_state(raw),
@@ -357,18 +378,7 @@ impl Shared {
                 };
                 Some(with_state(raw, next_state))
             })
-            .is_ok();
-        if !won {
-            return;
-        }
-        self.unpark_poller();
-        let weak = Arc::downgrade(self);
-        self.dispatcher.begin_close(Some(Box::new(move || {
-            if let Some(shared) = weak.upgrade() {
-                shared.wake_close_waiters();
-            }
-        })));
-        self.wake_close_waiters();
+            .is_ok()
     }
 
     /// Takes one sample and publishes it unless the monitor is closing (upstream
@@ -488,7 +498,9 @@ impl Shared {
 /// Polls resource usage and publishes smoothed pressure (upstream `ResourceMonitor`).
 ///
 /// Lifecycle: [`New`](MonitorState::New) -> [`start`](Self::start) -> `Running` <-> `Stopped` ->
-/// [`close`](Self::close) -> `Closed`. Dropping the monitor closes it.
+/// [`close`](Self::close) -> `Closed`. Dropping the monitor starts the close and returns at once, on any
+/// thread: it takes no lock and does not wait, so the poller finishes on its own. Call `close` or
+/// `close_timeout` first to wait for the threads.
 ///
 /// The tick path takes no locks: lifecycle transitions use atomic CAS operations with
 /// `park`/`unpark` wakeups, each monitor owns its evaluation state behind a non-blocking
@@ -812,7 +824,7 @@ impl ResourceMonitor {
 
 impl Drop for ResourceMonitor {
     fn drop(&mut self) {
-        self.close();
+        self.shared.begin_close_detached();
     }
 }
 

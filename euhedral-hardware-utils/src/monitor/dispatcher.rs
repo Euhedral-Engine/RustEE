@@ -183,6 +183,14 @@ impl<T: Send + 'static> LatestValueDispatcher<T> {
 }
 
 impl<T> LatestValueDispatcher<T> {
+    /// Starts shutdown with no hook, taking no lock. Only for a caller that is the sole user of
+    /// the dispatcher, so no hooked close can race it.
+    pub(crate) fn close_detached(&self) {
+        if !self.shared.closing.swap(true, Ordering::SeqCst) {
+            self.thread.unpark();
+        }
+    }
+
     fn close(&self, hook: Option<CloseHook>) {
         {
             // The hook is stored before `closing` is set, so the dispatch thread finds it.
@@ -199,7 +207,7 @@ impl<T> LatestValueDispatcher<T> {
 
 impl<T> Drop for LatestValueDispatcher<T> {
     fn drop(&mut self) {
-        self.close(None);
+        self.close_detached();
     }
 }
 

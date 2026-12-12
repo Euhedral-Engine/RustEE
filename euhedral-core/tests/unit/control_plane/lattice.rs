@@ -3,7 +3,7 @@ use crate::control_plane::PlacementPicker;
 use crate::control_plane::testing::TestClone;
 use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
-use euhedral_hardware_utils::monitor::HardwareUtilizationParts;
+use euhedral_hardware_utils::monitor::{HardwareUtilizationParts, ResourceMonitor};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
 use euhedral_hardware_utils::util::CpuSet;
@@ -1248,4 +1248,62 @@ fn concurrent_updates_and_clear_wait_for_in_flight_update_and_resume() {
             fixture.clone_on(core).updates().len() == 2
         });
     }
+}
+
+#[cfg(debug_assertions)]
+mod hot_drop {
+    use euhedral_data_structures::sync::HotScope;
+    use std::cell::Cell;
+    use std::panic::Location;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
+
+    thread_local! {
+        static WATCHED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Counts the violations of the watching thread; any other thread's is not a test's to swallow.
+    fn record(at: &'static Location<'static>) {
+        if WATCHED.with(Cell::get) {
+            VIOLATIONS.fetch_add(1, Ordering::SeqCst);
+        } else {
+            HotScope::report_default(at);
+        }
+    }
+
+    /// The lifecycle locks taken while `body` runs inside a hot scope.
+    pub(super) fn locks_taken_in_a_hot_scope(body: impl FnOnce()) -> usize {
+        let _hook = HotScope::install_violation_hook(record);
+        WATCHED.with(|watched| watched.set(true));
+        {
+            let _hot = HotScope::enter();
+            body();
+        }
+        WATCHED.with(|watched| watched.set(false));
+        VIOLATIONS.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dropping_the_last_handle_of_a_closed_lattice_in_a_hot_scope_takes_no_lock() {
+    let mapper = Arc::new(TopologyMapper::with_topology(
+        two_sockets(),
+        &ALL.iter().copied().collect(),
+    ));
+    let monitor = Arc::new(ResourceMonitor::new(mapper.clone()).unwrap());
+    let mut config = LatticeConfig::new(TestClone::template());
+    config.shutdown_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::with_source(config, mapper, monitor.clone());
+    let closing = lattice.close();
+    eventually("the shutdown to finish", || closing.is_finished());
+    // The shutdown thread lets go of its handle after it finishes; the lattice's is the last one.
+    eventually("the lattice to hold the last monitor handle", || {
+        Arc::strong_count(&monitor) == 2
+    });
+    drop(monitor);
+
+    let taken = hot_drop::locks_taken_in_a_hot_scope(|| drop(lattice));
+    assert_eq!(taken, 0, "the last drop took a lifecycle lock");
 }

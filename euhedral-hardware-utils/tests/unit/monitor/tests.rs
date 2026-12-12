@@ -367,9 +367,85 @@ fn the_poller_exits_when_dropped() {
     monitor.start().unwrap();
     let shared = Arc::clone(&monitor.shared);
     drop(monitor);
-    let raw = shared.lifecycle.load(Ordering::SeqCst);
-    assert_eq!(decode_state(raw), MonitorState::Closed);
-    assert!(!decode_poller_alive(raw));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while decode_poller_alive(shared.lifecycle.load(Ordering::SeqCst)) {
+        assert!(
+            Instant::now() < deadline,
+            "the poller never exited after the monitor was dropped"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(state_of(&shared), MonitorState::Closed);
+}
+
+fn state_of(shared: &Shared) -> MonitorState {
+    decode_state(shared.lifecycle.load(Ordering::SeqCst))
+}
+
+#[cfg(debug_assertions)]
+mod hot_drop {
+    use super::*;
+    use std::cell::Cell;
+    use std::panic::Location;
+
+    static VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
+    /// The hook is process-wide, so the tests that install it take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    thread_local! {
+        static WATCHED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Counts the violations of the watching thread; any other thread's is not a test's to swallow.
+    fn record(at: &'static Location<'static>) {
+        if WATCHED.with(Cell::get) {
+            VIOLATIONS.fetch_add(1, Ordering::SeqCst);
+        } else {
+            HotScope::report_default(at);
+        }
+    }
+
+    /// The lifecycle locks taken while `body` runs inside a hot scope.
+    pub(super) fn locks_taken_in_a_hot_scope(body: impl FnOnce()) -> usize {
+        let _turn = TURN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        VIOLATIONS.store(0, Ordering::SeqCst);
+        let _hook = HotScope::install_violation_hook(record);
+        WATCHED.with(|watched| watched.set(true));
+        {
+            let _hot = HotScope::enter();
+            body();
+        }
+        WATCHED.with(|watched| watched.set(false));
+        VIOLATIONS.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dropping_a_started_monitor_in_a_hot_scope_takes_no_lifecycle_lock() {
+    let monitor = with_fn_provider(quiet, Duration::from_millis(1));
+    monitor.start().unwrap();
+    let shared = Arc::clone(&monitor.shared);
+    let taken = hot_drop::locks_taken_in_a_hot_scope(|| drop(monitor));
+    assert_eq!(taken, 0, "the drop took a lifecycle lock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while decode_poller_alive(shared.lifecycle.load(Ordering::SeqCst)) {
+        assert!(
+            Instant::now() < deadline,
+            "the poller never exited after the drop"
+        );
+        thread::yield_now();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn dropping_a_monitor_never_started_in_a_hot_scope_takes_no_lifecycle_lock() {
+    let monitor = with_fn_provider(quiet, Duration::from_millis(1));
+    let taken = hot_drop::locks_taken_in_a_hot_scope(|| drop(monitor));
+    assert_eq!(taken, 0, "the drop took a lifecycle lock");
 }
 
 #[test]

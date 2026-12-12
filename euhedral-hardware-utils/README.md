@@ -92,7 +92,7 @@ executor.release();
 ### Monitor and pressure
 
 A `ResourceMonitor` samples the machine every 200 ms by default, publishes a smoothed `HardwareUtilization`, keeps its `TopologyMapper` in step with the effective CPUs, and calls its listeners with the latest value. A slow listener skips values. Lifecycle: `New` ->
-`start` -> `Running` <-> `Stopped` -> `close` -> `Closed`; dropping the monitor closes it.
+`start` -> `Running` <-> `Stopped` -> `close` -> `Closed`; dropping the monitor starts the close and returns at once, on any thread (a lattice worker's included): it takes no lock and does not wait. Call `close` or `close_timeout` first from a cold thread to wait for the monitor's threads.
 
 **Pressure** is a per-CPU value in `[0, 1]` (`HardwareUtilization::per_quota_cpu_pressure`, and
 `CpuSnapshot::pressure`). A failed or unsupported read is reported as unavailable, never as zero. A caller can scale its work by this value: lower a batch cap as the CPU's pressure rises.
