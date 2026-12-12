@@ -369,6 +369,16 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         }
     }
 
+    /// Starts a graceful close: each source ends once a visit leaves it holding nothing, and the pool's
+    /// [`on_complete`](Self::on_complete) fires once every source has ended. Offers until a source ends are accepted
+    /// and delivered; after it, handed back untouched. A frame whose `Wait` never ends keeps the pool
+    /// open: [`complete`](Self::complete) forces it. Idempotent and thread safe.
+    pub fn complete_gracefully(&self) {
+        for source in &self.sources {
+            source.complete_gracefully();
+        }
+    }
+
     /// Runs `callback` once every source has released what it holds (see [`WorkSource::on_complete`]), on the
     /// thread of the last one to do so; at once if they all have. Hands the callback back, unrun, when the pool
     /// already has a callback or another registration is in progress. It uses no source's own registration, so
@@ -378,7 +388,8 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         self.released.hook.register(callback)
     }
 
-    /// Whether [`complete`](Self::complete) was called (or the lattice completed the sources).
+    /// Whether every source is complete: [`complete`](Self::complete) was called, a graceful close has ended, or the
+    /// lattice completed the sources.
     pub fn is_complete(&self) -> bool {
         self.sources.iter().all(|source| source.is_complete())
     }

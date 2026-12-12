@@ -5,9 +5,9 @@ runs on a lattice worker once it is ready. Thread safe.
 
 | Type | What it is |
 |---|---|
-| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill`, `reset_kill_switch`, `complete`. A `FrameSink` too. |
+| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill`, `reset_kill_switch`, `complete`, `complete_gracefully`, `on_complete`. A `FrameSink` too. |
 | `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity, chunk size, ordering, readiness check and dead-letter handle. |
-| `WorkSource<F>` | One partition (`LatticeSource`), usable inside a `WorkPool` or standalone via `WorkSource::new(WorkSourceSpec)`. Supports `offer`, `close`, and `set_dead_letters`. |
+| `WorkSource<F>` | One partition (`LatticeSource`), usable inside a `WorkPool` or standalone via `WorkSource::new(WorkSourceSpec)`. Supports `offer`, `close`, `complete_gracefully`, and `set_dead_letters`. |
 | `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size, ordering, readiness check and dead-letter handle. |
 | `Readiness` | Optional request-time callback `(partition, limit, emit)` that emits up to `limit` ready `FrameBox` values. Never runs on `pull`. |
 | `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over, `stranded()` runs before drop on source close. |
@@ -41,6 +41,13 @@ completes the sources. Held frames receive `Deferrable::stranded` and are releas
 method: alive frames go to the optional `DeadLetterHandle` with `DeadLetterReason::SourceDropped`, and dead frames (or
 all frames when no handle is set) are dropped plainly. A frame offered while `complete` runs may stay queued until
 `complete` is called again or the source drops.
+
+`complete_gracefully` closes from the top down instead, as the queue ingest sink does: it only asks. Offers are accepted and
+delivered until a source has really ended, and handed back untouched after. A source ends when a visit hands out nothing
+and it holds nothing; the pool's `on_complete` then fires once every source has ended, so the caller closes the layer
+below. A frame whose `Wait` never ends keeps the pool open; `complete` forces it, and every callback
+still runs once. Frames a readiness check has not emitted yet are the caller's: drain that source before calling
+`complete_gracefully`. Both are idempotent and thread safe.
 
 ```rust,no_run
 use std::sync::Arc;

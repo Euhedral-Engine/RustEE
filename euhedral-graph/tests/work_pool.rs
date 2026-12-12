@@ -1032,6 +1032,34 @@ mod lattice {
     }
 
     #[test]
+    fn a_pool_closed_gracefully_on_a_lattice_runs_its_frames_then_fires_on_complete() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let pool = WorkPool::attached(&lattice, kit.spec(2, 0, Clock::wall())).unwrap();
+        let (fired, fires) = channel();
+        assert!(
+            pool.on_complete(Box::new(move || {
+                let _ = fired.send(());
+            }))
+            .is_ok()
+        );
+        pool.offer(0, kit.frame(1, None)).unwrap();
+        pool.offer(1, kit.frame(2, None)).unwrap();
+        pool.complete_gracefully();
+        fires
+            .recv_timeout(HANG)
+            .expect("the pool never reported it was empty");
+        let mut events: Vec<_> = (0..4).map(|_| kit.next()).collect();
+        events.sort_by_key(|event| format!("{event:?}"));
+        assert_eq!(
+            events,
+            [Ev::Finally(1), Ev::Finally(2), Ev::Ran(1), Ev::Ran(2)]
+        );
+        assert!(pool.is_complete());
+        lattice.close().wait();
+    }
+
+    #[test]
     fn the_lattice_lets_go_of_every_source_once_the_pool_completes() {
         let kit = Kit::new();
         let lattice = start_lattice();
@@ -2405,4 +2433,304 @@ fn work_pool_registration_leaves_every_source_registration_free() {
     rig.pool.sources()[0].complete();
     assert_eq!(on_first.load(Ordering::SeqCst), 1);
     assert_eq!(on_pool.load(Ordering::SeqCst), 1, "every source released");
+}
+
+/// A pool callback that records how many frames the sink had been handed when it ran, and how often it ran.
+fn seeing_handed_out(sink: &Arc<Sink>, seen: &Gauge, runs: &Gauge) -> Box<dyn FnOnce() + Send> {
+    let (sink, seen, runs) = (sink.clone(), seen.clone(), runs.clone());
+    Box::new(move || {
+        seen.store(sink.ids().len() as u64, Ordering::SeqCst);
+        runs.fetch_add(1, Ordering::SeqCst);
+    })
+}
+
+#[test]
+fn a_graceful_close_serves_every_queued_frame_then_ends_on_an_empty_visit_and_fires_once() {
+    let rig = Rig::new(1, 0);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        rig.pool
+            .on_complete(seeing_handed_out(&rig.sinks[0], &seen, &runs))
+            .is_ok()
+    );
+    for id in 1..=3 {
+        rig.pool.offer(0, rig.kit.frame(id, None)).unwrap();
+    }
+    rig.pool.complete_gracefully();
+    rig.pool.complete_gracefully();
+    assert!(!rig.pool.is_complete(), "asking does not end it");
+    rig.pool.sources()[0].request(2);
+    assert_eq!(
+        rig.sinks[0].ids(),
+        [1, 2],
+        "the visit served what it was asked"
+    );
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1, 2, 3]);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the last visit still delivered"
+    );
+    rig.request(0);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the count reached zero");
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        3,
+        "after the last frame went out"
+    );
+    assert_eq!(rig.sinks[0].completes.load(Ordering::SeqCst), 1);
+    assert!(rig.pool.is_complete());
+    rig.request(0);
+    rig.pool.complete_gracefully();
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "never twice");
+    assert!(stranded_ids(&rig.kit).is_empty(), "nothing was let go");
+}
+
+#[test]
+fn a_graceful_close_ends_a_source_through_the_pull_path() {
+    let rig = Rig::new(1, 0);
+    let runs = gauge();
+    let counted = runs.clone();
+    let source = rig.pool.sources()[0].clone();
+    assert!(
+        source
+            .on_complete(Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+    rig.pool.offer(0, rig.kit.frame(1, None)).unwrap();
+    source.complete_gracefully();
+    let mut pulled = Vec::new();
+    let mut pull = || source.pull(&mut |frame| pulled.push(frame), &mut |_| false, u64::MAX);
+    assert_eq!(pull(), 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "that visit delivered");
+    assert_eq!(pull(), 0);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the empty pull ended it");
+    assert!(source.is_complete());
+    assert!(rig.pool.offer(0, rig.kit.frame(2, None)).is_err());
+}
+
+#[test]
+fn a_graceful_close_keeps_the_source_open_until_the_deferred_frame_is_ready_and_served() {
+    let rig = Rig::new(1, 1);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        rig.pool
+            .on_complete(seeing_handed_out(&rig.sinks[0], &seen, &runs))
+            .is_ok()
+    );
+    rig.pool.offer(0, rig.kit.frame(1, timeline(9))).unwrap();
+    rig.request(0);
+    rig.pool.complete_gracefully();
+    rig.request(0);
+    rig.request(0);
+    assert!(rig.sinks[0].ids().is_empty(), "the frame is not ready");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(!rig.pool.is_complete());
+    rig.kit.gauge.store(9, Ordering::SeqCst);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids(), [1]);
+    rig.request(0);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert!(rig.pool.is_complete());
+}
+
+#[test]
+fn an_offer_during_a_graceful_close_is_delivered_and_one_after_the_end_is_handed_back() {
+    let rig = Rig::new(1, 1);
+    rig.pool.offer(0, rig.kit.frame(1, None)).unwrap();
+    rig.pool.complete_gracefully();
+    rig.pool.offer(0, rig.kit.frame(2, None)).unwrap();
+    rig.request(0);
+    rig.pool.offer(0, rig.kit.frame(3, None)).unwrap();
+    rig.request(0);
+    assert!(!rig.pool.is_complete(), "the last visit delivered");
+    rig.request(0);
+    assert!(rig.pool.is_complete());
+    assert_eq!(
+        rig.sinks[0].ids(),
+        [1, 2, 3],
+        "each accepted frame was served"
+    );
+    let back = rig
+        .pool
+        .offer(0, rig.kit.frame(7, timeline(1)))
+        .unwrap_err();
+    assert_eq!((back.id, back.wait), (7, timeline(1)));
+    assert!(stranded_ids(&rig.kit).is_empty(), "no lifecycle method ran");
+}
+
+#[test]
+fn a_forced_complete_during_a_graceful_close_releases_what_is_held_and_fires_once() {
+    let rig = rig_holding_frames();
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        rig.pool
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    rig.pool.complete_gracefully();
+    rig.request(1);
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "frames are held");
+    rig.pool.complete();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 4, "every frame was gone first");
+    assert_eq!(stranded_ids(&rig.kit), [1, 2, 3, 4]);
+    rig.pool.complete_gracefully();
+    rig.request(0);
+    rig.request(1);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "never twice");
+}
+
+#[test]
+fn a_graceful_close_of_an_empty_pool_fires_on_each_sources_first_visit() {
+    let rig = Rig::new(3, 0);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        rig.pool
+            .on_complete(seeing_drops(&rig.kit.dropped, &seen, &runs))
+            .is_ok()
+    );
+    rig.pool.complete_gracefully();
+    rig.request(0);
+    rig.request(1);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "one partition is still open"
+    );
+    rig.request(2);
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert!(rig.pool.is_complete());
+    assert!(
+        rig.sinks
+            .iter()
+            .all(|sink| sink.completes.load(Ordering::SeqCst) == 1)
+    );
+}
+
+/// A frame whose `wait` tells the test it was asked, then waits for the test to let it answer.
+struct Gated {
+    asked: Sender<()>,
+    answer: Mutex<Receiver<()>>,
+}
+
+impl std::fmt::Debug for Gated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gated")
+    }
+}
+
+impl Frame for Gated {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        Ok(())
+    }
+}
+
+impl Deferrable for Gated {
+    fn stranded(&mut self) {}
+
+    fn wait(&self) -> Option<Wait> {
+        let _ = self.asked.send(());
+        lock(&self.answer)
+            .recv_timeout(HANG)
+            .expect("the test never let the offer go on");
+        None
+    }
+
+    fn is_ready(&self, _now: Instant) -> bool {
+        true
+    }
+}
+
+#[test]
+fn an_offer_that_passed_the_completion_check_as_the_source_ended_is_handed_back() {
+    let source = Arc::new(
+        WorkSource::<Gated>::new(WorkSourceSpec::new(0, Clock::stepped(StepClock::new()))).unwrap(),
+    );
+    source.clone().add_downstream(Sink::new(&Trace::default()));
+    let runs = gauge();
+    let counted = runs.clone();
+    assert!(
+        source
+            .on_complete(Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+    let (asked, was_asked) = channel();
+    let (answer, answered) = channel();
+    let frame = TypedFrame::new(
+        FrameHeader::new(1),
+        Gated {
+            asked,
+            answer: Mutex::new(answered),
+        },
+    );
+    let handed_back = std::thread::scope(|scope| {
+        let offered = scope.spawn(|| source.offer(frame));
+        was_asked
+            .recv_timeout(HANG)
+            .expect("the offer never reached the frame");
+        source.complete_gracefully();
+        source.request(1);
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "it held nothing: it ended");
+        answer.send(()).unwrap();
+        offered.join().unwrap()
+    });
+    assert!(handed_back.is_err(), "refused, not accepted and stranded");
+    assert!(source.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn offers_racing_a_graceful_close_are_each_served_or_handed_back_and_none_is_stranded() {
+    const FRAMES: u64 = if cfg!(miri) { 16 } else { 2000 };
+    let rig = Rig::new(1, 0);
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        rig.pool
+            .on_complete(seeing_handed_out(&rig.sinks[0], &seen, &runs))
+            .is_ok()
+    );
+    let frames: Vec<_> = (1..=FRAMES).map(|id| rig.kit.frame(id, None)).collect();
+    let (started, producing) = channel();
+    let deadline = Instant::now() + HANG;
+    let accepted = std::thread::scope(|scope| {
+        let pool = &rig.pool;
+        let producer = scope.spawn(move || {
+            let mut accepted = Vec::new();
+            for (id, frame) in (1..=FRAMES).zip(frames) {
+                if pool.offer(0, frame).is_err() {
+                    break;
+                }
+                accepted.push(id);
+                if accepted.len() == 4 {
+                    started.send(()).unwrap();
+                }
+            }
+            accepted
+        });
+        producing
+            .recv_timeout(HANG)
+            .expect("the producer never offered four frames");
+        rig.pool.complete_gracefully();
+        while !rig.pool.is_complete() {
+            assert!(
+                Instant::now() < deadline,
+                "the source never completed after its last offer"
+            );
+            rig.request(0);
+        }
+        producer.join().unwrap()
+    });
+    let mut served = rig.sinks[0].ids();
+    served.sort_unstable();
+    assert_eq!(served, accepted, "every accepted frame was served");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), accepted.len() as u64);
+    assert!(stranded_ids(&rig.kit).is_empty(), "none was let go");
 }
