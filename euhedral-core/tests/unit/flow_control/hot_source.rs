@@ -278,48 +278,99 @@ impl LatticeReceiver for Tally {
 const FRAMES: u64 = if cfg!(miri) { 200 } else { 100_000 };
 const CYCLES: usize = if cfg!(miri) { 6 } else { 100 };
 
+/// Frame at which the gated receiver holds its push open until the source has completed.
+const HELD_AT: u64 = FRAMES / 4;
+
+/// A tally whose push number `HELD_AT` stays inside the receiver until `completed` is set.
+struct Gated {
+    tally: Tally,
+    held: AtomicBool,
+    completed: AtomicBool,
+}
+
+impl LatticeTerminal for Gated {
+    fn add_upstream(&self, upstream: Arc<dyn LatticeSource>) {
+        self.tally.add_upstream(upstream);
+    }
+}
+
+impl LatticeReceiver for Gated {
+    fn push(&self, frame: FrameBox) {
+        if self.tally.pushes.load(Ordering::SeqCst) as u64 == HELD_AT {
+            self.held.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !self.completed.load(Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the source never completed while a push held its receiver"
+                );
+                thread::yield_now();
+            }
+        }
+        self.tally.push(frame);
+    }
+
+    fn on_complete(&self) {
+        self.tally.on_complete();
+    }
+
+    fn on_error(&self, error: Failure) {
+        self.tally.on_error(error);
+    }
+}
+
 #[test]
 fn complete_while_accepting_never_frees_the_receiver_in_use() {
     let source = Arc::new(LatticeHotSource::new());
     let outcomes = Arc::new(Outcomes::default());
-    let first = Arc::new(Tally::default());
+    let first = Arc::new(Gated {
+        tally: Tally::default(),
+        held: AtomicBool::new(false),
+        completed: AtomicBool::new(false),
+    });
     source.clone().add_downstream(first.clone());
     let kept = Arc::downgrade(&first);
-    drop(first);
     let late = Arc::new(Tally::default());
-    let started = AtomicBool::new(false);
 
     thread::scope(|scope| {
         let pusher = scope.spawn(|| {
             for id in 0..FRAMES {
                 source.accept(Counted::new(id, &outcomes));
-                if id == FRAMES / 4 {
-                    started.store(true, Ordering::SeqCst);
-                }
             }
         });
-        // The pusher is mid-run when the source completes. The receiver is owned by the source alone once attached.
+        // The pusher is inside the first receiver's push when the source completes.
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !started.load(Ordering::SeqCst) {
+        while !first.held.load(Ordering::SeqCst) {
+            assert!(
+                !pusher.is_finished(),
+                "the pusher ended before it reached the held frame"
+            );
             assert!(
                 Instant::now() < deadline,
-                "the pusher never reached its first frames"
+                "the pusher never reached the held frame"
             );
             thread::yield_now();
         }
         source.complete();
         source.clone().add_downstream(late.clone());
+        first.completed.store(true, Ordering::SeqCst);
         pusher.join().unwrap();
     });
+    drop(first);
 
-    // Every frame was delivered or failed, none lost.
+    // Frames 0..=HELD_AT reached the receiver; every later one failed with no downstream.
     assert_eq!(outcomes.total(), FRAMES as usize);
-    let tally = kept.upgrade().unwrap();
     assert_eq!(
-        tally.pushes.load(Ordering::SeqCst),
-        outcomes.finished.load(Ordering::SeqCst)
+        outcomes.finished.load(Ordering::SeqCst),
+        HELD_AT as usize + 1
     );
-    assert!(tally.pushes.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        outcomes.failed.load(Ordering::SeqCst),
+        (FRAMES - HELD_AT - 1) as usize
+    );
+    let first = kept.upgrade().unwrap();
+    let tally = &first.tally;
+    assert_eq!(tally.pushes.load(Ordering::SeqCst), HELD_AT as usize + 1);
     assert_eq!(tally.completes.load(Ordering::SeqCst), 1);
     assert_eq!(tally.upstreams.load(Ordering::SeqCst), 1);
     assert_eq!(tally.errors.load(Ordering::SeqCst), 0);
