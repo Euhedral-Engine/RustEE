@@ -337,7 +337,7 @@ impl<F> WorkSource<F> {
 
     /// Starts a graceful close: the source ends, completing its slot and running its callback, once a visit
     /// leaves it holding nothing. Frames offered until then are accepted and delivered; an offer after the end is
-    /// handed back untouched. A frame waiting on a readiness that never comes keeps it open; [`close`](Self::close)
+    /// handed back untouched. A frame whose `Wait` never ends keeps it open; [`close`](Self::close)
     /// forces it. Idempotent and thread safe.
     pub fn complete_gracefully(&self) {
         self.finish.store(true, Ordering::Release);

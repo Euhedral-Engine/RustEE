@@ -1032,6 +1032,34 @@ mod lattice {
     }
 
     #[test]
+    fn a_pool_closed_gracefully_on_a_lattice_runs_its_frames_then_fires_on_complete() {
+        let kit = Kit::new();
+        let lattice = start_lattice();
+        let pool = WorkPool::attached(&lattice, kit.spec(2, 0, Clock::wall())).unwrap();
+        let (fired, fires) = channel();
+        assert!(
+            pool.on_complete(Box::new(move || {
+                let _ = fired.send(());
+            }))
+            .is_ok()
+        );
+        pool.offer(0, kit.frame(1, None)).unwrap();
+        pool.offer(1, kit.frame(2, None)).unwrap();
+        pool.complete_gracefully();
+        fires
+            .recv_timeout(HANG)
+            .expect("the pool never reported it was empty");
+        let mut events: Vec<_> = (0..4).map(|_| kit.next()).collect();
+        events.sort_by_key(|event| format!("{event:?}"));
+        assert_eq!(
+            events,
+            [Ev::Finally(1), Ev::Finally(2), Ev::Ran(1), Ev::Ran(2)]
+        );
+        assert!(pool.is_complete());
+        lattice.close().wait();
+    }
+
+    #[test]
     fn the_lattice_lets_go_of_every_source_once_the_pool_completes() {
         let kit = Kit::new();
         let lattice = start_lattice();
@@ -2457,6 +2485,31 @@ fn a_graceful_close_serves_every_queued_frame_then_ends_on_an_empty_visit_and_fi
     rig.pool.complete_gracefully();
     assert_eq!(runs.load(Ordering::SeqCst), 1, "never twice");
     assert!(stranded_ids(&rig.kit).is_empty(), "nothing was let go");
+}
+
+#[test]
+fn a_graceful_close_ends_a_source_through_the_pull_path() {
+    let rig = Rig::new(1, 0);
+    let runs = gauge();
+    let counted = runs.clone();
+    let source = rig.pool.sources()[0].clone();
+    assert!(
+        source
+            .on_complete(Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+    rig.pool.offer(0, rig.kit.frame(1, None)).unwrap();
+    source.complete_gracefully();
+    let mut pulled = Vec::new();
+    let mut pull = || source.pull(&mut |frame| pulled.push(frame), &mut |_| false, u64::MAX);
+    assert_eq!(pull(), 1);
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "that visit delivered");
+    assert_eq!(pull(), 0);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the empty pull ended it");
+    assert!(source.is_complete());
+    assert!(rig.pool.offer(0, rig.kit.frame(2, None)).is_err());
 }
 
 #[test]

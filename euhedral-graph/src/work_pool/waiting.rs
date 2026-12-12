@@ -19,6 +19,8 @@ pub enum Wait {
 }
 
 /// A frame that may have to wait before it runs. The frame answers both questions itself.
+/// `wait`, `is_ready` and `is_alive` run inside the source's visit: a panic in one is the caller's to prevent, and a
+/// graceful close of a source it unwinds through never ends.
 pub trait Deferrable: Frame {
     /// Where the frame waits while its wait is not over; `None` for a frame that never waits.
     ///

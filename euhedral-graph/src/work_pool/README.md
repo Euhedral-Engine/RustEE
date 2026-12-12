@@ -45,8 +45,9 @@ all frames when no handle is set) are dropped plainly. A frame offered while `co
 `complete_gracefully` closes from the top down instead, as the queue ingest sink does: it only asks. Offers are accepted and
 delivered until a source has really ended, and handed back untouched after. A source ends when a visit hands out nothing
 and it holds nothing; the pool's `on_complete` then fires once every source has ended, so the caller closes the layer
-below. A frame waiting on a readiness that never comes keeps the pool open; `complete` forces it, and every callback
-still runs once. Both are idempotent and thread safe.
+below. A frame whose `Wait` never ends keeps the pool open; `complete` forces it, and every callback
+still runs once. Frames a readiness check has not emitted yet are the caller's: drain that source before calling
+`complete_gracefully`. Both are idempotent and thread safe.
 
 ```rust,no_run
 use std::sync::Arc;
