@@ -155,8 +155,9 @@ thread, a lattice worker included. `close()` does not wait for the lattice to dr
 are dropped with no lifecycle call, though a worker still inside a frame may run more when that
 frame returns. `close_gracefully` first waits up to `bound` for the lattice to drain. Sources
 still attached are not completed. `handle.wait()` blocks until the shutdown has finished (a
-lattice worker must not call it) and `handle.is_finished()` asks without blocking; the handle is
-`Clone`, `Send` and `Sync`. Dropping the lattice calls `close()` and does not wait.
+lattice worker or an `update` must not call it) and `handle.is_finished()` asks without blocking;
+the handle is `Clone`, `Send` and `Sync`. Any `shutdown_timeout` works, `Duration::MAX` included.
+Dropping the lattice starts a hard shutdown unless one is running, and does not wait.
 
 The ingest sinks, all ready-made `LatticeSource`s:
 

@@ -764,6 +764,41 @@ fn a_clear_that_ends_during_a_graceful_close_leaves_ingest_stopped() {
 }
 
 #[test]
+fn a_close_with_a_shutdown_timeout_too_long_for_the_clock_finishes() {
+    let fixture = Fixture::new(&ALL, |config| {
+        config.shutdown_timeout = Duration::MAX;
+    });
+    fixture.source.set(utilization(&ALL, 8.0));
+    fixture.lattice.start().unwrap();
+
+    let closing = fixture.lattice.close();
+    eventually("the shutdown to finish", || closing.is_finished());
+    assert!(fixture.clone_on(3).is_closed());
+}
+
+#[test]
+fn dropping_the_lattice_during_a_graceful_close_keeps_the_graceful_wait() {
+    let fixture = Fixture::started(&ALL);
+    let stuck = fixture.clone_on(3);
+    stuck.drained.store(false, Ordering::SeqCst);
+    let graceful = fixture.lattice.close_gracefully(Duration::from_secs(3600));
+    let Fixture { lattice, .. } = fixture;
+
+    drop(lattice);
+    assert!(
+        !graceful.hard.load(Ordering::SeqCst),
+        "the drop closed hard"
+    );
+    assert!(!stuck.is_closed());
+
+    stuck.drained.store(true, Ordering::SeqCst);
+    eventually("the graceful close to finish once drained", || {
+        graceful.is_finished()
+    });
+    assert!(stuck.is_closed());
+}
+
+#[test]
 fn dropping_the_lattice_closes_it_without_waiting() {
     let fixture = Fixture::new(&ALL, |config| {
         config.shutdown_timeout = Duration::from_secs(3600);

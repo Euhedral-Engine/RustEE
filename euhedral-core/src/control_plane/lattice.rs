@@ -123,7 +123,7 @@ impl Error for LatticeError {
 /// A handle on a lattice's shutdown, from [`close`](ControlPlaneLattice::close) or
 /// [`close_gracefully`](ControlPlaneLattice::close_gracefully). Clones share the one shutdown; every
 /// method may be called from any thread.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CloseHandle {
     /// Set by `close`: ends a graceful wait at once.
     hard: Arc<AtomicBool>,
@@ -136,8 +136,9 @@ impl CloseHandle {
         self.done.load(Ordering::Acquire)
     }
 
-    /// Waits until the shutdown has finished. A lattice worker must not call it: the shutdown waits
-    /// for the lattice's workers to stop.
+    /// Waits until the shutdown has finished. Neither a lattice worker nor a
+    /// [`CloneableObject::update`](crate::generics::CloneableObject::update) may call it: the
+    /// shutdown waits for the workers to stop and for updates in progress to end.
     pub fn wait(&self) {
         spin_wait::await_while(|| !self.is_finished());
     }
@@ -397,7 +398,10 @@ impl ControlPlaneLattice {
             mapper,
             started: LifecycleMutex::new(false),
             gate: Arc::new(UpdateGate::new()),
-            closing: CloseHandle::default(),
+            closing: CloseHandle {
+                hard: Arc::new(AtomicBool::new(false)),
+                done: Arc::new(AtomicBool::new(false)),
+            },
             this: this.clone(),
         });
         let listener = Arc::downgrade(&lattice);
@@ -440,7 +444,7 @@ impl ControlPlaneLattice {
         self.update(&utilization);
 
         log::trace!(target: &self.name, "awaiting readiness");
-        let deadline = Instant::now() + self.config.startup_timeout;
+        let deadline = spin_wait::deadline_after(self.config.startup_timeout);
         spin_wait::await_while(|| !self.ready() && Instant::now() < deadline);
         if !self.ready() {
             return Err(LatticeError::StartTimedOut);
@@ -788,7 +792,7 @@ impl ControlPlaneLattice {
         let _resetting = self.gate.begin_reset()?;
         self.gate.wait_until_drained();
 
-        let deadline = Instant::now() + timeout;
+        let deadline = spin_wait::deadline_after(timeout);
         spin_wait::await_while(|| self.is_rebalancing() && Instant::now() < deadline);
         if self.is_rebalancing() {
             return Err(LatticeError::RebalanceTimedOut(RebalanceTimedOut {
@@ -892,7 +896,7 @@ impl ControlPlaneLattice {
             let retired = Arc::new(AtomicBool::new(false));
             let on_retired = retired.clone();
             controller.close_after_routes_retire(move || on_retired.store(true, Ordering::Release));
-            let deadline = Instant::now() + timeout;
+            let deadline = spin_wait::deadline_after(timeout);
             spin_wait::await_while(|| {
                 !retired.load(Ordering::Acquire) && Instant::now() < deadline
             });
@@ -904,19 +908,28 @@ impl ControlPlaneLattice {
             }
             pool.shutdown();
             log::info!(target: &name, "closed");
-            closing.done.store(true, Ordering::Release);
+        };
+        let log_name = self.name.clone();
+        let done = Arc::clone(&self.closing.done);
+        // The handle finishes however the shutdown ends, so `wait` never hangs on a panic.
+        let run = move || {
+            if panic::catch_unwind(AssertUnwindSafe(shut_down)).is_err() {
+                log::error!(target: &log_name, "the shutdown panicked");
+            }
+            done.store(true, Ordering::Release);
         };
         thread::Builder::new()
             .name(format!("{}-close", self.name))
-            .spawn(shut_down)
+            .spawn(run)
             .expect("failed to spawn thread");
         self.closing.clone()
     }
 }
 
 impl Drop for ControlPlaneLattice {
+    /// Starts a hard shutdown unless one is already running, which keeps its graceful bound.
     fn drop(&mut self) {
-        self.close();
+        self.begin_close(Duration::ZERO);
     }
 }
 

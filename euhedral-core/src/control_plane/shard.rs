@@ -572,7 +572,7 @@ impl ControlPlaneShard {
     /// Closes `clone` once no routing generation reaches its `retiring` handle.
     fn retire_clone(&self, clone: ObjectClone, retiring: Option<Arc<LatticeEdge>>) {
         let (name, timeout) = (self.name.clone(), self.shutdown_timeout);
-        let retire = move || close_clone(&name, &clone, Instant::now() + timeout);
+        let retire = move || close_clone(&name, &clone, spin_wait::deadline_after(timeout));
         match retiring {
             Some(handle) => handle.defer_retirement(Box::new(retire)),
             None => retire(),
@@ -641,7 +641,7 @@ impl ControlPlaneShard {
                 if !clone.is_drained() {
                     log::error!(target: &name, "the clone on core {core} timed out; forcing shutdown");
                 }
-                close_clone(&name, &clone, Instant::now() + timeout);
+                close_clone(&name, &clone, spin_wait::deadline_after(timeout));
             });
         }
         if let Some(distributor) = stopped.distributor {
@@ -766,7 +766,7 @@ impl ControlPlaneShard {
     }
 
     fn deadline(&self) -> Instant {
-        Instant::now() + self.shutdown_timeout
+        spin_wait::deadline_after(self.shutdown_timeout)
     }
 }
 
