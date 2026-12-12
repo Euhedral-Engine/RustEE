@@ -1779,3 +1779,23 @@ fn moves_downstream_slot_rejects_duplicate_attach_and_completes_late_attach() {
     assert_eq!(late.upstreams.load(Ordering::Acquire), 0);
     assert!(late.errors.lock().unwrap().is_empty());
 }
+
+#[test]
+fn moves_fires_on_complete_once_and_at_once_when_registered_late() {
+    let r = rig([2, 2, 2], 4);
+    let moves = r.mover.moves();
+    let fired = Arc::new(AtomicU32::new(0));
+    let count = |fired: &Arc<AtomicU32>| {
+        let fired = fired.clone();
+        Box::new(move || {
+            fired.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    moves.on_complete(count(&fired));
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "not before the completion");
+    moves.complete();
+    moves.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "once");
+    moves.on_complete(count(&fired));
+    assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
+}

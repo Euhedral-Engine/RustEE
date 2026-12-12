@@ -220,6 +220,10 @@ impl LatticeSource for SingleUseSource {
         self.downstream.is_complete()
     }
 
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.downstream.on_complete(callback);
+    }
+
     #[doc(hidden)]
     fn fast_source_erased(&self) -> Option<Box<dyn Any>> {
         self.this

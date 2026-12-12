@@ -4399,6 +4399,22 @@ impl LatticeSource for AsyncIo {
             self.engine.is_complete()
         }
     }
+
+    /// Runs `callback` once a completion has finished: [`complete_gracefully`](AsyncIo::complete_gracefully) once
+    /// no operation is pending, or [`complete`](AsyncIo::complete) once the ready frames are given up. At once,
+    /// on the caller, if one has finished. Otherwise on the thread that finishes it, which may be a worker or the
+    /// thread that reaps the last operation; the callback must not wait.
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        match &self.inner {
+            AsyncIoInner::Uring(engine) => engine.on_complete(callback),
+            AsyncIoInner::Positional(engine) => engine.on_complete(callback),
+        }
+        #[cfg(windows)]
+        {
+            self.engine.on_complete(callback);
+        }
+    }
 }
 
 /// Compiles the examples in the crate README as doctests.

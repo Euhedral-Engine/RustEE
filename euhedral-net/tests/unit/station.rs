@@ -59,6 +59,10 @@ impl LatticeSource for Owner {
     fn is_complete(&self) -> bool {
         self.station.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.station.on_complete(callback);
+    }
 }
 
 struct Capture {
@@ -669,4 +673,23 @@ fn key_execute_checks_finishing_before_popping_next_event() {
         "finishing during Drive::run must not pop or discard the following queued event"
     );
     assert_eq!(inbox2.events.poll(), None);
+}
+
+#[test]
+fn station_fires_on_complete_once_and_at_once_when_registered_late() {
+    let owner = Owner::new(Clock::wall());
+    let fired = Arc::new(AtomicUsize::new(0));
+    let count = |fired: &Arc<AtomicUsize>| {
+        let fired = fired.clone();
+        Box::new(move || {
+            fired.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    owner.on_complete(count(&fired));
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "not before the completion");
+    owner.complete();
+    owner.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "once");
+    owner.on_complete(count(&fired));
+    assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
 }

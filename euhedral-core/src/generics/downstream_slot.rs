@@ -4,6 +4,7 @@ use super::{AbstractExecutor, LatticeReceiver, LatticeSource};
 use crate::flow_control::UpstreamInterceptor;
 use crate::frames::{Failure, FrameBox};
 use crate::impls::DefaultExecutor;
+use euhedral_data_structures::sync::{Callback, CompletionHook};
 use std::cell::UnsafeCell;
 use std::error::Error;
 use std::fmt;
@@ -171,6 +172,8 @@ pub struct DownstreamSlot {
     receiver: UnsafeCell<Option<Arc<dyn LatticeReceiver>>>,
     /// Concrete dispatch target for `receiver`, written once alongside `receiver` before `live` is set.
     fast: UnsafeCell<FastTarget>,
+    /// Fires when the slot completes.
+    hook: CompletionHook,
 }
 
 // SAFETY: `receiver` and `fast` are written once, before the release store of `live` that every
@@ -185,6 +188,7 @@ impl DownstreamSlot {
             live: AtomicBool::new(false),
             receiver: UnsafeCell::new(None),
             fast: UnsafeCell::new(FastTarget::Custom),
+            hook: CompletionHook::new(),
         }
     }
 
@@ -268,8 +272,8 @@ impl DownstreamSlot {
         }
     }
 
-    /// Completes the slot; the call that does so tells a live receiver `on_complete`. Returns
-    /// whether this call completed it.
+    /// Completes the slot; the call that does so tells a live receiver `on_complete`, then runs the callback
+    /// of [`on_complete`](Self::on_complete). Returns whether this call completed it.
     pub fn complete(&self) -> bool {
         if self
             .complete
@@ -284,7 +288,14 @@ impl DownstreamSlot {
                 receiver.on_complete();
             }
         }
+        self.hook.fire();
         true
+    }
+
+    /// Runs `callback` once the slot has completed, at once if it already has. A later registration replaces an
+    /// earlier one that has not run. Thread safe; the callback runs on the completing thread and must not wait.
+    pub fn on_complete(&self, callback: Callback) {
+        self.hook.register(callback);
     }
 
     #[inline]

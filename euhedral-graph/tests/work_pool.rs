@@ -2203,3 +2203,33 @@ fn host_completion_panicking_park_callback_wakes_other_waiters_frees_nodes_and_n
     assert_eq!(*lock(&ran), vec![(1, true)]);
     assert_eq!(drops.load(Ordering::SeqCst), 2, "every parked node freed");
 }
+
+#[test]
+fn work_source_fires_on_complete_once_at_close_and_at_once_when_registered_late() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let source = Arc::new(WorkSource::<Job>::new(WorkSourceSpec::new(0, clock)).unwrap());
+    let fired = Arc::new(AtomicU64::new(0));
+    let count = |fired: &Arc<AtomicU64>| {
+        let fired = fired.clone();
+        Box::new(move || {
+            fired.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    source.on_complete(count(&fired));
+    source.offer(kit.frame(1, None)).unwrap();
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        0,
+        "an offer is not a completion"
+    );
+
+    source.complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    source.complete();
+    source.close();
+    assert_eq!(fired.load(Ordering::SeqCst), 1, "never twice");
+
+    source.on_complete(count(&fired));
+    assert_eq!(fired.load(Ordering::SeqCst), 2, "registered after: at once");
+}

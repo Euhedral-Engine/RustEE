@@ -214,6 +214,10 @@ impl LatticeSource for ClientStopSource {
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.downstream.on_complete(callback);
+    }
 }
 
 // ============================================================================
@@ -864,6 +868,10 @@ impl<P: RetryPolicy> LatticeSource for ClientCoordinator<P> {
 
     fn is_complete(&self) -> bool {
         self.station.is_complete()
+    }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.station.on_complete(callback);
     }
 }
 

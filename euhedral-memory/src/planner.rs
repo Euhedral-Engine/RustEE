@@ -1515,6 +1515,10 @@ impl LatticeSource for GiveBacks {
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.downstream.on_complete(callback);
+    }
 }
 
 #[cfg(test)]

@@ -103,6 +103,21 @@ pub trait LatticeSource: Send + Sync {
 
     fn is_complete(&self) -> bool;
 
+    /// Asks to be told when the source's completion has finished: [`is_complete`](Self::is_complete) has turned
+    /// true, however it was completed, gracefully or by force.
+    ///
+    /// - `callback` runs exactly once, on the thread that finishes the completion, and must not wait.
+    /// - Registered after the completion has finished, it runs at once on the caller's thread.
+    /// - A later registration replaces an earlier one that has not run, which is dropped without running.
+    ///   Registrations are made one at a time.
+    /// - It does not finalize frames or run them; whatever the source still holds is released by its own paths.
+    ///
+    /// The default is the stub for a source with no completion to report: it drops `callback` and does nothing.
+    /// Thread safe in every source that overrides it.
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        drop(callback);
+    }
+
     /// Internal fast-dispatch hook returning an erased `Arc` of a built-in source type.
     /// External implementations inherit the default `None` and dispatch through
     /// `dyn LatticeSource`.

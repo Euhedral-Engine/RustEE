@@ -20,6 +20,7 @@
 
 use crate::frames::{Failure, FrameBox, FrameError};
 use crate::generics::{AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource};
+use euhedral_data_structures::sync::CompletionHook;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::Arc;
@@ -107,6 +108,8 @@ pub struct LatticeHotSource {
     downstream: AtomicPtr<Link>,
     /// Links that were installed and then removed, newest first.
     retired: AtomicPtr<Link>,
+    /// Fires at the first completion; a source reopened by `add_downstream` does not fire it again.
+    hook: CompletionHook,
 }
 
 impl LatticeHotSource {
@@ -289,17 +292,23 @@ impl LatticeSource for LatticeHotSource {
     fn complete(&self) {
         let word = self.downstream.swap(COMPLETE, Ordering::SeqCst);
         // SAFETY: `&self` borrows the source.
-        let Some(removed) = (unsafe { link_in(word) }) else {
-            return;
-        };
-        // The swap made this call the link's remover.
-        let receiver = removed.receiver.clone();
-        self.retire(word);
-        receiver.on_complete();
+        if let Some(removed) = unsafe { link_in(word) } {
+            // The swap made this call the link's remover.
+            let receiver = removed.receiver.clone();
+            self.retire(word);
+            receiver.on_complete();
+        }
+        if word != COMPLETE {
+            self.hook.fire();
+        }
     }
 
     fn is_complete(&self) -> bool {
         self.downstream.load(Ordering::Acquire) == COMPLETE
+    }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.hook.register(callback);
     }
 }
 

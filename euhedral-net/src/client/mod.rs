@@ -747,6 +747,10 @@ impl LatticeSource for ClientResponseSource {
     fn is_complete(&self) -> bool {
         self.inner.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.inner.on_complete(callback);
+    }
 }
 
 /// Lock-free cache-line padded client telemetry counters (`ES-22`).

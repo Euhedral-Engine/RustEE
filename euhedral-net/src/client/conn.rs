@@ -381,6 +381,10 @@ impl<P: RetryPolicy> LatticeSource for ClientConnSource<P> {
     fn is_complete(&self) -> bool {
         self.station.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.station.on_complete(callback);
+    }
 }
 
 // ============================================================================

@@ -427,6 +427,10 @@ impl LatticeSource for DnsActor {
     fn is_complete(&self) -> bool {
         self.station.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.station.on_complete(callback);
+    }
 }
 
 impl Drive for DnsActor {

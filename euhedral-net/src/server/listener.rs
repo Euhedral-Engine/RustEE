@@ -472,6 +472,10 @@ impl<H: HttpService> LatticeSource for TcpListenerSource<H> {
     fn is_complete(&self) -> bool {
         self.station.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.station.on_complete(callback);
+    }
 }
 
 #[cfg(test)]

@@ -2606,6 +2606,10 @@ impl LatticeSource for StreamSourceHandle {
     fn is_complete(&self) -> bool {
         self.downstream.is_complete()
     }
+
+    fn on_complete(&self, callback: Box<dyn FnOnce() + Send>) {
+        self.downstream.on_complete(callback);
+    }
 }
 
 impl fmt::Debug for StreamSourceHandle {

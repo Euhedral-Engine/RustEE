@@ -26,7 +26,7 @@ use euhedral_core::generics::{
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
-use euhedral_data_structures::sync::ClaimCell;
+use euhedral_data_structures::sync::{Callback, ClaimCell, CompletionHook};
 use euhedral_graph::{
     Clock, EdgeKind, GraphRuntime, HostCompletion, LanePool, QuantumOutcome, RetryCounts, Stage,
     StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted, Timeline,
@@ -632,6 +632,8 @@ struct StageEngineShared<T: Transport> {
     completed_consumer: SourceCell<Consumer<FrameBox, Single>>,
     reap_gate: SourceCell<()>,
     compat_downstream: DownstreamSlot,
+    /// Fires when a completion has finished: graceful once nothing is pending, forced once the ready frames are given up.
+    completion: CompletionHook,
     dead_letters: Option<DeadLetterHandle>,
     graph: OnceLock<Weak<StageGraph<IoQuantum, dyn Timeline>>>,
 }
@@ -677,6 +679,7 @@ impl<T: Transport> StageEngineShared<T> {
                 if first_close {
                     self.drain_completed_give_up();
                 }
+                self.completion.fire();
             }
         }
     }
@@ -699,6 +702,7 @@ impl<T: Transport> StageEngineShared<T> {
                 }
             }
             self.compat_downstream.complete();
+            self.completion.fire();
         }
     }
 
@@ -3235,6 +3239,7 @@ impl<T: Transport> IoStageEngine<T> {
             completed_consumer: SourceCell::new(queue.consumer()),
             reap_gate: SourceCell::new(()),
             compat_downstream: DownstreamSlot::new(),
+            completion: CompletionHook::new(),
             dead_letters: options.dead_letters.clone(),
             graph: OnceLock::new(),
         });
@@ -3869,6 +3874,12 @@ impl<T: Transport> IoStageEngine<T> {
         self.graph.complete();
         self.shared.compat_downstream.complete();
         self.shared.drain_completed_give_up();
+        self.shared.completion.fire();
+    }
+
+    /// Runs `callback` once a completion has finished, at once if one has.
+    pub(crate) fn on_complete(&self, callback: Callback) {
+        self.shared.completion.register(callback);
     }
 
     /// Cancels active direct operations and kills all running quanta, keeping work sources open
