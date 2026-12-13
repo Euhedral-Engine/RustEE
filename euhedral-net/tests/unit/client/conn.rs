@@ -464,6 +464,10 @@ fn h2_open_stream_max_concurrent_bounces_without_retiring_and_closed_retires() {
         conn.state.enter().h2_draining,
         "ConnectionClosed must mark H2 connection draining"
     );
+    assert!(
+        !conn.state.enter().idle_stale,
+        "streams still open on a draining H2 connection keep it readable"
+    );
     assert_eq!(errors2.load(Ordering::Acquire), 0);
 
     conn.complete();

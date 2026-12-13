@@ -872,7 +872,6 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         match err {
             H2SendError::ConnectionClosed | H2SendError::StreamIdExhausted => {
                 state.h2_draining = true;
-                state.mark_idle_stale();
                 state.post_coord(CoordEvent::H2PreWireBounce {
                     conn_id: state.conn_id,
                     call: returned_call,
@@ -1820,7 +1819,6 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 #[cfg(feature = "http2")]
                 if matches!(state.proto, TcpProto::Http2(_)) {
                     state.h2_draining = true;
-                    state.mark_idle_stale();
                     state.post_coord(CoordEvent::H2ConnRetire {
                         conn_id: state.conn_id,
                     });
@@ -3029,8 +3027,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 }
             }
             H2Event::GoAway { last_stream_id, .. } => {
+                // Streams up to `last_stream_id` still expect their response: keep reading.
+                // The pool retires the connection and closes it when its last stream ends.
                 state.h2_draining = true;
-                state.mark_idle_stale();
                 state.post_coord(CoordEvent::H2ConnRetire {
                     conn_id: state.conn_id,
                 });
