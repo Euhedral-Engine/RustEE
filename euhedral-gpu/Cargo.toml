@@ -41,7 +41,7 @@ euhedral-hardware-utils = { path = "../euhedral-hardware-utils" }
 name = "graph_replay"
 required-features = ["cuda"]
 
-# The model checker behind `--cfg loom` (`RUSTFLAGS="--cfg loom" cargo test -p euhedral-gpu --release --lib ring::loom`). A
+# The model checker behind `--cfg loom` (`RUSTFLAGS="--cfg loom" cargo test -p euhedral-gpu --release --lib event_pool::loom`). A
 # build without that flag never sees it.
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"

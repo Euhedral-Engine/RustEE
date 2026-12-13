@@ -13,8 +13,8 @@ use crate::spans::{Span, SpanBook};
 use crate::{GpuError, POISONED_STATUS, RetireTicket, Stream, StreamOptions, StreamPriority};
 
 use super::{CudaEnqueue, CudaGpu, from_cuda, note_unrecoverable};
+use crate::event_pool::{EventPool, EventQuery, SlotReservation};
 use crate::hold::Frozen;
-use crate::ring::{MarkerRing, Query};
 
 /// `CU_EVENT_DISABLE_TIMING`: the events only mark completion.
 const EVENT_DISABLE_TIMING: u32 = 2;
@@ -23,25 +23,26 @@ const EVENT_DEFAULT: u32 = 0;
 /// `CUDA_ERROR_NOT_READY`, from `cuEventQuery` while the work before the event runs.
 const NOT_READY: i32 = 600;
 
-/// A lane's marker events: value `v` is recorded in slot `v % events.len()`, by the protocol of [`MarkerRing`].
+/// A lane's marker events managed by an [`EventPool`].
 #[derive(Debug)]
 pub(crate) struct LaneRing {
     /// The identity of the stream this ring belongs to, stamped on its markers.
     id: QueueId,
     device: Arc<Device>,
     events: Vec<CuEvent>,
-    /// The numbers: claimed, published and complete, and the handshake with awaiters.
-    ring: MarkerRing,
+    /// Slot reservation, sequence publication, completion tracking, and awaiter pins.
+    pool: EventPool,
 }
 
-// SAFETY: events of the primary context, which any thread may record and query with the context current; the ring is
-// atomics.
+// SAFETY: events of the primary context, which any thread may record and query with the context current; the event pool
+// is thread safe.
 unsafe impl Send for LaneRing {}
 // SAFETY: as above.
 unsafe impl Sync for LaneRing {}
 
 impl LaneRing {
     fn new(id: QueueId, device: &Arc<Device>, markers: u32) -> Result<Self, GpuError> {
+        let pool = EventPool::new(markers as usize)?;
         let _c = device.enter().map_err(from_cuda)?;
         let f = &device.driver.fns;
         // The ring owns the events from the first one made, so a failure part way destroys them.
@@ -49,7 +50,7 @@ impl LaneRing {
             id,
             device: device.clone(),
             events: Vec::with_capacity(markers as usize),
-            ring: MarkerRing::new(markers as usize),
+            pool,
         };
         for _ in 0..markers {
             let mut event = std::ptr::null_mut();
@@ -61,20 +62,16 @@ impl LaneRing {
         Ok(ring)
     }
 
-    fn slot(&self, value: u64) -> CuEvent {
-        self.events[self.ring.slot(value)]
-    }
-
     /// Advances `done` over the markers that completed. The context is current. A query that fails for any reason
     /// but "not ready" poisons the device, so `completed` reports every marker and nothing is stranded behind it.
     fn scan(&self, gpu: &CudaGpu) {
         let f = &gpu.device().driver.fns;
-        let failed = self.ring.scan(|slot| {
+        let failed = self.pool.scan(|slot| {
             // SAFETY: an event of this ring; the context is current.
             match unsafe { (f.event_query)(self.events[slot]) } {
-                0 => Query::Done,
-                NOT_READY => Query::Pending,
-                other => Query::Failed(other),
+                0 => EventQuery::Done,
+                NOT_READY => EventQuery::Pending,
+                other => EventQuery::Failed(other),
             }
         });
         if let Some(code) = failed {
@@ -298,10 +295,10 @@ impl CudaQueue {
             })
     }
 
-    /// Claims the next marker, ahead of the work it will follow. `Err(Busy)` before anything is submitted.
-    pub(crate) fn reserve(&self) -> Result<crate::ring::Claim<'_>, GpuError> {
+    /// Reserves a marker event slot ahead of the work it will follow. `Err(Busy)` before anything is submitted.
+    pub(crate) fn reserve(&self) -> Result<SlotReservation<'_>, GpuError> {
         self.gpu.poison.check()?;
-        self.ring.ring.reserve(|| self.ring.scan(&self.gpu))
+        self.ring.pool.reserve(|| self.ring.scan(&self.gpu))
     }
 
     /// A marker after the work submitted so far (which may include other threads' work: that only over-waits). The
@@ -311,7 +308,7 @@ impl CudaQueue {
         self.record_claim(claim)
     }
 
-    /// Checks that `marker` belongs to this lane's pool under its queue identity and has already been claimed.
+    /// Checks that `marker` belongs to this lane's pool under its queue identity and has already been issued.
     pub(crate) fn validate_wait(&self, marker: Marker) -> Result<&Arc<LaneRing>, GpuError> {
         let other = self
             .lanes
@@ -324,7 +321,7 @@ impl CudaQueue {
                     marker.queue, marker.lane.0
                 ))
             })?;
-        if marker.value > other.ring.claimed() {
+        if marker.value > other.pool.issued() {
             return Err(GpuError::Invalid("a marker that was never made".into()));
         }
         Ok(other)
@@ -337,31 +334,31 @@ impl CudaQueue {
         if marker.value == 0 || (target == self.raw && other.id == self.ring.id) {
             return Ok(());
         }
-        if marker.value <= other.ring.done() {
+        if marker.value <= other.pool.done() {
             return Ok(());
         }
         other.scan(&self.gpu);
-        if marker.value <= other.ring.done() {
+        if marker.value <= other.pool.done() {
             return Ok(());
         }
-        // The slot must still hold this value's record when the wait is enqueued (see `MarkerRing`).
-        let Some(_pin) = other.ring.pin(marker.value) else {
+        // The slot must still hold this value's record when the wait is enqueued (see `EventPool`).
+        let Some(pin) = other.pool.pin(marker.value) else {
             return Ok(());
         };
-        // SAFETY: an event of the pool's ring and a stream of this device; the pin keeps a claimant from re-recording
-        // the slot; the context is current.
+        // SAFETY: an event of the pool and a stream of this device; `pin` prevents slot reclamation
+        // or re-recording until `cuStreamWaitEvent` returns; the context is current.
         self.gpu.check("cuStreamWaitEvent", unsafe {
-            (self.gpu.fns.stream_wait_event)(target, other.slot(marker.value), 0)
+            (self.gpu.fns.stream_wait_event)(target, other.events[pin.slot()], 0)
         })
     }
 
-    /// A marker for the claim `claim`, recorded after the work submitted so far. The context is current.
-    pub(crate) fn record_claim(&self, claim: crate::ring::Claim<'_>) -> Result<Marker, GpuError> {
+    /// A marker for `claim`, recorded after the work submitted so far. The context is current.
+    pub(crate) fn record_claim(&self, claim: SlotReservation<'_>) -> Result<Marker, GpuError> {
         let ring = &self.ring;
         let f = &self.gpu.device().driver.fns;
         let value = claim.record(|slot| {
-            // SAFETY: the slot's event and this stream; the slot's previous marker completed and no awaiter holds the
-            // slot (`MarkerRing::reserve`); the context is current.
+            // SAFETY: the slot's event and this stream; the slot is exclusively owned by `claim`
+            // until published (`EventPool::reserve`); the context is current.
             self.gpu.check("cuEventRecord", unsafe {
                 (f.event_record)(ring.events[slot], self.raw)
             })
@@ -557,19 +554,19 @@ impl Timeline for CudaQueue {
 
     fn completed(&self) -> u64 {
         if self.gpu.poison.get().is_some() {
-            return self.ring.ring.claimed();
+            return self.ring.pool.issued();
         }
         if let Ok(_c) = self.gpu.device().enter().map_err(from_cuda) {
             self.ring.scan(&self.gpu);
         }
         if self.gpu.poison.get().is_some() {
-            return self.ring.ring.claimed();
+            return self.ring.pool.issued();
         }
-        self.ring.ring.done()
+        self.ring.pool.done()
     }
 
     fn issued(&self) -> u64 {
-        self.ring.ring.claimed()
+        self.ring.pool.issued()
     }
 
     fn name(&self) -> &str {
