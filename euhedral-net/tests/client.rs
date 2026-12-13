@@ -41,6 +41,8 @@ use euhedral_net::message::{
 };
 use euhedral_net::piece::{Piece, PieceChain};
 use euhedral_net::proto::h1::{H1Limits, TrailerPolicy};
+#[cfg(feature = "http2")]
+use euhedral_net::proto::h2::{H2Config, H2Conn, H2Event, H2Role};
 use euhedral_net::server::{EuhedralHttpServer, HttpServerConfig, HttpServerHandle};
 use euhedral_net::stream_state::StreamState;
 #[cfg(feature = "http3")]
@@ -2844,4 +2846,219 @@ fn stop_with_queued_pool_waiters_fails_waiters_without_opening_extra_conns() {
     let _ = release_tx.send(());
     server_thread.join().unwrap();
     rig.shutdown_and_verify();
+}
+
+// ---------------------------------------------------------------------------
+// HTTP/2 GOAWAY: a covered stream still receives its response
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "http2")]
+mod h2_goaway {
+    use super::*;
+
+    /// Opaque payload of the PING the peer sends to learn the client has read what came before.
+    const MARK_PING: [u8; 8] = [7; 8];
+
+    /// A scripted HTTP/2 server peer over one accepted socket.
+    struct Peer {
+        sock: std::net::TcpStream,
+        h2: H2Conn,
+        seen: Vec<H2Event>,
+    }
+
+    impl Peer {
+        fn accept(listener: &TcpListener) -> Self {
+            let (sock, _) = listener.accept().expect("accept client connection");
+            sock.set_read_timeout(Some(PATIENCE)).unwrap();
+            let mut peer = Self {
+                sock,
+                h2: H2Conn::new(H2Role::Server, H2Config::default()).expect("server H2Conn"),
+                seen: Vec::new(),
+            };
+            peer.flush();
+            peer
+        }
+
+        /// Accepts on a thread so a client that never connects fails the test by name.
+        fn accept_within_patience(listener: &TcpListener, what: &str) -> Self {
+            let listener = listener.try_clone().unwrap();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(Self::accept(&listener));
+            });
+            recv_patience(&rx, what)
+        }
+
+        fn flush(&mut self) {
+            let mut chain = PieceChain::empty();
+            while self.h2.has_pending_write() && self.h2.poll_write(&mut chain, 64 * 1024) > 0 {}
+            if !chain.is_empty() {
+                self.sock
+                    .write_all(&chain_to_vec(&chain))
+                    .expect("peer write");
+            }
+        }
+
+        fn wait_for(&mut self, what: &str, want: impl Fn(&H2Event) -> bool) {
+            while !self.seen.iter().any(&want) {
+                let mut chunk = [0u8; 4096];
+                let n = self
+                    .sock
+                    .read(&mut chunk)
+                    .unwrap_or_else(|e| panic!("peer never saw {what}: {e}"));
+                assert_ne!(n, 0, "client closed before the peer saw {what}");
+                self.h2
+                    .feed(Piece::from(chunk[..n].to_vec()), &mut self.seen)
+                    .expect("peer feed");
+                self.flush();
+            }
+        }
+
+        fn read_request(&mut self) {
+            self.wait_for("the request HEADERS", |ev| {
+                matches!(ev, H2Event::RequestHeaders { stream_id: 1, .. })
+            });
+        }
+
+        /// Pings and waits for the answer: the client has handled everything sent before it.
+        fn sync_with_client(&mut self, opaque: [u8; 8]) {
+            self.h2.send_ping(opaque).unwrap();
+            self.flush();
+            self.wait_for(
+                "a PING ack",
+                |ev| matches!(ev, H2Event::PingAck { opaque: got } if *got == opaque),
+            );
+        }
+
+        fn respond(&mut self, body: &[u8]) {
+            self.h2
+                .send_response(1, &ResponseHead::new(200), false)
+                .unwrap();
+            self.h2
+                .send_data(1, PieceChain::single(Piece::from(body.to_vec())), true)
+                .unwrap();
+            self.flush();
+        }
+
+        /// True when the client closes the socket.
+        fn client_closes(&mut self) -> bool {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match self.sock.read(&mut chunk) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+
+    fn client_rig() -> Rig {
+        Rig::start(vec![], ClientConfig::default(), Clock::wall())
+    }
+
+    fn start_call(
+        rig: &Rig,
+        addr: SocketAddr,
+        path: &'static [u8],
+    ) -> mpsc::Receiver<Result<CollectedResponse, NetError>> {
+        let (handler, rx) = CollectHandler::pair();
+        let head = RequestHead::new(Method::Get, Piece::from_static(path))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").unwrap());
+        let opts = CallOptions::default()
+            .with_explicit_addr(addr)
+            .with_alpn(AlpnPreference::Http2Only);
+        rig.client
+            .unary(head, PieceChain::empty(), opts, handler)
+            .unwrap();
+        rx
+    }
+
+    /// The peer starts a graceful stop (GOAWAY with the maximum id, then a PING), waits until the
+    /// client has answered a later PING, and only then sends the response in its own write.
+    /// With `final_goaway` it first sends the final GOAWAY covering stream 1 and syncs again.
+    /// Returns whether the client closed the connection after the response.
+    fn serve_goaway_before_head(listener: TcpListener, final_goaway: bool) -> bool {
+        let mut peer = Peer::accept(&listener);
+        peer.read_request();
+        peer.h2.start_graceful_shutdown();
+        peer.flush();
+        // The connection sends the final GOAWAY itself once the sentinel PING is answered.
+        peer.sync_with_client(MARK_PING);
+        if final_goaway {
+            peer.h2.finalize_graceful_shutdown();
+            peer.sync_with_client([8; 8]);
+        }
+        peer.respond(b"covered body");
+        peer.client_closes()
+    }
+
+    fn run_goaway_before_head(final_goaway: bool) {
+        let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || serve_goaway_before_head(listener, final_goaway));
+        let rig = client_rig();
+
+        let rx = start_call(&rig, addr, b"/covered");
+        let resp = recv_patience(&rx, "response of the stream kept alive by GOAWAY")
+            .expect("covered stream receives its response");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"covered body");
+        assert!(
+            peer.join().unwrap(),
+            "client must close the connection once its last covered stream ended"
+        );
+        assert_eq!(rig.client.counters().connections_opened(), 1);
+        rig.shutdown_and_verify();
+    }
+
+    #[test]
+    fn stream_gets_its_response_when_the_head_follows_a_phase_one_goaway() {
+        run_goaway_before_head(false);
+    }
+
+    #[test]
+    fn stream_gets_its_response_when_the_head_follows_the_final_goaway() {
+        run_goaway_before_head(true);
+    }
+
+    #[test]
+    fn call_started_after_goaway_opens_a_new_connection_and_the_old_stream_still_completes() {
+        let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rig = client_rig();
+        let (acked_tx, acked_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let rx_first = start_call(&rig, addr, b"/first");
+        let mut old_peer = Peer::accept_within_patience(&listener, "the first connection");
+        let old_conn = thread::spawn(move || {
+            old_peer.read_request();
+            old_peer.h2.start_graceful_shutdown();
+            old_peer.h2.finalize_graceful_shutdown();
+            old_peer.flush();
+            old_peer.sync_with_client(MARK_PING);
+            acked_tx.send(()).unwrap();
+            recv_patience(&release_rx, "release of the first response");
+            old_peer.respond(b"first");
+        });
+        recv_patience(&acked_rx, "the client to answer the PING after GOAWAY");
+
+        let rx_second = start_call(&rig, addr, b"/second");
+        let mut new_peer = Peer::accept_within_patience(&listener, "the second connection");
+        new_peer.read_request();
+        new_peer.respond(b"second");
+        let second = recv_patience(&rx_second, "response on the new connection")
+            .expect("call started after GOAWAY completes");
+        assert_eq!(second.body, b"second");
+        assert_eq!(rig.client.counters().connections_opened(), 2);
+
+        release_tx.send(()).unwrap();
+        let first = recv_patience(&rx_first, "response of the stream kept alive by GOAWAY")
+            .expect("covered stream receives its response");
+        assert_eq!(first.body, b"first");
+        old_conn.join().unwrap();
+        rig.shutdown_and_verify();
+    }
 }
