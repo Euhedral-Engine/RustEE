@@ -1,35 +1,43 @@
-//! Eviction policy seam and default `O(1)` exact global LRU policy for graph caches.
+//! Exact global `O(1)` least-recently-used eviction over dense slab slot indices.
 
+use std::fmt;
 use std::marker::PhantomData;
 
 use euhedral_data_structures::collections::{ListHead, ListLink};
 
-/// Eviction policy seam for `CacheCore`. All methods run under exclusive `&mut self` access.
-pub(super) trait EvictionPolicy<K> {
-    /// Registers a newly inserted idle slot.
-    fn on_insert(&mut self, slot: usize, key: &K);
-    /// Records an access on an existing slot.
-    fn on_hit(&mut self, slot: usize, key: &K);
-    /// Excludes a checked-out slot from victim selection while preserving policy state.
-    fn on_pin(&mut self, slot: usize);
-    /// Returns a previously pinned slot to the evictable set.
-    fn on_unpin(&mut self, slot: usize);
-    /// Permanently removes a slot on discard or `retain` (not called after `evict_victim`, which
-    /// already pops the victim).
-    fn on_remove(&mut self, slot: usize);
-    /// Pops and returns the least-preferred evictable slot, or `None` if all slots are pinned.
-    fn evict_victim(&mut self) -> Option<usize>;
-}
+use super::EvictionPolicy;
 
 /// Exact global `O(1)` least-recently-used eviction over dense slab slot indices.
-pub(super) struct LruEviction<K> {
+///
+/// Plain single-owner policy (`&mut self`, not thread safe); the owning cache provides exclusion.
+pub struct LruEviction<K> {
     links: Vec<ListLink>,
-    pub(super) order: ListHead,
+    order: ListHead,
     _key: PhantomData<fn(&K)>,
 }
 
+impl<K> Default for LruEviction<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K> fmt::Debug for LruEviction<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LruEviction")
+            .field("evictable", &self.order.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<K> LruEviction<K> {
-    pub(super) fn with_capacity(capacity: usize) -> Self {
+    /// Creates an empty LRU policy without preallocating.
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// Creates an empty LRU policy preallocated for slot indices `0..capacity`.
+    pub fn with_capacity(capacity: usize) -> Self {
         let mut links = Vec::with_capacity(capacity);
         links.resize_with(capacity, ListLink::new);
         Self {
@@ -37,6 +45,16 @@ impl<K> LruEviction<K> {
             order: ListHead::new(),
             _key: PhantomData,
         }
+    }
+
+    /// Number of currently evictable (unpinned) slots tracked by this policy.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Returns `true` if no evictable slots are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 
     fn ensure_slot(&mut self, slot: usize) {

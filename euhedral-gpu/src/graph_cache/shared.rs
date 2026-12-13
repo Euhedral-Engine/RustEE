@@ -12,7 +12,8 @@ use euhedral_graph::Marker;
 use crate::{Gpu, GpuError, Graph, GraphHold, Lane, Sequence, Stream};
 
 use super::core::CacheCore;
-use super::key_state::{FailedOutcome, MarkOutcome};
+use super::eviction::{EvictionPolicy, LruEviction};
+use super::key_state::{FailedOutcome, KeyStates, MarkOutcome};
 use super::{
     DEFAULT_FAILED_AGE_OUT_USES, DEFAULT_GRAPHS, GraphBody, GraphStats, MAX_FAILED_RECORDINGS, Ran,
 };
@@ -30,12 +31,12 @@ fn claim_blocking<T>(cell: &ClaimCell<T>) -> ClaimGuard<'_, T> {
 /// The shared lane type of a backend's streams.
 type LaneOf<G> = <<G as Gpu>::Stream as Stream>::Lane;
 
-struct SharedState<G: Gpu, K> {
-    core: CacheCore<G, K>,
+struct SharedState<G: Gpu, K, E = LruEviction<K>> {
+    core: CacheCore<G, K, E>,
     stats: GraphStats,
 }
 
-impl<G: Gpu, K> SharedState<G, K> {
+impl<G: Gpu, K, E> SharedState<G, K, E> {
     fn uses(&self) -> u64 {
         self.stats
             .replays
@@ -73,13 +74,13 @@ enum LookupOutcome<T> {
 }
 
 /// Checked-out graph instance: returns to its slot on drop unless consumed by `finish_*` or `discard`.
-struct Lease<'a, G: Gpu, K: Copy + Eq + Hash + Send> {
-    cache: &'a SharedGraphCache<G, K>,
+struct Lease<'a, G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> {
+    cache: &'a SharedGraphCache<G, K, E>,
     slot: usize,
     graph: Option<G::Graph>,
 }
 
-impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
+impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Lease<'_, G, K, E> {
     fn get(&mut self) -> &mut G::Graph {
         self.graph
             .as_mut()
@@ -97,7 +98,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
         let graph = self.graph.take().expect("active lease must hold its graph");
         let mut guard = self.cache.acquire();
         guard.core.return_instance(self.slot, graph);
-        guard.core.key_states.note_recorded(key);
+        guard.core.key_states_mut().note_recorded(key);
         guard.stats.rerecords = guard.stats.rerecords.saturating_add(1);
     }
 
@@ -117,7 +118,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
             let mut guard = self.cache.acquire();
             guard.core.discard_instance(self.slot);
             let now = guard.uses().saturating_add(1);
-            let outcome = guard.core.key_states.mark_unrecordable(key, now);
+            let outcome = guard.core.key_states_mut().mark_unrecordable(key, now);
             guard.apply_mark(outcome);
         }
         // Drop strictly outside the CAS guard.
@@ -130,7 +131,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
             let mut guard = self.cache.acquire();
             guard.stats.failed_rerecords = guard.stats.failed_rerecords.saturating_add(1);
             let now = guard.uses().saturating_add(1);
-            let outcome = guard.core.key_states.record_failure(key, now);
+            let outcome = guard.core.key_states_mut().record_failure(key, now);
             guard.apply_failed(outcome);
             if entered {
                 guard.stats.directs = guard.stats.directs.saturating_add(1);
@@ -148,7 +149,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Lease<'_, G, K> {
     }
 }
 
-impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Lease<'_, G, K> {
+impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Drop for Lease<'_, G, K, E> {
     fn drop(&mut self) {
         if let Some(graph) = self.graph.take() {
             let mut guard = self.cache.acquire();
@@ -158,17 +159,17 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Lease<'_, G, K> {
 }
 
 /// In-flight recording reservation: cancels on drop unless consumed by `fill` or `cancel_with_failure`.
-struct Reservation<'a, G: Gpu, K: Copy + Eq + Hash + Send> {
-    cache: &'a SharedGraphCache<G, K>,
+struct Reservation<'a, G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> {
+    cache: &'a SharedGraphCache<G, K, E>,
     active: bool,
 }
 
-impl<G: Gpu, K: Copy + Eq + Hash + Send> Reservation<'_, G, K> {
+impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Reservation<'_, G, K, E> {
     fn fill(mut self, key: K, graph: G::Graph) {
         self.active = false;
         let mut guard = self.cache.acquire();
         guard.core.fill_reservation(key, graph);
-        guard.core.key_states.note_recorded(key);
+        guard.core.key_states_mut().note_recorded(key);
         guard.stats.records = guard.stats.records.saturating_add(1);
     }
 
@@ -178,7 +179,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Reservation<'_, G, K> {
         guard.core.cancel_reservation();
         guard.stats.failed_records = guard.stats.failed_records.saturating_add(1);
         let now = guard.uses().saturating_add(1);
-        let outcome = guard.core.key_states.record_failure(key, now);
+        let outcome = guard.core.key_states_mut().record_failure(key, now);
         guard.apply_failed(outcome);
         if entered {
             guard.stats.directs = guard.stats.directs.saturating_add(1);
@@ -186,7 +187,9 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Reservation<'_, G, K> {
     }
 }
 
-impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Reservation<'_, G, K> {
+impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Drop
+    for Reservation<'_, G, K, E>
+{
     fn drop(&mut self) {
         if self.active {
             let mut guard = self.cache.acquire();
@@ -205,9 +208,9 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Reservation<'_, G, K> {
 /// - **Hits**: take an idle instance of the key, update its arguments (unless
 ///   [`set_replay_as_recorded`](Self::set_replay_as_recorded) is enabled), replay it on the lane,
 ///   and return it to the cache once enqueued.
-/// - **Capacity**: counts instances across all keys. A full cache evicts the globally least
-///   recently used idle instance; if every slot is currently checked out or recording, the unit
-///   runs directly.
+/// - **Capacity**: counts instances across all keys. A full cache evicts an idle instance chosen
+///   by `E` ([`LruEviction`] by default); if every slot is currently checked out or recording, the
+///   unit runs directly.
 /// - **Capture failures**: a failed recording or re-record is not an error (the unit runs directly
 ///   and counts in [`GraphStats`]). After [`MAX_FAILED_RECORDINGS`] consecutive failures, or if a
 ///   body requests [`LaneStream::raw_stream`](crate::LaneStream::raw_stream), the key is marked
@@ -215,15 +218,15 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Drop for Reservation<'_, G, K> {
 /// - **Ordering and holds**: pass cross-lane waits to [`run_after`](Self::run_after) and retain the
 ///   caller's [`GraphHold`] until the device work retires. Run inside [`Lane::submit_marked`] so a
 ///   full marker ring refuses before any recording or replay.
-pub struct SharedGraphCache<G: Gpu, K> {
-    state: ClaimCell<SharedState<G, K>>,
+pub struct SharedGraphCache<G: Gpu, K, E = LruEviction<K>> {
+    state: ClaimCell<SharedState<G, K, E>>,
     capacity: usize,
     failed_age_out_uses: u64,
     enabled: AtomicBool,
     replay_as_recorded: AtomicBool,
 }
 
-impl<G: Gpu, K> fmt::Debug for SharedGraphCache<G, K> {
+impl<G: Gpu, K, E> fmt::Debug for SharedGraphCache<G, K, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SharedGraphCache")
             .field("capacity", &self.capacity)
@@ -239,24 +242,61 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> Default for SharedGraphCache<G, K> {
 }
 
 impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
+    /// Creates a cache with capacity [`DEFAULT_GRAPHS`], [`DEFAULT_FAILED_AGE_OUT_USES`], and
+    /// [`LruEviction`].
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_GRAPHS)
     }
 
-    /// A cache of at most `instances` graph instances (all keys together), with failed-recording and unrecordable entries
-    /// aging out after [`DEFAULT_FAILED_AGE_OUT_USES`] cache uses.
+    /// A cache of at most `instances` graph instances (all keys together) using [`LruEviction`],
+    /// with failed-recording and unrecordable entries aging out after
+    /// [`DEFAULT_FAILED_AGE_OUT_USES`] cache uses.
     pub fn with_capacity(instances: usize) -> Self {
         Self::with_capacity_and_age_out(instances, DEFAULT_FAILED_AGE_OUT_USES)
             .expect("default aging period is positive")
     }
 
-    /// A cache of at most `instances` graph instances (clamped to at least 1) whose failed-recording and unrecordable
-    /// entries age out after `failed_age_out_uses` completed uses of the cache.
+    /// A cache of at most `instances` graph instances (clamped to at least 1) using [`LruEviction`]
+    /// whose failed-recording and unrecordable entries age out after `failed_age_out_uses`
+    /// completed uses of the cache.
     ///
     /// Refuses `failed_age_out_uses == 0` with [`GpuError::Invalid`].
     pub fn with_capacity_and_age_out(
         instances: usize,
         failed_age_out_uses: u64,
+    ) -> Result<Self, GpuError> {
+        let capacity = instances.max(1);
+        Self::with_capacity_age_out_and_eviction(
+            capacity,
+            failed_age_out_uses,
+            LruEviction::with_capacity(capacity),
+        )
+    }
+}
+
+impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> SharedGraphCache<G, K, E> {
+    /// Creates a cache with capacity [`DEFAULT_GRAPHS`], [`DEFAULT_FAILED_AGE_OUT_USES`], and a
+    /// caller-supplied eviction `policy`.
+    pub fn with_eviction(policy: E) -> Self {
+        Self::with_capacity_and_eviction(DEFAULT_GRAPHS, policy)
+    }
+
+    /// Creates a cache of at most `instances` graph instances (clamped to at least 1) with
+    /// [`DEFAULT_FAILED_AGE_OUT_USES`] and a caller-supplied eviction `policy`.
+    pub fn with_capacity_and_eviction(instances: usize, policy: E) -> Self {
+        Self::with_capacity_age_out_and_eviction(instances, DEFAULT_FAILED_AGE_OUT_USES, policy)
+            .expect("default aging period is positive")
+    }
+
+    /// Creates a cache of at most `instances` graph instances (clamped to at least 1) whose
+    /// failed-recording and unrecordable entries age out after `failed_age_out_uses` completed
+    /// uses of the cache, using a caller-supplied eviction `policy`.
+    ///
+    /// Refuses `failed_age_out_uses == 0` with [`GpuError::Invalid`].
+    pub fn with_capacity_age_out_and_eviction(
+        instances: usize,
+        failed_age_out_uses: u64,
+        policy: E,
     ) -> Result<Self, GpuError> {
         if failed_age_out_uses == 0 {
             return Err(GpuError::Invalid(format!(
@@ -266,7 +306,11 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         let capacity = instances.max(1);
         Ok(Self {
             state: ClaimCell::new(SharedState {
-                core: CacheCore::with_key_tracking(capacity, failed_age_out_uses),
+                core: CacheCore::with_policy(
+                    capacity,
+                    policy,
+                    KeyStates::new(capacity, failed_age_out_uses),
+                ),
                 stats: GraphStats::default(),
             }),
             capacity,
@@ -277,7 +321,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     }
 
     #[inline]
-    fn acquire(&self) -> ClaimGuard<'_, SharedState<G, K>> {
+    fn acquire(&self) -> ClaimGuard<'_, SharedState<G, K, E>> {
         claim_blocking(&self.state)
     }
 
@@ -381,7 +425,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
                 LookupOutcome::Hit { slot, graph }
             } else {
                 let now = guard.uses();
-                let see = guard.core.key_states.see(key, now);
+                let see = guard.core.key_states_mut().see(key, now);
                 guard.note_aged_out(see.aged_out);
                 if see.unrecordable || (!see.seen && !record_now) {
                     LookupOutcome::Direct
@@ -416,7 +460,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
         key: K,
         body: &mut B,
         hold: &mut GraphHold,
-        mut lease: Lease<'_, G, K>,
+        mut lease: Lease<'_, G, K, E>,
     ) -> Result<Ran, GpuError> {
         if self.replay_as_recorded.load(Ordering::Relaxed) {
             let graph = lease.get();
@@ -483,7 +527,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
                 let unrecordable = {
                     let mut guard = self.acquire();
                     let now = guard.uses();
-                    let (unrec, aged) = guard.core.key_states.check_unrecordable(key, now);
+                    let (unrec, aged) = guard.core.key_states_mut().check_unrecordable(key, now);
                     guard.note_aged_out(aged);
                     unrec
                 };
@@ -581,7 +625,7 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send> SharedGraphCache<G, K> {
     fn mark_unrecordable(&self, key: K) {
         let mut guard = self.acquire();
         let now = guard.uses().saturating_add(1);
-        let outcome = guard.core.key_states.mark_unrecordable(key, now);
+        let outcome = guard.core.key_states_mut().mark_unrecordable(key, now);
         guard.apply_mark(outcome);
     }
 

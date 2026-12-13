@@ -1,6 +1,7 @@
 //! Bounded per-key sighting, capture-failure, and unrecordable tracking for `SharedGraphCache`.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::hash::Hash;
 
 use super::{DEFAULT_FAILED_AGE_OUT_USES, MAX_FAILED_RECORDINGS};
@@ -13,32 +14,43 @@ enum KeyState {
     Unrecordable { at: u64 },
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct SeeOutcome {
-    pub(super) seen: bool,
-    pub(super) unrecordable: bool,
-    pub(super) aged_out: u64,
+/// Result of [`KeyStates::see`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeeOutcome {
+    /// Whether the key had already been seen before this call.
+    pub seen: bool,
+    /// Whether the key is currently marked unrecordable.
+    pub unrecordable: bool,
+    /// Number of unrecordable entries that aged out during this call.
+    pub aged_out: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct FailedOutcome {
-    pub(super) count: u64,
-    pub(super) newly_unrecordable: bool,
-    pub(super) aged_out: u64,
+/// Result of [`KeyStates::record_failure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailedOutcome {
+    /// Consecutive failure count after this failure (capped at [`MAX_FAILED_RECORDINGS`]).
+    pub count: u64,
+    /// Whether this failure transitioned the key into the unrecordable state.
+    pub newly_unrecordable: bool,
+    /// Number of unrecordable entries that aged out during this call.
+    pub aged_out: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct MarkOutcome {
-    pub(super) newly_unrecordable: bool,
-    pub(super) aged_out: u64,
+/// Result of [`KeyStates::mark_unrecordable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkOutcome {
+    /// Whether this call newly marked the key unrecordable.
+    pub newly_unrecordable: bool,
+    /// Number of unrecordable entries that aged out during this call.
+    pub aged_out: u64,
 }
 
 /// Bounded plain tracking of first sightings, consecutive capture failures, and unrecordable marks.
 ///
-/// Plain `Seen` entries are evicted in FIFO order within `seen_limit` and never evict `Failed` or
-/// `Unrecordable` entries. Failed/unrecordable entries are bounded by `failed_limit` and age out
+/// Plain single-owner structure (`&mut self`, not thread safe). Plain sightings are evicted in FIFO
+/// order and never displace failed or unrecordable entries. Failed and unrecordable entries age out
 /// after `age_out_uses` cache uses.
-pub(super) struct KeyStates<K> {
+pub struct KeyStates<K> {
     states: HashMap<K, KeyState>,
     seen_order: VecDeque<(K, u64)>,
     next_seen_seq: u64,
@@ -49,8 +61,26 @@ pub(super) struct KeyStates<K> {
     age_out_uses: u64,
 }
 
-impl<K: Copy + Eq + Hash> KeyStates<K> {
-    pub(super) fn empty() -> Self {
+impl<K> fmt::Debug for KeyStates<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyStates")
+            .field("seen", &self.seen_count)
+            .field("failed", &self.failed_count)
+            .field("age_out_uses", &self.age_out_uses)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K> Default for KeyStates<K> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<K> KeyStates<K> {
+    /// Creates an empty tracker with zero sighting/failure budgets (for single-owner caches that do
+    /// not track sightings or capture failures).
+    pub fn empty() -> Self {
         Self {
             states: HashMap::new(),
             seen_order: VecDeque::new(),
@@ -63,8 +93,17 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         }
     }
 
-    pub(super) fn new(capacity: usize, age_out_uses: u64) -> Self {
-        debug_assert!(age_out_uses >= 1, "age_out_uses must be positive");
+    /// Cache uses after which failed-recording and unrecordable entries age out.
+    pub fn age_out_uses(&self) -> u64 {
+        self.age_out_uses
+    }
+}
+
+impl<K: Copy + Eq + Hash> KeyStates<K> {
+    /// Creates a bounded tracker sized for `capacity` cached instances, aging out failed and
+    /// unrecordable marks after `age_out_uses` cache uses (clamped to at least 1).
+    pub fn new(capacity: usize, age_out_uses: u64) -> Self {
+        let age_out_uses = age_out_uses.max(1);
         let limit = capacity.saturating_mul(4).max(8);
         Self {
             states: HashMap::with_capacity(limit),
@@ -133,7 +172,9 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         aged_out
     }
 
-    pub(super) fn see(&mut self, key: K, now: u64) -> SeeOutcome {
+    /// Records a miss on `key` at logical use count `now`, reporting whether it was seen before,
+    /// whether it is currently unrecordable, and how many unrecordable entries aged out.
+    pub fn see(&mut self, key: K, now: u64) -> SeeOutcome {
         match self.states.get(&key).copied() {
             None => {
                 self.insert_seen(key);
@@ -181,7 +222,9 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         }
     }
 
-    pub(super) fn check_unrecordable(&mut self, key: K, now: u64) -> (bool, u64) {
+    /// Checks whether `key` is currently unrecordable at use count `now`, expiring stale entries
+    /// and returning `(is_unrecordable, aged_out)`.
+    pub fn check_unrecordable(&mut self, key: K, now: u64) -> (bool, u64) {
         match self.states.get(&key).copied() {
             Some(KeyState::Unrecordable { at }) => {
                 if self.is_expired(at, now) {
@@ -203,7 +246,9 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         }
     }
 
-    pub(super) fn record_failure(&mut self, key: K, now: u64) -> FailedOutcome {
+    /// Records a capture failure for `key` at use count `now`, marking it unrecordable once
+    /// consecutive failures reach [`MAX_FAILED_RECORDINGS`].
+    pub fn record_failure(&mut self, key: K, now: u64) -> FailedOutcome {
         match self.states.get(&key).copied() {
             Some(KeyState::Unrecordable { at }) => {
                 if !self.is_expired(at, now) {
@@ -282,7 +327,9 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         }
     }
 
-    pub(super) fn mark_unrecordable(&mut self, key: K, now: u64) -> MarkOutcome {
+    /// Immediately marks `key` unrecordable at use count `now` (for example, when its body asks
+    /// for a raw library stream).
+    pub fn mark_unrecordable(&mut self, key: K, now: u64) -> MarkOutcome {
         match self.states.get(&key).copied() {
             Some(KeyState::Unrecordable { at }) => {
                 if !self.is_expired(at, now) {
@@ -339,7 +386,8 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
         }
     }
 
-    pub(super) fn note_recorded(&mut self, key: K) {
+    /// Clears any consecutive capture failures for `key` after a successful recording or re-record.
+    pub fn note_recorded(&mut self, key: K) {
         if matches!(self.states.get(&key), Some(KeyState::Failed { .. })) {
             self.states.remove(&key);
             self.failed_count -= 1;

@@ -322,7 +322,7 @@ fn many_entries_lookup_lru_eviction_and_retain_preserve_order_without_leaks() {
     );
     assert_eq!(cache.core.by_key.len(), cache.len());
     assert_eq!(cache.core.idle.len(), cache.len());
-    assert_eq!(cache.core.policy.order.len(), cache.len());
+    assert_eq!(cache.eviction().len(), cache.len());
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn retain_panic_leaves_cache_consistent() {
     assert!(panicked.is_err());
     assert_eq!(cache.core.by_key.len(), cache.len());
     assert_eq!(cache.core.idle.len(), cache.len());
-    assert_eq!(cache.core.policy.order.len(), cache.len());
+    assert_eq!(cache.eviction().len(), cache.len());
     // Keys 0, 2 were kept; key 1 was removed to stale; keys 3, 4, 5 were untouched before the panic.
     assert!(!cache.contains(&1));
     for k in [0, 2, 3, 4, 5] {

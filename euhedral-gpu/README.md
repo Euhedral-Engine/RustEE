@@ -19,7 +19,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 | [`lanes`](src/lanes.rs) | `open_shared_lanes`: a device's lanes as a typed pool that any worker submits to (`SharedLanes`), for an ordered `WorkPool` over its lanes. |
 | [`cuda::texture`](src/cuda/texture.rs) | `TexObject`, `View`: texture objects over pitched device memory (filter, address and coordinate modes). |
 | [`tensor_map`](src/tensor_map.rs), [`cuda::tensor_map`](src/cuda/tensor_map.rs) | `TensorMap`, `TiledMap`: the tensor map a kernel takes by value for the Tensor Memory Accelerator (compute capability 9.0 and newer); `TensorMap::tiled` encodes one, `TensorMap::fake` (feature `fake`) stands in without a driver. |
-| [`graph_cache`](src/graph_cache/mod.rs) | `GraphCache`: an owned lane's graphs by key, `SharedGraphCache`: the same through a shared lane for any number of workers, `GraphBody`, `Ran`. |
+| [`graph_cache`](src/graph_cache/mod.rs) | `GraphCache`: an owned lane's graphs by key (`&mut self`, not thread safe); `SharedGraphCache`: the same through a shared lane for any number of workers (`Send + Sync`); `EvictionPolicy`, `LruEviction` (default), `LfuEviction`, `CacheCore`, `KeyStates`, `GraphBody`, `Ran`. |
 | [`hold`](src/hold.rs) | `GraphHold`: what the work of a run on a shared lane reads, held by the caller until the work ended. |
 | [`args`](src/args.rs) | `KernelArg`, `Args` (the typed argument builder, rewritable in place), `Launch` (geometry and the programmatic-launch flag), `Dim3`. |
 | [`error`](src/error.rs) | `GpuError`, the one error type. |
@@ -143,6 +143,31 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     drops. A replay in flight survives the graph dropping; arm one retirement per replay. `replay` takes
     `&mut` the graph: the owner of the graph decides which
     stream replays it, and a graph that several lanes need is one graph per lane. The recording's own run is a real run too, so a failed recording, or a graph dropped right after `record`, leaves the run its buffers.
+  - **Graph caches and eviction.** `GraphCache<G, K, E = LruEviction<K>>` (single-owner, `&mut self`, not thread safe) and
+    `SharedGraphCache<G, K, E = LruEviction<K>>` (thread safe, `Send + Sync`) cache recorded graphs by key. Both default to
+    `LruEviction` (least recently used). Pass `LfuEviction` (least frequently used, breaking ties by least recently used)
+    or any custom `EvictionPolicy<K>` implementation to `with_eviction`, `with_capacity_and_eviction`, or
+    `SharedGraphCache::with_capacity_age_out_and_eviction`. `EvictionPolicy`, `LruEviction`, `LfuEviction`, `CacheCore`, and
+    `KeyStates` are public and plain single-owner types (`&mut self`); `SharedGraphCache` provides synchronization around
+    them (requiring `E: Send`).
+
+```rust
+use euhedral_gpu::fake::FakeGpu;
+use euhedral_gpu::{GraphCache, LfuEviction, SharedGraphCache};
+
+let owned = GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(
+    32,
+    LfuEviction::with_capacity(32),
+);
+let shared = SharedGraphCache::<FakeGpu, u64, _>::with_capacity_age_out_and_eviction(
+    32,
+    256,
+    LfuEviction::with_capacity(32),
+)
+.unwrap();
+assert_eq!(owned.capacity(), 32);
+assert_eq!(shared.capacity(), 32);
+```
 - **Failures are values.** A device fault (an illegal address, a launch failure) surfaces through `confirm_retired`
   as `Poisoned(cause)` and poisons the device: later calls return `Err(Poisoned(cause))` at once, and every marker
   reads as reached. A fault is sticky for the process, so recovery is a new process. Nothing panics on the lattice.

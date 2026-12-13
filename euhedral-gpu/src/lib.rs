@@ -10,7 +10,7 @@
 //! | [`Lane`], [`open_shared_lanes`], [`SharedLanes`] | `api`, `lanes` | a lane that any worker submits to through `&self`, and a device's lanes as a typed pool of them |
 //! | [`Module`], [`Kernel`], [`Args`] | `api`, `args` | code loaded at run time and its typed arguments |
 //! | [`Sequence`], [`Graph`] | `api` | a recurring sequence of submissions, recorded once and replayed |
-//! | [`GraphCache`], [`SharedGraphCache`], [`GraphHold`] | `graph_cache`, `hold` | graphs by key: a hit updates and replays, a miss records; on shared lanes, instances per key for any number of workers, and the values the work reads held by the caller |
+//! | [`GraphCache`], [`SharedGraphCache`], [`EvictionPolicy`], [`GraphHold`] | `graph_cache`, `hold` | graphs by key with pluggable eviction ([`LruEviction`], [`LfuEviction`]): a hit updates and replays, a miss records; on shared lanes, instances per key for any number of workers, and the values the work reads held by the caller |
 //! | [`retire_into`] | `retire` | retirement: the driver's callback fills a slot, and the continuation is a frame that waits in a work pool until its retirement arrives |
 //! | [`ModuleCache`] | `module_cache` | compiled modules keyed by a content hash |
 //! | `fake::FakeGpu` (feature `fake`) | `fake` | a stepped device for tests, with no wall clock |
@@ -34,7 +34,7 @@ pub mod cuda;
 mod error;
 #[cfg(feature = "fake")]
 pub mod fake;
-mod graph_cache;
+pub mod graph_cache;
 mod handles;
 mod hold;
 #[cfg(any(feature = "fake", feature = "cuda"))]
@@ -61,8 +61,9 @@ pub use args::{ArgMismatch, Args, Dim3, KernelArg, Launch, MAX_ALIGN, MAX_ARGS};
 pub use error::GpuError;
 pub use euhedral_core::frames::OnceFrame;
 pub use graph_cache::{
-    DEFAULT_FAILED_AGE_OUT_USES, DEFAULT_GRAPHS, GraphBody, GraphCache, GraphStats,
-    MAX_FAILED_RECORDINGS, Ran, SharedGraphCache,
+    CacheCore, DEFAULT_FAILED_AGE_OUT_USES, DEFAULT_GRAPHS, EvictionPolicy, FailedOutcome,
+    GraphBody, GraphCache, GraphStats, KeyStates, LfuEviction, LruEviction, MAX_FAILED_RECORDINGS,
+    MarkOutcome, Ran, SeeOutcome, SharedGraphCache,
 };
 pub use hold::GraphHold;
 pub use lanes::{SharedLanes, open_shared_lanes};

@@ -1,6 +1,7 @@
 //! Plain single-owner cache storage behind both `GraphCache` and `SharedGraphCache`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::Hash;
 
 use euhedral_data_structures::collections::{ListHead, ListLink, Slab};
@@ -26,23 +27,76 @@ pub(super) struct KeyBucket {
     in_use: usize,
 }
 
-/// Unified plain graph-cache core behind both `GraphCache` and `SharedGraphCache`.
+/// Plain single-owner graph-cache core behind [`GraphCache`](super::GraphCache) and
+/// [`SharedGraphCache`](super::SharedGraphCache).
 ///
-/// Every method that removes or evicts graphs returns them to the caller instead of dropping them
-/// inside the core so `GraphCache` can defer drops on its stale list and `SharedGraphCache`
-/// can drop graphs strictly outside its CAS guard.
-pub(super) struct CacheCore<G: Gpu, K, E = LruEviction<K>> {
+/// Not thread safe (`&mut self`): concurrent wrappers provide exclusion around it. Every method
+/// that removes or evicts graphs returns them to the caller instead of dropping them inside the
+/// core so callers can defer drops or drop outside synchronization guards.
+pub struct CacheCore<G: Gpu, K, E = LruEviction<K>> {
     pub(super) entries: Slab<Entry<G, K>>,
     pub(super) idle: ListHead,
     pub(super) by_key: HashMap<K, KeyBucket>,
     recording: usize,
     capacity: usize,
-    pub(super) policy: E,
-    pub(super) key_states: KeyStates<K>,
+    policy: E,
+    key_states: KeyStates<K>,
+}
+
+impl<G: Gpu, K, E> fmt::Debug for CacheCore<G, K, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CacheCore")
+            .field("entries", &self.entries.len())
+            .field("idle", &self.idle.len())
+            .field("recording", &self.recording)
+            .field("capacity", &self.capacity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G: Gpu, K, E> CacheCore<G, K, E> {
+    /// Number of graphs held (idle or checked out) plus in-flight recording reservations.
+    pub fn len(&self) -> usize {
+        self.entries.len() + self.recording
+    }
+
+    /// Returns `true` when no graphs or recording reservations are active.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Maximum number of instances (clamped to at least 1 at construction).
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns a shared reference to the active eviction policy.
+    pub fn policy(&self) -> &E {
+        &self.policy
+    }
+
+    /// Returns a mutable reference to the active eviction policy.
+    ///
+    /// Callers must preserve the slot-tracking invariants established by `CacheCore`.
+    pub fn policy_mut(&mut self) -> &mut E {
+        &mut self.policy
+    }
+
+    /// Returns a shared reference to the key-state tracker.
+    pub fn key_states(&self) -> &KeyStates<K> {
+        &self.key_states
+    }
+
+    /// Returns a mutable reference to the key-state tracker.
+    pub fn key_states_mut(&mut self) -> &mut KeyStates<K> {
+        &mut self.key_states
+    }
 }
 
 impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
-    pub(super) fn new(capacity: usize) -> Self {
+    /// Creates a core with [`LruEviction`] and no key-state tracking (`capacity` clamped to at
+    /// least 1).
+    pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(1);
         Self::with_policy(
             capacity,
@@ -51,7 +105,9 @@ impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
         )
     }
 
-    pub(super) fn with_key_tracking(capacity: usize, failed_age_out_uses: u64) -> Self {
+    /// Creates a core with [`LruEviction`] and bounded key-state tracking (`capacity` and
+    /// `failed_age_out_uses` each clamped to at least 1).
+    pub fn with_key_tracking(capacity: usize, failed_age_out_uses: u64) -> Self {
         let capacity = capacity.max(1);
         Self::with_policy(
             capacity,
@@ -62,7 +118,9 @@ impl<G: Gpu, K: Copy + Eq + Hash> CacheCore<G, K, LruEviction<K>> {
 }
 
 impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
-    pub(super) fn with_policy(capacity: usize, policy: E, key_states: KeyStates<K>) -> Self {
+    /// Creates a core with a caller-supplied eviction policy and key-state tracker (`capacity`
+    /// clamped to at least 1).
+    pub fn with_policy(capacity: usize, policy: E, key_states: KeyStates<K>) -> Self {
         let capacity = capacity.max(1);
         Self {
             entries: Slab::with_capacity(capacity),
@@ -75,31 +133,27 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.entries.len() + self.recording
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub(super) fn contains(&self, key: &K) -> bool {
+    /// Returns `true` if `key` has at least one instance (idle or checked out).
+    pub fn contains(&self, key: &K) -> bool {
         self.by_key.contains_key(key)
     }
 
-    pub(super) fn peek_free_slot(&self, key: &K) -> Option<usize> {
+    /// Returns the slot index of an idle instance for `key`, if any.
+    pub fn peek_free_slot(&self, key: &K) -> Option<usize> {
         self.by_key.get(key)?.free.front()
     }
 
-    pub(super) fn graph_mut(&mut self, slot: usize) -> &mut G::Graph {
-        self.entries[slot]
-            .graph
-            .as_mut()
-            .expect("idle slot must hold a graph")
+    /// Returns a mutable reference to the idle graph stored in `slot`, or `None` if `slot` is
+    /// vacant or checked out.
+    pub fn graph_mut(&mut self, slot: usize) -> Option<&mut G::Graph> {
+        self.entries.get_mut(slot)?.graph.as_mut()
     }
 
-    pub(super) fn note_hit(&mut self, slot: usize, key: &K) {
-        self.policy.on_hit(slot, key);
+    /// Notifies the eviction policy that `slot` was accessed.
+    pub fn note_hit(&mut self, slot: usize, key: &K) {
+        if self.entries.contains(slot) {
+            self.policy.on_hit(slot, key);
+        }
     }
 
     fn unlink_idle_slot(&mut self, slot: usize) -> G::Graph {
@@ -155,8 +209,10 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         self.policy.on_insert(slot, &key);
     }
 
-    /// Inserts a newly recorded graph for single-owner use, returning any evicted graph.
-    pub(super) fn insert(&mut self, key: K, graph: G::Graph) -> Option<G::Graph> {
+    /// Inserts a newly recorded graph for single-owner use (no checked-out slots), returning any
+    /// evicted graph. Callers that pin slots via [`checkout`](Self::checkout) should use
+    /// [`reserve`](Self::reserve) and [`fill_reservation`](Self::fill_reservation).
+    pub fn insert(&mut self, key: K, graph: G::Graph) -> Option<G::Graph> {
         let evicted = if self.len() >= self.capacity {
             self.evict_one()
         } else {
@@ -168,7 +224,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Checks out one idle instance of `key`, pinning its slot against eviction.
-    pub(super) fn checkout(&mut self, key: &K) -> Option<(usize, G::Graph)> {
+    pub fn checkout(&mut self, key: &K) -> Option<(usize, G::Graph)> {
         let slot = {
             let bucket = self.by_key.get_mut(key)?;
             let slot = bucket
@@ -191,7 +247,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Returns a checked-out instance to its stable slot and unpins it.
-    pub(super) fn return_instance(&mut self, slot: usize, graph: G::Graph) {
+    pub fn return_instance(&mut self, slot: usize, graph: G::Graph) {
         let key = {
             let entry = &mut self.entries[slot];
             debug_assert!(entry.graph.is_none(), "checked-out slot must be empty");
@@ -214,7 +270,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Permanently removes a checked-out slot (the caller owns and drops its graph).
-    pub(super) fn discard_instance(&mut self, slot: usize) {
+    pub fn discard_instance(&mut self, slot: usize) {
         let entry = self
             .entries
             .remove(slot)
@@ -234,7 +290,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     ///
     /// Returns `None` if every slot is currently checked out or recording. Returns `Some(evicted)`
     /// on success; the caller must drop `evicted` outside any guard.
-    pub(super) fn reserve(&mut self) -> Option<Option<G::Graph>> {
+    pub fn reserve(&mut self) -> Option<Option<G::Graph>> {
         if self.len() < self.capacity {
             self.recording += 1;
             return Some(None);
@@ -245,7 +301,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Fills a previously reserved slot with a newly recorded graph.
-    pub(super) fn fill_reservation(&mut self, key: K, graph: G::Graph) {
+    pub fn fill_reservation(&mut self, key: K, graph: G::Graph) {
         debug_assert!(self.recording > 0);
         self.recording -= 1;
         debug_assert!(self.len() < self.capacity);
@@ -253,7 +309,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Releases a previously reserved slot without inserting a graph.
-    pub(super) fn cancel_reservation(&mut self) {
+    pub fn cancel_reservation(&mut self) {
         debug_assert!(self.recording > 0);
         self.recording -= 1;
     }
@@ -262,7 +318,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     ///
     /// Runs in a single `O(n)` pass without scratch allocations; a panic inside `keep` leaves the
     /// cache completely consistent.
-    pub(super) fn retain(&mut self, keep: impl Fn(&K) -> bool, out: &mut Vec<G::Graph>) -> usize {
+    pub fn retain(&mut self, keep: impl Fn(&K) -> bool, out: &mut Vec<G::Graph>) -> usize {
         let mut cursor = self.idle.front();
         let mut removed = 0;
         while let Some(slot) = cursor {
@@ -281,7 +337,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Collects distinct keys that currently have at least one idle instance.
-    pub(super) fn idle_keys(&self) -> Vec<K> {
+    pub fn idle_keys(&self) -> Vec<K> {
         self.by_key
             .iter()
             .filter_map(|(&key, bucket)| (!bucket.free.is_empty()).then_some(key))
@@ -289,7 +345,7 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Removes every currently idle instance of `key`, pushing removed graphs onto `out`.
-    pub(super) fn drain_idle_key(&mut self, key: &K, out: &mut Vec<G::Graph>) {
+    pub fn drain_idle_key(&mut self, key: &K, out: &mut Vec<G::Graph>) {
         while let Some(slot) = self.by_key.get(key).and_then(|bucket| bucket.free.front()) {
             let graph = self.remove_idle_slot(slot);
             out.push(graph);
