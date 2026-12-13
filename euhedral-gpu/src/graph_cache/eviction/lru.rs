@@ -12,6 +12,9 @@ use super::EvictionPolicy;
 /// Plain single-owner policy (`&mut self`, not thread safe); the owning cache provides exclusion.
 pub struct LruEviction<K> {
     links: Vec<ListLink>,
+    /// Tracks whether a slot is currently live (evictable or pinned) so `on_unpin` ignores
+    /// unknown or removed slots.
+    present: Vec<bool>,
     order: ListHead,
     _key: PhantomData<fn(&K)>,
 }
@@ -40,8 +43,11 @@ impl<K> LruEviction<K> {
     pub fn with_capacity(capacity: usize) -> Self {
         let mut links = Vec::with_capacity(capacity);
         links.resize_with(capacity, ListLink::new);
+        let mut present = Vec::with_capacity(capacity);
+        present.resize(capacity, false);
         Self {
             links,
+            present,
             order: ListHead::new(),
             _key: PhantomData,
         }
@@ -59,7 +65,9 @@ impl<K> LruEviction<K> {
 
     fn ensure_slot(&mut self, slot: usize) {
         if slot >= self.links.len() {
-            self.links.resize_with(slot + 1, ListLink::new);
+            let new_len = slot + 1;
+            self.links.resize_with(new_len, ListLink::new);
+            self.present.resize(new_len, false);
         }
     }
 }
@@ -67,14 +75,19 @@ impl<K> LruEviction<K> {
 impl<K> EvictionPolicy<K> for LruEviction<K> {
     fn on_insert(&mut self, slot: usize, _key: &K) {
         self.ensure_slot(slot);
-        let pushed = self.order.push_back(&mut self.links, slot, |l| l);
-        debug_assert!(pushed, "newly inserted slot must link into LRU list");
+        let linked = if self.links[slot].is_linked() {
+            self.order.move_to_back(&mut self.links, slot, |l| l)
+        } else {
+            self.order.push_back(&mut self.links, slot, |l| l)
+        };
+        if linked {
+            self.present[slot] = true;
+        }
     }
 
     fn on_hit(&mut self, slot: usize, _key: &K) {
         if self.links.get(slot).is_some_and(ListLink::is_linked) {
-            let moved = self.order.move_to_back(&mut self.links, slot, |l| l);
-            debug_assert!(moved, "linked slot must move to back of LRU list");
+            let _ = self.order.move_to_back(&mut self.links, slot, |l| l);
         }
     }
 
@@ -83,16 +96,21 @@ impl<K> EvictionPolicy<K> for LruEviction<K> {
     }
 
     fn on_unpin(&mut self, slot: usize) {
-        self.ensure_slot(slot);
-        let pushed = self.order.push_back(&mut self.links, slot, |l| l);
-        debug_assert!(pushed, "unpinned slot must link into LRU list");
+        if self.present.get(slot).copied().unwrap_or(false) && !self.links[slot].is_linked() {
+            let _ = self.order.push_back(&mut self.links, slot, |l| l);
+        }
     }
 
     fn on_remove(&mut self, slot: usize) {
         let _ = self.order.unlink(&mut self.links, slot, |l| l);
+        if let Some(p) = self.present.get_mut(slot) {
+            *p = false;
+        }
     }
 
     fn evict_victim(&mut self) -> Option<usize> {
-        self.order.pop_front(&mut self.links, |l| l)
+        let slot = self.order.pop_front(&mut self.links, |l| l)?;
+        self.present[slot] = false;
+        Some(slot)
     }
 }

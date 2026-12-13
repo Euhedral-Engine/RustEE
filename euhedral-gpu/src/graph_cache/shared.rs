@@ -89,24 +89,43 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Lease<'_, 
 
     fn finish_replay(mut self) {
         let graph = self.graph.take().expect("active lease must hold its graph");
-        let mut guard = self.cache.acquire();
-        guard.core.return_instance(self.slot, graph);
-        guard.stats.replays = guard.stats.replays.saturating_add(1);
+        let unreturned = {
+            let mut guard = self.cache.acquire();
+            let res = guard.core.return_instance(self.slot, graph);
+            guard.stats.replays = guard.stats.replays.saturating_add(1);
+            res.err()
+        };
+        debug_assert!(
+            unreturned.is_none(),
+            "active lease slot must be checked out"
+        );
+        // Drop strictly outside the CAS guard.
+        drop(unreturned);
     }
 
     fn finish_rerecord(mut self, key: K) {
         let graph = self.graph.take().expect("active lease must hold its graph");
-        let mut guard = self.cache.acquire();
-        guard.core.return_instance(self.slot, graph);
-        guard.core.key_states_mut().note_recorded(key);
-        guard.stats.rerecords = guard.stats.rerecords.saturating_add(1);
+        let unreturned = {
+            let mut guard = self.cache.acquire();
+            let res = guard.core.return_instance(self.slot, graph);
+            guard.core.key_states_mut().note_recorded(key);
+            guard.stats.rerecords = guard.stats.rerecords.saturating_add(1);
+            res.err()
+        };
+        debug_assert!(
+            unreturned.is_none(),
+            "active lease slot must be checked out"
+        );
+        // Drop strictly outside the CAS guard.
+        drop(unreturned);
     }
 
     fn discard(mut self) {
         let graph = self.graph.take();
         {
             let mut guard = self.cache.acquire();
-            guard.core.discard_instance(self.slot);
+            let removed = guard.core.discard_instance(self.slot);
+            debug_assert!(removed, "active lease slot must be checked out");
         }
         // Drop strictly outside the CAS guard.
         drop(graph);
@@ -116,7 +135,8 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Lease<'_, 
         let graph = self.graph.take();
         {
             let mut guard = self.cache.acquire();
-            guard.core.discard_instance(self.slot);
+            let removed = guard.core.discard_instance(self.slot);
+            debug_assert!(removed, "active lease slot must be checked out");
             let now = guard.uses().saturating_add(1);
             let outcome = guard.core.key_states_mut().mark_unrecordable(key, now);
             guard.apply_mark(outcome);
@@ -137,11 +157,13 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Lease<'_, 
                 guard.stats.directs = guard.stats.directs.saturating_add(1);
             }
             if outcome.count >= MAX_FAILED_RECORDINGS {
-                guard.core.discard_instance(self.slot);
+                let removed = guard.core.discard_instance(self.slot);
+                debug_assert!(removed, "active lease slot must be checked out");
                 Some(graph)
             } else {
-                guard.core.return_instance(self.slot, graph);
-                None
+                let res = guard.core.return_instance(self.slot, graph);
+                debug_assert!(res.is_ok(), "active lease slot must be checked out");
+                res.err()
             }
         };
         // Drop strictly outside the CAS guard.
@@ -152,8 +174,16 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Lease<'_, 
 impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Drop for Lease<'_, G, K, E> {
     fn drop(&mut self) {
         if let Some(graph) = self.graph.take() {
-            let mut guard = self.cache.acquire();
-            guard.core.return_instance(self.slot, graph);
+            let unreturned = {
+                let mut guard = self.cache.acquire();
+                guard.core.return_instance(self.slot, graph).err()
+            };
+            debug_assert!(
+                unreturned.is_none(),
+                "active lease slot must be checked out"
+            );
+            // Drop strictly outside the CAS guard.
+            drop(unreturned);
         }
     }
 }
@@ -167,16 +197,23 @@ struct Reservation<'a, G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> 
 impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Reservation<'_, G, K, E> {
     fn fill(mut self, key: K, graph: G::Graph) {
         self.active = false;
-        let mut guard = self.cache.acquire();
-        guard.core.fill_reservation(key, graph);
-        guard.core.key_states_mut().note_recorded(key);
-        guard.stats.records = guard.stats.records.saturating_add(1);
+        let unfilled = {
+            let mut guard = self.cache.acquire();
+            let res = guard.core.fill_reservation(key, graph);
+            guard.core.key_states_mut().note_recorded(key);
+            guard.stats.records = guard.stats.records.saturating_add(1);
+            res.err()
+        };
+        debug_assert!(unfilled.is_none(), "active reservation must fill cleanly");
+        // Drop strictly outside the CAS guard.
+        drop(unfilled);
     }
 
     fn cancel_with_failure(mut self, key: K, entered: bool) {
         self.active = false;
         let mut guard = self.cache.acquire();
-        guard.core.cancel_reservation();
+        let cancelled = guard.core.cancel_reservation();
+        debug_assert!(cancelled, "active reservation must cancel cleanly");
         guard.stats.failed_records = guard.stats.failed_records.saturating_add(1);
         let now = guard.uses().saturating_add(1);
         let outcome = guard.core.key_states_mut().record_failure(key, now);
@@ -193,7 +230,8 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> Drop
     fn drop(&mut self) {
         if self.active {
             let mut guard = self.cache.acquire();
-            guard.core.cancel_reservation();
+            let cancelled = guard.core.cancel_reservation();
+            debug_assert!(cancelled, "active reservation must cancel cleanly");
         }
     }
 }

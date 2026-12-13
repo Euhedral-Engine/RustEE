@@ -25,7 +25,7 @@ pub struct GraphCache<G: Gpu, K, E = LruEviction<K>> {
 impl<G: Gpu, K, E> fmt::Debug for GraphCache<G, K, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GraphCache")
-            .field("graphs", &self.core.entries.len())
+            .field("graphs", &self.core.len())
             .field("capacity", &self.core.capacity())
             .field("stale", &self.stale.len())
             .field("stats", &self.stats)
@@ -131,7 +131,8 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> GraphCache<G, K, E> {
             return match gpu.update(graph, |seq| seq.submit(0, |enq| body.enqueue(enq))) {
                 Ok(()) => {
                     graph.replay(stream)?;
-                    self.core.note_hit(slot, &key);
+                    let noted = self.core.note_hit(slot);
+                    debug_assert!(noted, "idle slot must still be live");
                     self.stats.replays = self.stats.replays.saturating_add(1);
                     Ok(Ran::Replayed)
                 }
@@ -139,7 +140,8 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> GraphCache<G, K, E> {
                     gpu.rerecord(graph, &mut [&mut *stream], |seq| {
                         seq.submit(0, |enq| body.enqueue(enq))
                     })?;
-                    self.core.note_hit(slot, &key);
+                    let noted = self.core.note_hit(slot);
+                    debug_assert!(noted, "idle slot must still be live");
                     self.stats.rerecords = self.stats.rerecords.saturating_add(1);
                     Ok(Ran::Rerecorded)
                 }
@@ -149,8 +151,10 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> GraphCache<G, K, E> {
         let graph = gpu.record(&mut [&mut *stream], |seq| {
             seq.submit(0, |enq| body.enqueue(enq))
         })?;
-        if let Some(evicted) = self.core.insert(key, graph) {
-            self.stale.push(evicted);
+        match self.core.insert(key, graph) {
+            Ok(Some(evicted)) => self.stale.push(evicted),
+            Ok(None) => {}
+            Err(uninserted) => self.stale.push(uninserted),
         }
         self.stats.records = self.stats.records.saturating_add(1);
         Ok(Ran::Recorded)

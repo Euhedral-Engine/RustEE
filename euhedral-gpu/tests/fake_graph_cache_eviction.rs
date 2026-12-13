@@ -354,20 +354,23 @@ fn public_modular_building_blocks_compose_and_format_debug() {
     assert!(mark.newly_unrecordable);
 
     // Insert keys 1 and 2; checkout/return key 1 twice so its frequency reaches 3 across pins.
-    assert!(core.insert(1, record()).is_none());
-    assert!(core.insert(2, record()).is_none());
+    assert!(core.insert(1, record()).unwrap().is_none());
+    assert!(core.insert(2, record()).unwrap().is_none());
     for _ in 0..2 {
         let (slot, g) = core.checkout(&1).unwrap();
-        core.return_instance(slot, g);
+        assert!(core.return_instance(slot, g).is_ok());
     }
     // Checkout key 2 and return once (freq = 2 < 3), then reserve for key 3: key 2 must evict.
     let (slot2, g2) = core.checkout(&2).unwrap();
-    core.return_instance(slot2, g2);
+    assert!(core.return_instance(slot2, g2).is_ok());
     let evicted = core.reserve().expect("evictable slot exists");
     assert!(evicted.is_some());
     assert!(core.contains(&1) && !core.contains(&2));
-    core.fill_reservation(3, record());
+    assert!(core.fill_reservation(3, record()).is_ok());
     assert!(core.contains(&1) && core.contains(&3));
+    assert!(!core.cancel_reservation());
+    assert!(core.note_hit(core.peek_free_slot(&1).unwrap()));
+    assert!(!core.note_hit(999));
 
     // Confirm Debug formatting works cleanly on all exposed types.
     let _ = format!(

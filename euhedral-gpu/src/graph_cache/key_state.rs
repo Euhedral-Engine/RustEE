@@ -330,6 +330,12 @@ impl<K: Copy + Eq + Hash> KeyStates<K> {
     /// Immediately marks `key` unrecordable at use count `now` (for example, when its body asks
     /// for a raw library stream).
     pub fn mark_unrecordable(&mut self, key: K, now: u64) -> MarkOutcome {
+        if self.failed_limit == 0 {
+            return MarkOutcome {
+                newly_unrecordable: false,
+                aged_out: 0,
+            };
+        }
         match self.states.get(&key).copied() {
             Some(KeyState::Unrecordable { at }) => {
                 if !self.is_expired(at, now) {

@@ -278,12 +278,12 @@ fn custom_eviction_policy_controls_victim_selection_and_respects_pins() {
         MaxKeyPolicy::default(),
         KeyStates::empty(),
     );
-    assert!(core.insert(10, record()).is_none());
-    assert!(core.insert(30, record()).is_none());
-    assert!(core.insert(20, record()).is_none());
+    assert!(core.insert(10, record()).unwrap().is_none());
+    assert!(core.insert(30, record()).unwrap().is_none());
+    assert!(core.insert(20, record()).unwrap().is_none());
 
     // Inserting key 5 evicts key 30 (largest key), not oldest key 10.
-    assert!(core.insert(5, record()).is_some());
+    assert!(core.insert(5, record()).unwrap().is_some());
     assert!(!core.contains(&30));
     assert!(core.contains(&10) && core.contains(&20) && core.contains(&5));
 
@@ -293,8 +293,8 @@ fn custom_eviction_policy_controls_victim_selection_and_respects_pins() {
     assert!(evicted.is_some());
     assert!(!core.contains(&10));
     assert!(core.contains(&20) && core.contains(&5));
-    core.fill_reservation(1, record());
-    core.return_instance(pinned_slot, pinned_graph);
+    assert!(core.fill_reservation(1, record()).is_ok());
+    assert!(core.return_instance(pinned_slot, pinned_graph).is_ok());
     assert!(core.contains(&20) && core.contains(&5) && core.contains(&1));
 }
 
@@ -445,4 +445,288 @@ fn shared_graph_cache_with_lfu_and_custom_policy_controls_eviction() {
         "MaxKeyPolicy must evict largest key 50"
     );
     assert!(custom.contains(&10) && custom.contains(&20) && custom.contains(&5));
+}
+
+#[test]
+fn lru_and_lfu_handle_duplicate_and_unknown_slot_calls_consistently() {
+    fn check_policy<P: EvictionPolicy<u64>>(policy: &mut P, len: impl Fn(&P) -> usize) {
+        // Operations on unknown/out-of-bounds slots must be safe no-ops.
+        policy.on_hit(99, &1);
+        policy.on_pin(99);
+        policy.on_unpin(99);
+        policy.on_remove(99);
+        assert_eq!(len(policy), 0);
+        assert_eq!(policy.evict_victim(), None);
+
+        // Insert slots 0 and 1, then duplicate on_insert on slot 0: must not panic or duplicate.
+        policy.on_insert(0, &10);
+        policy.on_insert(1, &20);
+        policy.on_hit(0, &10);
+        policy.on_insert(0, &10);
+        assert_eq!(len(policy), 2);
+
+        // Duplicate on_unpin on already-evictable slot must be a no-op.
+        policy.on_unpin(0);
+        policy.on_unpin(1);
+        assert_eq!(len(policy), 2);
+
+        // Pin, unpin twice, then remove and unpin again: removed slot must never re-enter.
+        policy.on_pin(1);
+        assert_eq!(len(policy), 1);
+        policy.on_unpin(1);
+        policy.on_unpin(1);
+        assert_eq!(len(policy), 2);
+        policy.on_remove(1);
+        policy.on_unpin(1);
+        policy.on_hit(1, &20);
+        assert_eq!(len(policy), 1);
+
+        // Evict remaining slot 0; unpinning an evicted slot must also be a no-op.
+        assert_eq!(policy.evict_victim(), Some(0));
+        policy.on_unpin(0);
+        assert_eq!(len(policy), 0);
+        assert_eq!(policy.evict_victim(), None);
+    }
+
+    let mut lru = LruEviction::<u64>::with_capacity(2);
+    check_policy(&mut lru, LruEviction::len);
+
+    let mut lfu = LfuEviction::<u64>::with_capacity(2);
+    check_policy(&mut lfu, LfuEviction::len);
+}
+
+#[test]
+fn misbehaving_eviction_policy_fails_closed_without_corrupting_cache() {
+    use std::collections::VecDeque;
+
+    /// Scripted policy returning caller-supplied victims (including OOB, vacant, pinned, or None).
+    #[derive(Default)]
+    struct ScriptedPolicy {
+        victims: VecDeque<Option<usize>>,
+    }
+
+    impl EvictionPolicy<u64> for ScriptedPolicy {
+        fn on_insert(&mut self, _slot: usize, _key: &u64) {}
+        fn on_hit(&mut self, _slot: usize, _key: &u64) {}
+        fn on_pin(&mut self, _slot: usize) {}
+        fn on_unpin(&mut self, _slot: usize) {}
+        fn on_remove(&mut self, _slot: usize) {}
+        fn evict_victim(&mut self) -> Option<usize> {
+            self.victims.pop_front().flatten()
+        }
+    }
+
+    let (gpu, mut stream, kernel) = owned_rig();
+    let mut record = || {
+        gpu.record(&mut [&mut stream], |seq| {
+            seq.submit(0, |enq| {
+                // SAFETY: the fake device reads no addresses.
+                unsafe { enq.launch(&kernel, Launch::linear(1, 1), &Args::new().arg(0u32)) }
+            })
+        })
+        .unwrap()
+    };
+
+    // 1. CacheCore: OOB, vacant, pinned, and None victims all fail closed with zero state mutation.
+    let mut core = CacheCore::<FakeGpu, u64, ScriptedPolicy>::with_policy(
+        2,
+        ScriptedPolicy::default(),
+        KeyStates::empty(),
+    );
+    assert!(core.insert(1, record()).unwrap().is_none());
+    assert!(core.insert(2, record()).unwrap().is_none());
+    let (pinned_slot, pinned_graph) = core.checkout(&1).unwrap();
+    assert_eq!(core.len(), 2);
+
+    // Queue OOB (999), pinned slot, and None as scripted victims.
+    core.policy_mut()
+        .victims
+        .extend([Some(999), Some(pinned_slot), None]);
+    assert!(
+        core.insert(9, record()).is_err(),
+        "OOB victim refuses insert"
+    );
+    assert!(
+        core.insert(9, record()).is_err(),
+        "pinned victim refuses insert"
+    );
+    assert!(core.reserve().is_none(), "None victim refuses reserve");
+    assert_eq!(core.len(), 2);
+    assert!(core.contains(&1) && core.contains(&2) && !core.contains(&9));
+
+    // Return pinned slot, remove key 2 to create a vacant slot, and reserve so len == capacity.
+    assert!(core.return_instance(pinned_slot, pinned_graph).is_ok());
+    let vacant_slot = core.peek_free_slot(&2).unwrap();
+    let mut removed = Vec::new();
+    assert_eq!(core.retain(|&k| k == 1, &mut removed), 1);
+    assert!(core.reserve().is_some());
+    assert_eq!(core.len(), 2);
+    core.policy_mut().victims.push_back(Some(vacant_slot));
+    assert!(
+        core.insert(10, record()).is_err(),
+        "vacant slot victim must refuse insert untouched"
+    );
+    assert_eq!(core.len(), 2);
+    assert!(core.contains(&1) && !core.contains(&10));
+    assert!(core.cancel_reservation());
+
+    // 2. GraphCache: invalid/None victims keep capacity bounded and push uninserted graph to stale.
+    let mut body = Steps {
+        kernel: &kernel,
+        launches: 1,
+    };
+    let mut owned = GraphCache::<FakeGpu, u64, ScriptedPolicy>::with_capacity_and_eviction(
+        2,
+        ScriptedPolicy {
+            victims: VecDeque::from([Some(999), None]),
+        },
+    );
+    assert_eq!(
+        owned.run(&gpu, &mut stream, 1, &mut body).unwrap(),
+        Ran::Recorded
+    );
+    assert_eq!(
+        owned.run(&gpu, &mut stream, 2, &mut body).unwrap(),
+        Ran::Recorded
+    );
+    assert_eq!(owned.stale(), 0);
+    assert_eq!(
+        owned.run(&gpu, &mut stream, 3, &mut body).unwrap(),
+        Ran::Recorded
+    );
+    assert_eq!(
+        owned.run(&gpu, &mut stream, 4, &mut body).unwrap(),
+        Ran::Recorded
+    );
+    assert_eq!(owned.len(), 2);
+    assert_eq!(owned.stale(), 2);
+    assert!(owned.contains(&1) && owned.contains(&2));
+    assert!(!owned.contains(&3) && !owned.contains(&4));
+    assert_eq!(
+        owned.run(&gpu, &mut stream, 1, &mut body).unwrap(),
+        Ran::Replayed
+    );
+    assert_eq!(owned.free_stale(), 2);
+
+    // 3. SharedGraphCache: invalid/None victims fall back cleanly to Ran::Direct without mutating cache.
+    let (sgpu, lanes, skernel) = shared_rig();
+    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let mut hold = GraphHold::new();
+    let mut sbody = Steps {
+        kernel: &skernel,
+        launches: 1,
+    };
+    let shared = SharedGraphCache::<FakeGpu, u64, ScriptedPolicy>::with_capacity_and_eviction(
+        2,
+        ScriptedPolicy {
+            victims: VecDeque::from([Some(999), None]),
+        },
+    );
+    assert_eq!(
+        shared.warm(&sgpu, &lane, 1, &mut sbody, &mut hold).unwrap(),
+        Ran::Recorded
+    );
+    assert_eq!(
+        shared.warm(&sgpu, &lane, 2, &mut sbody, &mut hold).unwrap(),
+        Ran::Recorded
+    );
+    assert_eq!(
+        shared.warm(&sgpu, &lane, 3, &mut sbody, &mut hold).unwrap(),
+        Ran::Direct,
+        "OOB victim must fall back to Direct"
+    );
+    assert_eq!(
+        shared.warm(&sgpu, &lane, 4, &mut sbody, &mut hold).unwrap(),
+        Ran::Direct,
+        "None victim must fall back to Direct"
+    );
+    assert_eq!(shared.len(), 2);
+    assert!(shared.contains(&1) && shared.contains(&2));
+    assert!(!shared.contains(&3) && !shared.contains(&4));
+}
+
+#[test]
+fn cache_core_mutation_methods_refuse_invalid_preconditions_untouched() {
+    #[derive(Default)]
+    struct HitRecorder {
+        hits: Vec<(usize, u64)>,
+        inner: LruEviction<u64>,
+    }
+
+    impl EvictionPolicy<u64> for HitRecorder {
+        fn on_insert(&mut self, slot: usize, key: &u64) {
+            self.inner.on_insert(slot, key);
+        }
+        fn on_hit(&mut self, slot: usize, key: &u64) {
+            self.hits.push((slot, *key));
+            self.inner.on_hit(slot, key);
+        }
+        fn on_pin(&mut self, slot: usize) {
+            self.inner.on_pin(slot);
+        }
+        fn on_unpin(&mut self, slot: usize) {
+            self.inner.on_unpin(slot);
+        }
+        fn on_remove(&mut self, slot: usize) {
+            self.inner.on_remove(slot);
+        }
+        fn evict_victim(&mut self) -> Option<usize> {
+            self.inner.evict_victim()
+        }
+    }
+
+    let (gpu, mut stream, kernel) = owned_rig();
+    let mut record = || {
+        gpu.record(&mut [&mut stream], |seq| {
+            seq.submit(0, |enq| {
+                // SAFETY: the fake device reads no addresses.
+                unsafe { enq.launch(&kernel, Launch::linear(1, 1), &Args::new().arg(0u32)) }
+            })
+        })
+        .unwrap()
+    };
+
+    let mut core = CacheCore::<FakeGpu, u64, HitRecorder>::with_policy(
+        2,
+        HitRecorder::default(),
+        KeyStates::empty(),
+    );
+
+    // No reservations active: fill_reservation refuses untouched and cancel_reservation returns false.
+    assert!(core.fill_reservation(1, record()).is_err());
+    assert!(!core.cancel_reservation());
+    assert!(core.is_empty());
+
+    // Vacant/OOB slots: return_instance, discard_instance, and note_hit refuse untouched.
+    assert!(core.return_instance(0, record()).is_err());
+    assert!(core.return_instance(99, record()).is_err());
+    assert!(!core.discard_instance(0));
+    assert!(!core.discard_instance(99));
+    assert!(!core.note_hit(0));
+    assert!(!core.note_hit(99));
+    assert!(core.policy().hits.is_empty());
+
+    // Insert key 42 at an idle slot: return_instance and discard_instance refuse on idle slots.
+    assert!(core.insert(42, record()).unwrap().is_none());
+    let slot = core.peek_free_slot(&42).unwrap();
+    assert!(core.return_instance(slot, record()).is_err());
+    assert!(!core.discard_instance(slot));
+    assert_eq!(core.len(), 1);
+    assert!(core.contains(&42));
+
+    // note_hit passes the slot's stored key (42) to the eviction policy.
+    assert!(core.note_hit(slot));
+    assert_eq!(core.policy().hits, vec![(slot, 42)]);
+
+    // Valid checkout -> return_instance succeeds, and second return_instance refuses untouched.
+    let (checked_slot, g) = core.checkout(&42).unwrap();
+    assert_eq!(checked_slot, slot);
+    assert!(core.return_instance(checked_slot, g).is_ok());
+    assert!(core.return_instance(checked_slot, record()).is_err());
+
+    // Valid checkout -> discard_instance succeeds, and second discard_instance refuses untouched.
+    let (checked_slot, _g) = core.checkout(&42).unwrap();
+    assert!(core.discard_instance(checked_slot));
+    assert!(!core.discard_instance(checked_slot));
+    assert!(core.is_empty());
 }

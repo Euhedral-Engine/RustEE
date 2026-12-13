@@ -86,11 +86,7 @@ impl<K> EvictionPolicy<K> for LfuEviction<K> {
         self.ensure_slot(slot);
         let entry = (1, self.next_seq());
         self.meta[slot] = entry;
-        let prev = self.heap.set(slot, entry);
-        debug_assert!(
-            prev.is_none(),
-            "newly inserted slot must not already be in LFU heap"
-        );
+        let _ = self.heap.set(slot, entry);
     }
 
     fn on_hit(&mut self, slot: usize, _key: &K) {
@@ -102,9 +98,7 @@ impl<K> EvictionPolicy<K> for LfuEviction<K> {
         }
         let next = (freq.saturating_add(1), self.next_seq());
         self.meta[slot] = next;
-        if self.heap.contains(slot) {
-            let _ = self.heap.set(slot, next);
-        }
+        let _ = self.heap.update(slot, next);
     }
 
     fn on_pin(&mut self, slot: usize) {

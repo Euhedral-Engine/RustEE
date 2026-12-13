@@ -110,3 +110,41 @@ fn cleared_failed_entries_are_reused_across_more_keys_than_the_bound() {
         states.note_recorded(k);
     }
 }
+
+/// An empty key-state tracker (zero budgets) never inserts entries on see, failure, or mark.
+#[test]
+fn empty_key_states_never_inserts_on_see_failure_or_mark_unrecordable() {
+    for mut states in [KeyStates::empty(), KeyStates::default()] {
+        let seen = states.see(KEY, 1);
+        assert_eq!(
+            seen,
+            SeeOutcome {
+                seen: false,
+                unrecordable: false,
+                aged_out: 0,
+            }
+        );
+        let failed = states.record_failure(KEY, 2);
+        assert_eq!(
+            failed,
+            FailedOutcome {
+                count: MAX_FAILED_RECORDINGS,
+                newly_unrecordable: false,
+                aged_out: 0,
+            }
+        );
+        let marked = states.mark_unrecordable(KEY, 3);
+        assert_eq!(
+            marked,
+            MarkOutcome {
+                newly_unrecordable: false,
+                aged_out: 0,
+            }
+        );
+        assert_eq!(states.check_unrecordable(KEY, 4), (false, 0));
+        assert!(states.states.is_empty());
+        assert!(states.seen_order.is_empty());
+        assert_eq!(states.seen_count, 0);
+        assert_eq!(states.failed_count, 0);
+    }
+}

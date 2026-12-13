@@ -149,11 +149,22 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         self.entries.get_mut(slot)?.graph.as_mut()
     }
 
-    /// Notifies the eviction policy that `slot` was accessed.
-    pub fn note_hit(&mut self, slot: usize, key: &K) {
-        if self.entries.contains(slot) {
-            self.policy.on_hit(slot, key);
-        }
+    /// Notifies the eviction policy that `slot` was accessed, using the slot's stored key.
+    ///
+    /// Returns `false` without mutating policy state if `slot` is vacant or out of bounds.
+    pub fn note_hit(&mut self, slot: usize) -> bool {
+        let Some(entry) = self.entries.get(slot) else {
+            return false;
+        };
+        let key = entry.key;
+        self.policy.on_hit(slot, &key);
+        true
+    }
+
+    fn is_idle_slot(&self, slot: usize) -> bool {
+        self.entries
+            .get(slot)
+            .is_some_and(|e| e.graph.is_some() && e.idle_link.is_linked())
     }
 
     fn unlink_idle_slot(&mut self, slot: usize) -> G::Graph {
@@ -185,6 +196,9 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
 
     fn evict_one(&mut self) -> Option<G::Graph> {
         let slot = self.policy.evict_victim()?;
+        if !self.is_idle_slot(slot) {
+            return None;
+        }
         Some(self.unlink_idle_slot(slot))
     }
 
@@ -209,18 +223,23 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
         self.policy.on_insert(slot, &key);
     }
 
-    /// Inserts a newly recorded graph for single-owner use (no checked-out slots), returning any
-    /// evicted graph. Callers that pin slots via [`checkout`](Self::checkout) should use
-    /// [`reserve`](Self::reserve) and [`fill_reservation`](Self::fill_reservation).
-    pub fn insert(&mut self, key: K, graph: G::Graph) -> Option<G::Graph> {
+    /// Inserts a newly recorded graph for single-owner use, returning `Ok(evicted)` on success.
+    ///
+    /// Returns `Err(graph)` untouched without mutating the cache if at capacity and the eviction
+    /// policy yields no valid idle victim (for example when every slot is pinned or recording, or
+    /// a custom policy returns an invalid slot).
+    pub fn insert(&mut self, key: K, graph: G::Graph) -> Result<Option<G::Graph>, G::Graph> {
         let evicted = if self.len() >= self.capacity {
-            self.evict_one()
+            let Some(evicted) = self.evict_one() else {
+                return Err(graph);
+            };
+            Some(evicted)
         } else {
             None
         };
         debug_assert!(self.len() < self.capacity);
         self.insert_idle(key, graph);
-        evicted
+        Ok(evicted)
     }
 
     /// Checks out one idle instance of `key`, pinning its slot against eviction.
@@ -247,13 +266,17 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Returns a checked-out instance to its stable slot and unpins it.
-    pub fn return_instance(&mut self, slot: usize, graph: G::Graph) {
-        let key = {
-            let entry = &mut self.entries[slot];
-            debug_assert!(entry.graph.is_none(), "checked-out slot must be empty");
-            entry.graph = Some(graph);
-            entry.key
+    ///
+    /// Returns `Err(graph)` untouched if `slot` is vacant, out of bounds, or already idle.
+    pub fn return_instance(&mut self, slot: usize, graph: G::Graph) -> Result<(), G::Graph> {
+        let Some(entry) = self.entries.get_mut(slot) else {
+            return Err(graph);
         };
+        if entry.graph.is_some() {
+            return Err(graph);
+        }
+        entry.graph = Some(graph);
+        let key = entry.key;
         let pushed_idle = self
             .idle
             .push_back(&mut self.entries, slot, |e| &mut e.idle_link);
@@ -267,15 +290,20 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
             debug_assert!(pushed_key, "returned slot must link into key bucket");
         }
         self.policy.on_unpin(slot);
+        Ok(())
     }
 
     /// Permanently removes a checked-out slot (the caller owns and drops its graph).
-    pub fn discard_instance(&mut self, slot: usize) {
+    ///
+    /// Returns `false` untouched if `slot` is vacant, out of bounds, or currently idle.
+    pub fn discard_instance(&mut self, slot: usize) -> bool {
+        if !self.entries.get(slot).is_some_and(|e| e.graph.is_none()) {
+            return false;
+        }
         let entry = self
             .entries
             .remove(slot)
             .expect("checked-out slot must exist in slab");
-        debug_assert!(entry.graph.is_none(), "discarded slot must be checked out");
         self.policy.on_remove(slot);
         if let Some(bucket) = self.by_key.get_mut(&entry.key) {
             debug_assert!(bucket.in_use > 0);
@@ -284,12 +312,14 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
                 self.by_key.remove(&entry.key);
             }
         }
+        true
     }
 
     /// Reserves capacity for an in-flight recording.
     ///
-    /// Returns `None` if every slot is currently checked out or recording. Returns `Some(evicted)`
-    /// on success; the caller must drop `evicted` outside any guard.
+    /// Returns `None` if every slot is currently checked out or recording (or if a custom eviction
+    /// policy yields no valid idle victim). Returns `Some(evicted)` on success; the caller must
+    /// drop `evicted` outside any guard.
     pub fn reserve(&mut self) -> Option<Option<G::Graph>> {
         if self.len() < self.capacity {
             self.recording += 1;
@@ -301,17 +331,26 @@ impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> CacheCore<G, K, E> {
     }
 
     /// Fills a previously reserved slot with a newly recorded graph.
-    pub fn fill_reservation(&mut self, key: K, graph: G::Graph) {
-        debug_assert!(self.recording > 0);
+    ///
+    /// Returns `Err(graph)` untouched if no reservation is active or the cache has no free slot.
+    pub fn fill_reservation(&mut self, key: K, graph: G::Graph) -> Result<(), G::Graph> {
+        if self.recording == 0 || self.entries.len() >= self.capacity {
+            return Err(graph);
+        }
         self.recording -= 1;
-        debug_assert!(self.len() < self.capacity);
         self.insert_idle(key, graph);
+        Ok(())
     }
 
     /// Releases a previously reserved slot without inserting a graph.
-    pub fn cancel_reservation(&mut self) {
-        debug_assert!(self.recording > 0);
+    ///
+    /// Returns `false` if no reservation is active.
+    pub fn cancel_reservation(&mut self) -> bool {
+        if self.recording == 0 {
+            return false;
+        }
         self.recording -= 1;
+        true
     }
 
     /// Removes every idle graph whose key `keep` refuses, pushing removed graphs onto `out`.
