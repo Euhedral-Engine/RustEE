@@ -21,11 +21,11 @@ use super::slot::{AcquireOutcome, EventSlot, FreeSlots};
 /// device.
 pub struct EventPool {
     free: FreeSlots,
-    pub(super) slots: Box<[EventSlot]>,
-    pub(super) active_slot: Box<[AtomicU32]>,
-    pub(super) active_seq: Box<[AtomicU64]>,
-    pub(super) next_seq: AtomicU64,
-    pub(super) issued: AtomicU64,
+    slots: Box<[EventSlot]>,
+    active_slot: Box<[AtomicU32]>,
+    active_seq: Box<[AtomicU64]>,
+    next_seq: AtomicU64,
+    issued: AtomicU64,
     done: AtomicU64,
 }
 
@@ -179,7 +179,7 @@ impl EventPool {
     }
 
     #[inline]
-    pub(super) fn ring_index(&self, seq: u64) -> usize {
+    fn ring_index(&self, seq: u64) -> usize {
         ((seq - 1) % self.slots.len() as u64) as usize
     }
 
@@ -317,3 +317,7 @@ impl fmt::Debug for EventPin<'_> {
             .finish()
     }
 }
+
+#[cfg(all(test, not(loom)))]
+#[path = "../../tests/unit/event_pool/pool.rs"]
+mod tests;

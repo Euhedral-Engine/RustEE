@@ -2,11 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use euhedral_data_structures::pool::FreeIndexStack;
-
 use super::*;
-use crate::GpuError;
-use crate::sync::{AtomicU32, Ordering};
 
 fn ok(_: usize) -> Result<(), GpuError> {
     Ok(())
@@ -304,7 +300,7 @@ fn many_threads_make_distinct_markers_and_all_complete() {
     let in_slot: Vec<AtomicU32> = (0..SLOTS).map(|_| AtomicU32::new(0)).collect();
     let seen: Vec<AtomicU32> = (0..total as usize + 1).map(|_| AtomicU32::new(0)).collect();
     let stop = AtomicBool::new(false);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(if cfg!(miri) { 600 } else { 30 });
 
     std::thread::scope(|scope| {
         let _stop_guard = StopGuard(&stop);

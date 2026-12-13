@@ -25,10 +25,6 @@ pub enum EventQuery {
     Failed(i32),
 }
 
-#[cfg(all(test, not(loom)))]
-#[path = "../../tests/unit/event_pool/pool.rs"]
-mod tests;
-
 #[cfg(all(loom, test))]
 #[path = "../../tests/unit/event_pool/loom.rs"]
 mod loom_tests;

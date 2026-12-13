@@ -4,7 +4,7 @@
 use euhedral_data_structures::pool::FreeIndexStack;
 
 use crate::GpuError;
-use crate::sync::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{AtomicU64, Ordering};
 
 /// Outcome of attempting to acquire a temporary reference on an [`EventSlot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,14 +30,14 @@ pub(super) enum AcquireOutcome {
 #[derive(Debug)]
 pub(super) struct EventSlot {
     seq: AtomicU64,
-    refs: AtomicU32,
+    refs: AtomicU64,
 }
 
 impl EventSlot {
     pub(super) fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            refs: AtomicU32::new(0),
+            refs: AtomicU64::new(0),
         }
     }
 
@@ -56,15 +56,19 @@ impl EventSlot {
             if refs == 0 {
                 return AcquireOutcome::NotLive;
             }
+            let Some(next) = refs.checked_add(1) else {
+                panic!("event slot reference count overflow");
+            };
             match self
                 .refs
-                .compare_exchange(refs, refs + 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(refs, next, Ordering::AcqRel, Ordering::Acquire)
             {
                 Ok(_) => break,
                 Err(actual) => refs = actual,
             }
         }
-        if self.seq.load(Ordering::Acquire) == expected_seq {
+        // Synchronized by the AcqRel CAS on `self.refs` paired with `publish`'s Release store.
+        if self.seq.load(Ordering::Relaxed) == expected_seq {
             AcquireOutcome::Acquired
         } else if self.release() {
             AcquireOutcome::ReleasedLast
