@@ -1,20 +1,26 @@
-//! Recorded-graph caches keyed by caller-defined keys.
+//! Recorded-graph caches keyed by caller-defined keys, with pluggable eviction policies.
 //!
 //! - [`GraphCache`]: single-owner cache for an owned lane (`&mut self`, not thread safe).
 //! - [`SharedGraphCache`]: concurrent cache for shared lanes (`&self`, thread safe, `Send + Sync`).
+//! - [`EvictionPolicy`], [`LruEviction`] (default), and [`LfuEviction`]: pluggable eviction
+//!   policies over dense slab slots.
+//! - [`CacheCore`] and [`KeyStates`]: plain single-owner building blocks for custom cache wrappers.
 //!
 //! A recurring sequence of launches and copies is described once via [`GraphBody`]. A cache hit updates the recorded
 //! graph with the unit's arguments and replays it; a miss records the sequence while running it for real; a changed
 //! shape re-records it.
 
-mod core;
-mod eviction;
-mod key_state;
+pub mod core;
+pub mod eviction;
+pub mod key_state;
 mod owned;
 mod shared;
 
 use crate::{Enqueue, Gpu, GpuError};
 
+pub use core::CacheCore;
+pub use eviction::{EvictionPolicy, LfuEviction, LruEviction};
+pub use key_state::{FailedOutcome, KeyStates, MarkOutcome, SeeOutcome};
 pub use owned::GraphCache;
 pub use shared::SharedGraphCache;
 

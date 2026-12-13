@@ -200,7 +200,7 @@ fn a_marked_keys_instance_replays_while_its_shape_matches_and_goes_when_it_chang
         assert!(
             guard
                 .core
-                .key_states
+                .key_states_mut()
                 .mark_unrecordable(KEY, now)
                 .newly_unrecordable
         );
@@ -468,7 +468,7 @@ fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_sha
         assert!(
             guard
                 .core
-                .key_states
+                .key_states_mut()
                 .mark_unrecordable(KEY_A, now)
                 .newly_unrecordable
         );
@@ -497,7 +497,7 @@ fn an_unrecordable_key_with_a_stale_instance_ages_out_and_rerecords_when_its_sha
         assert!(
             guard
                 .core
-                .key_states
+                .key_states_mut()
                 .mark_unrecordable(KEY_B, now)
                 .newly_unrecordable
         );
