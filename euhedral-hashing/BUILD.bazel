@@ -68,6 +68,13 @@ alias(
     visibility = ["//visibility:public"],
 )
 
+# The cuda production world has the same features and dependencies.
+alias(
+    name = "euhedral_hashing_cuda",
+    actual = ":euhedral_hashing",
+    visibility = ["//visibility:public"],
+)
+
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",

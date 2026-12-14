@@ -77,6 +77,13 @@ alias(
     visibility = ["//visibility:public"],
 )
 
+# The cuda production world has the same features and dependencies.
+alias(
+    name = "euhedral_benchmarks_cuda",
+    actual = ":euhedral_benchmarks",
+    visibility = ["//visibility:public"],
+)
+
 rust_binary(
     name = "high_contention_throughput",
     compile_data = glob(
