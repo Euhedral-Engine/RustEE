@@ -953,14 +953,17 @@ impl H3Conn {
             .stream_map
             .get(&stream_id)
             .ok_or(H3SendError::StreamNotFound(stream_id))?;
-        let id = self
+        let (id, recv_finished) = self
             .streams
             .get(slot)
-            .ok_or(H3SendError::StreamNotFound(stream_id))?
-            .stream_id;
+            .map(|s| (s.stream_id, s.recv_finished))
+            .ok_or(H3SendError::StreamNotFound(stream_id))?;
         let varint = code.to_varint();
         let _ = quic.send_stream(id).reset(varint);
         let _ = quic.recv_stream(id).stop(varint);
+        if !recv_finished {
+            self.emit_qpack_stream_cancellation(quic, stream_id);
+        }
         self.remove_stream(id);
         Ok(())
     }
@@ -995,12 +998,7 @@ impl H3Conn {
         self.blocked_streams
             .unlink(&mut self.streams, slot, |s| &mut s.blocked_link);
         let _ = quic.recv_stream(id).stop(code.to_varint());
-        if self.config.qpack_max_table_capacity > 0 {
-            self.qpack_dec_stream_scratch.clear();
-            QpackDecoder::encode_stream_cancellation(stream_id, &mut self.qpack_dec_stream_scratch);
-            self.push_qpack_decoder_bytes();
-            self.flush_critical_streams(quic);
-        }
+        self.emit_qpack_stream_cancellation(quic, stream_id);
         if fully_closed {
             self.remove_stream(id);
         }
@@ -1119,6 +1117,7 @@ impl H3Conn {
                         let code = H3ErrorCode::RequestRejected.to_varint();
                         let _ = quic.send_stream(id).reset(code);
                         let _ = quic.recv_stream(id).stop(code);
+                        self.emit_qpack_stream_cancellation(quic, raw_id);
                         continue;
                     }
                     self.highest_accepted_client_bidi = Some(
@@ -1496,13 +1495,19 @@ impl H3Conn {
                     }
                     self.peer_goaway_id = Some(id);
                     if self.role == H3Role::Client {
-                        let aborted: Vec<StreamId> = self
+                        let aborted: Vec<(StreamId, bool)> = self
                             .streams
                             .iter()
                             .filter(|(_, s)| u64::from(s.stream_id) >= id)
-                            .map(|(_, s)| s.stream_id)
+                            .map(|(_, s)| (s.stream_id, s.recv_finished))
                             .collect();
-                        for sid in aborted {
+                        let cancel_code = H3ErrorCode::RequestCanceled.to_varint();
+                        for (sid, recv_finished) in aborted {
+                            let _ = quic.send_stream(sid).reset(cancel_code);
+                            let _ = quic.recv_stream(sid).stop(cancel_code);
+                            if !recv_finished {
+                                self.emit_qpack_stream_cancellation(quic, sid.into());
+                            }
                             self.remove_stream(sid);
                             events.push(H3Event::StreamReset {
                                 stream_id: sid.into(),
@@ -1634,15 +1639,7 @@ impl H3Conn {
                     let err = ProtocolError::from_h3_code(raw_code)
                         .unwrap_or(ProtocolError::ProtocolViolation);
                     let guaranteed_unprocessed = raw_code == H3ErrorCode::RequestRejected as u64;
-                    if self.config.qpack_max_table_capacity > 0 {
-                        self.qpack_dec_stream_scratch.clear();
-                        QpackDecoder::encode_stream_cancellation(
-                            id.into(),
-                            &mut self.qpack_dec_stream_scratch,
-                        );
-                        self.push_qpack_decoder_bytes();
-                        self.flush_critical_streams(quic);
-                    }
+                    self.emit_qpack_stream_cancellation(quic, id.into());
                     self.remove_stream(id);
                     events.push(H3Event::StreamReset {
                         stream_id: id.into(),
@@ -1971,6 +1968,15 @@ impl H3Conn {
         }
     }
 
+    fn emit_qpack_stream_cancellation(&mut self, quic: &mut QuinnConnection, stream_id: u64) {
+        if self.config.qpack_max_table_capacity > 0 {
+            self.qpack_dec_stream_scratch.clear();
+            QpackDecoder::encode_stream_cancellation(stream_id, &mut self.qpack_dec_stream_scratch);
+            self.push_qpack_decoder_bytes();
+            self.flush_critical_streams(quic);
+        }
+    }
+
     fn flush_critical_streams(&mut self, quic: &mut QuinnConnection) {
         if let Some(id) = self.local_control {
             flush_chain_to_quic(quic, id, &mut self.local_control_out);
@@ -2020,9 +2026,17 @@ impl H3Conn {
         guaranteed_unprocessed: bool,
         events: &mut Vec<H3Event>,
     ) {
+        let recv_finished = self
+            .stream_map
+            .get(&u64::from(id))
+            .and_then(|&slot| self.streams.get(slot))
+            .is_none_or(|s| s.recv_finished);
         let varint = code.to_varint();
         let _ = quic.send_stream(id).reset(varint);
         let _ = quic.recv_stream(id).stop(varint);
+        if !recv_finished {
+            self.emit_qpack_stream_cancellation(quic, id.into());
+        }
         self.remove_stream(id);
         events.push(H3Event::StreamReset {
             stream_id: id.into(),

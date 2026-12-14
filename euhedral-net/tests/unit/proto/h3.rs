@@ -2035,3 +2035,592 @@ fn stop_recv_clears_blocked_trailers_unlinks_blocked_list_and_emits_qpack_stream
             && head.headers.get_str("x-evicted-ok!").map(HeaderValue::as_str) == Some(val_b.as_str())
     )));
 }
+
+#[test]
+fn stop_recv_after_finished_response_sends_stop_sending_and_removes_stream() {
+    let (mut client, mut server, client_cfg) =
+        make_quic_pair(H3Config::default(), H3Config::default());
+    let mut now = Instant::now();
+    let mut c_tx = Vec::new();
+    let mut s_tx = Vec::new();
+    let mut c_ev = Vec::new();
+    let mut s_ev = Vec::new();
+
+    let ch = client
+        .connect(
+            now,
+            client_cfg,
+            SERVER_ADDR,
+            "localhost",
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    let sh = s_ev
+        .iter()
+        .find_map(|e| match e {
+            H3EndpointEvent::Connected { handle } => Some(*handle),
+            _ => None,
+        })
+        .unwrap();
+    c_ev.clear();
+    s_ev.clear();
+
+    let s0 = client
+        .open_request(
+            ch,
+            now,
+            &make_h3_request(Method::Post, "/reject"),
+            false,
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    assert_eq!(server.h3_conn(sh).unwrap().active_stream_count(), 1);
+
+    // Server sends complete early 413 response (local_finished = true, recv_finished = false).
+    server
+        .send_response(
+            sh,
+            now,
+            s0,
+            &ResponseHead::new(413).with_version(Version::Http3),
+            false,
+            &mut s_ev,
+            &mut s_tx,
+        )
+        .unwrap();
+    server
+        .send_data(
+            sh,
+            now,
+            s0,
+            PieceChain::single(Piece::from_static(b"too-large")),
+            true,
+            &mut s_ev,
+            &mut s_tx,
+        )
+        .unwrap();
+    assert_eq!(server.h3_conn(sh).unwrap().active_stream_count(), 1);
+
+    // Calling stop_recv(H3_NO_ERROR) marks recv_finished, sends STOP_SENDING, and removes stream.
+    server
+        .stop_recv(sh, now, s0, H3ErrorCode::NoError, &mut s_ev, &mut s_tx)
+        .unwrap();
+    assert_eq!(server.h3_conn(sh).unwrap().active_stream_count(), 0);
+
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    assert!(c_ev.iter().any(|e| matches!(
+        e,
+        H3EndpointEvent::H3 {
+            event: H3Event::ResponseHeaders { stream_id, head },
+            ..
+        } if *stream_id == s0 && head.status == 413
+    )));
+    assert!(c_ev.iter().any(|e| matches!(
+        e,
+        H3EndpointEvent::H3 {
+            event: H3Event::StreamFinished { stream_id },
+            ..
+        } if *stream_id == s0
+    )));
+    assert!(c_ev.iter().any(|e| matches!(
+        e,
+        H3EndpointEvent::H3 {
+            event: H3Event::SendStopped {
+                stream_id,
+                raw_code,
+                ..
+            },
+            ..
+        } if *stream_id == s0 && *raw_code == H3ErrorCode::NoError as u64
+    )));
+    assert_eq!(client.h3_conn(ch).unwrap().active_stream_count(), 0);
+}
+
+#[test]
+fn reset_stream_emits_qpack_stream_cancellation_and_unpins_dynamic_table() {
+    let cfg = H3Config {
+        qpack_max_table_capacity: 256,
+        qpack_blocked_streams: 1,
+        ..H3Config::default()
+    };
+    let (mut client, mut server, client_cfg) = make_quic_pair(cfg.clone(), cfg);
+    let mut now = Instant::now();
+    let mut c_tx = Vec::new();
+    let mut s_tx = Vec::new();
+    let mut c_ev = Vec::new();
+    let mut s_ev = Vec::new();
+
+    let ch = client
+        .connect(
+            now,
+            client_cfg,
+            SERVER_ADDR,
+            "localhost",
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    let sh = s_ev
+        .iter()
+        .find_map(|e| match e {
+            H3EndpointEvent::Connected { handle } => Some(*handle),
+            _ => None,
+        })
+        .unwrap();
+    c_ev.clear();
+    s_ev.clear();
+
+    // Open s0 (end_stream = false) so server accepts it.
+    let s0 = client
+        .open_request(
+            ch,
+            now,
+            &make_h3_request(Method::Post, "/reset-me"),
+            false,
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    assert_eq!(server.h3_conn(sh).unwrap().active_stream_count(), 1);
+
+    // Pin a 245-byte dynamic entry on s0 in client.qpack_enc (holding back encoder bytes so
+    // server never decodes or acknowledges the trailer section).
+    let val_a = "a".repeat(200);
+    let mut held_qenc_bytes = Vec::new();
+    let mut tr = HeaderList::new();
+    tr.push(
+        HeaderName::from_static("x-dyn-pinned!").unwrap(),
+        HeaderValue::from_bytes(val_a.as_bytes()).unwrap(),
+    );
+    let _tblock = {
+        let cslot = client.conns[ch.0].as_mut().unwrap();
+        cslot
+            .h3
+            .qpack_enc
+            .encode_trailers(s0, &tr, &mut held_qenc_bytes)
+    };
+    assert!(!held_qenc_bytes.is_empty());
+
+    // Server calls reset_stream on s0 while !recv_finished -> must emit QPACK StreamCancellation.
+    server
+        .reset_stream(
+            sh,
+            now,
+            s0,
+            H3ErrorCode::RequestCanceled,
+            &mut s_ev,
+            &mut s_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+
+    // Flush the held encoder bytes so decoder insert count advances, then verify client.qpack_enc
+    // unpinned s0's 245-byte entry and can evict it to insert a second 245-byte entry on s4.
+    let qenc_uni = client.h3_conn(ch).unwrap().local_qpack_enc.unwrap();
+    client
+        .quic_conn_mut(ch)
+        .unwrap()
+        .send_stream(qenc_uni)
+        .write(&held_qenc_bytes)
+        .unwrap();
+    client.drive_connection(ch, now, 1, &mut c_ev, &mut c_tx);
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+
+    let val_b = "b".repeat(200);
+    let mut req4 = make_h3_request(Method::Get, "/after-reset");
+    req4.headers.push(
+        HeaderName::from_static("x-evicted-ok!").unwrap(),
+        HeaderValue::from_bytes(val_b.as_bytes()).unwrap(),
+    );
+    let mut s4_qenc_bytes = Vec::new();
+    {
+        let cslot = client.conns[ch.0].as_mut().unwrap();
+        let _ = cslot
+            .h3
+            .qpack_enc
+            .encode_request(4, &req4, &mut s4_qenc_bytes);
+    }
+    assert!(
+        !s4_qenc_bytes.is_empty(),
+        "reset_stream must emit QPACK StreamCancellation to unpin s0's 245-byte entry"
+    );
+}
+
+#[test]
+fn reset_bidi_stream_emits_qpack_stream_cancellation_and_unpins_dynamic_table() {
+    let client_cfg_h3 = H3Config {
+        qpack_max_table_capacity: 256,
+        qpack_blocked_streams: 1,
+        ..H3Config::default()
+    };
+    let server_cfg_h3 = H3Config {
+        qpack_max_table_capacity: 256,
+        qpack_blocked_streams: 1,
+        max_body_bytes: 4,
+        ..H3Config::default()
+    };
+    let (mut client, mut server, client_cfg) = make_quic_pair(client_cfg_h3, server_cfg_h3);
+    let mut now = Instant::now();
+    let mut c_tx = Vec::new();
+    let mut s_tx = Vec::new();
+    let mut c_ev = Vec::new();
+    let mut s_ev = Vec::new();
+
+    let ch = client
+        .connect(
+            now,
+            client_cfg,
+            SERVER_ADDR,
+            "localhost",
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    c_ev.clear();
+    s_ev.clear();
+
+    // Open s0 (end_stream = false).
+    let s0 = client
+        .open_request(
+            ch,
+            now,
+            &make_h3_request(Method::Post, "/over-limit"),
+            false,
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+
+    // Queue DATA (8 bytes > max_body_bytes = 4) followed by trailers referencing a 245-byte
+    // dynamic entry on s0. Server's drain_bidi_parser calls reset_bidi_stream(ExcessiveLoad) on
+    // DATA before ever decoding the trailers, so only StreamCancellation can unpin the entry.
+    client
+        .send_data(
+            ch,
+            now,
+            s0,
+            PieceChain::single(Piece::from_static(b"12345678")),
+            false,
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    let val_a = "a".repeat(200);
+    let mut tr = HeaderList::new();
+    tr.push(
+        HeaderName::from_static("x-dyn-trailer").unwrap(),
+        HeaderValue::from_bytes(val_a.as_bytes()).unwrap(),
+    );
+    client
+        .send_trailers(ch, now, s0, &tr, &mut c_ev, &mut c_tx)
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    assert!(s_ev.iter().any(|e| matches!(
+        e,
+        H3EndpointEvent::H3 {
+            event: H3Event::StreamReset {
+                stream_id,
+                raw_code,
+                ..
+            },
+            ..
+        } if *stream_id == s0 && *raw_code == H3ErrorCode::ExcessiveLoad as u64
+    )));
+
+    // Client's QpackEncoder must have received StreamCancellation(s0) and unpinned the 245-byte
+    // dynamic entry so stream 4 can evict it and insert a new dynamic entry.
+    let val_b = "b".repeat(200);
+    let mut req4 = make_h3_request(Method::Get, "/after-bidi-reset");
+    req4.headers.push(
+        HeaderName::from_static("x-evicted-ok!").unwrap(),
+        HeaderValue::from_bytes(val_b.as_bytes()).unwrap(),
+    );
+    let mut s4_qenc_bytes = Vec::new();
+    {
+        let cslot = client.conns[ch.0].as_mut().unwrap();
+        let _ = cslot
+            .h3
+            .qpack_enc
+            .encode_request(4, &req4, &mut s4_qenc_bytes);
+    }
+    assert!(
+        !s4_qenc_bytes.is_empty(),
+        "reset_bidi_stream must emit QPACK StreamCancellation to unpin s0's 245-byte entry"
+    );
+}
+
+#[test]
+fn client_goaway_abort_resets_quic_stream_and_emits_qpack_stream_cancellation() {
+    let cfg = H3Config {
+        qpack_max_table_capacity: 256,
+        qpack_blocked_streams: 1,
+        ..H3Config::default()
+    };
+    let (mut client, mut server, client_cfg) = make_quic_pair(cfg.clone(), cfg);
+    let mut now = Instant::now();
+    let mut c_tx = Vec::new();
+    let mut s_tx = Vec::new();
+    let mut c_ev = Vec::new();
+    let mut s_ev = Vec::new();
+
+    let ch = client
+        .connect(
+            now,
+            client_cfg,
+            SERVER_ADDR,
+            "localhost",
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    let sh = s_ev
+        .iter()
+        .find_map(|e| match e {
+            H3EndpointEvent::Connected { handle } => Some(*handle),
+            _ => None,
+        })
+        .unwrap();
+    c_ev.clear();
+    s_ev.clear();
+
+    // Open s0 (complete request) and s4 (unfinished upload: end_stream = false).
+    let s0 = client
+        .open_request(
+            ch,
+            now,
+            &make_h3_request(Method::Get, "/keep"),
+            true,
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    let s4 = client
+        .open_request(
+            ch,
+            now,
+            &make_h3_request(Method::Post, "/abort-on-goaway"),
+            false,
+            &mut c_ev,
+            &mut c_tx,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+    assert_eq!(s0, 0);
+    assert_eq!(s4, 4);
+    c_ev.clear();
+    s_ev.clear();
+
+    // Pin a 245-byte dynamic entry on s4 inside server.qpack_enc (simulating an unacknowledged
+    // response field section on s4) and send GOAWAY(4) on the server control stream.
+    let val_a = "a".repeat(200);
+    let mut resp4 = ResponseHead::new(200).with_version(Version::Http3);
+    resp4.headers.push(
+        HeaderName::from_static("x-srv-pinned!").unwrap(),
+        HeaderValue::from_bytes(val_a.as_bytes()).unwrap(),
+    );
+    let mut srv_qenc_bytes = Vec::new();
+    {
+        let sslot = server.conns[sh.0].as_mut().unwrap();
+        let _ = sslot
+            .h3
+            .qpack_enc
+            .encode_response(s4, &resp4, &mut srv_qenc_bytes);
+        let _ = sslot
+            .h3
+            .frame_enc
+            .encode_goaway(4, &mut sslot.h3.local_control_out);
+        sslot.h3.flush_critical_streams(&mut sslot.quic);
+    }
+    assert!(!srv_qenc_bytes.is_empty());
+    server.drive_connection(sh, now, 1, &mut s_ev, &mut s_tx);
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut c_tx,
+        &mut s_tx,
+        &mut c_ev,
+        &mut s_ev,
+        None,
+        false,
+    );
+
+    // Client aborted s4 as guaranteed_unprocessed and kept s0 active.
+    assert!(c_ev.iter().any(|e| matches!(
+        e,
+        H3EndpointEvent::H3 {
+            event: H3Event::StreamReset {
+                stream_id,
+                error: ProtocolError::RefusedStream,
+                guaranteed_unprocessed: true,
+                ..
+            },
+            ..
+        } if *stream_id == s4
+    )));
+    assert_eq!(client.h3_conn(ch).unwrap().active_stream_count(), 1);
+
+    // Server observed QUIC RESET_STREAM / STOP_SENDING on s4 from client's GOAWAY abort.
+    assert!(
+        s_ev.iter().any(|e| matches!(
+            e,
+            H3EndpointEvent::H3 {
+                event: H3Event::StreamReset { stream_id, .. }
+                    | H3Event::SendStopped { stream_id, .. },
+                ..
+            } if *stream_id == s4
+        )),
+        "client GOAWAY abort must reset/stop underlying QUIC stream s4: {s_ev:?}"
+    );
+    assert_eq!(server.h3_conn(sh).unwrap().active_stream_count(), 1);
+
+    // Server's QpackEncoder received StreamCancellation(s4) on client's QPACK decoder stream,
+    // unpinning s4's 245-byte entry so a subsequent 245-byte dynamic response on s0 can evict it.
+    let val_b = "b".repeat(200);
+    let mut resp0 = ResponseHead::new(200).with_version(Version::Http3);
+    resp0.headers.push(
+        HeaderName::from_static("x-evicted-ok!").unwrap(),
+        HeaderValue::from_bytes(val_b.as_bytes()).unwrap(),
+    );
+    let mut s0_qenc_bytes = Vec::new();
+    {
+        let sslot = server.conns[sh.0].as_mut().unwrap();
+        let _ = sslot
+            .h3
+            .qpack_enc
+            .encode_response(s0, &resp0, &mut s0_qenc_bytes);
+    }
+    assert!(
+        !s0_qenc_bytes.is_empty(),
+        "client GOAWAY abort must emit QPACK StreamCancellation to unpin s4's 245-byte entry"
+    );
+}

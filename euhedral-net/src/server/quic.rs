@@ -1046,6 +1046,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                         self.send_h3_response_and_body(
                             state, handle, stream_id, &resp_head, body, true,
                         );
+                        self.stop_h3_recv(state, handle, stream_id);
                     }
                     RouteDecision::Handle {
                         method,
@@ -1064,6 +1065,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                                 Some(&head),
                             );
                             self.send_h3_error_reply(state, handle, stream_id, &reply);
+                            self.stop_h3_recv(state, handle, stream_id);
                             return;
                         }
                         self.open_h3_stream(
@@ -1116,6 +1118,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                         req_head.as_ref(),
                     );
                     self.send_h3_error_reply(state, handle, stream_id, &reply);
+                    self.stop_h3_recv(state, handle, stream_id);
                     if let Some(mut s) = state.streams.remove(&key) {
                         state.token_to_stream.remove(&s.token);
                         s.close_tx_budget();
@@ -1462,19 +1465,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
 
         if response_done {
             if !request_ended {
-                let now = state.now();
-                let mut events = Vec::new();
-                let mut transmits = Vec::new();
-                let _ = state.core.stop_recv(
-                    handle,
-                    now,
-                    stream_id,
-                    H3ErrorCode::NoError,
-                    &mut events,
-                    &mut transmits,
-                );
-                self.flush_transmits(state, &mut transmits);
-                self.process_endpoint_events(state, &mut events);
+                self.stop_h3_recv(state, handle, stream_id);
             }
         } else if already_sent {
             let now = state.now();
@@ -1494,19 +1485,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
             let reply = self.format_error_reply(state, 500, origin, req_head.as_ref());
             self.send_h3_error_reply(state, handle, stream_id, &reply);
             if !request_ended {
-                let now = state.now();
-                let mut events = Vec::new();
-                let mut transmits = Vec::new();
-                let _ = state.core.stop_recv(
-                    handle,
-                    now,
-                    stream_id,
-                    H3ErrorCode::NoError,
-                    &mut events,
-                    &mut transmits,
-                );
-                self.flush_transmits(state, &mut transmits);
-                self.process_endpoint_events(state, &mut events);
+                self.stop_h3_recv(state, handle, stream_id);
             }
         }
 
@@ -1706,19 +1685,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 };
                 self.send_h3_error_reply(state, handle, stream_id, &reply);
                 if !request_ended {
-                    let now = state.now();
-                    let mut events = Vec::new();
-                    let mut transmits = Vec::new();
-                    let _ = state.core.stop_recv(
-                        handle,
-                        now,
-                        stream_id,
-                        H3ErrorCode::NoError,
-                        &mut events,
-                        &mut transmits,
-                    );
-                    self.flush_transmits(state, &mut transmits);
-                    self.process_endpoint_events(state, &mut events);
+                    self.stop_h3_recv(state, handle, stream_id);
                 }
                 finished = true;
                 force_remove = true;
@@ -1799,6 +1766,27 @@ impl<H: HttpService> QuicEndpointSource<H> {
         let mut head = ResponseHead::new(reply.status).with_version(Version::Http3);
         head.headers = reply.headers.clone();
         self.send_h3_response_and_body(state, handle, stream_id, &head, reply.body.clone(), true);
+    }
+
+    fn stop_h3_recv(
+        self: &Arc<Self>,
+        state: &mut QuicState<H>,
+        handle: ConnectionHandle,
+        stream_id: u64,
+    ) {
+        let now = state.now();
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        let _ = state.core.stop_recv(
+            handle,
+            now,
+            stream_id,
+            H3ErrorCode::NoError,
+            &mut events,
+            &mut transmits,
+        );
+        self.flush_transmits(state, &mut transmits);
+        self.process_endpoint_events(state, &mut events);
     }
 
     fn format_error_reply(

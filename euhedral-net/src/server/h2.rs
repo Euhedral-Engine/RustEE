@@ -73,10 +73,13 @@ impl<H: HttpService> TcpConnSource<H> {
                             && let ConnProto::Http2(h2) = &mut conn.proto
                         {
                             let has_body = !body.is_empty();
-                            if h2.send_response(stream_id, &resp_head, !has_body).is_ok()
-                                && has_body
-                            {
-                                let _ = h2.send_data(stream_id, body, true);
+                            if h2.send_response(stream_id, &resp_head, !has_body).is_ok() {
+                                if has_body {
+                                    let _ = h2.send_data(stream_id, body, true);
+                                }
+                                if !end_stream {
+                                    h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
+                                }
                             }
                         }
                     }
@@ -98,6 +101,12 @@ impl<H: HttpService> TcpConnSource<H> {
                                 Some(&head),
                             );
                             self.send_h2_error_reply(state, stream_id, &reply);
+                            if !end_stream
+                                && let Some(conn) = state.conn.as_mut()
+                                && let ConnProto::Http2(h2) = &mut conn.proto
+                            {
+                                h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
+                            }
                             return;
                         }
                         self.open_h2_stream(
@@ -169,6 +178,9 @@ impl<H: HttpService> TcpConnSource<H> {
                     );
                     self.send_h2_error_reply(state, stream_id, &reply);
                     if let Some(conn) = state.conn.as_mut() {
+                        if !end_stream && let ConnProto::Http2(h2) = &mut conn.proto {
+                            h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
+                        }
                         conn.h2_id_to_gen.remove(&stream_id);
                         if let Some(s) = conn.streams.remove(&gen_id) {
                             s.close_tx_budget();

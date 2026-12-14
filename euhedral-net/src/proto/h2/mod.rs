@@ -1347,6 +1347,7 @@ impl H2Conn {
             let wire_opened = s.wire_opened;
             let peer_open = s.state.can_recv();
             self.remove_stream(stream_id);
+            self.flood.credit_stream_completed();
             if wire_opened {
                 if peer_open {
                     self.record_locally_reset_peer_open(stream_id);
@@ -1786,6 +1787,12 @@ impl H2Conn {
             if !stream.state.can_recv() {
                 reset_code = Some(H2ErrorCode::StreamClosed);
             } else {
+                // Record peer END_STREAM before stream-level checks so a reset triggered by an
+                // END_STREAM frame never records the already-closed peer half in
+                // locally_reset_peer_open.
+                if end_stream {
+                    stream.mark_remote_end_stream();
+                }
                 stream.recv_window -= flow_len as i32;
                 if flow_len > 0 && stream.recv_window < 0 {
                     reset_code = Some(H2ErrorCode::FlowControlError);
@@ -1840,7 +1847,6 @@ impl H2Conn {
                     if reset_code.is_none() {
                         stream.received_body_bytes = next_body;
                         if end_stream {
-                            stream.mark_remote_end_stream();
                             now_closed = stream.state == H2StreamState::Closed;
                         }
                     }
@@ -1954,6 +1960,12 @@ impl H2Conn {
                 self.reset_active_stream(stream_id, H2ErrorCode::StreamClosed, events);
                 return Ok(());
             }
+            if end_stream {
+                self.streams
+                    .get_mut(slot)
+                    .expect("slot exists")
+                    .mark_remote_end_stream();
+            }
 
             if final_head_received {
                 // Trailers (RFC 9113 section 8.1): MUST carry END_STREAM.
@@ -1977,11 +1989,8 @@ impl H2Conn {
                     self.reset_active_stream(stream_id, H2ErrorCode::ProtocolError, events);
                     return Ok(());
                 }
-                let now_closed = {
-                    let s = self.streams.get_mut(slot).expect("slot exists");
-                    s.mark_remote_end_stream();
-                    s.state == H2StreamState::Closed
-                };
+                let now_closed =
+                    self.streams.get(slot).expect("slot exists").state == H2StreamState::Closed;
                 if now_closed {
                     self.remove_stream(stream_id);
                     self.flood.credit_stream_completed();
@@ -2048,9 +2057,6 @@ impl H2Conn {
                     } else {
                         validated.content_length
                     };
-                    if end_stream {
-                        s.mark_remote_end_stream();
-                    }
                     s.state == H2StreamState::Closed
                 };
                 if now_closed {
