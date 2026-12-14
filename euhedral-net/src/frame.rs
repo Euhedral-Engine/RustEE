@@ -768,7 +768,9 @@ impl StreamTxBudget {
         }
         let mut cur = self.unsent_bytes.load(Ordering::Acquire);
         loop {
-            let next = cur.saturating_add(bytes);
+            let Some(next) = cur.checked_add(bytes) else {
+                return ReserveOutcome::Full;
+            };
             if next > self.cap {
                 return ReserveOutcome::Full;
             }

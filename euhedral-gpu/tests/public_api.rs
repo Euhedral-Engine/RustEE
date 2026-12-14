@@ -13,8 +13,6 @@ use euhedral_gpu::error::GpuError;
 use euhedral_gpu::event_pool::pool::EventPool;
 use euhedral_gpu::graph_cache::eviction::lfu::LfuEviction;
 use euhedral_gpu::graph_cache::eviction::lru::LruEviction;
-use euhedral_gpu::graph_cache::owned::GraphCache;
-use euhedral_gpu::graph_cache::shared::SharedGraphCache;
 use euhedral_gpu::lanes::kept::Kept;
 use euhedral_gpu::module_cache::{KeyMaterial, cache_key};
 use euhedral_gpu::shape::{CopyKind, ShapeHasher};
@@ -174,25 +172,26 @@ fn fake_and_graph_cache_submodules_are_public() {
     use euhedral_gpu::fake::lane::{FakeLaneEnqueue, FakeRawStream};
     use euhedral_gpu::fake::module::{FakeKernel, FakeModule};
     use euhedral_gpu::fake::stream::{FakeQueue, FakeStream};
+    use euhedral_gpu::graph_cache::owned::GraphCache;
+    use euhedral_gpu::graph_cache::shared::SharedGraphCache;
 
     let owned = GraphCache::<FakeGpu, u64>::with_capacity(8);
     let shared = SharedGraphCache::<FakeGpu, u64>::with_capacity(8);
     assert_eq!(owned.capacity(), 8);
     assert_eq!(shared.capacity(), 8);
 
-    fn _assert_fake_types(
-        _e: Option<FakeEnqueue<'_>>,
-        _g: Option<FakeGraph>,
-        _s: Option<FakeSequence<'_>>,
-        _le: Option<FakeLaneEnqueue<'_>>,
-        _rs: Option<FakeRawStream>,
-        _k: Option<FakeKernel>,
-        _m: Option<FakeModule>,
-        _q: Option<FakeQueue>,
-        _st: Option<FakeStream>,
-    ) {
-    }
-    _assert_fake_types(None, None, None, None, None, None, None, None, None);
+    let names = [
+        std::any::type_name::<FakeEnqueue<'_>>(),
+        std::any::type_name::<FakeGraph>(),
+        std::any::type_name::<FakeSequence<'_>>(),
+        std::any::type_name::<FakeLaneEnqueue<'_>>(),
+        std::any::type_name::<FakeRawStream>(),
+        std::any::type_name::<FakeKernel>(),
+        std::any::type_name::<FakeModule>(),
+        std::any::type_name::<FakeQueue>(),
+        std::any::type_name::<FakeStream>(),
+    ];
+    assert!(names.iter().all(|name| !name.is_empty()));
 }
 
 #[cfg(feature = "cuda")]
@@ -246,18 +245,17 @@ fn cuda_submodules_nvrtc_helpers_and_fault_classification_are_public() {
     ));
 
     // Verify all CUDA submodules are reachable.
-    fn _assert_cuda_types(
-        _e: Option<CudaEnqueue<'_>>,
-        _g: Option<CudaGraph>,
-        _s: Option<CudaSequence<'_>>,
-        _le: Option<CudaLaneEnqueue<'_>>,
-        _k: Option<CudaKernel>,
-        _m: Option<CudaModule>,
-        _q: Option<CudaQueue>,
-        _st: Option<CudaStream>,
-    ) {
-    }
-    _assert_cuda_types(None, None, None, None, None, None, None, None);
+    let names = [
+        std::any::type_name::<CudaEnqueue<'_>>(),
+        std::any::type_name::<CudaGraph>(),
+        std::any::type_name::<CudaSequence<'_>>(),
+        std::any::type_name::<CudaLaneEnqueue<'_>>(),
+        std::any::type_name::<CudaKernel>(),
+        std::any::type_name::<CudaModule>(),
+        std::any::type_name::<CudaQueue>(),
+        std::any::type_name::<CudaStream>(),
+    ];
+    assert!(names.iter().all(|name| !name.is_empty()));
     // Verify `cuda::launch`, `cuda::retire`, and `cuda::tensor_map` are public modules.
     #[allow(unused_imports)]
     use euhedral_gpu::cuda::{launch, retire, tensor_map};

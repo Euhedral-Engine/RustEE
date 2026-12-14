@@ -83,15 +83,14 @@ fn cuda_backends_and_copier_submodules_are_public() {
     }
 
     // Verify public types and Device::reclaim_deferred method signature compile through submodule paths.
-    fn _assert_types(
-        _dm: Option<DeviceMemory>,
-        _ph: Option<PinnedHost>,
-        _sp: Option<StreamPool>,
-        _vmm: Option<Vmm>,
-        _vb: Option<VmmBlock>,
-        _sc: Option<StreamCopier>,
-        _reclaim: fn(&Device) -> bool,
-    ) {
-    }
-    _assert_types(None, None, None, None, None, None, Device::reclaim_deferred);
+    let names = [
+        std::any::type_name::<DeviceMemory>(),
+        std::any::type_name::<PinnedHost>(),
+        std::any::type_name::<StreamPool>(),
+        std::any::type_name::<Vmm>(),
+        std::any::type_name::<VmmBlock>(),
+        std::any::type_name::<StreamCopier>(),
+    ];
+    assert!(names.iter().all(|name| !name.is_empty()));
+    let _reclaim: fn(&Device) -> bool = Device::reclaim_deferred;
 }

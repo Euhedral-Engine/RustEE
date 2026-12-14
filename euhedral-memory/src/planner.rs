@@ -1164,7 +1164,7 @@ impl Planner {
     /// Returns the priority of a live `owner`, or `None` if `owner` is unknown or has ended.
     pub fn priority_of(&self, owner: OwnerId) -> Option<Priority> {
         let s = self.slots.get(owner.slot as usize)?;
-        if !s.live() || !s.is(owner) {
+        if !s.is(owner) || !s.live() {
             return None;
         }
         let prio = Priority(s.priority.load(Ordering::Acquire));

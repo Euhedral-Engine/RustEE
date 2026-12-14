@@ -282,6 +282,16 @@ fn ready_queue_and_weak_ready_sink_refuse_after_drop_or_finish() {
     let downstream = DownstreamSlot::new();
     let sum = Arc::new(AtomicUsize::new(0));
 
+    // Attach a receiver so `drain_to_receiver` can be exercised directly.
+    let step = StepClock::new();
+    let source = CustomActor::new(Clock::stepped(step), sum.clone());
+    let rx = CollectingReceiver::new();
+    downstream.attach(source, rx.clone());
+
+    // `try_complete_if_drained` is a no-op before `finish` / `mark_finishing`, leaving the queue open.
+    assert!(!queue.try_complete_if_drained(&downstream));
+    assert!(!downstream.is_complete());
+
     let mk = |tag| {
         FrameBox::new(
             FrameHeader::new(tag),
@@ -293,6 +303,15 @@ fn ready_queue_and_weak_ready_sink_refuse_after_drop_or_finish() {
     };
     assert!(weak.offer(mk(3)).is_ok());
     assert!(queue.has_ready());
+
+    // `drain_to_receiver` with demand == 0 is a no-op returning `(0, false)`.
+    let fast_rx = downstream.fast_receiver().unwrap();
+    assert_eq!(
+        queue.drain_to_receiver(&downstream, &fast_rx, 0),
+        (0, false)
+    );
+    assert!(queue.has_ready());
+    assert!(rx.drain().is_empty());
 
     // Finish refuses new offers while allowing already-queued frames to drain.
     assert!(!queue.finish(&downstream));
@@ -328,6 +347,12 @@ fn stream_tx_budget_try_reserve_release_and_close() {
     budget.close();
     assert!(budget.is_closed());
     assert_eq!(budget.try_reserve(1), ReserveOutcome::Closed);
+
+    // Overflowing `cur + bytes` against `cap == usize::MAX` returns Full rather than saturating.
+    let huge = StreamTxBudget::new(usize::MAX, None);
+    assert_eq!(huge.try_reserve(100), ReserveOutcome::Reserved);
+    assert_eq!(huge.try_reserve(usize::MAX), ReserveOutcome::Full);
+    assert_eq!(huge.unsent_bytes(), 100);
 }
 
 #[cfg(feature = "tls")]

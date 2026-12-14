@@ -277,6 +277,9 @@ impl ReadyQueue {
     /// Completes `downstream` once `finishing` is set and no ready frame is peeked, queued, or
     /// mid-offer. Returns `true` if this call completed `downstream`.
     pub fn try_complete_if_drained(&self, downstream: &DownstreamSlot) -> bool {
+        if !self.finishing.load(Ordering::SeqCst) {
+            return false;
+        }
         loop {
             if downstream.is_complete() || self.entries.is_closed() {
                 return false;
@@ -372,6 +375,9 @@ impl ReadyQueue {
         receiver: &FastReceiverRef<'_>,
         demand: u64,
     ) -> (u64, bool) {
+        if demand == 0 || downstream.is_complete() {
+            return (0, false);
+        }
         let mut pushed = 0u64;
         if self.has_ready()
             && let Some(mut ready) = self.frames.try_enter()
