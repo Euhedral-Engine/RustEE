@@ -3,7 +3,7 @@
 use std::any::Any;
 
 use crate::api::check_pitched;
-use crate::hold::{Frozen, freeze};
+use crate::lanes::hold::{Frozen, freeze};
 use crate::shape::{CopyKind, ShapeHasher};
 use euhedral_graph::{LaneId, Marker};
 

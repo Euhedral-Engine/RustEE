@@ -32,20 +32,20 @@ The `graph_cache` module is public and modular so callers can swap eviction poli
   - [`LfuEviction`](../../../../euhedral-gpu/src/graph_cache/eviction/lfu.rs): exact global `O(log n)` LFU with exact LRU tie-breaking via `IndexedHeap<(u64, u64)>` (`(freq, seq)`), preserving frequency and recency across `on_pin` / `on_unpin` (including hits while pinned).
 - **Owned `GraphCache<G, K, E = LruEviction<K>>`:** Single-owner (`&mut self`, not thread safe) wrapper directly over `CacheCore` (`capacity = 128` default; `with_eviction`, `with_capacity_and_eviction`, `capacity`, `eviction`, `eviction_mut`). Replayed and re-recorded hits notify the policy; evicted and `retain`-removed graphs move to a stale list freed on `free_stale`.
 - **Multi-worker `SharedGraphCache<G, K, E = LruEviction<K>>`:** Thread-safe (`&self`, `Send + Sync`, requiring `E: EvictionPolicy<K> + Send`) wrapper guarding `CacheCore` and `GraphStats` with `ClaimCell` (`euhedral-data-structures`) and `spin_wait::await_while` (`euhedral-core`). Supports `with_eviction`, `with_capacity_and_eviction`, and `with_capacity_age_out_and_eviction`. Every device call (`update`, `unchanged`, `fingerprint`, `record_on`, `rerecord_on`, `replay_on`, `submit_held`), `retain` predicate call, and `G::Graph` drop executes strictly outside the claim guard.
-  - Because a `CUgraphExec` can only be updated/launched by one thread at a time, concurrent workers running the same key check out distinct graph instances via an RAII `Lease` (pinning the slot against eviction while in use) and move kept host buffers into the caller's [`GraphHold`](../../../../euhedral-gpu/src/hold.rs) (dropped in `Stage::retired`).
+  - Because a `CUgraphExec` can only be updated/launched by one thread at a time, concurrent workers running the same key check out distinct graph instances via an RAII `Lease` (pinning the slot against eviction while in use) and move kept host buffers into the caller's [`GraphHold`](../../../../euhedral-gpu/src/lanes/hold.rs) (dropped in `Stage::retired`).
   - Keys record on their **second sighting**; if no idle instance of the key is available, a worker reserves capacity via an RAII `Reservation` (evicting the policy's chosen unpinned idle instance when at capacity, or running directly if every slot is checked out or recording) and records its own instance without waiting on peers.
   - Keys failing capture `MAX_FAILED_RECORDINGS` times consecutively (or requesting `raw_stream()`) are marked unrecordable and automatically age out after `failed_age_out_uses` completed cache uses (`GraphStats::aged_out_unrecordable`). Plain sighting records are bounded separately so sighting churn never forgets a live unrecordable key.
   - `set_replay_as_recorded(true)` skips running the body closure on hits in release builds when `K` completely determines all arguments, while still running a verification pass in debug builds and panicking on any mismatch.
 
-### Private-Stream Fork/Join Workaround on Shared CUDA Lanes (`src/cuda/stream.rs`, `src/handles.rs`)
+### `SubmitGate` Serialization on Shared CUDA Lanes (`src/lanes/submit_gate.rs`, `src/cuda/lane.rs`, `src/cuda/graph.rs`)
 
 Under multi-threaded concurrent submission to a single `CUstream`, NVIDIA's CUDA 13.4 driver exhibits an ordering hazard where `cuGraphLaunch` can overtake a `cuStreamWaitEvent` issued immediately before it on the **same OS thread**.
 
-Therefore, replaying a graph on a shared `CudaQueue` **never** calls `cuGraphLaunch` directly on the shared `CUstream`:
-1. The worker pops a private `CUstream` from the lane's lock-free handle stock ([`src/handles.rs`](../../../../euhedral-gpu/src/handles.rs), Loom-modeled; same stock used for shadow capture streams).
-2. Records a fork event on the shared lane and awaits it on the private stream.
-3. Enqueues cross-lane marker waits and `cuGraphLaunch` exclusively on that single-caller private stream.
-4. Records a join event on the private stream, awaits it back on the shared lane, returns the private stream to the stock, and records the shared lane's output `Marker` after the join.
+Each shared `CudaQueue` guards `lane.raw` with a public, zero-`unsafe`, writer-prioritized shared/exclusive atomic [`SubmitGate`](../../../../euhedral-gpu/src/lanes/submit_gate.rs):
+1. Plain shared-lane kernel launches, copies, and memsets acquire a short `SharedSubmitGuard`, running concurrently across workers.
+2. `CudaGraph::replay_on` acquires an `ExclusiveSubmitGuard` across cross-lane marker waits (`cuStreamWaitEvent`) and `cuGraphLaunch` directly on `lane.raw`.
+3. `Lane::submit_marked_after` pre-acquires `ExclusiveSubmitGuard` when `waits` is non-empty, and `LaneStream::raw_stream()` acquires `ExclusiveSubmitGuard` for the remainder of the submission closure so library calls serialize safely on `lane.raw`.
+4. Shared-lane graph capture (`record_on` / `rerecord_on`) creates a temporary non-blocking capture shadow stream and destroys it when `CudaSequence` drops after `cuStreamEndCapture`.
 
 ---
 

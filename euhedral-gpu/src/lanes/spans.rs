@@ -1,17 +1,8 @@
-//! Timed spans: the bookkeeping behind [`Stream::span_begin`](crate::Stream::span_begin).
-//!
-//! A span times a stretch of one stream's work. The owner opens it before the work and closes it after, then polls for the
-//! duration from the same stream's source, whenever it enters: the poll reads the end once (a query, never a wait), so a
-//! span is read only after its end was reached. A stream keeps a fixed number of spans in flight
-//! ([`StreamOptions::spans`](crate::StreamOptions::spans)); an open or unread span holds its slot until it is read or cancelled.
-//! Nothing here allocates after the stream is opened: the slots are plain fields of the single owner.
+//! Timed span handles and single-owner slot bookkeeping for [`Stream::span_begin`](crate::Stream::span_begin).
 
+use euhedral_data_structures::collections::IndexPool;
 use euhedral_graph::QueueId;
 
-#[cfg(any(test, feature = "fake", feature = "cuda"))]
-use euhedral_data_structures::collections::IndexPool;
-
-#[cfg(any(test, feature = "fake", feature = "cuda"))]
 use crate::GpuError;
 
 /// A timed span of a stream's work: opened by `span_begin`, closed by `span_end`, read by `span_poll`.
@@ -23,13 +14,12 @@ pub struct Span {
 }
 
 impl Span {
-    /// The slot of the stream's ring this span holds.
+    /// Returns the slot index this span holds in its [`SpanBook`].
     pub fn slot(&self) -> usize {
         self.slot as usize
     }
 }
 
-#[cfg(any(test, feature = "fake", feature = "cuda"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Free,
@@ -37,21 +27,20 @@ enum State {
     Closed,
 }
 
-/// The slots of one stream's spans.
+/// Single-owner slot bookkeeping for a stream's timed spans.
 ///
-/// Free slots are tracked in a preallocated [`IndexPool`], so opening, closing, querying, and releasing
-/// a span all run in `O(1)` time without allocating after construction.
-#[cfg(any(test, feature = "fake", feature = "cuda"))]
+/// Not thread safe (`&mut self`). Tracks free slots in a preallocated [`IndexPool`] for `O(1)`
+/// open, close, query, and release without steady-state allocations.
 #[derive(Debug)]
-pub(crate) struct SpanBook {
+pub struct SpanBook {
     stream: QueueId,
     slots: Vec<(State, u32)>,
     free: IndexPool,
 }
 
-#[cfg(any(test, feature = "fake", feature = "cuda"))]
 impl SpanBook {
-    pub(crate) fn new(stream: QueueId, slots: u32) -> Self {
+    /// Creates a span book for `stream` with `slots` reusable span slots.
+    pub fn new(stream: QueueId, slots: u32) -> Self {
         let count = slots as usize;
         SpanBook {
             stream,
@@ -60,8 +49,9 @@ impl SpanBook {
         }
     }
 
-    /// Takes a free slot in `O(1)` time: `Err(Busy)` when every slot is open or unread, `Err(Invalid)` for a stream with none.
-    pub(crate) fn begin(&mut self) -> Result<Span, GpuError> {
+    /// Acquires a free slot in `O(1)` time. Returns `Err(GpuError::Busy)` when full, or
+    /// `Err(GpuError::Invalid)` when `slots == 0`.
+    pub fn begin(&mut self) -> Result<Span, GpuError> {
         if self.slots.is_empty() {
             return Err(GpuError::Invalid(
                 "this stream keeps no timed spans (StreamOptions::spans is 0)".into(),
@@ -91,20 +81,20 @@ impl SpanBook {
         }
     }
 
-    /// Closes an open span.
-    pub(crate) fn end(&mut self, span: Span) -> Result<usize, GpuError> {
+    /// Transitions an open span to closed and returns its slot index.
+    pub fn end(&mut self, span: Span) -> Result<usize, GpuError> {
         let at = self.check(span, State::Open)?;
         self.slots[at].0 = State::Closed;
         Ok(at)
     }
 
-    /// The slot of a closed span, to be read.
-    pub(crate) fn closed(&self, span: Span) -> Result<usize, GpuError> {
+    /// Validates a closed span and returns its slot index.
+    pub fn closed(&self, span: Span) -> Result<usize, GpuError> {
         self.check(span, State::Closed)
     }
 
-    /// Frees a span's slot (read, or canceled) in `O(1)` time; the span's handle is stale from here.
-    pub(crate) fn release(&mut self, span: Span) -> Result<(), GpuError> {
+    /// Releases an open or closed span slot in `O(1)` time, invalidating stale handles.
+    pub fn release(&mut self, span: Span) -> Result<(), GpuError> {
         let at = span.slot as usize;
         let Some(&(state, generation)) = self.slots.get(at) else {
             return Err(GpuError::Invalid(
@@ -124,5 +114,5 @@ impl SpanBook {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/spans.rs"]
+#[path = "../../tests/unit/spans.rs"]
 mod tests;

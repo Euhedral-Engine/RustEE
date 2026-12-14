@@ -47,7 +47,7 @@ RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-graph --release --lib
   sequencer::loom stage_graph::loom lanes::loom
 
 RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-gpu --release --lib -- \
-  event_pool::loom handles::loom
+  event_pool::loom
 ```
 
 **Important Loom limitation on `SeqCst`:** Loom models `Ordering::SeqCst` loads/stores with acquire-release semantics rather than enforcing a global sequential-consistency StoreLoad order. Protocols that rely on a `SeqCst` Dekker handshake (`ClaimGuard::release_seq_cst`) therefore pair their Loom mutual-exclusion/visibility model with high-iteration native-thread stress tests (`cargo test --release ...`).

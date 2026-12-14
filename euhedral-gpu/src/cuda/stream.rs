@@ -6,15 +6,16 @@ use std::time::Duration;
 use euhedral_graph::{FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline};
 use euhedral_memory::cuda::{CuEvent, CuStream, Device, STREAM_NON_BLOCKING};
 
-use crate::handles::HandlePool;
-use crate::kept::Kept;
-use crate::retire::Retirements;
-use crate::spans::{Span, SpanBook};
-use crate::{GpuError, POISONED_STATUS, RetireTicket, Stream, StreamOptions, StreamPriority};
-
-use super::{CudaEnqueue, CudaGpu, from_cuda, note_unrecoverable};
 use crate::event_pool::{EventPool, EventQuery, SlotReservation};
-use crate::hold::Frozen;
+use crate::lanes::SubmitGate;
+use crate::lanes::kept::Kept;
+use crate::lanes::spans::{Span, SpanBook};
+use crate::retire::Retirements;
+use crate::{
+    GpuError, POISONED_STATUS, RetireNotify, RetireTicket, Stream, StreamOptions, StreamPriority,
+};
+
+use super::{CudaEnqueue, CudaGpu, from_cuda};
 
 /// `CU_EVENT_DISABLE_TIMING`: the events only mark completion.
 const EVENT_DISABLE_TIMING: u32 = 2;
@@ -158,38 +159,10 @@ pub struct CudaQueue {
     /// The rings of the lanes the opening call made, at their lane ids; the ids below the call's first lane are
     /// `None`. An await accepts only these lanes' markers.
     lanes: Arc<[Option<Arc<LaneRing>>]>,
-    /// The private streams of this lane, stocked: a worker takes one to replay a graph or to capture on, uses it alone,
-    /// and gives it back (see [`Fork`]).
-    forks: HandlePool,
-    /// How many private streams were ever made (a test asks: a stream is made only when more workers overlap than ever did).
-    forks_made: std::sync::atomic::AtomicUsize,
-    /// A test hook: the next join of a private stream back into this lane fails.
-    #[cfg(feature = "test-hooks")]
-    fail_join: std::sync::atomic::AtomicBool,
+    /// Writer-prioritized gate allowing concurrent plain launches while serializing waits + graph
+    /// launches and lent raw-stream library calls on `self.raw`.
+    pub(crate) gate: SubmitGate,
 }
-
-/// The private streams a lane keeps stocked. A stream beyond them (more exist than slots: more workers replaying at once
-/// than this) goes to an overflow list and is destroyed with the lane, never on the thread that gave it back.
-const FORKS_STOCKED: usize = 256;
-
-/// A private stream of a lane, with the two events that fork it from the lane and join it back.
-///
-/// Several threads submitting to one stream let a `cuGraphLaunch` overtake the `cuStreamWaitEvent` its own thread issued
-/// just before it (seen with driver 615.71.09 on CUDA 13.4: a graph's work then runs before what it waited for; plain
-/// launches, a single submitter per stream, and a wait and launch locked together do not do it). So a replay never launches
-/// on the lane: its worker forks a stream of its own from the lane (an event recorded on the lane, awaited by the private
-/// stream), does its cross-lane waits and the launch there, and joins the lane back (an event recorded on the private
-/// stream, awaited by the lane); the marker is recorded on the lane after the join. One stream is used by one worker at a
-/// time, so each launches alone on its stream. The same streams are the shadow streams a recording captures on.
-#[derive(Debug)]
-pub(crate) struct Fork {
-    pub(crate) stream: CuStream,
-    pub(crate) fork: CuEvent,
-    pub(crate) join: CuEvent,
-}
-
-// SAFETY: driver handles of the primary context, used by one thread at a time (taken from the stock, given back).
-unsafe impl Send for Fork {}
 
 // SAFETY: the stream handle belongs to the primary context and is usable from any thread with it current; everything
 // else is atomics, immutable, or reached through a claim.
@@ -198,101 +171,10 @@ unsafe impl Send for CudaQueue {}
 unsafe impl Sync for CudaQueue {}
 
 impl CudaQueue {
-    /// A private stream of this lane: one of the stock, else a new one. The context is current. Give it back with
-    /// [`give_fork`](Self::give_fork).
-    pub(crate) fn take_fork(&self) -> Result<Box<Fork>, GpuError> {
-        if let Some(handle) = self.forks.take() {
-            // SAFETY: the handle was made by `Box::into_raw` below and is held by no one else once taken.
-            return Ok(unsafe { Box::from_raw(handle as *mut Fork) });
-        }
-        let f = &self.gpu.device().driver.fns;
-        let mut stream: CuStream = std::ptr::null_mut();
-        // SAFETY: an out pointer; the context is current.
-        self.gpu.check("cuStreamCreate", unsafe {
-            (f.stream_create)(&mut stream, STREAM_NON_BLOCKING)
-        })?;
-        let mut events: [CuEvent; 2] = [std::ptr::null_mut(); 2];
-        for at in 0..2 {
-            // SAFETY: an out pointer; the context is current. `2` is `CU_EVENT_DISABLE_TIMING`.
-            let made = self.gpu.check("cuEventCreate", unsafe {
-                (f.event_create)(&mut events[at], 2)
-            });
-            if let Err(e) = made {
-                // SAFETY: handles made above, unused.
-                unsafe {
-                    for event in &events[..at] {
-                        (f.event_destroy)(*event);
-                    }
-                    (f.stream_destroy)(stream);
-                }
-                return Err(e);
-            }
-        }
-        self.forks.created();
-        self.forks_made
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Box::new(Fork {
-            stream,
-            fork: events[0],
-            join: events[1],
-        }))
-    }
-
-    /// Gives a private stream back to the stock (to the overflow list when more streams exist than slots: it is destroyed
-    /// with the lane, never here). Whatever was enqueued on the stream stays ordered on it; a stream that was capturing must
-    /// have ended its capture.
-    pub(crate) fn give_fork(&self, fork: Box<Fork>) {
-        let handle = Box::into_raw(fork);
-        if let Err(handle) = self.forks.give(handle as usize) {
-            self.forks.overflow(handle);
-        }
-    }
-
-    /// The lane's own driver stream. (A test hook: a library is never lent it.)
+    /// The lane's own driver stream (test hook).
     #[cfg(feature = "test-hooks")]
     pub fn raw_stream_for_tests(&self) -> CuStream {
         self.raw
-    }
-
-    /// How many private streams this lane ever made. (A test hook: a lane stocked with as many streams as there are
-    /// workers makes no more, however the workers race.)
-    #[cfg(feature = "test-hooks")]
-    pub fn forks_made(&self) -> usize {
-        self.forks_made.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// A test hook (feature `test-hooks`): stocks the lane with `count` private streams, making the ones its stock lacks.
-    #[cfg(feature = "test-hooks")]
-    pub fn stock_forks(&self, count: usize) -> Result<(), GpuError> {
-        let _c = self.gpu.device().enter().map_err(from_cuda)?;
-        let mut taken = Vec::with_capacity(count);
-        for _ in 0..count {
-            taken.push(self.take_fork()?);
-        }
-        for fork in taken {
-            self.give_fork(fork);
-        }
-        Ok(())
-    }
-
-    /// A test hook (feature `test-hooks`): the next join of a private stream back into this lane fails after the work
-    /// on it was queued, as a refused `cuEventRecord` would. One shot.
-    #[cfg(feature = "test-hooks")]
-    pub fn fail_next_join(&self) {
-        self.fail_join
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Whether the test hook asks the join to fail (and takes the request).
-    #[cfg(feature = "test-hooks")]
-    pub(crate) fn take_join_failure(&self) -> Option<GpuError> {
-        self.fail_join
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-            .then(|| GpuError::Call {
-                call: "cuEventRecord",
-                code: 1,
-                name: "failed by the test hook".into(),
-            })
     }
 
     /// Reserves a marker event slot ahead of the work it will follow. `Err(Busy)` before anything is submitted.
@@ -305,6 +187,7 @@ impl CudaQueue {
     /// context is current. Any thread may call it.
     pub(crate) fn mark_now(&self) -> Result<Marker, GpuError> {
         let claim = self.reserve()?;
+        let _shared = self.gate.enter_shared();
         self.record_claim(claim)
     }
 
@@ -367,168 +250,6 @@ impl CudaQueue {
     }
 }
 
-/// The private stream a submission on a shared lane lends for library calls, forked from the lane on the first request and
-/// joined back when the submission ends.
-///
-/// A library may call `cuGraphLaunch` internally, and a `cuGraphLaunch` on a stream that several threads submit to can
-/// overtake the `cuStreamWaitEvent` its own thread issued just before it (see [`Fork`]). So the lane's stream is never
-/// lent: the stream a library call gets is private to the closure, forked from the lane (an event recorded on the lane and
-/// awaited by it) so it is ordered after everything enqueued so far, and every operation the closure enqueues from then on
-/// goes to it too, so what follows the library call follows its work. When the submission ends the lane waits for it (an
-/// event recorded on it and awaited by the lane), and the marker is recorded after that.
-pub(crate) struct LaneFork<'a> {
-    queue: &'a CudaQueue,
-    fork: std::cell::RefCell<Option<Box<Fork>>>,
-    /// A fork that could not be made or joined: `finish` returns it, so the submission does not end without it.
-    failed: std::cell::RefCell<Option<GpuError>>,
-    /// Whether a join failed after work was queued on the private stream (see [`strand_fork`]).
-    stranded: std::cell::Cell<bool>,
-}
-
-impl std::fmt::Debug for LaneFork<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LaneFork")
-            .field("lent", &self.fork.borrow().is_some())
-            .finish()
-    }
-}
-
-impl<'a> LaneFork<'a> {
-    pub(crate) fn new(queue: &'a CudaQueue) -> Self {
-        Self {
-            queue,
-            fork: std::cell::RefCell::new(None),
-            failed: std::cell::RefCell::new(None),
-            stranded: std::cell::Cell::new(false),
-        }
-    }
-
-    /// Whether the join of the private stream failed with work queued on it: the device is unrecoverable, and what
-    /// the caller holds for that work must be kept forever (see [`strand_fork`]).
-    pub(crate) fn stranded(&self) -> bool {
-        self.stranded.get()
-    }
-
-    /// The stream the closure's operations go to: the lane's until a library asks for a stream, the private one after.
-    pub(crate) fn current(&self) -> CuStream {
-        match &*self.fork.borrow() {
-            Some(fork) => fork.stream,
-            None => self.queue.raw,
-        }
-    }
-
-    /// The private stream, forked from the lane on the first call. `None` if it could not be made (the submission then
-    /// ends with that error).
-    pub(crate) fn private(&self) -> Option<CuStream> {
-        if let Some(fork) = &*self.fork.borrow() {
-            return Some(fork.stream);
-        }
-        if self.failed.borrow().is_some() {
-            return None;
-        }
-        let made = (|| {
-            let fork = self.queue.take_fork()?;
-            let f = &self.queue.gpu.device().driver.fns;
-            // SAFETY: events and streams of this device; the private stream is this thread\'s alone; the context is current
-            // (the submission entered it).
-            let forked = unsafe {
-                self.queue
-                    .gpu
-                    .check("cuEventRecord", (f.event_record)(fork.fork, self.queue.raw))
-                    .and_then(|()| {
-                        self.queue.gpu.check(
-                            "cuStreamWaitEvent",
-                            (self.queue.gpu.fns.stream_wait_event)(fork.stream, fork.fork, 0),
-                        )
-                    })
-            };
-            match forked {
-                Ok(()) => Ok(fork),
-                Err(e) => {
-                    self.queue.give_fork(fork);
-                    Err(e)
-                }
-            }
-        })();
-        match made {
-            Ok(fork) => {
-                let stream = fork.stream;
-                *self.fork.borrow_mut() = Some(fork);
-                Some(stream)
-            }
-            Err(e) => {
-                *self.failed.borrow_mut() = Some(e);
-                None
-            }
-        }
-    }
-
-    /// Joins the private stream back into the lane (if one was lent) and gives it back. Once; returns what failed.
-    pub(crate) fn finish(&self) -> Result<(), GpuError> {
-        if let Some(fork) = self.fork.borrow_mut().take() {
-            let f = &self.queue.gpu.device().driver.fns;
-            // SAFETY: as in `private`; the private stream is still this thread's.
-            let joined = unsafe {
-                self.queue
-                    .gpu
-                    .check("cuEventRecord", (f.event_record)(fork.join, fork.stream))
-                    .and_then(|()| {
-                        self.queue.gpu.check(
-                            "cuStreamWaitEvent",
-                            (self.queue.gpu.fns.stream_wait_event)(self.queue.raw, fork.join, 0),
-                        )
-                    })
-            };
-            #[cfg(feature = "test-hooks")]
-            let joined = match self.queue.take_join_failure() {
-                Some(e) => Err(e),
-                None => joined,
-            };
-            match joined {
-                Ok(()) => self.queue.give_fork(fork),
-                Err(e) => {
-                    strand_fork(&self.queue.gpu, fork, &e, None);
-                    self.stranded.set(true);
-                    self.failed.borrow_mut().get_or_insert(e);
-                }
-            }
-        }
-        match self.failed.borrow_mut().take() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for LaneFork<'_> {
-    fn drop(&mut self) {
-        let _ = self.finish();
-    }
-}
-
-/// A private stream whose join back into its lane failed after work was queued on it. The lane does not wait for that
-/// work, so no marker the caller can wait on covers it, and the caller would conclude the work ended and free what it
-/// reads. Nothing here can wait (no `cuStreamSynchronize`), so the device is marked unrecoverable (later work is
-/// refused), the stream is never given back or destroyed, and `kept` (a clone of what the work reads, if any) is
-/// forgotten: those values are leaked on purpose.
-pub(crate) fn strand_fork(gpu: &CudaGpu, fork: Box<Fork>, err: &GpuError, kept: Frozen) {
-    note_unrecoverable(&gpu.poison, err);
-    std::mem::forget(fork);
-    std::mem::forget(kept);
-}
-
-/// Destroys a private stream and its events (after the work on it ended: its lane waited for the join).
-fn destroy_fork(gpu: &CudaGpu, fork: &Fork) {
-    let f = &gpu.device().driver.fns;
-    // SAFETY: handles made by `take_fork`, no longer in use; the context is current.
-    unsafe {
-        (f.stream_synchronize)(fork.stream);
-        (f.event_destroy)(fork.fork);
-        (f.event_destroy)(fork.join);
-        (f.stream_destroy)(fork.stream);
-    }
-}
-
 impl Drop for CudaQueue {
     /// The last handle is gone: the stream's work ends before the stream is destroyed. A retirement a lane armed holds
     /// its own clone of the cell the callback fills, so no callback can outlive what it writes.
@@ -536,13 +257,10 @@ impl Drop for CudaQueue {
         if let Ok(_c) = self.gpu.device().enter() {
             let f = &self.gpu.device().driver.fns;
             // SAFETY: the stream this value stands for, no longer in use; the context is current.
-            unsafe { (f.stream_synchronize)(self.raw) };
-            for handle in self.forks.drain() {
-                // SAFETY: the stock holds pointers made by `give_fork`, which no one else holds.
-                destroy_fork(&self.gpu, &unsafe { *Box::from_raw(handle as *mut Fork) });
+            unsafe {
+                (f.stream_synchronize)(self.raw);
+                (f.stream_destroy)(self.raw);
             }
-            // SAFETY: as above.
-            unsafe { (f.stream_destroy)(self.raw) };
         }
     }
 }
@@ -674,10 +392,7 @@ impl CudaStream {
                     lane,
                     raw,
                     lanes: lanes.clone(),
-                    forks: HandlePool::new(FORKS_STOCKED),
-                    forks_made: std::sync::atomic::AtomicUsize::new(0),
-                    #[cfg(feature = "test-hooks")]
-                    fail_join: std::sync::atomic::AtomicBool::new(false),
+                    gate: SubmitGate::new(),
                 }),
                 shadow: None,
                 retire: Retirements::default(),
@@ -876,6 +591,17 @@ impl Stream for CudaStream {
             let gpu = self.gpu.clone();
             let _c = gpu.device().enter().map_err(from_cuda)?;
             self.queue.arm_slot(slot)?;
+        }
+        Ok(self.retire.handoff())
+    }
+
+    fn arm_retirement_notify(&mut self, notify: Arc<dyn RetireNotify>) -> Result<u64, GpuError> {
+        if self.gpu.poison.get().is_some() {
+            notify.notify(POISONED_STATUS);
+        } else {
+            let gpu = self.gpu.clone();
+            let _c = gpu.device().enter().map_err(from_cuda)?;
+            self.queue.arm_notify(notify)?;
         }
         Ok(self.retire.handoff())
     }

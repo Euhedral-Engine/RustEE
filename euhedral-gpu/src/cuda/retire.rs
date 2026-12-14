@@ -33,7 +33,7 @@ use euhedral_data_structures::sync::HotScope;
 use euhedral_graph::RetireSlot;
 use euhedral_memory::cuda::{CuResult, CuStream};
 
-use crate::GpuError;
+use crate::{GpuError, RetireNotify};
 
 use super::stream::CudaQueue;
 
@@ -55,6 +55,27 @@ unsafe extern "system" fn trampoline_slot(_stream: CuStream, status: CuResult, u
     tell_slot(user, status);
 }
 
+/// Callback for a retirement armed with a [`RetireNotify`] target.
+///
+/// Makes no driver calls, takes no locks, and never executes or drops frames.
+fn tell_notify(user: *mut c_void, status: CuResult) {
+    let _hot = HotScope::enter();
+    // SAFETY: `user` is the pointer `arm_notify` made with `Box::into_raw(Box::new(notify))`,
+    // which this callback takes back once.
+    let notify = unsafe { Box::from_raw(user.cast::<Arc<dyn RetireNotify>>()) };
+    let _ = catch_unwind(AssertUnwindSafe(|| notify.notify(status)));
+    drop(notify);
+}
+
+/// `CUstreamCallback` of [`CudaQueue::arm_notify`].
+unsafe extern "system" fn trampoline_notify(
+    _stream: CuStream,
+    status: CuResult,
+    user: *mut c_void,
+) {
+    tell_notify(user, status);
+}
+
 impl CudaQueue {
     /// Enqueues a `cuStreamAddCallback` after the work enqueued so far that stores the work's status in `slot`. The
     /// context is current. Nothing is allocated: the user data is a clone of the `Arc`. The callback runs exactly once
@@ -71,6 +92,23 @@ impl CudaQueue {
         if armed.is_err() {
             // SAFETY: the driver refused the callback, so nothing else holds the reference made above.
             drop(unsafe { Arc::from_raw(user.cast::<RetireSlot>()) });
+        }
+        armed
+    }
+
+    /// Enqueues a `cuStreamAddCallback` after work enqueued so far that invokes `notify`. The
+    /// context is current. Reclaims the boxed trait object if the driver refuses the callback.
+    pub(crate) fn arm_notify(&self, notify: Arc<dyn RetireNotify>) -> Result<(), GpuError> {
+        let user = Box::into_raw(Box::new(notify)).cast::<c_void>();
+        let fns = &self.gpu.fns;
+        // SAFETY: a stream of this device; `user` is the boxed `Arc<dyn RetireNotify>` reclaimed
+        // once by `trampoline_notify`; the context is current.
+        let armed = self.gpu.check("cuStreamAddCallback", unsafe {
+            (fns.stream_add_callback)(self.raw, trampoline_notify, user, 0)
+        });
+        if armed.is_err() {
+            // SAFETY: the driver refused the callback, so nothing else holds the box made above.
+            drop(unsafe { Box::from_raw(user.cast::<Arc<dyn RetireNotify>>()) });
         }
         armed
     }

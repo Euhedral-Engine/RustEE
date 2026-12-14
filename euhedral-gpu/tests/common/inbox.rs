@@ -12,6 +12,7 @@ use euhedral_core::frames::{Failure, FrameBox};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{IngestSink, QueueIngestSink};
+use euhedral_gpu::{RetirePool, RetirePoolSpec};
 use euhedral_graph::{Deferrable, WorkPool};
 
 /// The receiver behind a sink: the frames a request delivers wait here for the worker.
@@ -76,9 +77,27 @@ pub fn pool_work<D: 'static, F: Deferrable>(pool: &WorkPool<D, F>, inbox: &Inbox
     run_delivered(inbox);
 }
 
+/// Delivers `pool` to a new inbox: the test thread is the pool's worker.
+pub fn retire_inbox<S: euhedral_gpu::Stream, T: Send + 'static>(
+    pool: &Arc<RetirePool<S, T>>,
+) -> Arc<Inbox> {
+    let inbox = Arc::new(Inbox::default());
+    pool.clone().add_downstream(inbox.clone());
+    inbox
+}
+
+/// One worker round over a [`RetirePool`]: a request, then the frames it delivered, run.
+pub fn retire_work<S: euhedral_gpu::Stream, T: Send + 'static>(
+    pool: &Arc<RetirePool<S, T>>,
+    inbox: &Inbox,
+) {
+    pool.request(u64::MAX);
+    run_delivered(inbox);
+}
+
 /// Retirements of owned streams, settled by the test thread as the pool's worker: a stream comes back with its ticket.
 pub struct Retirer<S: euhedral_gpu::Stream> {
-    pool: Arc<euhedral_gpu::RetirePool<S, ()>>,
+    pool: Arc<RetirePool<S, ()>>,
     inbox: Arc<Inbox>,
     done: Arc<Mutex<Vec<(S, euhedral_gpu::RetireTicket)>>>,
 }
@@ -86,10 +105,8 @@ pub struct Retirer<S: euhedral_gpu::Stream> {
 impl<S: euhedral_gpu::Stream> Retirer<S> {
     /// A continuation pool over `lanes`, which the streams armed here belong to.
     pub fn new(lanes: &Arc<euhedral_graph::LanePool>) -> Self {
-        let pool = Arc::new(
-            WorkPool::unattached(euhedral_gpu::retire_pool_spec::<S, ()>(lanes, 1)).unwrap(),
-        );
-        let inbox = pool_inbox(&pool);
+        let pool = RetirePool::<S, ()>::unattached(RetirePoolSpec::new(lanes.clone())).unwrap();
+        let inbox = retire_inbox(&pool);
         Self {
             pool,
             inbox,
@@ -109,7 +126,7 @@ impl<S: euhedral_gpu::Stream> Retirer<S> {
 
     /// One worker round: the streams whose retirements arrived, with their tickets, in the order they ran.
     pub fn settled(&self) -> Vec<(S, euhedral_gpu::RetireTicket)> {
-        pool_work(&self.pool, &self.inbox);
+        retire_work(&self.pool, &self.inbox);
         std::mem::take(&mut *self.done.lock().unwrap())
     }
 }
