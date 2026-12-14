@@ -2736,9 +2736,10 @@ impl AsyncIo {
     ///
     /// Each active operation's continuation runs once with its outcome (a [`Cancelled`] error, or
     /// its real completion if it finished before cancellation took effect), releasing its owned
-    /// buffers and captures before [`on_complete`](Self::on_complete) fires. When already idle
-    /// (`pending() == 0` with no active deadline timers), [`is_complete`](Self::is_complete)
-    /// becomes `true` and [`on_complete`](Self::on_complete) fires immediately. May follow
+    /// buffers and captures before [`on_complete`](Self::on_complete) fires. When already idle,
+    /// [`is_complete`](Self::is_complete) becomes `true` immediately, and
+    /// [`on_complete`](Self::on_complete) fires immediately on an unattached instance or once any
+    /// active worker visit leaves on an attached instance. May follow
     /// [`complete_gracefully`](Self::complete_gracefully) to cancel remaining in-flight work.
     /// Idempotent and thread safe.
     pub fn kill_all_and_complete(&self) {

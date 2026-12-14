@@ -26,8 +26,6 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
 use std::mem::{forget, replace, swap};
-#[cfg(test)]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -892,7 +890,7 @@ impl ResidentIndex {
     /// `Cell::dirty` (only `drain_dirty` clears `dirty` after detaching and reading `dirty_next`).
     fn refresh_cell(&mut self, mover: &Mover, index: usize) {
         #[cfg(test)]
-        mover.record_index_step();
+        mover.hooks.record_index_step();
         let c = &mover.cells[index];
         let state = c.state();
         let (target_evict, target_spilled, target_waiting) = match state {
@@ -1023,9 +1021,7 @@ pub struct Mover {
     /// busy, or the move could not start): the next pump is due, paced like the polling of copies.
     retry: AtomicBool,
     #[cfg(test)]
-    index_steps: AtomicU64,
-    #[cfg(test)]
-    after_dirty_swap: OnceLock<Arc<dyn Fn(u32) + Send + Sync>>,
+    hooks: tests::Hooks,
 }
 
 impl fmt::Debug for Mover {
@@ -1134,9 +1130,7 @@ impl Mover {
             pumped_frees: AtomicU64::new(frees),
             retry: AtomicBool::new(false),
             #[cfg(test)]
-            index_steps: AtomicU64::new(0),
-            #[cfg(test)]
-            after_dirty_swap: OnceLock::new(),
+            hooks: tests::Hooks::default(),
         }))
     }
 
@@ -1711,9 +1705,7 @@ impl Mover {
         let push_guard = DirtyPushGuard(self);
         if !c.dirty.swap(true, Ordering::SeqCst) {
             #[cfg(test)]
-            if let Some(hook) = self.after_dirty_swap.get() {
-                hook(index);
-            }
+            self.hooks.after_dirty_swap(index);
             let mut head = self.dirty_head.load(Ordering::Acquire);
             loop {
                 c.dirty_next.store(head, Ordering::Relaxed);
@@ -1846,7 +1838,7 @@ impl Mover {
                 return false;
             }
             #[cfg(test)]
-            self.record_index_step();
+            self.hooks.record_index_step();
             let c = &self.cells[index];
             let cur = c.control.load(Ordering::Acquire);
             if unpack_state(cur) != RESIDENT || unpack_cancelled(cur) {
@@ -1948,7 +1940,7 @@ impl Mover {
                 return;
             };
             #[cfg(test)]
-            self.record_index_step();
+            self.hooks.record_index_step();
             let c = &self.cells[index];
             let cur = c.control.load(Ordering::Acquire);
             if unpack_state(cur) != RESIDENT || unpack_cancelled(cur) {
