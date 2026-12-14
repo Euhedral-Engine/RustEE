@@ -1,49 +1,51 @@
 # Retirement, Sticky Faults & Device Reopen
 
+For full callback sequences, shutdown states, and Dekker ordering proofs, see [`docs/euhedral-gpu/04-retirement-and-faults.md`](../../../../docs/euhedral-gpu/04-retirement-and-faults.md) and [`docs/euhedral-gpu/05-concurrency-and-ownership.md`](../../../../docs/euhedral-gpu/05-concurrency-and-ownership.md).
+
 ## The Exact-Once Retirement Device-Error Contract (`src/retire/`, `src/cuda/retire.rs`)
 
-Every armed retirement -- whether on an owned `Stream` (`arm_retirement_into`, `retire_into`) or on a shared `Lane` (`LaneControl::notify_retired` with `RetireSlot`) -- gets **exactly one** callback or completion carrying `0` on success or a non-zero backend error status when its own stream or context faults. A retirement waiting behind another lane's faulted marker may get none; the user's health check declares the device dead (`LanePool::declare_dead`) and ends the wait.
+Every armed retirement -- on an owned `Stream` (`arm_retirement_into`, `arm_retirement_notify`, `retire_into`, `retire_into_with`) or on a shared `Lane` (`LaneControl::notify_retired` with `RetireSlot`) -- delivers **exactly one** completion carrying `0` on success or a non-zero backend error status when its own stream or context faults. A retirement waiting behind another lane's faulted marker may receive no callback; the caller's health check declares the device dead (`LanePool::declare_dead`) and releases the wait.
 
 ### Why `cuStreamAddCallback` Is Mandatory (Never `cuLaunchHostFunc`)
 
-On CUDA, `euhedral-gpu` deliberately requires and uses `cuStreamAddCallback` (exported by every CUDA 13 driver; missing symbol fails backend load cleanly with `GpuError::Load("libcuda: no cuStreamAddCallback")`) instead of `cuLaunchHostFunc`:
-- `cuStreamAddCallback` receives `(CUstream, CUresult status, void *userData)` and is invoked by the driver **even when preceding stream or context work faulted**, delivering the fault status directly.
-- By contrast, `cuLaunchHostFunc` carries **no `CUresult` parameter** and is **silently skipped by the CUDA driver when a context enters a sticky error state**. Replacing `cuStreamAddCallback` with `cuLaunchHostFunc` without building an independent host fault-sweep answering every armed retirement will hang callers forever on any GPU fault!
+On CUDA, `euhedral-gpu` requires `cuStreamAddCallback` (missing symbol fails load cleanly with `GpuError::Load("libcuda: no cuStreamAddCallback")`) instead of `cuLaunchHostFunc`:
+- `cuStreamAddCallback` passes `CUresult status` and is invoked by the driver even when preceding stream or context work faulted.
+- `cuLaunchHostFunc` carries no `CUresult` parameter and is silently skipped by the driver on a sticky context error, which would hang callers indefinitely on a GPU fault.
 
-### Owned Stream vs. Shared Lane Retirement
+### Callback-Fed `RetirePool` vs. Shared Lane `RetireSlot`
 
-- **Owned `Stream` retirement:** The driver callback stores the status in a `RetireSlot` and returns -- **zero driver calls** (forbidden by CUDA inside stream callbacks), **zero locks**, no frees (beyond dropping its own `Arc<RetireSlot>` reference) and **no host queue**. `arm_retirement_into(&slot)` arms one and returns its sequence number; whoever waits for the retirement reads the slot, and nothing polls (`tests/cuda_alloc.rs` verifies `0` allocations across `5,600` retirements).
-  - **No fault probe:** a retirement that waits behind another lane's faulted marker may get no callback, and the stream does not look for that. The caller's health check queries the queues and declares the device dead (`LanePool::declare_dead`); the wait ends with the slot empty, which reads as failed (`POISONED_STATUS` in a `retire_into` ticket).
-  - **`retire_into` / `retire_into_with`:** Moves the `Stream` by value into a continuation frame fed directly into a pullable [`RetirePool`](../../../../euhedral-gpu/src/retire/pool.rs) (`LatticeSource`, built with `RetirePool::attached` / `RetirePool::unattached` from `RetirePoolSpec`). The driver callback (`RetireNotify` via `Stream::arm_retirement_notify`) marks the retirement arrived and offers the frame into the pool's lock-free `PointerMpscQueue<FrameBox>` without driver calls, locks, or frame drops; workers deliver ready continuations via `pull` or `request`, and `LanePool::declare_dead()` releases pending entries with `POISONED_STATUS` (reported as `GpuError::DeclaredDead` when no fault cause was recorded). Every refusal (another lane pool's stream, a closing or completed pool, or arm failure) happens before enrollment and hands the stream and state back untouched. `RetirePool` exposes forced `complete()`, graceful `complete_gracefully()`, and `on_complete(callback)`.
-- **Shared `Lane` `RetireSlot`:** Has no per-stream host queue or poison sweep; a frame waiting for its slot (a stage graph's, or a `retire_into` continuation) is released when the device is declared dead (`LanePool::declare_dead`, the device's failure domain (`FailureDomain`)); its `cuStreamAddCallback` writes `CUresult` directly into the caller's `Arc<RetireSlot>` (outliving the lane if dropped early) (the waiting frame sits in a work pool; the slot is a plain status cell holding no frame), and `LaneControl::notify_retired` refuses new arms once `Poison` is set.
+- **Direct `RetirePool<S, T = ()>` ([`src/retire/pool.rs`](../../../../euhedral-gpu/src/retire/pool.rs)):** Thread-safe (`Send + Sync`) pullable `LatticeSource` configured with `RetirePoolSpec::new(lanes)` (`with_readiness`, `with_dead_letters`, `with_chunk_size`, default `DEFAULT_RETIRE_CHUNK_SIZE`) and constructed via `RetirePool::attached`, `RetirePool::unattached`, or `RetirePool::new`.
+  - `retire_into` and `retire_into_with` move the owned `Stream` (and optional state `T`) by value into a [`Continuation`](../../../../euhedral-gpu/src/retire/continuation.rs) frame and arm it through `Stream::arm_retirement_notify` (`RetireNotify`). Refusals (foreign stream, closing/completed pool, or arm failure) return `(stream, state, error)` untouched in `Err(RetireError)`.
+  - The CUDA driver callback makes zero driver calls, takes zero locks, and never executes or drops lattice frames; it hands the ready frame to the pool for workers to drain via `pull` (honoring the `stop` predicate by keeping the first stopped frame at the head) or `request`.
+  - Lifecycle: `complete_gracefully()` refuses new arms and fires `on_complete` once all in-flight continuations drain; `complete()` abandons remaining pending and ready continuations synchronously (forwarding them to the configured `DeadLetterHandle`, where a handler downcasts to `Continuation<S, T>` and calls `take()`) and fires `on_complete` once release completes; `on_complete` refuses duplicate registration untouched (`Err(callback)`).
+- **Shared `Lane` `RetireSlot` (`LaneControl::notify_retired`, `SlotNotify`):** The driver callback writes `CUresult` directly into the caller's `Arc<RetireSlot>` (which outlives the lane if dropped early) and returns. `LaneControl::notify_retired` refuses new arms once `Poison` is set.
 
 ## Sticky Device `Poison` (`src/lanes/poison.rs`)
 
-Hardware faults (illegal memory access, launch failure, or any event query error other than `CUDA_ERROR_NOT_READY`) record the first fault into `Poison` (`SetOnce`-style atomic):
-- **Route-independent `Fault` cause:** Whether discovered first by a `cuStreamAddCallback` status or by a marker/poll event query, the recorded cause is normalized to `Fault { call: "device work", code, name }` so `confirm_retired` always returns `Some(GpuError::Poisoned(cause))` with `cause == gpu.poisoned().unwrap()`. Non-sticky call errors that leave the context intact return `GpuError::Call` instead.
-- **Fail-fast & non-stranding:** Once poisoned, all subsequent submissions fail fast with `Err(GpuError::Poisoned(cause))`, and **every marker reads as reached** so no frame waiting on a marker is stranded. Recovery requires starting a new OS process.
-- **Submitter drop leak guard:** Dropping a `Stream` waits for in-flight device work and callbacks (**always drop submitters in the owning source's cold stop path, never inside a frame!**). If that wait fails due to a sticky fault or lost context while armed retirements remain outstanding, `Drop` intentionally leaks one `Arc` to the stream's shared queue allocation so a straggling driver callback never writes into freed memory.
+Hardware faults (illegal memory access, launch failure, or any unrecoverable event query error) record the first cause into [`Poison`](../../../../euhedral-gpu/src/lanes/poison.rs) (lock-free, `Send + Sync`):
+- **Route-independent `Fault` cause:** Normalized to `GpuError::Fault { call: "device work", code, name }` so `confirm_retired` reports `Some(GpuError::Poisoned(cause))` matching `gpu.poisoned()`. Non-sticky driver call errors where the device stays intact report `GpuError::Call`.
+- **Fail-fast & non-stranding:** Once poisoned, subsequent submissions fail fast with `Err(GpuError::Poisoned(cause))` and all markers read as reached. Calling `LanePool::declare_dead()` releases waits across all pools sharing the device's `FailureDomain`, reporting `GpuError::DeclaredDead` if no fault cause was recorded. Recovery from a sticky CUDA context fault requires a new OS process.
 
 ---
 
-## Complete Six-Step Device Release & Reopen Order
+## Five-Step Device Release & Reopen Order
 
-A process can release a GPU completely (`Driver::primary_context_active(ordinal) == false`, zero VRAM held) and reopen a fresh primary context any number of times (`tests/cuda_reopen.rs`, `tests/fake_reopen.rs`), because `Driver::shared()` and `Nvrtc::shared()` hold no context and neither `euhedral-memory` nor `euhedral-gpu` caches context-keyed state in statics or TLS. For caller-side lifecycle guidance and GPU pipeline tuning, see [`../../../using/memory-and-gpu/device-lifecycle-and-testing.md`](../../../using/memory-and-gpu/device-lifecycle-and-testing.md) and [`../../../optimizing/gpu-and-memory-transfers.md`](../../../optimizing/gpu-and-memory-transfers.md).
+A process can release a GPU completely (`Driver::primary_context_active(ordinal) == false`, zero VRAM held) and reopen a fresh primary context any number of times, because `Driver::shared()` and `Nvrtc::shared()` hold no context and neither `euhedral-memory` nor `euhedral-gpu` caches context-keyed state in statics or TLS. For caller-side lifecycle guidance and GPU pipeline tuning, see [`../../../using/memory-and-gpu/device-lifecycle-and-testing.md`](../../../using/memory-and-gpu/device-lifecycle-and-testing.md) and [`../../../optimizing/gpu-and-memory-transfers.md`](../../../optimizing/gpu-and-memory-transfers.md).
 
-`Device::open` calls `cuDevicePrimaryCtxRetain` once; the context is destroyed when and only when the **last `Arc<Device>`** drops:
+`Device::open` retains the primary context once; the context is destroyed when the last `Arc<Device>` drops:
 
-- **Strong `Arc<Device>` holders (directly or transitively):** `CudaGpu`, every `CudaStream` and `CudaQueue` (`Lane`), `LanePool` / `SharedLanes`, a work pool's frames that hold a pool, `retire_into` continuations, `StageGraph` frames holding pools/streams, `CudaModule` & `CudaKernel`, `CudaGraph` & `GraphCache`/`SharedGraphCache` entries, `DeviceMemory` / `StreamPool` / `Vmm` / `PinnedHost` / `StreamCopier` / `TexObject` (which hold `Arc<Device>` directly and can outlive `CudaGpu`!), `Mover` & in-flight `EventRetired`/`MarkerRetired` tokens in `Reaper`/`Moves`, and unexecuted closures in `DeferredCalls` (plus `ControlPlaneLattice` while a `DeferredCalls` remains uncompleted!).
-- **Non-holders:** `Block` (plain `(addr, size)`), `Marker`, `Driver::shared()`, `Nvrtc::shared()`.
+- **Strong `Arc<Device>` holders (directly or transitively):** `CudaGpu`, `CudaStream`, `CudaQueue` (`Lane`), `LanePool` / `SharedLanes`, `RetirePool` / `WorkPool` / `StageGraph` frames holding pools or streams, `retire_into` continuations in flight, `CudaModule` & `CudaKernel`, `CudaGraph` & `GraphCache`/`SharedGraphCache` entries, `DeviceMemory` / `StreamPool` / `Vmm` / `PinnedHost` / `StreamCopier` / `TexObject`, `Mover` & in-flight `Reaper`/`Moves` tokens, and `DeferredCalls` closures (plus `ControlPlaneLattice` while an attached source remains uncompleted).
+- **Non-holders:** `Block` (plain `(addr, size)`), `Marker`, `TensorMap`, `Driver::shared()`, `Nvrtc::shared()`.
 
 ### Required Outward-In Teardown Sequence
 
-1. **Drain the graphs:** Wait for `stage_graph.live() == 0` before completing or closing anything it publishes into.
-2. **Complete & drop lanes and pools:** For a lattice-attached work pool, complete it first (detaching from the lattice) and then drop the pool and its frames, `Mover`, `Stream`s, `SharedLanes`, and `LanePool` (dropping streams synchronizes their device work).
-3. **Free blocks & drop memory backends:** Return all device/pinned blocks to their backends, drain any `Reaper`, and drop `PinnedHost` (frees cached pinned pools), `DeviceMemory`, `StreamPool`, `Vmm`, and `StreamCopier`.
-4. **Drop modules, kernels, graphs, caches & `DeferredCalls`:** Complete any lattice-attached `DeferredCalls`, then drop kernels, modules, graphs, `GraphCache`/`SharedGraphCache`, and `DeferredCalls` (whose `Drop` executes remaining queued driver frees/unloads).
-5. **Drop `CudaGpu` and any remaining `Arc<Device>`:** Destroys the primary context on the dropping thread.
+1. **Drain graphs:** Wait for `StageGraph::live() == 0` before completing or closing downstream targets.
+2. **Complete & drop sources, lanes, and pools:** Complete attached `RetirePool` / `WorkPool` / `StageGraph` sources first, then drop their frames, `Mover`, `Stream`s, `SharedLanes`, and `LanePool` (dropping streams waits for trailing device work).
+3. **Free blocks & drop memory backends:** Return all device and pinned blocks to their backends, drain any `Reaper`, and drop `PinnedHost`, `DeviceMemory`, `StreamPool`, `Vmm`, and `StreamCopier`.
+4. **Drop modules, kernels, graphs, caches & `DeferredCalls`:** Drop kernels, modules, graphs, `GraphCache`/`SharedGraphCache`, `TexObject`s, and complete then drop any lattice-attached `DeferredCalls`.
+5. **Drop `CudaGpu` and any remaining `Arc<Device>`:** Releases the primary context on the dropping thread.
 
 ### The Permanent Context-Retention Case
 
-Out-of-order drops never crash (they merely delay context destruction until the last stray holder drops), **except** in one deliberate leak-for-safety case where `primary_context_active` remains `true` for the rest of the process:
-1. A `Stream` dropped after a sticky device fault with unconfirmed retirements still outstanding (leaks its shared queue `Arc` -> `CudaGpu` -> `Arc<Device>`).
+Out-of-order drops never crash (they only delay context destruction until the last holder drops), except in one intentional leak-for-safety case where `primary_context_active` stays `true` for the rest of the process:
+- An unrun `Continuation` abandoned by `RetirePool::complete()` before its retirement arrived with no `DeadLetterHandle` configured (or whose dead-letter channel refused the letter): `Continuation::drop` intentionally leaks the parcel rather than blocking on unfinished device work on a worker thread, keeping its stream's `Arc<Device>` alive.
