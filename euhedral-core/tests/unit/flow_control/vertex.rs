@@ -1005,16 +1005,18 @@ fn retirement_waits_until_no_generation_routes_to_the_child() {
 
 const HANG: Duration = Duration::from_secs(10);
 
+struct GatedRetirement {
+    action: Box<dyn FnOnce() + Send>,
+    release: mpsc::Sender<()>,
+    done: mpsc::Receiver<Option<String>>,
+}
+
 /// A retirement action that records its thread name, blocks until the test opens its release gate,
 /// and then reports the recorded name. Any caller that runs the retirement inline before the gate
 /// opens blocks until `HANG` and fails the test.
-fn gated_retirement() -> (
-    Box<dyn FnOnce() + Send>,
-    mpsc::Sender<()>,
-    mpsc::Receiver<Option<String>>,
-) {
-    let (release_tx, release_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+fn gated_retirement() -> GatedRetirement {
+    let (release, release_rx) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
     let action = Box::new(move || {
         let ran_on = thread::current().name().map(str::to_owned);
         release_rx
@@ -1022,7 +1024,11 @@ fn gated_retirement() -> (
             .expect("retirement waited for release gate: it ran inline on the caller thread");
         let _ = done_tx.send(ran_on);
     });
-    (action, release_tx, done_rx)
+    GatedRetirement {
+        action,
+        release,
+        done,
+    }
 }
 
 /// A retirement can close a clone and wait for its workers, and the last holder of a retired generation may be one of
@@ -1035,7 +1041,11 @@ fn a_retirement_never_runs_on_the_worker_that_let_go_of_the_generation_last() {
     let (child, _) = receiving_edge(&registry);
     let (other, _) = receiving_edge(&registry);
     assert!(map(&vertex, &[0], &[node(&child)]));
-    let (action, release_tx, done_rx) = gated_retirement();
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
     child.defer_retirement(action);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -1060,16 +1070,18 @@ fn a_retirement_never_runs_on_the_worker_that_let_go_of_the_generation_last() {
         .expect("worker never registered");
     // The new generation no longer routes to the child; the worker's view is the first generation's last holder.
     assert!(map(&vertex, &[1], &[None, node(&other)]));
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
     go_tx.send(()).unwrap();
     worker.join().unwrap();
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    release_tx
+    assert_eq!(
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
+    );
+    release
         .send(())
         .expect("retirement gate closed early: it ran inline on the worker");
-    let ran_on = done_rx
-        .recv_timeout(HANG)
-        .expect("the retirement never ran");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
     assert_eq!(ran_on.as_deref(), Some("retire-worker-retire"));
     assert!(child.is_closed());
 }
@@ -1083,7 +1095,11 @@ fn a_retirement_never_runs_on_a_light_reader_that_let_go_of_the_generation_last(
     let (child, _) = receiving_edge(&registry);
     let (other, _) = receiving_edge(&registry);
     assert!(map(&vertex, &[0], &[node(&child)]));
-    let (action, release_tx, done_rx) = gated_retirement();
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
     child.defer_retirement(action);
     let (reading_tx, reading_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -1108,16 +1124,18 @@ fn a_retirement_never_runs_on_a_light_reader_that_let_go_of_the_generation_last(
         .expect("reader never entered routing state");
     // The remap replaces the generation; the reader's upgrade is now the last hold on it.
     assert!(map(&vertex, &[1], &[None, node(&other)]));
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
     go_tx.send(()).unwrap();
     reader.join().unwrap();
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    release_tx
+    assert_eq!(
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
+    );
+    release
         .send(())
         .expect("retirement gate closed early: it ran inline on the reader");
-    let ran_on = done_rx
-        .recv_timeout(HANG)
-        .expect("the retirement never ran");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
     assert_eq!(ran_on.as_deref(), Some("retire-light-retire"));
 }
 
@@ -1132,7 +1150,11 @@ fn dropping_a_vertex_hands_its_pending_retirements_to_a_thread_and_waits_for_not
     assert!(map(&vertex, &[0], &[node(&child)]));
     // A route holds the generation, so the retirements wait for it.
     let held = vertex.hold_routing();
-    let (action, release_tx, done_rx) = gated_retirement();
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
     child.defer_retirement(action);
     let (closed_tx, closed_rx) = mpsc::channel();
     vertex.close_after_routes_retire(move || {
@@ -1150,13 +1172,15 @@ fn dropping_a_vertex_hands_its_pending_retirements_to_a_thread_and_waits_for_not
         .unwrap();
     worker.join().unwrap();
     drop(held);
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    release_tx
+    assert_eq!(
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
+    );
+    release
         .send(())
         .expect("retirement gate closed early: it ran inline on the dropping thread");
-    let ran_on = done_rx
-        .recv_timeout(HANG)
-        .expect("the retirement never ran");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
     let closed_on = closed_rx
         .recv_timeout(HANG)
         .expect("the close retirement never ran");
@@ -1195,19 +1219,25 @@ fn a_retirement_never_runs_in_the_exit_of_a_thread_whose_mailbox_held_the_last_g
     // Generation two routes to the child; generation three does not. Once the store lets go of two, the reader's
     // mailbox holds the last reference to it.
     assert!(map(&vertex, &[0], &[node(&child)]));
-    let (action, release_tx, done_rx) = gated_retirement();
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
     child.defer_retirement(action);
     assert!(map(&vertex, &[1], &[None, node(&other)]));
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
     go_tx.send(()).unwrap();
     reader.join().unwrap();
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-    release_tx
+    assert_eq!(
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
+    );
+    release
         .send(())
         .expect("retirement gate closed early: it ran in the thread's exit");
-    let ran_on = done_rx
-        .recv_timeout(HANG)
-        .expect("the retirement never ran");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
     assert_eq!(ran_on.as_deref(), Some("retire-exit-retire"));
 }
 
