@@ -677,9 +677,11 @@ impl<T: Transport> StageEngineShared<T> {
             if !self.kill_dispatched.swap(true, Ordering::AcqRel) {
                 graph.kill_all_and_complete();
             }
-            if self.pending.load(Ordering::SeqCst) == 0 || graph.live() == 0 {
+            let timers = self.deadline_timers.load(Ordering::SeqCst) > 0;
+            if graph.live() == 0 || (self.pending.load(Ordering::SeqCst) == 0 && timers) {
                 let first_close = !self.forced_closed.swap(true, Ordering::SeqCst);
                 self.graph_completed.store(true, Ordering::Release);
+                graph.complete();
                 self.compat_downstream.complete();
                 if first_close {
                     self.drain_completed_give_up();
@@ -705,7 +707,6 @@ impl<T: Transport> StageEngineShared<T> {
                     graph.complete();
                 }
             }
-            self.compat_downstream.complete();
         }
     }
 
@@ -725,6 +726,7 @@ impl<T: Transport> StageEngineShared<T> {
 
     fn graph_completed_event(&self) {
         self.graph_reported.store(true, Ordering::SeqCst);
+        self.compat_downstream.complete();
         self.try_fire_completion();
     }
 
@@ -3701,7 +3703,7 @@ impl<T: Transport> IoStageEngine<T> {
 
     /// Whether the underlying work sources have completed.
     pub(crate) fn is_complete(&self) -> bool {
-        self.shared.graph_completed.load(Ordering::Acquire)
+        self.shared.graph_reported.load(Ordering::Acquire)
             || self.shared.compat_downstream.is_complete()
             || self.graph.source().is_some_and(|s| s.is_complete())
     }

@@ -8,14 +8,15 @@ runs on a lattice worker once it is ready. Thread safe.
 | `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill`, `reset_kill_switch`, `complete`, `complete_gracefully`, `on_complete`. A `FrameSink` too. |
 | `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity, chunk size, ordering, readiness check and dead-letter handle. |
 | `WorkSource<F>` | One partition (`LatticeSource`), usable inside a `WorkPool` or standalone via `WorkSource::new(WorkSourceSpec)`. Supports `offer`, `close`, `complete_gracefully`, and `set_dead_letters`. |
-| `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size, ordering, readiness check and dead-letter handle. |
+| `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size, ordering, readiness check, dead-letter handle and kill switch. |
 | `Readiness` | Optional request-time callback `(partition, limit, emit)` that emits up to `limit` ready `FrameBox` values. Never runs on `pull`. |
 | `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over, `stranded()` runs before drop on source close. |
 | `Wait` | `Timeline { timeline, marker }` (a timeline's marker) or `Until(Instant)` (a deadline). |
 
 A frame that is ready runs on a worker, in the order offered. A frame that waits is held until `is_ready` is true;
-no order is kept between waiting frames. A killed frame is sent to a worker so its `do_finally` runs; one that waits
-behind an earlier deadline goes out when that deadline is reached, so give it a short deadline. A readiness check, if
+no order is kept between waiting frames. A killed frame is sent to a worker so its `do_finally` runs. While the pool's
+or source's kill switch is set, a visit sweeps dead frames even below a live, not-due heap top; a frame killed only by
+its own independent switch still waits behind an earlier live top until that top is due, so give it a short deadline. A readiness check, if
 given, is called once per `request()` while demand remains (`limit > 0`) and hands `emit` at most `limit` ready
 `FrameBox` frames; it never runs on `pull()` and must never block.
 

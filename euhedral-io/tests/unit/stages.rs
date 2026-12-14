@@ -2921,11 +2921,13 @@ fn the_graph_completing_by_itself_reaches_the_completion_callback() {
     let transport = FakeTransport::new();
     let engine =
         IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
     let seen = Arc::new(Seen::default());
     assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
     assert!(!engine.shared.graph_completed.load(Ordering::SeqCst));
     // The third way `is_complete` reports: only the graph's own source completed.
     engine.graph.complete_gracefully();
+    source.pull(&mut |_| {}, &mut |_| false, 1);
     assert!(engine.is_complete());
     assert!(!engine.shared.graph_completed.load(Ordering::SeqCst));
     assert_eq!(seen.runs.load(Ordering::SeqCst), 1);

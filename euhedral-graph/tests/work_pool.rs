@@ -1860,14 +1860,38 @@ fn tracked_work_pool_admit_retire_live_complete_gracefully_and_offer() {
 
     assert!(tracked.retire());
     assert_eq!(tracked.live(), 0);
+    // Queued frames keep the pool open until drained and visited empty.
+    assert!(!tracked.is_complete());
+
+    let mut pulled = Vec::new();
+    for source in tracked.sources() {
+        source.pull(
+            &mut |frame| pulled.push(frame.downcast_ref::<Job>().unwrap().id),
+            &mut |_| false,
+            u64::MAX,
+        );
+        // Second visit finds the partition empty and ends it.
+        assert_eq!(
+            source.pull(&mut |_| panic!("expected empty"), &mut |_| false, u64::MAX),
+            0
+        );
+    }
+    pulled.sort_unstable();
+    assert_eq!(pulled, [1, 2, 3]);
     assert!(tracked.is_complete());
     assert!(tracked.sources().iter().all(|s| s.is_complete()));
 
-    // Graceful completion on an idle pool completes immediately.
+    // Graceful completion on an idle pool refuses new admits and completes on the first empty visit.
     let idle = TrackedWorkPool::new(
         WorkPool::unattached(kit.spec(1, 0, Clock::stepped(StepClock::new()))).unwrap(),
     );
     idle.complete_gracefully();
+    assert!(!idle.admit());
+    assert!(!idle.is_complete());
+    assert_eq!(
+        idle.sources()[0].pull(&mut |_| panic!("expected empty"), &mut |_| false, u64::MAX),
+        0
+    );
     assert!(idle.is_complete());
     assert!(!idle.admit());
 }
@@ -2103,8 +2127,17 @@ fn tracked_work_pool_unmatched_retire_is_refused_without_changing_state() {
     // Gracefully completed pool with REFUSING set and live == 0: an unmatched retire must not
     // flip REFUSING or wrap live().
     tracked.complete_gracefully();
-    assert!(tracked.is_complete());
     assert!(!tracked.admit());
+    assert!(
+        !tracked.retire(),
+        "unmatched retire while draining must be refused"
+    );
+    assert_eq!(tracked.live(), 0);
+    assert_eq!(
+        tracked.sources()[0].pull(&mut |_| {}, &mut |_| false, u64::MAX),
+        0
+    );
+    assert!(tracked.is_complete());
     assert!(
         !tracked.retire(),
         "unmatched retire after complete must be refused"
@@ -2125,6 +2158,10 @@ fn tracked_work_pool_unmatched_retire_before_graceful_completion_still_completes
     tracked.complete_gracefully();
     assert!(!tracked.is_complete());
     assert!(tracked.retire());
+    assert_eq!(
+        tracked.sources()[0].pull(&mut |_| {}, &mut |_| false, u64::MAX),
+        0
+    );
     assert!(tracked.is_complete());
     assert!(!tracked.retire());
     assert_eq!(tracked.live(), 0);
@@ -2733,4 +2770,335 @@ fn offers_racing_a_graceful_close_are_each_served_or_handed_back_and_none_is_str
     assert_eq!(runs.load(Ordering::SeqCst), 1);
     assert_eq!(seen.load(Ordering::SeqCst), accepted.len() as u64);
     assert!(stranded_ids(&rig.kit).is_empty(), "none was let go");
+}
+
+#[test]
+fn tracked_work_pool_complete_gracefully_serves_deferred_frame_after_last_retire_before_on_complete()
+ {
+    let kit = Kit::new();
+    let step = StepClock::new();
+    let clock = Clock::stepped(step);
+    let (dl_sink, dl_handle, dl_received) = dead_letter_fixture();
+    let pool = WorkPool::unattached(kit.spec(1, 1, clock)).unwrap();
+    let trace = Trace::default();
+    let sink = Sink::new(&trace);
+    pool.sources()[0].clone().add_downstream(sink.clone());
+    let tracked = TrackedWorkPool::new(pool);
+    tracked.set_dead_letters(dl_handle).unwrap();
+
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        tracked
+            .on_complete(seeing_handed_out(&sink, &seen, &runs))
+            .is_ok()
+    );
+
+    assert!(tracked.admit());
+    tracked.offer(0, kit.frame(1, timeline(5))).unwrap();
+    tracked.sources()[0].request(u64::MAX);
+    assert!(sink.ids().is_empty(), "frame 1 is deferred behind marker 5");
+
+    tracked.complete_gracefully();
+    assert!(!tracked.admit(), "new admits are refused");
+    assert!(!tracked.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    // Last unit retires while frame 1 is still deferred: must NOT force-complete or strand.
+    assert!(tracked.retire());
+    assert_eq!(tracked.live(), 0);
+    assert!(
+        !tracked.is_complete(),
+        "deferred frame must keep the pool open"
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "on_complete must not fire before the deferred frame is served"
+    );
+    assert!(stranded_ids(&kit).is_empty(), "nothing stranded");
+
+    // Visits while still unready keep the pool open; offers while draining still succeed.
+    tracked.sources()[0].request(u64::MAX);
+    assert!(!tracked.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    tracked.offer(0, kit.frame(2, None)).unwrap();
+
+    // Advance timeline marker: deferred frame 1 and draining offer 2 are both served.
+    kit.gauge.store(5, Ordering::SeqCst);
+    tracked.sources()[0].request(u64::MAX);
+    assert_eq!(sink.ids(), [1, 2]);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the visit that delivered does not end the source"
+    );
+    assert!(!tracked.is_complete());
+
+    // Subsequent empty visit ends the source and fires on_complete once.
+    tracked.sources()[0].request(u64::MAX);
+    assert!(tracked.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 2);
+    assert!(stranded_ids(&kit).is_empty());
+
+    // After the source has ended, FrameSink::offer strands alive frames to dead letters.
+    let frame_sink: &dyn FrameSink = &tracked;
+    frame_sink.offer(kit.frame(9, None).into_box()).unwrap();
+    drain_dead_letters(&dl_sink);
+    assert_eq!(
+        *lock(&dl_received),
+        vec![(9, DeadLetterReason::SourceCompleted)]
+    );
+}
+
+#[test]
+fn tracked_work_pool_complete_gracefully_with_zero_live_serves_deferred_frame_before_on_complete() {
+    let kit = Kit::new();
+    let step = StepClock::new();
+    let clock = Clock::stepped(step.clone());
+    let deadline = clock.now() + Duration::from_secs(5);
+    let pool = WorkPool::unattached(kit.spec(1, 0, clock)).unwrap();
+    let trace = Trace::default();
+    let sink = Sink::new(&trace);
+    pool.sources()[0].clone().add_downstream(sink.clone());
+    let tracked = TrackedWorkPool::new(pool);
+
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        tracked
+            .on_complete(seeing_handed_out(&sink, &seen, &runs))
+            .is_ok()
+    );
+
+    tracked
+        .offer(0, kit.frame(10, Some(Wait::Until(deadline))))
+        .unwrap();
+    tracked.sources()[0].request(u64::MAX);
+    assert!(sink.ids().is_empty());
+
+    // Call complete_gracefully directly while live == 0: must still serve the deferred frame.
+    tracked.complete_gracefully();
+    assert!(!tracked.admit());
+    assert!(!tracked.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    assert!(stranded_ids(&kit).is_empty());
+
+    step.advance_by(Duration::from_secs(5));
+    tracked.sources()[0].request(u64::MAX);
+    assert_eq!(sink.ids(), [10]);
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    tracked.sources()[0].request(u64::MAX);
+    assert!(tracked.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert!(stranded_ids(&kit).is_empty());
+}
+
+#[test]
+fn work_pool_kill_sweeps_dead_timeline_frames_below_live_not_due_top() {
+    let pool_switch = Arc::new(AtomicBool::new(false));
+    let rig = Rig::build(1, 1, |_, spec| spec.with_kill_switch(pool_switch.clone()));
+
+    let (live_top, _own_switch) = rig.kit.frame_with_switch(1, timeline(5));
+    rig.pool.offer(0, live_top).unwrap();
+    rig.pool.offer(0, rig.kit.frame(2, timeline(10))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(3, timeline(20))).unwrap();
+    rig.request(0);
+    assert!(
+        rig.sinks[0].ids().is_empty(),
+        "all three wait in the timeline heap"
+    );
+
+    rig.pool.kill();
+    rig.request(0);
+
+    let mut swept = rig.sinks[0].ids();
+    swept.sort_unstable();
+    assert_eq!(
+        swept,
+        [2, 3],
+        "killed frames below the live not-due top must be swept immediately"
+    );
+    let mut dead = rig.sinks[0].dead();
+    dead.sort_unstable();
+    assert_eq!(dead, [2, 3]);
+
+    // Live top remains in the heap until its marker is reached, then releases alive.
+    rig.kit.gauge.store(5, Ordering::SeqCst);
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids().len(), 3);
+    assert!(rig.sinks[0].ids().contains(&1));
+    assert!(!rig.sinks[0].dead().contains(&1));
+}
+
+#[test]
+fn work_pool_kill_sweeps_dead_deadline_frames_below_live_not_due_top() {
+    let pool_switch = Arc::new(AtomicBool::new(false));
+    let rig = Rig::build(1, 0, |_, spec| spec.with_kill_switch(pool_switch.clone()));
+
+    let (live_top, _own_switch) = rig
+        .kit
+        .frame_with_switch(1, Some(Wait::Until(rig.later(Duration::from_secs(10)))));
+    rig.pool.offer(0, live_top).unwrap();
+    rig.pool
+        .offer(
+            0,
+            rig.kit
+                .frame(2, Some(Wait::Until(rig.later(Duration::from_secs(20))))),
+        )
+        .unwrap();
+    rig.pool
+        .offer(
+            0,
+            rig.kit
+                .frame(3, Some(Wait::Until(rig.later(Duration::from_secs(30))))),
+        )
+        .unwrap();
+    rig.request(0);
+    assert!(
+        rig.sinks[0].ids().is_empty(),
+        "all three wait in the deadline heap"
+    );
+
+    rig.pool.kill();
+    rig.request(0);
+
+    let mut swept = rig.sinks[0].ids();
+    swept.sort_unstable();
+    assert_eq!(
+        swept,
+        [2, 3],
+        "killed deadline frames below the live earlier deadline must be swept immediately"
+    );
+    let mut dead = rig.sinks[0].dead();
+    dead.sort_unstable();
+    assert_eq!(dead, [2, 3]);
+
+    // Live top stays deferred until the step clock reaches its deadline.
+    rig.step.advance_by(Duration::from_secs(9));
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids().len(), 2);
+
+    rig.step.advance_by(Duration::from_secs(1));
+    rig.request(0);
+    assert_eq!(rig.sinks[0].ids().len(), 3);
+    assert!(rig.sinks[0].ids().contains(&1));
+    assert!(!rig.sinks[0].dead().contains(&1));
+}
+
+#[test]
+fn work_pool_kill_sweep_honors_demand_limit_and_stop_predicate() {
+    let pool_switch = Arc::new(AtomicBool::new(false));
+    let rig = Rig::build(1, 1, |_, spec| spec.with_kill_switch(pool_switch.clone()));
+    let source = rig.pool.sources()[0].clone();
+
+    let (live_top, _own_switch) = rig.kit.frame_with_switch(1, timeline(5));
+    rig.pool.offer(0, live_top).unwrap();
+    rig.pool.offer(0, rig.kit.frame(2, timeline(10))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(3, timeline(20))).unwrap();
+    rig.pool.offer(0, rig.kit.frame(4, timeline(30))).unwrap();
+
+    let mut pulled = Vec::new();
+    assert_eq!(
+        source.pull(&mut |f| pulled.push(f), &mut |_| false, 10),
+        0,
+        "all four wait in the timeline heap"
+    );
+
+    rig.pool.kill();
+
+    // 1. Honor demand == 1 during sweep.
+    let mut got_ids = Vec::new();
+    let count = source.pull(
+        &mut |f| {
+            assert!(!f.is_alive());
+            got_ids.push(f.header().id_hash());
+        },
+        &mut |_| false,
+        1,
+    );
+    assert_eq!(count, 1, "demand == 1 must release only one dead frame");
+
+    // 2. Honor stop returning true immediately: releases nothing, preserves heap.
+    let count = source.pull(&mut |_| panic!("stop returned true"), &mut |_| true, 10);
+    assert_eq!(count, 0);
+
+    // 3. Honor stop returning true after the first swept frame.
+    let mut seen_this_pull = 0u64;
+    let count = source.pull(
+        &mut |f| {
+            assert!(!f.is_alive());
+            got_ids.push(f.header().id_hash());
+        },
+        &mut |_| {
+            let stop_now = seen_this_pull >= 1;
+            seen_this_pull += 1;
+            stop_now
+        },
+        10,
+    );
+    assert_eq!(count, 1, "stop after 1 must leave the last dead frame");
+
+    // 4. Drain the remaining dead frame.
+    let count = source.pull(
+        &mut |f| {
+            assert!(!f.is_alive());
+            got_ids.push(f.header().id_hash());
+        },
+        &mut |_| false,
+        10,
+    );
+    assert_eq!(count, 1);
+
+    got_ids.sort_unstable();
+    assert_eq!(got_ids, [2, 3, 4], "every dead frame released exactly once");
+
+    // Live top stayed intact across all sweeps and releases alive once ready.
+    rig.kit.gauge.store(5, Ordering::SeqCst);
+    let mut live_ids = Vec::new();
+    let count = source.pull(
+        &mut |f| {
+            assert!(f.is_alive());
+            live_ids.push(f.header().id_hash());
+        },
+        &mut |_| false,
+        10,
+    );
+    assert_eq!(count, 1);
+    assert_eq!(live_ids, [1]);
+}
+
+#[test]
+fn standalone_work_source_with_kill_switch_sweeps_dead_frames_below_live_top() {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let source_switch = Arc::new(AtomicBool::new(false));
+    let source = Arc::new(
+        WorkSource::<Job>::new(
+            WorkSourceSpec::new(1, clock).with_kill_switch(source_switch.clone()),
+        )
+        .unwrap(),
+    );
+    let trace = Trace::default();
+    let sink = Sink::new(&trace);
+    source.clone().add_downstream(sink.clone());
+
+    let (live_top, _own_switch) = kit.frame_with_switch(1, timeline(5));
+    let mut killed = kit.frame(2, timeline(10));
+    assert!(killed.header_mut().lend_kill_switch(source_switch.clone()));
+    source.offer(live_top).unwrap();
+    source.offer(killed).unwrap();
+    source.request(u64::MAX);
+    assert!(sink.ids().is_empty());
+
+    source_switch.store(true, Ordering::Release);
+    source.request(u64::MAX);
+    assert_eq!(sink.ids(), [2]);
+    assert_eq!(sink.dead(), [2]);
+
+    kit.gauge.store(5, Ordering::SeqCst);
+    source.request(u64::MAX);
+    assert_eq!(sink.ids(), [2, 1]);
+    assert_eq!(sink.dead(), [2]);
 }

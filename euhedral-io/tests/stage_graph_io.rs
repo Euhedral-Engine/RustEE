@@ -263,6 +263,8 @@ fn unattached_complete_gracefully_keeps_source_open_until_pending_is_zero() {
     }
     assert_eq!(rx.ids(), vec![77]);
     assert_eq!(io.pending(), 0);
+    // The visit that delivered frame 77 leaves the gracefully closing source to end on the next empty visit.
+    source.request(1);
     assert!(io.is_complete());
     assert!(rx.is_completed());
     assert_eq!(rx.on_complete_calls(), 1);
@@ -277,11 +279,12 @@ fn complete_gracefully_with_zero_pending_completes_immediately() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
     let source = io.source().expect("unattached source");
     let rx = Arc::new(RecordingReceiver::default());
-    source.add_downstream(rx.clone());
+    source.clone().add_downstream(rx.clone());
 
     assert_eq!(io.pending(), 0);
     assert!(!io.is_complete());
     io.complete_gracefully();
+    source.request(1);
     assert!(io.is_complete());
     assert!(rx.is_completed());
     assert_eq!(rx.on_complete_calls(), 1);
@@ -448,6 +451,13 @@ fn unattached_add_upstream_on_lattice_runs_io_without_completing_on_attach() {
     assert_eq!(io.pending(), 0);
 
     io.complete_gracefully();
+    while !io.is_complete() {
+        assert!(
+            Instant::now() < deadline,
+            "compat upstream did not complete"
+        );
+        std::thread::yield_now();
+    }
     assert!(io.is_complete());
     lattice.close().wait();
 }
@@ -582,8 +592,10 @@ fn on_complete_fires_once_after_a_forced_completion_and_at_once_when_registered_
 #[test]
 fn on_complete_fires_at_once_when_a_graceful_completion_has_nothing_pending() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
+    let source = io.source().expect("unattached source");
     let fired = Arc::new(AtomicUsize::new(0));
     assert!(io.on_complete(counting(&io, &fired)).is_ok());
     io.complete_gracefully();
+    source.pull(&mut |_| {}, &mut |_| false, 1);
     assert_eq!(fired.load(Ordering::SeqCst), 1);
 }

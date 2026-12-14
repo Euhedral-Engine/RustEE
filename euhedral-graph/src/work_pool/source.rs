@@ -35,6 +35,7 @@ pub struct WorkSourceSpec {
     pub(super) readiness: Option<Arc<Readiness>>,
     pub(super) ordered: bool,
     pub(super) dead_letters: Option<DeadLetterHandle>,
+    pub(super) kill_switch: Option<Arc<AtomicBool>>,
 }
 
 impl WorkSourceSpec {
@@ -49,6 +50,7 @@ impl WorkSourceSpec {
             readiness: None,
             ordered: false,
             dead_letters: None,
+            kill_switch: None,
         }
     }
 
@@ -88,6 +90,14 @@ impl WorkSourceSpec {
         self.dead_letters = Some(handle);
         self
     }
+
+    /// Gives the source the kill switch checked during deferred release: while set, a visit that
+    /// encounters a live, not-due heap top sweeps dead frames below it in that heap so their
+    /// cleanup runs without waiting for the live top.
+    pub fn with_kill_switch(mut self, kill_switch: Arc<AtomicBool>) -> Self {
+        self.kill_switch = Some(kill_switch);
+        self
+    }
 }
 
 impl fmt::Debug for WorkSourceSpec {
@@ -99,6 +109,7 @@ impl fmt::Debug for WorkSourceSpec {
             .field("ordered", &self.ordered)
             .field("has_readiness", &self.readiness.is_some())
             .field("has_dead_letters", &self.dead_letters.is_some())
+            .field("has_kill_switch", &self.kill_switch.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -146,6 +157,7 @@ pub struct WorkSource<F> {
     readiness: Option<Arc<Readiness>>,
     ordered: bool,
     dead_letters: OnceLock<DeadLetterHandle>,
+    kill_switch: Option<Arc<AtomicBool>>,
     /// Offers entered and frames held (queued or deferred); its sign says whether admission has closed.
     entries: ClosableCount,
     /// A graceful close was asked for: the source ends when a visit leaves it with nothing held.
@@ -176,6 +188,7 @@ impl<F: Deferrable> WorkSource<F> {
             readiness: spec.readiness,
             ordered: spec.ordered,
             dead_letters,
+            kill_switch: spec.kill_switch,
             entries: ClosableCount::new(),
             finish: AtomicBool::new(false),
             producer: queue.producer(),
@@ -239,13 +252,18 @@ impl<F: Deferrable> WorkSource<F> {
         with_readiness: bool,
     ) -> u64 {
         let now = self.clock.now();
+        let sweep_killed = self
+            .kill_switch
+            .as_ref()
+            .is_some_and(|switch| switch.load(Ordering::Acquire));
         let Partition { incoming, deferred } = state;
         // Counted before each hand-over, so an `out` that panics still counts: the frame left.
         let left = Leaving::new(&self.entries);
-        let (mut total, stopped) = deferred.release(now, demand, &mut stop, &mut |frame| {
-            left.add(1);
-            out(frame);
-        });
+        let (mut total, stopped) =
+            deferred.release(now, demand, sweep_killed, &mut stop, &mut |frame| {
+                left.add(1);
+                out(frame);
+            });
         if stopped {
             return total;
         }
@@ -308,6 +326,11 @@ impl<F> WorkSource<F> {
     /// Closes the downstream slot without draining held frames yet.
     pub(super) fn close_downstream(&self) {
         self.downstream.complete();
+    }
+
+    /// Whether admission has closed, either by forced close or because a graceful close ended empty.
+    pub(crate) fn is_admission_closed(&self) -> bool {
+        self.downstream.is_complete() || self.entries.is_closed()
     }
 
     /// Runs `notify` when the source has released what it holds, once. Meant for the pool, once, as it is built.
