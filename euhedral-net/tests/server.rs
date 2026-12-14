@@ -249,6 +249,21 @@ impl ServerRig {
         }
     }
 
+    fn start_custom<H: HttpService>(config: HttpServerConfig, service: H) -> Self {
+        let lattice = start_lattice();
+        let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+        let subgraph_sink = Arc::new(QueueIngestSink::new());
+        lattice.add_upstream(subgraph_sink.delegate()).unwrap();
+        let handle = EuhedralHttpServer::serve(config, &lattice, &io, Clock::wall(), service)
+            .expect("serve EuhedralHttpServer");
+        Self {
+            lattice,
+            io,
+            subgraph_sink,
+            handle,
+        }
+    }
+
     fn tcp_addr(&self) -> SocketAddr {
         self.handle.tcp_addr().expect("tcp_addr configured")
     }
@@ -1773,6 +1788,28 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                 "timed out waiting for H2: {what}"
             );
             self.pump_once();
+        }
+    }
+
+    fn drive_while_progressing(
+        &mut self,
+        what: &str,
+        pred: impl Fn(&Self) -> bool,
+        progress: impl Fn(&Self) -> usize,
+    ) {
+        let mut deadline = Instant::now() + PATIENCE;
+        let mut last = progress(self);
+        while !pred(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out with no progress waiting for H2: {what} (stuck at {last} bytes)"
+            );
+            self.pump_once();
+            let now = progress(self);
+            if now != last {
+                last = now;
+                deadline = Instant::now() + PATIENCE;
+            }
         }
     }
 
@@ -4929,6 +4966,7 @@ struct UploadCount {
 #[derive(Clone)]
 struct LongBidiService {
     target: usize,
+    uploaded: Arc<AtomicUsize>,
     senders: Arc<Mutex<mpsc::Sender<ServerStreamSender>>>,
 }
 
@@ -4973,12 +5011,16 @@ impl HttpService for LongBidiService {
             _ => 0,
         };
         let target = self.target;
+        let uploaded = &self.uploaded;
         let reached = responder
             .with_state::<UploadCount, _>(|count| {
                 if opened.is_some() {
                     count.sender = opened;
                 }
                 count.bytes += added;
+                if added > 0 {
+                    uploaded.store(count.bytes, Ordering::Relaxed);
+                }
                 if count.bytes >= target {
                     count.sender.take()
                 } else {
@@ -5000,8 +5042,10 @@ fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped(
     const TARGET: usize = 17 * 1024 * 1024;
     const PIECE: usize = 64 * 1024;
     let (sender_tx, sender_rx) = mpsc::channel();
+    let uploaded = Arc::new(AtomicUsize::new(0));
     let service = LongBidiService {
         target: TARGET,
+        uploaded: Arc::clone(&uploaded),
         senders: Arc::new(Mutex::new(sender_tx)),
     };
     let lattice = start_lattice();
@@ -5048,9 +5092,11 @@ fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped(
             )
             .expect("queue upload");
     }
-    client.drive_until("server counted the whole upload", |c| {
-        c.streams.get(&sid).is_some_and(|s| !s.body.is_empty())
-    });
+    client.drive_while_progressing(
+        "server counted the whole upload",
+        |c| c.streams.get(&sid).is_some_and(|s| !s.body.is_empty()),
+        |_| uploaded.load(Ordering::Relaxed),
+    );
     assert_eq!(client.streams[&sid].body, b"!");
 
     // Download past the default cap on the same stream.
@@ -5071,9 +5117,11 @@ fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped(
         }
     }
     sender.complete().expect("complete response");
-    client.drive_until("whole download arrives", |c| {
-        c.streams.get(&sid).is_some_and(|s| s.ended)
-    });
+    client.drive_while_progressing(
+        "whole download arrives",
+        |c| c.streams.get(&sid).is_some_and(|s| s.ended),
+        |c| c.streams.get(&sid).map_or(0, |s| s.body.len()),
+    );
     let stream = &client.streams[&sid];
     assert!(!stream.reset, "the stream must not be reset by a body cap");
     assert_eq!(stream.body.len(), 1 + TARGET);
@@ -5954,5 +6002,221 @@ fn h3_mid_body_limit_after_open_stream_resets_and_drains_cleanly() {
         &stopped_rx,
         "h3 graceful stop drains cleanly after bidi mid-body limit",
     );
+    rig.teardown_after_stopped();
+}
+
+#[derive(Clone)]
+struct UnansweredSyncStreamService;
+
+impl HttpService for UnansweredSyncStreamService {
+    fn classify(&self, head: &RequestHead) -> RouteDecision {
+        match head_path(head) {
+            "/ss-unanswered" => RouteDecision::Handle {
+                method: CommunicationMethod::ServerStream,
+                ordered: true,
+                max_body_bytes: None,
+            },
+            "/bidi-unanswered" => RouteDecision::Handle {
+                method: CommunicationMethod::Bidi,
+                ordered: true,
+                max_body_bytes: None,
+            },
+            _ => RouteDecision::EarlyResponse {
+                head: ResponseHead::new(404),
+                body: PieceChain::empty(),
+            },
+        }
+    }
+
+    fn execute_frame(
+        &self,
+        _header: &mut FrameHeader,
+        _method: CommunicationMethod,
+        _inbound: &mut ServerInbound,
+        _responder: &mut ServerResponder,
+    ) -> Result<(), FrameError> {
+        // Intentionally return Ok(()) without responding, opening a stream, or detaching.
+        Ok(())
+    }
+}
+
+struct OriginRecordingFormatter {
+    origins: Arc<Mutex<Vec<ServerErrorOrigin>>>,
+}
+
+impl ErrorReplyFormatter for OriginRecordingFormatter {
+    fn format_error(&self, ctx: &ErrorReplyContext<'_>) -> ErrorReply {
+        self.origins.lock().unwrap().push(ctx.origin);
+        ErrorReply {
+            status: ctx.status,
+            headers: HeaderList::new(),
+            body: piece_from_vec(format!("{:?}", ctx.origin).into_bytes()),
+        }
+    }
+}
+
+#[test]
+fn h1_unanswered_sync_server_stream_and_ordered_bidi_emit_responder_dropped() {
+    let origins = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.error_formatter = Arc::new(OriginRecordingFormatter {
+        origins: Arc::clone(&origins),
+    });
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_custom(cfg, UnansweredSyncStreamService);
+
+    let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut buf = Vec::new();
+
+    let (head1, body1) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /ss-unanswered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi",
+    );
+    assert_eq!(head1.status, 500);
+    assert_eq!(body1, b"ResponderDropped");
+
+    let (head2, body2) = h1_exchange_fixed(
+        &mut tcp,
+        &mut buf,
+        b"POST /bidi-unanswered HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbidi",
+    );
+    assert_eq!(head2.status, 500);
+    assert_eq!(body2, b"ResponderDropped");
+
+    assert_eq!(
+        *origins.lock().unwrap(),
+        vec![
+            ServerErrorOrigin::ResponderDropped,
+            ServerErrorOrigin::ResponderDropped,
+        ]
+    );
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    recv_patience(&stopped_rx, "h1 graceful stop after unanswered streams");
+    drop(tcp);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_unanswered_sync_server_stream_and_ordered_bidi_emit_responder_dropped() {
+    let origins = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.error_formatter = Arc::new(OriginRecordingFormatter {
+        origins: Arc::clone(&origins),
+    });
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_custom(cfg, UnansweredSyncStreamService);
+
+    let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+    tcp.set_nodelay(true).unwrap();
+    tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    let mut client = H2LoopbackClient::new(tcp);
+
+    let s1 = client.send_request(Method::Post, "/ss-unanswered", false);
+    client
+        .h2
+        .send_data(s1, PieceChain::single(Piece::from_static(b"hi")), true)
+        .unwrap();
+    let s2 = client.send_request(Method::Post, "/bidi-unanswered", false);
+    client
+        .h2
+        .send_data(s2, PieceChain::single(Piece::from_static(b"a")), false)
+        .unwrap();
+    client
+        .h2
+        .send_data(s2, PieceChain::single(Piece::from_static(b"b")), true)
+        .unwrap();
+    client.flush_out();
+
+    client.drive_until("h2 unanswered ServerStream and ordered Bidi 500s", |c| {
+        [s1, s2]
+            .iter()
+            .all(|id| c.streams.get(id).is_some_and(|s| s.ended))
+    });
+    for id in [s1, s2] {
+        assert_eq!(client.streams[&id].status, Some(500));
+        assert_eq!(client.streams[&id].body, b"ResponderDropped");
+    }
+    assert_eq!(
+        *origins.lock().unwrap(),
+        vec![
+            ServerErrorOrigin::ResponderDropped,
+            ServerErrorOrigin::ResponderDropped,
+        ]
+    );
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h2 graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(&stopped_rx, "h2 graceful stop after unanswered streams");
+    drop(client);
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_unanswered_sync_server_stream_and_ordered_bidi_emit_responder_dropped() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0x97; 32], [0x98; 32], b"EuhedralTestCA-UnansweredSyncH3");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let origins = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.error_formatter = Arc::new(OriginRecordingFormatter {
+        origins: Arc::clone(&origins),
+    });
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_custom(cfg, UnansweredSyncStreamService);
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    let s1 = client.send_request(Method::Post, "/ss-unanswered", false);
+    client.send_data(s1, b"hi", true);
+    let s2 = client.send_request(Method::Post, "/bidi-unanswered", false);
+    client.send_data(s2, b"a", false);
+    client.send_data(s2, b"b", true);
+
+    client.drive_until("h3 unanswered ServerStream and ordered Bidi 500s", |c| {
+        [s1, s2]
+            .iter()
+            .all(|id| c.streams.get(id).is_some_and(|s| s.ended))
+    });
+    for id in [s1, s2] {
+        assert_eq!(client.streams[&id].status, Some(500));
+        assert_eq!(client.streams[&id].body, b"ResponderDropped");
+    }
+    assert_eq!(
+        *origins.lock().unwrap(),
+        vec![
+            ServerErrorOrigin::ResponderDropped,
+            ServerErrorOrigin::ResponderDropped,
+        ]
+    );
+
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h3 graceful stop GOAWAY", |c| c.goaway_seen);
+    recv_patience(&stopped_rx, "h3 graceful stop after unanswered streams");
+    drop(client);
     rig.teardown_after_stopped();
 }

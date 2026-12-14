@@ -3222,11 +3222,13 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         }
 
         if let Some(h1_call) = state.h1_call.take() {
+            let call_stage = receive_stage_for_call(stage, h1_call.call.head_delivered);
+            let call_err = net_error_with_stage(net_err, call_stage);
             if h1_call.call.head_delivered {
                 state.counters.inc_calls_failed();
                 let call_id = h1_call.call.call_id;
                 let draining = self
-                    .deliver_terminal(h1_call.call.delivery, ClientResponseEvent::Error(net_err));
+                    .deliver_terminal(h1_call.call.delivery, ClientResponseEvent::Error(call_err));
                 state.post_coord(CoordEvent::H1CallDone {
                     conn_id: state.conn_id,
                     call_id,
@@ -3239,10 +3241,10 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                     call: Box::new(h1_call.call),
                     release: H1ReleaseKind::Dirty(DirtyH1Reason::IoOrProtocolError),
                     action: CallRestartAction::TransportFailure {
-                        stage,
+                        stage: call_stage,
                         guaranteed_unprocessed: false,
                         failure,
-                        net_err,
+                        net_err: call_err,
                     },
                 });
             }
@@ -3264,14 +3266,16 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             let mut primary_err = Some(net_err);
             let mut iter = streams.into_iter().peekable();
             while let Some(stream) = iter.next() {
+                let call_stage = receive_stage_for_call(stage, stream.call.head_delivered);
                 let err_for_call = if iter.peek().is_none() {
                     primary_err
                         .take()
-                        .unwrap_or_else(|| NetError::PeerClosed(stage))
+                        .map(|e| net_error_with_stage(e, call_stage))
+                        .unwrap_or_else(|| NetError::PeerClosed(call_stage))
                 } else if let Some(ref e) = primary_err {
-                    clone_net_error_lossy(e, stage)
+                    net_error_with_stage(clone_net_error_lossy(e, call_stage), call_stage)
                 } else {
-                    NetError::PeerClosed(stage)
+                    NetError::PeerClosed(call_stage)
                 };
                 if stream.call.head_delivered {
                     state.counters.inc_calls_failed();
@@ -3290,7 +3294,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                         conn_id: state.conn_id,
                         call: Box::new(stream.call),
                         action: CallRestartAction::TransportFailure {
-                            stage,
+                            stage: call_stage,
                             guaranteed_unprocessed: false,
                             failure,
                             net_err: err_for_call,
@@ -3440,6 +3444,31 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         if self.station.is_complete() {
             self.notify_stop_done();
         }
+    }
+}
+
+#[inline]
+const fn receive_stage_for_call(stage: CallStage, head_delivered: bool) -> CallStage {
+    match stage {
+        CallStage::ReceiveHead | CallStage::ReceiveBody => {
+            if head_delivered {
+                CallStage::ReceiveBody
+            } else {
+                CallStage::ReceiveHead
+            }
+        }
+        other => other,
+    }
+}
+
+fn net_error_with_stage(err: NetError, stage: CallStage) -> NetError {
+    match err {
+        NetError::Io { error, .. } => NetError::Io { stage, error },
+        NetError::PeerClosed(_) => NetError::PeerClosed(stage),
+        NetError::Protocol { error, .. } => NetError::Protocol { stage, error },
+        NetError::DeadlineExceeded(_) => NetError::DeadlineExceeded(stage),
+        NetError::TimedOut(_) => NetError::TimedOut(stage),
+        other => other,
     }
 }
 
