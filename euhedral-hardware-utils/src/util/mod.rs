@@ -12,6 +12,7 @@ use std::fmt;
 /// The operating system this crate was compiled for (upstream `OSName`), fixed at compile time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OsName {
+    /// Linux and Android (`target_os = "linux"` or `target_os = "android"`).
     Linux,
     MacOs,
     Windows,
@@ -19,6 +20,8 @@ pub enum OsName {
 }
 
 impl OsName {
+    /// Target operating system fixed at compile time. Both Linux (`target_os = "linux"`) and
+    /// Android (`target_os = "android"`) map to [`OsName::Linux`].
     pub const CURRENT: OsName = if cfg!(any(target_os = "linux", target_os = "android")) {
         OsName::Linux
     } else if cfg!(target_os = "macos") {

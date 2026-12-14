@@ -1,5 +1,7 @@
 #[cfg(feature = "http2")]
 use std::collections::HashMap;
+#[cfg(feature = "http2")]
+use std::mem::discriminant;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -679,6 +681,16 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
             NetError::TimedOut(CallStage::ReceiveHead),
         ),
         (
+            CallStage::ReceiveHead,
+            TransportFailure::TimedOut,
+            NetError::DeadlineExceeded(CallStage::ReceiveHead),
+        ),
+        (
+            CallStage::ReceiveBody,
+            TransportFailure::TimedOut,
+            NetError::DeadlineExceeded(CallStage::ReceiveBody),
+        ),
+        (
             CallStage::ReceiveBody,
             TransportFailure::Protocol(ProtocolError::ProtocolViolation),
             NetError::Protocol {
@@ -689,6 +701,7 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
     ];
 
     for (idx, (input_stage, failure, net_err)) in cases.into_iter().enumerate() {
+        let expected_disc = discriminant(&net_err);
         let stop_source = ClientStopSource::new();
         let retry_q = MpscQueue::<(RetryCallStage, TransportFailure)>::with_pool(8, 1);
         let mut retry_rx = retry_q.consumer();
@@ -779,6 +792,16 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
             other => panic!("unexpected error variant: {other:?}"),
         };
 
+        assert_eq!(
+            discriminant(&results[&1]),
+            expected_disc,
+            "case {idx}: stream with delivered head must preserve NetError variant"
+        );
+        assert_eq!(
+            discriminant(&results[&3]),
+            expected_disc,
+            "case {idx}: stream without delivered head must preserve NetError variant"
+        );
         assert_eq!(
             err_stage(&results[&1]),
             CallStage::ReceiveBody,

@@ -10,13 +10,13 @@
 | `topology` | [`src/topology/`](../../../euhedral-hardware-utils/src/topology/mod.rs) | Immutable `Topology` (`Topology::system()`), `CpuInfo`, `CoreInfo` (`p_core: bool`), `SocketInfo`, `CpuCacheLayout`, hex mask codecs, `source::{TopologyInput, normalize, fallback}`, and lock-free `TopologyMapper`. |
 | `affinity` | [`src/affinity/`](../../../euhedral-hardware-utils/src/affinity/mod.rs) | Little-endian bitmasks (`masks.rs`: word `i`, bit `b` = CPU `64 * i + b`), `AffinityController` thread leases, and refcounted per-CPU `PinnedThreadExecutor` + `TaskInterrupt`. |
 | `monitor` | [`src/monitor/`](../../../euhedral-hardware-utils/src/monitor/mod.rs) | `ResourceMonitor`, `SystemClock` / `monotonic_now_ns`, typed `Signal` / `CounterSignal` validity rules (`sampling.rs`), fast-attack/slow-release `PressureState` (`pressure.rs`), `LatestValueDispatcher`, `HardwareUtilization` snapshots, and `ThreadUsage` (the calling thread's CPU time and involuntary switches, `thread_usage.rs`). |
-| `platform` | [`src/platform/`](../../../euhedral-hardware-utils/src/platform/mod.rs) | Compile-time OS back ends: `linux` (sysfs topology, cgroup v1/v2 + `/proc` PSI/stat/meminfo/vmstat, `sched_setaffinity`), `macos` (`sysctl`, Mach host/processor info, thread affinity tags), `windows` (processor groups, job objects, `SetThreadGroupAffinity`), and flat unsupported fallback. |
+| `platform` | [`src/platform/`](../../../euhedral-hardware-utils/src/platform/mod.rs) | Compile-time OS back ends: `linux` (Linux and Android: sysfs topology, cgroup v1/v2 + `/proc` PSI/stat/meminfo/vmstat, `sched_setaffinity`), `macos` (`sysctl`, Mach host/processor info, thread affinity tags), `windows` (processor groups, job objects, `SetThreadGroupAffinity`), and flat unsupported fallback. |
 
 ### Platform Capabilities Matrix
 
 | Platform | Topology Discovery | Resource & Effective-CPU Provider | Affinity (`AffinityCapability`) |
 |---|---|---|---|
-| **Linux** | `/sys/devices/system/cpu` & node/cache sysfs (`layout.rs`) | cgroup v1/v2 (`cpuset.cpus.effective`, `cpu.max`, `memory.*`, PSI) + `/proc/stat`, `/proc/meminfo`, `/proc/diskstats` | `Exact` (`sched_setaffinity` / `sched_getcpu`) |
+| **Linux / Android** | `/sys/devices/system/cpu` & node/cache sysfs (`layout.rs`) | cgroup v1/v2 (`cpuset.cpus.effective`, `cpu.max`, `memory.*`, PSI) + `/proc/stat`, `/proc/meminfo`, `/proc/diskstats` | `Exact` (`sched_setaffinity` / `sched_getcpu`) |
 | **macOS** | `sysctl` (`hw.*`, perflevels for P/E cores) | Mach host/processor statistics + thermal/power state | `LocalityHint` (Mach `THREAD_AFFINITY_POLICY` tags) |
 | **Windows** | `GetLogicalProcessorInformationEx` (processor groups, caches, efficiency classes) | Job Object CPU/memory limits + process/system counters | `Exact` (`SetThreadGroupAffinity` across >64-CPU groups) |
 | **Other** | Flat fallback (`source::fallback`) | `MonitorError::Unsupported` unless caller supplies a custom provider | `Unsupported` (no-op returning `false`) |
