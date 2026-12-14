@@ -7,6 +7,8 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use euhedral_io::ktls::{
@@ -167,4 +169,77 @@ fn async_io_unreaped_count_and_op_id_accessors_are_public() {
     let _engine: fn(OpId) -> u64 = OpId::engine;
     let _lane: fn(OpId) -> u32 = OpId::lane;
     let _token: fn(OpId) -> u64 = OpId::token;
+}
+
+#[test]
+fn async_io_inherent_completion_hooks_and_kill_all_and_complete_are_public() {
+    // 1. Inherent is_complete, on_complete, and kill_all_and_complete work without LatticeSource.
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    assert!(!io.is_complete());
+    let fired = Arc::new(AtomicUsize::new(0));
+    let f = fired.clone();
+    assert!(
+        io.on_complete(Box::new(move || {
+            f.fetch_add(1, Ordering::SeqCst);
+        }))
+        .is_ok()
+    );
+
+    // Duplicate registration returns the callback untouched.
+    let dup_ran = Arc::new(AtomicBool::new(false));
+    let d = dup_ran.clone();
+    let returned = io
+        .on_complete(Box::new(move || {
+            d.store(true, Ordering::SeqCst);
+        }))
+        .expect_err("duplicate on_complete must return Err(callback)");
+    assert!(!dup_ran.load(Ordering::SeqCst));
+    returned();
+    assert!(dup_ran.load(Ordering::SeqCst));
+
+    io.kill_all_and_complete();
+    assert!(io.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    // Late registration after completion runs immediately on the caller thread.
+    let late = Arc::new(AtomicUsize::new(0));
+    let l = late.clone();
+    assert!(
+        io.on_complete(Box::new(move || {
+            l.fetch_add(1, Ordering::SeqCst);
+        }))
+        .is_ok()
+    );
+    assert_eq!(late.load(Ordering::SeqCst), 1);
+
+    // 2. Forced complete fires on_complete once.
+    let forced = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let forced_fired = Arc::new(AtomicUsize::new(0));
+    let ff = forced_fired.clone();
+    assert!(
+        forced
+            .on_complete(Box::new(move || {
+                ff.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+    forced.complete();
+    assert!(forced.is_complete());
+    assert_eq!(forced_fired.load(Ordering::SeqCst), 1);
+
+    // 3. Graceful completion + reap fires on_complete once.
+    let graceful = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let graceful_fired = Arc::new(AtomicUsize::new(0));
+    let gf = graceful_fired.clone();
+    assert!(
+        graceful
+            .on_complete(Box::new(move || {
+                gf.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+    graceful.complete_gracefully();
+    assert_eq!(graceful.reap(), 0);
+    assert!(graceful.is_complete());
+    assert_eq!(graceful_fired.load(Ordering::SeqCst), 1);
 }

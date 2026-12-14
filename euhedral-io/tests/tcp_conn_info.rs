@@ -1,6 +1,6 @@
 //! `AsyncIo::tcp_conn_info` reads the kernel's view of a connected TCP socket.
 
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(all(feature = "async-io", any(target_os = "linux", target_os = "android")))]
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_types,

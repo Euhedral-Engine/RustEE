@@ -616,7 +616,6 @@ struct StageEngineShared<T: Transport> {
     open_backoff_max: Duration,
     cancel_table: Arc<CancelTable>,
     pending: AtomicUsize,
-    direct_in_flight: AtomicUsize,
     unreaped: AtomicUsize,
     deadline_timers: AtomicUsize,
     retired_ops: AtomicUsize,
@@ -624,7 +623,6 @@ struct StageEngineShared<T: Transport> {
     panicked: AtomicUsize,
     closing: AtomicBool,
     killing: AtomicBool,
-    kill_dispatched: AtomicBool,
     forced_closed: AtomicBool,
     give_up_needed: AtomicBool,
     graph_completed: AtomicBool,
@@ -669,22 +667,15 @@ impl<T: Transport> StageEngineShared<T> {
     }
 
     fn try_finish_kill(&self) {
-        if !self.killing.load(Ordering::SeqCst) || self.direct_in_flight.load(Ordering::SeqCst) != 0
-        {
+        if !self.killing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
         if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
-            if !self.kill_dispatched.swap(true, Ordering::AcqRel) {
+            if !self.graph_completed.swap(true, Ordering::SeqCst) {
                 graph.kill_all_and_complete();
             }
             if graph.live() == 0 {
-                let first_close = !self.forced_closed.swap(true, Ordering::SeqCst);
-                self.graph_completed.store(true, Ordering::Release);
                 graph.complete();
-                self.compat_downstream.complete();
-                if first_close {
-                    self.drain_completed_give_up();
-                }
             }
         }
     }
@@ -704,13 +695,13 @@ impl<T: Transport> StageEngineShared<T> {
         }
     }
 
-    /// Fires the completion once the graph has completed, and after a forced close or a kill once a give-up drain
-    /// that began after it has finished. Graceful and kill completions wait for every live quantum (including
-    /// deadline timers) to retire before the graph completes.
+    /// Fires the completion once the graph has completed, and after a forced close once a give-up drain
+    /// that began after it has finished. Graceful and cancel-and-complete shutdowns wait for every pending
+    /// operation and live quantum (including deadline timers) to finish before the graph completes.
     fn try_fire_completion(&self) {
-        let hard = self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
+        let forced = self.forced_closed.load(Ordering::SeqCst);
         if self.graph_reported.load(Ordering::SeqCst)
-            && (!hard || self.given_up.load(Ordering::SeqCst))
+            && (!forced || self.given_up.load(Ordering::SeqCst))
         {
             contain_completion_panic(|| {
                 self.completion.fire();
@@ -745,16 +736,6 @@ impl<T: Transport> StageEngineShared<T> {
         }
     }
 
-    fn finish_direct_in_flight(&self, count: usize) {
-        if count == 0 {
-            return;
-        }
-        let prev = self.direct_in_flight.fetch_sub(count, Ordering::SeqCst);
-        if prev == count && self.killing.load(Ordering::SeqCst) {
-            self.try_finish_kill();
-        }
-    }
-
     fn finish_pending(&self, count: usize) {
         if count == 0 {
             return;
@@ -773,10 +754,9 @@ impl<T: Transport> StageEngineShared<T> {
                 return;
             };
             self.give_up_needed.store(false, Ordering::SeqCst);
-            // Read once inside the claim: a drain that began after the forced close or the kill has given up
+            // Read once inside the claim: a drain that began after the forced close has given up
             // every frame offered before it.
-            let forced =
-                self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
+            let forced = self.forced_closed.load(Ordering::SeqCst);
             let dead_letters = self.dead_letters.as_ref();
             let mut drained = 0usize;
             ready.drain_all(|frame| {
@@ -863,7 +843,7 @@ impl<T: Transport> StageEngineShared<T> {
             self.finish_pending(1);
             return;
         }
-        if self.forced_closed.load(Ordering::Acquire) || self.killing.load(Ordering::Acquire) {
+        if self.forced_closed.load(Ordering::Acquire) {
             give_up(
                 frame,
                 self.dead_letters.as_ref(),
@@ -874,10 +854,7 @@ impl<T: Transport> StageEngineShared<T> {
         }
         let _ = self.completed_producer.offer(frame);
         fence(Ordering::SeqCst);
-        if self.forced_closed.load(Ordering::SeqCst)
-            || self.killing.load(Ordering::SeqCst)
-            || self.give_up_needed.load(Ordering::SeqCst)
-        {
+        if self.forced_closed.load(Ordering::SeqCst) || self.give_up_needed.load(Ordering::SeqCst) {
             self.drain_completed_give_up();
         }
     }
@@ -890,23 +867,15 @@ impl<T: Transport> StageEngineShared<T> {
         // Always drain completed frames produced by StageGraph::retire before checking pacing.
         if let Some(mut ready) = self.completed_consumer.try_enter() {
             let mut finished = 0usize;
-            if self.killing.load(Ordering::Acquire) {
-                let dead_letters = self.dead_letters.as_ref();
-                ready.drain_all(|frame| {
+            emitted = ready.drain(
+                |frame| {
                     finished += 1;
-                    give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
-                });
-            } else {
-                emitted = ready.drain(
-                    |frame| {
-                        finished += 1;
-                        emit(frame);
-                    },
-                    limit,
-                );
-            }
+                    emit(frame);
+                },
+                limit,
+            );
             let forced = self.forced_closed.load(Ordering::SeqCst);
-            if forced || self.killing.load(Ordering::SeqCst) {
+            if forced {
                 let dead_letters = self.dead_letters.as_ref();
                 ready.drain_all(|frame| {
                     finished += 1;
@@ -952,14 +921,12 @@ impl<T: Transport> StageEngineShared<T> {
             shared: self,
             emit,
             emitted: 0,
-            finished_direct: 0,
             finished_pending: 0,
             lost: 0,
         };
         let reaped = self
             .transport
             .poll_partition(partition, remaining, &mut sink);
-        let finished_direct = sink.finished_direct;
         let finished_pending = sink.finished_pending;
         let lost = sink.lost.max(take_lost());
         if lost > 0 {
@@ -967,9 +934,6 @@ impl<T: Transport> StageEngineShared<T> {
         }
         if reaped > 0 {
             self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
-        }
-        if finished_direct > 0 {
-            self.finish_direct_in_flight(finished_direct);
         }
         if finished_pending > 0 {
             self.finish_pending(finished_pending);
@@ -1003,13 +967,11 @@ impl<T: Transport> StageEngineShared<T> {
         let enclosing = take_stray();
         let mut sink = ReapSink {
             shared: self,
-            finished_direct: 0,
             finished_pending: 0,
             direct_ended: 0,
             lost: 0,
         };
         let reaped = self.transport.poll_partition(0, u64::MAX, &mut sink);
-        let finished_direct = sink.finished_direct;
         let finished_pending = sink.finished_pending;
         let direct_ended = sink.direct_ended;
         let lost = sink.lost.max(take_lost());
@@ -1018,9 +980,6 @@ impl<T: Transport> StageEngineShared<T> {
         }
         if reaped > 0 {
             self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
-        }
-        if finished_direct > 0 {
-            self.finish_direct_in_flight(finished_direct);
         }
         if finished_pending > 0 {
             self.finish_pending(finished_pending);
@@ -1040,7 +999,6 @@ impl<T: Transport> StageEngineShared<T> {
 
 struct ReapSink<'a, T: Transport> {
     shared: &'a StageEngineShared<T>,
-    finished_direct: usize,
     finished_pending: usize,
     direct_ended: usize,
     lost: usize,
@@ -1048,7 +1006,6 @@ struct ReapSink<'a, T: Transport> {
 
 impl<T: Transport> PollEmit for ReapSink<'_, T> {
     fn emit(&mut self, frame: FrameBox) {
-        self.finished_direct += 1;
         self.direct_ended += 1;
         self.shared.push_completed(frame);
     }
@@ -1074,7 +1031,6 @@ impl<T: Transport> PollEmit for ReapSink<'_, T> {
             .get()
             .and_then(Weak::upgrade)
             .is_some_and(|graph| graph.start(quantum, [], hash).is_ok());
-        self.finished_direct += 1;
         if !started {
             self.finished_pending += 1;
         }
@@ -1082,17 +1038,6 @@ impl<T: Transport> PollEmit for ReapSink<'_, T> {
 
     fn note_lost(&mut self) {
         self.lost += 1;
-        self.finished_direct += 1;
-        self.finished_pending += 1;
-        self.direct_ended += 1;
-    }
-
-    fn is_killing(&self) -> bool {
-        self.shared.killing.load(Ordering::Acquire)
-    }
-
-    fn note_killed(&mut self) {
-        self.finished_direct += 1;
         self.finished_pending += 1;
         self.direct_ended += 1;
     }
@@ -1102,14 +1047,12 @@ struct DirectReadinessSink<'a, T: Transport> {
     shared: &'a StageEngineShared<T>,
     emit: &'a mut dyn FnMut(FrameBox),
     emitted: u64,
-    finished_direct: usize,
     finished_pending: usize,
     lost: usize,
 }
 
 impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
     fn emit(&mut self, frame: FrameBox) {
-        self.finished_direct += 1;
         self.finished_pending += 1;
         if self.shared.forced_closed.load(Ordering::Acquire) {
             give_up(
@@ -1144,7 +1087,6 @@ impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
             .get()
             .and_then(Weak::upgrade)
             .is_some_and(|graph| graph.start(quantum, [], hash).is_ok());
-        self.finished_direct += 1;
         if !started {
             // Graph was forced-closed before promotion; drop this operation's pending count.
             self.finished_pending += 1;
@@ -1153,16 +1095,6 @@ impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
 
     fn note_lost(&mut self) {
         self.lost += 1;
-        self.finished_direct += 1;
-        self.finished_pending += 1;
-    }
-
-    fn is_killing(&self) -> bool {
-        self.shared.killing.load(Ordering::Acquire)
-    }
-
-    fn note_killed(&mut self) {
-        self.finished_direct += 1;
         self.finished_pending += 1;
     }
 }
@@ -1379,9 +1311,6 @@ impl<T: Transport> PrimaryStage<T> {
             return Ok(Submitted::done());
         }
 
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
-        }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             *final_result = Some(Err(reason.error(0)));
             return Ok(Submitted::done());
@@ -1549,9 +1478,6 @@ impl<T: Transport> PrimaryStage<T> {
             *final_result = Some(Ok(*moved));
             return Ok(Submitted::done());
         }
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
-        }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             if matches!(kind, MultiPieceKind::Write { .. })
                 && let Some(b) = buf.as_mut()
@@ -1682,9 +1608,6 @@ impl<T: Transport> PrimaryStage<T> {
             }
         }
 
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
-        }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             *error = Some(reason.error(0));
             return Err(StageError::Fatal("operation cancelled".into()));
@@ -1882,17 +1805,14 @@ impl<T: Transport> PrimaryStage<T> {
             }
         }
 
-        if !matches!(phase, CreateDirPhase::CloseVerify(_)) {
-            if self.shared.killing.load(Ordering::Acquire) {
-                return Err(StageError::Fatal("operation killed".into()));
+        if !matches!(phase, CreateDirPhase::CloseVerify(_))
+            && let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason)
+        {
+            if let Some(fd) = verify_fd.take() {
+                self.shared.close_fd_sync(fd);
             }
-            if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
-                if let Some(fd) = verify_fd.take() {
-                    self.shared.close_fd_sync(fd);
-                }
-                *final_result = Some(Err(reason.error(0)));
-                return Ok(Submitted::done());
-            }
+            *final_result = Some(Err(reason.error(0)));
+            return Ok(Submitted::done());
         }
 
         let mut closing_verify_fd = None;
@@ -2067,17 +1987,14 @@ impl<T: Transport> PrimaryStage<T> {
             }
         }
 
-        if !matches!(phase, ListDirPhase::CloseDir) {
-            if self.shared.killing.load(Ordering::Acquire) {
-                return Err(StageError::Fatal("operation killed".into()));
-            }
-            if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
-                *final_result = Some(Err(reason.error(0)));
-                if dir_fd.is_some() {
-                    *phase = ListDirPhase::CloseDir;
-                } else {
-                    return Ok(Submitted::done());
-                }
+        if !matches!(phase, ListDirPhase::CloseDir)
+            && let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason)
+        {
+            *final_result = Some(Err(reason.error(0)));
+            if dir_fd.is_some() {
+                *phase = ListDirPhase::CloseDir;
+            } else {
+                return Ok(Submitted::done());
             }
         }
 
@@ -2211,9 +2128,6 @@ impl<T: Transport> PrimaryStage<T> {
             unreachable!();
         };
 
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
-        }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             let moved = match kind {
                 BlockingOpKind::Read { moved, .. } => *moved,
@@ -2535,9 +2449,6 @@ impl<T: Transport> PrimaryStage<T> {
             }
         }
 
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
-        }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             *final_result = Some(Err(reason.error(0)));
             return Ok(Submitted::done());
@@ -2587,9 +2498,6 @@ impl<T: Transport> PrimaryStage<T> {
 
         if *submitted {
             return Ok(Submitted::done());
-        }
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
         }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             *final_result = Some(Err(reason.error(0)));
@@ -2729,9 +2637,6 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for RenameStage<T> {
             }
         }
 
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
-        }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             *error = Some(reason.error(0));
             return Err(StageError::Fatal("operation cancelled".into()));
@@ -2835,9 +2740,6 @@ impl<T: Transport> Stage<IoQuantum, dyn Timeline> for SyncParentStage<T> {
             }
         }
 
-        if self.shared.killing.load(Ordering::Acquire) {
-            return Err(StageError::Fatal("operation killed".into()));
-        }
         if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
             *error = Some(reason.error(0));
             return Err(StageError::Fatal("operation cancelled".into()));
@@ -3026,10 +2928,7 @@ fn retire_quantum<T: Transport>(
         _ => {}
     }
 
-    if matches!(outcome, QuantumOutcome::Killed)
-        || shared.killing.load(Ordering::Acquire)
-        || shared.forced_closed.load(Ordering::Acquire)
-    {
+    if matches!(outcome, QuantumOutcome::Killed) || shared.forced_closed.load(Ordering::Acquire) {
         drop(cancel);
         drop(then);
         drop(workflow);
@@ -3261,7 +3160,6 @@ impl<T: Transport> IoStageEngine<T> {
             open_backoff_max: options.open_backoff_max,
             cancel_table: CancelTable::new(cancel_slots),
             pending: AtomicUsize::new(0),
-            direct_in_flight: AtomicUsize::new(0),
             unreaped: AtomicUsize::new(0),
             deadline_timers: AtomicUsize::new(0),
             retired_ops: AtomicUsize::new(0),
@@ -3269,7 +3167,6 @@ impl<T: Transport> IoStageEngine<T> {
             panicked: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             killing: AtomicBool::new(false),
-            kill_dispatched: AtomicBool::new(false),
             forced_closed: AtomicBool::new(false),
             give_up_needed: AtomicBool::new(false),
             graph_completed: AtomicBool::new(false),
@@ -3460,9 +3357,7 @@ impl<T: Transport> IoStageEngine<T> {
             });
         }
         self.shared.pending.fetch_add(1, Ordering::SeqCst);
-        self.shared.direct_in_flight.fetch_add(1, Ordering::SeqCst);
         let Some((op_id, mut cancel)) = self.shared.cancel_table.alloc() else {
-            self.shared.finish_direct_in_flight(1);
             self.shared.finish_pending(1);
             return Err(SubmitRefused {
                 error: io::Error::other("operation table is full"),
@@ -3472,7 +3367,6 @@ impl<T: Transport> IoStageEngine<T> {
         };
         if self.shared.closing.load(Ordering::SeqCst) || self.is_complete() {
             drop(cancel);
-            self.shared.finish_direct_in_flight(1);
             self.shared.finish_pending(1);
             return Err(SubmitRefused {
                 error: io::Error::other("this AsyncIo is complete"),
@@ -3525,7 +3419,6 @@ impl<T: Transport> IoStageEngine<T> {
                             direct.cancel,
                         );
                         let started = self.graph.start(quantum, [], direct.hash);
-                        self.shared.finish_direct_in_flight(1);
                         match started {
                             Ok(_) => {
                                 if let Some(dl) = dl
@@ -3573,7 +3466,6 @@ impl<T: Transport> IoStageEngine<T> {
                             direct.cancel,
                         );
                         let started = self.graph.start(quantum, [], direct.hash);
-                        self.shared.finish_direct_in_flight(1);
                         match started {
                             Ok(_) => {
                                 if let Some(dl) = dl
@@ -3622,7 +3514,6 @@ impl<T: Transport> IoStageEngine<T> {
                             direct.cancel,
                         );
                         let started = self.graph.start(quantum, [], direct.hash);
-                        self.shared.finish_direct_in_flight(1);
                         match started {
                             Ok(_) => Ok(DirectSubmitResult::Promoted(op_id)),
                             Err(start_err) => {
@@ -3649,7 +3540,6 @@ impl<T: Transport> IoStageEngine<T> {
                         target: CompletionTarget::Direct(direct),
                         ..
                     } => {
-                        self.shared.finish_direct_in_flight(1);
                         self.shared.finish_pending(1);
                         Err(SubmitRefused {
                             error,
@@ -3667,6 +3557,7 @@ impl<T: Transport> IoStageEngine<T> {
     /// continuations. Never blocks; ignores stale or foreign ids.
     pub(crate) fn cancel(&self, id: OpId) {
         self.shared.cancel_table.cancel(id, &*self.shared.transport);
+        self.shared.events.fetch_add(1, Ordering::Release);
     }
 
     /// Operations in flight (direct ops, live stage quanta, and un-handed-out retired frames).
@@ -3710,7 +3601,7 @@ impl<T: Transport> IoStageEngine<T> {
     pub(crate) fn is_complete(&self) -> bool {
         self.shared.graph_reported.load(Ordering::Acquire)
             || self.shared.compat_downstream.is_complete()
-            || self.graph.source().is_some_and(|s| s.is_complete())
+            || self.graph.is_complete()
     }
 
     fn step_graph_once(&self) -> usize {
@@ -3932,17 +3823,17 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.completion.register(callback)
     }
 
-    /// Cancels active direct operations and kills all running quanta, keeping work sources open
-    /// while direct operations drain and completing the graph once every live operation finishes
-    /// (preserving DMA buffer holds until open gates or host completions release). Any already-
-    /// retired frames still queued are given up to `dead_letters`. Idempotent.
+    /// Stops accepting new submissions, cancels every active operation, keeps work sources open
+    /// until `pending() == 0` so every in-flight continuation runs once with its outcome (cancelled
+    /// or already completed) and releases its buffers, and completes immediately once drained
+    /// (retiring any parked deadline timers first). Idempotent and thread safe.
     pub(crate) fn kill_all_and_complete(&self) {
         self.shared.closing.store(true, Ordering::SeqCst);
         self.shared.killing.store(true, Ordering::SeqCst);
         self.shared
             .cancel_table
             .cancel_all_active(&*self.shared.transport);
-        self.shared.drain_completed_give_up();
+        self.shared.events.fetch_add(1, Ordering::Release);
         self.shared.try_finish_kill();
     }
 }

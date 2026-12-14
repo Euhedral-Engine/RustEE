@@ -208,7 +208,7 @@ impl CancelTable {
     fn try_pin(&self, idx: u32) -> Option<SlotPin<'_>> {
         let slot = self.slot(idx)?;
         slot.refs
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |refs| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |refs| {
                 (refs > 0).then_some(refs + 1)
             })
             .ok()?;
@@ -224,7 +224,7 @@ impl CancelTable {
         let idx = match self.free_consumer.poll() {
             Some(reused) => reused,
             None => {
-                let fresh = self.next_new.fetch_add(1, Ordering::AcqRel);
+                let fresh = self.next_new.fetch_add(1, Ordering::SeqCst);
                 if fresh >= self.max_slots {
                     self.next_new.fetch_sub(1, Ordering::Relaxed);
                     return None;
@@ -248,7 +248,7 @@ impl CancelTable {
             *guard = None;
         }
         slot.state.store(token, Ordering::Relaxed);
-        slot.refs.store(1, Ordering::Release);
+        slot.refs.store(1, Ordering::SeqCst);
         let id = OpId::new(self.engine_id, idx, token);
         Some((
             id,
@@ -317,7 +317,7 @@ impl CancelTable {
 
     /// Cancels every currently live operation in this table (used by `kill_all_and_complete`).
     pub(crate) fn cancel_all_active<T: Transport>(&self, transport: &T) {
-        let count = self.next_new.load(Ordering::Acquire).min(self.max_slots);
+        let count = self.next_new.load(Ordering::SeqCst).min(self.max_slots);
         for idx in 0..count {
             let Some(pin) = self.try_pin(idx as u32) else {
                 continue;
@@ -750,13 +750,6 @@ pub(crate) trait PollEmit {
 
     /// Records that a direct operation's continuation panicked and its lost frame was dropped.
     fn note_lost(&mut self);
-
-    /// Whether the engine is killing all operations (`kill_all_and_complete`), so finished direct
-    /// operations should drop without invoking user continuations.
-    fn is_killing(&self) -> bool;
-
-    /// Records that a direct operation finished while killing and was dropped cleanly.
-    fn note_killed(&mut self);
 }
 
 /// Translates a transport-synthesized `Cancelled` error into `Cancelled` or `LimitPassed` with
@@ -776,8 +769,7 @@ pub(crate) fn map_cancel_error(
 
 impl DirectCompletion {
     /// Finishes a direct operation: emits its user frame directly to `sink`, notes a panicking
-    /// continuation via `sink.note_lost()`, drops cleanly if killing, or promotes a short transfer
-    /// via `sink.promote_short`.
+    /// continuation via `sink.note_lost()`, or promotes a short transfer via `sink.promote_short`.
     pub(crate) fn finish(
         self,
         mut buf: Buf,
@@ -794,13 +786,6 @@ impl DirectCompletion {
 
         if let Some(handle) = &cancel {
             handle.finish_current_step();
-        }
-        if sink.is_killing() {
-            drop(then);
-            drop(buf);
-            drop(cancel);
-            sink.note_killed();
-            return;
         }
         let result = result.map_err(|err| map_cancel_error(err, cancel.as_ref(), 0));
 
@@ -825,18 +810,25 @@ impl DirectCompletion {
                         }
                     }
                     Ok(StepOutcome::Bytes(n)) if n < total => {
-                        sink.promote_short(ShortTransfer {
-                            kind: mp_kind,
-                            moved: n,
-                            total,
-                            piece_size,
-                            buf,
-                            then,
-                            deadline,
-                            hash,
-                            cancel,
-                        });
-                        return;
+                        if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
+                            if matches!(mp_kind, MultiPieceKind::Write { .. }) {
+                                buf.set_owned_filled(n);
+                            }
+                            Err(reason.error(n))
+                        } else {
+                            sink.promote_short(ShortTransfer {
+                                kind: mp_kind,
+                                moved: n,
+                                total,
+                                piece_size,
+                                buf,
+                                then,
+                                deadline,
+                                hash,
+                                cancel,
+                            });
+                            return;
+                        }
                     }
                     Ok(StepOutcome::Bytes(n)) => {
                         if matches!(mp_kind, MultiPieceKind::Write { .. }) {
@@ -851,18 +843,23 @@ impl DirectCompletion {
                             && !Cancelled::is(&err)
                             && !LimitPassed::is(&err) =>
                     {
-                        sink.promote_short(ShortTransfer {
-                            kind: mp_kind,
-                            moved: 0,
-                            total,
-                            piece_size,
-                            buf,
-                            then,
-                            deadline,
-                            hash,
-                            cancel,
-                        });
-                        return;
+                        if let Some(reason) = cancel.as_ref().and_then(CancelHandle::end_reason) {
+                            buf.set_owned_filled(0);
+                            Err(reason.error(0))
+                        } else {
+                            sink.promote_short(ShortTransfer {
+                                kind: mp_kind,
+                                moved: 0,
+                                total,
+                                piece_size,
+                                buf,
+                                then,
+                                deadline,
+                                hash,
+                                cancel,
+                            });
+                            return;
+                        }
                     }
                     Err(err) => Err(err),
                 };

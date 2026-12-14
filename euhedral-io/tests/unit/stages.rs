@@ -879,9 +879,9 @@ fn multi_piece_kill_holds_dma_buffer_until_kernel_releases_gate() {
 
     let dropped = Arc::new(AtomicBool::new(false));
     let tracker = DropTracker(dropped.clone());
-    let then = Then::Io(Box::new(move |_| {
+    let then = Then::Io(Box::new(move |done| {
         let _keep = tracker;
-        result_frame(99, ())
+        result_frame(99, done)
     }));
     let quantum = IoQuantum::multi_piece(
         MultiPieceKind::Read { file: 4, offset: 0 },
@@ -903,31 +903,37 @@ fn multi_piece_kill_holds_dma_buffer_until_kernel_releases_gate() {
     assert_eq!(transport.in_flight_len(), 1);
     assert_eq!(engine.live(), 1);
 
-    // Kill the graph while the fake kernel still holds the DMA buffer and `Gate`.
+    // Cancel-and-complete while the fake kernel still holds the DMA buffer and `Gate`.
     engine.kill_all_and_complete();
     assert!(drive_unattached(&source, &rx, &[99]).is_empty());
     assert_eq!(
         engine.live(),
         1,
-        "killed quantum must stay live while gate is held"
+        "cancelled quantum must stay live while gate is held"
     );
     assert!(
         !dropped.load(Ordering::Acquire),
         "DMA buffer must NOT drop while kernel holds gate"
     );
 
-    // Fake kernel finishes DMA and releases the gate -> quantum retires Killed and drops buffer.
+    // Fake kernel finishes piece 1 and releases the gate -> stage observes cancel and delivers Cancelled(8).
     transport.complete_next_stepped(Ok(StepOutcome::Bytes(8)));
     let user_frames = drive_unattached(&source, &rx, &[99]);
-    assert!(
-        user_frames.is_empty(),
-        "killed quantum must not invoke user continuation"
+    assert_eq!(
+        user_frames.len(),
+        1,
+        "cancelled quantum must deliver its continuation once"
     );
+    let done = take_result::<IoDone>(user_frames.into_iter().next().unwrap());
+    let err = done.result.unwrap_err();
+    assert!(Cancelled::is(&err));
+    assert_eq!(Cancelled::moved_of(&err), Some(8));
     assert_eq!(engine.live(), 0);
     assert_eq!(engine.pending(), 0);
+    assert!(engine.is_complete());
     assert!(
         dropped.load(Ordering::Acquire),
-        "DMA buffer drops only after kernel releases gate"
+        "DMA buffer drops only after kernel releases gate and continuation runs"
     );
 }
 
@@ -1053,9 +1059,13 @@ fn rename_durable_runs_four_stage_dag_and_closes_parent_on_failure_and_kill() {
 
         engine.kill_all_and_complete();
         transport.complete_next_stepped(Ok(StepOutcome::Handle(77)));
-        assert!(drive_unattached(&source, &rx, &[104]).is_empty());
+        let frames = drive_unattached(&source, &rx, &[104]);
+        assert_eq!(frames.len(), 1);
+        let err = take_result::<io::Result<()>>(frames.into_iter().next().unwrap()).unwrap_err();
+        assert!(Cancelled::is(&err));
         assert_eq!(engine.live(), 0);
         assert_eq!(engine.pending(), 0);
+        assert!(engine.is_complete());
         assert_eq!(transport.closed_fds(), vec![77]);
     }
 }
@@ -1176,8 +1186,16 @@ fn create_dir_all_and_list_dir_step_through_gates_and_clean_up_fds() {
             done: false,
         }));
         assert!(drive_unattached(&source, &rx, &[203]).is_empty());
+        // CloseDir closes fd 44 before delivering the Cancelled result.
+        transport.complete_next_stepped(Ok(StepOutcome::Unit));
+        let frames = drive_unattached(&source, &rx, &[203]);
+        assert_eq!(frames.len(), 1);
+        let err = take_result::<io::Result<Vec<DirEntry>>>(frames.into_iter().next().unwrap())
+            .unwrap_err();
+        assert!(Cancelled::is(&err));
         assert_eq!(transport.closed_fds(), vec![44]);
         assert_eq!(engine.pending(), 0);
+        assert!(engine.is_complete());
     }
 }
 
@@ -1815,9 +1833,9 @@ fn kill_all_and_complete_with_in_flight_direct_op_drains_and_marks_complete() {
             }
             .into(),
             DirectKind::SingleFills,
-            Then::Io(Box::new(move |_| {
+            Then::Io(Box::new(move |done| {
                 let _keep = tracker;
-                panic!("killed direct op must not invoke continuation");
+                result_frame(31, done)
             })),
             None,
             None,
@@ -1825,7 +1843,7 @@ fn kill_all_and_complete_with_in_flight_direct_op_drains_and_marks_complete() {
         .unwrap();
     assert_eq!(engine.pending(), 1);
 
-    // Kill while direct op is still in flight: cancels direct op, keeps WorkSource open.
+    // Cancel-and-complete while direct op is still in flight: cancels direct op, keeps WorkSource open.
     engine.kill_all_and_complete();
     assert_eq!(transport.cancelled_ids().len(), 1);
     assert!(
@@ -1835,10 +1853,13 @@ fn kill_all_and_complete_with_in_flight_direct_op_drains_and_marks_complete() {
     assert!(!rx.is_completed());
     assert!(!dropped.load(Ordering::Acquire));
 
-    // Reap the cancelled direct op via request(): continuation drops cleanly, WorkSource closes.
+    // Reap the cancelled direct op via request(): continuation runs once with Cancelled, WorkSource closes.
     transport.complete_next_direct(Err(Cancelled::error(0)));
     source.request(1);
-    assert_eq!(rx.len(), 0);
+    let mut frames = rx.take_all();
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.pop().unwrap());
+    assert!(Cancelled::is(&done.result.unwrap_err()));
     assert!(dropped.load(Ordering::Acquire));
     assert_eq!(engine.pending(), 0);
     assert!(engine.is_complete());
@@ -2152,7 +2173,7 @@ fn step_promotion_cancel_forwards_exact_second_step_transport_id() {
 }
 
 #[test]
-fn kill_all_and_complete_gives_up_already_retired_frames_to_dead_letters() {
+fn kill_all_and_complete_delivers_already_retired_frames_before_completing() {
     struct NoFinalize {
         finalized: Arc<AtomicBool>,
     }
@@ -2226,18 +2247,30 @@ fn kill_all_and_complete_gives_up_already_retired_frames_to_dead_letters() {
     assert_eq!(engine.live(), 0);
     assert_eq!(engine.pending(), 1);
 
-    // `kill_all_and_complete()` must drain `completed` to `dead_letters`, drop pending to 0, and complete.
+    // `kill_all_and_complete()` preserves already-retired frames for delivery rather than dead-lettering them.
     engine.kill_all_and_complete();
+    assert_eq!(engine.pending(), 1);
+    assert!(!engine.is_complete());
+
+    let mut pulled = Vec::new();
+    assert_eq!(
+        engine.pull(
+            &mut |frame| {
+                pulled.push(frame.header().id_hash());
+                DefaultExecutor::new().run(frame);
+            },
+            &mut |_| false,
+            4,
+        ),
+        1
+    );
+    assert_eq!(pulled, vec![743]);
+    assert!(finalized.load(Ordering::Acquire));
     assert_eq!(engine.pending(), 0);
     assert!(engine.is_complete());
-    assert!(!finalized.load(Ordering::Acquire));
 
     dl_queue.delegate().request(u64::MAX);
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![(743, DeadLetterReason::SourceDropped)]
-    );
-    assert!(!finalized.load(Ordering::Acquire));
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -2995,7 +3028,7 @@ fn a_forced_close_that_loses_the_give_up_claim_fires_when_the_holder_has_given_u
 }
 
 #[test]
-fn a_kill_that_loses_the_give_up_claim_fires_when_the_holder_has_given_up() {
+fn a_kill_while_pull_holds_ready_queue_waits_until_remaining_frames_are_pulled() {
     let transport = FakeTransport::new();
     let engine =
         IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
@@ -3030,7 +3063,7 @@ fn a_kill_that_loses_the_give_up_claim_fires_when_the_holder_has_given_up() {
         }
     }
     assert_eq!(engine.pending(), 2);
-    // The consumer closes the engine while the pull holds the ready queue, so the give-up drain cannot enter.
+    // The consumer calls kill_all_and_complete while pulling frame 1; frame 2 remains deliverable.
     let mut seen_inside = None;
     let handed = engine.pull(
         &mut |frame| {
@@ -3042,13 +3075,17 @@ fn a_kill_that_loses_the_give_up_claim_fires_when_the_holder_has_given_up() {
         1,
     );
     assert_eq!(handed, 1);
-    assert_eq!(seen_inside, Some(0), "the holder's drain had not run yet");
+    assert_eq!(seen_inside, Some(0), "second ready frame is still pending");
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.pending(), 1);
+    let second = engine.pull(&mut drop, &mut |_| false, 1);
+    assert_eq!(second, 1);
     assert_eq!(seen.runs.load(Ordering::SeqCst), 1, "fired once, after it");
     assert_eq!(seen.pending.load(Ordering::SeqCst), 0, "nothing left");
     assert_eq!(seen.live.load(Ordering::SeqCst), 0);
     assert!(
         seen.released.load(Ordering::SeqCst),
-        "the given-up frames were gone"
+        "both delivered frames were released"
     );
 }
 
@@ -3071,9 +3108,9 @@ fn a_kill_fires_the_callback_only_after_the_cancelled_operation_ended() {
             }
             .into(),
             DirectKind::SingleFills,
-            Then::Io(Box::new(move |_| {
+            Then::Io(Box::new(move |done| {
                 let _keep = tracker;
-                panic!("killed direct op must not invoke continuation");
+                result_frame(31, done)
             })),
             None,
             None,
@@ -3092,6 +3129,10 @@ fn a_kill_fires_the_callback_only_after_the_cancelled_operation_ended() {
     assert_eq!(seen.runs.load(Ordering::SeqCst), 0, "the operation is open");
     transport.complete_next_direct(Err(Cancelled::error(0)));
     source.request(1);
+    let mut frames = rx.take_all();
+    assert_eq!(frames.len(), 1);
+    let done = take_result::<IoDone>(frames.pop().unwrap());
+    assert!(Cancelled::is(&done.result.unwrap_err()));
     assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
     assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
     assert_eq!(seen.live.load(Ordering::SeqCst), 0);
@@ -3164,7 +3205,18 @@ fn hand_driven_reap_completes_graceful_close_and_staged_kill_without_source_hand
     assert_eq!(seen.runs.load(Ordering::SeqCst), 0);
 
     transport.fire_next_host(Ok(StepOutcome::Len(256)));
-    let _ = engine.reap();
+    assert_eq!(engine.reap(), 1);
+    assert!(!engine.is_complete());
+    let mut pulled = Vec::new();
+    assert_eq!(
+        engine.pull(
+            &mut |frame| pulled.push(frame.header().id_hash()),
+            &mut |_| false,
+            4,
+        ),
+        1
+    );
+    assert_eq!(pulled, [902]);
     assert!(engine.is_complete());
     assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
     assert_eq!(seen.live.load(Ordering::SeqCst), 0);
@@ -3323,9 +3375,7 @@ fn kill_all_and_complete_retires_parked_long_deadline_timer() {
             }
             .into(),
             DirectKind::SingleFills,
-            Then::Io(Box::new(|_| {
-                panic!("killed direct op must not run its continuation");
-            })),
+            Then::Io(Box::new(|done| result_frame(953, done))),
             Some(Duration::from_secs(10)),
             None,
         )
@@ -3349,6 +3399,16 @@ fn kill_all_and_complete_retires_parked_long_deadline_timer() {
 
     engine.kill_all_and_complete();
     assert!(!engine.is_complete());
+    assert_eq!(engine.reap(), 1);
+    let mut pulled = Vec::new();
+    assert_eq!(
+        engine.pull(&mut |frame| pulled.push(frame), &mut |_| false, 4),
+        1
+    );
+    let done = take_result::<IoDone>(pulled.pop().unwrap());
+    assert!(Cancelled::is(&done.result.unwrap_err()));
+    assert_eq!(engine.pending(), 0);
+    // One more reap retires the killed timer and completes the engine without advancing the clock.
     let _ = engine.reap();
     assert!(engine.is_complete());
     assert_eq!(engine.pending(), 0);

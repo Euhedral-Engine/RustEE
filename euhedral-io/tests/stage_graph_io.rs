@@ -8,6 +8,7 @@
 )]
 
 use std::io::Write;
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,7 +21,7 @@ use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, T
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
-use euhedral_io::{AsyncIo, AsyncIoOptions, IoBuf};
+use euhedral_io::{AsyncIo, AsyncIoOptions, Cancelled, IoBuf, OpOptions, UdpSocketOptions};
 
 struct SignalFrame {
     done: Arc<AtomicUsize>,
@@ -668,4 +669,380 @@ fn hand_driven_reap_and_pull_complete_gracefully_when_idle_and_after_in_flight_o
     assert_eq!(io.reap(), 0);
     assert!(io.is_complete());
     assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
+struct DropFlag(Arc<AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn start_lattice(name: &str) -> Arc<ControlPlaneLattice> {
+    let park = Duration::from_micros(100);
+    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+        .unwrap()
+        .with_unproductive_park(park);
+    let fragment = FragmentConfig::default().with_idle_policy(idle);
+    let mut cfg = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    cfg.name = name.into();
+    cfg.shard_name = name.into();
+    cfg.shutdown_timeout = Duration::from_secs(5);
+    cfg.startup_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::new(cfg).expect("create lattice");
+    lattice.start().expect("start lattice");
+    lattice
+}
+
+#[test]
+fn kill_all_and_complete_when_idle_completes_and_fires_on_complete_immediately() {
+    // 1. Unattached idle AsyncIo completes and fires on_complete synchronously.
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(AsyncIo::on_complete(&io, counting(&io, &fired)).is_ok());
+    assert!(!AsyncIo::is_complete(&io));
+
+    io.kill_all_and_complete();
+    assert!(AsyncIo::is_complete(&io));
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    // Idempotent second call never fires again.
+    io.kill_all_and_complete();
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    // Late registration runs immediately on the caller's thread.
+    let late = Arc::new(AtomicUsize::new(0));
+    assert!(AsyncIo::on_complete(&io, counting(&io, &late)).is_ok());
+    assert_eq!(late.load(Ordering::SeqCst), 1);
+
+    // 2. Attached idle AsyncIo marks is_complete synchronously and fires on_complete once every
+    //    worker visit leaves its partition.
+    let lattice = start_lattice("io-kill-idle");
+    let attached = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open attached");
+    let attached_fired = Arc::new(AtomicUsize::new(0));
+    assert!(AsyncIo::on_complete(&attached, counting(&attached, &attached_fired)).is_ok());
+    assert!(!AsyncIo::is_complete(&attached));
+
+    attached.kill_all_and_complete();
+    assert!(AsyncIo::is_complete(&attached));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while attached_fired.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "attached idle kill_all_and_complete never fired on_complete"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(attached_fired.load(Ordering::SeqCst), 1);
+    lattice.close().wait();
+}
+
+#[test]
+fn kill_all_and_complete_cancels_pending_udp_recv_and_runs_continuation_once_on_both_backends() {
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    for positional_io in [false, true] {
+        // 1. Unattached source-driven path.
+        let options = AsyncIoOptions {
+            positional_io,
+            poll_pacing_base: Duration::ZERO,
+            poll_pacing_max: Duration::ZERO,
+            ..AsyncIoOptions::default()
+        };
+        let io = AsyncIo::unattached(options).expect("open unattached AsyncIo");
+        let source = io.source().expect("unattached source");
+        source.clone().add_downstream(Arc::new(InlineExec));
+
+        let (sock, _) = io
+            .udp_socket_bind(loopback, UdpSocketOptions::default())
+            .expect("bind loopback UDP socket");
+        let continuation_runs = Arc::new(AtomicUsize::new(0));
+        let frame_runs = Arc::new(AtomicUsize::new(0));
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(guard_dropped.clone());
+
+        let cont_count = continuation_runs.clone();
+        let frame_count = frame_runs.clone();
+        io.recv_udp_with(
+            sock.as_raw_fd(),
+            IoBuf {
+                bytes: vec![0; 128],
+                filled: 0,
+            },
+            OpOptions::default(),
+            Box::new(move |done| {
+                let _keep = guard;
+                cont_count.fetch_add(1, Ordering::SeqCst);
+                let err = done
+                    .result
+                    .expect_err("pending UDP recv must complete with Cancelled");
+                assert!(
+                    Cancelled::is(&err),
+                    "expected Cancelled error on positional_io={positional_io}, got {err:?}"
+                );
+                assert_eq!(done.buf.bytes.len(), 128);
+                FrameBox::new(FrameHeader::new(301), SignalFrame { done: frame_count })
+            }),
+        )
+        .expect("submit recv_udp");
+
+        let on_complete_runs = Arc::new(AtomicUsize::new(0));
+        let guard_seen_at_complete = Arc::new(AtomicBool::new(false));
+        let io_weak = Arc::downgrade(&io);
+        let oc_runs = on_complete_runs.clone();
+        let gd_check = guard_dropped.clone();
+        let gd_seen = guard_seen_at_complete.clone();
+        assert!(
+            AsyncIo::on_complete(
+                &io,
+                Box::new(move || {
+                    if let Some(io) = io_weak.upgrade() {
+                        assert_eq!(io.pending(), 0);
+                    }
+                    gd_seen.store(gd_check.load(Ordering::SeqCst), Ordering::SeqCst);
+                    oc_runs.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .is_ok()
+        );
+
+        io.kill_all_and_complete();
+        assert_eq!(
+            io.pending(),
+            1,
+            "pending op must stay counted until reaped (positional_io={positional_io})"
+        );
+
+        // Submissions after kill_all_and_complete are refused with buffer and continuation intact.
+        let refused_cont_ran = Arc::new(AtomicBool::new(false));
+        let rc = refused_cont_ran.clone();
+        let refused = io
+            .recv_udp_with(
+                sock.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![7; 32],
+                    filled: 0,
+                },
+                OpOptions::default(),
+                Box::new(move |_| {
+                    rc.store(true, Ordering::SeqCst);
+                    FrameBox::new(
+                        FrameHeader::new(302),
+                        SignalFrame {
+                            done: Arc::new(AtomicUsize::new(0)),
+                        },
+                    )
+                }),
+            )
+            .expect_err("submission after kill_all_and_complete must be refused");
+        assert_eq!(refused.buf.bytes.len(), 32);
+        assert!(!refused_cont_ran.load(Ordering::SeqCst));
+        drop(refused);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while on_complete_runs.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "on_complete never fired after kill_all_and_complete (positional_io={positional_io})"
+            );
+            source.request(4);
+            std::thread::yield_now();
+        }
+
+        assert_eq!(continuation_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(frame_runs.load(Ordering::SeqCst), 1);
+        assert!(guard_dropped.load(Ordering::SeqCst));
+        assert!(guard_seen_at_complete.load(Ordering::SeqCst));
+        assert_eq!(io.pending(), 0);
+        assert!(AsyncIo::is_complete(&io));
+        assert_eq!(on_complete_runs.load(Ordering::SeqCst), 1);
+
+        io.kill_all_and_complete();
+        io.complete();
+        assert_eq!(on_complete_runs.load(Ordering::SeqCst), 1);
+        drop(sock);
+
+        // 2. Attached lattice-driven path.
+        let lattice = start_lattice("io-kill-udp");
+        let attached_options = AsyncIoOptions {
+            positional_io,
+            poll_pacing_base: Duration::ZERO,
+            poll_pacing_max: Duration::ZERO,
+            ..AsyncIoOptions::default()
+        };
+        let attached =
+            AsyncIo::attached(&lattice, attached_options).expect("open attached AsyncIo");
+        let (attached_sock, _) = attached
+            .udp_socket_bind(loopback, UdpSocketOptions::default())
+            .expect("bind loopback UDP socket for attached");
+        let attached_cont = Arc::new(AtomicUsize::new(0));
+        let attached_frame = Arc::new(AtomicUsize::new(0));
+        let attached_dropped = Arc::new(AtomicBool::new(false));
+        let attached_guard = DropFlag(attached_dropped.clone());
+
+        let ac = attached_cont.clone();
+        let af = attached_frame.clone();
+        attached
+            .recv_udp_with(
+                attached_sock.as_raw_fd(),
+                IoBuf {
+                    bytes: vec![0; 64],
+                    filled: 0,
+                },
+                OpOptions::default(),
+                Box::new(move |done| {
+                    let _keep = attached_guard;
+                    ac.fetch_add(1, Ordering::SeqCst);
+                    let err = done
+                        .result
+                        .expect_err("attached UDP recv must complete with Cancelled");
+                    assert!(Cancelled::is(&err));
+                    FrameBox::new(FrameHeader::new(303), SignalFrame { done: af })
+                }),
+            )
+            .expect("submit attached recv_udp");
+
+        let attached_complete = Arc::new(AtomicUsize::new(0));
+        assert!(AsyncIo::on_complete(&attached, counting(&attached, &attached_complete)).is_ok());
+
+        attached.kill_all_and_complete();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while attached_complete.load(Ordering::SeqCst) == 0
+            || attached_frame.load(Ordering::SeqCst) == 0
+        {
+            assert!(
+                Instant::now() < deadline,
+                "attached kill_all_and_complete never drained (positional_io={positional_io})"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(attached_cont.load(Ordering::SeqCst), 1);
+        assert_eq!(attached_frame.load(Ordering::SeqCst), 1);
+        assert!(attached_dropped.load(Ordering::SeqCst));
+        assert_eq!(attached.pending(), 0);
+        assert!(AsyncIo::is_complete(&attached));
+        assert_eq!(attached_complete.load(Ordering::SeqCst), 1);
+
+        drop(attached_sock);
+        lattice.close().wait();
+    }
+}
+
+#[test]
+fn kill_all_and_complete_escalates_from_complete_gracefully_on_both_backends() {
+    let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+    for positional_io in [false, true] {
+        let options = AsyncIoOptions {
+            positional_io,
+            poll_pacing_base: Duration::ZERO,
+            poll_pacing_max: Duration::ZERO,
+            ..AsyncIoOptions::default()
+        };
+        let io = AsyncIo::unattached(options).expect("open unattached");
+        let (sock, _) = io
+            .udp_socket_bind(loopback, UdpSocketOptions::default())
+            .expect("bind loopback UDP socket");
+
+        let cont_runs = Arc::new(AtomicUsize::new(0));
+        let frame_runs = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(dropped.clone());
+
+        let cc = cont_runs.clone();
+        let fc = frame_runs.clone();
+        io.recv_udp_with(
+            sock.as_raw_fd(),
+            IoBuf {
+                bytes: vec![0; 64],
+                filled: 0,
+            },
+            OpOptions::default(),
+            Box::new(move |done| {
+                let _keep = guard;
+                cc.fetch_add(1, Ordering::SeqCst);
+                let err = done
+                    .result
+                    .expect_err("escalated UDP recv must complete with Cancelled");
+                assert!(Cancelled::is(&err));
+                FrameBox::new(FrameHeader::new(401), SignalFrame { done: fc })
+            }),
+        )
+        .expect("submit recv_udp");
+
+        let fired = Arc::new(AtomicUsize::new(0));
+        assert!(AsyncIo::on_complete(&io, counting(&io, &fired)).is_ok());
+
+        // Start with graceful drain: nothing sends to the socket, so the op stays pending.
+        io.complete_gracefully();
+        assert_eq!(io.reap(), 0);
+        assert_eq!(io.pending(), 1);
+        assert!(!AsyncIo::is_complete(&io));
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+        // Escalate to kill_all_and_complete: cancels the pending op and drains it cleanly.
+        io.kill_all_and_complete();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fired.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "escalated kill_all_and_complete never fired on_complete (positional_io={positional_io})"
+            );
+            let _ = io.reap();
+            io.pull(
+                &mut |frame| DefaultExecutor::new().run(frame),
+                &mut |_| false,
+                8,
+            );
+            std::thread::yield_now();
+        }
+
+        assert_eq!(cont_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(frame_runs.load(Ordering::SeqCst), 1);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(io.pending(), 0);
+        assert!(AsyncIo::is_complete(&io));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+        drop(sock);
+    }
+}
+
+#[test]
+fn complete_fires_on_complete_once_and_duplicate_registration_returns_callback_untouched() {
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
+    let first_fired = Arc::new(AtomicUsize::new(0));
+    assert!(AsyncIo::on_complete(&io, counting(&io, &first_fired)).is_ok());
+
+    let duplicate_ran = Arc::new(AtomicBool::new(false));
+    let dup = duplicate_ran.clone();
+    let refused = AsyncIo::on_complete(
+        &io,
+        Box::new(move || {
+            dup.store(true, Ordering::SeqCst);
+        }),
+    )
+    .expect_err("second on_complete registration must be refused");
+    assert!(
+        !duplicate_ran.load(Ordering::SeqCst),
+        "refused callback must not have run"
+    );
+    // The caller still owns the refused callback untouched.
+    refused();
+    assert!(duplicate_ran.load(Ordering::SeqCst));
+
+    AsyncIo::complete(&io);
+    assert!(AsyncIo::is_complete(&io));
+    assert_eq!(first_fired.load(Ordering::SeqCst), 1);
+
+    AsyncIo::complete(&io);
+    assert_eq!(first_fired.load(Ordering::SeqCst), 1);
+
+    let late_fired = Arc::new(AtomicUsize::new(0));
+    assert!(AsyncIo::on_complete(&io, counting(&io, &late_fired)).is_ok());
+    assert_eq!(late_fired.load(Ordering::SeqCst), 1);
 }

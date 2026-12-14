@@ -320,10 +320,6 @@ fn transport_busy_returns_inputs_untouched_and_timeline_advances_on_cqe_reap() {
             panic!("unexpected short promotion");
         }
         fn note_lost(&mut self) {}
-        fn is_killing(&self) -> bool {
-            false
-        }
-        fn note_killed(&mut self) {}
     }
 
     let transport = UringTransport::sized(
@@ -3283,10 +3279,6 @@ fn a_panic_under_the_completion_lock_does_not_stop_the_ring_from_being_reaped() 
             panic!("the consumer failed");
         }
         fn note_lost(&mut self) {}
-        fn is_killing(&self) -> bool {
-            false
-        }
-        fn note_killed(&mut self) {}
     }
 
     let data = content(4096, 9);
@@ -3430,10 +3422,6 @@ fn ring_table_never_overshoots_max_rings_and_skips_uninitialized_slots() {
         fn emit(&mut self, _frame: FrameBox) {}
         fn promote_short(&mut self, _short: crate::transport::ShortTransfer) {}
         fn note_lost(&mut self) {}
-        fn is_killing(&self) -> bool {
-            false
-        }
-        fn note_killed(&mut self) {}
     }
 
     // 1. A failed `io_uring_setup` (entries = 0 -> EINVAL) must not increment `ring_count`.
@@ -3936,10 +3924,6 @@ fn concurrent_multi_thread_submit_cancel_short_piece_and_limits_race_reap() {
         fn note_lost(&mut self) {
             panic!("unexpected lost frame while draining trailing IGNORED completions");
         }
-        fn is_killing(&self) -> bool {
-            false
-        }
-        fn note_killed(&mut self) {}
     }
     let mut panic_sink = PanicOnEmitSink;
     for slot in &uring.rings[..ring_count] {
