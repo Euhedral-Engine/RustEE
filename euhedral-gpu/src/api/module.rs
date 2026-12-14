@@ -1,6 +1,5 @@
 //! Runtime-loaded module and kernel traits.
 
-#[cfg(any(feature = "fake", feature = "cuda"))]
 use std::ffi::c_int;
 use std::fmt;
 use std::sync::Arc;
@@ -78,8 +77,7 @@ pub trait Module: Send + Sync + fmt::Debug + Sized {
 }
 
 /// Formats the error for a launch exceeding a kernel's dynamic shared memory opt-in limit.
-#[cfg(any(feature = "fake", feature = "cuda"))]
-pub(crate) fn over_shared_limit(kernel: &str, asked: u32, limit: u32) -> GpuError {
+pub fn over_shared_limit(kernel: &str, asked: u32, limit: u32) -> GpuError {
     GpuError::Invalid(format!(
         "{kernel}: a launch asks for {asked} bytes of dynamic shared memory, the kernel allows {limit} \
          (look it up with `Module::kernel_with` to raise the limit)"
@@ -88,8 +86,7 @@ pub(crate) fn over_shared_limit(kernel: &str, asked: u32, limit: u32) -> GpuErro
 
 /// Validates `block_threads` at entry to [`Kernel::occupancy`], refusing `0` and values above
 /// `i32::MAX`.
-#[cfg(any(feature = "fake", feature = "cuda"))]
-pub(crate) fn validate_occupancy_block_threads(
+pub fn validate_occupancy_block_threads(
     kernel: &str,
     block_threads: u32,
 ) -> Result<c_int, GpuError> {

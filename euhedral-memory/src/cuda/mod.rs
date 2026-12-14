@@ -11,8 +11,8 @@
 //! - [`StreamCopier`]: the [`Copier`](crate::Copier) between a device and host memory for the tiers' moves:
 //!   `cuMemcpy*Async` on one stream, completion by a ring of events created once.
 
-mod backends;
-mod copier;
+pub mod backends;
+pub mod copier;
 pub mod loader;
 
 pub use backends::{DeviceMemory, PinnedHost, StreamPool, Vmm, VmmBlock};
@@ -509,7 +509,7 @@ impl Device {
 
     /// For an allocation that failed for lack of memory: makes the deferred calls queued so far and says whether any were
     /// waiting (so the allocation is worth one more try). A second failure is the caller's error.
-    pub(crate) fn reclaim_deferred(&self) -> bool {
+    pub fn reclaim_deferred(&self) -> bool {
         self.deferral().is_some_and(|d| d.reclaim())
     }
 

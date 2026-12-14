@@ -2,7 +2,7 @@
 //!
 //! # Device-error contract
 //!
-//! Every armed retirement--on an owned [`CudaStream`] or a shared [`CudaQueue`]--fills its [`RetireSlot`] with `0` on
+//! Every armed retirement--on an owned [`CudaStream`](super::CudaStream) or a shared [`CudaQueue`]--fills its [`RetireSlot`] with `0` on
 //! success or the driver's non-zero `CUresult` status on a stream or context fault. The exception is the next
 //! paragraph.
 //!

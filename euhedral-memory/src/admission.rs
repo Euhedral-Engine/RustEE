@@ -301,7 +301,7 @@ impl Planner {
 
     /// Places a plan (see the module docs).
     pub fn admit(self: &Arc<Self>, request: &PlanRequest) -> Result<Admission, Shortfall> {
-        let priority = self.priority_of(request.owner);
+        let priority = self.priority_of(request.owner).unwrap_or(Priority(0));
         let room = self.room(priority);
         let (placed, mut bytes) = self.place_items(request, &room)?;
         let tiers = self.place_tiers(request, &placed, &room, &mut bytes);

@@ -13,8 +13,8 @@
 pub mod core;
 pub mod eviction;
 pub mod key_state;
-mod owned;
-mod shared;
+pub mod owned;
+pub mod shared;
 
 use crate::{Enqueue, Gpu, GpuError};
 

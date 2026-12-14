@@ -1198,7 +1198,7 @@ impl Mover {
         if bytes > self.pools[start].slot_bytes {
             return Err(MoveError::TooBig);
         }
-        let priority = self.planner.priority_of(owner);
+        let priority = self.planner.priority_of(owner).unwrap_or(Priority(0));
         let mut placed = None;
         for t in start..self.pools.len() {
             if bytes > self.pools[t].slot_bytes {

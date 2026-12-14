@@ -1,7 +1,7 @@
 //! Eviction policy seam and built-in LRU and LFU policies for graph caches.
 
-mod lfu;
-mod lru;
+pub mod lfu;
+pub mod lru;
 
 pub use lfu::LfuEviction;
 pub use lru::LruEviction;

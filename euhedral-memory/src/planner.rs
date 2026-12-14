@@ -1148,8 +1148,9 @@ impl Planner {
         report
     }
 
-    /// For admission: free bytes and reclaimable bytes per location for an owner of `priority`.
-    pub(crate) fn room(&self, priority: Priority) -> Vec<(u64, u64)> {
+    /// Returns `(free_bytes, reclaimable_bytes)` per location for an owner of `priority`, in
+    /// location-index order.
+    pub fn room(&self, priority: Priority) -> Vec<(u64, u64)> {
         (0..self.locations.len())
             .map(|n| {
                 (
@@ -1160,8 +1161,18 @@ impl Planner {
             .collect()
     }
 
-    pub(crate) fn priority_of(&self, owner: OwnerId) -> Priority {
-        self.priority(owner)
+    /// Returns the priority of a live `owner`, or `None` if `owner` is unknown or has ended.
+    pub fn priority_of(&self, owner: OwnerId) -> Option<Priority> {
+        let s = self.slots.get(owner.slot as usize)?;
+        if !s.live() || !s.is(owner) {
+            return None;
+        }
+        let prio = Priority(s.priority.load(Ordering::Acquire));
+        if s.live() && s.is(owner) {
+            Some(prio)
+        } else {
+            None
+        }
     }
 
     /// Takes `bytes[n]` at every location n at once, or nothing (each location by CAS; a failure rolls back).

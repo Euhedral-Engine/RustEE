@@ -16,7 +16,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 
 | Module | Main types |
 |---|---|
-| [`planner`](src/planner.rs) | `Planner`, `LocationSpec` / `LocationKind` / `LocationId`, `OwnerSpec` / `OwnerId`, `Priority`, `Scope`, `Claim`, `Elastic`, `ClaimResult`, `GiveBack` and the `GiveBacks` source, `Snapshot`, `LeakReport`. |
+| [`planner`](src/planner.rs) | `Planner` (`priority_of`, `room`), `LocationSpec` / `LocationKind` / `LocationId`, `OwnerSpec` / `OwnerId`, `Priority`, `Scope`, `Claim`, `Elastic`, `ClaimResult`, `GiveBack` and the `GiveBacks` source, `Snapshot`, `LeakReport`. |
 | [`admission`](src/admission.rs) | `PlanRequest`, `PlanItem`, `Admission`, `Placed`, `Reservation`. |
 | [`arena`](src/arena.rs) | `SlotArena` / `SlotLease`, `ScratchArena` / `ScratchLease`, `BackendCalls`. |
 | [`tiers`](src/tiers.rs) | `TierPool`, `Mover`, `MoverOptions`, `MoverOptionsError`, and the `Moves` lattice source, `ResidentId`, `MoveDone`, the `Copier` trait (plain and `start_pitched` copies), `PitchedCopy`, `HostCopier`, `MarkerRetired`. |
@@ -25,7 +25,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 | [`host`](src/host.rs) | `HostMemory` (`total`, `available`, `HostMemory::from_snapshot`) and `probe_host_memory()`: reads the host memory limit and what is available. It sets no reserve. |
 | [`fake`](src/fake.rs) (feature `fake`) | `FakePinnedHost` and `PINNED_MIN_CLASS`: a pinned-host `Backend` backed by real host memory, with allocation counts, held and peak bytes, optional capacity limits and failure injection. |
 | [`io`](src/io.rs) | `IoMemory`, `HostSlotLease`, `HostAllocation`, and `IoLoanError`: the caller-owned host memory contract (stable pointer and length, safe to leak on fault) and host-backed wrappers over `SlotLease` and `Allocation` for direct DMA and I/O without an intermediate copy. |
-| [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `Driver` (`Driver::shared()`, `Driver::symbol`, `Driver::primary_context_active`: false once every `Device` is released), `Device` (`import_fd` imports memory another API exported), `DeviceMemory`, `StreamPool`, `Vmm` (exports a POSIX fd or NT handle), `loader::Library`, `PinnedHost`, `StreamCopier`. |
+| [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `Driver` (`Driver::shared()`, `Driver::symbol`, `Driver::primary_context_active`: false once every `Device` is released), `Device` (`import_fd` imports memory another API exported, `reclaim_deferred`), `cuda::backends` (`DeviceMemory`, `StreamPool`, `Vmm`, `VmmBlock`, `PinnedHost`, `PINNED_MIN_CLASS`), `cuda::copier` (`StreamCopier`), `cuda::loader::Library`. |
 
 ## Key concepts
 

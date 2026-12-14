@@ -26,7 +26,7 @@
 //! for each that has nothing), and a source is attached to and detached from the lattice at run time (a lock of
 //! the registry and a pass over its handles, once per connection).
 
-use euhedral_data_structures::sync::Callback;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -39,6 +39,7 @@ use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::queues::{
     Consumer, MpscQueue, Multi, PointerMpscQueue, PointerSlot, Producer, QueuedBatch, Single,
 };
+use euhedral_data_structures::sync::Callback;
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 
@@ -50,7 +51,7 @@ fn owner_id<T>(owner: &Weak<T>) -> u64 {
 }
 
 /// What a station's owner does with an event.
-pub(crate) trait Drive: Send + Sync + 'static {
+pub trait Drive: Send + Sync + 'static {
     type Event: Send + 'static;
 
     /// The owner's station.
@@ -77,10 +78,10 @@ struct ReadyFrames {
 /// Pullable MPSC ready-frame queue with single-frame `peeked` retention for `stop(&frame)` and
 /// graceful drain-before-complete via [`ClosableCount`].
 ///
-/// External handles (`CancelHandle`, `DrainHandle`, `PeerEofHandle`, `StreamTxBudget`) hold a
-/// [`WeakReadySink`] instead of a strong `Arc<ReadyQueue>` so undrained frames inside the queue
-/// cannot form a reference cycle on immediate [`ReadyQueue::complete`].
-pub(crate) struct ReadyQueue {
+/// Thread safe (`Send + Sync`). External handles (`CancelHandle`, `DrainHandle`, `PeerEofHandle`,
+/// `StreamTxBudget`) hold a [`WeakReadySink`] instead of a strong `Arc<ReadyQueue>` so undrained
+/// frames inside the queue cannot form a reference cycle on immediate [`ReadyQueue::complete`].
+pub struct ReadyQueue {
     tx: Producer<FrameBox, Multi, PointerSlot<FrameBox>>,
     frames: SourceCell<ReadyFrames>,
     has_peeked: AtomicBool,
@@ -90,12 +91,30 @@ pub(crate) struct ReadyQueue {
     finishing: AtomicBool,
 }
 
+impl Default for ReadyQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for ReadyQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadyQueue")
+            .field("has_ready", &self.has_ready())
+            .field("finishing", &self.is_finishing())
+            .finish_non_exhaustive()
+    }
+}
+
 impl ReadyQueue {
-    pub(crate) fn new() -> Self {
+    /// Creates a ready queue with default chunking and chunk pooling.
+    pub fn new() -> Self {
         Self::with_pool(16, 2)
     }
 
-    pub(crate) fn with_pool(chunk_size: usize, pooled: usize) -> Self {
+    /// Creates a ready queue with `chunk_size` slots per chunk (rounded up to a power of two,
+    /// minimum 2) and up to `pooled` recycled chunks.
+    pub fn with_pool(chunk_size: usize, pooled: usize) -> Self {
         let queue = PointerMpscQueue::<FrameBox>::with_pool(chunk_size, pooled);
         Self {
             tx: queue.producer(),
@@ -112,7 +131,7 @@ impl ReadyQueue {
     /// Offers a ready frame into the queue. Never waits.
     ///
     /// Returns `Err(frame)` untouched once `finish` or `complete` has been called.
-    pub(crate) fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
+    pub fn offer(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if self.finishing.load(Ordering::Acquire) {
             return Err(frame);
         }
@@ -129,30 +148,30 @@ impl ReadyQueue {
 
     /// Returns `true` when at least one ready frame is peeked or queued.
     #[inline]
-    pub(crate) fn has_ready(&self) -> bool {
+    pub fn has_ready(&self) -> bool {
         self.has_peeked.load(Ordering::Acquire) || !self.tx.is_empty()
     }
 
     /// Returns `true` once `finish` or `complete` has been requested.
     #[inline]
-    pub(crate) fn is_finishing(&self) -> bool {
+    pub fn is_finishing(&self) -> bool {
         self.finishing.load(Ordering::Acquire)
     }
 
     /// Stops accepting new ready frames without touching any `DownstreamSlot`.
-    pub(crate) fn mark_finishing(&self) {
+    pub fn mark_finishing(&self) {
         self.finishing.store(true, Ordering::SeqCst);
     }
 
     /// Immediately stops accepting new ready frames and closes `entries`.
-    pub(crate) fn close_now(&self) {
+    pub fn close_now(&self) {
         self.finishing.store(true, Ordering::Release);
         self.entries.close();
     }
 
     /// Closes `entries` once `finishing` is set and no ready frame is peeked, queued, or mid-offer.
     /// Returns `true` when `entries` is closed (by this call or an earlier one).
-    pub(crate) fn try_close_if_empty(&self) -> bool {
+    pub fn try_close_if_empty(&self) -> bool {
         if self.entries.is_closed() {
             return true;
         }
@@ -182,7 +201,7 @@ impl ReadyQueue {
     /// returns `true` (retaining that frame at the head for the next `pull` or `request`).
     /// Does not touch any `DownstreamSlot`; callers composing multiple queues check
     /// [`try_close_if_empty`](Self::try_close_if_empty) after draining.
-    pub(crate) fn pull_items(
+    pub fn pull_items(
         &self,
         consumer: &mut dyn FnMut(FrameBox),
         stop: &mut dyn FnMut(&FrameBox) -> bool,
@@ -222,7 +241,7 @@ impl ReadyQueue {
 
     /// Drains ready frames (both ordered and unordered, starting with `peeked`) up to `demand`
     /// through `receiver` without completing `downstream`.
-    pub(crate) fn drain_items(
+    pub fn drain_items(
         &self,
         downstream: &DownstreamSlot,
         receiver: &FastReceiverRef<'_>,
@@ -257,7 +276,7 @@ impl ReadyQueue {
 
     /// Completes `downstream` once `finishing` is set and no ready frame is peeked, queued, or
     /// mid-offer. Returns `true` if this call completed `downstream`.
-    pub(crate) fn try_complete_if_drained(&self, downstream: &DownstreamSlot) -> bool {
+    pub fn try_complete_if_drained(&self, downstream: &DownstreamSlot) -> bool {
         loop {
             if downstream.is_complete() || self.entries.is_closed() {
                 return false;
@@ -281,7 +300,7 @@ impl ReadyQueue {
     /// returns `true` (retaining that frame at the head for the next `pull` or `request`).
     ///
     /// Returns `(pulled, completed_now)`.
-    pub(crate) fn pull(
+    pub fn pull(
         &self,
         downstream: &DownstreamSlot,
         consumer: &mut dyn FnMut(FrameBox),
@@ -347,7 +366,7 @@ impl ReadyQueue {
     /// through `receiver`.
     ///
     /// Returns `(pushed, completed_now)`.
-    pub(crate) fn drain_to_receiver(
+    pub fn drain_to_receiver(
         &self,
         downstream: &DownstreamSlot,
         receiver: &FastReceiverRef<'_>,
@@ -391,14 +410,14 @@ impl ReadyQueue {
 
     /// Stops accepting new ready frames and completes `downstream` once all already-queued frames
     /// drain. Returns `true` if this call completed `downstream`.
-    pub(crate) fn finish(&self, downstream: &DownstreamSlot) -> bool {
+    pub fn finish(&self, downstream: &DownstreamSlot) -> bool {
         self.finishing.store(true, Ordering::SeqCst);
         self.try_complete_if_drained(downstream)
     }
 
     /// Completes `downstream` immediately without waiting for ready frames to drain.
     /// Returns `true` if this call completed `downstream`.
-    pub(crate) fn complete(&self, downstream: &DownstreamSlot) -> bool {
+    pub fn complete(&self, downstream: &DownstreamSlot) -> bool {
         self.finishing.store(true, Ordering::Release);
         self.entries.close();
         downstream.complete_and_fire()
@@ -407,14 +426,24 @@ impl ReadyQueue {
 
 /// Weak [`FrameSink`] handle into a [`ReadyQueue`].
 ///
-/// Breaks the reference cycle between undrained frames queued inside a [`ReadyQueue`] and stream
-/// handles stored inside those frames (`ServerResponder` -> `CancelHandle` / `DrainHandle` /
-/// `PeerEofHandle` / `StreamTxBudget`). Once the owning source drops its `Arc<ReadyQueue>`,
-/// `offer` returns `Err(frame)` untouched.
-pub(crate) struct WeakReadySink(Weak<ReadyQueue>);
+/// Thread safe (`Send + Sync`, `Clone`). Breaks the reference cycle between undrained frames
+/// queued inside a [`ReadyQueue`] and stream handles stored inside those frames (`ServerResponder`
+/// -> `CancelHandle` / `DrainHandle` / `PeerEofHandle` / `StreamTxBudget`). Once the owning source
+/// drops its `Arc<ReadyQueue>`, `offer` returns `Err(frame)` untouched.
+#[derive(Clone)]
+pub struct WeakReadySink(Weak<ReadyQueue>);
+
+impl fmt::Debug for WeakReadySink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeakReadySink")
+            .field("alive", &(self.0.strong_count() > 0))
+            .finish()
+    }
+}
 
 impl WeakReadySink {
-    pub(crate) fn new(queue: &Arc<ReadyQueue>) -> Self {
+    /// Creates a weak [`FrameSink`] pointing at `queue`.
+    pub fn new(queue: &Arc<ReadyQueue>) -> Self {
         Self(Arc::downgrade(queue))
     }
 }
@@ -436,7 +465,10 @@ struct Visit {
 }
 
 /// The inbox, ready queue, key, and downstream of one source.
-pub(crate) struct Station<T: Drive> {
+///
+/// Thread safe (`Send + Sync`), except [`arm`](Self::arm) and [`cancel`](Self::cancel), which
+/// must only be called from [`Drive::run`].
+pub struct Station<T: Drive> {
     producer: Producer<T::Event, Multi>,
     /// The inbox and the timeouts: state of the key, entered only by its holder.
     inbox: SourceCell<Inbox<T::Event>>,
@@ -448,8 +480,19 @@ pub(crate) struct Station<T: Drive> {
     seed: AtomicU64,
 }
 
+impl<T: Drive> fmt::Debug for Station<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Station")
+            .field("has_ready", &self.has_ready())
+            .field("finishing", &self.is_finishing())
+            .field("complete", &self.is_complete())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Drive> Station<T> {
-    pub(crate) fn new(owner: Weak<T>, clock: Clock) -> Self {
+    /// Creates a new station owned by `owner` using `clock` for deadline checks.
+    pub fn new(owner: Weak<T>, clock: Clock) -> Self {
         let id = owner_id(&owner);
         let queue = MpscQueue::<T::Event>::with_pool(16, 2);
         Self {
@@ -467,7 +510,7 @@ impl<T: Drive> Station<T> {
     }
 
     /// Pushes `event` into the inbox; the key runs it at a later visit. Never waits.
-    pub(crate) fn post(&self, event: T::Event) {
+    pub fn post(&self, event: T::Event) {
         // The queue is unbounded: it refuses nothing.
         let _ = self.producer.offer(event);
     }
@@ -475,7 +518,7 @@ impl<T: Drive> Station<T> {
     /// Offers a ready frame into the station's pullable ready queue. Never waits.
     ///
     /// Returns `Err(frame)` untouched if the station is finishing or complete.
-    pub(crate) fn emit(&self, frame: FrameBox) -> Result<(), FrameBox> {
+    pub fn emit(&self, frame: FrameBox) -> Result<(), FrameBox> {
         if self.downstream.is_complete() {
             return Err(frame);
         }
@@ -484,31 +527,37 @@ impl<T: Drive> Station<T> {
 
     /// Borrows the station's pullable ready-frame queue.
     #[inline]
-    pub(crate) fn ready(&self) -> &ReadyQueue {
+    pub fn ready(&self) -> &ReadyQueue {
         &self.ready
     }
 
     /// Returns `true` when at least one ready frame is peeked or queued.
-    #[cfg(test)]
     #[inline]
-    pub(crate) fn has_ready(&self) -> bool {
+    pub fn has_ready(&self) -> bool {
         self.ready.has_ready()
     }
 
     /// The instant now, on the station's clock.
-    pub(crate) fn now(&self) -> Instant {
+    pub fn now(&self) -> Instant {
         self.clock.now()
     }
 
     /// Arms `event_of(generation)` for `at`: `run` gets the event at the first visit at or after `at`. The owner
-    /// cancels with the timer, or forgets its generation and ignores an event of one it no longer holds. Only `run`
-    /// calls this.
-    pub(crate) fn arm(&self, at: Instant, event_of: impl FnOnce(u64) -> T::Event) -> Timer {
+    /// cancels with the timer, or forgets its generation and ignores an event of one it no longer holds.
+    ///
+    /// # Panics
+    /// Must only be called from [`Drive::run`]; panics if the inbox cell is entered concurrently or
+    /// re-entrantly.
+    pub fn arm(&self, at: Instant, event_of: impl FnOnce(u64) -> T::Event) -> Timer {
         self.inbox.enter().timeouts.arm(at, event_of)
     }
 
-    /// Takes the event of `timer` out of the heap if it is still armed. Only `run` calls this.
-    pub(crate) fn cancel(&self, timer: Timer) -> bool {
+    /// Takes the event of `timer` out of the heap if it is still armed.
+    ///
+    /// # Panics
+    /// Must only be called from [`Drive::run`]; panics if the inbox cell is entered concurrently or
+    /// re-entrantly.
+    pub fn cancel(&self, timer: Timer) -> bool {
         self.inbox.enter().timeouts.cancel(timer)
     }
 
@@ -534,11 +583,7 @@ impl<T: Drive> Station<T> {
     }
 
     /// The source's `add_downstream`.
-    pub(crate) fn add_downstream(
-        &self,
-        me: Arc<dyn LatticeSource>,
-        downstream: Arc<dyn LatticeReceiver>,
-    ) {
+    pub fn add_downstream(&self, me: Arc<dyn LatticeSource>, downstream: Arc<dyn LatticeReceiver>) {
         self.downstream.attach(me, downstream);
     }
 
@@ -546,7 +591,7 @@ impl<T: Drive> Station<T> {
     /// which `stop(&frame)` returns `true` (retaining that frame at the head for the next `pull`
     /// or `request`). Never pushes, never banks demand, never takes `KeySlot`, and never runs
     /// `Drive::run`.
-    pub(crate) fn pull(
+    pub fn pull(
         &self,
         consumer: &mut dyn FnMut(FrameBox),
         stop: &mut dyn FnMut(&FrameBox) -> bool,
@@ -559,7 +604,7 @@ impl<T: Drive> Station<T> {
     /// unordered) through `fast_receiver()`, then pushes the key if remaining demand is positive,
     /// the station is not finishing, the key is home, and the inbox holds something or a deadline
     /// has passed.
-    pub(crate) fn request(&self, demand: u64) {
+    pub fn request(&self, demand: u64) {
         if demand == 0 || self.downstream.is_complete() {
             return;
         }
@@ -604,26 +649,32 @@ impl<T: Drive> Station<T> {
     /// Stops accepting new ready frames and new `Key` pushes, continues draining already-emitted
     /// ready frames via `pull` and `request`, and completes downstream once `ready` empties.
     /// Atomics only, callable from the key itself.
-    pub(crate) fn finish(&self) {
+    pub fn finish(&self) {
         self.ready.finish(&self.downstream);
     }
 
+    /// Returns `true` once [`finish`](Self::finish) or [`complete`](Self::complete) has been called.
     #[inline]
-    pub(crate) fn is_finishing(&self) -> bool {
+    pub fn is_finishing(&self) -> bool {
         self.ready.is_finishing()
     }
 
     /// Finishes the source immediately: the lattice lets go of it without waiting for ready frames
     /// to drain. Atomics only, callable from the key itself.
-    pub(crate) fn complete(&self) {
+    pub fn complete(&self) {
         self.ready.complete(&self.downstream);
     }
 
-    pub(crate) fn is_complete(&self) -> bool {
+    /// Returns `true` once the station has completed downstream.
+    pub fn is_complete(&self) -> bool {
         self.downstream.is_complete()
     }
 
-    pub(crate) fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+    /// Registers a one-shot callback invoked when the station completes.
+    ///
+    /// Fires immediately if already complete; refuses a second registration by returning
+    /// `Err(callback)` untouched.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         self.downstream.on_complete(callback)
     }
 }
@@ -696,17 +747,27 @@ impl<T: Drive> Drop for Key<T> {
 /// The frame is unordered, with a routing hash of its own, so that it may run on any worker: the events of different
 /// owners, and of one owner, are independent as far as the lattice is concerned. Running one only pushes into the
 /// inbox; the inbox keeps the order of the pushes and the key runs the events one at a time.
-pub(crate) struct Post<T: Drive> {
+pub struct Post<T: Drive> {
     owner: Arc<T>,
     event: Option<T::Event>,
 }
 
+impl<T: Drive> fmt::Debug for Post<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Post")
+            .field("pending", &self.event.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Drive> Post<T> {
+    /// Constructs a type-erased [`FrameBox`] that posts `event` into `owner`'s station when
+    /// executed (or on drop if discarded before execution).
     #[allow(
         clippy::new_ret_no_self,
         reason = "Post frames are always constructed directly as type-erased FrameBox"
     )]
-    pub(crate) fn new(owner: Arc<T>, event: T::Event) -> FrameBox {
+    pub fn new(owner: Arc<T>, event: T::Event) -> FrameBox {
         let mut header = FrameHeader::new(0x5747_4154_494F_4E01);
         // The owner's address spreads the frames of different owners, its counter those of one owner.
         let owner_bits = Arc::as_ptr(&owner).cast::<()>().addr() as u64;

@@ -3,16 +3,16 @@
 //! It takes `euhedral-memory`'s shared [`Driver`] and [`Device`], so there is one loaded driver and one primary
 //! context, and looks up its extra entry points ([`fns::GpuFns`]) in the same library.
 
-mod enqueue;
+pub mod enqueue;
 pub mod fns;
-mod graph;
-mod lane;
-mod launch;
-mod module;
+pub mod graph;
+pub mod lane;
+pub mod launch;
+pub mod module;
 pub mod nvrtc;
-mod retire;
-mod stream;
-mod tensor_map;
+pub mod retire;
+pub mod stream;
+pub mod tensor_map;
 pub mod texture;
 
 pub use enqueue::CudaEnqueue;
@@ -48,7 +48,7 @@ use fns::{
 /// - 714 hardware stack error, 715 illegal instruction, 716 misaligned address, 717 invalid address space, 718
 ///   invalid program counter, 719 launch failed;
 /// - 721 tensor memory leak, and 999 unknown.
-pub(crate) fn is_fault(code: i32) -> bool {
+pub fn is_fault(code: i32) -> bool {
     matches!(
         code,
         214 | 220 | 226 | 700 | 702 | 709 | 710 | 714..=719 | 721 | 999
@@ -58,7 +58,7 @@ pub(crate) fn is_fault(code: i32) -> bool {
 /// The `call` of a device fault recorded as the device's cause. The cause says what failed (the code and its name), not
 /// which call noticed: the callback that reports the faulting work and the look at the device that finds the fault
 /// first are two routes to the same fault, and the cause must not depend on which came first.
-pub(crate) const FAULT_CALL: &str = "device work";
+pub const FAULT_CALL: &str = "device work";
 
 /// What the device records for `err`: a device fault without the observing call, anything else as it is.
 fn cause_of(err: &GpuError) -> GpuError {
@@ -86,7 +86,7 @@ pub(crate) fn note_unrecoverable(poison: &Poison, err: &GpuError) {
 }
 
 /// The error for driver `code` of `call`: a [`GpuError::Fault`] for a device fault, else a [`GpuError::Call`].
-pub(crate) fn classify(call: &'static str, code: i32, name: String) -> GpuError {
+pub fn classify(call: &'static str, code: i32, name: String) -> GpuError {
     if is_fault(code) {
         GpuError::Fault { call, code, name }
     } else {
@@ -94,7 +94,8 @@ pub(crate) fn classify(call: &'static str, code: i32, name: String) -> GpuError 
     }
 }
 
-pub(crate) fn from_cuda(e: CudaError) -> GpuError {
+/// Converts a `euhedral-memory` [`CudaError`] into a [`GpuError::Fault`] or [`GpuError::Call`].
+pub fn from_cuda(e: CudaError) -> GpuError {
     classify(e.call, e.code, e.name)
 }
 

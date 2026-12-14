@@ -9,7 +9,7 @@
 
 #![cfg_attr(not(all(loom, test)), forbid(unsafe_code))]
 
-mod pool;
+pub mod pool;
 mod slot;
 
 pub use pool::{EventPin, EventPool, SlotReservation};

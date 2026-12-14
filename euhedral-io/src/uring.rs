@@ -197,10 +197,10 @@ impl SendMsgBuf {
     ) -> *const libc::msghdr {
         let iov_slice = self.iovecs.as_mut_slice();
         let mut count = 0usize;
-        cursor.for_each_window_segment(buf, window_limit, |ptr, len| {
+        cursor.for_each_window_slice(buf, window_limit, |seg| {
             iov_slice[count] = libc::iovec {
-                iov_base: ptr.cast_mut().cast(),
-                iov_len: len,
+                iov_base: seg.as_ptr().cast_mut().cast(),
+                iov_len: seg.len(),
             };
             count += 1;
         });

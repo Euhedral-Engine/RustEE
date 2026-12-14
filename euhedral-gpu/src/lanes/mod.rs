@@ -7,16 +7,17 @@
 //! - [`Poison`]: lock-free once-set sticky device fault.
 //! - [`Span`] and [`SpanBook`]: single-owner timed span slot bookkeeping.
 //! - [`GraphHold`]: caller-owned retention container for values read by shared-lane work.
+//! - [`Kept`]: single-owner FIFO of `(retirement_seq, value)` pairs for owned streams.
 
 pub mod hold;
-#[cfg(any(test, feature = "fake", feature = "cuda"))]
-pub(crate) mod kept;
+pub mod kept;
 pub mod poison;
 pub mod shared;
 pub mod spans;
 pub mod submit_gate;
 
 pub use hold::GraphHold;
+pub use kept::Kept;
 pub use poison::Poison;
 pub use shared::{SharedLanes, open_shared_lanes};
 pub use spans::{Span, SpanBook};

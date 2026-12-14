@@ -16,11 +16,13 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 |---|---|
 | [`Piece`, `PieceChain`, `BufferPool`](src/piece.rs) | Refcounted byte slices and non-contiguous chains that `euhedral-io` can send as they are. |
 | [`RequestHead`, `ResponseHead`, `HeaderList`, `KnownHeader`, `ByteRange`, `ContentRange`, `RetryAfter`](src/message.rs) | Message heads, integer-indexed standard headers, authority/range/retry-after types, plus legacy `Request`/`Response`/`Headers` for pure HTTP/1.1 `parse`/`write`. |
-| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `DetachedResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `PeerEofHandle`, `frame::StreamTxBudget`, `StreamSourceHandle`](src/frame.rs) | Lattice frames for requests, the four streaming shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), synchronous and detached responder handles, stream handles with cancellation, drain, peer-EOF, and TX backpressure wakeups, and a per-stream `LatticeSource`. |
+| [`HttpFrame`, `HttpService`, `CommunicationMethod`, `ServerResponder`, `DetachedResponder`, `ServerStreamSender`, `ClientStreamHandle`, `CancelHandle`, `DrainHandle`, `PeerEofHandle`, `frame::StreamTxBudget`, `frame::ReserveOutcome`, `StreamSourceHandle`](src/frame.rs) | Lattice frames for requests, the four streaming shapes (`SingleResponse`, `ClientStream`, `ServerStream`, `Bidi`), synchronous and detached responder handles, stream handles with cancellation, drain, peer-EOF, and TX backpressure budgets (`try_reserve`, `release`, `close`, `on_writable`), and a per-stream `LatticeSource`. |
+| [`Timeouts`, `Timer`](src/timeouts.rs) | Single-owner (`&mut self`, not thread safe) deadline min-heap with FIFO equal-deadline ordering and generation-checked O(log n) cancellation. |
+| [`Station`, `Drive`, `Post`, `ReadyQueue`, `WeakReadySink`](src/station.rs) | Event-driven `LatticeSource` actor engine: thread-safe (`Send + Sync`) event posting, ready-frame emission, and lifecycle completion, with single-owner `Drive::run` visits and per-station timeouts (`arm` / `cancel` from `Drive::run` only). |
 | [`ProtocolError`, `Refused`, `ErrorReplyFormatter`, `DefaultErrorReplyFormatter`](src/error.rs) | Unified HTTP/1.1/2/3 error codes, refusal-contract wrappers returning caller input untouched, and caller error reply formatting for server-generated 4xx/5xx responses. |
 | [`RequestParser`, `ResponseParser`, `Limits`](src/parse.rs) and [`write_response`, `write_request`, `write_chunked_head`](src/write.rs) | Pure sans-IO strict HTTP/1.1 parser and writer primitives. |
 | [`proto::h1`, `proto::h2`, `proto::h3`](src/proto/mod.rs) | Pure sans-IO HTTP/1.1 (bidirectional chunked, trailers, read-to-close), HTTP/2 + HPACK (RFC 9113/7541), and HTTP/3 + QPACK + `H3EndpointCore` (RFC 9114/9204 over `quinn-proto`). |
-| [`TlsServerConfig`, `TlsClientConfig`, `TlsOffloadMode`, `TlsDriver`](src/tls.rs) | Explicit-trust TLS 1.2/1.3, ALPN negotiation, and Linux kTLS (`SOL_TLS`) (`feature = "tls"`, enabled by default). |
+| [`TlsServerConfig`, `TlsClientConfig`, `TlsOffloadMode`, `TlsDriver`, `tls::tls12_gcm_tx_explicit_iv`](src/tls.rs) | Explicit-trust TLS 1.2/1.3, ALPN negotiation, and Linux kTLS (`SOL_TLS`) (`feature = "tls"`, enabled by default). |
 | [`DnsResolver`, `AsyncDnsResolver`, `DnsResolverConfig`](src/dns.rs) | Cancellable non-blocking DNS resolver over UDP and TCP. |
 | [`EuhedralHttpServer`, `HttpServerConfig`, `HttpServerHandle`, `StopPolicy`](src/server/mod.rs) | Multi-protocol HTTP/1.1, HTTP/2 (`h2`/`h2c`), and HTTP/3 lattice server with a four-phase graceful stop (Linux, Android, Windows). |
 | [`EuhedralHttpClient`, `ClientConfig`, `CallOptions`, `ClientResponseHandler`, `ClientResponseSource`](src/client/mod.rs) | Streaming HTTP/1.1, HTTP/2, and HTTP/3 client with `ConnectionPool`/`CleanH1Conn`, `RedirectSanitizer`, caller `RetryPolicy`, and range validation. |
@@ -34,7 +36,7 @@ cancellable non-blocking DNS (`AsyncDnsResolver`), a multi-protocol lattice serv
 - `http3`: implies `tls` and enables `quinn-proto` plus the first-party sans-IO HTTP/3 + QPACK
   engine (`euhedral_net::proto::h3`).
 
-All pure sans-IO codecs (`piece`, `message`, `parse`, `write`, `proto`, `dns::codec`, and
+All pure sans-IO codecs (`piece`, `message`, `parse`, `write`, `proto`, `timeouts`, `station`, `dns::codec`, and
 `client::{pool, redirect, retry, range}`) build with `--no-default-features` on every platform.
 
 ## Zero-copy pieces and strict HTTP/1.1 parsing

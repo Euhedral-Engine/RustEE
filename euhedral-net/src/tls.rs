@@ -878,9 +878,8 @@ pub fn ktls_probe_supports_suite(probe: KtlsProbe, suite: SupportedCipherSuite) 
 /// for `seq < 2^63`. Linux kTLS uses `info.iv` for its first TX record before incrementing by 1.
 /// Flipping bit 63 and zeroing the lower 63 bits guarantees the kTLS TX counter stays disjoint
 /// from all `rustls`-generated nonces for `2^63` records.
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
 #[inline]
-pub(crate) const fn tls12_gcm_tx_explicit_iv(iv_tail: [u8; 8]) -> [u8; 8] {
+pub const fn tls12_gcm_tx_explicit_iv(iv_tail: [u8; 8]) -> [u8; 8] {
     let orig = u64::from_be_bytes(iv_tail);
     let flipped = (!orig) & (1u64 << 63);
     flipped.to_be_bytes()

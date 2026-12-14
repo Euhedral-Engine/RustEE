@@ -48,8 +48,7 @@ pub enum MapDataType {
 
 impl MapDataType {
     /// `CUtensorMapDataType`'s value.
-    #[cfg(any(feature = "fake", feature = "cuda"))]
-    pub(crate) fn code(self) -> u32 {
+    pub const fn code(self) -> u32 {
         match self {
             MapDataType::U8 => 0,
             MapDataType::U16 => 1,
@@ -103,8 +102,8 @@ pub enum Interleave {
 }
 
 impl Interleave {
-    #[cfg(any(feature = "fake", feature = "cuda"))]
-    pub(crate) fn code(self) -> u32 {
+    /// `CUtensorMapInterleave`'s value.
+    pub const fn code(self) -> u32 {
         match self {
             Interleave::None => 0,
             Interleave::B16 => 1,
@@ -133,8 +132,8 @@ pub enum Swizzle {
 }
 
 impl Swizzle {
-    #[cfg(any(feature = "fake", feature = "cuda"))]
-    pub(crate) fn code(self) -> u32 {
+    /// `CUtensorMapSwizzle`'s value.
+    pub const fn code(self) -> u32 {
         match self {
             Swizzle::None => 0,
             Swizzle::B32 => 1,
@@ -158,8 +157,8 @@ pub enum L2Promotion {
 }
 
 impl L2Promotion {
-    #[cfg(any(feature = "fake", feature = "cuda"))]
-    pub(crate) fn code(self) -> u32 {
+    /// `CUtensorMapL2promotion`'s value.
+    pub const fn code(self) -> u32 {
         match self {
             L2Promotion::None => 0,
             L2Promotion::B64 => 1,
@@ -180,8 +179,8 @@ pub enum OobFill {
 }
 
 impl OobFill {
-    #[cfg(any(feature = "fake", feature = "cuda"))]
-    pub(crate) fn code(self) -> u32 {
+    /// `CUtensorMapFloatOOBfill`'s value.
+    pub const fn code(self) -> u32 {
         match self {
             OobFill::Zero => 0,
             OobFill::NanRequestZeroFma => 1,
