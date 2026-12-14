@@ -123,8 +123,7 @@ pub trait Stream: Send + Sized + 'static {
 }
 
 /// Checks pitched copy geometry and returns `(dst_span, src_span)` in bytes (`(0, 0)` when empty).
-#[cfg(any(feature = "fake", feature = "cuda"))]
-pub(crate) fn check_pitched(
+pub fn check_pitched(
     dst_pitch: usize,
     src_pitch: usize,
     row_bytes: usize,
@@ -187,8 +186,8 @@ pub struct RawStream<'a, R> {
 }
 
 impl<R: Copy> RawStream<'_, R> {
-    #[cfg(any(feature = "fake", feature = "cuda"))]
-    pub(crate) fn new(raw: R) -> Self {
+    /// Wraps a backend stream handle lent for the duration of a submission closure.
+    pub fn new(raw: R) -> Self {
         Self {
             raw,
             _lent: PhantomData,
@@ -228,7 +227,8 @@ pub struct RetireTicket {
 }
 
 impl RetireTicket {
-    pub(crate) fn new(stream: QueueId, lane: LaneId, seq: u64, status: i32) -> Self {
+    /// Constructs a retirement ticket for a custom [`Stream`] backend.
+    pub fn new(stream: QueueId, lane: LaneId, seq: u64, status: i32) -> Self {
         Self {
             stream,
             lane,

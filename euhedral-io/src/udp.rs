@@ -7,11 +7,12 @@ use std::num::NonZeroU16;
 
 use crate::IoBuf;
 
-/// Aligned ancillary control-message buffer size for UDP `sendmsg`/`recvmsg` and
+/// Aligned ancillary control-message buffer size in 64-bit words for UDP `sendmsg`/`recvmsg` and
 /// `WSASendMsg`/`WSARecvMsg` (256 bytes = `[u64; 32]`, well above worst-case IPv6 `PKTINFO` +
 /// `TCLASS` + `UDP_GRO`).
-pub(crate) const UDP_CMSG_WORDS: usize = 32;
-pub(crate) const UDP_CMSG_BYTES: usize = UDP_CMSG_WORDS * size_of::<u64>();
+pub const UDP_CMSG_WORDS: usize = 32;
+/// Byte length of the UDP ancillary control-message buffer (`UDP_CMSG_WORDS * size_of::<u64>()`).
+pub const UDP_CMSG_BYTES: usize = UDP_CMSG_WORDS * size_of::<u64>();
 
 /// Explicit Congestion Notification (ECN) codepoint carried in IP TOS/TCLASS low 2 bits.
 #[repr(u8)]

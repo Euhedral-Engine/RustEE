@@ -199,9 +199,7 @@ fn vectored_cursor_advances_across_boundaries_and_clamps_windows() {
     let mut out = Vec::new();
     let collect_window = |cursor: &VectoredCursor, limit: usize| -> Vec<Vec<u8>> {
         let mut segs = Vec::new();
-        let n = cursor.for_each_window_segment(&buf, limit, |ptr, len| {
-            // SAFETY: pointers come from live `buf` slices for `len` bytes.
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let n = cursor.for_each_window_slice(&buf, limit, |bytes| {
             segs.push(bytes.to_vec());
         });
         assert_eq!(n, segs.len());

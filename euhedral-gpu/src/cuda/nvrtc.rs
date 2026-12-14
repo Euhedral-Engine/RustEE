@@ -33,7 +33,7 @@ pub enum Target {
 /// The target for a device of `sm` (`X * 10 + Y`) among the architectures NVRTC `supported`: its exact machine code
 /// when supported, else PTX for the newest supported architecture that is not newer than the device (the driver
 /// compiles PTX forward, never backward).
-pub(crate) fn pick_target(supported: &[u32], sm: u32) -> Option<Target> {
+pub fn pick_target(supported: &[u32], sm: u32) -> Option<Target> {
     if supported.contains(&sm) {
         Some(Target::Cubin(sm))
     } else {
@@ -67,22 +67,23 @@ impl Target {
 
 /// The architecture-specific target for a device of `sm` (`X * 10 + Y`) among the architectures NVRTC `supported`:
 /// only its exact architecture, never an older one, PTX or the generic target. There is no such target below sm_90.
-pub(crate) fn pick_arch_specific_target(supported: &[u32], sm: u32) -> Option<Target> {
+pub fn pick_arch_specific_target(supported: &[u32], sm: u32) -> Option<Target> {
     (sm >= 90 && supported.contains(&sm)).then_some(Target::CubinSpecific(sm))
 }
 
 /// A place to try loading the library from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Candidate {
+pub enum Candidate {
     /// A name for the dynamic loader (a soname on Linux, a file name on Windows).
     Soname(&'static str),
     File(PathBuf),
 }
 
 /// The library paths to try, in order, for `explicit` (only it, when given), then `EUHEDRAL_NVRTC`, the loader's
-/// own search (Linux) or `PATH` (Windows), and the toolkit directories. `env` reads the environment and `list` lists a directory's entries as
-/// full paths. See [`candidates_unix`] and [`candidates_windows`] for each platform's names and directories.
-pub(crate) fn candidates(
+/// own search (Linux) or `PATH` (Windows), and the toolkit directories (`CUDA_HOME`, `CUDA_PATH`, and standard
+/// Linux `/usr/local/cuda*` paths). `env` reads the environment and `list` lists a directory's entries as full
+/// paths.
+pub fn candidates(
     explicit: Option<&Path>,
     env: &dyn Fn(&str) -> Option<OsString>,
     list: &dyn Fn(&Path) -> Vec<PathBuf>,

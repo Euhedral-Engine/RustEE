@@ -22,11 +22,11 @@
     reason = "the simulated device is one state behind a mutex: it stands for hardware, not for a submission path"
 )]
 
-mod enqueue;
-mod graph;
-mod lane;
-mod module;
-mod stream;
+pub mod enqueue;
+pub mod graph;
+pub mod lane;
+pub mod module;
+pub mod stream;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};

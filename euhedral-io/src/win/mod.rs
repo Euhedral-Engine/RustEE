@@ -1828,11 +1828,11 @@ impl Transport for WinTransport {
                                 let window = len.min(self.max_piece);
                                 let slice = wsabufs.as_mut_slice();
                                 let mut count = 0usize;
-                                cursor.for_each_window_segment(vbuf, window, |ptr, seg_len| {
+                                cursor.for_each_window_slice(vbuf, window, |seg| {
                                     slice[count] = WsaBuf {
-                                        len: u32::try_from(seg_len)
+                                        len: u32::try_from(seg.len())
                                             .expect("window segment fits u32"),
-                                        buf: ptr.cast_mut(),
+                                        buf: seg.as_ptr().cast_mut(),
                                     };
                                     count += 1;
                                 });

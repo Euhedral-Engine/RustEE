@@ -21,11 +21,9 @@ pub mod piece;
 pub mod proto;
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 pub mod server;
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-mod station;
+pub mod station;
 pub mod stream_state;
-#[cfg(any(target_os = "linux", target_os = "android", windows))]
-mod timeouts;
+pub mod timeouts;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod write;
@@ -64,6 +62,8 @@ pub use server::{
     EuhedralHttpServer, HttpServerConfig, HttpServerConfigError, HttpServerCounters,
     HttpServerHandle, ServerConfig, ServerCounters, ServerHandle, StopPolicy,
 };
+pub use station::{Drive, Post, ReadyQueue, Station, WeakReadySink};
+pub use timeouts::{Timeouts, Timer};
 #[cfg(feature = "tls")]
 pub use tls::{
     AlpnProtocol, ClientTrust, ServerCertSource, TlsClientConfig, TlsClientOptions, TlsOffloadMode,

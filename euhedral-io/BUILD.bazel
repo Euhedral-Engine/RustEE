@@ -555,6 +555,52 @@ rust_test(
 )
 
 rust_test(
+    name = "public_api_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "async-io",
+        "default",
+    ],
+    crate_name = "public_api",
+    crate_root = "tests/public_api.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-memory:euhedral_memory_testing",
+        ":euhedral_io_testing",
+        "@crates//:bytes",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring",
+            "@crates//:libc",
+        ],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/public_api.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "socket_for_test",
     compile_data = glob(
         [
@@ -1104,6 +1150,56 @@ rust_test(
     srcs = glob(
         [
             "tests/pinned_io.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "public_api_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "async-io",
+        "default",
+    ],
+    crate_name = "public_api",
+    crate_root = "tests/public_api.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-memory:euhedral_memory_cuda_testing",
+        ":euhedral_io_cuda_testing",
+        "@crates//:bytes",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring",
+            "@crates//:libc",
+        ],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/public_api.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

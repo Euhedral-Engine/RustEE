@@ -704,7 +704,7 @@ impl fmt::Debug for PeerEofHandle {
 
 /// Outcome of reserving bytes in a [`StreamTxBudget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReserveOutcome {
+pub enum ReserveOutcome {
     Reserved,
     Full,
     Closed,
@@ -759,7 +759,7 @@ impl StreamTxBudget {
     }
 
     /// Atomically reserves `bytes` if `unsent + bytes <= cap` and the budget is open.
-    pub(crate) fn try_reserve(&self, bytes: usize) -> ReserveOutcome {
+    pub fn try_reserve(&self, bytes: usize) -> ReserveOutcome {
         if self.closed.load(Ordering::Acquire) {
             return ReserveOutcome::Closed;
         }
@@ -768,7 +768,9 @@ impl StreamTxBudget {
         }
         let mut cur = self.unsent_bytes.load(Ordering::Acquire);
         loop {
-            let next = cur.saturating_add(bytes);
+            let Some(next) = cur.checked_add(bytes) else {
+                return ReserveOutcome::Full;
+            };
             if next > self.cap {
                 return ReserveOutcome::Full;
             }

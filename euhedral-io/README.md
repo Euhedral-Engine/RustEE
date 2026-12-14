@@ -8,10 +8,10 @@ It builds on [`euhedral-core`](../euhedral-core), [`euhedral-graph`](../euhedral
 
 | Item | What it is |
 |---|---|
-| [`AsyncIo`](src/lib.rs) | Thread-safe asynchronous file, directory, and socket I/O front with `AsyncIo::attached`, `AsyncIo::unattached`, `complete_gracefully`, `complete`, `AsyncIoOptions`, and `IoBackend`. |
-| `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `OwnedSlice`, `VectoredBuf`, `IoDoneVectored`, `Refused`, `OpenSpec` (`Create`), `DirEntry`, `DirEntryKind` | Buffer, vectored buffer, completion outcome, continuation, refusal error (returning caller continuation and buffer untouched), caller-owned memory contract, and directory entry types. |
-| `EcnCodepoint`, `UdpSocketOptions`, `UdpCapabilities`, `UdpSendMeta`, `UdpRecvMeta`, `UdpSendDone`, `UdpRecvDone`, `UdpGsoRejected` | Non-blocking UDP socket options, probed capabilities, per-datagram metadata, and completion types. |
-| `KtlsCipherInfo`, `KtlsSock`, `AsTxSock`, `KtlsProbe`, `TlsRecordType`, `TlsRecvDone` | Linux kernel TLS key material, move-only socket type, capability probe, and TLS control-record types. |
+| [`AsyncIo`](src/lib.rs) | Thread-safe asynchronous file, directory, and socket I/O front with `AsyncIo::attached`, `AsyncIo::unattached`, `unreaped_count`, `complete_gracefully`, `complete`, `AsyncIoOptions`, `OpId` (`engine`, `lane`, `token`), `path_has_nul`, `check_path`, and `IoBackend`. |
+| [`vectored`](src/vectored.rs), `IoBuf`, `IoDone`, `IoThen`, `IoMemory`, `IoDoneOwned`, `OwnedSlice`, `VectoredBuf`, `VectoredCursor`, `IoDoneVectored`, `Refused`, `OpenSpec` (`Create`), `DirEntry`, `DirEntryKind` | Buffer, vectored buffer and safe slice cursor (`VectoredCursor`, `Send + Sync`), completion outcome, continuation, refusal error (returning caller continuation and buffer untouched), caller-owned memory contract, and directory entry types. |
+| [`udp`](src/udp.rs) (`EcnCodepoint`, `UdpSocketOptions`, `UdpCapabilities`, `UdpSendMeta`, `UdpRecvMeta`, `UdpSendDone`, `UdpRecvDone`, `UdpGsoRejected`, `UDP_CMSG_WORDS`, `UDP_CMSG_BYTES`) | Non-blocking UDP socket options, probed capabilities, per-datagram metadata, control-message sizing constants, and completion types. |
+| [`ktls`](src/ktls.rs) (`KtlsCipherInfo`, `KtlsSock`, `AsTxSock`, `KtlsProbe`, `TlsRecordType`, `TlsRecvDone`, `TLS_CMSG_WORDS`, `TLS_CMSG_BYTES`, `zeroize_bytes`, `zeroize_value`) | Linux kernel TLS key material, move-only socket type, capability probe, volatile zeroization helpers, control-message sizing constants, and TLS control-record types. |
 | `RawFile`, `RawSock`, `OwnedFile`, `OwnedSock` | Platform handle aliases. |
 | `Continuation`, `IoFrame` | Closure-based and reusable-frame continuations for completed operations. |
 

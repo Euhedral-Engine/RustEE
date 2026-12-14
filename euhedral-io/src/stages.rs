@@ -3687,8 +3687,7 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.panicked.load(Ordering::Relaxed)
     }
 
-    /// Unreaped transport submissions (test introspection).
-    #[cfg(test)]
+    /// Unreaped transport submissions.
     pub(crate) fn unreaped_count(&self) -> usize {
         self.shared.unreaped.load(Ordering::Acquire)
     }

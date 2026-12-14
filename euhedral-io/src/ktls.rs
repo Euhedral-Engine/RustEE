@@ -9,17 +9,16 @@ use std::sync::atomic::{Ordering, compiler_fence};
 
 use crate::{IoBuf, OwnedSock, RawSock};
 
-/// Aligned ancillary control-message buffer size for TLS `sendmsg`/`recvmsg` (64 bytes =
-/// `[u64; 8]`, ample headroom for one `SOL_TLS` `TLS_GET_RECORD_TYPE` / `TLS_SET_RECORD_TYPE`
-/// control message carrying a single `u8`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) const TLS_CMSG_WORDS: usize = 8;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) const TLS_CMSG_BYTES: usize = TLS_CMSG_WORDS * size_of::<u64>();
+/// Aligned ancillary control-message buffer size in 64-bit words for TLS `sendmsg`/`recvmsg`
+/// (64 bytes = `[u64; 8]`, ample headroom for one `SOL_TLS` `TLS_GET_RECORD_TYPE` /
+/// `TLS_SET_RECORD_TYPE` control message carrying a single `u8`).
+pub const TLS_CMSG_WORDS: usize = 8;
+/// Byte length of the TLS ancillary control-message buffer (`TLS_CMSG_WORDS * size_of::<u64>()`).
+pub const TLS_CMSG_BYTES: usize = TLS_CMSG_WORDS * size_of::<u64>();
 
 /// Zeroizes every byte in `bytes` using volatile writes followed by a compiler fence so the
 /// optimizer cannot elide scrubbing secret key material.
-pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+pub fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes {
         // SAFETY: `byte` is a valid aligned mutable reference to a single `u8`.
         unsafe { write_volatile(byte, 0) };
@@ -28,8 +27,11 @@ pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
 }
 
 /// Zeroizes a plain-old-data value in place using volatile byte writes and a compiler fence.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn zeroize_value<T>(val: &mut T) {
+///
+/// # Safety
+/// The all-zero byte pattern must be a valid representation of `T`, and overwriting `*val` with
+/// zero bytes must not violate any drop or validity invariants of `T`.
+pub unsafe fn zeroize_value<T>(val: &mut T) {
     let ptr = std::ptr::from_mut(val).cast::<u8>();
     let len = size_of::<T>();
     for i in 0..len {
@@ -469,7 +471,9 @@ pub(crate) mod unix {
                 } else {
                     Ok(())
                 };
-                zeroize_value(&mut info);
+                // SAFETY: `Tls12CryptoInfo*` is a `#[repr(C)]` POD struct whose all-zero bit
+                // pattern is valid and has no drop invariants.
+                unsafe { zeroize_value(&mut info) };
                 result
             }
             KtlsCipherInner::Tls12Aes256Gcm { key, salt, iv, seq }
@@ -505,7 +509,9 @@ pub(crate) mod unix {
                 } else {
                     Ok(())
                 };
-                zeroize_value(&mut info);
+                // SAFETY: `Tls12CryptoInfo*` is a `#[repr(C)]` POD struct whose all-zero bit
+                // pattern is valid and has no drop invariants.
+                unsafe { zeroize_value(&mut info) };
                 result
             }
             KtlsCipherInner::Tls12ChaCha20Poly1305 { key, iv, seq }
@@ -541,7 +547,9 @@ pub(crate) mod unix {
                 } else {
                     Ok(())
                 };
-                zeroize_value(&mut info);
+                // SAFETY: `Tls12CryptoInfo*` is a `#[repr(C)]` POD struct whose all-zero bit
+                // pattern is valid and has no drop invariants.
+                unsafe { zeroize_value(&mut info) };
                 result
             }
         }

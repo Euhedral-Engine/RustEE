@@ -276,41 +276,60 @@ pub struct IoDoneVectored {
 /// Cursor tracking progress through a [`VectoredBuf`] across short writes and `send_piece`
 /// windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct VectoredCursor {
-    pub(crate) slice_idx: usize,
-    pub(crate) byte_offset: usize,
+pub struct VectoredCursor {
+    slice_idx: usize,
+    byte_offset: usize,
 }
 
 impl VectoredCursor {
-    /// Advances the cursor by `bytes` moved across `buf`.
-    ///
-    /// Caller guarantees `bytes` does not exceed the remaining unread bytes in `buf`.
-    pub(crate) fn advance(&mut self, buf: &VectoredBuf, mut bytes: usize) {
+    /// Creates a cursor positioned at the start of a [`VectoredBuf`].
+    pub const fn new() -> Self {
+        Self {
+            slice_idx: 0,
+            byte_offset: 0,
+        }
+    }
+
+    /// Returns the current slice index within the [`VectoredBuf`].
+    pub const fn slice_idx(&self) -> usize {
+        self.slice_idx
+    }
+
+    /// Returns the current byte offset within the slice at [`slice_idx`](Self::slice_idx).
+    pub const fn byte_offset(&self) -> usize {
+        self.byte_offset
+    }
+
+    /// Advances the cursor by up to `bytes` across `buf`, clamping at the end of `buf`, and
+    /// returns the number of bytes actually advanced.
+    pub fn advance(&mut self, buf: &VectoredBuf, mut bytes: usize) -> usize {
+        let mut advanced = 0usize;
         while bytes > 0 && self.slice_idx < buf.len() {
             let slice_len = buf
                 .get(self.slice_idx)
                 .expect("slice_idx within buf.len()")
                 .len();
-            let avail = slice_len - self.byte_offset;
+            let avail = slice_len.saturating_sub(self.byte_offset);
             if bytes < avail {
                 self.byte_offset += bytes;
-                return;
+                return advanced + bytes;
             }
             bytes -= avail;
+            advanced += avail;
             self.slice_idx += 1;
             self.byte_offset = 0;
         }
-        debug_assert_eq!(bytes, 0, "advanced cursor past end of VectoredBuf");
+        advanced
     }
 
-    /// Visits consecutive `(ptr, len)` segments starting at this cursor whose combined length does
-    /// not exceed `window_limit` bytes, invoking `emit(ptr, len)` for each non-empty segment.
-    /// Returns the number of segments emitted.
-    pub(crate) fn for_each_window_segment(
+    /// Visits consecutive byte slices starting at this cursor whose combined length does not
+    /// exceed `window_limit` bytes, invoking `emit(slice)` for each non-empty slice.
+    /// Returns the number of slices emitted.
+    pub fn for_each_window_slice(
         &self,
         buf: &VectoredBuf,
         window_limit: usize,
-        mut emit: impl FnMut(*const u8, usize),
+        mut emit: impl FnMut(&[u8]),
     ) -> usize {
         let mut remaining = window_limit;
         let mut idx = self.slice_idx;
@@ -318,12 +337,10 @@ impl VectoredCursor {
         let mut emitted = 0usize;
         while remaining > 0 && idx < buf.len() {
             let slice = buf.get(idx).expect("idx within buf.len()");
-            let avail = slice.len() - offset;
+            let avail = slice.len().saturating_sub(offset);
             if avail > 0 {
                 let take = avail.min(remaining);
-                // SAFETY: `offset < slice.len()` and `offset + take <= slice.len()`.
-                let ptr = unsafe { slice.as_ptr().add(offset) };
-                emit(ptr, take);
+                emit(&slice[offset..offset + take]);
                 emitted += 1;
                 remaining -= take;
             }
@@ -339,6 +356,7 @@ const _: fn() = || {
     assert_send_sync::<OwnedSlice>();
     assert_send_sync::<VectoredBuf>();
     assert_send_sync::<IoDoneVectored>();
+    assert_send_sync::<VectoredCursor>();
 };
 
 #[cfg(test)]

@@ -894,10 +894,10 @@ impl EpollTransport {
                     iov_len: 0,
                 }; MAX_IO_SLICES];
                 let mut count = 0usize;
-                cursor.for_each_window_segment(vbuf, window, |ptr, seg_len| {
+                cursor.for_each_window_slice(vbuf, window, |seg| {
                     iovecs[count] = libc::iovec {
-                        iov_base: ptr.cast_mut().cast(),
-                        iov_len: seg_len,
+                        iov_base: seg.as_ptr().cast_mut().cast(),
+                        iov_len: seg.len(),
                     };
                     count += 1;
                 });

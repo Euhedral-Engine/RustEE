@@ -66,7 +66,7 @@ pub trait IoFrame<Outcome>: Frame {
     fn complete_io(&mut self, header: &mut FrameHeader, outcome: Outcome);
 }
 
-mod ktls;
+pub mod ktls;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -75,10 +75,10 @@ mod positional;
 mod stages;
 #[deny(unsafe_code)]
 mod transport;
-mod udp;
+pub mod udp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod uring;
-mod vectored;
+pub mod vectored;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use linux::Platform;
 #[cfg(test)]
@@ -94,9 +94,9 @@ pub use udp::{
     EcnCodepoint, UdpCapabilities, UdpGsoRejected, UdpRecvDone, UdpRecvMeta, UdpSendDone,
     UdpSendMeta, UdpSocketOptions,
 };
-pub(crate) use vectored::VectoredCursor;
 pub use vectored::{
     INLINE_IO_SLICES, IoDoneVectored, MAX_IO_SLICES, OwnedSlice, VectoredBuf, VectoredBufIter,
+    VectoredCursor,
 };
 
 /// Kernel readout of one TCP connection from [`AsyncIo::tcp_conn_info`].
@@ -254,19 +254,18 @@ impl OpId {
         }
     }
 
-    pub(crate) fn engine(self) -> u64 {
+    /// Returns the engine identifier of the [`AsyncIo`] instance that issued this operation.
+    pub const fn engine(self) -> u64 {
         self.engine
     }
 
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "the Windows engine has one table and no lanes")
-    )]
-    pub(crate) fn lane(self) -> u32 {
+    /// Returns the engine-internal lane or slot index associated with this operation.
+    pub const fn lane(self) -> u32 {
         self.lane
     }
 
-    pub(crate) fn token(self) -> u64 {
+    /// Returns the non-repeating generation token of this operation.
+    pub const fn token(self) -> u64 {
         self.token
     }
 }
@@ -1872,7 +1871,7 @@ fn validate_offset_len(offset: u64, len: usize) -> io::Result<()> {
 }
 
 /// Whether `path` contains an interior NUL code unit, which OS path calls reject.
-pub(crate) fn path_has_nul(path: &Path) -> bool {
+pub fn path_has_nul(path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1896,7 +1895,7 @@ fn validate_path_no_nul(role: &str, path: &Path) -> io::Result<()> {
 }
 
 /// Rejects paths containing interior NUL bytes or code units at entry.
-pub(crate) fn check_path(path: &Path) -> io::Result<()> {
+pub fn check_path(path: &Path) -> io::Result<()> {
     if path_has_nul(path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2798,9 +2797,9 @@ impl AsyncIo {
         }))
     }
 
-    /// Unreaped transport submissions (test introspection).
-    #[cfg(test)]
-    pub(crate) fn unreaped_count(&self) -> usize {
+    /// Returns the number of submitted transport operations whose completions have not yet been
+    /// reaped.
+    pub fn unreaped_count(&self) -> usize {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
             AsyncIoInner::Uring(engine) => engine.unreaped_count(),

@@ -31,20 +31,20 @@
 )]
 
 pub mod api;
-mod args;
+pub mod args;
 #[cfg(feature = "cuda")]
 pub mod cuda;
-mod error;
+pub mod error;
 pub mod event_pool;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod graph_cache;
 pub mod lanes;
-mod module_cache;
+pub mod module_cache;
 pub mod retire;
-mod shape;
+pub mod shape;
 mod sync;
-mod tensor_map;
+pub mod tensor_map;
 #[cfg(test)]
 #[path = "../tests/common/scratch.rs"]
 mod test_scratch;
@@ -64,7 +64,7 @@ pub use graph_cache::{
     MarkOutcome, Ran, SeeOutcome, SharedGraphCache,
 };
 pub use lanes::{
-    ExclusiveSubmitGuard, GraphHold, Poison, SharedLanes, SharedSubmitGuard, Span, SpanBook,
+    ExclusiveSubmitGuard, GraphHold, Kept, Poison, SharedLanes, SharedSubmitGuard, Span, SpanBook,
     SubmitGate, open_shared_lanes,
 };
 pub use module_cache::{CacheKey, KeyMaterial, ModuleCache, cache_key};
