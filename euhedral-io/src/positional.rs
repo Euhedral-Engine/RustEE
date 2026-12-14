@@ -837,7 +837,7 @@ impl EpollTransport {
         state.epoll.clear_buffered();
         state.timed_count = 0;
         state.earliest_deadline = None;
-        let waiters = std::mem::replace(&mut state.waiters, Slab::new());
+        let waiters = std::mem::take(&mut state.waiters);
         let ready = std::mem::take(&mut state.ready);
         self.cancel_pending.store(false, Ordering::Release);
         self.sync_counts(state);

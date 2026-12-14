@@ -78,6 +78,6 @@ MSVC `link.exe` refuses input paths of `260` characters or longer. Doctests link
 4. **`device` (Gitea only, `arbiter-gpu-bazel`):** Runs `bazel test --config=ci --config=gpu` directly on affected device crates (`//euhedral-memory/...`, `//euhedral-gpu/...`) in parallel with `bazel`; `.bazelrc`'s `test:gpu` sets `EUHEDRAL_DEVICE_REQUIRED=1` so any missing driver, card, or NVRTC panics and fails the test.
 5. **`miri-build` & `miri`:** Compiles all affected Miri test selections once on the pinned nightly (`miri_build.py --check-names` rejects stale test filters), tars `target/miri` + sysroot + Cargo registry index, and fans out offline (`CARGO_NET_OFFLINE=true`) across shards.
 6. **`windows-bazel` / `bazel-windows`:** Runs native Windows Bazel Clippy (`--config=clippy`), `bazel test //... --config=ci` on `windows_x86_64`, and the `euhedral-io` `the_machines_ring_is_reported` ring probe.
-7. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled. When a job fails it cancels the rest of the run, and `ci-ok` reports the cancelled run as failed.
+7. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled. When a job fails it cancels the rest of the run, and `ci-ok` reports the canceled run as failed.
 
 **Git history contract:** Repository history is semi-linear (`branch` must contain `main`). Update feature branches via `git fetch gitea && git merge gitea/main` -- never rebase or force-push an open PR branch.

@@ -339,7 +339,7 @@ jobs:
           if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi
           if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi
           test "${#targets[@]}" -gt 0 || { echo "no device crate selected"; exit 1; }
-          bazel test "${targets[@]}" --config=ci --config=gpu
+          bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1
 
       - name: Stop the Bazel server (gitea)
         if: always()
@@ -774,7 +774,19 @@ jobs:
         if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_io == 'true'
         env:
           MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-io:unit_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_filter=the_machines_ring_is_reported --test_output=all --test_arg=--nocapture
+        run: bazel test //euhedral-io:unit_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_output=all --test_arg=win::live::the_machines_ring_is_reported --test_arg=--exact --test_arg=--nocapture
+
+      - name: CUDA unit tests (euhedral-memory)
+        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_memory == 'true'
+        env:
+          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
+        run: bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::loader
+
+      - name: CUDA unit tests (euhedral-gpu)
+        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'
+        env:
+          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
+        run: "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::"
 
       - name: Stop the Bazel server
         if: always()

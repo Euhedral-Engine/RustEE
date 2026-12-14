@@ -52,7 +52,15 @@ ANY_OR_LINT = "needs.changes.outputs.any == 'true' || needs.changes.outputs.lint
 BAZEL_WINDOWS = "bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64"
 BAZEL_WINDOWS_RING = (
     "bazel test //euhedral-io:unit_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
-    "--test_filter=the_machines_ring_is_reported --test_output=all --test_arg=--nocapture"
+    "--test_output=all --test_arg=win::live::the_machines_ring_is_reported --test_arg=--exact --test_arg=--nocapture"
+)
+BAZEL_WINDOWS_MEMORY_CUDA_UNIT = (
+    "bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
+    "--test_tag_filters=gpu --test_arg=cuda::loader"
+)
+BAZEL_WINDOWS_GPU_CUDA_UNIT = (
+    "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
+    "--test_tag_filters=gpu --test_arg=cuda::"
 )
 SHORT_OUTPUT_BASE = 'echo "startup --output_base=C:/b" > user.bazelrc'
 BAZEL_CLIPPY_RUN = (
@@ -1013,6 +1021,8 @@ class Gitea(unittest.TestCase):
         text = json.dumps(device)
         self.assertIsNone(SECRETS.search(text))
         self.assertIsNone(FORGE_TOKEN.search(text))
+        for token in ("GITEA_TOKEN", "GITHUB_TOKEN", "--local_resources"):
+            self.assertNotIn(token, text)
         for command in runs(GITEA, "device"):
             self.assertNotRegex(command, r"\bcargo\b|\bmise\b|\brustup\b")
         self.assertEqual(
@@ -1033,7 +1043,7 @@ class Gitea(unittest.TestCase):
         self.assertIn('if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi', dev_run)
         self.assertIn('if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi', dev_run)
         self.assertIn('test "${#targets[@]}" -gt 0 ||', dev_run)
-        self.assertIn('bazel test "${targets[@]}" --config=ci --config=gpu', dev_run)
+        self.assertIn('bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1', dev_run)
         self.assertEqual(device["steps"][3], {"name": "Stop the Bazel server (gitea)", "if": "always()", "run": "bazel shutdown"})
         # `.bazelrc` enforces that skips fail closed under `--config=gpu`.
         with open(os.path.join(ROOT, ".bazelrc")) as f:
@@ -1135,6 +1145,18 @@ class Gitea(unittest.TestCase):
                 "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_io == 'true'",
                 "env": {"MSYS_NO_PATHCONV": "1"},
                 "run": BAZEL_WINDOWS_RING,
+            },
+            {
+                "name": "CUDA unit tests (euhedral-memory)",
+                "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_memory == 'true'",
+                "env": {"MSYS_NO_PATHCONV": "1"},
+                "run": BAZEL_WINDOWS_MEMORY_CUDA_UNIT,
+            },
+            {
+                "name": "CUDA unit tests (euhedral-gpu)",
+                "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'",
+                "env": {"MSYS_NO_PATHCONV": "1"},
+                "run": BAZEL_WINDOWS_GPU_CUDA_UNIT,
             },
             {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
         ])
