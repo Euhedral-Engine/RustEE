@@ -2915,8 +2915,12 @@ mod h2_goaway {
         }
 
         fn read_request(&mut self) {
+            self.read_request_on(1);
+        }
+
+        fn read_request_on(&mut self, expected_stream_id: u32) {
             self.wait_for("the request HEADERS", |ev| {
-                matches!(ev, H2Event::RequestHeaders { stream_id: 1, .. })
+                matches!(ev, H2Event::RequestHeaders { stream_id, .. } if *stream_id == expected_stream_id)
             });
         }
 
@@ -3059,6 +3063,141 @@ mod h2_goaway {
             .expect("covered stream receives its response");
         assert_eq!(first.body, b"first");
         old_conn.join().unwrap();
+        rig.shutdown_and_verify();
+    }
+
+    #[test]
+    fn eof_before_headers_reports_peer_closed_receive_head() {
+        #[derive(Clone)]
+        struct CaptureRetry {
+            stages: Arc<Mutex<Vec<CallStage>>>,
+        }
+
+        impl RetryPolicy for CaptureRetry {
+            fn decide(&self, ctx: &RetryContext<'_>) -> RetryDecision {
+                if let RetryTrigger::Transport { stage, .. } = ctx.trigger {
+                    self.stages.lock().unwrap().push(stage);
+                }
+                RetryDecision::DoNotRetry
+            }
+        }
+
+        let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let mut peer = Peer::accept(&listener);
+            peer.read_request();
+            peer.h2.start_graceful_shutdown();
+            peer.h2.finalize_graceful_shutdown();
+            peer.flush();
+            peer.sync_with_client(MARK_PING);
+            // Close TCP socket without sending response HEADERS for stream 1.
+            drop(peer);
+        });
+
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let cfg = ClientConfig::with_retry_policy(CaptureRetry {
+            stages: Arc::clone(&stages),
+        });
+        let rig = Rig::start(vec![], cfg, Clock::wall());
+        let (handler, rx) = CollectHandler::pair();
+        let head = RequestHead::new(Method::Get, Piece::from_static(b"/eof-before-head"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").unwrap());
+        let opts = CallOptions::default()
+            .with_explicit_addr(addr)
+            .with_alpn(AlpnPreference::Http2Only);
+        rig.client
+            .unary(head, PieceChain::empty(), opts, handler)
+            .unwrap();
+
+        let err = recv_patience(&rx, "EOF before HEADERS result")
+            .expect_err("EOF before HEADERS must fail");
+        assert!(
+            matches!(err, NetError::PeerClosed(CallStage::ReceiveHead)),
+            "expected NetError::PeerClosed(CallStage::ReceiveHead), got {err:?}"
+        );
+        assert_eq!(
+            *stages.lock().unwrap(),
+            vec![CallStage::ReceiveHead],
+            "retry policy must observe CallStage::ReceiveHead on EOF before HEADERS"
+        );
+        peer.join().unwrap();
+        rig.shutdown_and_verify();
+    }
+
+    #[test]
+    fn eof_after_headers_reports_peer_closed_receive_body() {
+        let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let mut peer = Peer::accept(&listener);
+            peer.read_request();
+            peer.h2
+                .send_response(1, &ResponseHead::new(200), false)
+                .unwrap();
+            peer.flush();
+            peer.sync_with_client(MARK_PING);
+            // Close TCP socket after HEADERS (end_stream = false) without finishing body.
+            drop(peer);
+        });
+
+        let rig = client_rig();
+        let rx = start_call(&rig, addr, b"/eof-after-head");
+        let err = recv_patience(&rx, "EOF after HEADERS result")
+            .expect_err("EOF after HEADERS without END_STREAM must fail");
+        assert!(
+            matches!(err, NetError::PeerClosed(CallStage::ReceiveBody)),
+            "expected NetError::PeerClosed(CallStage::ReceiveBody), got {err:?}"
+        );
+        peer.join().unwrap();
+        rig.shutdown_and_verify();
+    }
+
+    #[test]
+    fn eof_mixed_streams_reports_receive_body_and_receive_head() {
+        let listener = TcpListener::bind(loopback_ephemeral()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rig = client_rig();
+        let (head1_delivered_tx, head1_delivered_rx) = mpsc::channel::<()>();
+
+        let rx1 = start_call(&rig, addr, b"/stream-1");
+        let mut peer = Peer::accept_within_patience(&listener, "H2 connection for mixed streams");
+        let peer_thread = thread::spawn(move || {
+            peer.read_request_on(1);
+            peer.h2
+                .send_response(1, &ResponseHead::new(200), false)
+                .unwrap();
+            peer.flush();
+            peer.sync_with_client(MARK_PING);
+            head1_delivered_tx.send(()).unwrap();
+            peer.read_request_on(3);
+            peer.sync_with_client([9; 8]);
+            // Close socket while stream 1 has received HEADERS and stream 3 has not.
+            drop(peer);
+        });
+
+        recv_patience(&head1_delivered_rx, "stream 1 HEADERS processed by client");
+        let rx3 = start_call(&rig, addr, b"/stream-3");
+
+        let err1 = recv_patience(&rx1, "stream 1 EOF error")
+            .expect_err("stream 1 must fail on EOF mid-body");
+        let err3 = recv_patience(&rx3, "stream 3 EOF error")
+            .expect_err("stream 3 must fail on EOF before HEADERS");
+        assert_eq!(
+            rig.client.counters().connections_opened(),
+            1,
+            "both streams must share one H2 connection"
+        );
+        assert!(
+            matches!(err1, NetError::PeerClosed(CallStage::ReceiveBody)),
+            "stream 1 received HEADERS: expected PeerClosed(ReceiveBody), got {err1:?}"
+        );
+        assert!(
+            matches!(err3, NetError::PeerClosed(CallStage::ReceiveHead)),
+            "stream 3 never received HEADERS: expected PeerClosed(ReceiveHead), got {err3:?}"
+        );
+        peer_thread.join().unwrap();
         rig.shutdown_and_verify();
     }
 }

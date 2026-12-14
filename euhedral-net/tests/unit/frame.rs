@@ -2431,3 +2431,425 @@ fn client_send_pieces_refuses_a_chain_larger_than_the_limit_as_too_large() {
     assert_eq!(closed.reason, RefuseReason::Closed);
     assert_eq!(closed.into_payload().len_bytes(), 9);
 }
+
+#[test]
+fn unanswered_server_stream_and_ordered_bidi_terminal_frames_emit_responder_dropped() {
+    let mut manager = FrameManager::<(), HttpFrame<TestBehavior>>::with_capacity(8).unwrap();
+    let outbound = MpscQueue::<OutboundCmd>::bounded(8);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(16, 2);
+    let mut ctrl_rx = control.consumer();
+    let wake = Arc::new(CountingWake::default());
+
+    // 1. Unanswered terminal ServerStream (ordered and unordered) emits ResponderDropped.
+    for (idx, ordered) in [true, false].into_iter().enumerate() {
+        let token = StreamToken::new(9, idx as u32 + 1);
+        let responder = make_responder(
+            token,
+            CommunicationMethod::ServerStream,
+            &outbound,
+            &control,
+            Some(wake.clone()),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let frame = checkout_http_frame(
+            &mut manager,
+            HttpFrameDispatch {
+                context: TestBehavior::NoResponse,
+                method: CommunicationMethod::ServerStream,
+                stream_token: token,
+                stream_id_hash: 100 + idx as u64,
+                ordered,
+                end_of_stream: true,
+                consumed_bytes: 0,
+                kill_switch: None,
+                rng_seed: 1,
+                inbound: ServerInbound::Request {
+                    head: RequestHead::new(Method::Get, Piece::from_static(b"/ss")),
+                    body: PieceChain::empty(),
+                    trailers: None,
+                },
+                responder,
+                credit: None,
+            },
+        );
+        DefaultExecutor::new().run(frame.into_box());
+        assert!(out_rx.poll().is_none());
+        assert_eq!(
+            ctrl_rx.poll(),
+            Some(ControlEvent::FailFromFrame {
+                token,
+                origin: ServerErrorOrigin::ResponderDropped,
+            }),
+            "unanswered terminal ServerStream (ordered={ordered}) must emit ResponderDropped"
+        );
+    }
+
+    // 2. Unanswered ordered Bidi: non-terminal frame does not emit, terminal frame emits ResponderDropped.
+    let bidi_tok = StreamToken::new(9, 10);
+    let bidi_state = ServerResponder::new_shared_state();
+    let bidi_kill = Arc::new(AtomicBool::new(false));
+    let bidi_cancel = CancelHandle::with_control(
+        bidi_tok,
+        Arc::clone(&bidi_kill),
+        None,
+        Some(wake.clone()),
+        None,
+    );
+    let bidi_drain = DrainHandle::new(Arc::new(AtomicBool::new(false)), None);
+    let r_open = ServerResponder::new(
+        bidi_tok,
+        CommunicationMethod::Bidi,
+        outbound.producer(),
+        control.producer(),
+        Some(wake.clone()),
+        bidi_cancel.clone(),
+        bidi_drain.clone(),
+        Arc::clone(&bidi_state),
+    );
+    let f_open = checkout_http_frame(
+        &mut manager,
+        HttpFrameDispatch {
+            context: TestBehavior::NoResponse,
+            method: CommunicationMethod::Bidi,
+            stream_token: bidi_tok,
+            stream_id_hash: 110,
+            ordered: true,
+            end_of_stream: false,
+            consumed_bytes: 0,
+            kill_switch: Some(Arc::clone(&bidi_kill)),
+            rng_seed: 2,
+            inbound: ServerInbound::StreamOpen {
+                head: RequestHead::new(Method::Post, Piece::from_static(b"/bidi")),
+            },
+            responder: r_open,
+            credit: None,
+        },
+    );
+    DefaultExecutor::new().run(f_open.into_box());
+    assert!(
+        ctrl_rx.poll().is_none(),
+        "non-terminal ordered Bidi frame must not emit ResponderDropped"
+    );
+
+    let r_end = ServerResponder::new(
+        bidi_tok,
+        CommunicationMethod::Bidi,
+        outbound.producer(),
+        control.producer(),
+        Some(wake.clone()),
+        bidi_cancel,
+        bidi_drain,
+        Arc::clone(&bidi_state),
+    );
+    let f_end = checkout_http_frame(
+        &mut manager,
+        HttpFrameDispatch {
+            context: TestBehavior::NoResponse,
+            method: CommunicationMethod::Bidi,
+            stream_token: bidi_tok,
+            stream_id_hash: 110,
+            ordered: true,
+            end_of_stream: true,
+            consumed_bytes: 0,
+            kill_switch: Some(bidi_kill),
+            rng_seed: 3,
+            inbound: ServerInbound::StreamData {
+                pieces: PieceChain::empty(),
+                end_stream: true,
+            },
+            responder: r_end,
+            credit: None,
+        },
+    );
+    DefaultExecutor::new().run(f_end.into_box());
+    assert!(out_rx.poll().is_none());
+    assert_eq!(
+        ctrl_rx.poll(),
+        Some(ControlEvent::FailFromFrame {
+            token: bidi_tok,
+            origin: ServerErrorOrigin::ResponderDropped,
+        }),
+        "unanswered terminal ordered Bidi frame must emit ResponderDropped"
+    );
+
+    // 3. Unanswered terminal unordered Bidi does not emit ResponderDropped (earlier frames may still run).
+    let unordered_tok = StreamToken::new(9, 11);
+    let r_unordered = make_responder(
+        unordered_tok,
+        CommunicationMethod::Bidi,
+        &outbound,
+        &control,
+        Some(wake.clone()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let f_unordered = checkout_http_frame(
+        &mut manager,
+        HttpFrameDispatch {
+            context: TestBehavior::NoResponse,
+            method: CommunicationMethod::Bidi,
+            stream_token: unordered_tok,
+            stream_id_hash: 111,
+            ordered: false,
+            end_of_stream: true,
+            consumed_bytes: 0,
+            kill_switch: None,
+            rng_seed: 4,
+            inbound: ServerInbound::StreamData {
+                pieces: PieceChain::empty(),
+                end_stream: true,
+            },
+            responder: r_unordered,
+            credit: None,
+        },
+    );
+    DefaultExecutor::new().run(f_unordered.into_box());
+    assert!(
+        ctrl_rx.poll().is_none(),
+        "unordered Bidi terminal frame must not emit ResponderDropped"
+    );
+
+    // 4. Dead terminal ServerStream and ordered Bidi frames do not emit ResponderDropped.
+    for (idx, method) in [CommunicationMethod::ServerStream, CommunicationMethod::Bidi]
+        .into_iter()
+        .enumerate()
+    {
+        let dead_kill = Arc::new(AtomicBool::new(true));
+        let token = StreamToken::new(9, 20 + idx as u32);
+        let responder = make_responder(
+            token,
+            method,
+            &outbound,
+            &control,
+            Some(wake.clone()),
+            Arc::clone(&dead_kill),
+        );
+        let frame = checkout_http_frame(
+            &mut manager,
+            HttpFrameDispatch {
+                context: TestBehavior::NoResponse,
+                method,
+                stream_token: token,
+                stream_id_hash: 120 + idx as u64,
+                ordered: true,
+                end_of_stream: true,
+                consumed_bytes: 0,
+                kill_switch: Some(dead_kill),
+                rng_seed: 5,
+                inbound: ServerInbound::Empty,
+                responder,
+                credit: None,
+            },
+        );
+        DefaultExecutor::new().run(frame.into_box());
+        assert!(
+            ctrl_rx.poll().is_none(),
+            "dead terminal {method:?} frame must not emit ResponderDropped"
+        );
+    }
+}
+
+#[test]
+fn answered_opened_or_detached_server_stream_and_ordered_bidi_do_not_emit_responder_dropped() {
+    #[derive(Clone)]
+    enum ReplyAction {
+        OpenStream(Arc<MpscQueue<super::ServerStreamSender>>),
+        Respond,
+        SendError,
+        Detach(Arc<MpscQueue<DetachedResponder>>),
+        Noop,
+    }
+
+    impl HttpService for ReplyAction {
+        fn classify(&self, _head: &RequestHead) -> RouteDecision {
+            RouteDecision::Handle {
+                method: CommunicationMethod::ServerStream,
+                ordered: true,
+                max_body_bytes: None,
+            }
+        }
+
+        fn execute_frame(
+            &self,
+            _header: &mut FrameHeader,
+            _method: CommunicationMethod,
+            _inbound: &mut ServerInbound,
+            responder: &mut ServerResponder,
+        ) -> Result<(), FrameError> {
+            match self {
+                Self::OpenStream(q) => {
+                    let sender = responder
+                        .open_stream(ResponseHead::new(200))
+                        .expect("open_stream");
+                    let _ = q.producer().offer(sender);
+                }
+                Self::Respond => {
+                    responder
+                        .respond(
+                            ResponseHead::new(200),
+                            PieceChain::single(Piece::from_static(b"ok")),
+                        )
+                        .expect("respond");
+                }
+                Self::SendError => {
+                    responder
+                        .send_error(
+                            422,
+                            ServerErrorOrigin::HandlerFailed,
+                            HeaderList::new(),
+                            PieceChain::empty(),
+                        )
+                        .expect("send_error");
+                }
+                Self::Detach(q) => {
+                    let detached = responder.take().expect("detach");
+                    let _ = q.producer().offer(detached);
+                }
+                Self::Noop => {}
+            }
+            Ok(())
+        }
+    }
+
+    let mut manager = FrameManager::<(), HttpFrame<ReplyAction>>::with_capacity(8).unwrap();
+    let outbound = MpscQueue::<OutboundCmd>::with_pool(16, 2);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(16, 2);
+    let mut ctrl_rx = control.consumer();
+    let senders = Arc::new(MpscQueue::<super::ServerStreamSender>::with_pool(8, 1));
+    let mut senders_rx = senders.consumer();
+    let detached_q = Arc::new(MpscQueue::<DetachedResponder>::with_pool(8, 1));
+    let mut detached_rx = detached_q.consumer();
+
+    let actions = [
+        ReplyAction::OpenStream(Arc::clone(&senders)),
+        ReplyAction::Respond,
+        ReplyAction::SendError,
+        ReplyAction::Detach(Arc::clone(&detached_q)),
+    ];
+
+    for (m_idx, method) in [CommunicationMethod::ServerStream, CommunicationMethod::Bidi]
+        .into_iter()
+        .enumerate()
+    {
+        for (a_idx, action) in actions.iter().cloned().enumerate() {
+            let token = StreamToken::new(10 + m_idx as u32, a_idx as u32 + 1);
+            let responder = make_responder(
+                token,
+                method,
+                &outbound,
+                &control,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let frame = checkout_http_frame(
+                &mut manager,
+                HttpFrameDispatch {
+                    context: action,
+                    method,
+                    stream_token: token,
+                    stream_id_hash: 200 + (m_idx * 10 + a_idx) as u64,
+                    ordered: true,
+                    end_of_stream: true,
+                    consumed_bytes: 0,
+                    kill_switch: None,
+                    rng_seed: 1,
+                    inbound: ServerInbound::Empty,
+                    responder,
+                    credit: None,
+                },
+            );
+            DefaultExecutor::new().run(frame.into_box());
+            assert!(
+                ctrl_rx.poll().is_none(),
+                "terminal {method:?} frame that handled response (action {a_idx}) must not emit ResponderDropped"
+            );
+            while out_rx.poll().is_some() {}
+        }
+    }
+
+    // Ordered Bidi where StreamOpen opened the stream (or detached) and terminal StreamData is a noop.
+    for (idx, open_action) in [
+        ReplyAction::OpenStream(Arc::clone(&senders)),
+        ReplyAction::Detach(Arc::clone(&detached_q)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let token = StreamToken::new(12, idx as u32 + 1);
+        let shared = ServerResponder::new_shared_state();
+        let kill = Arc::new(AtomicBool::new(false));
+        let cancel = CancelHandle::new(Arc::clone(&kill));
+        let drain = DrainHandle::new(Arc::new(AtomicBool::new(false)), None);
+        let r_open = ServerResponder::new(
+            token,
+            CommunicationMethod::Bidi,
+            outbound.producer(),
+            control.producer(),
+            None,
+            cancel.clone(),
+            drain.clone(),
+            Arc::clone(&shared),
+        );
+        let f_open = checkout_http_frame(
+            &mut manager,
+            HttpFrameDispatch {
+                context: open_action,
+                method: CommunicationMethod::Bidi,
+                stream_token: token,
+                stream_id_hash: 300 + idx as u64,
+                ordered: true,
+                end_of_stream: false,
+                consumed_bytes: 0,
+                kill_switch: Some(Arc::clone(&kill)),
+                rng_seed: 1,
+                inbound: ServerInbound::Empty,
+                responder: r_open,
+                credit: None,
+            },
+        );
+        DefaultExecutor::new().run(f_open.into_box());
+
+        let r_end = ServerResponder::new(
+            token,
+            CommunicationMethod::Bidi,
+            outbound.producer(),
+            control.producer(),
+            None,
+            cancel,
+            drain,
+            Arc::clone(&shared),
+        );
+        let f_end = checkout_http_frame(
+            &mut manager,
+            HttpFrameDispatch {
+                context: ReplyAction::Noop,
+                method: CommunicationMethod::Bidi,
+                stream_token: token,
+                stream_id_hash: 300 + idx as u64,
+                ordered: true,
+                end_of_stream: true,
+                consumed_bytes: 0,
+                kill_switch: Some(kill),
+                rng_seed: 2,
+                inbound: ServerInbound::Empty,
+                responder: r_end,
+                credit: None,
+            },
+        );
+        DefaultExecutor::new().run(f_end.into_box());
+        assert!(
+            ctrl_rx.poll().is_none(),
+            "ordered Bidi terminal noop after earlier open/detach must not emit ResponderDropped"
+        );
+    }
+
+    // Complete held senders and respond on held detached responders so drops stay clean.
+    while let Some(sender) = senders_rx.poll() {
+        let _ = sender.complete();
+    }
+    while let Some(mut detached) = detached_rx.poll() {
+        let _ = detached.respond(ResponseHead::new(200), PieceChain::empty());
+    }
+    assert!(ctrl_rx.poll().is_none());
+}

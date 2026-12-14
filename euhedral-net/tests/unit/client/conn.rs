@@ -1,3 +1,5 @@
+#[cfg(feature = "http2")]
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -15,8 +17,10 @@ use super::*;
 use crate::client::coordinator::ClientCoordinator;
 use crate::client::delivery::direct_delivery;
 use crate::client::pool::ConnectionPool;
-use crate::client::retry::NoRetryPolicy;
+use crate::client::retry::{NoRetryPolicy, RetryContext, RetryDecision, RetryPolicy, RetryTrigger};
 use crate::client::{CallOptions, ClientResponseHandler};
+#[cfg(feature = "http2")]
+use crate::error::ProtocolError;
 use crate::frame::{CancelHandle, CommunicationMethod, StreamToken};
 use crate::message::{HeaderList, Method, RequestHead, ResponseHead};
 use crate::piece::{Piece, PieceChain};
@@ -556,4 +560,341 @@ fn coalesced_tls_close_notify_prevents_h1_pooling_and_closes_gracefully() {
 
     conn.complete();
     stop_source.complete();
+}
+
+struct RecordingErrorHandler {
+    call_id: u64,
+    tx: Producer<(u64, NetError), Multi>,
+}
+
+impl ClientResponseHandler for RecordingErrorHandler {
+    fn on_head(
+        &mut self,
+        _head: ResponseHead,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_pieces(
+        &mut self,
+        _pieces: PieceChain,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_complete(
+        &mut self,
+        _trailers: Option<HeaderList>,
+        _header: &mut FrameHeader,
+    ) -> Result<(), FrameError> {
+        Ok(())
+    }
+
+    fn on_error(&mut self, error: NetError) {
+        let _ = self.tx.offer((self.call_id, error));
+    }
+}
+
+#[derive(Clone)]
+struct RecordingRetryPolicy {
+    triggers: Producer<(RetryCallStage, TransportFailure), Multi>,
+}
+
+impl RetryPolicy for RecordingRetryPolicy {
+    fn decide(&self, ctx: &RetryContext<'_>) -> RetryDecision {
+        if let RetryTrigger::Transport { stage, error, .. } = ctx.trigger {
+            let _ = self.triggers.offer((stage, *error));
+        }
+        RetryDecision::DoNotRetry
+    }
+}
+
+fn make_recording_call(
+    call_id: u64,
+    head_delivered: bool,
+    err_tx: Producer<(u64, NetError), Multi>,
+) -> CallState {
+    let kill = Arc::new(AtomicBool::new(false));
+    let cancel = CancelHandle::with_control(
+        StreamToken::new(0, call_id as u32),
+        Arc::clone(&kill),
+        None,
+        None,
+        None,
+    );
+    CallState {
+        call_id,
+        method: CommunicationMethod::SingleResponse,
+        request: RequestHead::new(Method::Get, Piece::from_static(b"/test")),
+        body: PieceChain::empty(),
+        options: CallOptions::default(),
+        cancel_handle: cancel.clone(),
+        outbound_rx: None,
+        byte_budget: None,
+        conn_info: None,
+        delivery: direct_delivery(
+            RecordingErrorHandler {
+                call_id,
+                tx: err_tx,
+            },
+            call_id ^ 0x5555,
+            kill,
+            cancel,
+        ),
+        started_at: Instant::now(),
+        deadline_at: None,
+        attempt: 1,
+        redirect_hops: 0,
+        interim_seen: 0,
+        body_replayable: true,
+        bytes_committed_to_wire: true,
+        head_delivered,
+        #[cfg(any(feature = "http2", feature = "http3"))]
+        deferred_recv_credit_bytes: 0,
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
+    let cases = [
+        (
+            CallStage::ReceiveBody,
+            TransportFailure::PeerClosed,
+            NetError::PeerClosed(CallStage::ReceiveBody),
+        ),
+        (
+            CallStage::ReceiveBody,
+            TransportFailure::Io,
+            NetError::Io {
+                stage: CallStage::ReceiveBody,
+                error: io::Error::new(io::ErrorKind::ConnectionReset, "reset"),
+            },
+        ),
+        (
+            CallStage::ReceiveHead,
+            TransportFailure::TimedOut,
+            NetError::TimedOut(CallStage::ReceiveHead),
+        ),
+        (
+            CallStage::ReceiveBody,
+            TransportFailure::Protocol(ProtocolError::ProtocolViolation),
+            NetError::Protocol {
+                stage: CallStage::ReceiveBody,
+                error: ProtocolError::ProtocolViolation,
+            },
+        ),
+    ];
+
+    for (idx, (input_stage, failure, net_err)) in cases.into_iter().enumerate() {
+        let stop_source = ClientStopSource::new();
+        let retry_q = MpscQueue::<(RetryCallStage, TransportFailure)>::with_pool(8, 1);
+        let mut retry_rx = retry_q.consumer();
+        let cfg = Arc::new(ClientConfig::with_retry_policy(RecordingRetryPolicy {
+            triggers: retry_q.producer(),
+        }));
+        let pool = ConnectionPool::new(cfg.pool).expect("pool");
+        let coord = ClientCoordinator::new(
+            Arc::clone(&cfg),
+            Arc::new(ClientCounters::new()),
+            Weak::new(),
+            Weak::new(),
+            Clock::wall(),
+            None,
+            None,
+            pool,
+            Arc::clone(&stop_source),
+        );
+        let coord_rx = TestReceiver::new();
+        Arc::clone(&coord).add_downstream(coord_rx.clone());
+
+        let idle_stale = Arc::new(AtomicBool::new(false));
+        let conn = ClientConnSource::new(
+            100 + idx as u64,
+            Arc::clone(&cfg),
+            Arc::new(ClientCounters::new()),
+            Weak::new(),
+            Clock::wall(),
+            Arc::downgrade(&coord),
+            Arc::clone(&stop_source),
+            idle_stale,
+        );
+        let conn_rx = TestReceiver::new();
+        Arc::clone(&conn).add_downstream(conn_rx.clone());
+
+        let err_q = MpscQueue::<(u64, NetError)>::with_pool(8, 1);
+        let mut err_rx = err_q.consumer();
+        let call_after_head = make_recording_call(1, true, err_q.producer());
+        let call_before_head = make_recording_call(3, false, err_q.producer());
+
+        {
+            let mut st = conn.state.enter();
+            st.proto = TcpProto::Http2(Box::new(H2Conn::new(H2Role::Client, cfg.h2).expect("h2")));
+            st.h2_streams.insert(
+                1,
+                ActiveH2Stream {
+                    call: call_after_head,
+                    accounting: BodyAccounting::unbounded(),
+                },
+            );
+            st.h2_call_to_stream.insert(1, 1);
+            st.h2_streams.insert(
+                3,
+                ActiveH2Stream {
+                    call: call_before_head,
+                    accounting: BodyAccounting::unbounded(),
+                },
+            );
+            st.h2_call_to_stream.insert(3, 3);
+
+            conn.abort_conn_calls(&mut st, input_stage, failure, net_err);
+        }
+
+        let exec = DefaultExecutor::new();
+        for _ in 0..3 {
+            conn.request(8);
+            for frame in conn_rx.pop_all() {
+                exec.run(frame);
+            }
+            coord.request(8);
+            for frame in coord_rx.pop_all() {
+                exec.run(frame);
+            }
+        }
+
+        let mut results = HashMap::new();
+        while let Some((cid, err)) = err_rx.poll() {
+            results.insert(cid, err);
+        }
+        assert_eq!(results.len(), 2, "case {idx}: both H2 streams must fail");
+
+        let err_stage = |err: &NetError| match err {
+            NetError::PeerClosed(s)
+            | NetError::TimedOut(s)
+            | NetError::DeadlineExceeded(s)
+            | NetError::Io { stage: s, .. }
+            | NetError::Protocol { stage: s, .. } => *s,
+            other => panic!("unexpected error variant: {other:?}"),
+        };
+
+        assert_eq!(
+            err_stage(&results[&1]),
+            CallStage::ReceiveBody,
+            "case {idx}: stream with delivered head must report ReceiveBody"
+        );
+        assert_eq!(
+            err_stage(&results[&3]),
+            CallStage::ReceiveHead,
+            "case {idx}: stream without delivered head must report ReceiveHead"
+        );
+        assert_eq!(
+            retry_rx.poll(),
+            Some((RetryCallStage::ReceiveHead, failure)),
+            "case {idx}: retry policy must see ReceiveHead for stream without delivered head"
+        );
+        assert!(retry_rx.poll().is_none());
+
+        conn.complete();
+        coord.complete();
+        stop_source.complete();
+    }
+}
+
+#[test]
+fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
+    for (head_delivered, input_stage, expected_stage) in [
+        (false, CallStage::ReceiveBody, CallStage::ReceiveHead),
+        (true, CallStage::ReceiveHead, CallStage::ReceiveBody),
+        (false, CallStage::SendBody, CallStage::SendBody),
+    ] {
+        let stop_source = ClientStopSource::new();
+        let retry_q = MpscQueue::<(RetryCallStage, TransportFailure)>::with_pool(4, 1);
+        let mut retry_rx = retry_q.consumer();
+        let cfg = Arc::new(ClientConfig::with_retry_policy(RecordingRetryPolicy {
+            triggers: retry_q.producer(),
+        }));
+        let pool = ConnectionPool::new(cfg.pool).expect("pool");
+        let coord = ClientCoordinator::new(
+            Arc::clone(&cfg),
+            Arc::new(ClientCounters::new()),
+            Weak::new(),
+            Weak::new(),
+            Clock::wall(),
+            None,
+            None,
+            pool,
+            Arc::clone(&stop_source),
+        );
+        let coord_rx = TestReceiver::new();
+        Arc::clone(&coord).add_downstream(coord_rx.clone());
+
+        let idle_stale = Arc::new(AtomicBool::new(false));
+        let conn = ClientConnSource::new(
+            200,
+            Arc::clone(&cfg),
+            Arc::new(ClientCounters::new()),
+            Weak::new(),
+            Clock::wall(),
+            Arc::downgrade(&coord),
+            Arc::clone(&stop_source),
+            idle_stale,
+        );
+        let conn_rx = TestReceiver::new();
+        Arc::clone(&conn).add_downstream(conn_rx.clone());
+
+        let err_q = MpscQueue::<(u64, NetError)>::with_pool(4, 1);
+        let mut err_rx = err_q.consumer();
+        let call = make_recording_call(7, head_delivered, err_q.producer());
+
+        {
+            let mut st = conn.state.enter();
+            st.h1_call = Some(ActiveH1Call {
+                call,
+                request_body_done: true,
+                response_keep_alive: true,
+                is_read_to_close: false,
+                accounting: BodyAccounting::unbounded(),
+            });
+            conn.abort_conn_calls(
+                &mut st,
+                input_stage,
+                TransportFailure::Io,
+                NetError::Io {
+                    stage: input_stage,
+                    error: io::Error::new(io::ErrorKind::ConnectionReset, "reset"),
+                },
+            );
+        }
+
+        let exec = DefaultExecutor::new();
+        for _ in 0..3 {
+            conn.request(8);
+            for frame in conn_rx.pop_all() {
+                exec.run(frame);
+            }
+            coord.request(8);
+            for frame in coord_rx.pop_all() {
+                exec.run(frame);
+            }
+        }
+
+        let (cid, err) = err_rx.poll().expect("h1 call failed");
+        assert_eq!(cid, 7);
+        assert!(
+            matches!(err, NetError::Io { stage, .. } if stage == expected_stage),
+            "expected NetError::Io at {expected_stage:?}, got {err:?}"
+        );
+        if !head_delivered {
+            assert_eq!(
+                retry_rx.poll(),
+                Some((expected_stage, TransportFailure::Io))
+            );
+        }
+
+        conn.complete();
+        coord.complete();
+        stop_source.complete();
+    }
 }
