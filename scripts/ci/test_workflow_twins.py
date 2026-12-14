@@ -6,10 +6,11 @@ The two files are twins: for the jobs both have, the steps that are not forge-on
 order. A forge-only step has a name that ends in `(gitea)` or `(github)`; a step that `uses` an action may differ, since
 the actions differ (checkout, caches, artifacts). The `ci-ok` needs list may differ. Everything else a job promises
 (which jobs a change runs, the leases, the device job, the one place a secret is read) is pinned for the Gitea file below.
-The Bazel jobs are pinned in `Bazel`: `bazel test //... --config=ci` and forge's C7 in both files, on the bazel label with no
-token on Gitea, forge's repo check fetched from forge's main, all of it in `ci-ok`, and every Bazel input running them.
-On GitHub the workspace job's Windows leg and `bazel-windows` (the Bazel test on windows_x86_64) always run; on Gitea
-the Windows runner's `windows-workspace` and `windows-bazel` jobs run them, and no job calls a workflow or reads a secret.
+The Bazel jobs are pinned in `Bazel`: `bazel test //... --config=ci`, Bazel Clippy, release stress tests, and forge's
+C7 in both files, on the bazel label with no token on Gitea, forge's repo check fetched from forge's main, the GPU
+device job on `arbiter-gpu-bazel`, all of it in `ci-ok`, and every Bazel input running them. On both forges Windows runs
+Bazel-only (`windows-bazel` on Gitea, `bazel-windows` on GitHub), Linux Cargo runs only checks Bazel does not cover
+(`cargo-checks`, `miri-build`, `miri`), and no job calls a workflow or reads a secret.
 """
 
 import ast
@@ -40,15 +41,53 @@ def load(path):
 
 GITEA = load(".gitea/workflows/ci.yml")
 GITHUB = load(".github/workflows/ci.yml")
-TWIN_JOBS = ["changes", "workspace", "bazel", "miri-build", "miri", "ci-ok"]
-DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu"}
+CACHE_WARM = load(".github/workflows/cache-warm.yml")
+TWIN_JOBS = ["changes", "cargo-checks", "bazel", "miri-build", "miri", "ci-ok"]
+DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu-bazel"}
 WINDOWS_LABEL = "arbiter-windows"
 ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
 SECRETS = re.compile(r"\bsecrets\b")  # `secrets.X`, `toJSON(secrets)` and `secrets[...]` alike
 CHANGES_OUTPUT = re.compile(r"needs\.changes\.outputs\.(\w+)")
-# The Gitea jobs that call a reusable workflow, and the workflow each calls: every other job has its own steps.
+ANY_OR_LINT = "needs.changes.outputs.any == 'true' || needs.changes.outputs.lint_any == 'true'"
 BAZEL_WINDOWS = "bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64"
+BAZEL_WINDOWS_RING = (
+    "bazel test //euhedral-io:unit_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
+    "--test_output=all --test_arg=win::live::the_machines_ring_is_reported --test_arg=--exact --test_arg=--nocapture"
+)
+BAZEL_WINDOWS_MEMORY_CUDA_UNIT = (
+    "bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
+    "--test_tag_filters=gpu --test_arg=cuda::loader"
+)
+BAZEL_WINDOWS_GPU_CUDA_UNIT = (
+    "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
+    "--test_tag_filters=gpu --test_arg=cuda::"
+)
 SHORT_OUTPUT_BASE = 'echo "startup --output_base=C:/b" > user.bazelrc'
+BAZEL_CLIPPY_RUN = (
+    'seen=" "\n'
+    "root_targets=()\n"
+    "for crate in $CRATES $LINT_CRATES; do\n"
+    '  case "$seen" in\n'
+    '    *" $crate "*) continue ;;\n'
+    "  esac\n"
+    '  seen="$seen$crate "\n'
+    '  if [ -f "$crate/clippy.toml" ]; then\n'
+    '    bazel build "//$crate:all" --config=ci --config=clippy '
+    '"--@rules_rust//rust/settings:clippy.toml=//$crate:clippy.toml"\n'
+    "  else\n"
+    '    root_targets+=("//$crate:all")\n'
+    "  fi\n"
+    "done\n"
+    'test "$seen" != " " || { echo "no crate selected for clippy"; exit 1; }\n'
+    'if [ "${#root_targets[@]}" -gt 0 ]; then\n'
+    '  bazel build "${root_targets[@]}" --config=ci --config=clippy '
+    '"--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"\n'
+    "fi\n"
+)
+BAZEL_WINDOWS_CLIPPY_RUN = BAZEL_CLIPPY_RUN.replace(
+    "--config=ci --config=clippy ",
+    "--config=ci --config=clippy --platforms=@euhedral_build//platforms:windows_x86_64 ",
+)
 
 
 CHECKOUT = {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
@@ -348,7 +387,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-workspace", "windows-bazel"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device-bazel", "windows-bazel"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -388,8 +427,10 @@ class Twins(unittest.TestCase):
         for doc in (GITEA, GITHUB):
             text = "\n".join(runs(doc, "changes"))
             for test in ["test_affected", "test_miri_build", "test_workflow_twins", "test_changelog_index",
-                         "test_device_check", "test_device_binaries", "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
+                         "test_check_vendored_module", "test_publish_wiki", "test_merge_push"]:
                 self.assertIn(f"scripts/ci/{test}.py", text)
+            for removed in ("test_device_check", "test_device_binaries"):
+                self.assertNotIn(removed, text)
 
     def test_a_push_diffs_against_the_commit_before_it(self):
         # `before` is the commit main was at, so this is the base; no merge base (main only moves forward). An all-zero
@@ -426,11 +467,17 @@ class Twins(unittest.TestCase):
         merge = next(s for s in steps(GITEA, "changes") if s.get("id") == "merge")
         self.assertEqual(merge["if"], "github.event_name != 'pull_request'")
 
-    def test_the_lock_scanner_runs_when_any_crate_changes(self):
+    def test_the_lock_scanner_runs_when_any_crate_changes_or_on_comment_only_changes(self):
+        # When `any` is true, `bazel test //... --config=ci` runs `//euhedral-core:lock_scanner_test`;
+        # when only comments changed (`any != 'true' && lint_any == 'true'`), `bazel` runs it explicitly.
         for doc in (GITEA, GITHUB):
-            scanner = [s for s in steps(doc, "workspace") if "lock_scanner" in s.get("run", "") and not forge_only(s)]
+            scanner = [s for s in steps(doc, "bazel") if "lock_scanner_test" in s.get("run", "") and not forge_only(s)]
             self.assertEqual(len(scanner), 1)
-            self.assertEqual(scanner[0]["if"], "needs.changes.outputs.euhedral_core != 'true'")
+            self.assertEqual(scanner[0]["if"], "needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'")
+            self.assertEqual(scanner[0]["run"], "bazel test //euhedral-core:lock_scanner_test --config=ci")
+            bazel_test = step(doc, "bazel", "Bazel test")
+            self.assertEqual(bazel_test["if"], "needs.changes.outputs.any == 'true'")
+            self.assertEqual(bazel_test["run"], "bazel test //... --config=ci")
 
     def test_the_matrix_reaches_the_build_through_the_environment(self):
         # A shard's commands can hold an apostrophe: interpolated into a script it would end a quote.
@@ -755,27 +802,40 @@ class Twins(unittest.TestCase):
 
 class Gitea(unittest.TestCase):
     def test_a_lint_only_change_runs_lint_checks_and_no_test_job(self):
-        # A lint-only change publishes `lint_*` outputs, `any` false and no crate output: only the lint jobs read the
-        # former. They run fmt, clippy, the lock scanner and compiles, and no test, Miri, Bazel or device command.
-        for doc, lint_jobs in ((GITEA, {"lint"}), (GITHUB, {"lint"})):
+        # A comment-only change publishes `lint_*` outputs, `any` false, and no crate output: only `cargo-checks`,
+        # `bazel`, and the Windows Bazel job read `lint_any`. Every test step in those jobs (other than the lock
+        # scanner and `--no-run` loom compiles) is gated on `any == 'true'`, and neither `device-bazel`, `check-repo`, nor
+        # Miri runs.
+        for doc, lint_jobs in (
+            (GITEA, {"cargo-checks", "bazel", "windows-bazel"}),
+            (GITHUB, {"cargo-checks", "bazel", "bazel-windows"}),
+        ):
             for job, body in doc["jobs"].items():
                 if job == "changes":
                     continue
                 reads_lint = "lint_" in json.dumps({k: v for k, v in body.items() if k != "steps"})
                 self.assertEqual(reads_lint, job in lint_jobs, job)
-            self.assertEqual(doc["jobs"]["lint"]["needs"], "changes")
             for job in lint_jobs:
-                self.assertIn(job, doc["jobs"]["ci-ok"]["needs"])
-                commands = "\n".join(runs(doc, job))
-                for allowed in ("cargo test -p euhedral-core --test lock_scanner",):
-                    commands = commands.replace(allowed, "")
-                commands = "\n".join(line for line in commands.splitlines() if "--no-run" not in line)
-                for banned in ("cargo test", "miri", "bazel", "nextest", "device"):
-                    self.assertNotIn(banned, commands + doc["jobs"][job]["runs-on"], job)
-            commands = "\n".join(runs(doc, "lint"))
-            for wanted in ("cargo fmt --all --check", "cargo clippy", "--test lock_scanner", "--cfg loom"):
-                self.assertIn(wanted, commands)
-        self.assertEqual(GITHUB["jobs"]["lint"]["strategy"], GITHUB["jobs"]["workspace"]["strategy"])
+                self.assertEqual(doc["jobs"][job]["needs"], "changes", job)
+                self.assertEqual(doc["jobs"][job]["if"], ANY_OR_LINT, job)
+                self.assertIn(job, doc["jobs"]["ci-ok"]["needs"], job)
+                for s in steps(doc, job):
+                    cmd = s.get("run", "")
+                    cond = s.get("if", "")
+                    if "needs.changes.outputs.any == 'true'" in cond:
+                        continue
+                    # Steps that can run when `any != 'true'` never execute unit/integration/loom tests
+                    # (except lock_scanner_test and --no-run loom compiles).
+                    filtered = cmd.replace("bazel test //euhedral-core:lock_scanner_test --config=ci", "")
+                    filtered = "\n".join(line for line in filtered.splitlines() if "--no-run" not in line)
+                    for banned in ("cargo test", "bazel test", "miri", "nextest"):
+                        self.assertNotIn(banned, filtered, f"{job}: {s.get('name')}")
+            cargo_cmds = "\n".join(runs(doc, "cargo-checks"))
+            for wanted in ("cargo fmt --all --check", "cargo doc --no-deps", "--cfg loom"):
+                self.assertIn(wanted, cargo_cmds)
+            bazel_cmds = "\n".join(runs(doc, "bazel"))
+            for wanted in ("--config=clippy", "//euhedral-core:lock_scanner_test"):
+                self.assertIn(wanted, bazel_cmds)
 
     def test_it_runs_for_pull_requests_and_pushes_to_main(self):
         on = GITEA["on"]
@@ -825,29 +885,25 @@ class Gitea(unittest.TestCase):
         keys = {
             "changes": {"runs-on", "defaults", "env", "outputs", "steps"},
             "workflows": {"if", "runs-on", "env", "steps"},
-            "workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "lint": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "cargo-checks": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "device": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
-            "windows-workspace": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
         self.assertEqual({j: set(b) for j, b in GITEA["jobs"].items()}, keys)
         conditions = {
             "workflows": "github.event_name == 'pull_request'",
-            "workspace": "needs.changes.outputs.any == 'true'",
-            "lint": "needs.changes.outputs.lint_any == 'true'",
+            "cargo-checks": ANY_OR_LINT,
             "check-repo": "needs.changes.outputs.any == 'true'",
-            "bazel": "needs.changes.outputs.any == 'true'",
-            "device": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
+            "bazel": ANY_OR_LINT,
+            "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
-            "windows-workspace": "needs.changes.outputs.any == 'true'",
-            "windows-bazel": "needs.changes.outputs.any == 'true'",
+            "windows-bazel": ANY_OR_LINT,
             "ci-ok": "always()",
         }
         self.assertEqual({j: b["if"] for j, b in GITEA["jobs"].items() if "if" in b}, conditions)
@@ -903,32 +959,102 @@ class Gitea(unittest.TestCase):
         self.assertIn('*" failure "*|*" cancelled "*) exit 1', step["run"])
         self.assertNotIn("skipped", step["run"])
 
-    def test_an_affected_crate_gets_the_workspace_job(self):
-        self.assertEqual(GITEA["jobs"]["workspace"]["if"], "needs.changes.outputs.any == 'true'")
-        self.assertEqual(GITEA["jobs"]["workspace"]["needs"], "changes")
+    def test_cargo_checks_is_slim_linux_only_and_has_no_redundant_cargo_steps(self):
+        self.assertEqual(GITEA["jobs"]["cargo-checks"]["if"], ANY_OR_LINT)
+        self.assertEqual(GITEA["jobs"]["cargo-checks"]["needs"], "changes")
+        self.assertEqual(GITEA["jobs"]["cargo-checks"]["runs-on"], "arbiter-docker")
+        self.assertEqual(GITHUB["jobs"]["cargo-checks"]["runs-on"], "ubuntu-latest")
+        self.assertNotIn("strategy", GITHUB["jobs"]["cargo-checks"])
+        for doc in (GITEA, GITHUB):
+            self.assertNotIn("workspace", doc["jobs"])
+            self.assertNotIn("lint", doc["jobs"])
+            commands = "\n".join(runs(doc, "cargo-checks"))
+            self.assertNotIn("cargo clippy", commands)
+            self.assertNotIn("x86_64-pc-windows-gnu", commands)
+            self.assertNotIn("device_binaries", commands)
+            self.assertIn("cargo fmt --all --check", commands)
+            self.assertIn(
+                "cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2",
+                commands,
+            )
+            # Only loom `cargo test` commands remain in cargo-checks (never ordinary test suites or CUDA builds).
+            for s in steps(doc, "cargo-checks"):
+                for _, key in cargo_test_sets(s, False, expand_loops=True) + cargo_test_sets(s, True, expand_loops=True):
+                    env_dict = dict(dict(key)["env"])
+                    self.assertEqual(env_dict.get("RUSTFLAGS"), "--cfg loom", s.get("name"))
+            # No artifact upload in cargo-checks (device tests run directly under Bazel).
+            self.assertEqual([s for s in steps(doc, "cargo-checks") if "upload-artifact" in s.get("uses", "")], [])
+        gh_install = step(GITHUB, "cargo-checks", "Install the toolchain pinned in mise.toml (github)")["run"]
+        self.assertIn("--component rustfmt\n", gh_install)
+        self.assertNotIn("--component clippy", gh_install)
+        self.assertNotIn("x86_64-pc-windows-gnu", gh_install)
+        gh_cache = next(s for s in steps(GITHUB, "cargo-checks") if "rust-cache" in s.get("uses", ""))
+        self.assertEqual(gh_cache["with"]["shared-key"], "cargo-checks-linux")
+        self.assertIs(gh_cache["with"]["save-if"], False)
 
-    def test_the_device_job_runs_on_a_shared_grant_of_the_card(self):
-        device = GITEA["jobs"]["device"]
-        self.assertEqual(device["runs-on"], "arbiter-gpu")
-        self.assertRegex(device["env"]["ARBITER_ARGS"], r"--gpu shared:\d+")
-        self.assertNotIn("device", GITHUB["jobs"])
-        for crate in ("euhedral-memory", "euhedral-gpu"):
-            key = crate.replace("-", "_")
-            step = next(s for s in device["steps"] if f"device_binaries.py run" in s.get("run", "") and crate in s["run"])
-            self.assertEqual(step["if"], f"needs.changes.outputs.{key} == 'true'")
-            self.assertIn("set -o pipefail", step["run"])
-            self.assertIn(f"{crate} 2>&1 | tee device-{crate}.log", step["run"])
-            self.assertIn(f"device_check.py device-{crate}.log {crate}/tests", step["run"])
-        # The workspace job never runs the device tests: it has no card, and a skip there would pass.
-        for run in runs(GITEA, "workspace"):
-            for line in run.splitlines():
-                self.assertFalse("--features cuda" in line and "--nocapture" in line, line)
-        nvrtc = next(s for s in device["steps"] if s.get("name") == "NVRTC (gitea)")
-        self.assertIn("EUHEDRAL_NVRTC_DIR", nvrtc["run"])
+    def test_cache_warm_matches_cargo_checks_and_miri(self):
+        self.assertEqual(set(CACHE_WARM["jobs"]), {"cargo-checks", "miri"})
+        cc = CACHE_WARM["jobs"]["cargo-checks"]
+        self.assertEqual(cc["runs-on"], "ubuntu-latest")
+        self.assertNotIn("strategy", cc)
+        cache_step = next(s for s in cc["steps"] if "rust-cache" in s.get("uses", ""))
+        self.assertEqual(cache_step["with"]["shared-key"], "cargo-checks-linux")
+        warm_text = json.dumps(cc)
+        self.assertNotIn("windows-2025", warm_text)
+        self.assertNotIn("cargo clippy", warm_text)
+        self.assertIn("aarch64-linux-android", warm_text)
+        self.assertIn("cargo doc --no-deps --workspace", warm_text)
+        self.assertIn("--cfg loom", warm_text)
+
+    def test_the_device_job_runs_bazel_gpu_tests_on_a_shared_grant_of_the_card(self):
+        self.assertNotIn("device", GITEA["jobs"])
+        device = GITEA["jobs"]["device-bazel"]
+        self.assertEqual(device["runs-on"], "arbiter-gpu-bazel")
+        self.assertEqual(device["needs"], ["changes"])
+        self.assertEqual(device["env"]["ARBITER_ARGS"], "--threads 8 --mem 8G --gpu shared:4")
+        self.assertEqual(device["env"]["ARBITER_EST"], "600")
         self.assertEqual(device["env"]["EUHEDRAL_NVRTC_DIR"], "${{ vars.EUHEDRAL_NVRTC_DIR }}")
+        self.assertEqual(device["env"]["MEMORY"], "${{ needs.changes.outputs.euhedral_memory }}")
+        self.assertEqual(device["env"]["GPU"], "${{ needs.changes.outputs.euhedral_gpu }}")
+        self.assertNotIn("device", GITHUB["jobs"])
+        self.assertNotIn("device-bazel", GITHUB["jobs"])
+        # Runs on arbiter-gpu-bazel with no token, no secret, no actions, and no Cargo/mise/rustup.
+        self.assertEqual([s for s in device["steps"] if "uses" in s], [])
+        text = json.dumps(device)
+        self.assertIsNone(SECRETS.search(text))
+        self.assertIsNone(FORGE_TOKEN.search(text))
+        for token in ("GITEA_TOKEN", "GITHUB_TOKEN", "--local_resources"):
+            self.assertNotIn(token, text)
+        for command in runs(GITEA, "device-bazel"):
+            self.assertNotRegex(command, r"\bcargo\b|\bmise\b|\brustup\b")
+        self.assertEqual(
+            [s.get("name") for s in device["steps"]],
+            [
+                "Copy the runner's checkout (gitea)",
+                "NVRTC (gitea)",
+                "Device tests (gitea)",
+                "Stop the Bazel server (gitea)",
+            ],
+        )
+        self.assertEqual(device["steps"][0]["run"], "cp -a /checkout/. .")
+        nvrtc = device["steps"][1]["run"]
+        self.assertIn('test -n "$EUHEDRAL_NVRTC_DIR" ||', nvrtc)
+        self.assertIn('echo "EUHEDRAL_NVRTC=$EUHEDRAL_NVRTC_DIR/libnvrtc.so.13" >> "$GITHUB_ENV"', nvrtc)
+        self.assertIn('echo "LD_LIBRARY_PATH=$EUHEDRAL_NVRTC_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"', nvrtc)
+        dev_run = device["steps"][2]["run"]
+        self.assertIn('if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi', dev_run)
+        self.assertIn('if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi', dev_run)
+        self.assertIn('test "${#targets[@]}" -gt 0 ||', dev_run)
+        self.assertIn('bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1', dev_run)
+        self.assertEqual(device["steps"][3], {"name": "Stop the Bazel server (gitea)", "if": "always()", "run": "bazel shutdown"})
+        # `.bazelrc` enforces that skips fail closed under `--config=gpu`.
+        with open(os.path.join(ROOT, ".bazelrc")) as f:
+            bazelrc = f.read()
+        self.assertIn("test:gpu --test_tag_filters=gpu", bazelrc)
+        self.assertIn("test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
 
     def test_no_device_crate_no_device_job(self):
-        condition = GITEA["jobs"]["device"]["if"]
+        condition = GITEA["jobs"]["device-bazel"]["if"]
         self.assertEqual(sorted(CHANGES_OUTPUT.findall(condition)), ["euhedral_gpu", "euhedral_memory"])
         self.assertNotIn("&&", condition)
 
@@ -945,13 +1071,15 @@ class Gitea(unittest.TestCase):
             self.assertLessEqual(int(env["ARBITER_EST"]), 600, job)
 
     def test_the_labels_that_carry_the_seccomp_and_the_card(self):
-        # io_uring needs seccomp unconfined: the jobs that build and run the tests are on the unconfined label.
+        # Miri runs on the unconfined label; Bazel builds and io_uring tests run on `arbiter-docker-bazel`; GPU tests
+        # run on `arbiter-gpu-bazel`.
         expected = {
             "changes": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
-            "workspace": "arbiter-docker-unconfined", "lint": "arbiter-docker-unconfined",
-            "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined", "device": "arbiter-gpu",
+            "cargo-checks": "arbiter-docker",
+            "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined",
+            "device-bazel": "arbiter-gpu-bazel",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
-            "windows-workspace": WINDOWS_LABEL, "windows-bazel": WINDOWS_LABEL,
+            "windows-bazel": WINDOWS_LABEL,
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
 
@@ -980,57 +1108,58 @@ class Gitea(unittest.TestCase):
             self.assertIn("steps", body, job)
             self.assertIn("runs-on", body, job)
 
-    def test_the_windows_jobs_are_needed_by_ci_ok(self):
-        self.assertTrue({"windows-workspace", "windows-bazel"} <= set(GITEA["jobs"]["ci-ok"]["needs"]))
+    def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
+        self.assertNotIn("windows-workspace", GITEA["jobs"])
+        self.assertIn("windows-bazel", GITEA["jobs"]["ci-ok"]["needs"])
 
-    def test_the_windows_workspace_job_runs_the_tests_and_the_windows_only_steps(self):
-        # Each step of the job is a new shell with no cargo on PATH, so every cargo line goes through `mise exec`. The
-        # format, lint, lock-scanner and release stress steps are Linux-only (Linux proves them, and one VM runs its
-        # steps one after another inside 30 minutes), so the job has the GitHub workspace job's other cargo steps, with
-        # the `cargo clippy` lines of the CUDA steps dropped.
-        linux_only = {
-            "Format", "Clippy", "Clippy (production libraries, no dev features)", "Workspace lock scanner",
-            "Clippy, CUDA backend", "Clippy, Windows target", "Rustdoc", "Add the Windows target (gitea)",
-            "Source-invariant stress tests in release (euhedral-core)",
-            "Source-invariant stress tests in release (euhedral-graph)",
-        }
-
-        def cargo_steps(doc, job):
-            found = {}
-            for s in steps(doc, job):
-                if "cargo" not in s.get("run", "") or forge_only(s) or "runner.os == 'Linux'" in s.get("if", ""):
-                    continue
-                lines = [l for l in s["run"].replace("mise exec -- ", "").splitlines() if "cargo clippy" not in l]
-                found[s["name"]] = (s.get("if"), " ".join(lines).split())
-            return found
-
-        windows = cargo_steps(GITEA, "windows-workspace")
-        github = {n: v for n, v in cargo_steps(GITHUB, "workspace").items() if n not in linux_only}
-        self.assertEqual(set(github), set(windows))
-        for name, (condition, words) in windows.items():
-            self.assertEqual(words, github[name][1], name)
-            self.assertEqual((condition or "").replace("runner.os == 'Windows' && ", ""),
-                             (github[name][0] or "").replace("runner.os == 'Windows' && ", ""), name)
-        for step in steps(GITEA, "windows-workspace"):
-            self.assertNotIn(step.get("name"), linux_only)
-            for line in step.get("run", "").splitlines():
-                if "cargo" in line and "read -ra" not in line:
-                    self.assertIn("mise exec -- ", line, step["name"])
-
-    def test_github_runs_cargo_and_bazel_on_windows(self):
-        self.assertEqual(GITHUB["jobs"]["workspace"]["strategy"]["matrix"]["os"], ["ubuntu-latest", "windows-2025"])
-        self.assertEqual(GITHUB["jobs"]["lint"]["strategy"]["matrix"]["os"], ["ubuntu-latest", "windows-2025"])
+    def test_github_runs_bazel_only_on_windows(self):
+        # No Cargo job runs on Windows; `bazel-windows` covers Windows Clippy, tests, and the IoRing report.
+        for name, body in GITHUB["jobs"].items():
+            if name != "bazel-windows":
+                self.assertNotIn("windows-2025", json.dumps(body), name)
         job = GITHUB["jobs"]["bazel-windows"]
         self.assertEqual(job["runs-on"], "windows-2025")
         self.assertEqual(job["needs"], "changes")
-        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true'")
+        self.assertEqual(job["if"], ANY_OR_LINT)
         self.assertEqual(job["defaults"], {"run": {"shell": "bash"}})
         # The output base is short so that link.exe can open the doc tests' inputs (it takes no path of 260 characters); the
         # other path flags are the repository's .bazelrc (test_the_windows_path_flags_are_in_bazelrc).
         self.assertEqual(steps(GITHUB, "bazel-windows")[1:], [
             step(GITHUB, "bazel", "Bazel is the version in .bazelversion (github)"),
             {"name": "Short output base (github)", "run": SHORT_OUTPUT_BASE},
-            {"name": "Bazel test on the Windows platform", "env": {"MSYS_NO_PATHCONV": "1"}, "run": BAZEL_WINDOWS},
+            {
+                "name": "Bazel clippy on the Windows platform",
+                "env": {
+                    "MSYS_NO_PATHCONV": "1",
+                    "CRATES": "${{ needs.changes.outputs.crates }}",
+                    "LINT_CRATES": "${{ needs.changes.outputs.lint_crates }}",
+                },
+                "run": BAZEL_WINDOWS_CLIPPY_RUN,
+            },
+            {
+                "name": "Bazel test on the Windows platform",
+                "if": "needs.changes.outputs.any == 'true'",
+                "env": {"MSYS_NO_PATHCONV": "1"},
+                "run": BAZEL_WINDOWS,
+            },
+            {
+                "name": "Which ring did the runner offer (euhedral-io on Windows)",
+                "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_io == 'true'",
+                "env": {"MSYS_NO_PATHCONV": "1"},
+                "run": BAZEL_WINDOWS_RING,
+            },
+            {
+                "name": "CUDA unit tests (euhedral-memory)",
+                "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_memory == 'true'",
+                "env": {"MSYS_NO_PATHCONV": "1"},
+                "run": BAZEL_WINDOWS_MEMORY_CUDA_UNIT,
+            },
+            {
+                "name": "CUDA unit tests (euhedral-gpu)",
+                "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'",
+                "env": {"MSYS_NO_PATHCONV": "1"},
+                "run": BAZEL_WINDOWS_GPU_CUDA_UNIT,
+            },
             {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
         ])
         self.assertEqual(steps(GITHUB, "bazel-windows")[0], CHECKOUT)
@@ -1043,15 +1172,6 @@ class Gitea(unittest.TestCase):
 
         self.assertEqual(steps(GITEA, "windows-bazel"), [renamed(s) for s in steps(GITHUB, "bazel-windows")])
         self.assertNotIn("env", GITEA["jobs"]["windows-bazel"])
-
-    def test_the_windows_workspace_job_has_exactly_these_variables(self):
-        # A flag added here (RUSTFLAGS, a `cfg` that skips tests) would change what runs, so the set is pinned.
-        self.assertEqual(GITEA["jobs"]["windows-workspace"]["env"], {
-            "AFFECTED": "${{ needs.changes.outputs.args }}",
-            "IO": "${{ needs.changes.outputs.euhedral_io }}",
-            "MEMORY": "${{ needs.changes.outputs.euhedral_memory }}",
-            "GPU": "${{ needs.changes.outputs.euhedral_gpu }}",
-        })
 
     def test_the_windows_path_flags_are_in_bazelrc(self):
         # The Windows job's only machine-layer line is the output base; the rest of the path budget is the repository's.
@@ -1087,49 +1207,28 @@ class Gitea(unittest.TestCase):
         self.assertEqual(out.strip(), "")
         # affected.py reads the diff of tracked files only, so an untracked clone is never a changed file.
 
-    def test_no_windows_job_lints_and_the_windows_target_is_linted_on_linux(self):
-        # The Windows jobs only build and test; Windows-only code is linted by clippy for the Windows target on Linux, with
-        # the flags of the Linux clippy and no cross C compiler (euhedral-net's default features need one, so it is linted
-        # with the features that need none).
+    def test_clippy_runs_via_bazel_on_linux_and_windows_and_never_via_cargo(self):
+        # Clippy runs through rules_rust's rust_clippy_aspect (`--config=clippy`) natively on both Linux (`bazel`) and
+        # Windows (`windows-bazel` / `bazel-windows`), dynamically grouping per-crate `clippy.toml` overrides.
         self.assertNotIn("windows-check", GITEA["jobs"])
-        for job in ("windows-workspace", "windows-bazel"):
-            self.assertNotIn("clippy", "\n".join(runs(GITEA, job)))
-        target = "--target x86_64-pc-windows-gnu"
-        net = "-p euhedral-net --no-default-features --features http2 --all-targets -- -D warnings"
-        for doc, job, variable in ((GITEA, "workspace", "CRATES"), (GITHUB, "workspace", "CRATES"),
-                                   (GITEA, "lint", "LINT_CRATES"), (GITHUB, "lint", "LINT_CRATES")):
-            step = next(s for s in steps(doc, job) if s.get("name") == "Clippy, Windows target")
-            self.assertEqual(step.get("if"), "runner.os == 'Linux'")
-            command = step["run"]
-            for flags in (f'cargo clippy {target} "${{packages[@]}}" --all-targets -- -D warnings',
-                          f'cargo clippy {target} -p "$crate" --all-targets --features cuda -- -D warnings',
-                          f"cargo clippy {target} {net}"):
-                self.assertIn(flags, command, (job, flags))
-            self.assertIn(f"for crate in ${variable}; do", command)
-            self.assertNotIn("zig", command)
-            # Every tool is the toolchain's or the image's: nothing is fetched from an unpinned source.
-            self.assertNotRegex(command, r"\b(curl|wget|apt|apt-get|pip)\b")
-        for doc in (GITEA, GITHUB):
-            # Every package is linted for the target on every run: the workspace job's libraries, the lint job's packages.
-            workspace = next(s for s in steps(doc, "workspace") if s.get("name") == "Clippy, Windows target")["run"]
-            self.assertIn(f"cargo clippy {target} --workspace --exclude euhedral-net --lib -- -D warnings", workspace)
-            lint = next(s for s in steps(doc, "lint") if s.get("name") == "Clippy, Windows target")["run"]
-            self.assertIn(f'cargo clippy {target} "${{packages[@]}}" --lib -- -D warnings', lint)
-        gitea_install = [s for job in ("workspace", "lint") for s in steps(GITEA, job) if s.get("name") == "Add the Windows target (gitea)"]
-        self.assertEqual([s["run"].splitlines()[-1] for s in gitea_install], ["rustup target add x86_64-pc-windows-gnu"] * 2)
-        for job in ("workspace", "lint"):
-            install = next(s for s in steps(GITHUB, job) if (s.get("name") or "").startswith("Install the toolchain"))
-            self.assertIn(f"--component clippy {target}\n", install["run"], job)
-
-    def test_the_lint_job_repeats_nothing_the_workspace_job_runs(self):
-        # `lint` runs when only comments changed (`lint_any`), and also beside `workspace`: format, the production-library
-        # clippy and the lock scanner cover the whole workspace there, so they run in `lint` only when `any` is false.
-        for doc in (GITEA, GITHUB):
-            workspace = {s.get("name") for s in steps(doc, "workspace")}
-            for s in steps(doc, "lint"):
-                if s.get("name") in {"Format", "Clippy (production libraries, no dev features)", "Workspace lock scanner"}:
-                    self.assertIn(s["name"], workspace)
-                    self.assertEqual(s.get("if"), "needs.changes.outputs.any != 'true'", s["name"])
+        for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
+            raw = json.dumps(doc)
+            self.assertNotIn("cargo clippy", raw, name)
+            self.assertNotIn("x86_64-pc-windows-gnu", raw, name)
+        with open(os.path.join(ROOT, ".bazelrc")) as f:
+            bazelrc = f.read()
+        for line in (
+            "build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect",
+            "build:clippy --output_groups=clippy_checks",
+            "build:clippy --@rules_rust//rust/settings:clippy_flags=-D,warnings",
+        ):
+            self.assertIn(line, bazelrc)
+        for doc, win_job in ((GITEA, "windows-bazel"), (GITHUB, "bazel-windows")):
+            linux_clippy = step(doc, "bazel", "Bazel clippy")
+            self.assertEqual(linux_clippy["run"], BAZEL_CLIPPY_RUN)
+            win_clippy = step(doc, win_job, "Bazel clippy on the Windows platform")
+            self.assertEqual(win_clippy["run"], BAZEL_WINDOWS_CLIPPY_RUN)
+            self.assertEqual(win_clippy["env"]["MSYS_NO_PATHCONV"], "1")
 
     def test_the_changes_job_starts_no_action_and_no_tool_by_a_relative_name(self):
         # An action starts `node` by name, and the default shell is `bash` by name, from a PATH earlier jobs can write.
@@ -1152,85 +1251,37 @@ class Gitea(unittest.TestCase):
 
     def test_rustdoc_runs_for_the_affected_packages_and_for_a_comment_only_change(self):
         for doc in (GITEA, GITHUB):
-            names = [s.get("name") for s in steps(doc, "workspace")]
-            step = steps(doc, "workspace")[names.index("Rustdoc")]
-            self.assertEqual(step["env"]["RUSTDOCFLAGS"], "-D warnings")
-            self.assertIn('cargo doc --no-deps "${affected[@]}"', step["run"])
-            self.assertIn('cargo doc --no-deps -p "$crate" --features cuda', step["run"])
-            self.assertEqual(step["if"], "runner.os == 'Linux'")
-            self.assertIn("Rustdoc", {s.get("name") for s in steps(doc, "lint")})
-
-    def test_the_cuda_clippy_runs_in_its_own_step_before_the_test_builds(self):
-        for doc in (GITEA, GITHUB):
-            names = [s.get("name") for s in steps(doc, "workspace")]
-            clippy = names.index("Clippy, CUDA backend")
-            self.assertLess(clippy, names.index("Test"))
-            for s in steps(doc, "workspace"):
-                if (s.get("name") or "").startswith("CUDA backend"):
-                    self.assertNotIn("clippy", s["run"], s["name"])
-            self.assertIn("cargo clippy -p \"$crate\" --all-targets --features cuda -- -D warnings",
-                          steps(doc, "workspace")[clippy]["run"])
-
-    def test_the_linux_workspace_job_builds_each_flag_set_once_before_it_runs_them(self):
-        job_steps = GITEA["jobs"]["workspace"]["steps"]
-        names = [s.get("name") for s in job_steps]
-        build_step = "Build the test binaries once (gitea)"
-        self.assertLess(names.index(build_step), names.index("Test"))
-        build = job_steps[names.index(build_step)]["run"]
-        for flags in ('cargo test "${affected[@]}" --no-run', "--release -p euhedral-core --lib --no-run",
-                      "--release -p euhedral-graph --lib --no-run", 'RUSTFLAGS="--cfg loom" cargo test -p "$crate" --release --lib --no-run',
-                      "-p euhedral-gpu --release --lib --features fake --no-run", "-p euhedral-memory --features cuda --no-run",
-                      "-p euhedral-gpu --features cuda --no-run", "--test lock_scanner --no-run"):
-            self.assertIn(flags, build)
-        # The steps that run them name no other build: only these flag sets.
-        later = "\n".join(s.get("run", "") for s in job_steps[names.index(build_step) + 1:])
-        self.assertEqual(sorted(set(re.findall(r"--features (\w+)", later))), ["cuda", "fake"])
+            rustdoc = step(doc, "cargo-checks", "Rustdoc")
+            self.assertEqual(rustdoc["env"], {
+                "RUSTDOCFLAGS": "-D warnings",
+                "CRATES": "${{ needs.changes.outputs.crates }}",
+                "LINT_CRATES": "${{ needs.changes.outputs.lint_crates }}",
+            })
+            self.assertNotIn("if", rustdoc)
+            self.assertNotIn("continue-on-error", rustdoc)
+            self.assertIn("for crate in $CRATES $LINT_CRATES; do", rustdoc["run"])
+            self.assertIn('test "${#packages[@]}" -gt 0 ||', rustdoc["run"])
+            self.assertIn('cargo doc --no-deps "${packages[@]}"', rustdoc["run"])
+            self.assertIn('cargo doc --no-deps -p "$crate" --features cuda', rustdoc["run"])
 
     def test_every_test_step_runs_a_build_the_build_step_made(self):
         # Cargo keeps one build per package set, profile, feature set, RUSTFLAGS and target selection, so a step whose
         # set the build step did not make would compile it again.
-        for doc, job, build_step in ((GITEA, "workspace", "Build the test binaries once (gitea)"),
-                                     (GITHUB, "workspace", "Build the test binaries once (github)"),
-                                     (GITEA, "windows-workspace", "Build the test binaries once (gitea)")):
-            job_steps = steps(doc, job)
+        for doc in (GITEA, GITHUB):
+            job_steps = steps(doc, "cargo-checks")
             names = [s.get("name") for s in job_steps]
-            built = {k for _, k in cargo_test_sets(job_steps[names.index(build_step)], True, expand_loops=True, job_env=doc["jobs"][job].get("env"))}
-            self.assertTrue(built, job)
-            # Gitea's workspace job is Linux only: a step for Windows alone never runs there.
-            later = [s for s in job_steps[names.index(build_step) + 1:]
-                     if not (doc is GITEA and job == "workspace" and "runner.os == 'Windows'" in s.get("if", ""))]
-            ran = [(c, k) for s in later for c, k in cargo_test_sets(s, False, job_env=doc["jobs"][job].get("env"))]
-            self.assertTrue(ran, job)
+            build_step = "Build the loom tests once"
+            built = {
+                k for _, k in cargo_test_sets(
+                    job_steps[names.index(build_step)], True, expand_loops=True, job_env=doc["jobs"]["cargo-checks"].get("env")
+                )
+            }
+            self.assertTrue(built)
+            later = job_steps[names.index(build_step) + 1:]
+            ran = [(c, k) for s in later for c, k in cargo_test_sets(s, False, job_env=doc["jobs"]["cargo-checks"].get("env"))]
+            self.assertTrue(ran)
             for command, key in ran:
-                self.assertIn(key, built, f"{job}: `{command}` would build a set the build step did not")
-
-    def test_the_device_job_runs_the_workspace_jobs_cuda_binaries_and_builds_none(self):
-        # The workspace job uploads the `--features cuda` test binaries from the build step's own build; the device job
-        # downloads and runs them. Only doctests (rustdoc, not a test binary) are run through cargo there.
-        workspace = steps(GITEA, "workspace")
-        names = [s.get("name") for s in workspace]
-        env = GITEA["jobs"]["workspace"].get("env")
-        build = cargo_test_sets(workspace[names.index("Build the test binaries once (gitea)")], True, expand_loops=True, job_env=env)
-        collect = workspace[names.index("Collect the device test binaries (gitea)")]
-        built = {k for _, k in build}
-        for crate in ("euhedral-memory", "euhedral-gpu"):
-            sets = [k for _, k in cargo_test_sets(collect, True, job_env=env)]
-            wanted = (("env", ()), ("features", ("cuda",)), ("packages", (crate,)), ("profile", "dev"), ("targets", ()))
-            self.assertIn(wanted, sets)
-            self.assertIn(wanted, built)
-        upload = workspace[names.index("Upload the device test binaries (gitea)")]
-        device = GITEA["jobs"]["device"]
-        self.assertIn("workspace", device["needs"])
-        download = next(s for s in device["steps"] if s.get("name") == "Download the device test binaries (gitea)")
-        self.assertEqual(download["with"]["name"], upload["with"]["name"])
-        self.assertEqual(upload["with"]["path"], download["with"]["path"] + "/device-tests.tar.zst")
-        self.assertEqual(upload["with"]["retention-days"], 1)
-        # It runs no cargo at all: a toolchain install, a doctest or a build would compile on the card's grant.
-        for command in runs(GITEA, "device"):
-            self.assertNotRegex(command, r"\bcargo\b|\bmise\b|\brustup\b")
-        runs_text = "\n".join(runs(GITEA, "device"))
-        for crate in ("euhedral-memory", "euhedral-gpu"):
-            self.assertIn(f'scripts/ci/device_binaries.py run "$RUNNER_TEMP/device-tests.tar.zst" {crate}', runs_text)
+                self.assertIn(key, built, f"cargo-checks: `{command}` would build a set the build step did not")
 
     def test_a_test_step_with_a_build_variable_the_build_step_lacks_is_a_different_build(self):
         build = {"run": "cargo test -p euhedral-core --no-run"}
@@ -1243,26 +1294,6 @@ class Gitea(unittest.TestCase):
             self.assertFalse({k for _, k in cargo_test_sets({"run": f"{name}=x cargo test -p euhedral-core"}, False)} <= built, name)
         self.assertEqual({k for _, k in cargo_test_sets({**plain, "env": {"RUST_BACKTRACE": "1"}}, False)}, built)
 
-    def test_both_lint_jobs_build_the_docs_with_warnings_as_errors(self):
-        for doc in (GITEA, GITHUB):
-            step = next(s for s in steps(doc, "lint") if s.get("name") == "Rustdoc")
-            self.assertEqual(step["env"], {"RUSTDOCFLAGS": "-D warnings"})
-            # Only the packages of the change, and the CUDA backend's documentation for the two crates that have one.
-            self.assertEqual(step["run"], '''read -ra packages <<<"$LINT_PACKAGES"
-cargo doc --no-deps "${packages[@]}"
-for crate in euhedral-memory euhedral-gpu; do
-  case " $LINT_CRATES " in
-    *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
-  esac
-done
-''')
-            self.assertNotIn("continue-on-error", step)
-
-    def test_rustdoc_is_the_last_lint_step_so_it_hides_no_other_result(self):
-        for doc in (GITEA, GITHUB):
-            names = [s.get("name") for s in steps(doc, "lint") if not (s.get("name") or "").startswith("Cancel the run")]
-            self.assertEqual(names[-1], "Rustdoc")
-
     def test_the_changes_job_runs_every_repository_script_with_the_isolated_system_python(self):
         for doc in (GITEA, GITHUB):
             seen = 0
@@ -1272,7 +1303,7 @@ done
                         seen += 1
                         self.assertEqual(found[1], "/usr/bin/python3", line)
                         self.assertTrue(found[2].startswith(" -I "), line)
-            self.assertGreaterEqual(seen, 10)
+            self.assertGreaterEqual(seen, 8)
 
     def test_the_changes_job_names_no_tool_by_a_bare_name(self):
         # `changes` decides what runs, and the PATH of the Gitea image leads through /cache, which earlier jobs can write:
@@ -1350,7 +1381,7 @@ done
         self.assertLessEqual(used, allowed)
 
     def test_the_toolchain_steps_export_mise_to_the_later_steps(self):
-        for job in ("workspace",):
+        for job in ("cargo-checks", "miri-build", "miri"):
             step = next(s for s in steps(GITEA, job) if s.get("name") == "Install the toolchain pinned in mise.toml (gitea)")
             for needle in ("mise install rust", "GITHUB_ENV", "GITHUB_PATH", "RUSTUP_TOOLCHAIN", "CARGO_HOME"):
                 self.assertIn(needle, step["run"], job)
@@ -1495,10 +1526,11 @@ C7_RUN = (
     "  exit 1\n"
     "fi\n"
 )
-# The last four steps of both files' `bazel` job, exactly: a step-level `if`, an extra key or an edited line is a change.
+# The shared steps of both files' `bazel` job, exactly: a step-level `if`, an extra key or an edited line is a change.
 BAZEL_STEPS = [
     {
         "name": "The crate lock is current",
+        "if": "needs.changes.outputs.any == 'true'",
         "run": 'kept=$(mktemp -d)\n'
         'cp cargo-bazel-lock.json MODULE.bazel.lock Cargo.lock "$kept"\n'
         'CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update\n'
@@ -1507,9 +1539,53 @@ BAZEL_STEPS = [
         '--lockfile_mode=update and commit it"; exit 1; }\n'
         'done\n',
     },
-    {"name": "The BUILD files are generated", "run": "bazel run //:gazelle --config=ci -- -mode=diff"},
-    {"name": "Bazel test", "run": "bazel test //... --config=ci"},
-    {"name": "Every gpu target is also external (C7)", "run": C7_RUN},
+    {
+        "name": "The BUILD files are generated",
+        "if": "needs.changes.outputs.any == 'true'",
+        "run": "bazel run //:gazelle --config=ci -- -mode=diff",
+    },
+    {
+        "name": "Bazel clippy",
+        "env": {
+            "CRATES": "${{ needs.changes.outputs.crates }}",
+            "LINT_CRATES": "${{ needs.changes.outputs.lint_crates }}",
+        },
+        "run": BAZEL_CLIPPY_RUN,
+    },
+    {
+        "name": "Workspace lock scanner",
+        "if": "needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'",
+        "run": "bazel test //euhedral-core:lock_scanner_test --config=ci",
+    },
+    {
+        "name": "Bazel test",
+        "if": "needs.changes.outputs.any == 'true'",
+        "run": "bazel test //... --config=ci",
+    },
+    {
+        "name": "Source-invariant stress tests in release (euhedral-core)",
+        "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_core == 'true'",
+        "run": "bazel test //euhedral-core:unit_test --config=ci --config=release "
+        "--test_arg=flow_control::vertex --test_arg=generics:: --test_arg=ingest:: "
+        "--test_arg=flow_control::hot_source --test_arg=utils::stop_watch --test_arg=flow_control::edge "
+        "--test_arg=control_plane::cache --test_arg=flow_control::views\n",
+    },
+    {
+        "name": "Source-invariant stress tests in release (euhedral-graph)",
+        "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_graph == 'true'",
+        "run": "bazel test //euhedral-graph:unit_test --config=ci --config=release --test_arg=sequencer",
+    },
+    {
+        "name": "Replay as recorded, release (euhedral-gpu)",
+        "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'",
+        "run": "bazel test //euhedral-gpu:unit_test --config=ci --config=release "
+        "--test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded",
+    },
+    {
+        "name": "Every gpu target is also external (C7)",
+        "if": "needs.changes.outputs.any == 'true'",
+        "run": C7_RUN,
+    },
     # Whatever failed: the caches are collected only in an idle server, and a running one holds the lease.
     {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
 ]
@@ -1573,13 +1649,17 @@ class Bazel(unittest.TestCase):
             lines = [line.split() for line in f if line.strip() and not line.startswith("#")]
         cpu = [flag for line in lines if line[0] in ("build:ci", "test:ci", "common:ci") for flag in line[1:]
                if flag.startswith("--local_resources=cpu=")]
-        threads = re.fullmatch(r"--threads (\d+) --mem \d+G", GITEA["jobs"]["bazel"]["env"]["ARBITER_ARGS"]).group(1)
-        self.assertEqual(cpu, [f"--local_resources=cpu={threads}"])
+        for job in ("bazel", "device-bazel"):
+            threads = re.fullmatch(
+                r"--threads (\d+) --mem \d+G(?: --gpu shared:\d+)?",
+                GITEA["jobs"][job]["env"]["ARBITER_ARGS"],
+            ).group(1)
+            self.assertEqual(cpu, [f"--local_resources=cpu={threads}"], job)
 
-    def test_the_github_bazel_job_runs_whenever_a_crate_is_affected(self):
+    def test_the_github_bazel_job_runs_whenever_a_crate_is_affected_or_lint_only(self):
         job = GITHUB["jobs"]["bazel"]
         self.assertEqual(job["runs-on"], "ubuntu-latest")
-        self.assertEqual(job["if"], "needs.changes.outputs.any == 'true'")
+        self.assertEqual(job["if"], ANY_OR_LINT)
 
     def test_the_repo_check_is_forges_main_and_fails_when_it_cannot_be_fetched(self):
         job = GITEA["jobs"]["check-repo"]

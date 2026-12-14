@@ -56,4 +56,9 @@ build:release-x86-64-v3 --@rules_rust//rust/settings:extra_rustc_flag=-Ctarget-c
 build:release-native --config=release
 build:release-native --@rules_rust//rust/settings:extra_rustc_flag=-Ctarget-cpu=native
 
+# Clippy aspect matching Cargo's -D warnings (pair with --@rules_rust//rust/settings:clippy.toml=<file>).
+build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy --output_groups=clippy_checks
+build:clippy --@rules_rust//rust/settings:clippy_flags=-D,warnings
+
 try-import %workspace%/user.bazelrc

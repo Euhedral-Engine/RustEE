@@ -82,10 +82,11 @@ path of 260 characters, and the budget is in the [Bazel design](docs/bazel/archi
 ## Pull requests
 
 A pull request's workflow (`.gitea/workflows/ci.yml`, the twin of `.github/workflows/ci.yml`; a test pins the two
-together) runs the checks, Miri for the affected crates and the Linux tests, and has GitHub Actions run the Windows job
-and report the result. It ends in the one check to require, `ci / ci-ok (pull_request)`, which must succeed before the
-merge, and the history is semi-linear: the branch must contain the target. Bring a branch up to date with a merge, never
-a rebase or a force-push:
+together) runs Bazel Clippy, tests, release stress tests, and GPU device tests across Linux and Windows, plus Cargo
+checks that Bazel does not cover (rustfmt, rustdoc, Android target check, loom models, and Miri shards). It ends in
+the one check to require, `ci / ci-ok (pull_request)`, which must succeed before the merge, and the history is
+semi-linear: the branch must contain the target. Bring a branch up to date with a merge, never a rebase or a
+force-push:
 
 ```sh
 git fetch gitea && git merge gitea/main && git push gitea <branch>

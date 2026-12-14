@@ -8,9 +8,8 @@
 use euhedral_memory::cuda::{Device, DeviceMemory, Driver, PinnedHost, StreamPool, Vmm};
 use euhedral_memory::{Backend, LocationId};
 
-/// How a device test says it did not run: CI reads the test output for this line (`scripts/ci/device_check.py`) and
-/// fails the device job, because a test that skipped for want of a driver or a card proved nothing.
-/// With `EUHEDRAL_DEVICE_REQUIRED` set (`bazel test --config=gpu` sets it) a skip panics, so the test fails instead.
+/// How a device test says it did not run: with `EUHEDRAL_DEVICE_REQUIRED` set (`bazel test --config=gpu` sets it),
+/// a skip for want of a driver or a card panics so the test fails instead of passing without exercising the device.
 fn skip(reason: &str) {
     eprintln!("DEVICE-TEST-SKIPPED: {reason}");
     assert!(

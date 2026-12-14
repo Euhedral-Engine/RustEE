@@ -1,6 +1,7 @@
-//! How a device test says it did not run. CI reads the test output for these lines (`scripts/ci/device_check.py`):
-//! a skip for want of a driver, a card or a kernel compiler fails the device job, because the test proved nothing;
-//! a skip for a feature this card lacks is a hardware skip, which the job lists and accepts.
+//! How a device test says it did not run. CI runs device tests with `bazel test --config=ci --config=gpu`, which sets
+//! `EUHEDRAL_DEVICE_REQUIRED=1`: a skip for want of a driver, a card, or a kernel compiler panics and fails the test
+//! because the test proved nothing; a skip for a feature this card lacks is a hardware skip, which is printed and
+//! accepted.
 
 #![allow(dead_code, reason = "each test binary uses part of the fixtures")]
 

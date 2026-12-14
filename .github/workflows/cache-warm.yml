@@ -1,12 +1,12 @@
 # Warms the caches the pull-request workflow (ci.yml) restores. A pull request can restore only caches made on the
 # default branch, and ci.yml does not run again for a push to main (the pull request ran it already), so this workflow
-# runs there instead: it fetches and builds the dependencies for every toolchain and profile the jobs of ci.yml use,
-# and tests nothing. The cache keys are shared with ci.yml (`shared-key`): keep the two in step.
+# runs there instead: it fetches and builds the dependencies for every toolchain and profile the Cargo jobs of ci.yml
+# use, and tests nothing. The cache keys are shared with ci.yml (`shared-key`): keep the two in step.
 #
-#   workspace-<os>  Clippy (`check` builds), the test build, the release build and, on Linux, the loom build
-#                   (`--cfg loom`) and the CUDA-feature builds, with the toolchain pinned in mise.toml;
-#   miri            Miri's sysroot and the dependencies of every Miri test selection, with the dated nightly in
-#                   scripts/ci/miri-toolchain.
+#   cargo-checks-linux  the loom build (`--cfg loom`), the Android target check (`aarch64-linux-android`), and rustdoc
+#                       dependencies (including the CUDA feature builds), with the toolchain pinned in mise.toml;
+#   miri                Miri's sysroot and the dependencies of every Miri test selection, with the dated nightly in
+#                       scripts/ci/miri-toolchain.
 #
 # The cache key changes only with the toolchain, Cargo.lock and the manifests, and a cache that is found under its exact
 # key is not saved again; so when it is found, the builds are skipped (a merge that changes no dependency does no work).
@@ -35,12 +35,8 @@ env:
   CARGO_TERM_COLOR: never
 
 jobs:
-  workspace:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-2025]
-    runs-on: ${{ matrix.os }}
+  cargo-checks:
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
       run:
@@ -53,7 +49,7 @@ jobs:
       - name: Install the toolchain pinned in mise.toml
         run: |
           version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
-          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy
+          rustup toolchain install "$version" --profile minimal --component rustfmt --target aarch64-linux-android
           rustup default "$version"
           rustup toolchain uninstall stable || true
 
@@ -61,33 +57,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         id: cache
         with:
-          shared-key: workspace-${{ matrix.os }}
+          shared-key: cargo-checks-linux
           cache-on-failure: true
 
-      # Lints are the pull request's business: here a warning must not stop the dependencies from being cached.
-      - name: Dependencies for Clippy (check builds)
+      - name: Dependencies for the Android target check
         if: steps.cache.outputs.cache-hit != 'true'
-        run: cargo clippy --workspace --all-targets
+        run: cargo check --target aarch64-linux-android -p euhedral-net --no-default-features --features http2
 
-      - name: Dependencies for the tests
+      - name: Dependencies for rustdoc
         if: steps.cache.outputs.cache-hit != 'true'
-        run: cargo test --workspace --no-run
-
-      - name: Dependencies for the release tests
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: cargo test --release -p euhedral-core -p euhedral-graph --no-run
+        run: |
+          cargo doc --no-deps --workspace
+          cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda
 
       - name: Dependencies for the loom models
-        if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
+        if: steps.cache.outputs.cache-hit != 'true'
         env:
           RUSTFLAGS: --cfg loom
         run: cargo test --release -p euhedral-data-structures -p euhedral-graph -p euhedral-gpu --lib --no-run
-
-      - name: Dependencies for the CUDA backend
-        if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
-        run: |
-          cargo clippy -p euhedral-memory -p euhedral-gpu --all-targets --features cuda
-          cargo test -p euhedral-gpu --features cuda --no-run
 
   miri:
     runs-on: ubuntu-latest
