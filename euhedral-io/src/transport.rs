@@ -243,6 +243,8 @@ impl CancelTable {
                 .wrapping_mul(4);
         }
         let slot = self.slot_or_init(idx);
+        // Pair with `cancel_all_active`'s fence so chunk init orders ahead of `refs = 1`.
+        fence(Ordering::SeqCst);
         slot.completed_step.store(0, Ordering::Relaxed);
         if let Some(mut guard) = slot.bound.try_claim() {
             *guard = None;
@@ -318,6 +320,8 @@ impl CancelTable {
     /// Cancels every currently live operation in this table (used by `kill_all_and_complete`).
     pub(crate) fn cancel_all_active<T: Transport>(&self, transport: &T) {
         let count = self.next_new.load(Ordering::SeqCst).min(self.max_slots);
+        // Pair with `alloc`'s fence so a published chunk is visible to `try_pin`.
+        fence(Ordering::SeqCst);
         for idx in 0..count {
             let Some(pin) = self.try_pin(idx as u32) else {
                 continue;
@@ -1053,3 +1057,7 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// transports leave in-flight kernel buffers pinned until reaped or ring teardown.
     fn abandon_all(&self) {}
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/transport.rs"]
+mod tests;

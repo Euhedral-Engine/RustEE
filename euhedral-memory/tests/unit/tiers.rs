@@ -1,12 +1,25 @@
 use super::*;
 use crate::planner::{LocationKind, LocationSpec, OwnerSpec, Scope};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
-impl Mover {
+#[derive(Default)]
+pub(super) struct Hooks {
+    pub(super) index_steps: AtomicU64,
+    pub(super) after_dirty_swap: OnceLock<Arc<dyn Fn(u32) + Send + Sync>>,
+}
+
+impl Hooks {
     pub(super) fn record_index_step(&self) {
         self.index_steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn after_dirty_swap(&self, index: u32) {
+        if let Some(hook) = self.after_dirty_swap.get() {
+            hook(index);
+        }
     }
 }
 
@@ -491,24 +504,24 @@ fn idle_pump_evict_bring_back_and_give_back_do_not_scan_all_residents() {
     };
 
     // 1. Idle pumps with R residents must touch zero resident cells.
-    r.mover.index_steps.store(0, Ordering::Relaxed);
+    r.mover.hooks.index_steps.store(0, Ordering::Relaxed);
     for _ in 0..16 {
         r.mover.pump();
     }
     assert_eq!(
-        r.mover.index_steps.load(Ordering::Relaxed),
+        r.mover.hooks.index_steps.load(Ordering::Relaxed),
         0,
         "idle pumps must not scan all {R} residents"
     );
 
     // 2. Evicting K residents via give-back must scale with O(K), not O(K * R).
-    r.mover.index_steps.store(0, Ordering::Relaxed);
+    r.mover.hooks.index_steps.store(0, Ordering::Relaxed);
     r.mover.give_back(GiveBack {
         owner: owners[0],
         location: a,
         bytes: u64::from(K) * SLOT,
     });
-    let evict_steps = r.mover.index_steps.load(Ordering::Relaxed);
+    let evict_steps = r.mover.hooks.index_steps.load(Ordering::Relaxed);
     assert_eq!(r.mover.in_flight(), K);
     assert!(
         evict_steps <= u64::from(K) * 4,
@@ -524,9 +537,9 @@ fn idle_pump_evict_bring_back_and_give_back_do_not_scan_all_residents() {
 
     // 3. Restoring K slots and bringing back K spilled residents must scale with O(K), not O(K * R).
     assert_eq!(r.mover.restore(), K);
-    r.mover.index_steps.store(0, Ordering::Relaxed);
+    r.mover.hooks.index_steps.store(0, Ordering::Relaxed);
     r.mover.pump();
-    let bring_back_steps = r.mover.index_steps.load(Ordering::Relaxed);
+    let bring_back_steps = r.mover.hooks.index_steps.load(Ordering::Relaxed);
     assert_eq!(r.mover.in_flight(), K);
     assert!(
         bring_back_steps <= u64::from(K) * 4,
@@ -871,6 +884,7 @@ fn concurrent_mark_dirty_evict_bring_back_and_give_back_preserve_invariants() {
 fn install_dirty_gate(mover: &Mover, cell: u32, gate: &Arc<CopyGate>) {
     let gate_hook = gate.clone();
     mover
+        .hooks
         .after_dirty_swap
         .set(Arc::new(move |idx| {
             if idx == cell && gate_hook.armed.swap(false, Ordering::AcqRel) {
