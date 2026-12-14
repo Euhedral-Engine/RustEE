@@ -965,6 +965,32 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
     }
 
+    fn end_h3_stream(
+        &self,
+        state: &mut QuicState<H>,
+        mut stream: H3ActiveStream,
+        reason: StreamAbortReason,
+    ) {
+        stream.close_tx_budget();
+        stream.cancel_handle.cancel();
+        if stream.method.is_client_streaming() && !stream.request_ended {
+            // The stream's own kill switch is set above, and a frame carrying it would be
+            // dropped unrun: the notice rides a live switch of its own.
+            let mut dispatch = clone_h3_dispatch(&stream);
+            dispatch.kill_switch = Arc::new(AtomicBool::new(false));
+            self.emit_h3_frame(
+                state,
+                &dispatch,
+                ServerInbound::StreamAborted { reason },
+                true,
+                0,
+            );
+        }
+        if let Some(src) = &stream.subgraph_source {
+            src.complete();
+        }
+    }
+
     fn abort_connection_streams(
         &self,
         state: &mut QuicState<H>,
@@ -978,20 +1004,12 @@ impl<H: HttpService> QuicEndpointSource<H> {
             .filter(|(h, _)| *h == handle.0)
             .collect();
         for key in keys {
-            if let Some(mut stream) = state.streams.remove(&key) {
+            if let Some(stream) = state.streams.remove(&key) {
                 state.token_to_stream.remove(&stream.token);
                 if matches!(reason, StreamAbortReason::PeerClosed) {
                     stream.peer_eof_handle.mark_peer_eof();
                 }
-                stream.close_tx_budget();
-                stream.cancel_handle.cancel();
-                if stream.method.is_client_streaming() && !stream.request_ended {
-                    let d = clone_h3_dispatch(&stream);
-                    self.emit_h3_frame(state, &d, ServerInbound::StreamAborted { reason }, true, 0);
-                }
-                if let Some(src) = &stream.subgraph_source {
-                    src.complete();
-                }
+                self.end_h3_stream(state, stream, reason);
             }
         }
     }
@@ -1292,25 +1310,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 stream_id, error, ..
             } => {
                 let key = (handle.0, stream_id);
-                if let Some(mut stream) = state.streams.remove(&key) {
+                if let Some(stream) = state.streams.remove(&key) {
                     state.token_to_stream.remove(&stream.token);
-                    stream.close_tx_budget();
-                    stream.cancel_handle.cancel();
-                    if stream.method.is_client_streaming() && !stream.request_ended {
-                        let d = clone_h3_dispatch(&stream);
-                        self.emit_h3_frame(
-                            state,
-                            &d,
-                            ServerInbound::StreamAborted {
-                                reason: StreamAbortReason::PeerReset(error),
-                            },
-                            true,
-                            0,
-                        );
-                    }
-                    if let Some(src) = &stream.subgraph_source {
-                        src.complete();
-                    }
+                    self.end_h3_stream(state, stream, StreamAbortReason::PeerReset(error));
                 }
             }
             H3Event::SendStopped { stream_id, .. } => {
