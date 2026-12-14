@@ -164,6 +164,7 @@ fn async_io_unreaped_count_and_op_id_accessors_are_public() {
     io.complete_gracefully();
 
     // Verify read-only OpId accessors compile and match their public signatures.
-    let _accessors: (fn(OpId) -> u64, fn(OpId) -> u32, fn(OpId) -> u64) =
-        (OpId::engine, OpId::lane, OpId::token);
+    let _engine: fn(OpId) -> u64 = OpId::engine;
+    let _lane: fn(OpId) -> u32 = OpId::lane;
+    let _token: fn(OpId) -> u64 = OpId::token;
 }
