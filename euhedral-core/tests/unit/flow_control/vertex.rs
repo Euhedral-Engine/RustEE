@@ -1,5 +1,5 @@
 use super::*;
-use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
+use crate::flow_control::testing::{DelegatingWrapper, Fate, Fates, TestReceiver, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
 use crate::frames::BenchmarkFrame;
 use crate::generics::{DownstreamSlot, LatticeTerminal, SourceCell};
@@ -403,7 +403,18 @@ fn a_closed_vertex_completes_what_it_is_given() {
     vertex.close();
     let source = Arc::new(DeferredSource::default());
 
-    assert_eq!(vertex.ingest(source.clone()).err(), Some(LatticeClosed));
+    assert_eq!(
+        vertex.ingest(source.clone()).err(),
+        Some(IngestError::Closed)
+    );
+    assert_eq!(IngestError::from(LatticeClosed), IngestError::Closed);
+    assert_eq!(IngestError::Closed.to_string(), "the vertex is closed");
+    assert_eq!(
+        IngestError::SourceRefused.to_string(),
+        "the source attached a different upstream during registration"
+    );
+    assert!(IngestError::Closed.source().is_none());
+    assert!(IngestError::SourceRefused.source().is_none());
 
     assert!(source.is_complete());
     assert_eq!(registry.upstream_handle_count(), 0);
@@ -2830,4 +2841,111 @@ fn active_fast_routes_sparse_downstream_ids_for_builtin_and_custom_routers() {
     assert_eq!(cr3.received(), [77]);
 
     registry.remove_reader();
+}
+
+#[test]
+fn ingest_refuses_wrapper_that_attaches_inner_source() {
+    for propagate_complete in [true, false] {
+        let registry = registry();
+        let vertex = LatticeVertex::new(&registry, "wrapper", 1);
+        let inner = Arc::new(LatticeHotSource::new());
+        let wrapper = DelegatingWrapper::new(inner.clone(), propagate_complete);
+
+        assert_eq!(
+            vertex.ingest(wrapper.clone()).err(),
+            Some(IngestError::SourceRefused),
+            "propagate_complete={propagate_complete}"
+        );
+        assert!(wrapper.is_complete());
+        assert!(inner.is_complete());
+        assert_eq!(
+            registry.upstream_handle_count(),
+            0,
+            "no handle may leak when ingest refuses a mismatched source"
+        );
+    }
+
+    // A standard self-attaching source still succeeds.
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "self-attach", 1);
+    let source = Arc::new(LatticeHotSource::new());
+    let interceptor = vertex.ingest(source.clone()).unwrap();
+    let upstream: Arc<dyn LatticeSource> = source;
+    assert!(interceptor.has_upstream(&upstream));
+    assert_eq!(registry.upstream_handle_count(), 1);
+}
+
+#[test]
+fn hand_off_spawn_failure_panics_without_running_retirements_inline() {
+    let ran = Arc::new(AtomicBool::new(false));
+    let seen_name = Arc::new(Mutex::new(None));
+    let ran_flag = ran.clone();
+    let name_slot = seen_name.clone();
+
+    let outcome = panic::catch_unwind(AssertUnwindSafe(move || {
+        hand_off_with(
+            "fail",
+            vec![Box::new(move || {
+                ran_flag.store(true, Ordering::SeqCst);
+            })],
+            move |thread_name, _task| {
+                *name_slot.lock().unwrap() = Some(thread_name);
+                Err(io::Error::other("simulated spawn failure"))
+            },
+        );
+    }));
+
+    assert!(
+        outcome.is_err(),
+        "spawn failure must panic when not unwinding"
+    );
+    assert_eq!(seen_name.lock().unwrap().as_deref(), Some("fail-retire"));
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "retirements must never run inline when spawn fails"
+    );
+}
+
+#[test]
+fn hand_off_spawn_failure_while_unwinding_does_not_abort_or_run_inline() {
+    struct Guard {
+        ran: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let ran = self.ran.clone();
+            hand_off_with(
+                "unwind",
+                vec![Box::new(move || {
+                    ran.store(true, Ordering::SeqCst);
+                })],
+                |_thread_name, _task| Err(io::Error::other("simulated spawn failure")),
+            );
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = Guard {
+        ran: ran.clone(),
+        dropped: dropped.clone(),
+    };
+
+    let outcome = panic::catch_unwind(AssertUnwindSafe(move || {
+        let _guard = guard;
+        panic!("outer panic");
+    }));
+
+    assert!(
+        outcome.is_err(),
+        "outer panic unwinds cleanly without aborting"
+    );
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "retirements must never run inline while unwinding"
+    );
 }

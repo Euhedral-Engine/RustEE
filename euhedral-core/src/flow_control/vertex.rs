@@ -31,6 +31,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
@@ -96,6 +97,34 @@ impl fmt::Display for LatticeClosed {
 }
 
 impl Error for LatticeClosed {}
+
+/// Why a vertex could not ingest an upstream source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngestError {
+    /// The vertex is closed.
+    Closed,
+    /// The source attached a different source to the interceptor during registration.
+    SourceRefused,
+}
+
+impl From<LatticeClosed> for IngestError {
+    fn from(_: LatticeClosed) -> Self {
+        Self::Closed
+    }
+}
+
+impl fmt::Display for IngestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => f.write_str("the vertex is closed"),
+            Self::SourceRefused => {
+                f.write_str("the source attached a different upstream during registration")
+            }
+        }
+    }
+}
+
+impl Error for IngestError {}
 
 /// Identifies a downstream node by the address of its edge.
 fn key(edge: &LatticeEdge) -> usize {
@@ -782,20 +811,26 @@ impl LatticeVertex {
     }
 
     /// Wraps `source` in an [`UpstreamInterceptor`] that feeds this vertex, and adds it to the
-    /// registry. A closed vertex completes `source` instead.
+    /// registry. A closed vertex completes `source` and returns [`IngestError::Closed`]. If
+    /// `source`'s [`add_downstream`](LatticeSource::add_downstream) attaches a different source to
+    /// the interceptor, both the mismatched source and the interceptor are completed and
+    /// [`IngestError::SourceRefused`] is returned.
     pub fn ingest(
         &self,
         source: Arc<dyn LatticeSource>,
-    ) -> Result<Arc<UpstreamInterceptor>, LatticeClosed> {
+    ) -> Result<Arc<UpstreamInterceptor>, IngestError> {
         if self.is_closed() {
             source.complete();
-            return Err(LatticeClosed);
+            return Err(IngestError::Closed);
         }
         let interceptor = UpstreamInterceptor::new(self);
         source.clone().add_downstream(interceptor.clone());
-        interceptor.attach(source);
+        if !interceptor.attach(source) {
+            interceptor.complete();
+            return Err(IngestError::SourceRefused);
+        }
         if interceptor.is_complete() && self.is_closed() {
-            return Err(LatticeClosed);
+            return Err(IngestError::Closed);
         }
         Ok(interceptor)
     }
@@ -903,26 +938,38 @@ fn run_retirement(name: &str, action: Retirement) {
     }
 }
 
-/// Runs `deferred` on a thread of its own (inline if the thread cannot be spawned, as the lattice's close does).
+/// Runs `deferred` on a thread of its own; never falls back to running inline on the calling
+/// thread.
 fn hand_off(name: &str, deferred: Vec<Retirement>) {
-    let name = name.to_owned();
-    let task = Arc::new(LifecycleMutex::new(Some(deferred)));
-    let spawned = {
-        let (task, name) = (task.clone(), name.clone());
+    hand_off_with(name, deferred, |thread_name, task| {
         thread::Builder::new()
-            .name(format!("{name}-retire"))
-            .spawn(move || run_retirements(&name, &task))
-    };
-    if spawned.is_err() {
-        run_retirements(&name, &task);
-    }
+            .name(thread_name)
+            .spawn(task)
+            .map(|_| ())
+    });
 }
 
-/// Runs the retirements `task` holds, once.
-fn run_retirements(name: &str, task: &LifecycleMutex<Option<Vec<Retirement>>>) {
-    let actions = task.lock().take();
-    for action in actions.into_iter().flatten() {
-        run_retirement(name, action);
+fn hand_off_with(
+    name: &str,
+    deferred: Vec<Retirement>,
+    spawn: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    let thread_name = format!("{name}-retire");
+    let log_name = name.to_owned();
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+        for action in deferred {
+            run_retirement(&log_name, action);
+        }
+    });
+    if let Err(error) = spawn(thread_name.clone(), task) {
+        if thread::panicking() {
+            log::error!(
+                target: name,
+                "failed to spawn retirement thread {thread_name} while unwinding: {error}"
+            );
+        } else {
+            panic!("failed to spawn retirement thread {thread_name}: {error}");
+        }
     }
 }
 
@@ -1219,17 +1266,19 @@ impl UpstreamInterceptor {
         })
     }
 
-    /// Takes `source` as the upstream and adds the interceptor to the registry. Attaching the same
-    /// source again does nothing; a different source is completed and left out.
-    fn attach(&self, source: Arc<dyn LatticeSource>) {
+    /// Takes `source` as the upstream and adds the interceptor to the registry. Returns `true` if
+    /// `source` is the attached upstream (either freshly installed or already attached), and
+    /// `false` if a different source was already attached (completing `source` and leaving it out).
+    fn attach(&self, source: Arc<dyn LatticeSource>) -> bool {
         let weak = Arc::downgrade(&source);
         if let Err(other) = self.install_identity(weak) {
             let attached = self.identity().expect("set above");
             if !Weak::ptr_eq(attached, &other) {
                 log::error!(target: &self.log_target, "an interceptor takes one source");
                 source.complete();
+                return false;
             }
-            return;
+            return true;
         }
         let this = self.this.upgrade().expect("a live interceptor");
         let handle: Arc<dyn UpstreamHandle> = this;
@@ -1250,6 +1299,7 @@ impl UpstreamInterceptor {
         if vertex.is_none_or(|vertex| vertex.is_closed()) {
             self.complete();
         }
+        true
     }
 
     /// Completes the interceptor and its source, and stops counting it as a live handle.

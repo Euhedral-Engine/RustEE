@@ -3,7 +3,7 @@ use super::countdown::Countdown;
 use super::shard::{ControlPlaneShard, RebalanceTimedOut, nodes};
 use crate::config::LatticeConfig;
 use crate::flow_control::{
-    LatticeEdge, LatticeNode, LatticeVertex, Placement, Router, UpstreamInterceptor,
+    IngestError, LatticeEdge, LatticeNode, LatticeVertex, Placement, Router, UpstreamInterceptor,
     UpstreamRegistry,
 };
 use crate::frames::FrameBox;
@@ -93,6 +93,8 @@ pub enum LatticeError {
     RebalanceTimedOut(RebalanceTimedOut),
     /// The lattice is running, and the operation needs it shut down.
     Running,
+    /// The upstream source was refused because it attached a different source during registration.
+    SourceRefused,
 }
 
 impl fmt::Display for LatticeError {
@@ -106,6 +108,9 @@ impl fmt::Display for LatticeError {
             Self::ZeroTimeout => f.write_str("a reset needs a positive timeout"),
             Self::RebalanceTimedOut(error) => error.fmt(f),
             Self::Running => f.write_str("the lattice is running; it must be shut down first"),
+            Self::SourceRefused => {
+                f.write_str("the upstream source attached a different upstream during registration")
+            }
         }
     }
 }
@@ -540,9 +545,10 @@ impl ControlPlaneLattice {
         let _cold = HotScope::leave();
         log::trace!(target: &self.name, "adding an upstream");
         self.start()?;
-        self.controller
-            .ingest(source)
-            .map_err(|_| LatticeError::Closed)
+        self.controller.ingest(source).map_err(|error| match error {
+            IngestError::Closed => LatticeError::Closed,
+            IngestError::SourceRefused => LatticeError::SourceRefused,
+        })
     }
 
     /// Follows one utilization: rebalances if the effective topology changed, otherwise passes each

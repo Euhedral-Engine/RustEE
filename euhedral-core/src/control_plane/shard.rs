@@ -429,7 +429,7 @@ impl ControlPlaneShard {
             }
             log::info!(target: &self.name, "priming complete");
         } else {
-            self.drain_and_prune(old_clones, snapshot, topology, generation);
+            self.drain_and_prune(old_clones, handles, snapshot, topology, generation);
         }
     }
 
@@ -471,6 +471,7 @@ impl ControlPlaneShard {
     fn drain_and_prune(
         &self,
         old_clones: Vec<Option<ObjectClone>>,
+        mut old_handles: Vec<Option<Arc<LatticeEdge>>>,
         snapshot: Option<&SocketSnapshot>,
         topology: &EffectiveSocketTopology,
         generation: u64,
@@ -480,9 +481,17 @@ impl ControlPlaneShard {
         let pool = {
             let mut state = self.state.lock();
             if !state.started || state.generation != generation {
+                drop(state);
+                for (core, clone) in old_clones.into_iter().enumerate() {
+                    if let Some(clone) = clone
+                        && !topology.effective_cores.contains(core)
+                    {
+                        let retiring = old_handles.get_mut(core).and_then(Option::take);
+                        self.retire_clone(clone, retiring);
+                    }
+                }
                 return;
             }
-            let retiring = state.core_handles.clone();
             for (core, clone) in old_clones.into_iter().enumerate() {
                 let Some(clone) = clone else {
                     continue;
@@ -497,7 +506,7 @@ impl ControlPlaneShard {
                     core,
                     clone,
                     dead,
-                    retiring: retiring[core].clone(),
+                    retiring: old_handles.get_mut(core).and_then(Option::take),
                     cpus: core_cpus(topology, core),
                     snapshot: core_snapshot(snapshot, core).cloned(),
                     generation,

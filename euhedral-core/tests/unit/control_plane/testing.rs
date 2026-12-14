@@ -118,6 +118,7 @@ pub(crate) struct TestClone {
     pub(crate) starts: AtomicUsize,
     pub(crate) started: AtomicBool,
     pub(crate) closed: AtomicBool,
+    pub(crate) closes: AtomicUsize,
     pub(crate) drain_modes: Mutex<Vec<bool>>,
     pub(crate) updates: Mutex<Vec<usize>>,
     pub(crate) quotas: Mutex<Vec<f64>>,
@@ -147,6 +148,7 @@ impl TestClone {
             starts: AtomicUsize::new(0),
             started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            closes: AtomicUsize::new(0),
             drain_modes: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
             quotas: Mutex::new(Vec::new()),
@@ -257,6 +259,7 @@ impl CloneableObject for TestClone {
     }
 
     fn close(&self) {
+        self.closes.fetch_add(1, Ordering::SeqCst);
         self.closed.store(true, Ordering::SeqCst);
     }
 }

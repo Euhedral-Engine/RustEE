@@ -1073,3 +1073,127 @@ fn stop_clears_tick_view_and_pending_clones_and_restart_delivers_ticks() {
     assert_eq!(run3_core0.updates().len(), 2);
     assert_eq!(run3_core2.updates().len(), 2);
 }
+
+/// Previous shard state captured just before `drain_and_prune` acquires `self.state`.
+struct PreparedRebalance {
+    old_clones: Vec<Option<ObjectClone>>,
+    old_handles: Vec<Option<Arc<LatticeEdge>>>,
+    generation: u64,
+}
+
+/// Installs a rebalance's new clone table and routing mapping on `shard` (the state right after
+/// `handle_topology_change` releases its lock and before `drain_and_prune` takes it), returning
+/// the previous clones, previous handles, and generation for `drain_and_prune`.
+fn install_pre_drain_rebalance(
+    shard: &ControlPlaneShard,
+    kept_cores: &[usize],
+) -> PreparedRebalance {
+    let mut state = shard.state.lock();
+    let distributor = state
+        .distributor
+        .clone()
+        .expect("a started shard has a distributor");
+    let old_clones = state.clones.clone();
+    let old_handles = state.core_handles.clone();
+    let generation = state.generation;
+    state.rebalancing = true;
+    shard.rebalancing.store(true, Ordering::Release);
+    distributor.set_drain(true);
+    let mut next = vec![None; shard.core_span];
+    for &core in kept_cores {
+        next[core] = old_clones[core].clone();
+    }
+    state.clones = next;
+    state.active_cores = kept_cores.to_vec();
+    shard.publish_clones(&state);
+    assert!(distributor.set_downstream_mapping(&state.active_cores, &nodes(&state.core_handles)));
+    PreparedRebalance {
+        old_clones,
+        old_handles,
+        generation,
+    }
+}
+
+#[test]
+fn rebalance_superseded_by_close_before_drain_retires_removed_clones() {
+    let fixture = Fixture::started(&[0, 2]);
+    let kept = fixture.clone_on(0);
+    let removed = fixture.clone_on(2);
+
+    let prepared = install_pre_drain_rebalance(&fixture.shard, &[0]);
+
+    // `close()` runs before `drain_and_prune` acquires `state`: it only sees `kept`.
+    fixture.shard.close();
+    assert_eq!(kept.closes.load(Ordering::SeqCst), 1);
+    assert!(!removed.is_closed());
+
+    // `drain_and_prune` sees the shard has moved on and retires only the removed clone.
+    fixture.shard.drain_and_prune(
+        prepared.old_clones,
+        prepared.old_handles,
+        Some(&snapshot()),
+        &topology(2, &[0]),
+        prepared.generation,
+    );
+    assert_eq!(removed.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(kept.closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rebalance_superseded_by_close_with_held_routing_defers_removed_clone_retirement() {
+    let fixture = Fixture::started(&[0, 2]);
+    let kept = fixture.clone_on(0);
+    let removed = fixture.clone_on(2);
+    let distributor = fixture.shard.state.lock().distributor.clone().unwrap();
+    let held = distributor.hold_routing();
+
+    let prepared = install_pre_drain_rebalance(&fixture.shard, &[0]);
+    fixture.shard.close();
+    assert_eq!(kept.closes.load(Ordering::SeqCst), 1);
+    assert!(!removed.is_closed());
+
+    fixture.shard.drain_and_prune(
+        prepared.old_clones,
+        prepared.old_handles,
+        Some(&snapshot()),
+        &topology(2, &[0]),
+        prepared.generation,
+    );
+    // The held routing generation still references core 2's old handle.
+    assert!(!removed.is_closed());
+
+    drop(held);
+    assert_eq!(removed.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(kept.closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rebalance_superseded_by_restart_before_drain_retires_only_removed_clones() {
+    let fixture = Fixture::started(&[0, 2]);
+    let kept = fixture.clone_on(0);
+    let removed = fixture.clone_on(2);
+
+    let prepared = install_pre_drain_rebalance(&fixture.shard, &[0]);
+
+    // Stop and restart before `drain_and_prune` takes the lock: `started` is true again, but
+    // `generation` has advanced.
+    fixture.shard.close();
+    let restarted_upstream = LatticeEdge::new(&fixture.registry, Default::default());
+    fixture
+        .shard
+        .start(Some(&snapshot()), &topology(1, &[0, 2]), restarted_upstream);
+    let restarted_0 = fixture.clone_on(0);
+    let restarted_2 = fixture.clone_on(2);
+
+    fixture.shard.drain_and_prune(
+        prepared.old_clones,
+        prepared.old_handles,
+        Some(&snapshot()),
+        &topology(2, &[0]),
+        prepared.generation,
+    );
+    assert_eq!(removed.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(kept.closes.load(Ordering::SeqCst), 1);
+    assert!(!restarted_0.is_closed());
+    assert!(!restarted_2.is_closed());
+}
