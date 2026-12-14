@@ -1776,6 +1776,28 @@ impl<S: Read + Write> H2LoopbackClient<S> {
         }
     }
 
+    fn drive_while_progressing(
+        &mut self,
+        what: &str,
+        pred: impl Fn(&Self) -> bool,
+        progress: impl Fn(&Self) -> usize,
+    ) {
+        let mut deadline = Instant::now() + PATIENCE;
+        let mut last = progress(self);
+        while !pred(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out with no progress waiting for H2: {what} (stuck at {last} bytes)"
+            );
+            self.pump_once();
+            let now = progress(self);
+            if now != last {
+                last = now;
+                deadline = Instant::now() + PATIENCE;
+            }
+        }
+    }
+
     fn queue_request(&mut self, method: Method, path: &str, end_stream: bool) -> u32 {
         let mut head = RequestHead::new(
             method,
@@ -4929,6 +4951,7 @@ struct UploadCount {
 #[derive(Clone)]
 struct LongBidiService {
     target: usize,
+    uploaded: Arc<AtomicUsize>,
     senders: Arc<Mutex<mpsc::Sender<ServerStreamSender>>>,
 }
 
@@ -4973,12 +4996,16 @@ impl HttpService for LongBidiService {
             _ => 0,
         };
         let target = self.target;
+        let uploaded = &self.uploaded;
         let reached = responder
             .with_state::<UploadCount, _>(|count| {
                 if opened.is_some() {
                     count.sender = opened;
                 }
                 count.bytes += added;
+                if added > 0 {
+                    uploaded.store(count.bytes, Ordering::Relaxed);
+                }
                 if count.bytes >= target {
                     count.sender.take()
                 } else {
@@ -5000,8 +5027,10 @@ fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped(
     const TARGET: usize = 17 * 1024 * 1024;
     const PIECE: usize = 64 * 1024;
     let (sender_tx, sender_rx) = mpsc::channel();
+    let uploaded = Arc::new(AtomicUsize::new(0));
     let service = LongBidiService {
         target: TARGET,
+        uploaded: Arc::clone(&uploaded),
         senders: Arc::new(Mutex::new(sender_tx)),
     };
     let lattice = start_lattice();
@@ -5048,9 +5077,11 @@ fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped(
             )
             .expect("queue upload");
     }
-    client.drive_until("server counted the whole upload", |c| {
-        c.streams.get(&sid).is_some_and(|s| !s.body.is_empty())
-    });
+    client.drive_while_progressing(
+        "server counted the whole upload",
+        |c| c.streams.get(&sid).is_some_and(|s| !s.body.is_empty()),
+        |_| uploaded.load(Ordering::Relaxed),
+    );
     assert_eq!(client.streams[&sid].body, b"!");
 
     // Download past the default cap on the same stream.
@@ -5071,9 +5102,11 @@ fn h2_bidi_stream_carries_more_than_the_default_body_cap_each_way_when_uncapped(
         }
     }
     sender.complete().expect("complete response");
-    client.drive_until("whole download arrives", |c| {
-        c.streams.get(&sid).is_some_and(|s| s.ended)
-    });
+    client.drive_while_progressing(
+        "whole download arrives",
+        |c| c.streams.get(&sid).is_some_and(|s| s.ended),
+        |c| c.streams.get(&sid).map_or(0, |s| s.body.len()),
+    );
     let stream = &client.streams[&sid];
     assert!(!stream.reset, "the stream must not be reset by a body cap");
     assert_eq!(stream.body.len(), 1 + TARGET);
