@@ -15,7 +15,9 @@ use euhedral_core::impls::{DefaultExecutor, FrameManager};
 use euhedral_data_structures::queues::{MpscQueue, PointerMpscQueue};
 
 use crate::conn_info::{ConnInfoError, ConnInfoLink};
-use crate::error::{ProtocolError, RefuseReason, ServerErrorOrigin, StreamClientError};
+use crate::error::{
+    ProtocolError, RefuseReason, ServerErrorOrigin, StreamAbortReason, StreamClientError,
+};
 use crate::message::{HeaderList, HeaderValue, KnownHeader, Method, RequestHead, ResponseHead};
 use crate::piece::{Piece, PieceChain};
 
@@ -2852,4 +2854,124 @@ fn answered_opened_or_detached_server_stream_and_ordered_bidi_do_not_emit_respon
         let _ = detached.respond(ResponseHead::new(200), PieceChain::empty());
     }
     assert!(ctrl_rx.poll().is_none());
+}
+
+#[test]
+fn canceled_responder_alive_terminal_stream_aborted_does_not_emit_responder_dropped() {
+    #[derive(Clone)]
+    struct ObserveStreamAborted {
+        executed: Arc<AtomicUsize>,
+    }
+
+    impl HttpService for ObserveStreamAborted {
+        fn classify(&self, _head: &RequestHead) -> RouteDecision {
+            RouteDecision::Handle {
+                method: CommunicationMethod::ServerStream,
+                ordered: true,
+                max_body_bytes: None,
+            }
+        }
+
+        fn execute_frame(
+            &self,
+            header: &mut FrameHeader,
+            _method: CommunicationMethod,
+            inbound: &mut ServerInbound,
+            responder: &mut ServerResponder,
+        ) -> Result<(), FrameError> {
+            assert!(
+                header.is_alive(),
+                "StreamAborted frame must run with an alive header"
+            );
+            assert!(matches!(
+                inbound,
+                ServerInbound::StreamAborted {
+                    reason: StreamAbortReason::PeerClosed
+                }
+            ));
+            assert!(
+                responder.is_canceled(),
+                "responder must observe cancellation before do_finally"
+            );
+            assert!(
+                responder.is_pending(),
+                "responder must still be pending before do_finally"
+            );
+            self.executed.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let mut manager =
+        FrameManager::<(), HttpFrame<ObserveStreamAborted>>::with_capacity(4).unwrap();
+    let outbound = MpscQueue::<OutboundCmd>::bounded(8);
+    let mut out_rx = outbound.consumer();
+    let control = MpscQueue::<ControlEvent>::with_pool(16, 2);
+    let mut ctrl_rx = control.consumer();
+    let wake = Arc::new(CountingWake::default());
+
+    for (idx, (method, ordered)) in [
+        (CommunicationMethod::ServerStream, true),
+        (CommunicationMethod::ServerStream, false),
+        (CommunicationMethod::Bidi, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let token = StreamToken::new(13, idx as u32 + 1);
+        let shared = ServerResponder::new_shared_state();
+        let cancel_kill = Arc::new(AtomicBool::new(false));
+        let cancel = CancelHandle::with_control(token, cancel_kill, None, None, None);
+        cancel.cancel();
+        let drain = DrainHandle::new(Arc::new(AtomicBool::new(false)), None);
+        let responder = ServerResponder::new(
+            token,
+            method,
+            outbound.producer(),
+            control.producer(),
+            Some(wake.clone()),
+            cancel,
+            drain,
+            Arc::clone(&shared),
+        );
+        let executed = Arc::new(AtomicUsize::new(0));
+        let frame = checkout_http_frame(
+            &mut manager,
+            HttpFrameDispatch {
+                context: ObserveStreamAborted {
+                    executed: Arc::clone(&executed),
+                },
+                method,
+                stream_token: token,
+                stream_id_hash: 400 + idx as u64,
+                ordered,
+                end_of_stream: true,
+                consumed_bytes: 0,
+                kill_switch: Some(Arc::new(AtomicBool::new(false))),
+                rng_seed: 1,
+                inbound: ServerInbound::StreamAborted {
+                    reason: StreamAbortReason::PeerClosed,
+                },
+                responder,
+                credit: None,
+            },
+        );
+        DefaultExecutor::new().run(frame.into_box());
+        assert_eq!(
+            executed.load(Ordering::Acquire),
+            1,
+            "alive terminal {method:?} (ordered={ordered}) StreamAborted frame must execute"
+        );
+        assert_eq!(
+            shared.load(Ordering::Acquire),
+            RESPONDER_PENDING,
+            "canceled {method:?} (ordered={ordered}) responder must not transition to failed"
+        );
+        assert!(out_rx.poll().is_none());
+        assert!(
+            ctrl_rx.poll().is_none(),
+            "canceled alive terminal {method:?} (ordered={ordered}) frame must not emit ResponderDropped"
+        );
+        assert_eq!(wake.wakes.load(Ordering::Acquire), 0);
+    }
 }

@@ -1225,6 +1225,7 @@ impl<H: HttpService> TcpConnSource<H> {
         }
     }
 
+    #[cfg(feature = "http2")]
     pub(crate) fn emit_stream_frame(
         &self,
         state: &mut TcpConnState<H>,

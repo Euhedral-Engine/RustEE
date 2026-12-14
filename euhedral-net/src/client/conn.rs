@@ -2,7 +2,6 @@
 //! HTTP/2 independently across `ControlPlaneLattice` workers.
 
 #[cfg(feature = "http2")]
-use euhedral_data_structures::sync::Callback;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::io;
@@ -14,6 +13,7 @@ use std::time::Duration;
 
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{LatticeReceiver, LatticeSource, SourceCell};
+use euhedral_data_structures::sync::Callback;
 use euhedral_graph::clock::Clock;
 use euhedral_hashing::hasher_api::mix_with_zero_check;
 use euhedral_io::{
