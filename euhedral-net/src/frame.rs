@@ -63,7 +63,7 @@ impl CommunicationMethod {
     }
 
     /// Returns `true` for `SingleResponse` and `ClientStream`, the non-server-streaming methods
-    /// whose terminal [`HttpFrame::do_finally`] requires a committed or detached response.
+    /// that complete the response in a single `respond` call.
     #[inline]
     pub const fn auto_completes_on_respond(self) -> bool {
         matches!(self, Self::SingleResponse | Self::ClientStream)
@@ -1461,8 +1461,9 @@ impl ServerResponder {
     }
 
     /// Automatically enqueues a non-refusable [`ControlEvent::FailFromFrame`] with
-    /// [`ServerErrorOrigin::ResponderDropped`] if a terminal `SingleResponse` or `ClientStream`
-    /// frame finished alive without sending or detaching a response.
+    /// [`ServerErrorOrigin::ResponderDropped`] if a terminal `SingleResponse`, `ClientStream`,
+    /// `ServerStream`, or ordered `Bidi` frame finished alive without opening a stream, sending,
+    /// or detaching a response.
     #[cold]
     #[inline(never)]
     fn auto_error_if_unanswered(&mut self) -> bool {
@@ -2823,11 +2824,13 @@ impl<C: HttpService> Frame for HttpFrame<C> {
     fn do_finally(mut frame: TypedFrame<Self>) {
         let alive = frame.header().is_alive();
         let is_terminal = frame.hot.is_end_of_stream();
-        let auto_reply = frame.hot.method.auto_completes_on_respond();
+        let requires_reply = frame.hot.method.auto_completes_on_respond()
+            || frame.hot.method == CommunicationMethod::ServerStream
+            || (frame.hot.method == CommunicationMethod::Bidi && frame.hot.is_ordered());
 
         if alive
             && is_terminal
-            && auto_reply
+            && requires_reply
             && let Some(responder) = frame.responder.as_mut()
             && !responder.is_canceled()
             && responder.is_pending()
