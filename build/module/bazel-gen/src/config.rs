@@ -22,6 +22,10 @@ pub struct Device {
     pub external: Vec<String>,
     /// More device features (`vulkan`): a crate resolved with any of them, like one with `feature`, opens the card.
     pub also: Vec<String>,
+    /// Whether the workspace also builds the device-production world (`production = true`): production, no
+    /// dev-dependencies, plus the device feature on every member that declares it. Its library targets are
+    /// `<crate>_<feature>`.
+    pub production: bool,
 }
 
 impl Device {
@@ -36,8 +40,9 @@ impl Device {
 pub struct External {
     /// The label of its package (`@euhedral_example//example-gpu`); the target is the crate name with the world's suffix.
     pub package: String,
-    /// This crate's own suffix for a world (production, testing, device), over [`Config::external_worlds`].
-    pub worlds: [Option<String>; 3],
+    /// This crate's own suffix for a world (production, testing, device, device-production), over
+    /// [`Config::external_worlds`].
+    pub worlds: [Option<String>; 4],
 }
 
 /// Bazel-only settings of one member, beside its own `[package.metadata.bazel]`.
@@ -47,12 +52,16 @@ pub struct PackageConfig {
     pub compile_data: Vec<String>,
     /// Labels in the `compile_data` and `data` of the member's tests (`//:testdata`): files they include or read.
     pub test_data: Vec<String>,
-    /// Globs of package files the build script reads (`kernels/**`): its `data`.
+    /// What the build script reads (its `data`): globs of package files (`kernels/**`) and labels (`//`, `@`, `:`) of
+    /// files of other packages or modules (`@tool//:file`).
     pub build_script_data: Vec<String>,
     /// Environment variables of the build script run (`build_script_env`): what the script reads from the machine.
     pub build_script_env: Vec<(String, String)>,
     /// Tags of the build script target only (`gpu`; `external` follows from it): its library and tests do not inherit them.
     pub build_script_tags: Vec<String>,
+    /// Whether the build script is never cached (`no-cache`, `no-remote-cache`): it reads something outside its action's
+    /// inputs that no `build_script_env` value names (a library found through the loader's search path).
+    pub build_script_uncached: bool,
     /// `Some(true)`: the package's tests (and those of every package that links it) open the card, whatever its features;
     /// `Some(false)`: its own tests never do, though they link a crate with a device feature on. `None`: derived.
     pub card_tests: Option<bool>,
@@ -66,6 +75,9 @@ pub struct Config {
     pub exports: Vec<String>,
     /// Filegroups of the root package, by name: globs of root files that a member's tests name (`testdata`).
     pub filegroups: BTreeMap<String, Vec<String>>,
+    /// Directories whose hand-written BUILD file the generator leaves alone, and whose package may see the generated
+    /// tests (`visibility`). Root-relative, `/`-separated, no trailing `/`.
+    pub keep: Vec<String>,
     /// Whether the root package gets `//:gazelle` (the shared generator, `bazel_gen`) and the stale test
     /// (`bazel_gen_stale_test`) from `@euhedral_build//bazel-gen:defs.bzl`.
     pub gazelle: bool,
@@ -80,10 +92,11 @@ pub struct Config {
     pub device: Option<Device>,
     /// Dependencies that are libraries of another Bazel module, by crate name.
     pub external: BTreeMap<String, External>,
-    /// The suffix of an external library's target in each of this workspace's worlds (production, testing, device): the
-    /// other module's world that this world links. A crate taken with `default-features = false` and features chosen by
-    /// this workspace's own features gets them from the world named here.
-    pub external_worlds: [String; 3],
+    /// The suffix of an external library's target in each of this workspace's worlds (production, testing, device,
+    /// device-production): the other module's world that this world links. A crate taken with `default-features = false`
+    /// and features chosen by this workspace's own features gets them from the world named here. A testing-world variant
+    /// of a test (`features`) links the testing slot.
+    pub external_worlds: [String; 4],
     /// By member name.
     pub packages: BTreeMap<String, PackageConfig>,
 }
@@ -102,16 +115,35 @@ impl Default for Config {
                 .map(str::to_owned)
                 .to_vec(),
             filegroups: BTreeMap::new(),
+            keep: Vec::new(),
             gazelle: true,
             lock_check: true,
             crate_lock: None,
             crates: "crates".to_owned(),
             device: None,
             external: BTreeMap::new(),
-            external_worlds: ["", "_testing", "_cuda_testing"].map(str::to_owned),
+            external_worlds: ["", "_testing", "_cuda_testing", ""].map(str::to_owned),
             packages: BTreeMap::new(),
         }
     }
+}
+
+/// A `[root] keep` entry as a root-relative directory without a trailing `/`; an empty, absolute or `.`/`..` path is an
+/// error naming it.
+fn keep_dir(dir: &str, here: &str) -> Result<String, String> {
+    let trimmed = dir.trim_end_matches('/');
+    let bad = trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..");
+    if bad {
+        return Err(format!(
+            "{here}: `{dir}` is not a root-relative directory (`ci/gpu`)"
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 impl Config {
@@ -157,6 +189,7 @@ impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
         let doc = toml(text)?;
         let mut config = Config::default();
+        let mut named_slot = false;
         let top = doc.as_object().expect("a document is a table");
         for (key, value) in top {
             match key.as_str() {
@@ -175,6 +208,15 @@ impl Config {
                             "gazelle" => config.gazelle = boolean(value, &here)?,
                             "lock_check" => config.lock_check = boolean(value, &here)?,
                             "crate_lock" => config.crate_lock = Some(string(value, &here)?),
+                            "keep" => {
+                                for dir in strings(value, &here)? {
+                                    let dir = keep_dir(&dir, &here)?;
+                                    if config.keep.contains(&dir) {
+                                        return Err(format!("{here}: `{dir}` is listed twice"));
+                                    }
+                                    config.keep.push(dir);
+                                }
+                            }
                             "filegroups" => {
                                 for (name, globs) in table(value, &here)? {
                                     config.filegroups.insert(
@@ -191,6 +233,7 @@ impl Config {
                 "device" => {
                     let (mut member, mut feature, mut external) = (None, None, Vec::new());
                     let mut also = Vec::new();
+                    let mut production = false;
                     for (key, value) in table(value, "device")? {
                         let here = format!("device.{key}");
                         match key.as_str() {
@@ -198,6 +241,7 @@ impl Config {
                             "feature" => feature = Some(string(value, &here)?),
                             "external" => external = strings(value, &here)?,
                             "also" => also = strings(value, &here)?,
+                            "production" => production = boolean(value, &here)?,
                             other => return Err(format!("device: unknown key `{other}`")),
                         }
                     }
@@ -206,6 +250,7 @@ impl Config {
                         feature: feature.ok_or("device: no `feature`")?,
                         external,
                         also,
+                        production,
                     });
                 }
                 "external" => {
@@ -218,7 +263,7 @@ impl Config {
                                         Json::Object(fields) => {
                                             let mut external = External {
                                                 package: String::new(),
-                                                worlds: [None, None, None],
+                                                worlds: [None, None, None, None],
                                             };
                                             for (key, value) in fields {
                                                 match key.as_str() {
@@ -244,7 +289,7 @@ impl Config {
                                         }
                                         _ => External {
                                             package: string(entry, &here)?,
-                                            worlds: [None, None, None],
+                                            worlds: [None, None, None, None],
                                         },
                                     };
                                     let label = &external.package;
@@ -259,8 +304,10 @@ impl Config {
                             }
                             "worlds" => {
                                 for (world, suffix) in table(value, "external.worlds")? {
-                                    config.external_worlds[world_slot(world, "external.worlds")?] =
+                                    let slot = world_slot(world, "external.worlds")?;
+                                    config.external_worlds[slot] =
                                         string(suffix, &format!("external.worlds.{world}"))?;
+                                    named_slot |= slot == DEVICE_PRODUCTION_SLOT;
                                 }
                             }
                             other => return Err(format!("external: unknown key `{other}`")),
@@ -277,6 +324,9 @@ impl Config {
                                 "test_data" => package.test_data = strings(value, &here)?,
                                 "build_script_data" => {
                                     package.build_script_data = strings(value, &here)?
+                                }
+                                "build_script_uncached" => {
+                                    package.build_script_uncached = boolean(value, &here)?
                                 }
                                 "card_tests" => package.card_tests = Some(boolean(value, &here)?),
                                 "build_script_tags" => {
@@ -311,17 +361,92 @@ impl Config {
                 "device.external: `{name}` is not in [external.crates]"
             ));
         }
+        if let Some(device) = &config.device
+            && device.production
+        {
+            if device.member.is_none() && config.external.is_empty() {
+                return Err(
+                    "device.production: there is no device world to build (set `member` or [external.crates]): \
+                     the device-production world turns the feature on for the members that declare it"
+                        .to_owned(),
+                );
+            }
+            if !named_slot {
+                config.external_worlds[DEVICE_PRODUCTION_SLOT] = format!("_{}", device.feature);
+            }
+        }
+        let production = config.device.as_ref().is_some_and(|d| d.production);
+        if !production
+            && (named_slot
+                || config
+                    .external
+                    .values()
+                    .any(|e| e.worlds[DEVICE_PRODUCTION_SLOT].is_some()))
+        {
+            return Err(
+                "external: a device_production suffix names a world that is not built: set `[device] production = true`"
+                    .to_owned(),
+            );
+        }
+        config.check_external_suffixes()?;
         Ok(config)
     }
+
+    /// The suffixes a world of a crate of another module can have: that module's generator names its targets `<crate>`,
+    /// `<crate>_testing` and `<crate>_<device feature>_testing`, with a feature name of its own (this module need not
+    /// declare it). A label with any other suffix names no target, or one that is not that world's build.
+    fn check_external_suffixes(&self) -> Result<(), String> {
+        for (name, external) in &self.external {
+            for slot in 0..4 {
+                let suffix = external.worlds[slot]
+                    .as_deref()
+                    .unwrap_or(&self.external_worlds[slot]);
+                let device_production = slot == DEVICE_PRODUCTION_SLOT
+                    && self
+                        .device
+                        .as_ref()
+                        .is_some_and(|d| d.all_features().any(|f| suffix == format!("_{f}")));
+                if !is_world_suffix(suffix) && !device_production {
+                    let label = self.label_of(name, name, slot).unwrap_or_default();
+                    return Err(format!(
+                        "external.crates.{name}: `{label}` has the world suffix `{suffix}`, which names no world of the crate \
+                         (`\"\"`, `_testing`, `_<device feature>_testing` or, in the device_production world, \
+                         `_<device feature>`, a feature `[device]` names)"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
+
+/// `""`, `_testing`, or `_<feature>_testing` with a feature-name-shaped `<feature>`.
+fn is_world_suffix(suffix: &str) -> bool {
+    if suffix.is_empty() || suffix == "_testing" {
+        return true;
+    }
+    suffix
+        .strip_prefix('_')
+        .and_then(|rest| rest.strip_suffix("_testing"))
+        .is_some_and(|feature| {
+            !feature.is_empty()
+                && feature
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+/// The slot of the device-production world in [`Config::external_worlds`] and [`External::worlds`].
+pub const DEVICE_PRODUCTION_SLOT: usize = 3;
 
 fn world_slot(world: &str, what: &str) -> Result<usize, String> {
     match world {
         "production" => Ok(0),
         "testing" => Ok(1),
         "device" => Ok(2),
+        "device_production" => Ok(DEVICE_PRODUCTION_SLOT),
         other => Err(format!(
-            "{what}: unknown world `{other}` (production, testing, device)"
+            "{what}: unknown world `{other}` (production, testing, device, device_production)"
         )),
     }
 }
@@ -681,6 +806,21 @@ mod tests {
     }
 
     #[test]
+    fn keep_reads_root_relative_directories_and_refuses_the_rest() {
+        let config = Config::parse("[root]\nkeep = [\"ci/gpu/\", \"docs\"]\n").unwrap();
+        assert_eq!(config.keep, ["ci/gpu", "docs"]);
+        let twice = Config::parse("[root]\nkeep = [\"ci/gpu\", \"ci/gpu/\"]\n").unwrap_err();
+        assert!(
+            twice.contains("root.keep") && twice.contains("ci/gpu"),
+            "{twice}"
+        );
+        for bad in ["\"\"", "\"/ci\"", "\"a/../b\"", "\".\"", "\"a//b\""] {
+            let error = Config::parse(&format!("[root]\nkeep = [{bad}]\n")).unwrap_err();
+            assert!(error.contains("root.keep"), "{bad}: {error}");
+        }
+    }
+
+    #[test]
     fn the_configuration_is_read_and_unknown_keys_are_refused() {
         let config = Config::parse(
             "header = \"# gen\"\n[root]\nexports = [\"Cargo.toml\"]\ncrate_lock = \"l.json\"\nfilegroups = { testdata = [\"testdata/**\"] }\n\
@@ -695,6 +835,7 @@ mod tests {
         assert_eq!(config.exports, ["Cargo.toml"]);
         assert_eq!(config.filegroups["testdata"], ["testdata/**"]);
         assert_eq!(config.crate_lock.as_deref(), Some("l.json"));
+        assert_eq!(config.keep, Vec::<String>::new());
         assert_eq!(
             config.device,
             Some(Device {
@@ -702,6 +843,7 @@ mod tests {
                 feature: "cuda".into(),
                 external: vec!["example-memory".into()],
                 also: Vec::new(),
+                production: false,
             })
         );
         assert_eq!(
@@ -713,7 +855,10 @@ mod tests {
             Some("@euhedral_example//example-memory:example_memory")
         );
         assert_eq!(config.external_label("serde", 1), None);
-        assert_eq!(config.external_worlds, ["", "_testing", "_cuda_testing"]);
+        assert_eq!(
+            config.external_worlds,
+            ["", "_testing", "_cuda_testing", ""]
+        );
         assert_eq!(config.package("engine").compile_data, ["kernels/**"]);
         assert_eq!(config.package("engine").test_data, ["//:testdata"]);
         for text in [
@@ -731,5 +876,39 @@ mod tests {
         ] {
             assert!(Config::parse(text).is_err(), "{text:?} was accepted");
         }
+    }
+
+    #[test]
+    fn a_world_suffix_that_names_no_world_is_refused_with_its_label() {
+        let device = "[device]\nmember = \"m\"\nfeature = \"cuda\"\n";
+        for (text, label) in [
+            (
+                "[external.crates]\nx = \"@m//x\"\n[external.worlds]\ntesting = \"_tests\"\n"
+                    .to_owned(),
+                "@m//x:x_tests",
+            ),
+            (
+                format!(
+                    "{device}[external.crates]\nx = {{ package = \"@m//x\", worlds = {{ device = \"_testng\" }} }}\n"
+                ),
+                "@m//x:x_testng",
+            ),
+        ] {
+            let err = Config::parse(&text).unwrap_err();
+            assert!(
+                err.contains("external.crates.x") && err.contains(label),
+                "{err}"
+            );
+        }
+        let ok = format!(
+            "{device}[external.crates]\nx = {{ package = \"@m//x\", worlds = {{ device = \"_testing\" }} }}\n"
+        );
+        assert!(Config::parse(&ok).is_ok());
+        // The other module's own device feature, which this one does not declare, is a valid world.
+        let other =
+            "[external.crates]\nx = \"@m//x\"\n[external.worlds]\ndevice = \"_vulkan_testing\"\n";
+        assert!(Config::parse(other).is_ok());
+        let empty = "[external.crates]\nx = \"@m//x\"\n[external.worlds]\ndevice = \"__testing\"\n";
+        assert!(Config::parse(empty).is_err());
     }
 }

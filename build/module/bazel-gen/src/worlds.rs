@@ -1,4 +1,4 @@
-//! The feature resolver for workspace crates, and the three worlds (docs/design/bazel.md, "Features").
+//! The feature resolver for workspace crates, its feature worlds (production, testing, device testing, device production) and the per-test variants (build/module/bazel-gen/README.md).
 //!
 //! A world is one consistent choice of features for every member. Resolution follows Cargo's resolver for first-party
 //! crates: a selected member gets its `default` feature (and the world's extras), every active dependency edge requests
@@ -15,46 +15,93 @@ use crate::model::{Dep, DepKind, Workspace};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum World {
     /// Each member's defaults, no dev-dependencies: what a consumer of the crate gets.
-    Production = 0,
+    Production,
     /// `cargo test --workspace`: defaults plus every member's dev-dependency features.
-    Testing = 1,
+    Testing,
     /// Testing plus the device feature (`[device] feature`, `cuda`) on every member that has it.
-    CudaTesting = 2,
+    CudaTesting,
+    /// Production plus the device feature on every member that has it (`[device] production = true`): libraries and
+    /// binaries only, no tests.
+    CudaProduction,
+    /// The testing world plus the `features` one package's tests ask for (index into [`variants`]'s result): the
+    /// library copies only where they differ from the testing world's, and that package's tests that ask for them.
+    Variant(u16),
 }
 
 impl World {
-    pub const ALL: [World; 3] = [World::Production, World::Testing, World::CudaTesting];
-
     pub fn builds_tests(self) -> bool {
-        self != World::Production
+        !matches!(self, World::Production | World::CudaProduction)
     }
 
-    /// The worlds the configuration builds: the device world only with a `[device]`.
-    pub fn built(config: &Config) -> Vec<World> {
-        // The device world turns a feature on for the members that declare it: it exists when a member or a crate of
-        // another module takes part. A `[device]` alone (a third-party crate resolved with the feature) builds none.
-        let device_world = config
+    /// The world whose targets this world's are compared with: a library whose features and dependency targets equal the
+    /// base's uses the base's target. `None` for the production world.
+    pub fn base(self) -> Option<World> {
+        match self {
+            World::Production => None,
+            World::Testing | World::CudaProduction => Some(World::Production),
+            World::CudaTesting | World::Variant(_) => Some(World::Testing),
+        }
+    }
+
+    /// The slot of the world's suffix for a crate of another module ([`Config::external_worlds`]): a variant links the
+    /// testing world's crates.
+    pub fn slot(self) -> usize {
+        match self {
+            World::Production => 0,
+            World::Testing | World::Variant(_) => 1,
+            World::CudaTesting => 2,
+            World::CudaProduction => crate::config::DEVICE_PRODUCTION_SLOT,
+        }
+    }
+
+    /// Whether the configuration has a device world: a member or a crate of another module takes part. A `[device]` alone
+    /// (a third-party crate resolved with the feature) builds none.
+    pub fn has_device_world(config: &Config) -> bool {
+        config
             .device
             .as_ref()
-            .is_some_and(|d| d.member.is_some() || !config.external.is_empty());
-        let count = if device_world { 3 } else { 2 };
-        World::ALL[..count].to_vec()
+            .is_some_and(|d| d.member.is_some() || !config.external.is_empty())
     }
 
-    /// The suffix of the world's library targets (`_testing`, `_cuda_testing`).
+    /// The worlds the configuration builds, but for the variants: the device world only with a `[device]` that has one,
+    /// the device-production world only with `production = true`.
+    pub fn built(config: &Config) -> Vec<World> {
+        let mut built = vec![World::Production, World::Testing];
+        if World::has_device_world(config) {
+            built.push(World::CudaTesting);
+            if config.device.as_ref().is_some_and(|d| d.production) {
+                built.push(World::CudaProduction);
+            }
+        }
+        built
+    }
+
+    /// The last world that builds tests: the one with the device feature when there is one.
+    pub fn last_test(config: &Config) -> World {
+        if World::has_device_world(config) {
+            World::CudaTesting
+        } else {
+            World::Testing
+        }
+    }
+
+    /// The suffix of a fixed world's library targets (`_testing`, `_cuda_testing`, `_cuda`). A variant's is
+    /// [`Variant::suffix`].
     pub fn lib_suffix(self, config: &Config) -> String {
         match self {
             World::Production => String::new(),
             World::Testing => "_testing".to_owned(),
             World::CudaTesting => format!("_{}_testing", device_feature(config)),
+            World::CudaProduction => format!("_{}", device_feature(config)),
+            World::Variant(_) => unreachable!("a variant's suffix is its own"),
         }
     }
 
     /// The infix of the world's test targets (`unit_test`, `unit_cuda_test`).
     pub fn test_infix(self, config: &Config) -> String {
         match self {
-            World::Production | World::Testing => String::new(),
             World::CudaTesting => format!("_{}", device_feature(config)),
+            _ => String::new(),
         }
     }
 }
@@ -65,6 +112,113 @@ fn device_feature(config: &Config) -> &str {
         .as_ref()
         .map(|d| d.feature.as_str())
         .expect("the device world exists only with a [device]")
+}
+
+/// One package's tests that ask for the same features: the testing world plus those features on the package, resolved
+/// through Cargo's rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub package: String,
+    /// Sorted, without duplicates.
+    pub features: Vec<String>,
+    /// The tests (integration test targets of `package`) that ask for these features.
+    pub tests: Vec<String>,
+    /// The features joined with `_` (a `-` as `_`), after the package's name when another package asks for the same set:
+    /// the name of the variant's targets.
+    pub tag: String,
+}
+
+impl Variant {
+    /// The tests and the key that ask for the variant's features, for a refusal.
+    pub fn describe(&self) -> String {
+        format!(
+            "the features {:?} of {}'s test{} {} (`features` in [package.metadata.bazel.test.<name>])",
+            self.features,
+            self.package,
+            if self.tests.len() == 1 { "" } else { "s" },
+            self.tests
+                .iter()
+                .map(|t| format!("`{t}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    /// The suffix of the variant's library, build script and binary targets (`_testing_<tag>`).
+    pub fn suffix(&self) -> String {
+        format!("_testing_{}", self.tag)
+    }
+}
+
+/// The variants the tests' `features` ask for, in package then feature order; `World::Variant(i)` is `result[i]`. Refuses a
+/// feature the package does not declare, a device feature, and two feature sets that would name their targets alike.
+pub fn variants(ws: &Workspace) -> Result<Vec<Variant>, String> {
+    let device = ws.config.device.as_ref();
+    let mut found: BTreeMap<(String, Vec<String>), Vec<String>> = BTreeMap::new();
+    for package in &ws.packages {
+        for ((section, test), extras) in &package.extras {
+            if section != "test" || extras.features.is_empty() {
+                continue;
+            }
+            let here = format!(
+                "{}'s [package.metadata.bazel.test.{test}] `features`",
+                package.name
+            );
+            for feature in &extras.features {
+                if let Some(device) = device
+                    && device.all_features().any(|f| f == feature)
+                {
+                    return Err(format!(
+                        "{here} lists the device feature `{feature}`: the device world already builds the tests with it and \
+                         tags them `gpu`; a test that needs the card and another feature is not modelled"
+                    ));
+                }
+                if !package.features.contains_key(feature) {
+                    return Err(format!(
+                        "{here} lists `{feature}`, which {} does not declare",
+                        package.name
+                    ));
+                }
+            }
+            found
+                .entry((package.name.clone(), extras.features.clone()))
+                .or_default()
+                .push(test.clone());
+        }
+    }
+    let join = |features: &[String]| {
+        features
+            .iter()
+            .map(|f| f.replace('-', "_"))
+            .collect::<Vec<_>>()
+            .join("_")
+    };
+    let mut out: Vec<Variant> = Vec::new();
+    for ((package, features), tests) in &found {
+        let tag = join(features);
+        // Two packages that ask for the same features have different worlds: the package's name tells them apart.
+        let shared = found.keys().filter(|(_, other)| other == features).count() > 1;
+        let tag = if shared {
+            format!("{}_{tag}", package.replace('-', "_"))
+        } else {
+            tag
+        };
+        if let Some(earlier) = out.iter().find(|v| v.tag == tag) {
+            return Err(format!(
+                "the `features` of {package}'s tests ({features:?}) and of {}'s ({:?}) both name their targets \
+                 `_testing_{tag}` (the features joined with `_`, after the package's name when two packages ask for the \
+                 same set): ask for a different set or rename a feature or package",
+                earlier.package, earlier.features
+            ));
+        }
+        out.push(Variant {
+            package: package.clone(),
+            features: features.clone(),
+            tests: tests.clone(),
+            tag,
+        });
+    }
+    Ok(out)
 }
 
 /// The features and optional dependencies one resolution turned on.
@@ -80,6 +234,9 @@ pub struct Resolved {
     /// The features requested of every third-party crate (not a member), by package name, on any active edge: Cargo
     /// unifies them, so the crate links with all of them.
     pub third_party: BTreeMap<String, BTreeSet<String>>,
+    /// The features each member is asked for on a build-dependency edge, with whether `default` is among them. Cargo
+    /// (resolver 2) builds a build-dependency apart from the normal build, so these never join `features`.
+    pub build_requests: BTreeMap<String, (bool, BTreeSet<String>)>,
     roots: BTreeSet<String>,
     dev: bool,
 }
@@ -178,6 +335,10 @@ impl Resolver<'_> {
             }
             return Ok(());
         };
+        if dep.kind == DepKind::Build {
+            self.request_build(member, dep.default_features, &dep.features);
+            return Ok(());
+        }
         self.activate(member)?;
         if dep.default_features {
             self.feature(member, "default", true)?;
@@ -186,6 +347,22 @@ impl Resolver<'_> {
             self.feature(member, feature, false)?;
         }
         Ok(())
+    }
+
+    /// Notes what a build-dependency edge asks of `member`, apart from the world's features.
+    fn request_build<'b>(
+        &mut self,
+        member: &str,
+        default: bool,
+        features: impl IntoIterator<Item = &'b String>,
+    ) {
+        let asked = self
+            .out
+            .build_requests
+            .entry(member.to_owned())
+            .or_default();
+        asked.0 |= default;
+        asked.1.extend(features.into_iter().cloned());
     }
 
     fn optional(&mut self, package: &str, dep_name: &str) -> Result<(), String> {
@@ -280,7 +457,11 @@ impl Resolver<'_> {
                             self.feature(package, dep_name, false)?;
                         }
                     }
-                    self.feature(member, dep_feature, false)?;
+                    if dep.kind == DepKind::Build {
+                        self.request_build(member, false, [&dep_feature.to_owned()]);
+                    } else {
+                        self.feature(member, dep_feature, false)?;
+                    }
                 }
             } else {
                 self.feature(package, &entry, false)?;
@@ -318,6 +499,161 @@ pub fn resolve(
     Ok(resolver.out)
 }
 
+/// Refuses a build-dependency member that Cargo would build with features the world's target of it lacks. Cargo builds
+/// the build-dependency tree apart from the normal one (resolver 2), so those features must not join the world's; the
+/// build script links the world's target of the member, so it has to have them already.
+fn check_build_features(ws: &Workspace, world: &Resolved, name: &str) -> Result<(), String> {
+    let mut tree = Resolver {
+        ws,
+        out: Resolved {
+            build_requests: world.build_requests.clone(),
+            ..Resolved::default()
+        },
+    };
+    loop {
+        let before = tree.out.build_requests.clone();
+        for (member, (default, features)) in &before {
+            tree.activate(member)?;
+            if *default {
+                tree.feature(member, "default", true)?;
+            }
+            for feature in features {
+                tree.feature(member, feature, false)?;
+            }
+        }
+        if tree.out.build_requests == before {
+            break;
+        }
+    }
+    for (member, wanted) in &tree.out.features {
+        let missing: Vec<&String> = wanted.iter().filter(|f| !world.has(member, f)).collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "{member} is a build-dependency built with the features {missing:?}, which its normal build in the {name} world \
+                 lacks: Cargo builds a build-dependency apart from the normal build (resolver 2) and the generator links one \
+                 target per world, so it cannot give the build script those features without giving them to the normal \
+                 build too. Make the {member} normal build in that world have them: put them in its `default` when every world \
+                 may have them, or add a dev-dependency on {member} with those features (for the testing worlds), or put them \
+                 in {member}'s own device feature (a device feature never goes in `default`); `{member}/<feature>` on the \
+                 build-dependency edge's own feature does not give them to the normal build; or \
+                 make the build script not need them"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a testing-base resolution (`what` names it) that turns a device feature on for the device member or for a crate of
+/// another module: `cargo test --workspace` would link the device build of either, but the testing world links the member's
+/// build and the other module's `_testing` label without the feature. The device world builds those tests.
+fn check_testing_device(ws: &Workspace, resolved: &Resolved, what: &str) -> Result<(), String> {
+    let Some(device) = ws.config.device.as_ref() else {
+        return Ok(());
+    };
+    let opened = device
+        .member
+        .iter()
+        .filter(|m| device.all_features().any(|f| resolved.has(m, f)))
+        .chain(ws.config.external.keys().filter(|c| {
+            device.all_features().any(|f| {
+                resolved
+                    .external
+                    .get(*c)
+                    .is_some_and(|features| features.contains(f))
+            })
+        }))
+        .next();
+    match opened {
+        Some(opened) => Err(format!(
+            "{what} resolves {opened} with a device feature: a dependency would build it with the device backend, but the \
+             testing world links its build without. Remove that feature request; the {} testing world builds those tests",
+            device.feature
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The features of every member in `variant`'s world: the testing world's resolution with the variant's features on its
+/// package. Refuses what the testing world cannot link: a device feature on the device member or a crate of another module,
+/// a feature asked of a crate of another module that the testing world does not ask (the `_testing` label has the features
+/// the testing world's requests chose), and a third-party crate the variant turns on that `Cargo.lock` does not have.
+pub fn resolve_variant(
+    ws: &Workspace,
+    variant: &Variant,
+    testing: &Resolved,
+) -> Result<Resolved, String> {
+    let members: Vec<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
+    let extras = |name: &str| -> Vec<String> {
+        if name == variant.package {
+            variant.features.clone()
+        } else {
+            Vec::new()
+        }
+    };
+    let here = variant.describe();
+    let resolved = resolve(ws, &members, &extras, true)?;
+    check_build_features(ws, &resolved, &format!("variant {:?}", variant.features))?;
+    check_testing_device(ws, &resolved, &here)?;
+    for (krate, features) in &resolved.external {
+        let known = testing.external.get(krate);
+        if let Some(feature) = features
+            .iter()
+            .find(|f| !known.is_some_and(|k| k.contains(*f)))
+        {
+            return Err(format!(
+                "{here} ask the crate of another module `{krate}` for the feature `{feature}`, which the testing world does \
+                 not ask: a variant links the crate's testing-world label (`[external.worlds] testing`), which has the \
+                 features the testing world's requests chose, so the variant cannot have `{feature}`"
+            ));
+        }
+    }
+    if !ws.lock_graph.is_empty() {
+        for krate in resolved.third_party.keys() {
+            let new = !testing.third_party.contains_key(krate);
+            let hub = !ws.config.external.contains_key(krate);
+            if new && hub && !ws.lock_graph.iter().any(|n| n.name == *krate) {
+                return Err(format!(
+                    "{here} turn on the third-party crate `{krate}`, which Cargo.lock does not have: nothing locked it. Add it \
+                     as a dependency with `default-features = false` to a non-published workspace member that the hub's \
+                     `manifests` list, then run `cargo update` (README, \"Optional third-party crates\"; C11)"
+                ));
+            }
+            let lacking: Vec<&String> = match &ws.locked {
+                Some(locked) if hub => locked.features.get(krate).map_or_else(Vec::new, |have| {
+                    resolved.third_party[krate]
+                        .iter()
+                        .filter(|f| !have.contains(*f))
+                        .collect()
+                }),
+                _ => Vec::new(),
+            };
+            if !lacking.is_empty() {
+                return Err(format!(
+                    "{here} link the hub's `{krate}`, which is built without the features {lacking:?} that the variant's edge \
+                     asks for: the hub would give the variant the wrong crate. Add the crate with the edge's own \
+                     `default-features` and `features` to a non-published workspace member that the hub's `manifests` \
+                     list and repin (README, \"Optional third-party crates\"; C11)"
+                ));
+            }
+            if new
+                && hub
+                && let Some(locked) = &ws.locked
+                && !locked.features.contains_key(krate)
+            {
+                return Err(format!(
+                    "{here} turn on the third-party crate `{krate}`, which the crate hub's lock ([root] crate_lock) does not \
+                     have: crate_universe leaves an optional dependency out of the hub when nothing enables it, so \
+                     `@{}//:{krate}` would not exist. Add the crate with `default-features = false` to a non-published \
+                     workspace member that the hub's `manifests` list and repin (README, \"Optional third-party \
+                     crates\"; C11)",
+                    ws.config.crates
+                ));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// The features of every member in `world`.
 pub fn resolve_world(ws: &Workspace, world: World) -> Result<Resolved, String> {
     let device = ws.config.device.as_ref();
@@ -337,7 +673,7 @@ pub fn resolve_world(ws: &Workspace, world: World) -> Result<Resolved, String> {
     let members: Vec<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
     let extras = |name: &str| -> Vec<String> {
         match device {
-            Some(device) if world == World::CudaTesting => device
+            Some(device) if matches!(world, World::CudaTesting | World::CudaProduction) => device
                 .all_features()
                 .filter(|f| {
                     ws.package(name)
@@ -349,36 +685,13 @@ pub fn resolve_world(ws: &Workspace, world: World) -> Result<Resolved, String> {
         }
     };
     let resolved = resolve(ws, &members, &extras, world.builds_tests())?;
-    if world == World::Testing
-        && let Some(device) = device
-    {
-        // `cargo test --workspace` would link the device build of the device member, or of a crate of another module
-        // (taken here as its `_testing` label, which lacks the feature): the device world builds those tests.
-        let opened = device
-            .member
-            .iter()
-            .filter(|m| device.all_features().any(|f| resolved.has(m, f)))
-            .chain(ws.config.external.keys().filter(|c| {
-                device.all_features().any(|f| {
-                    resolved
-                        .external
-                        .get(*c)
-                        .is_some_and(|features| features.contains(f))
-                })
-            }))
-            .next();
-        if let Some(opened) = opened {
-            return Err(format!(
-                "the testing world resolves {opened} with a device feature: a dependency would build it with the device \
-                 backend, but the testing world links its build without. Remove that feature request; the {} testing \
-                 world builds those tests",
-                device.feature
-            ));
-        }
+    check_build_features(ws, &resolved, &format!("{world:?}"))?;
+    if world == World::Testing {
+        check_testing_device(ws, &resolved, "the testing world")?;
     }
     // A declared device feature that nothing resolves is a stale declaration: the tags would never fire. The last world
     // built is the one that has it (the device world, else the testing world).
-    if world == *World::built(&ws.config).last().expect("a world")
+    if world == World::last_test(&ws.config)
         && let Some(device) = device
         && let Some(dead) = device.all_features().find(|f| {
             !(resolved.has_any(f)

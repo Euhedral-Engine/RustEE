@@ -19,8 +19,21 @@ with Cargo.lock's packages.
 _CARGO = Label("@rules_rust//cargo:current_cargo_toolchain")
 _GENERATOR = Label("//bazel-gen:euhedral-bazel-gen")
 
+def executable_name(name, generator):
+    """The name of a rule's executable: the rule's name with the generator's own extension (none on Linux, `exe` on Windows).
+
+    Windows starts a test or a `bazel run` binary through CreateProcess, which needs the `.exe`.
+
+    Args:
+      name: the rule's name.
+      generator: the generator's executable File.
+    Returns:
+      `name`, or `name.<extension>` when the generator has an extension.
+    """
+    return name + ("." + generator.extension if generator.extension else "")
+
 def _generator_impl(ctx, env):
-    exe = ctx.actions.declare_file(ctx.label.name)
+    exe = ctx.actions.declare_file(executable_name(ctx.label.name, ctx.executable._generator))
     ctx.actions.symlink(output = exe, target_file = ctx.executable._generator, is_executable = True)
     cargo = ctx.file._cargo
     files = [cargo] + ctx.files.data
@@ -78,8 +91,8 @@ def bazel_gen_stale_test(name, config = None, lock = None, sources = "//:workspa
     """
     kwargs["tags"] = sorted({tag: None for tag in kwargs.get("tags", []) + ["stale-build"]}.keys())
     data = [sources] + data
-    if lock:
-        data.append("//:Cargo.lock")
+    # The generator reads Cargo.lock to see which git repository each crate comes from.
+    data.append("//:Cargo.lock")
     _stale_test(
         name = name,
         config = config,

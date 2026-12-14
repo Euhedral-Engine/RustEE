@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use euhedral_bazel_gen::{
-    build_files_on_disk, crate_lock_problems, emit, extra_build_files, load_workspace,
-    lock_problems, locked_inputs, stale,
+    build_files_on_disk, check_keep_members, check_keep_on_disk, crate_lock_problems, emit,
+    extra_build_files, kept_ancestor, load_workspace, lock_problems, locked_inputs, stale,
 };
 
 fn main() -> ExitCode {
@@ -53,9 +53,8 @@ fn run() -> Result<ExitCode, String> {
     // `bazel run` starts in the runfiles tree and names the workspace in BUILD_WORKSPACE_DIRECTORY; `bazel test` starts at
     // the runfiles root of the main repository, which holds the workspace's sources.
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let root = std::env::var_os("BUILD_WORKSPACE_DIRECTORY")
-        .map(PathBuf::from)
-        .unwrap_or(cwd.clone());
+    let real_root = std::env::var_os("BUILD_WORKSPACE_DIRECTORY").map(PathBuf::from);
+    let root = real_root.clone().unwrap_or(cwd.clone());
     // Under Bazel the toolchain's cargo is a runfiles path, relative to where the binary starts.
     let from_cwd = |path: &str| -> String {
         if Path::new(path).components().count() > 1 {
@@ -69,12 +68,24 @@ fn run() -> Result<ExitCode, String> {
     let cargo_home = env("TEST_TMPDIR").map(|dir| PathBuf::from(dir).join("cargo-home"));
     let config = config.map(|c| cwd.join(c));
     let ws = load_workspace(&root, &cargo, cargo_home.as_deref(), config.as_deref())?;
+    // A test's runfiles copy of the root holds only the workspace sources: the kept packages' files are not in it.
+    check_keep_members(&ws)?;
+    if let Some(real) = &real_root {
+        check_keep_on_disk(&ws, real)?;
+    }
     let files = emit::generate(&ws)?;
     let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
     let stale = stale(&files, &read);
-    let extra = extra_build_files(&files, &build_files_on_disk(&root)?);
+    let extra = extra_build_files(&files, &ws.config.keep, &build_files_on_disk(&root)?);
     for path in &extra {
-        eprintln!("not generated: {path} (remove it: a removed member's, or a hand-added package)");
+        match kept_ancestor(path, &ws.config.keep) {
+            Some(dir) => eprintln!(
+                "not generated: {path} (a package inside the kept `{dir}`: add its directory to `[root] keep`, or remove it)"
+            ),
+            None => eprintln!(
+                "not generated: {path} (remove it: a removed member's, or a hand-added package)"
+            ),
+        }
     }
     let mut lock_stale = Vec::new();
     if let Some(lock) = &lock {
@@ -85,8 +96,10 @@ fn run() -> Result<ExitCode, String> {
             // crate_universe's own lock: compare it with Cargo.lock.
             let cargo_lock = std::fs::read_to_string(root.join("Cargo.lock"))
                 .map_err(|e| format!("reading Cargo.lock: {e}"))?;
-            lock_stale =
-                crate_lock_problems(&cargo_lock, &text).map_err(|e| format!("{lock}: {e}"))?;
+            let module = std::fs::read_to_string(root.join("MODULE.bazel"))
+                .map_err(|e| format!("reading MODULE.bazel: {e}"))?;
+            lock_stale = crate_lock_problems(&cargo_lock, &text, &ws, &module, lock)
+                .map_err(|e| format!("{lock}: {e}"))?;
             "CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update"
         } else {
             let required = locked_inputs(&ws);

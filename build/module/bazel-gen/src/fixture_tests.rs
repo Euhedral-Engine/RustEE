@@ -126,6 +126,7 @@ fn config() -> Config {
             feature: "cuda".to_owned(),
             external: Vec::new(),
             also: Vec::new(),
+            production: false,
         }),
         ..Config::default()
     }
@@ -134,6 +135,10 @@ fn config() -> Config {
 fn json_str(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\"))
 }
+
+/// A MODULE.bazel whose crate hub has the lockfile `l.json`.
+const MODULE: &str =
+    "crate.from_cargo(\n    name = \"crates\",\n    lockfile = \"//:l.json\",\n)\n";
 
 fn workspace(members: &[Fixture], root: &str, sep: &str) -> Result<Workspace, String> {
     let metadata = json::parse(&metadata(members, root, sep))?;
@@ -328,6 +333,8 @@ fn a_dev_dependency_wider_than_a_target_specific_normal_one_reaches_the_unit_tes
         &|path| {
             Ok(if path == "l.json" {
                 "{\"crates\":{}}"
+            } else if path == "MODULE.bazel" {
+                MODULE
             } else {
                 "[package]\n"
             }
@@ -444,8 +451,8 @@ fn a_member_inherits_the_workspace_lints() {
 
 #[test]
 fn each_package_metadata_key_reaches_its_target() {
-    let bin = r#"{"name":"tool","kind":["bin"],"crate_types":["bin"],"src_path":"/w/app/src/main.rs","edition":"2024","test":false,"doctest":false}"#;
-    let bazel = r#"{"bazel":{"test":{"t":{"cpus":4,"workspace_sources":true,"cargo":true}},"bin":{"tool":{"root_alias":"tool"}}}}"#;
+    let bin = r#"{"name":"tool","kind":["bin"],"crate_types":["bin"],"src_path":"/w/app/src/main.rs","edition":"2024","test":true,"doctest":false}"#;
+    let bazel = r#"{"bazel":{"test":{"t":{"cpus":4,"workspace_sources":true,"cargo":true,"size":"large","timeout":"long","data":["//:scripts/x.py"],"env":{"SCRIPT":"$(rootpath //:scripts/x.py)"}}},"bin":{"tool":{"root_alias":"tool","cpus":2,"size":"small","timeout":"short","env":{"HOST":"x"},"data":["//:fixtures"]}}}}"#;
     let metadata = metadata(&git_dependency_user(), "/w", "/")
         .replacen("\"targets\":[", &format!("\"targets\":[{bin},"), 1)
         .replacen("\"metadata\":null", &format!("\"metadata\":{bazel}"), 1);
@@ -460,6 +467,13 @@ fn each_package_metadata_key_reaches_its_target() {
     let app = &files["app/BUILD.bazel"];
     let test = rule(app, "t_test").expect("the test");
     assert!(test.contains("\"cpu:4\""), "{test}");
+    assert!(test.contains("size = \"large\""), "{test}");
+    assert!(test.contains("timeout = \"long\""), "{test}");
+    assert!(test.contains("\"//:scripts/x.py\""), "{test}");
+    assert!(
+        test.contains("\"SCRIPT\": \"$(rootpath //:scripts/x.py)\""),
+        "{test}"
+    );
     assert!(test.contains("\"//:workspace_sources\""), "{test}");
     assert!(test.contains("\"CARGO_MANIFEST_DIR\": \"app\""), "{test}");
     assert!(
@@ -476,11 +490,94 @@ fn each_package_metadata_key_reaches_its_target() {
         "{app}"
     );
     assert!(
-        rule(app, "unit_test").is_some_and(|r| !r.contains("cpu:") && !r.contains("CARGO\"")),
+        rule(app, "unit_test").is_some_and(|r| !r.contains("cpu:")
+            && !r.contains("CARGO\"")
+            && !r.contains("size =")),
         "{app}"
+    );
+    // The bin's own test takes the bin table's size, timeout and env; `cpus` and `data` stay with the binary.
+    let bin_test = rule(app, "tool_bin_test").expect("the bin's test");
+    assert!(bin_test.contains("size = \"small\""), "{bin_test}");
+    assert!(bin_test.contains("timeout = \"short\""), "{bin_test}");
+    assert!(bin_test.contains("\"HOST\": \"x\""), "{bin_test}");
+    assert!(!bin_test.contains("cpu:2"), "{bin_test}");
+    assert!(!bin_test.contains("//:fixtures"), "{bin_test}");
+    // The package's config `test_data` gives the bin test its `//:testdata` as before; the bin table does not.
+    assert!(
+        bin_test.contains("data = [\"//:testdata\"]") || bin_test.contains("\"//:testdata\"]"),
+        "{bin_test}"
     );
     let alias = rule(&files["BUILD.bazel"], "tool").expect("the root alias");
     assert!(alias.contains("actual = \"//app:tool\""), "{alias}");
+}
+
+/// The generated files of the git-dependency fixture whose `app` package has `[package.metadata.bazel]` `bazel`.
+fn app_build(bazel: &str) -> Result<BTreeMap<String, String>, String> {
+    let metadata = metadata(&git_dependency_user(), "/w", "/").replacen(
+        "\"metadata\":null",
+        &format!("\"metadata\":{{\"bazel\":{bazel}}}"),
+        1,
+    );
+    let config = Config::parse(GIT_DEPENDENCY_CONFIG).expect("the configuration parses");
+    let ws = load(
+        &json::parse(&metadata).expect("json"),
+        &|_| Ok("[package]\n".to_owned()),
+        config,
+    )?;
+    generate(&ws)
+}
+
+#[test]
+fn a_data_label_reaches_the_test_with_a_runfiles_path() {
+    let files = app_build(r#"{"test":{"t":{"data":["//:scripts/x.py"]}}}"#).expect("generates");
+    let test = rule(&files["app/BUILD.bazel"], "t_test").expect("the test");
+    assert!(test.contains("\"//:scripts/x.py\""), "{test}");
+    assert!(test.contains("\"CARGO_MANIFEST_DIR\": \"app\""), "{test}");
+}
+
+#[test]
+fn env_names_a_data_label() {
+    // `$(location)` and `$(rootpaths)` are Bazel's to resolve against data, deps and srcs: the generator writes them through.
+    let files = app_build(
+        r#"{"test":{"t":{"data":["//:scripts/x.py","//app:helper","@cef//:cef"],"env":{"SCRIPT":"$(rootpath //:scripts/x.py)","HELPER":"$(location :helper)","CEF":"$(rootpaths @cef)"}}}}"#,
+    )
+    .expect("generates");
+    let test = rule(&files["app/BUILD.bazel"], "t_test").expect("the test");
+    assert!(
+        test.contains("\"SCRIPT\": \"$(rootpath //:scripts/x.py)\""),
+        "{test}"
+    );
+    assert!(
+        test.contains("\"HELPER\": \"$(location :helper)\""),
+        "{test}"
+    );
+    assert!(test.contains("\"CEF\": \"$(rootpaths @cef)\""), "{test}");
+}
+
+#[test]
+fn env_refuses_a_variable_the_generator_sets() {
+    let error = app_build(r#"{"test":{"t":{"cargo":true,"env":{"CARGO":"/x"}}}}"#)
+        .expect_err("the generator sets CARGO");
+    assert!(error.contains("env.CARGO"), "{error}");
+}
+
+#[test]
+fn an_env_value_that_is_not_a_string_names_its_variable() {
+    let error =
+        app_build(r#"{"test":{"t":{"env":{"HOST":3}}}}"#).expect_err("a number is not a string");
+    assert!(error.contains("env.HOST"), "{error}");
+}
+
+#[test]
+fn a_bad_size_or_timeout_is_refused_naming_the_key_and_the_value() {
+    let error = app_build(r#"{"test":{"t":{"size":"huge"}}}"#).expect_err("a size Bazel lacks");
+    assert!(error.contains("size") && error.contains("huge"), "{error}");
+    let error =
+        app_build(r#"{"test":{"t":{"timeout":"forever"}}}"#).expect_err("a timeout Bazel lacks");
+    assert!(
+        error.contains("timeout") && error.contains("forever"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -539,6 +636,8 @@ fn try_generate(members: &[Fixture], config: &str) -> Result<BTreeMap<String, St
     let read = |path: &str| {
         Ok(if path == "l.json" {
             "{\"crates\":{}}"
+        } else if path == "MODULE.bazel" {
+            MODULE
         } else {
             "[package]\n"
         }
@@ -692,6 +791,8 @@ fn the_crate_lock_gives_the_features_and_links_third_party_crates_resolve_to() {
         let read = move |path: &str| {
             if path == "l.json" {
                 Ok(lock.clone())
+            } else if path == "MODULE.bazel" {
+                Ok(MODULE.to_owned())
             } else {
                 Ok("[package]\n".to_owned())
             }
@@ -715,6 +816,8 @@ fn the_crate_lock_gives_the_features_and_links_third_party_crates_resolve_to() {
     let missing = |path: &str| -> Result<String, String> {
         if path == "l.json" {
             Err("reading l.json: gone".to_owned())
+        } else if path == "MODULE.bazel" {
+            Ok(MODULE.to_owned())
         } else {
             Ok("[package]\n".to_owned())
         }
@@ -781,4 +884,361 @@ fn a_device_workspace_with_third_party_dependencies_needs_the_crate_lock() {
     let metadata = json::parse(&self::metadata(&own, "/w", "/")).expect("json");
     let config = Config::parse("[device]\nfeature = \"cuda\"\n").expect("config");
     load(&metadata, &read, config).expect("loads without a crate lock");
+}
+
+#[test]
+fn a_crate_lock_that_is_not_the_hubs_lockfile_is_refused_when_the_generator_loads() {
+    let metadata = json::parse(&metadata(&third_party_workspace(), "/w", "/")).expect("json");
+    let read = |path: &str| {
+        Ok(match path {
+            "l.json" => "{\"crates\":{}}",
+            "MODULE.bazel" => "lockfile = \"//:elsewhere.json\",\n",
+            _ => "[package]\n",
+        }
+        .to_owned())
+    };
+    let error = load(
+        &metadata,
+        &read,
+        Config::parse(DEVICE_ONLY).expect("config"),
+    )
+    .expect_err("a crate lock the hub does not use");
+    assert!(
+        error.contains("l.json") && error.contains("elsewhere.json"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_stale_test_gets_the_crate_lock_in_its_data_without_a_lock_check() {
+    let stale_test = |config: &str| {
+        let files = try_generate(&third_party_workspace(), config).expect("generates");
+        rule(&files["BUILD.bazel"], "bazel_gen_stale_test")
+            .expect("the stale test")
+            .to_owned()
+    };
+    // The generator reads the crate lock on every run, so it must reach the test's runfiles when the lock is not checked too.
+    let unchecked = stale_test("[root]\ncrate_lock = \"l.json\"\nlock_check = false\n");
+    assert!(unchecked.contains("\"l.json\""), "{unchecked}");
+    assert!(!unchecked.contains("lock = "), "{unchecked}");
+    let checked = stale_test("[root]\ncrate_lock = \"l.json\"\n");
+    assert!(checked.contains("lock = \"l.json\""), "{checked}");
+    // Every crate-lock test reads MODULE.bazel to check the hub's lockfile.
+    assert!(checked.contains("\"MODULE.bazel\""), "{checked}");
+}
+
+/// The fixture's workspace with `keep` and `filegroups` configured, checked against a scratch root holding `files`.
+fn keep_workspace(
+    tag: &str,
+    files: &[&str],
+    ignore: &str,
+    keep: &[&str],
+    filegroups: &[(&str, &str)],
+) -> Result<(Workspace, BTreeMap<String, String>), String> {
+    keep_workspace_of(&members(), tag, files, ignore, keep, filegroups)
+}
+
+fn keep_workspace_of(
+    members: &[Fixture],
+    tag: &str,
+    files: &[&str],
+    ignore: &str,
+    keep: &[&str],
+    filegroups: &[(&str, &str)],
+) -> Result<(Workspace, BTreeMap<String, String>), String> {
+    let root = std::env::temp_dir().join(format!("bazel-gen-keep-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for file in files {
+        let at = root.join(file);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, "").unwrap();
+    }
+    std::fs::write(root.join(".bazelignore"), ignore).unwrap();
+    let metadata = json::parse(&metadata(members, "/w", "/"))?;
+    let mut config = config();
+    config.keep = keep.iter().map(|d| (*d).to_owned()).collect();
+    for (name, glob) in filegroups {
+        config
+            .filegroups
+            .insert((*name).to_owned(), vec![(*glob).to_owned()]);
+    }
+    let ws = load(&metadata, &|_| Ok("[package]\n".to_owned()), config)?;
+    let checked =
+        crate::check_keep_members(&ws).and_then(|()| crate::check_keep_on_disk(&ws, &root));
+    let _ = std::fs::remove_dir_all(&root);
+    checked?;
+    let files = generate(&ws)?;
+    Ok((ws, files))
+}
+
+#[test]
+fn a_kept_package_is_left_alone_and_sees_the_tests() {
+    let (ws, files) = keep_workspace(
+        "ok",
+        &["ci/gpu/BUILD.bazel", "ci/other/BUILD"],
+        "",
+        &["ci/gpu", "ci/other"],
+        &[],
+    )
+    .expect("a kept package outside every member is accepted");
+    let visible =
+        "visibility = [\n        \"//ci/gpu:__pkg__\",\n        \"//ci/other:__pkg__\",\n    ]";
+    let user = &files["user/BUILD.bazel"];
+    for name in ["t_test", "t_cuda_test"] {
+        let test = rule(user, name).expect("the test");
+        assert!(test.contains(visible), "{test}");
+    }
+    let unit = rule(&files["plain/BUILD.bazel"], "unit_test").expect("the unit test");
+    assert!(unit.contains(visible), "{unit}");
+    // The kept package's BUILD file is neither generated nor reported.
+    assert!(!files.keys().any(|path| path.starts_with("ci/")));
+    let on_disk = [
+        "BUILD.bazel",
+        "ci/gpu/BUILD.bazel",
+        "ci/gpu/sub/BUILD",
+        "x/BUILD",
+    ]
+    .map(str::to_owned);
+    assert_eq!(
+        crate::extra_build_files(&files, &ws.config.keep, &on_disk),
+        ["ci/gpu/sub/BUILD", "x/BUILD"]
+    );
+}
+
+#[test]
+fn a_kept_dir_in_a_member_or_missing_is_refused() {
+    let refused = |tag: &str, files: &[&str], ignore: &str, keep: &str, groups: &[(&str, &str)]| {
+        let error = keep_workspace(tag, files, ignore, &[keep], groups)
+            .err()
+            .unwrap_or_else(|| panic!("{tag}: keep `{keep}` was accepted"));
+        assert!(
+            error.contains("keep") && error.contains(keep),
+            "{tag}: {error}"
+        );
+    };
+    refused("member", &["user/BUILD.bazel"], "", "user", &[]);
+    refused("inside", &["user/ci/BUILD.bazel"], "", "user/ci", &[]);
+    refused(
+        "ignored",
+        &["ci/gpu/BUILD.bazel"],
+        "ci/gpu\n",
+        "ci/gpu",
+        &[],
+    );
+    refused(
+        "ignored-parent",
+        &["ci/gpu/BUILD.bazel"],
+        "ci\n",
+        "ci/gpu",
+        &[],
+    );
+    refused("missing", &["ci/gpu/t.sh"], "", "ci/gpu", &[]);
+    refused(
+        "glob",
+        &["ci/gpu/BUILD.bazel", "ci/gpu/data/a.bin"],
+        "",
+        "ci/gpu",
+        &[("data", "ci/**/*.bin")],
+    );
+}
+
+#[test]
+fn a_workspace_without_keep_generates_no_visibility_on_tests() {
+    let (_, files) = keep_workspace("none", &[], "", &[], &[]).expect("generates");
+    for (file, name) in [
+        ("user", "t_test"),
+        ("user", "t_cuda_test"),
+        ("plain", "unit_test"),
+    ] {
+        let test = rule(&files[&format!("{file}/BUILD.bazel")], name).expect("the test");
+        assert!(!test.contains("visibility"), "{test}");
+    }
+}
+
+#[test]
+fn a_kept_dir_a_glob_does_not_reach_is_accepted_and_the_runfiles_copy_is_not_checked() {
+    keep_workspace(
+        "glob-miss",
+        &["ci/gpu/BUILD.bazel", "ci/gpu/data/a.txt"],
+        "",
+        &["ci/gpu"],
+        &[("data", "ci/**/*.bin")],
+    )
+    .expect("no file is matched");
+    // The runfiles copy has no kept package: only the member checks run.
+    let metadata = json::parse(&metadata(&members(), "/w", "/")).unwrap();
+    let mut config = config();
+    config.keep = vec!["ci/gpu".to_owned()];
+    let ws = load(&metadata, &|_| Ok("[package]\n".to_owned()), config).unwrap();
+    crate::check_keep_members(&ws).expect("a kept dir missing from the runfiles is fine");
+}
+
+#[test]
+fn symlinks_and_ignored_subdirs_of_a_kept_dir_are_not_walked() {
+    #[cfg(unix)]
+    {
+        let root =
+            std::env::temp_dir().join(format!("bazel-gen-keep-{}-links", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ci/gpu/ign")).unwrap();
+        std::fs::write(root.join("ci/gpu/BUILD.bazel"), "").unwrap();
+        std::fs::write(root.join("ci/gpu/ign/a.bin"), "").unwrap();
+        std::os::unix::fs::symlink("gone", root.join("ci/gpu/dangling.bin")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("ci/gpu/loop")).unwrap();
+        std::fs::write(root.join(".bazelignore"), "ci/gpu/ign\n").unwrap();
+        let metadata = json::parse(&metadata(&members(), "/w", "/")).unwrap();
+        let mut config = config();
+        config.keep = vec!["ci/gpu".to_owned()];
+        config
+            .filegroups
+            .insert("data".to_owned(), vec!["ci/**/ign/*.bin".to_owned()]);
+        let ws = load(&metadata, &|_| Ok("[package]\n".to_owned()), config).unwrap();
+        let checked = crate::check_keep_on_disk(&ws, &root);
+        let _ = std::fs::remove_dir_all(&root);
+        checked.expect("links and the ignored subdirectory do not fail the walk");
+    }
+}
+
+#[test]
+fn a_kept_dirs_nested_packages_members_and_cargo_output_are_not_walked() {
+    let mut fixtures = members();
+    fixtures.push(Fixture {
+        name: "ci/tool",
+        features: &[],
+        deps: vec![],
+        tests: &[],
+    });
+    keep_workspace_of(
+        &fixtures,
+        "nested",
+        &[
+            "ci/BUILD.bazel",
+            "ci/Cargo.toml",
+            "ci/tool/a.bin",
+            "ci/sub/BUILD",
+            "ci/sub/b.bin",
+            "ci/target/c.bin",
+        ],
+        "",
+        &["ci"],
+        &[("data", "ci/**/*.bin")],
+    )
+    .expect("those files were already cut from the root glob");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_directory_in_the_root_is_followed_and_one_outside_is_not() {
+    let make = |tag: &str, target: &str| {
+        let root =
+            std::env::temp_dir().join(format!("bazel-gen-keep-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ci/gpu")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("ci/gpu/BUILD.bazel"), "").unwrap();
+        std::fs::write(root.join("other/b.bin"), "").unwrap();
+        let outside = root
+            .join("..")
+            .join(format!("bazel-gen-keep-{}-{tag}-out", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("c.bin"), "").unwrap();
+        let link = if target == "other" {
+            root.join("other")
+        } else {
+            outside.clone()
+        };
+        std::os::unix::fs::symlink(link, root.join("ci/gpu/link")).unwrap();
+        std::os::unix::fs::symlink("..", root.join("ci/gpu/up")).unwrap();
+        let metadata = json::parse(&metadata(&members(), "/w", "/")).unwrap();
+        let mut config = config();
+        config.keep = vec!["ci/gpu".to_owned()];
+        config
+            .filegroups
+            .insert("data".to_owned(), vec!["**/*.bin".to_owned()]);
+        let ws = load(&metadata, &|_| Ok("[package]\n".to_owned()), config).unwrap();
+        let checked = crate::check_keep_on_disk(&ws, &root);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        checked
+    };
+    let error = make("link-in", "other").expect_err("the link reaches a globbed file");
+    assert!(error.contains("ci/gpu/link/b.bin"), "{error}");
+    make("link-out", "outside").expect("a link out of the root is not followed");
+}
+
+#[test]
+fn a_package_inside_a_kept_dir_is_named_as_such() {
+    let keep = ["ci".to_owned(), "ci/gpu".to_owned()];
+    assert_eq!(
+        crate::kept_ancestor("ci/gpu/sub/BUILD", &keep),
+        Some("ci/gpu")
+    );
+    assert_eq!(crate::kept_ancestor("ci/x/BUILD", &keep), Some("ci"));
+    assert_eq!(crate::kept_ancestor("cix/BUILD", &keep), None);
+    assert_eq!(crate::kept_ancestor("ci/BUILD", &keep), Some("ci"));
+}
+
+/// The fixture's metadata with `user`'s library of kind `kind` and crate types `crate_types` (JSON lists).
+fn user_library(kind: &str, crate_types: &str) -> String {
+    metadata(&members(), "/w", "/").replace(
+        r#"{"name":"user","kind":["lib"],"crate_types":["lib"]"#,
+        &format!(r#"{{"name":"user","kind":{kind},"crate_types":{crate_types}"#),
+    )
+}
+
+/// The generated files of the fixture's metadata `text`.
+fn generate_text(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let ws = load(
+        &json::parse(text)?,
+        &|_| Ok("[package]\n".to_owned()),
+        config(),
+    )?;
+    generate(&ws)
+}
+
+#[test]
+fn a_library_that_is_also_a_cdylib_gets_a_shared_library_with_the_library_attributes() {
+    let files = generate_text(&user_library(
+        r#"["cdylib","rlib"]"#,
+        r#"["cdylib","rlib"]"#,
+    ))
+    .expect("a cdylib and rlib library generates");
+    let user = &files["user/BUILD.bazel"];
+    let library = rule(user, "user").expect("the rlib");
+    let shared = rule(user, "user_cdylib").expect("the shared library");
+    let expected = library
+        .replacen("rust_library", "rust_shared_library", 1)
+        .replacen("    name = \"user\",", "    name = \"user_cdylib\",", 1);
+    assert_eq!(shared, expected);
+    assert_eq!(user.matches("rust_shared_library(").count(), 1);
+    assert!(user.contains("\"rust_shared_library\""), "{user}");
+}
+
+#[test]
+fn a_cdylib_library_is_accepted_in_either_order_and_with_lib_or_rlib() {
+    for (kind, crate_types) in [
+        (r#"["rlib","cdylib"]"#, r#"["rlib","cdylib"]"#),
+        (r#"["lib","cdylib"]"#, r#"["cdylib","lib"]"#),
+    ] {
+        let files = generate_text(&user_library(kind, crate_types))
+            .unwrap_or_else(|e| panic!("{kind} {crate_types}: {e}"));
+        let user = &files["user/BUILD.bazel"];
+        assert!(rule(user, "user_cdylib").is_some(), "{kind}: {user}");
+    }
+}
+
+#[test]
+fn a_cdylib_alone_or_a_staticlib_library_is_refused_naming_its_crate_type() {
+    for (kind, crate_types, named) in [
+        (r#"["cdylib"]"#, r#"["cdylib"]"#, "cdylib"),
+        (
+            r#"["staticlib","rlib"]"#,
+            r#"["staticlib","rlib"]"#,
+            "staticlib",
+        ),
+    ] {
+        let error = generate_text(&user_library(kind, crate_types)).expect_err("refused");
+        assert!(error.contains(named), "{error}");
+    }
 }

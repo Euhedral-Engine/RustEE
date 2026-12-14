@@ -1,11 +1,11 @@
-//! Turns the workspace and its three worlds into BUILD files (docs/design/bazel.md, "First-party BUILD files").
+//! Turns the workspace and its feature worlds into BUILD files (build/module/bazel-gen/README.md, "What it writes").
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cfg::{Applies, Os};
 use crate::model::{Dep, DepKind, Package, Target, TargetKind, Workspace};
 use crate::starlark::{Rule, Value, list, quote};
-use crate::worlds::{Resolved, World, resolve_world};
+use crate::worlds::{Resolved, Variant, World, resolve_variant, resolve_world, variants};
 
 /// The rules of the shared generator, for the root package of a workspace with `[root] gazelle = true`.
 const DEFS: &str = "@euhedral_build//bazel-gen:defs.bzl";
@@ -20,6 +20,8 @@ struct Gen<'a> {
     ws: &'a Workspace,
     worlds: BTreeMap<World, Resolved>,
     owners: BTreeMap<(World, String), World>,
+    /// The testing-world variants the tests' `features` ask for; `World::Variant(i)` is `variants[i]`.
+    variants: Vec<Variant>,
 }
 
 /// Every BUILD file of the workspace, by path relative to the root (`BUILD.bazel`, `example-core/BUILD.bazel`).
@@ -28,10 +30,17 @@ pub fn generate(ws: &Workspace) -> Result<BTreeMap<String, String>, String> {
     for world in World::built(&ws.config) {
         worlds.insert(world, resolve_world(ws, world)?);
     }
+    let variants = variants(ws)?;
+    for (index, variant) in variants.iter().enumerate() {
+        let index = u16::try_from(index).map_err(|_| "more than 65535 feature variants")?;
+        let resolved = resolve_variant(ws, variant, &worlds[&World::Testing])?;
+        worlds.insert(World::Variant(index), resolved);
+    }
     for (name, settings) in &ws.config.packages {
         let sets = !settings.build_script_data.is_empty()
             || !settings.build_script_env.is_empty()
-            || !settings.build_script_tags.is_empty();
+            || !settings.build_script_tags.is_empty()
+            || settings.build_script_uncached;
         if sets && ws.package(name).is_none_or(|p| p.build_script.is_none()) {
             return Err(format!(
                 "bazel_gen.toml: [packages.{name}] sets a build_script_* key, but {name} has no build script"
@@ -42,6 +51,7 @@ pub fn generate(ws: &Workspace) -> Result<BTreeMap<String, String>, String> {
         ws,
         worlds,
         owners: BTreeMap::new(),
+        variants,
     };
     generator.check_card_tests(&World::built(&ws.config))?;
     let mut files = BTreeMap::new();
@@ -105,6 +115,9 @@ fn root(ws: &Workspace, aliases: &[(String, String)]) -> String {
     }
     out.push_str("\n# The root files crate_universe reads, and the root files a test or binary names in its `data`.\n");
     let mut exports: Vec<String> = config.exports.clone();
+    if config.crate_lock.is_some() {
+        exports.push("MODULE.bazel".to_owned());
+    }
     for package in &ws.packages {
         for extras in package.extras.values() {
             exports.extend(
@@ -146,9 +159,21 @@ fn root(ws: &Workspace, aliases: &[(String, String)]) -> String {
         for (key, value) in config_file {
             rule.attr(key, value);
         }
+        // The generator reads MODULE.bazel to check that `crate_lock` is the hub's `lockfile`, and the crate lock itself for
+        // the device tags and the `link_deps` whether or not the stale test checks it.
+        let mut data = Vec::new();
+        if let Some(lock) = config.crate_lock.as_deref() {
+            data.push("MODULE.bazel".to_owned());
+            if !config.lock_check {
+                data.push(lock.to_owned());
+            }
+        }
         if config.lock_check {
             let lock = config.crate_lock.as_deref().unwrap_or("MODULE.bazel.lock");
             rule.attr("lock", Value::Str(lock.to_owned()));
+        }
+        if !data.is_empty() {
+            rule.attr("data", Value::List(data));
         }
         out.push_str(&rule.render());
     }
@@ -200,22 +225,66 @@ fn root(ws: &Workspace, aliases: &[(String, String)]) -> String {
     out
 }
 
+/// Makes a generated test visible to the kept packages (`[root] keep`), one `//<dir>:__pkg__` each; no entry, no attribute.
+fn kept_visibility(rule: &mut Rule, config: &crate::config::Config) {
+    if config.keep.is_empty() {
+        return;
+    }
+    let packages = config.keep.iter().map(|dir| format!("//{dir}:__pkg__"));
+    rule.attr("visibility", Value::List(packages.collect()));
+}
+
 fn public() -> Value {
     Value::List(vec!["//visibility:public".to_owned()])
 }
 
+/// Whether a `build_script_data` entry is a label rather than a glob: no glob character, and either `//pkg:file` or
+/// `:file`, or `@repo` / `@@repo` alone or followed by `//`. A `/` after `@repo` is a glob (`@generated/**`).
+fn is_label(entry: &str) -> bool {
+    if entry.contains(['*', '?', '[']) {
+        return false;
+    }
+    if entry.starts_with("//") || entry.starts_with(':') {
+        return true;
+    }
+    let Some(rest) = entry.strip_prefix("@@").or_else(|| entry.strip_prefix('@')) else {
+        return false;
+    };
+    let (repo, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    !repo.is_empty() && (tail.is_empty() || tail.starts_with("//"))
+}
+
+/// The `data` of a build script: its labels ahead of the glob of its other entries, or just the labels.
+fn build_script_data(entries: &[String]) -> Value {
+    let (labels, globs): (Vec<String>, Vec<String>) =
+        entries.iter().cloned().partition(|entry| is_label(entry));
+    if globs.is_empty() {
+        return Value::List(labels);
+    }
+    Value::Plus(
+        labels,
+        Box::new(Value::Glob {
+            include: globs,
+            exclude: Vec::new(),
+            allow_empty: true,
+        }),
+    )
+}
+
 /// The tags of a build script target: the configured ones, `external` with `gpu` (a target that opens the card is not
 /// sandboxed from it), and `no-cache` and `no-remote-cache` when an environment value is an absolute path (the script
-/// reads a tree outside the workspace, which the action's inputs do not name, so a cached result would be stale).
+/// reads a tree outside the workspace, which the action's inputs do not name, so a cached result would be stale) or the
+/// package sets `build_script_uncached` (the script reads something no value names, such as the loader's search path).
 fn script_tags(extra: &crate::config::PackageConfig) -> Vec<String> {
     let mut tags = extra.build_script_tags.clone();
     if tags.iter().any(|t| t == "gpu") {
         tags.push("external".to_owned());
     }
-    if extra
-        .build_script_env
-        .iter()
-        .any(|(_, v)| v.starts_with('/'))
+    if extra.build_script_uncached
+        || extra
+            .build_script_env
+            .iter()
+            .any(|(_, v)| v.starts_with('/'))
     {
         tags.push("no-cache".to_owned());
         tags.push("no-remote-cache".to_owned());
@@ -368,6 +437,44 @@ impl DepSet {
 }
 
 impl Gen<'_> {
+    /// The suffix of `world`'s library, build script and binary targets.
+    fn suffix(&self, world: World) -> String {
+        match world {
+            World::Variant(i) => self.variants[usize::from(i)].suffix(),
+            fixed => fixed.lib_suffix(&self.ws.config),
+        }
+    }
+
+    /// Whether a target of `package` in `world` is built: a variant builds the crates its package's tests link (the
+    /// package, its dev-dependencies, and the dependencies of those through normal and build edges) and no others, so
+    /// a crate that merely depends on a changed one gets no copy of its own.
+    fn is_built(&self, world: World, package: &str) -> bool {
+        let World::Variant(index) = world else {
+            return true;
+        };
+        let root = &self.variants[usize::from(index)].package;
+        let resolved = self.resolved(world);
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![root.clone()];
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let Some(pkg) = self.ws.package(&name) else {
+                continue;
+            };
+            for dep in &pkg.deps {
+                if let Some(member) = &dep.member
+                    && (dep.kind != DepKind::Dev || name == *root)
+                    && resolved.dep_on(&name, dep)
+                {
+                    stack.push(member.clone());
+                }
+            }
+        }
+        seen.contains(package)
+    }
+
     fn resolved(&self, world: World) -> &Resolved {
         &self.worlds[&world]
     }
@@ -378,10 +485,9 @@ impl Gen<'_> {
         if let Some(owner) = self.owners.get(&(world, package.to_owned())) {
             return Ok(*owner);
         }
-        let owner = match world {
-            World::Production => World::Production,
-            _ => {
-                let previous = World::ALL[world as usize - 1];
+        let owner = match world.base() {
+            None => World::Production,
+            Some(previous) => {
                 let same_features = self.resolved(world).features.get(package)
                     == self.resolved(previous).features.get(package);
                 let here = self.lib_deps(world, package)?;
@@ -434,7 +540,7 @@ impl Gen<'_> {
                     && d.member.is_none()
                     && self.resolved(world).dep_on(package, d)
             })
-            .filter_map(|d| self.ws.config.external_dep_label(d, world as usize))
+            .filter_map(|d| self.ws.config.external_dep_label(d, world.slot()))
             .collect()
     }
 
@@ -461,13 +567,46 @@ impl Gen<'_> {
             .collect())
     }
 
+    /// The normal dependencies of `package` in `world` whose build script has `links` (a member's manifest, a third-party
+    /// crate's entry in the crate lock): the libraries rules_rust takes the `DEP_<links>_*` variables of for `package`'s
+    /// build script.
+    fn link_deps(&mut self, world: World, package: &Package) -> Result<DepSet, String> {
+        let ws = self.ws;
+        let mut set = DepSet::default();
+        for dep in &package.deps {
+            if dep.member.is_none() {
+                if dep.kind == DepKind::Normal
+                    && ws
+                        .locked
+                        .as_ref()
+                        .is_some_and(|l| l.links.contains_key(&dep.name))
+                    && self.resolved(world).dep_on(&package.name, dep)
+                {
+                    let label = self.third_party_label(world, dep);
+                    set.add(label, &dep.applies);
+                }
+                continue;
+            }
+            let Some(member) = dep.member.as_deref().and_then(|m| ws.package(m)) else {
+                continue;
+            };
+            if dep.kind != DepKind::Normal
+                || member.name == package.name
+                || member.links.is_none()
+                || member.build_script.is_none()
+                || !self.resolved(world).dep_on(&package.name, dep)
+            {
+                continue;
+            }
+            let label = self.lib_label(world, &member.name, &package.dir)?;
+            set.add(label, &dep.applies);
+        }
+        Ok(set)
+    }
+
     fn lib_name(&mut self, world: World, package: &Package) -> Result<String, String> {
         let owner = self.owner(world, &package.name)?;
-        Ok(format!(
-            "{}{}",
-            package.crate_name(),
-            owner.lib_suffix(&self.ws.config)
-        ))
+        Ok(format!("{}{}", package.crate_name(), self.suffix(owner)))
     }
 
     /// The label of `member`'s library in `world`, seen from the package in `from_dir`.
@@ -502,7 +641,7 @@ impl Gen<'_> {
     /// library's.
     fn build_script_name(&mut self, world: World, package: &Package) -> Result<String, String> {
         let owner = self.owner(world, &package.name)?;
-        Ok(format!("build_script{}", owner.lib_suffix(&self.ws.config)))
+        Ok(format!("build_script{}", self.suffix(owner)))
     }
 
     /// The dependencies of the kinds `kinds` accepts that are part of `package`'s build in `world`.
@@ -527,11 +666,33 @@ impl Gen<'_> {
                     set.add_dep(label, &dep);
                 }
                 None => {
-                    let label = match self.ws.config.external_dep_label(&dep, world as usize) {
-                        Some(label) => label,
-                        None => format!("@{}//:{}", self.ws.config.crates, dep.name),
-                    };
-                    set.add_dep(label, &dep);
+                    if let Some((mapped, repository)) =
+                        self.ws.unmapped_module_crate(&package.name, &dep)
+                    {
+                        return Err(format!(
+                            "{}: {} comes from the git repository {repository} of `{mapped}`, which [external.crates] maps to \
+                             another module's build: the crate hub would build a second copy of that module. Map {} in \
+                             [external.crates] (`{} = \"@<module>//<package>\"`)",
+                            package.dir, dep.name, dep.name, dep.name
+                        ));
+                    }
+                    if let Some((path, repository, mapped)) =
+                        self.ws.transitive_module_crate(&package.name, &dep)
+                    {
+                        let offender = path.last().map_or("", String::as_str);
+                        return Err(format!(
+                            "{}: {} reaches {offender} through Cargo.lock ({}), which comes from the git repository \
+                             {repository} of `{mapped}`: [external.crates] maps that module to another build, and the crate \
+                             hub would build a second copy of it (nothing links a hub crate's dependency to the mapped \
+                             label). Drop `{}` from the hub's dependencies, or make it a workspace member or a mapped \
+                             crate",
+                            package.dir,
+                            dep.name,
+                            path.join(" -> "),
+                            dep.name,
+                        ));
+                    }
+                    set.add_dep(self.third_party_label(world, &dep), &dep);
                 }
             }
         }
@@ -544,6 +705,14 @@ impl Gen<'_> {
             },
         )?;
         Ok(set)
+    }
+
+    /// The label of the third-party crate `dep` in `world`: the `[external.crates]` label, else the crate hub's.
+    fn third_party_label(&self, world: World, dep: &Dep) -> String {
+        match self.ws.config.external_dep_label(dep, world.slot()) {
+            Some(label) => label,
+            None => format!("@{}//:{}", self.ws.config.crates, dep.name),
+        }
     }
 
     /// What a test of `package` in `world` links that opens the card: `(firm, soft)`. Firm: the device member with a device
@@ -743,10 +912,20 @@ impl Gen<'_> {
         let config = &self.ws.config;
         let extra = config.package(&package.name);
         let worlds = World::built(config);
+        let variant_worlds: Vec<World> = (0..self.variants.len())
+            .map(|i| {
+                World::Variant(u16::try_from(i).expect("checked when the worlds were resolved"))
+            })
+            .collect();
+        let lib_worlds: Vec<World> = [worlds.clone(), variant_worlds.clone()].concat();
         let mut rules: Vec<(Option<String>, String)> = Vec::new();
         let mut names = BTreeSet::new();
         let mut bin_keys: BTreeMap<String, String> = BTreeMap::new();
+        // The binary target built from each (binary, bin_key), for a variant to reuse.
+        let mut bin_names: BTreeMap<(String, String), String> = BTreeMap::new();
         let mut used = BTreeSet::new();
+        // Targets no world gives their required features, left out as Cargo leaves them out.
+        let mut skipped = BTreeSet::new();
         let mut push = |rule: Rule,
                         comment: Option<String>,
                         names: &mut BTreeSet<String>|
@@ -831,15 +1010,21 @@ impl Gen<'_> {
 
         // The build script, one per world that differs; aliases for the others.
         if let Some(script) = &package.build_script {
-            for world in worlds.iter().copied() {
-                let name = format!("build_script{}", world.lib_suffix(config));
+            for world in lib_worlds.iter().copied() {
+                let name = format!("build_script{}", self.suffix(world));
                 let owner = self.owner(world, &package.name)?;
+                if !self.is_built(world, &package.name) {
+                    continue;
+                }
                 if owner != world {
+                    if matches!(world, World::Variant(_)) {
+                        continue;
+                    }
                     let mut alias = Rule::new("alias", &name);
                     alias
                         .attr(
                             "actual",
-                            Value::Str(format!(":build_script{}", owner.lib_suffix(config))),
+                            Value::Str(format!(":build_script{}", self.suffix(owner))),
                         )
                         .attr("visibility", public());
                     push(alias, Some(world_comment(config, world, true)), &mut names)?;
@@ -866,17 +1051,14 @@ impl Gen<'_> {
                     rule.attr("links", Value::Str(links.clone()));
                 }
                 if !extra.build_script_data.is_empty() {
-                    rule.attr(
-                        "data",
-                        Value::Glob {
-                            include: extra.build_script_data.clone(),
-                            exclude: Vec::new(),
-                            allow_empty: true,
-                        },
-                    );
+                    rule.attr("data", build_script_data(&extra.build_script_data));
                 }
                 self.dep_set(world, package, &|kind| kind == DepKind::Build)?
                     .set(&mut rule);
+                let link_deps = self.link_deps(world, package)?;
+                if !link_deps.labels.is_empty() {
+                    rule.attr("link_deps", link_deps.value());
+                }
                 let comment = match world {
                     World::Production => {
                         "The build script, run by Cargo's rules: its OUT_DIR and cfgs reach the package's targets."
@@ -910,19 +1092,21 @@ impl Gen<'_> {
             }
             exclude.sort();
             exclude.dedup();
-            for world in worlds.iter().copied() {
-                let name = format!("{}{}", package.crate_name(), world.lib_suffix(config));
+            for world in lib_worlds.iter().copied() {
+                let name = format!("{}{}", package.crate_name(), self.suffix(world));
                 let owner = self.owner(world, &package.name)?;
+                if !self.is_built(world, &package.name) {
+                    continue;
+                }
                 if owner != world {
+                    if matches!(world, World::Variant(_)) {
+                        continue;
+                    }
                     let mut alias = Rule::new("alias", &name);
                     alias
                         .attr(
                             "actual",
-                            Value::Str(format!(
-                                ":{}{}",
-                                package.crate_name(),
-                                owner.lib_suffix(config)
-                            )),
+                            Value::Str(format!(":{}{}", package.crate_name(), self.suffix(owner))),
                         )
                         .attr("visibility", public());
                     push(alias, Some(world_comment(config, world, true)), &mut names)?;
@@ -958,36 +1142,105 @@ impl Gen<'_> {
                 self.deps(world, package, false)?.set(&mut rule);
                 common(&mut rule, package, lib);
                 rule.attr("visibility", public());
+                // A crate that is also a cdylib: its production library, built as a shared library too.
+                let shared = (lib.cdylib && world == World::Production).then(|| {
+                    let mut shared = Rule::new(
+                        "rust_shared_library",
+                        &format!("{}_cdylib", package.crate_name()),
+                    );
+                    shared.attrs.extend(rule.attrs.iter().skip(1).cloned());
+                    shared
+                });
                 push(rule, Some(world_comment(config, world, false)), &mut names)?;
+                if let Some(shared) = shared {
+                    push(
+                        shared,
+                        Some("The shared library of a crate that is also a cdylib: the production library's inputs.".to_owned()),
+                        &mut names,
+                    )?;
+                }
             }
         }
 
         // Binaries: the first world with their required features.
         for bin in &bins {
-            let Some(world) = worlds
-                .iter()
-                .copied()
-                .find(|w| self.satisfied(*w, package, bin))
-            else {
-                return Err(required_error(package, bin));
+            let mut first = None;
+            for world in worlds.iter().copied() {
+                if self.satisfied(world, package, bin)? {
+                    first = Some(world);
+                    break;
+                }
+            }
+            let Some(world) = first else {
+                skipped.insert(skip_comment(package, bin));
+                continue;
             };
             let (mut rule, deps) = self.bin_rule(world, package, bin, &bin.name)?;
             bin_keys.insert(bin.name.clone(), self.bin_key(world, package)?);
             deps.set(&mut rule);
             common(&mut rule, package, bin);
             let extras = package.extras("bin", &bin.name);
-            run_extras(&mut rule, package, &extras, None);
+            run_extras(
+                &mut rule,
+                package,
+                &extras,
+                None,
+                &format!("bin.{}", bin.name),
+            )?;
             rule.attr("visibility", public());
             if let Some(alias) = &extras.root_alias {
                 aliases.push((alias.clone(), format!("//{}:{}", package.dir, bin.name)));
             }
+            bin_names.insert(
+                (bin.name.clone(), bin_keys[&bin.name].clone()),
+                bin.name.clone(),
+            );
             push(rule, None, &mut names)?;
+        }
+
+        // Binaries as the device-production world builds them, public like the binary: only those built differently.
+        if worlds.contains(&World::CudaProduction) {
+            for bin in &bins {
+                let world = World::CudaProduction;
+                let key = self.bin_key(world, package)?;
+                if !self.satisfied(world, package, bin)?
+                    || bin_names.contains_key(&(bin.name.clone(), key.clone()))
+                {
+                    continue;
+                }
+                let name = format!("{}{}", bin.name, self.suffix(world));
+                let (mut rule, deps) = self.bin_rule(world, package, bin, &name)?;
+                deps.set(&mut rule);
+                common(&mut rule, package, bin);
+                run_extras(
+                    &mut rule,
+                    package,
+                    &package.extras("bin", &bin.name),
+                    None,
+                    &format!("bin.{}", bin.name),
+                )?;
+                rule.attr("visibility", public());
+                bin_names.insert((bin.name.clone(), key), name.clone());
+                push(rule, Some(world_comment(config, world, false)), &mut names)?;
+            }
         }
 
         // Tests, in each test world whose features or linked targets differ from the last world that has them.
         let mut last_key: BTreeMap<String, String> = BTreeMap::new();
         let mut examples_done = BTreeSet::new();
-        for world in worlds.iter().copied().filter(|w| w.builds_tests()) {
+        let test_worlds: Vec<World> = worlds
+            .iter()
+            .copied()
+            .filter(|w| w.builds_tests())
+            .chain(variant_worlds.iter().copied().filter(|w| {
+                matches!(w, World::Variant(i) if self.variants[usize::from(*i)].package == package.name)
+            }))
+            .collect();
+        for world in test_worlds {
+            let variant: Option<Variant> = match world {
+                World::Variant(i) => Some(self.variants[usize::from(i)].clone()),
+                _ => None,
+            };
             let key = self.test_key(world, package)?;
             let infix = world.test_infix(config);
             let tags = if self.opens_the_card(world, package) {
@@ -1006,7 +1259,7 @@ impl Gen<'_> {
                     true
                 }
             };
-            if let Some(lib) = package.lib() {
+            if let Some(lib) = package.lib().filter(|_| variant.is_none()) {
                 let lib_name = self.lib_name(world, package)?;
                 let dev_only = all.without(&normal);
                 if lib.test && changed("lib".to_owned()) {
@@ -1016,6 +1269,7 @@ impl Gen<'_> {
                         .attr("tags", Value::List(tags.clone()));
                     dev_only.set(&mut rule);
                     common(&mut rule, package, lib);
+                    kept_visibility(&mut rule, config);
                     push(
                         rule,
                         Some("The library's unit tests (#[cfg(test)]).".to_owned()),
@@ -1040,6 +1294,7 @@ impl Gen<'_> {
                         ));
                     }
                     rule.attr("deps", dev_only.value());
+                    kept_visibility(&mut rule, config);
                     push(
                         rule,
                         Some("The doctests, the README's included.".to_owned()),
@@ -1056,26 +1311,67 @@ impl Gen<'_> {
             // is built the same way, else a copy of its own.
             let mut test_bins: Vec<(String, String)> = Vec::new();
             for bin in &bins {
-                if !self.satisfied(world, package, bin) {
+                if !self.satisfied(world, package, bin)? {
                     continue;
                 }
-                if bin_keys.get(&bin.name) == Some(&self.bin_key(world, package)?) {
+                let bin_key = self.bin_key(world, package)?;
+                if bin_keys.get(&bin.name) == Some(&bin_key) {
                     test_bins.push((bin.name.clone(), bin.name.clone()));
                     continue;
                 }
-                let name = format!("{}{}", bin.name, world.lib_suffix(config));
+                if let Some(variant) = &variant {
+                    // Only the binaries the variant's tests run, built with the variant's features.
+                    let wanted = package.targets.iter().any(|t| {
+                        t.kind == TargetKind::Test
+                            && package.extras("test", &t.name).features == variant.features
+                            && package
+                                .test_bins
+                                .get(&t.name)
+                                .is_some_and(|used| used.contains(&bin.name))
+                    });
+                    if !wanted {
+                        continue;
+                    }
+                    if let Some(name) = bin_names.get(&(bin.name.clone(), bin_key.clone())) {
+                        test_bins.push((bin.name.clone(), name.clone()));
+                        continue;
+                    }
+                }
+                let name = format!("{}{}", bin.name, self.suffix(world));
                 let (mut rule, deps) = self.bin_rule(world, package, bin, &name)?;
                 deps.set(&mut rule);
                 common(&mut rule, package, bin);
+                run_extras(
+                    &mut rule,
+                    package,
+                    &package.extras("bin", &bin.name),
+                    None,
+                    &format!("bin.{}", bin.name),
+                )?;
+                kept_visibility(&mut rule, config);
                 push(
                     rule,
                     Some(format!("`{}` as the tests of this world run it.", bin.name)),
                     &mut names,
                 )?;
+                bin_names.insert((bin.name.clone(), bin_key), name.clone());
                 test_bins.push((bin.name.clone(), name));
             }
             for target in &package.targets {
-                let satisfied = self.satisfied(world, package, target);
+                // A test that asks for features is built in its variant, and only there.
+                let asked = if target.kind == TargetKind::Test {
+                    package.extras("test", &target.name).features
+                } else {
+                    Vec::new()
+                };
+                let wanted = match &variant {
+                    Some(variant) => target.kind == TargetKind::Test && asked == variant.features,
+                    None => asked.is_empty(),
+                };
+                if !wanted {
+                    continue;
+                }
+                let satisfied = self.satisfied(world, package, target)?;
                 match target.kind {
                     TargetKind::Lib => {}
                     TargetKind::Test | TargetKind::Bin if !target.test || !satisfied => {}
@@ -1094,7 +1390,7 @@ impl Gen<'_> {
                             (
                                 format!("{crate_name}_bin{infix}_test"),
                                 bin_srcs(package, target)?,
-                                Default::default(),
+                                bin_test_extras(package.extras("bin", &target.name)),
                             )
                         };
                         let mut rule = Rule::new("rust_test", &name);
@@ -1131,9 +1427,34 @@ impl Gen<'_> {
                         common(&mut rule, package, target);
                         let mut extras = extras;
                         extras.data.extend(extra.test_data.iter().cloned());
-                        let integration =
-                            (target.kind == TargetKind::Test).then_some(&test_bins[..]);
-                        run_extras(&mut rule, package, &extras, integration);
+                        let named: Vec<(String, String)> = test_bins
+                            .iter()
+                            .filter(|(bin, _)| {
+                                package
+                                    .test_bins
+                                    .get(&target.name)
+                                    .is_some_and(|used| used.contains(bin))
+                            })
+                            .cloned()
+                            .collect();
+                        let integration = (target.kind == TargetKind::Test).then_some(&named[..]);
+                        let here = format!(
+                            "{}.{}",
+                            if target.kind == TargetKind::Test {
+                                "test"
+                            } else {
+                                "bin"
+                            },
+                            target.name
+                        );
+                        run_extras(&mut rule, package, &extras, integration, &here)?;
+                        kept_visibility(&mut rule, config);
+                        if let Some(size) = &extras.size {
+                            rule.attr("size", Value::Str(size.clone()));
+                        }
+                        if let Some(timeout) = &extras.timeout {
+                            rule.attr("timeout", Value::Str(timeout.clone()));
+                        }
                         push(rule, None, &mut names)?;
                     }
                     TargetKind::Example if !satisfied || examples_done.contains(&target.name) => {}
@@ -1184,7 +1505,7 @@ impl Gen<'_> {
                 }
             };
             if !built {
-                return Err(required_error(package, target));
+                skipped.insert(skip_comment(package, target));
             }
         }
 
@@ -1208,21 +1529,84 @@ impl Gen<'_> {
             }
             out.push_str(&rule);
         }
+        if !skipped.is_empty() {
+            out.push('\n');
+            for comment in &skipped {
+                out.push_str(&format!("# {comment}\n"));
+            }
+        }
         Ok(out)
     }
 
-    fn satisfied(&self, world: World, package: &Package, target: &Target) -> bool {
-        target
-            .required_features
-            .iter()
-            .all(|f| self.resolved(world).has(&package.name, f))
+    /// Whether the world turns on every required feature of `target`: a feature of the package, or `dep/feature` for a
+    /// dependency the package uses in that world, under the name the package gives it. A third-party `dep/feature` is
+    /// known only when a dependency entry names the feature; any other is refused, as it cannot be checked.
+    fn satisfied(&self, world: World, package: &Package, target: &Target) -> Result<bool, String> {
+        let resolved = self.resolved(world);
+        if let Some(weak) = target.required_features.iter().find(|f| f.contains("?/")) {
+            return Err(format!(
+                "{}: target {} has the required feature `{weak}`: an optional dependency with `?` is not allowed in required-features",
+                package.dir, target.name
+            ));
+        }
+        for f in &target.required_features {
+            let Some((dep_name, dep_feature)) = f.split_once('/') else {
+                if !resolved.has(&package.name, f) {
+                    return Ok(false);
+                }
+                continue;
+            };
+            let mut on = false;
+            for dep in package.deps.iter().filter(|d| {
+                d.key() == dep_name
+                    && d.applies != Applies::On(Vec::new())
+                    && resolved.dep_on(&package.name, d)
+            }) {
+                let has = match &dep.member {
+                    Some(member) => resolved.has(member, dep_feature),
+                    None => {
+                        let named = resolved
+                            .third_party
+                            .get(&dep.name)
+                            .is_some_and(|set| set.contains(dep_feature));
+                        if !named {
+                            return Err(format!(
+                                "{}: target {} requires `{f}`, a feature of a third-party crate that cannot be checked here: \
+                                 name it in the `features` of the dependency in Cargo.toml, or drop the requirement",
+                                package.dir, target.name
+                            ));
+                        }
+                        true
+                    }
+                };
+                on |= has;
+            }
+            if !on {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
-fn required_error(package: &Package, target: &Target) -> String {
+/// The BUILD comment for a test, example or binary whose required features no world turns on. A binary's root alias,
+/// which goes with it, is named.
+fn skip_comment(package: &Package, target: &Target) -> String {
+    let kind = match target.kind {
+        TargetKind::Bin => "binary",
+        TargetKind::Example => "example",
+        TargetKind::Test => "test",
+        TargetKind::Lib => unreachable!("a library has no required features"),
+    };
+    let alias = match package.extras("bin", &target.name).root_alias {
+        Some(alias) if target.kind == TargetKind::Bin => {
+            format!(" Its root alias `//:{alias}` is not generated.")
+        }
+        _ => String::new(),
+    };
     format!(
-        "{}: target {} needs features {:?}, which no world has: not modelled",
-        package.dir, target.name, target.required_features
+        "Skipped, as Cargo skips it: the {kind} `{}` requires the features {:?}, which no world turns on.{alias}",
+        target.name, target.required_features
     )
 }
 
@@ -1245,6 +1629,17 @@ fn world_comment(config: &crate::config::Config, world: World, alias: bool) -> S
                 format!("The {feature} testing world: the testing world plus `{feature}`.")
             }
         }
+        (World::CudaProduction, alias) => {
+            let feature = &config.device.as_ref().expect("a device world").feature;
+            if alias {
+                format!("The {feature} production world has the same features and dependencies.")
+            } else {
+                format!("The {feature} production world: production plus `{feature}`, without tests.")
+            }
+        }
+        (World::Variant(_), _) => {
+            "A testing-world variant: the testing world plus the `features` of the tests that use it.".to_owned()
+        }
     }
 }
 
@@ -1256,13 +1651,25 @@ fn common(rule: &mut Rule, package: &Package, target: &Target) {
 }
 
 /// The data and environment `[package.metadata.bazel]` asks for; `integration` adds what Cargo gives an integration test:
-/// `CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_<bin>` for each binary of the package, as (binary, target) pairs.
+/// `CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_<bin>` for each of `integration`'s binaries (the ones the test names), as
+/// (binary, target) pairs.
+/// The bin table's keys its own test takes: the size, timeout and environment. The rest is for the binary.
+fn bin_test_extras(bin: crate::model::Extras) -> crate::model::Extras {
+    crate::model::Extras {
+        size: bin.size,
+        timeout: bin.timeout,
+        env: bin.env,
+        ..Default::default()
+    }
+}
+
 fn run_extras(
     rule: &mut Rule,
     package: &Package,
     extras: &crate::model::Extras,
     integration: Option<&[(String, String)]>,
-) {
+    here: &str,
+) -> Result<(), String> {
     let mut data = extras.data.clone();
     let mut rustc_env = Vec::new();
     let mut env = Vec::new();
@@ -1283,17 +1690,28 @@ fn run_extras(
         // runfiles root, where the test starts.
         for (bin, target) in bins {
             data.push(format!(":{target}"));
-            rustc_env.push((
-                format!("CARGO_BIN_EXE_{bin}"),
-                format!("$(rootpath :{target})"),
-            ));
+            let path = format!("$(rootpath :{target})");
+            // The compile-time `env!`, and the run-time variable assert_cmd's `cargo_bin` reads.
+            rustc_env.push((format!("CARGO_BIN_EXE_{bin}"), path.clone()));
+            env.push((format!("CARGO_BIN_EXE_{bin}"), path));
         }
     }
     data.sort();
     data.dedup();
+    // The user's `env` comes after the generator's, and may name a label only when it is in `data`.
+    for (name, text) in &extras.env {
+        if env.iter().any(|(set, _)| set == name) {
+            return Err(format!(
+                "{}'s [package.metadata.bazel.{here}]: `env.{name}` is set by the generator",
+                package.name
+            ));
+        }
+        env.push((name.clone(), text.clone()));
+    }
     rule.attr("data", Value::List(data))
         .attr("env", Value::Dict(env))
         .attr("rustc_env", Value::Dict(rustc_env));
+    Ok(())
 }
 
 /// The non-Rust files of `dir` and the README, with `extra` (module files outside `src/` the sources name by path), the

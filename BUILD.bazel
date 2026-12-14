@@ -22,6 +22,7 @@ bazel_gen(
 bazel_gen_stale_test(
     name = "bazel_gen_stale_test",
     config = "bazel_gen.toml",
+    data = ["MODULE.bazel"],
     lock = "cargo-bazel-lock.json",
 )
 
