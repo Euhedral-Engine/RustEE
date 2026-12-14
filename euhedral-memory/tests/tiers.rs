@@ -1737,7 +1737,7 @@ fn mover_options_validation_accepts_valid_and_rejects_invalid_windows() {
         vec![copier],
         Some(b),
         8,
-        custom.clone(),
+        custom,
     )
     .unwrap();
     assert_eq!(built.options(), custom);
@@ -1763,7 +1763,7 @@ fn mover_with_options_wires_custom_pacing_windows_to_moves() {
         vec![copier],
         Some(b),
         8,
-        options.clone(),
+        options,
     )
     .unwrap();
     assert_eq!(mover.options(), options);
