@@ -890,6 +890,7 @@ impl ResidentIndex {
     /// Synchronizes `index` in the per-tier heaps from its current atomic fields without clearing
     /// `Cell::dirty` (only `drain_dirty` clears `dirty` after detaching and reading `dirty_next`).
     fn refresh_cell(&mut self, mover: &Mover, index: usize) {
+        #[cfg(test)]
         mover.record_index_step();
         let c = &mover.cells[index];
         let state = c.state();
@@ -1732,16 +1733,6 @@ impl Mover {
         }
     }
 
-    #[cfg(test)]
-    #[inline]
-    fn record_index_step(&self) {
-        self.index_steps.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(not(test))]
-    #[inline]
-    fn record_index_step(&self) {}
-
     /// Whether a resident of tier `t` can spill (a slower tier exists): its slot is then an elastic holding, so a
     /// higher-priority claim sees it as reclaimable and the give-back order comes to the mover.
     fn spillable(&self, t: usize) -> bool {
@@ -1853,6 +1844,7 @@ impl Mover {
             if prio >= priority.0 {
                 return false;
             }
+            #[cfg(test)]
             self.record_index_step();
             let c = &self.cells[index];
             let cur = c.control.load(Ordering::Acquire);
@@ -1954,6 +1946,7 @@ impl Mover {
                 }
                 return;
             };
+            #[cfg(test)]
             self.record_index_step();
             let c = &self.cells[index];
             let cur = c.control.load(Ordering::Acquire);

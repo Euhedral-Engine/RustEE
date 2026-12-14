@@ -3,7 +3,8 @@
 use super::{Chain, Frame, FrameBox, FrameError, FrameHeader, PipelineFrame, TypedFrame};
 use crate::generics::AbstractExecutor;
 use crate::impls::DefaultExecutor;
-use crate::ingest::{OutcomeSlot, reusable_slot};
+use crate::ingest::OutcomeSlot;
+use crate::ingest::pipeline_runner::reusable_slot;
 use euhedral_data_structures::pool::SinglePool;
 use std::sync::{Arc, Mutex};
 

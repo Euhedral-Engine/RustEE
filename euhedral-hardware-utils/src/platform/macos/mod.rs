@@ -16,10 +16,3 @@ pub(crate) trait Sysctl {
     /// size.
     fn integer(&self, name: &str) -> Option<u64>;
 }
-
-#[cfg(test)]
-impl Sysctl for std::collections::HashMap<&str, u64> {
-    fn integer(&self, name: &str) -> Option<u64> {
-        self.get(name).copied()
-    }
-}

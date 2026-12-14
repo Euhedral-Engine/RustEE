@@ -150,11 +150,6 @@ pub(super) struct Restore {
 }
 
 impl Restore {
-    #[cfg(test)]
-    pub(super) fn new(fd: RawFd, flags: Option<i32>) -> Self {
-        Self { fd, flags }
-    }
-
     fn restore(&mut self) {
         if let Some(flags) = self.flags.take() {
             // SAFETY: plain `fcntl(F_SETFL)` on the caller's socket while the operation owns it.
@@ -717,12 +712,6 @@ impl EpollTransport {
     /// Creates an `EpollTransport` configured from validated `options`.
     pub(crate) fn new(options: &AsyncIoOptions) -> io::Result<Self> {
         Self::with_piece_and_options(MAX_PIECE, options)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_piece(max_piece: usize) -> Self {
-        Self::with_piece_and_options(max_piece, &AsyncIoOptions::default())
-            .expect("epoll_create1 succeeded in test")
     }
 
     pub(crate) fn with_piece_and_options(

@@ -2818,32 +2818,6 @@ impl AsyncIo {
         }
     }
 
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-    fn from_engine(engine: Platform) -> Arc<Self> {
-        Self::from_engine_with(engine, AsyncIoOptions::default())
-    }
-
-    /// Builds an unattached `AsyncIo` around `engine` with validated `options` (tests).
-    #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
-    fn from_engine_with(engine: Platform, options: AsyncIoOptions) -> Arc<Self> {
-        Self::build_with(engine, options, None).expect("validated test options")
-    }
-
-    /// Builds an unattached `AsyncIo` around `transport` with validated `options` (tests).
-    #[cfg(all(test, windows))]
-    fn from_transport_with(
-        transport: Arc<win::WinTransport>,
-        options: AsyncIoOptions,
-    ) -> Arc<Self> {
-        let engine =
-            stages::IoStageEngine::unattached(transport, &options).expect("validated test options");
-        Arc::new(Self {
-            engine,
-            options,
-            attached: false,
-        })
-    }
-
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn build_with(
         engine: Platform,
@@ -2887,20 +2861,6 @@ impl AsyncIo {
         #[cfg(windows)]
         {
             self.engine.unreaped_count()
-        }
-    }
-
-    /// First partition's readiness pacing state, if enabled (test introspection).
-    #[cfg(test)]
-    pub(crate) fn first_pacing(&self) -> Option<&KeyPacing> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        match &self.inner {
-            AsyncIoInner::Uring(engine) => engine.first_pacing(),
-            AsyncIoInner::Positional(engine) => engine.first_pacing(),
-        }
-        #[cfg(windows)]
-        {
-            self.engine.first_pacing()
         }
     }
 

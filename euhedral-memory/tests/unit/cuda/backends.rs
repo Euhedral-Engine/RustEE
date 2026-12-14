@@ -7,9 +7,66 @@ use std::sync::Arc;
 use super::super::Driver;
 use super::{
     CuDevicePtr, CuStream, Device, DeviceMemory, OUT_OF_MEMORY, PinnedHost, STREAM_NON_BLOCKING,
-    StreamPool, Vmm, oom_fault,
+    StreamPool, Vmm,
 };
 use crate::{Backend, Bounds, DeferredCalls, LocationId, Place};
+
+pub(super) mod oom_fault {
+    use std::cell::Cell;
+
+    use super::super::{CuResult, OUT_OF_MEMORY};
+
+    thread_local! {
+        static REMAINING_OOMS: Cell<u32> = const { Cell::new(0) };
+        static ATTEMPTS: Cell<u32> = const { Cell::new(0) };
+        static LAST_SIZE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REMAINING_OOMS.set(0);
+            ATTEMPTS.set(0);
+            LAST_SIZE.set(0);
+        }
+    }
+
+    /// Causes the next `count` driver allocation calls on this thread to fail with
+    /// `CUDA_ERROR_OUT_OF_MEMORY`, resetting on drop.
+    pub(super) fn inject(count: u32) -> Guard {
+        REMAINING_OOMS.set(count);
+        ATTEMPTS.set(0);
+        LAST_SIZE.set(0);
+        Guard
+    }
+
+    pub(super) fn remaining() -> u32 {
+        REMAINING_OOMS.get()
+    }
+
+    pub(super) fn attempts() -> u32 {
+        ATTEMPTS.get()
+    }
+
+    pub(super) fn last_size() -> usize {
+        LAST_SIZE.get()
+    }
+
+    pub(in crate::cuda::backends) fn intercept(
+        size: usize,
+        call: impl FnOnce() -> CuResult,
+    ) -> CuResult {
+        ATTEMPTS.set(ATTEMPTS.get().saturating_add(1));
+        LAST_SIZE.set(size);
+        let left = REMAINING_OOMS.get();
+        if left > 0 {
+            REMAINING_OOMS.set(left - 1);
+            return OUT_OF_MEMORY;
+        }
+        call()
+    }
+}
 
 const DEFERRED_BYTES: u64 = 1 << 20;
 const RETRY_BYTES: u64 = 3 << 20;

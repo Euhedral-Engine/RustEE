@@ -148,25 +148,7 @@ pub struct DeferredCalls {
     frame_out: AtomicBool,
     me: Weak<DeferredCalls>,
     #[cfg(test)]
-    hooks: Hooks,
-}
-
-/// Test points between a producer's count and its offer, and after a call is counted made.
-#[cfg(test)]
-#[derive(Default)]
-struct Hooks {
-    after_count: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-    after_made: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-}
-
-#[cfg(test)]
-impl Hooks {
-    fn run(slot: &std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>) {
-        let hook = slot.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
+    hooks: tests::Hooks,
 }
 
 impl fmt::Debug for DeferredCalls {
@@ -283,7 +265,7 @@ impl DeferredCalls {
             frame_out: AtomicBool::new(false),
             me: me.clone(),
             #[cfg(test)]
-            hooks: Hooks::default(),
+            hooks: tests::Hooks::default(),
         })
     }
 
@@ -359,7 +341,7 @@ impl DeferredCalls {
         // not its call is published yet (`run_through` waits for that many calls). The count is of calls being offered too.
         let ticket = Ticket(self.queued.fetch_add(1, Ordering::AcqRel) + 1);
         #[cfg(test)]
-        Hooks::run(&self.hooks.after_count);
+        tests::Hooks::run(&self.hooks.after_count);
         self.bytes_of(place).fetch_add(bytes, Ordering::Relaxed);
         // `MpscQueue::with_pool` is unbounded and `offer` hands an item back only when a bounded queue is full, so it cannot
         // refuse. There is no recovery path on purpose: a call that was counted and not queued would never be made, and a
@@ -481,7 +463,7 @@ impl DeferredCalls {
                 .fetch_sub(call.bytes, Ordering::Relaxed);
             self.completed.store(drain.made, Ordering::Release);
             #[cfg(test)]
-            Hooks::run(&self.hooks.after_made);
+            tests::Hooks::run(&self.hooks.after_made);
         }
         // The oldest is what is left: nothing (reset, then look again, with the producers' fence), or the next call.
         self.oldest.store(0, Ordering::Relaxed);

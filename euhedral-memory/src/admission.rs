@@ -216,12 +216,14 @@ impl Planner {
         // overflow `u64` and rollback subtractions remain exact.
         let mut totals = [0u128; MAX_LOCATIONS];
         let add_list = |totals: &mut [u128], list: &[(LocationId, u64)]| {
+            #[cfg(test)]
             self.record_admit_item_visit();
             for &(loc, b) in list {
                 totals[usize::from(loc.0)] += u128::from(b);
             }
         };
         let sub_list = |totals: &mut [u128], list: &[(LocationId, u64)]| {
+            #[cfg(test)]
             self.record_admit_item_visit();
             for &(loc, b) in list {
                 totals[usize::from(loc.0)] -= u128::from(b);

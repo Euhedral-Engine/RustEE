@@ -227,23 +227,6 @@ impl<T> SlotCell<T> {
         Word(word).generation()
     }
 
-    /// The holder of a `Busy` slot issues its next piece: a new generation in `state`. Not if it
-    /// was asked to end meanwhile: that is the reason, and the slot stays as it was.
-    #[cfg(test)]
-    pub(super) fn reissue(&self, state: State) -> Result<u32, End> {
-        loop {
-            let seen = self.load();
-            debug_assert_eq!(seen.state(), State::Busy);
-            if let Some(why) = seen.end() {
-                return Err(why);
-            }
-            let new = seen.next_generation().with_state(state);
-            if self.swap(seen, new) {
-                return Ok(new.generation());
-            }
-        }
-    }
-
     /// The holder moves the slot to `state`. Going in flight after being asked to end meanwhile (a
     /// cancel or a limit while its call was being made) pins the slot if its call can be cancelled:
     /// returns `true`, and the caller cancels the call, then calls [`unpin`](Self::unpin).
@@ -602,13 +585,6 @@ impl<T> Slab<T> {
         debug_assert!(queued.is_ok(), "the unbounded queue refused a slot");
     }
 
-    /// Counts a slot as made without making its chunk, as a thread that was paused between the
-    /// two does.
-    #[cfg(test)]
-    pub(super) fn reserve_without_chunk(&self) {
-        self.made.fetch_add(1, Ordering::AcqRel);
-    }
-
     /// Slots made so far (some may not be readable yet).
     pub(super) fn made(&self) -> u32 {
         self.made.load(Ordering::Acquire).min(self.max)
@@ -640,32 +616,6 @@ impl<T> Slab<T> {
         // is freed only in `Slab::drop`.
         let ranges = unsafe { &(*node).ranges };
         lookup_range(ranges, address, size_of::<SlotCell<T>>()).0
-    }
-
-    /// Same as [`Self::slot_at`], also returning `(probes, indexed_chunks)` for complexity tests.
-    #[cfg(test)]
-    fn slot_at_counted(&self, address: usize) -> (Option<u32>, usize, usize) {
-        let node = self.index.load(Ordering::Acquire);
-        if node.is_null() {
-            return (None, 0, 0);
-        }
-        // SAFETY: `node` was published via `Box::into_raw`, is immutable after publication, and
-        // is freed only in `Slab::drop`.
-        let ranges = unsafe { &(*node).ranges };
-        let (slot, probes) = lookup_range(ranges, address, size_of::<SlotCell<T>>());
-        (slot, probes, ranges.len())
-    }
-
-    /// Returns a copy of the currently published sorted chunk spans for unit tests.
-    #[cfg(test)]
-    fn published_ranges(&self) -> Vec<ChunkRange> {
-        let node = self.index.load(Ordering::Acquire);
-        if node.is_null() {
-            return Vec::new();
-        }
-        // SAFETY: `node` was published via `Box::into_raw`, is immutable after publication, and
-        // is freed only in `Slab::drop`.
-        unsafe { (*node).ranges.to_vec() }
     }
 }
 

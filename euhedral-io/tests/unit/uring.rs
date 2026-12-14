@@ -13,10 +13,110 @@ use euhedral_graph::Clock;
 use euhedral_graph::testing::StepClock;
 
 use super::super::{
-    AsyncIoOptions, Continuation, DEFAULT_PIECE, DirEntry, DirEntryKind, IoBuf, IoDone,
-    IoDoneOwned, IoMemory, IoThen, OpOptions, ReadOptions, Then,
+    AsyncIo, AsyncIoOptions, Continuation, DEFAULT_CANCEL_RESERVE_DIVISOR, DEFAULT_MAX_RINGS,
+    DEFAULT_PIECE, DEFAULT_RING_ENTRIES, DEFAULT_SLAB_MAX_CHUNK, DEFAULT_SLAB_MIN_CHUNK, DirEntry,
+    DirEntryKind, IoBuf, IoDone, IoDoneOwned, IoMemory, IoThen, OpOptions, Platform, ReadOptions,
+    Then,
 };
 use super::*;
+
+const RING_ENTRIES: u32 = DEFAULT_RING_ENTRIES;
+const MAX_RINGS: usize = DEFAULT_MAX_RINGS;
+
+impl Ring {
+    fn new(index: u32, entries: u32) -> io::Result<Self> {
+        let uring = IoUring::builder().setup_clamp().build(entries)?;
+        Ok(Self::from_uring(
+            uring,
+            index,
+            Arc::new(IoTimeline::new(format!("io-uring-test-{index}"))),
+            DEFAULT_CANCEL_RESERVE_DIVISOR,
+            ops::MAX_OPS,
+            DEFAULT_SLAB_MIN_CHUNK,
+            DEFAULT_SLAB_MAX_CHUNK,
+        ))
+    }
+
+    fn push_raw_entry_for_test(&self, entry: squeue::Entry, enter: &Enter) {
+        let guard = self.sq.try_claim().expect("test ring sq is free");
+        {
+            // SAFETY: `guard` holds exclusive access to `self.sq`; test passes a `Nop` entry.
+            let mut sq = unsafe { self.uring.submission_shared() };
+            // SAFETY: test passes a `Nop` entry referencing no user-space memory.
+            let ok = unsafe { sq.push(&entry) }.is_ok();
+            assert!(ok, "test SQ had no room for raw entry");
+            sq.sync();
+            self.in_kernel.fetch_add(1, Ordering::AcqRel);
+        }
+        self.submit_sq(enter);
+        guard.release_seq_cst();
+    }
+}
+
+impl UringTransport {
+    /// As [`with_options`](Self::with_options), after probing that the kernel accepts an
+    /// `io_uring_enter` submission.
+    pub(crate) fn probed(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
+        Self::probed_with_options(enter, max_piece, &AsyncIoOptions::default(), 1)
+    }
+
+    fn with(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
+        Self::with_options(enter, max_piece, &AsyncIoOptions::default(), 1)
+    }
+
+    fn sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Self> {
+        Self::with_options(
+            enter,
+            max_piece,
+            &AsyncIoOptions {
+                ring_entries,
+                ..AsyncIoOptions::default()
+            },
+            1,
+        )
+    }
+
+    pub(crate) fn disable_ftruncate(&mut self) {
+        self.supports_ftruncate = false;
+    }
+}
+
+impl AsyncIo {
+    /// An `AsyncIo` on `io_uring` with `enter` in place of `io_uring_enter` and pieces of at most
+    /// `max_piece` bytes (tests).
+    fn open_with(enter: Box<Enter>, max_piece: usize) -> io::Result<Arc<Self>> {
+        Ok(Self::from_engine(Platform::Uring(UringTransport::with(
+            enter, max_piece,
+        )?)))
+    }
+
+    /// As [`open_with`](Self::open_with), with `options` (tests).
+    fn open_with_pieces(
+        enter: Box<Enter>,
+        options: crate::AsyncIoOptions,
+    ) -> io::Result<Arc<Self>> {
+        Ok(Self::from_engine_with(
+            Platform::Uring(UringTransport::with_options(enter, MAX_PIECE, &options, 1)?),
+            options,
+        ))
+    }
+
+    /// As [`open_with`](Self::open_with), with rings of `ring_entries` SQ entries (tests).
+    fn open_sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Arc<Self>> {
+        Ok(Self::from_engine(Platform::Uring(UringTransport::sized(
+            enter,
+            max_piece,
+            ring_entries,
+        )?)))
+    }
+
+    /// Native `io_uring` engine with `supports_ftruncate` forced off (tests).
+    fn open_uring_without_ftruncate() -> io::Result<Arc<Self>> {
+        let mut transport = UringTransport::native(&AsyncIoOptions::default(), 1)?;
+        transport.disable_ftruncate();
+        Ok(Self::from_engine(Platform::Uring(transport)))
+    }
+}
 
 fn lock_test<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)

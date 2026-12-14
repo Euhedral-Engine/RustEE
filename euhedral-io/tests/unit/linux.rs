@@ -1,7 +1,16 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::AsyncIo;
+use crate::{AsyncIo, IoBackend};
+
+impl Platform {
+    pub(crate) fn backend(&self) -> IoBackend {
+        match self {
+            Self::Uring(_) => IoBackend::IoUring,
+            Self::Positional(_) => IoBackend::Positional,
+        }
+    }
+}
 
 fn with_setup_error(code: i32) -> io::Result<Arc<AsyncIo>> {
     Ok(AsyncIo::from_engine(Platform::choose(
