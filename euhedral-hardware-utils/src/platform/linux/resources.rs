@@ -23,7 +23,7 @@ const V1_UNLIMITED: u64 = 1 << 62;
 const SECTOR_BYTES: u64 = 512;
 
 fn clock_ticks_per_second() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // SAFETY: sysconf has no preconditions.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
@@ -35,7 +35,7 @@ fn clock_ticks_per_second() -> u64 {
 }
 
 fn page_size() -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         // SAFETY: sysconf has no preconditions.
         let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -44,6 +44,12 @@ fn page_size() -> u64 {
         }
     }
     4096
+}
+
+enum ParsedRead<T> {
+    Valid(T),
+    Absent,
+    Failed,
 }
 
 /// The files each signal reads, chosen once so a signal never switches between sources with
@@ -244,7 +250,7 @@ impl LinuxResources {
                     |quota| Signal::valid(quota as f64 / period as f64, at),
                 )
             }
-            (Read::Text(_), None) => Signal::transient_failure(at),
+            (Read::Text(_), None) => Signal::new(0.0, at, period.validity()),
             (read, _) => signal_of(read, at, |_| None),
         };
         let period_ns = match period.get() {
@@ -256,30 +262,37 @@ impl LinuxResources {
         (quota_cpus, period_ns)
     }
 
-    fn proc_stat(&mut self) -> Option<(Option<StatLine>, HashMap<usize, StatLine>)> {
+    fn proc_stat(&mut self) -> ParsedRead<(Option<StatLine>, HashMap<usize, StatLine>)> {
         let path = self.files.proc_stat.clone();
-        let Read::Text(text) = self.read(Some(path)) else {
-            return None;
+        let text = match self.read(Some(path)) {
+            Read::Text(text) => text,
+            Read::Absent => return ParsedRead::Absent,
+            Read::Failed => return ParsedRead::Failed,
         };
         let mut aggregate = None;
         let mut cpus = HashMap::new();
         for line in text.lines().filter(|line| line.starts_with("cpu")) {
-            match parse::stat_line(line)? {
+            let Some(parsed) = parse::stat_line(line) else {
+                return ParsedRead::Failed;
+            };
+            match parsed {
                 (None, stat) => aggregate = Some(stat),
                 (Some(id), stat) => {
                     cpus.insert(id, stat);
                 }
             }
         }
-        Some((aggregate, cpus))
+        ParsedRead::Valid((aggregate, cpus))
     }
 
-    fn schedstat(&mut self) -> Option<HashMap<usize, u64>> {
+    fn schedstat(&mut self) -> ParsedRead<HashMap<usize, u64>> {
         let path = self.files.schedstat.clone();
-        let Read::Text(text) = self.read(Some(path)) else {
-            return None;
+        let text = match self.read(Some(path)) {
+            Read::Text(text) => text,
+            Read::Absent => return ParsedRead::Absent,
+            Read::Failed => return ParsedRead::Failed,
         };
-        Some(
+        ParsedRead::Valid(
             text.lines()
                 .filter(|line| line.starts_with("cpu"))
                 .filter_map(parse::schedstat_line)
@@ -377,13 +390,6 @@ impl LinuxResources {
         (sample.quota_capacity_cpus, sample.quota_period_ns) = self.quota(at);
 
         let stat = self.proc_stat();
-        let stat_failed = |at| {
-            if stat.is_none() {
-                Signal::transient_failure(at)
-            } else {
-                Signal::unsupported(at)
-            }
-        };
         if let Some(path) = self.files.cpu_stat.clone() {
             let read = self.read(Some(path));
             sample.productive_cpu_ns = self.keyed(&read, "usage_usec", 1_000, at);
@@ -394,12 +400,12 @@ impl LinuxResources {
             let read = self.read(self.files.v1_cpu_stat.clone());
             sample.scope_quota_throttled_ns = self.keyed(&read, "throttled_time", 1, at);
         } else if self.mode == CgroupMode::BareHost {
-            sample.productive_cpu_ns = match stat.as_ref().map(|(aggregate, _)| *aggregate) {
-                Some(Some(aggregate)) => {
+            sample.productive_cpu_ns = match &stat {
+                ParsedRead::Valid((Some(aggregate), _)) => {
                     Signal::valid(aggregate.busy().saturating_mul(self.ns_per_tick), at)
                 }
-                Some(None) => Signal::transient_failure(at),
-                None => stat_failed(at),
+                ParsedRead::Absent => Signal::unsupported(at),
+                ParsedRead::Valid((None, _)) | ParsedRead::Failed => Signal::transient_failure(at),
             };
         }
         let cpu_pressure = self.files.cpu_pressure.clone();
@@ -411,19 +417,20 @@ impl LinuxResources {
         for cpu in effective.iter().filter(|&cpu| cpu < self.span) {
             let signals = &mut sample.cpu_signals[cpu];
             signals.steal = match &stat {
-                Some((_, cpus)) => cpus.get(&cpu).map_or_else(
+                ParsedRead::Valid((_, cpus)) => cpus.get(&cpu).map_or_else(
                     || Signal::transient_failure(at),
                     |line| Signal::valid(line.steal.saturating_mul(self.ns_per_tick), at),
                 ),
-                None => Signal::transient_failure(at),
+                ParsedRead::Absent => Signal::unsupported(at),
+                ParsedRead::Failed => Signal::transient_failure(at),
             };
             signals.scheduler_wait = match &run_delay {
-                Some(delays) => delays.get(&cpu).map_or_else(
+                ParsedRead::Valid(delays) => delays.get(&cpu).map_or_else(
                     || Signal::transient_failure(at),
                     |&delay| Signal::valid(delay, at),
                 ),
-                None if self.files.schedstat.exists() => Signal::transient_failure(at),
-                None => Signal::unsupported(at),
+                ParsedRead::Absent => Signal::unsupported(at),
+                ParsedRead::Failed => Signal::transient_failure(at),
             };
         }
         self.sample_memory(&mut sample, at);

@@ -138,6 +138,17 @@ fn an_unreadable_root_falls_back() {
 }
 
 #[test]
+fn an_empty_sysfs_tree_falls_back_to_available_parallelism() {
+    let dir = TempDir::new("layout-empty");
+    std::fs::create_dir_all(dir.path().join("devices/system/cpu")).unwrap();
+    let topology = discover(dir.path());
+    let expected = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert!(topology.cpu_count() >= 1);
+    assert_eq!(topology.cpu_count(), expected);
+    assert!(topology.cpu_info(0).is_some());
+}
+
+#[test]
 fn offline_cpus_are_excluded() {
     let dir = TempDir::new("layout-offline");
     cpu(dir.path(), 0, Some("0"), Some("0"));

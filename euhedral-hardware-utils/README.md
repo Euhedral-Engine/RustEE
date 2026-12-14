@@ -11,7 +11,7 @@ a `PinnedThreadExecutor` runs tasks on a fixed CPU, and a `CpuInfo` describes wh
 
 | Platform | Topology | Resources | Affinity |
 |---|---|---|---|
-| Linux | sysfs | cgroups and `/proc` | exact masks (`AffinityCapability::Exact`) |
+| Linux, Android | sysfs | cgroups and `/proc` | exact masks (`AffinityCapability::Exact`) |
 | macOS | sysctl | Mach and `NSProcessInfo` | affinity tags, a locality hint only (`LocalityHint`) |
 | Windows | processor groups | job objects and process counters | group affinity (`Exact`) |
 | other | a flat fallback | none: supply a provider | unsupported |

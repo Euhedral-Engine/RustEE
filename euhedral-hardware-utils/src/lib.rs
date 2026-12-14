@@ -7,7 +7,7 @@
 //!   pressure.
 //! - [`util`]: the sparse [`CpuSet`](util::CpuSet) the other modules share.
 //!
-//! The platform back end is chosen at compile time: sysfs, cgroups and `/proc` on Linux, sysctl,
+//! The platform back end is chosen at compile time: sysfs, cgroups and `/proc` on Linux and Android, sysctl,
 //! Mach and `NSProcessInfo` on macOS, and Win32 processor groups and job objects on Windows. The
 //! upstream native library is replaced by direct system calls, so there is nothing to extract or
 //! load at run time. On any other platform the topology is a flat fallback, affinity is unsupported,

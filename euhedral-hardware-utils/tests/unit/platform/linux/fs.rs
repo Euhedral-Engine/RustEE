@@ -39,3 +39,47 @@ fn a_vanished_source_fails_and_a_never_seen_one_is_absent() {
         SignalValidity::Unsupported
     );
 }
+
+#[test]
+fn permission_denied_and_unsupported_on_unseen_sources_are_absent() {
+    let parse = |text: &str| text.trim().parse::<u64>().ok();
+    let path = Path::new("/proc/stat");
+
+    let mut denied =
+        Sources::with_reader(|_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "sandbox")));
+    assert_eq!(
+        denied.signal(Some(path), 1, parse).validity(),
+        SignalValidity::Unsupported
+    );
+
+    let mut unsupported =
+        Sources::with_reader(|_| Err(io::Error::new(io::ErrorKind::Unsupported, "disabled")));
+    assert_eq!(
+        unsupported.signal(Some(path), 2, parse).validity(),
+        SignalValidity::Unsupported
+    );
+
+    let mut corrupt =
+        Sources::with_reader(|_| Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt")));
+    assert_eq!(
+        corrupt.signal(Some(path), 3, parse).validity(),
+        SignalValidity::TransientFailure
+    );
+}
+
+#[test]
+fn permission_denied_after_seen_is_a_transient_failure() {
+    let dir = TempDir::new("sources-revoked");
+    let file = dir.path().join("value");
+    std::fs::write(&file, "7\n").unwrap();
+    let parse = |text: &str| text.trim().parse::<u64>().ok();
+
+    let mut sources = Sources::default();
+    assert_eq!(sources.signal(Some(&file), 1, parse).get(), Some(7));
+
+    sources.reader = |_| Err(io::Error::new(io::ErrorKind::PermissionDenied, "revoked"));
+    assert_eq!(
+        sources.signal(Some(&file), 2, parse).validity(),
+        SignalValidity::TransientFailure
+    );
+}

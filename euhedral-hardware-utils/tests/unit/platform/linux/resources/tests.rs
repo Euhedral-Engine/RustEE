@@ -1,7 +1,9 @@
+use super::super::fs::read_bounded;
 use super::*;
 use crate::monitor::sampling::SignalValidity;
 use crate::platform::testing::{TempDir, write};
 use crate::topology::source;
+use std::io;
 
 const V2_MOUNTINFO: &str = "29 23 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw\n";
 const CG: &str = "sys/fs/cgroup/app";
@@ -404,4 +406,331 @@ fn legacy_snapshots_difference_their_own_run_delay() {
     let second = snapshots.snapshot().unwrap();
     assert_eq!(second.pressure_per_cpu[0], 0.0);
     assert!(second.pressure_per_cpu[1] > 0.0);
+}
+
+fn bare_host_fixture(name: &str) -> TempDir {
+    let dir = TempDir::new(name);
+    let root = dir.path();
+    write(
+        root,
+        "proc/stat",
+        "cpu  10 2 5 100 1 1 1 3\ncpu0 10 2 5 100 1 1 1 3\n",
+    );
+    write(
+        root,
+        "proc/schedstat",
+        "version 15\ntimestamp 1\ncpu0 0 0 1 1 1 1 100 4000 5\n",
+    );
+    write(
+        root,
+        "proc/pressure/cpu",
+        "some avg10=0 avg60=0 avg300=0 total=3\n",
+    );
+    write(
+        root,
+        "proc/pressure/memory",
+        "some avg10=0 avg60=0 avg300=0 total=5\n",
+    );
+    write(
+        root,
+        "proc/pressure/io",
+        "some avg10=0 avg60=0 avg300=0 total=4\n",
+    );
+    write(root, "proc/meminfo", "MemTotal: 8 kB\nMemAvailable: 2 kB\n");
+    write(
+        root,
+        "proc/vmstat",
+        "pgsteal_kswapd_normal 4\npgsteal_direct_normal 1\n",
+    );
+    write(root, "proc/diskstats", "8 0 sda 1 0 8 1 1 0 8 1 0 0 0\n");
+    write(root, "sys/block/sda/device/model", "");
+    dir
+}
+
+fn assert_all_fast_signals_unsupported(sample: &FastHardwareSample) {
+    assert_eq!(
+        sample.quota_capacity_cpus.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.quota_period_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.productive_cpu_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.scope_quota_throttled_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.scope_scheduler_wait_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.scope_psi_stall_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.scope_reported_scheduler_stall_ratio.validity(),
+        SignalValidity::Unsupported
+    );
+    for (cpu, signals) in sample.cpu_signals.iter().enumerate() {
+        assert_eq!(
+            signals.scheduler_wait.validity(),
+            SignalValidity::Unsupported,
+            "cpu {cpu} scheduler_wait"
+        );
+        assert_eq!(
+            signals.psi_stall.validity(),
+            SignalValidity::Unsupported,
+            "cpu {cpu} psi_stall"
+        );
+        assert_eq!(
+            signals.reported_scheduler_stall_ratio.validity(),
+            SignalValidity::Unsupported,
+            "cpu {cpu} reported_scheduler_stall_ratio"
+        );
+        assert_eq!(
+            signals.quota_throttle.validity(),
+            SignalValidity::Unsupported,
+            "cpu {cpu} quota_throttle"
+        );
+        assert_eq!(
+            signals.steal.validity(),
+            SignalValidity::Unsupported,
+            "cpu {cpu} steal"
+        );
+        assert_eq!(
+            signals.external_contention_ratio.validity(),
+            SignalValidity::Unsupported,
+            "cpu {cpu} external_contention_ratio"
+        );
+        assert_eq!(
+            signals.runnable_per_capacity.validity(),
+            SignalValidity::Unsupported,
+            "cpu {cpu} runnable_per_capacity"
+        );
+    }
+    let memory = &sample.memory_signals;
+    assert_eq!(
+        memory.hard_limit_bytes.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        memory.high_limit_bytes.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(memory.usage_bytes.validity(), SignalValidity::Unsupported);
+    assert_eq!(
+        memory.inactive_file_bytes.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        memory.cumulative_reclaim_bytes.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        memory.memory_stall_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    let io = &sample.io_signals;
+    assert_eq!(io.productive_bytes.validity(), SignalValidity::Unsupported);
+    assert_eq!(io.stall_ns.validity(), SignalValidity::Unsupported);
+    assert_eq!(
+        io.operation_latency_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        io.completed_operations.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        io.maximum_queue_depth.validity(),
+        SignalValidity::Unsupported
+    );
+}
+
+fn assert_neutral_snapshot(snapshot: &SystemSnapshot, expected_cpus: usize) {
+    assert_eq!(snapshot.total_cpus, expected_cpus);
+    assert_eq!(snapshot.quota_cpus, expected_cpus as f64);
+    assert_eq!(snapshot.period_ns, 0);
+    assert_eq!(snapshot.cpu_usage_ns, 0);
+    assert_eq!(snapshot.cpu_throttle_ns, 0);
+    assert_eq!(snapshot.memory_limit_bytes, u64::MAX);
+    assert_eq!(snapshot.memory_usage_bytes, 0);
+    assert_eq!(snapshot.inactive_file_bytes, 0);
+    assert_eq!(snapshot.disk_io_bytes, 0);
+}
+
+fn deny_all(_path: &Path) -> io::Result<String> {
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, "sandbox"))
+}
+
+#[test]
+fn bare_host_with_missing_proc_files_degrades_to_unsupported_and_keeps_legacy_snapshot() {
+    let dir = TempDir::new("resources-empty");
+    let mut resources = provider(dir.path());
+    let sample = resources.sample_fast_at(5);
+    assert_eq!(sample.check_shape(), Ok(()));
+    assert_eq!(sample.effective_cpus, CpuSet::range(0, 4));
+    assert_all_fast_signals_unsupported(&sample);
+
+    let mut snapshots = LinuxSnapshots::new(provider(dir.path()));
+    let snapshot = snapshots
+        .snapshot()
+        .expect("missing procfs files must not poison legacy snapshots");
+    assert_neutral_snapshot(&snapshot, 4);
+}
+
+#[test]
+fn permission_denied_on_all_existing_sources_degrades_to_unsupported_and_keeps_legacy_snapshot() {
+    for dir in [bare_host_fixture("resources-denied-bare"), v2_fixture()] {
+        let mut resources = provider(dir.path());
+        resources.sources = Sources::with_reader(deny_all);
+        let sample = resources.sample_fast_at(5);
+        assert_eq!(sample.check_shape(), Ok(()));
+        assert_eq!(sample.effective_cpus, CpuSet::range(0, 4));
+        assert_all_fast_signals_unsupported(&sample);
+
+        let mut snapshot_resources = provider(dir.path());
+        snapshot_resources.sources = Sources::with_reader(deny_all);
+        let mut snapshots = LinuxSnapshots::new(snapshot_resources);
+        let snapshot = snapshots
+            .snapshot()
+            .expect("permission-denied sources must degrade to neutral legacy snapshots");
+        assert_neutral_snapshot(&snapshot, 4);
+    }
+}
+
+#[test]
+fn permission_denied_degrades_per_signal_while_preserving_readable_sources() {
+    fn deny_proc_stat_schedstat_and_cpu_psi(path: &Path) -> io::Result<String> {
+        let denied = path.ends_with("proc/stat")
+            || path.ends_with("proc/schedstat")
+            || path.ends_with("pressure/cpu");
+        if denied {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "sandbox"))
+        } else {
+            read_bounded(path)
+        }
+    }
+
+    let dir = bare_host_fixture("resources-denied-partial");
+    let mut resources = provider(dir.path());
+    resources.sources = Sources::with_reader(deny_proc_stat_schedstat_and_cpu_psi);
+    let sample = resources.sample_fast_at(5);
+    assert_eq!(sample.check_shape(), Ok(()));
+    assert_eq!(
+        sample.productive_cpu_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.scope_psi_stall_ns.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.cpu_signals[0].steal.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.cpu_signals[0].scheduler_wait.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(sample.memory_signals.hard_limit_bytes.get(), Some(8 * 1024));
+    assert_eq!(sample.memory_signals.usage_bytes.get(), Some(6 * 1024));
+    assert_eq!(
+        sample.memory_signals.cumulative_reclaim_bytes.get(),
+        Some(5 * 4096)
+    );
+    assert_eq!(sample.io_signals.productive_bytes.get(), Some(16 * 512));
+    assert_eq!(sample.io_signals.stall_ns.get(), Some(4_000));
+
+    let mut snapshot_resources = provider(dir.path());
+    snapshot_resources.sources = Sources::with_reader(deny_proc_stat_schedstat_and_cpu_psi);
+    let mut snapshots = LinuxSnapshots::new(snapshot_resources);
+    let snapshot = snapshots
+        .snapshot()
+        .expect("partial sandbox denial must keep legacy snapshots available");
+    assert_eq!(snapshot.cpu_usage_ns, 0);
+    assert_eq!(snapshot.memory_limit_bytes, 8 * 1024);
+    assert_eq!(snapshot.memory_usage_bytes, 6 * 1024);
+    assert_eq!(snapshot.disk_io_bytes, 16 * 512);
+}
+
+#[test]
+fn vanished_proc_stat_and_schedstat_remain_transient_failures() {
+    let dir = bare_host_fixture("resources-vanished-proc");
+    let mut resources = provider(dir.path());
+    let first = resources.sample_fast_at(1);
+    assert_eq!(first.productive_cpu_ns.get(), Some(19 * 10_000_000));
+    assert_eq!(first.cpu_signals[0].steal.get(), Some(3 * 10_000_000));
+    assert_eq!(first.cpu_signals[0].scheduler_wait.get(), Some(4000));
+
+    std::fs::remove_file(dir.path().join("proc/stat")).unwrap();
+    std::fs::remove_file(dir.path().join("proc/schedstat")).unwrap();
+    let second = resources.sample_fast_at(2);
+    assert_eq!(
+        second.productive_cpu_ns.validity(),
+        SignalValidity::TransientFailure
+    );
+    assert_eq!(
+        second.cpu_signals[0].steal.validity(),
+        SignalValidity::TransientFailure
+    );
+    assert_eq!(
+        second.cpu_signals[0].scheduler_wait.validity(),
+        SignalValidity::TransientFailure
+    );
+}
+
+#[test]
+fn v1_denied_cfs_period_degrades_quota_to_unsupported() {
+    fn deny_period(path: &Path) -> io::Result<String> {
+        if path.ends_with("cpu.cfs_period_us") {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "sandbox"))
+        } else {
+            read_bounded(path)
+        }
+    }
+
+    let dir = TempDir::new("resources-v1-denied-period");
+    let root = dir.path();
+    write(
+        root,
+        "proc/self/mountinfo",
+        "31 25 0:27 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n",
+    );
+    write(root, "proc/self/cgroup", "4:cpu,cpuacct:/c\n");
+    write(
+        root,
+        "sys/fs/cgroup/cpu,cpuacct/c/cpu.cfs_quota_us",
+        "150000\n",
+    );
+    write(
+        root,
+        "sys/fs/cgroup/cpu,cpuacct/c/cpu.cfs_period_us",
+        "100000\n",
+    );
+
+    let mut resources = provider(root);
+    resources.sources = Sources::with_reader(deny_period);
+    let sample = resources.sample_fast_at(5);
+    assert_eq!(
+        sample.quota_capacity_cpus.validity(),
+        SignalValidity::Unsupported
+    );
+    assert_eq!(
+        sample.quota_period_ns.validity(),
+        SignalValidity::Unsupported
+    );
+
+    let mut snapshot_resources = provider(root);
+    snapshot_resources.sources = Sources::with_reader(deny_period);
+    let snapshot = LinuxSnapshots::new(snapshot_resources)
+        .snapshot()
+        .expect("denied cfs_period_us must not poison legacy snapshots");
+    assert_eq!(snapshot.quota_cpus, 4.0);
+    assert_eq!(snapshot.period_ns, 0);
 }

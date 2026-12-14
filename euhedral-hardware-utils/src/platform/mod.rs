@@ -1,6 +1,6 @@
 //! Platform back ends, selected at compile time.
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 pub(crate) mod linux;
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -59,7 +59,7 @@ pub(crate) fn legacy_snapshot(
 }
 
 pub(crate) fn discover_topology() -> Topology {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     return linux::layout::discover(std::path::Path::new("/sys"));
     #[cfg(target_os = "macos")]
     return macos::layout::discover(&macos::system::SystemSysctl, processor_count());
@@ -73,7 +73,7 @@ pub(crate) fn discover_topology() -> Topology {
 }
 
 pub(crate) fn detailed_provider(topology: &Topology) -> Option<Box<dyn DetailedSnapshotProvider>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     return Some(Box::new(linux::resources::LinuxResources::new(topology)));
     #[cfg(target_os = "macos")]
     return Some(Box::new(macos::resources::MacosResources::new(topology)));
@@ -89,7 +89,7 @@ pub(crate) fn detailed_provider(topology: &Topology) -> Option<Box<dyn DetailedS
 }
 
 pub(crate) fn snapshot_provider() -> Option<Box<dyn SystemSnapshotProvider>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     return Some(Box::new(linux::resources::LinuxSnapshots::new(
         linux::resources::LinuxResources::new(Topology::system()),
     )));
@@ -106,7 +106,7 @@ pub(crate) fn snapshot_provider() -> Option<Box<dyn SystemSnapshotProvider>> {
 }
 
 pub(crate) fn affinity_provider() -> Option<Box<dyn AffinityProvider>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     return Some(Box::new(linux::affinity::LinuxAffinity::new(
         Topology::system().cpu_span(),
     )));

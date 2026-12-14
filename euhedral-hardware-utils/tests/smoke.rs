@@ -47,7 +47,12 @@ fn a_monitor_publishes_bounded_pressure() {
     );
     assert!((0.0..=1.0).contains(&utilization.quota_cpu_usage));
     assert!(monitor.close_timeout(Duration::from_secs(5)));
-    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+    if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    )) {
         assert!(monitor::system_snapshot().is_some());
     }
 }
