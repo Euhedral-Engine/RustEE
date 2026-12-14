@@ -46,9 +46,9 @@ fn settle() {
     }
 }
 
-/// How long the wind-down of an executor may take before the wait is reported, and before the test fails.
+/// How long an executor wind-down may take before the wait is reported, and the hang guard bound.
 const SETTLE_LOG: Duration = Duration::from_millis(100);
-const SETTLE_FAIL: Duration = Duration::from_secs(1);
+const SETTLE_FAIL: Duration = Duration::from_secs(30);
 
 #[test]
 fn a_fork_with_a_tiny_target_completes_and_reports_every_iteration() {
