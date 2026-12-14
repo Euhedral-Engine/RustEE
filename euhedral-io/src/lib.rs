@@ -4400,13 +4400,11 @@ impl LatticeSource for AsyncIo {
         }
     }
 
-    /// Runs `callback` once the completion has finished. A graceful one finishes when the last operation and
-    /// quantum have retired; a forced or kill one when the graph has completed and the ready frames are given
-    /// up. At once, on the caller, if it has; otherwise on the thread that finishes it, which may be a worker or
-    /// the thread that reaps the last operation, and the callback must not wait. A graph the lattice completes
-    /// from below (by completing its sources) fires with operations possibly pending and no give-up drain: that is
-    /// a forced fire, not proof of empty. A registration is refused, the callback handed back, while another is
-    /// registered.
+    /// Registers a callback that runs once when completion finishes, or at once on the caller's
+    /// thread if already complete. After [`complete_gracefully`](Self::complete_gracefully), it
+    /// runs once all pending operations have finished; after [`complete`](Self::complete), it runs
+    /// once un-handed-out ready frames have been given up. Refuses duplicate registration by
+    /// returning `Err(callback)` untouched. Thread safe; the callback must not wait.
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
