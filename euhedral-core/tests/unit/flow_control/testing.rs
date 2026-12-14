@@ -1,5 +1,6 @@
 //! Frames and receivers shared by the flow-control tests.
 
+use crate::flow_control::LatticeHotSource;
 use crate::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -97,5 +98,53 @@ impl LatticeReceiver for TestReceiver {
 
     fn on_error(&self, error: Failure) {
         self.errors.lock().unwrap().push(error.to_string());
+    }
+}
+
+/// A wrapper whose `add_downstream` delegates to an inner source that registers itself as the
+/// upstream instead of the wrapper.
+pub(crate) struct DelegatingWrapper {
+    inner: Arc<LatticeHotSource>,
+    propagate_complete: bool,
+    complete: AtomicBool,
+}
+
+impl DelegatingWrapper {
+    pub(crate) fn new(inner: Arc<LatticeHotSource>, propagate_complete: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            propagate_complete,
+            complete: AtomicBool::new(false),
+        })
+    }
+}
+
+impl LatticeSource for DelegatingWrapper {
+    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+        self.inner.clone().add_downstream(downstream);
+    }
+
+    fn request(&self, demand: u64) {
+        self.inner.request(demand);
+    }
+
+    fn pull(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        self.inner.pull(consumer, stop, demand)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete.load(Ordering::Acquire)
+    }
+
+    fn complete(&self) {
+        self.complete.store(true, Ordering::Release);
+        if self.propagate_complete {
+            self.inner.complete();
+        }
     }
 }

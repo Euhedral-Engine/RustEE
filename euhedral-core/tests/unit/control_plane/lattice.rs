@@ -1,9 +1,8 @@
 use super::*;
 use crate::control_plane::PlacementPicker;
 use crate::control_plane::testing::TestClone;
-use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
+use crate::flow_control::testing::{DelegatingWrapper, Fate, Fates, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
-use crate::generics::LatticeReceiver;
 use euhedral_hardware_utils::monitor::{HardwareUtilizationParts, ResourceMonitor};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
@@ -1314,47 +1313,11 @@ fn dropping_the_last_handle_of_a_closed_lattice_in_a_hot_scope_takes_no_lock() {
     assert_eq!(taken, 0, "the last drop took a lifecycle lock");
 }
 
-struct DelegatingWrapper {
-    inner: Arc<LatticeHotSource>,
-    complete: AtomicBool,
-}
-
-impl LatticeSource for DelegatingWrapper {
-    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        self.inner.clone().add_downstream(downstream);
-    }
-
-    fn request(&self, demand: u64) {
-        self.inner.request(demand);
-    }
-
-    fn pull(
-        &self,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        self.inner.pull(consumer, stop, demand)
-    }
-
-    fn is_complete(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
-    }
-
-    fn complete(&self) {
-        self.complete.store(true, Ordering::Release);
-        self.inner.complete();
-    }
-}
-
 #[test]
 fn add_upstream_refuses_wrapper_that_attaches_inner_source() {
     let fixture = Fixture::started(&ALL);
     let inner = Arc::new(LatticeHotSource::new());
-    let wrapper = Arc::new(DelegatingWrapper {
-        inner: inner.clone(),
-        complete: AtomicBool::new(false),
-    });
+    let wrapper = DelegatingWrapper::new(inner.clone(), true);
 
     assert!(matches!(
         fixture.lattice.add_upstream(wrapper.clone()),

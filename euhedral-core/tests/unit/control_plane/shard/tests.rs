@@ -1074,13 +1074,20 @@ fn stop_clears_tick_view_and_pending_clones_and_restart_delivers_ticks() {
     assert_eq!(run3_core2.updates().len(), 2);
 }
 
+/// Previous shard state captured just before `drain_and_prune` acquires `self.state`.
+struct PreparedRebalance {
+    old_clones: Vec<Option<ObjectClone>>,
+    old_handles: Vec<Option<Arc<LatticeEdge>>>,
+    generation: u64,
+}
+
 /// Installs a rebalance's new clone table and routing mapping on `shard` (the state right after
 /// `handle_topology_change` releases its lock and before `drain_and_prune` takes it), returning
 /// the previous clones, previous handles, and generation for `drain_and_prune`.
 fn install_pre_drain_rebalance(
     shard: &ControlPlaneShard,
     kept_cores: &[usize],
-) -> (Vec<Option<ObjectClone>>, Vec<Option<Arc<LatticeEdge>>>, u64) {
+) -> PreparedRebalance {
     let mut state = shard.state.lock();
     let distributor = state
         .distributor
@@ -1100,7 +1107,11 @@ fn install_pre_drain_rebalance(
     state.active_cores = kept_cores.to_vec();
     shard.publish_clones(&state);
     assert!(distributor.set_downstream_mapping(&state.active_cores, &nodes(&state.core_handles)));
-    (old_clones, old_handles, generation)
+    PreparedRebalance {
+        old_clones,
+        old_handles,
+        generation,
+    }
 }
 
 #[test]
@@ -1109,7 +1120,7 @@ fn rebalance_superseded_by_close_before_drain_retires_removed_clones() {
     let kept = fixture.clone_on(0);
     let removed = fixture.clone_on(2);
 
-    let (old_clones, old_handles, generation) = install_pre_drain_rebalance(&fixture.shard, &[0]);
+    let prepared = install_pre_drain_rebalance(&fixture.shard, &[0]);
 
     // `close()` runs before `drain_and_prune` acquires `state`: it only sees `kept`.
     fixture.shard.close();
@@ -1118,11 +1129,11 @@ fn rebalance_superseded_by_close_before_drain_retires_removed_clones() {
 
     // `drain_and_prune` sees the shard has moved on and retires only the removed clone.
     fixture.shard.drain_and_prune(
-        old_clones,
-        old_handles,
+        prepared.old_clones,
+        prepared.old_handles,
         Some(&snapshot()),
         &topology(2, &[0]),
-        generation,
+        prepared.generation,
     );
     assert_eq!(removed.closes.load(Ordering::SeqCst), 1);
     assert_eq!(kept.closes.load(Ordering::SeqCst), 1);
@@ -1136,17 +1147,17 @@ fn rebalance_superseded_by_close_with_held_routing_defers_removed_clone_retireme
     let distributor = fixture.shard.state.lock().distributor.clone().unwrap();
     let held = distributor.hold_routing();
 
-    let (old_clones, old_handles, generation) = install_pre_drain_rebalance(&fixture.shard, &[0]);
+    let prepared = install_pre_drain_rebalance(&fixture.shard, &[0]);
     fixture.shard.close();
     assert_eq!(kept.closes.load(Ordering::SeqCst), 1);
     assert!(!removed.is_closed());
 
     fixture.shard.drain_and_prune(
-        old_clones,
-        old_handles,
+        prepared.old_clones,
+        prepared.old_handles,
         Some(&snapshot()),
         &topology(2, &[0]),
-        generation,
+        prepared.generation,
     );
     // The held routing generation still references core 2's old handle.
     assert!(!removed.is_closed());
@@ -1162,7 +1173,7 @@ fn rebalance_superseded_by_restart_before_drain_retires_only_removed_clones() {
     let kept = fixture.clone_on(0);
     let removed = fixture.clone_on(2);
 
-    let (old_clones, old_handles, generation) = install_pre_drain_rebalance(&fixture.shard, &[0]);
+    let prepared = install_pre_drain_rebalance(&fixture.shard, &[0]);
 
     // Stop and restart before `drain_and_prune` takes the lock: `started` is true again, but
     // `generation` has advanced.
@@ -1175,11 +1186,11 @@ fn rebalance_superseded_by_restart_before_drain_retires_only_removed_clones() {
     let restarted_2 = fixture.clone_on(2);
 
     fixture.shard.drain_and_prune(
-        old_clones,
-        old_handles,
+        prepared.old_clones,
+        prepared.old_handles,
         Some(&snapshot()),
         &topology(2, &[0]),
-        generation,
+        prepared.generation,
     );
     assert_eq!(removed.closes.load(Ordering::SeqCst), 1);
     assert_eq!(kept.closes.load(Ordering::SeqCst), 1);

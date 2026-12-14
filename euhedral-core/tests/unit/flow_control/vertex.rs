@@ -1,5 +1,5 @@
 use super::*;
-use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
+use crate::flow_control::testing::{DelegatingWrapper, Fate, Fates, TestReceiver, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
 use crate::frames::BenchmarkFrame;
 use crate::generics::{DownstreamSlot, LatticeTerminal, SourceCell};
@@ -2841,54 +2841,6 @@ fn active_fast_routes_sparse_downstream_ids_for_builtin_and_custom_routers() {
     assert_eq!(cr3.received(), [77]);
 
     registry.remove_reader();
-}
-
-/// A wrapper whose `add_downstream` delegates to an inner source that registers itself as the
-/// upstream instead of the wrapper.
-struct DelegatingWrapper {
-    inner: Arc<LatticeHotSource>,
-    propagate_complete: bool,
-    complete: AtomicBool,
-}
-
-impl DelegatingWrapper {
-    fn new(inner: Arc<LatticeHotSource>, propagate_complete: bool) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            propagate_complete,
-            complete: AtomicBool::new(false),
-        })
-    }
-}
-
-impl LatticeSource for DelegatingWrapper {
-    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
-        self.inner.clone().add_downstream(downstream);
-    }
-
-    fn request(&self, demand: u64) {
-        self.inner.request(demand);
-    }
-
-    fn pull(
-        &self,
-        consumer: &mut dyn FnMut(FrameBox),
-        stop: &mut dyn FnMut(&FrameBox) -> bool,
-        demand: u64,
-    ) -> u64 {
-        self.inner.pull(consumer, stop, demand)
-    }
-
-    fn is_complete(&self) -> bool {
-        self.complete.load(Ordering::Acquire)
-    }
-
-    fn complete(&self) {
-        self.complete.store(true, Ordering::Release);
-        if self.propagate_complete {
-            self.inner.complete();
-        }
-    }
 }
 
 #[test]
