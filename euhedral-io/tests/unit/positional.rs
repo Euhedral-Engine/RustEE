@@ -85,12 +85,6 @@ impl PollEmit for NoopSink {
     }
 
     fn note_lost(&mut self) {}
-
-    fn is_killing(&self) -> bool {
-        false
-    }
-
-    fn note_killed(&mut self) {}
 }
 
 /// `Epoll` opens with `EPOLL_CLOEXEC` and closes its descriptor on drop.

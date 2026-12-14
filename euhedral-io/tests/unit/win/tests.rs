@@ -1591,10 +1591,6 @@ fn a_packet_that_arrives_while_its_call_is_returning_waits_for_the_next_poll() {
             self.0 += 1;
         }
         fn note_lost(&mut self) {}
-        fn is_killing(&self) -> bool {
-            false
-        }
-        fn note_killed(&mut self) {}
     }
 
     let h = Harness::new();

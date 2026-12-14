@@ -4,7 +4,9 @@
 //! a [`ControlPlaneLattice`], or [`AsyncIo::unattached`] (or [`AsyncIo::open`] /
 //! [`AsyncIo::open_with_options`]) to drive via [`AsyncIo::source`], [`LatticeSource`], or
 //! hand-driven [`AsyncIo::reap`] + `pull`. Call [`AsyncIo::complete_gracefully`] to drain
-//! in-flight operations cleanly, or [`AsyncIo::complete`] for immediate shutdown.
+//! in-flight operations cleanly, [`AsyncIo::kill_all_and_complete`] to cancel active operations
+//! while still delivering each continuation once, or [`AsyncIo::complete`] for immediate shutdown;
+//! register a drained callback with [`AsyncIo::on_complete`].
 //!
 //! | Platform | Backend | Module |
 //! |---|---|---|
@@ -2709,7 +2711,14 @@ impl AsyncIo {
     }
 
     /// Stops accepting new submissions and keeps work sources open until [`pending`](Self::pending)
-    /// reaches zero, then completes gracefully. Idempotent and thread safe.
+    /// reaches zero, then completes gracefully and fires [`on_complete`](Self::on_complete) once.
+    ///
+    /// Already-submitted operations finish normally and deliver their continuations. On an
+    /// unattached instance with nothing pending, completion finishes on the first empty visit
+    /// (`pull`, `request`, or `reap`). Escalating to
+    /// [`kill_all_and_complete`](Self::kill_all_and_complete) cancels any remaining in-flight
+    /// operations; [`complete`](Self::complete) forces immediate shutdown. Idempotent and thread
+    /// safe.
     pub fn complete_gracefully(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
@@ -2722,11 +2731,40 @@ impl AsyncIo {
         }
     }
 
-    /// Forced immediate shutdown: refuses new submissions, completes at once, and gives up any
-    /// un-handed-out ready frames (sending alive frames to [`AsyncIoOptions::dead_letters`] with
+    /// Stops accepting new submissions, cancels every active operation, and completes once all
+    /// in-flight operations have drained and delivered their continuations.
+    ///
+    /// Each active operation's continuation runs once with its outcome (a [`Cancelled`] error, or
+    /// its real completion if it finished before cancellation took effect), releasing its owned
+    /// buffers and captures before [`on_complete`](Self::on_complete) fires. When already idle
+    /// (`pending() == 0` with no active deadline timers), [`is_complete`](Self::is_complete)
+    /// becomes `true` and [`on_complete`](Self::on_complete) fires immediately. May follow
+    /// [`complete_gracefully`](Self::complete_gracefully) to cancel remaining in-flight work.
+    /// Idempotent and thread safe.
+    pub fn kill_all_and_complete(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        match &self.inner {
+            AsyncIoInner::Uring(engine) => engine.kill_all_and_complete(),
+            AsyncIoInner::Positional(engine) => engine.kill_all_and_complete(),
+        }
+        #[cfg(windows)]
+        {
+            self.engine.kill_all_and_complete();
+        }
+    }
+
+    /// Forced immediate shutdown: refuses new submissions, completes at once, and fires
+    /// [`on_complete`](Self::on_complete) once ready frames have been released.
+    ///
+    /// Un-handed-out ready frames are given up without calling any frame lifecycle method (alive
+    /// frames go to [`AsyncIoOptions::dead_letters`] with
     /// [`DeadLetterReason::SourceDropped`](euhedral_core::ingest::DeadLetterReason::SourceDropped)
-    /// and dropping dead frames plainly without calling any
-    /// frame lifecycle method). Idempotent and thread safe.
+    /// and dead frames are dropped plainly). Un-reaped in-flight operations are abandoned without
+    /// invoking their continuations: on kernel-ring transports (`io_uring`, Windows `IoRing`/IOCP),
+    /// in-kernel DMA buffers stay pinned for safety until reaped or ring teardown rather than
+    /// being freed early. Prefer [`kill_all_and_complete`](Self::kill_all_and_complete) when
+    /// in-flight continuations must run and release caller buffers before shutdown finishes.
+    /// Idempotent and thread safe.
     pub fn complete(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         match &self.inner {
@@ -2736,6 +2774,47 @@ impl AsyncIo {
         #[cfg(windows)]
         {
             self.engine.complete();
+        }
+    }
+
+    /// Returns `true` once completion has finished after
+    /// [`complete_gracefully`](Self::complete_gracefully),
+    /// [`kill_all_and_complete`](Self::kill_all_and_complete), or [`complete`](Self::complete).
+    /// Thread safe.
+    pub fn is_complete(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        match &self.inner {
+            AsyncIoInner::Uring(engine) => engine.is_complete(),
+            AsyncIoInner::Positional(engine) => engine.is_complete(),
+        }
+        #[cfg(windows)]
+        {
+            self.engine.is_complete()
+        }
+    }
+
+    /// Registers a one-shot callback that runs once after completion finishes, or immediately on
+    /// the caller's thread if already complete.
+    ///
+    /// Runs after all pending operations have drained under
+    /// [`complete_gracefully`](Self::complete_gracefully) or
+    /// [`kill_all_and_complete`](Self::kill_all_and_complete), or once un-handed-out ready frames
+    /// have been given up under [`complete`](Self::complete). Thread safe; `callback` must not
+    /// wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(callback)` untouched if a callback is already registered or another
+    /// registration is in progress.
+    pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        match &self.inner {
+            AsyncIoInner::Uring(engine) => engine.on_complete(callback),
+            AsyncIoInner::Positional(engine) => engine.on_complete(callback),
+        }
+        #[cfg(windows)]
+        {
+            self.engine.on_complete(callback)
         }
     }
 
@@ -4378,33 +4457,14 @@ impl LatticeSource for AsyncIo {
         AsyncIo::complete(self);
     }
 
+    /// Whether completion has finished; delegates to [`AsyncIo::is_complete`].
     fn is_complete(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        match &self.inner {
-            AsyncIoInner::Uring(engine) => engine.is_complete(),
-            AsyncIoInner::Positional(engine) => engine.is_complete(),
-        }
-        #[cfg(windows)]
-        {
-            self.engine.is_complete()
-        }
+        AsyncIo::is_complete(self)
     }
 
-    /// Registers a callback that runs once when completion finishes, or at once on the caller's
-    /// thread if already complete. After [`complete_gracefully`](Self::complete_gracefully), it
-    /// runs once all pending operations have finished; after [`complete`](Self::complete), it runs
-    /// once un-handed-out ready frames have been given up. Refuses duplicate registration by
-    /// returning `Err(callback)` untouched. Thread safe; the callback must not wait.
+    /// Registers a one-shot completion callback; delegates to [`AsyncIo::on_complete`].
     fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        match &self.inner {
-            AsyncIoInner::Uring(engine) => engine.on_complete(callback),
-            AsyncIoInner::Positional(engine) => engine.on_complete(callback),
-        }
-        #[cfg(windows)]
-        {
-            self.engine.on_complete(callback)
-        }
+        AsyncIo::on_complete(self, callback)
     }
 }
 
