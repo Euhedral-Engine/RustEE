@@ -10,11 +10,11 @@
 //! - [`U32SlotMap`]: fixed power-of-two capacity open-addressing `u32 -> usize` hash map with
 //!   bitmask indexing and tombstone-free backward-shift deletion.
 
-mod index_pool;
-mod indexed_heap;
-mod intrusive_list;
-mod slab;
-mod u32_slot_map;
+pub mod index_pool;
+pub mod indexed_heap;
+pub mod intrusive_list;
+pub mod slab;
+pub mod u32_slot_map;
 
 pub use index_pool::IndexPool;
 pub use indexed_heap::{IndexedHeap, IndexedHeapIter};

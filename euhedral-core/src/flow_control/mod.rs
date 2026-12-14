@@ -10,36 +10,33 @@
 //! - [`UpstreamRegistry`]: the [`UpstreamHandle`]s feeding a lattice and the workers servicing
 //!   them, each through its own [`UpstreamQueue`].
 
-mod edge;
-mod hot_receiver;
-mod hot_source;
-mod placement;
-mod registry;
+pub mod edge;
+pub mod hot_receiver;
+pub mod hot_source;
+pub mod placement;
+pub mod registry;
 #[cfg(test)]
 #[path = "../../tests/unit/flow_control/testing.rs"]
 pub(crate) mod testing;
-mod upstream_queue;
+pub mod upstream_queue;
 #[cfg(test)]
 pub(crate) use upstream_queue::note_routed_push;
-mod vertex;
-mod views;
+pub mod vertex;
+pub mod views;
 
-pub use edge::{LatticeEdge, LatticeNode, Retirement};
+pub use edge::{LatticeEdge, LatticeNode, Retirement, fail_no_downstream, no_downstream};
 pub use hot_receiver::{LatticeHotReceiver, PushHook, Response};
 pub use hot_source::LatticeHotSource;
 pub use placement::{Placement, PlacementPolicy, PlacementView, SetBeforeStart};
-pub(crate) use registry::ThreadQueueHandle;
-pub use registry::UpstreamRegistry;
+pub use registry::{ThreadQueueHandle, UpstreamRegistry};
 pub use upstream_queue::{
-    Claim, PullBucketDivisionMode, UpstreamHandle, UpstreamQueue, decay_contention,
+    Claim, ClaimKey, PullBucketDivisionMode, UpstreamHandle, UpstreamQueue, decay_contention,
 };
-pub(crate) use vertex::Router;
 pub use vertex::{
-    IngestError, LatticeClosed, LatticeVertex, RoutingFunction, RoutingState, UpstreamInterceptor,
-    route_by_hash,
+    IngestError, LatticeClosed, LatticeVertex, Router, RoutingFunction, RoutingState,
+    UpstreamInterceptor, route_by_hash,
 };
-pub(crate) use views::ViewHandle;
-pub use views::{Cell, View};
+pub use views::{Cell, View, ViewHandle};
 
 /// How close to its [origin](crate::frames::FrameHeader::origin) a frame must stay.
 ///

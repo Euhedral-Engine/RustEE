@@ -1,3 +1,5 @@
+//! Per-thread non-cryptographic SplitMix64 random number generator.
+
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -11,8 +13,10 @@ fn seed() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
-/// The next value of a per-thread SplitMix64 stream, standing in for `ThreadLocalRandom.nextLong()`.
-pub(crate) fn next_u64() -> u64 {
+/// Returns the next value from this thread's SplitMix64 stream.
+///
+/// Thread safe: each thread keeps its own independent state with no synchronization.
+pub fn next_u64() -> u64 {
     STATE.with(|state| {
         let next = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
         state.set(next);

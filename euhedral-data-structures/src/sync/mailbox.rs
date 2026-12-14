@@ -1,3 +1,6 @@
+//! A single-slot, latest-wins lock-free hand-off cell.
+
+use std::fmt;
 use std::marker::PhantomData;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -7,7 +10,9 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// Writers publish by swapping in a freshly boxed value and dropping any superseded value; the
 /// consumer swaps the slot back to null and takes sole ownership of the value. Nothing is shared
 /// between threads after a hand-off, and dropping the mailbox frees any undrained value.
-pub(crate) struct Mailbox<T> {
+///
+/// Thread safe: `Send` and `Sync` whenever `T: Send`.
+pub struct Mailbox<T> {
     ptr: AtomicPtr<T>,
     _marker: PhantomData<*mut T>,
 }
@@ -22,7 +27,7 @@ unsafe impl<T: Send> Sync for Mailbox<T> {}
 
 impl<T> Mailbox<T> {
     /// An empty mailbox.
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             ptr: AtomicPtr::new(ptr::null_mut()),
             _marker: PhantomData,
@@ -30,13 +35,13 @@ impl<T> Mailbox<T> {
     }
 
     /// Publishes `value`, dropping any undrained value it supersedes, with `AcqRel` ordering.
-    pub(crate) fn replace(&self, value: T) {
+    pub fn replace(&self, value: T) {
         self.replace_with(value, Ordering::AcqRel);
     }
 
     /// Publishes `value`, dropping any undrained value it supersedes, with `SeqCst` ordering for
-    /// Dekker pairing with a [`ClaimCell`](euhedral_data_structures::sync::ClaimCell) release.
-    pub(crate) fn replace_seq_cst(&self, value: T) {
+    /// Dekker pairing with a [`ClaimCell`](super::ClaimCell) release.
+    pub fn replace_seq_cst(&self, value: T) {
         self.replace_with(value, Ordering::SeqCst);
     }
 
@@ -52,7 +57,7 @@ impl<T> Mailbox<T> {
 
     /// Takes the pending value if present. Allocates nothing and avoids an atomic read-modify-write
     /// when the slot is empty.
-    pub(crate) fn take(&self) -> Option<T> {
+    pub fn take(&self) -> Option<T> {
         if self.ptr.load(Ordering::Acquire).is_null() {
             return None;
         }
@@ -65,7 +70,7 @@ impl<T> Mailbox<T> {
     }
 
     /// Whether the slot is empty, observed with `SeqCst` ordering for Dekker re-checks.
-    pub(crate) fn is_empty_seq_cst(&self) -> bool {
+    pub fn is_empty_seq_cst(&self) -> bool {
         self.ptr.load(Ordering::SeqCst).is_null()
     }
 }
@@ -73,6 +78,14 @@ impl<T> Mailbox<T> {
 impl<T> Default for Mailbox<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl<T> fmt::Debug for Mailbox<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mailbox")
+            .field("empty", &self.ptr.load(Ordering::Relaxed).is_null())
+            .finish()
     }
 }
 
@@ -86,6 +99,6 @@ impl<T> Drop for Mailbox<T> {
     }
 }
 
-#[cfg(test)]
-#[path = "../../tests/unit/internal/mailbox.rs"]
+#[cfg(all(test, not(loom)))]
+#[path = "../../tests/unit/sync/mailbox.rs"]
 mod tests;

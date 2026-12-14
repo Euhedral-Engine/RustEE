@@ -9,9 +9,8 @@
 
 pub mod byte_hasher;
 pub mod hasher_api;
+pub mod primitives;
 pub mod string_hasher;
-
-mod primitives;
 
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]

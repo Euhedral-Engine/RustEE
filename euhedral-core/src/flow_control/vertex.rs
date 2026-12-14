@@ -2,7 +2,7 @@
 //!
 //! A vertex publishes its routing table as a [`RoutingState`], one generation at a time, as Java's `LatticeVertex`
 //! publishes its `routingState`. The generation lives in a cell of the lattice's registry (see
-//! [`Cell`](super::views::Cell)): a remap builds the next one under the rebalance lock and sends it, through a queue,
+//! [`Cell`]): a remap builds the next one under the rebalance lock and sends it, through a queue,
 //! to every worker, which applies it to its own view at the start of its next cycle or read. A push reads its
 //! worker's view: no atomic and no reference count, where Java's reader count (`admission`) is a compare-and-set up
 //! and a decrement down on a line every pusher shares.
@@ -15,7 +15,7 @@ use super::RoutingPolicy;
 use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement, fail_no_downstream};
 use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
-use super::upstream_queue::{Claim, UpstreamHandle, note_routed_push};
+use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
@@ -43,10 +43,14 @@ use std::thread;
 pub type RoutingFunction = Arc<dyn Fn(&FrameBox, &RoutingState) -> usize + Send + Sync>;
 
 /// How a vertex selects an active downstream index for a frame.
-pub(crate) enum Router {
+pub enum Router {
+    /// Routes by the frame's routing hash.
     ByHash,
+    /// Routes to the origin's socket when active and required by the policy, otherwise by hash.
     Socket,
+    /// Routes to the origin's core when active and required by the policy, otherwise by rotated hash.
     ShardCore,
+    /// Routes using a caller-supplied [`RoutingFunction`].
     Custom(RoutingFunction),
 }
 
@@ -330,7 +334,7 @@ impl LatticeVertex {
     }
 
     /// Like [`with_routing`](Self::with_routing), using a built-in concrete [`Router`].
-    pub(crate) fn with_router(
+    pub fn with_router(
         registry: &Arc<UpstreamRegistry>,
         name: impl Into<String>,
         downstream_count: usize,
@@ -1012,9 +1016,6 @@ impl Error for SharedFailure {
 /// An action [`LatticeReceiver::serialize`] hands to the interceptor.
 type Action = Box<dyn FnOnce() + Send>;
 
-/// Where the interceptor's claim ids come from. Zero is the id of a handle with no claim of its own.
-static CLAIM_IDS: AtomicU64 = AtomicU64::new(1);
-
 /// Concrete dispatch handle for an upstream [`LatticeSource`], resolved once at attach time.
 enum FastSource {
     Queue(Arc<QueueSource>),
@@ -1178,8 +1179,8 @@ pub struct UpstreamInterceptor {
     registry: Arc<UpstreamRegistry>,
     log_target: String,
     sequence: u64,
-    /// The id a [`Claim`] taken from this interceptor carries.
-    claim_id: u64,
+    /// Unforgeable key minting and verifying [`Claim`]s taken from this interceptor.
+    claim_key: ClaimKey,
     wip: CachePadded<AtomicU64>,
     /// The vertex, while a `request` on this interceptor runs: written by the claim holder, read by its pushes.
     serving: AtomicPtr<LatticeVertex>,
@@ -1218,7 +1219,7 @@ impl UpstreamInterceptor {
             registry: vertex.edge.registry().clone(),
             log_target: vertex.name.clone(),
             sequence: vertex.upstream_sequence.fetch_add(1, Ordering::Relaxed),
-            claim_id: CLAIM_IDS.fetch_add(1, Ordering::Relaxed),
+            claim_key: ClaimKey::new(),
             wip: CachePadded::new(AtomicU64::new(0)),
             serving: AtomicPtr::new(ptr::null_mut()),
             serving_by: AtomicU64::new(0),
@@ -1348,9 +1349,8 @@ impl UpstreamInterceptor {
     /// Checks that `claim` was taken from this interceptor.
     #[inline]
     fn assert_own(&self, claim: &Claim) {
-        assert_eq!(
-            claim.owner(),
-            self.claim_id,
+        assert!(
+            self.claim_key.owns(claim),
             "a claim is serviced only by the handle it was taken from"
         );
     }
@@ -1406,7 +1406,7 @@ impl UpstreamInterceptor {
 
     #[inline]
     pub(crate) fn try_acquire_direct(&self) -> Option<Claim> {
-        (self.wip.fetch_add(1, Ordering::SeqCst) == 0).then(|| Claim::new(self.claim_id))
+        (self.wip.fetch_add(1, Ordering::SeqCst) == 0).then(|| self.claim_key.mint())
     }
 
     #[inline]
@@ -1453,9 +1453,9 @@ impl UpstreamInterceptor {
                             && !here.is_some_and(|here| locality_allows(&frame, here, None))
                         {
                             match vertex.route_frame(frame, false) {
-                                Ok(()) => note_routed_push(self.claim_id, true),
+                                Ok(()) => note_routed_push(self.claim_key.id(), true),
                                 Err(frame) => {
-                                    note_routed_push(self.claim_id, false);
+                                    note_routed_push(self.claim_key.id(), false);
                                     frame.do_finally_with_error(unroutable());
                                 }
                             }
@@ -1503,7 +1503,7 @@ impl UpstreamInterceptor {
         self.serving.store(ptr::null_mut(), Ordering::Relaxed);
         let pushed = self.serving_pushed.load(Ordering::Relaxed);
         if pushed != 0 {
-            note_routed_push(self.claim_id, pushed == 2);
+            note_routed_push(self.claim_key.id(), pushed == 2);
         }
         drop(vertex);
         if requested.is_err() {
@@ -1534,9 +1534,9 @@ impl UpstreamInterceptor {
             None => Err(frame),
         };
         match routed {
-            Ok(()) => note_routed_push(self.claim_id, true),
+            Ok(()) => note_routed_push(self.claim_key.id(), true),
             Err(frame) => {
-                note_routed_push(self.claim_id, false);
+                note_routed_push(self.claim_key.id(), false);
                 fail_unroutable(frame);
             }
         }

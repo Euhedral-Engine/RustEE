@@ -44,7 +44,9 @@ impl FlowStats {
 
 /// [`FlowStats`] one writer publishes and any reader reads whole, through a sequence lock: the
 /// writer never waits, and a reader retries a read that a write overlapped.
-pub(crate) struct PublishedFlow {
+///
+/// Thread safe for one writer and any number of concurrent readers.
+pub struct PublishedFlow {
     inner: CachePadded<Inner>,
 }
 
@@ -55,7 +57,8 @@ struct Inner {
 }
 
 impl PublishedFlow {
-    pub(crate) fn new() -> Self {
+    /// Creates an unpublished flow cell whose [`read`](Self::read) returns `None` until published.
+    pub fn new() -> Self {
         Self {
             inner: CachePadded::new(Inner {
                 sequence: AtomicU64::new(0),
@@ -66,7 +69,7 @@ impl PublishedFlow {
 
     /// Publishes `stats`. Only one thread may publish.
     #[inline]
-    pub(crate) fn publish(&self, stats: &FlowStats) {
+    pub fn publish(&self, stats: &FlowStats) {
         let inner = &*self.inner;
         let sequence = inner.sequence.load(Ordering::Relaxed);
         inner.sequence.store(sequence + 1, Ordering::Relaxed);
@@ -85,7 +88,7 @@ impl PublishedFlow {
     }
 
     /// The last statistics published, `None` before any (or if writes kept overlapping the read).
-    pub(crate) fn read(&self) -> Option<FlowStats> {
+    pub fn read(&self) -> Option<FlowStats> {
         let inner = &*self.inner;
         for _ in 0..READ_ATTEMPTS {
             let before = inner.sequence.load(Ordering::Acquire);
@@ -113,6 +116,12 @@ impl PublishedFlow {
             }
         }
         None
+    }
+}
+
+impl Default for PublishedFlow {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

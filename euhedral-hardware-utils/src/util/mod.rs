@@ -3,7 +3,7 @@
 //! `UnmodifiableDoubleArray` has no counterpart: a `Box<[f64]>` handed out as `&[f64]` is already
 //! immutable, so the records that carried one expose slices instead.
 
-pub(crate) mod cpu_set;
+pub mod cpu_set;
 
 pub use cpu_set::{CpuSet, Iter as CpuSetIter};
 

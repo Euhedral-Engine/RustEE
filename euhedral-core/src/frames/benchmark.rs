@@ -1,5 +1,5 @@
 use super::{Frame, FrameHeader, TypedFrame};
-use crate::internal::random;
+use crate::utils::random;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 

@@ -113,9 +113,10 @@ impl AtomicDouble {
         self.add_with(val, Ordering::SeqCst)
     }
 
-    /// Add with release ordering on success. Only the padded arrays and adders use it.
+    /// Atomically adds `val` (`Release` on success, `Relaxed` on failure) and returns the previous
+    /// value.
     #[inline]
-    pub(crate) fn get_and_add_release(&self, val: f64) -> f64 {
+    pub fn get_and_add_release(&self, val: f64) -> f64 {
         self.add_with(val, Ordering::Release)
     }
 

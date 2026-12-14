@@ -8,10 +8,10 @@ use crate::flow_control::{
 };
 use crate::frames::FrameBox;
 use crate::generics::LatticeSource;
-use crate::internal::task_pool::TaskPool;
 use crate::metrics::{MetricsRegistry, MetricsSnapshot};
 use crate::utils::spin_wait;
-use euhedral_data_structures::sync::{ClaimCell, HotScope, LifecycleMutex};
+use crate::utils::task_pool::TaskPool;
+use euhedral_data_structures::sync::{ClaimCell, HotScope, LifecycleMutex, Waiters};
 use euhedral_hardware_utils::monitor::{
     HardwareUtilization, MonitorError, ResourceMonitor, SocketSnapshot,
 };
@@ -24,7 +24,7 @@ use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::thread::{self, Thread};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Sentinel value for [`ControlPlaneLattice::version`] and [`UpdateState::placed_version`] before
@@ -181,14 +181,14 @@ struct UpdateState {
 /// waiters.
 struct UpdateGate {
     state: AtomicU64,
-    waiters: LifecycleMutex<Vec<Thread>>,
+    waiters: Waiters,
 }
 
 impl UpdateGate {
     const fn new() -> Self {
         Self {
             state: AtomicU64::new(0),
-            waiters: LifecycleMutex::new(Vec::new()),
+            waiters: Waiters::new(),
         }
     }
 
@@ -249,20 +249,8 @@ impl UpdateGate {
 
     /// Cold wait until every in-flight update entered before `CLOSED` or `RESETTING` has exited.
     fn wait_until_drained(&self) {
-        loop {
-            if self.state.load(Ordering::SeqCst) & GATE_IN_FLIGHT_MASK == 0 {
-                return;
-            }
-            {
-                let mut waiters = self.waiters.lock();
-                if self.state.load(Ordering::SeqCst) & GATE_IN_FLIGHT_MASK == 0 {
-                    return;
-                }
-                waiters.push(thread::current());
-            }
-            #[allow(clippy::disallowed_methods, reason = "LIFECYCLE(C16)")]
-            thread::park();
-        }
+        self.waiters
+            .park_until(|| self.state.load(Ordering::SeqCst) & GATE_IN_FLIGHT_MASK == 0);
     }
 }
 
@@ -273,13 +261,7 @@ impl Drop for UpdateGateGuard<'_> {
         let prev = self.0.state.fetch_sub(1, Ordering::SeqCst);
         if prev & GATE_IN_FLIGHT_MASK == 1 && prev & (GATE_CLOSED_BIT | GATE_RESETTING_BIT) != 0 {
             let _cold = HotScope::leave();
-            let waiters = {
-                let mut waiters = self.0.waiters.lock();
-                std::mem::take(&mut *waiters)
-            };
-            for waiter in waiters {
-                waiter.unpark();
-            }
+            self.0.waiters.wake_all();
         }
     }
 }

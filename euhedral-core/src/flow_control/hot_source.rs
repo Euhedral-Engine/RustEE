@@ -1,13 +1,13 @@
 //! A source its owner pushes frames into by hand.
 //!
-//! The source keeps its state in one word, `downstream`: null while it is open with no receiver, a [`Link`] while a
-//! receiver is attached, and [`COMPLETE`] once it has completed. Java keeps two words, `complete` and `downstream`,
+//! The source keeps its state in one word, `downstream`: null while it is open with no receiver, a `Link` while a
+//! receiver is attached, and `COMPLETE` once it has completed. Java keeps two words, `complete` and `downstream`,
 //! and sets them in two steps; with one word `complete` and `add_downstream` are each a single atomic step, so
 //! however they race, a receiver is either refused, or attached and told `on_complete` once if the source ends
 //! complete.
 //!
 //! A receiver that is detached may still be in the hands of a pusher that read it just before, and Java's collector
-//! keeps it alive; here the receiver stays in its [`Link`] until the source drops. The link is installed once, removed
+//! keeps it alive; here the receiver stays in its `Link` until the source drops. The link is installed once, removed
 //! once (by `complete`), and then kept in `retired`, which is read again only when the source drops. A
 //! complete source stays complete and refuses a new downstream.
 

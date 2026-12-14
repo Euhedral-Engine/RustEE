@@ -4,12 +4,15 @@
 //! The free functions here act on the calling thread through one process-wide
 //! [`AffinityController`] built lazily over [`Topology::system`] and this platform's provider.
 
-mod controller;
-mod executor;
+pub mod controller;
+pub mod executor;
 pub mod masks;
 
 pub use controller::{AffinityController, ControllerError, ManagedCpuBinding};
-pub use executor::{ExecutorError, PinnedThreadExecutor, Rejected, TaskInterrupt, is_interrupted};
+pub use executor::{
+    ExecutorError, PinnedThreadExecutor, Registry, Rejected, TaskBinding, TaskInterrupt,
+    is_interrupted,
+};
 
 use crate::topology::{CpuInfo, Topology};
 use crate::util::CpuSet;

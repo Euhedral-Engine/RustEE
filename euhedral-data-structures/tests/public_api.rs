@@ -1,0 +1,294 @@
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "public-API test fixtures synchronize peer threads with gates"
+)]
+
+use euhedral_data_structures::atomics::atomic_double::AtomicDouble;
+use euhedral_data_structures::atomics::closable_count::ClosableCount;
+use euhedral_data_structures::atomics::padded_atomic_double::PaddedAtomicDouble;
+use euhedral_data_structures::atomics::padded_atomic_double_array::PaddedAtomicDoubleArray;
+use euhedral_data_structures::atomics::padded_atomic_long::PaddedAtomicLong;
+use euhedral_data_structures::atomics::padded_atomic_long_array::PaddedAtomicLongArray;
+use euhedral_data_structures::atomics::padded_double_adder::PaddedDoubleAdder;
+use euhedral_data_structures::atomics::padded_long_adder::PaddedLongAdder;
+use euhedral_data_structures::atomics::padding::CachePadded;
+use euhedral_data_structures::collections::index_pool::IndexPool;
+use euhedral_data_structures::collections::indexed_heap::IndexedHeap;
+use euhedral_data_structures::collections::intrusive_list::{ListHead, ListLink};
+use euhedral_data_structures::collections::slab::Slab;
+use euhedral_data_structures::collections::u32_slot_map::U32SlotMap;
+use euhedral_data_structures::pool::free_index_stack::FreeIndexStack;
+use euhedral_data_structures::pool::size_class_pool::SizeClassPool;
+use euhedral_data_structures::queues::plain_queue::PlainQueue;
+use euhedral_data_structures::sync::claim_cell::ClaimCell;
+use euhedral_data_structures::sync::completion_hook::CompletionHook;
+use euhedral_data_structures::sync::lifecycle::{HotScope, LifecycleMutex, LifecycleRwLock};
+use euhedral_data_structures::sync::mailbox::Mailbox;
+use euhedral_data_structures::sync::owned::Owned;
+use euhedral_data_structures::sync::waiters::Waiters;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const HANG_GUARD: Duration = Duration::from_secs(10);
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + HANG_GUARD;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn waiters_park_until_returns_immediately_when_already_done() {
+    let waiters = Waiters::new();
+    let mut calls = 0usize;
+    waiters.park_until(|| {
+        calls += 1;
+        true
+    });
+    assert_eq!(calls, 1);
+    assert!(format!("{waiters:?}").contains("Waiters"));
+}
+
+#[test]
+fn waiters_park_until_wakes_multiple_threads_on_wake_all() {
+    const THREADS: usize = 3;
+    let waiters = Arc::new(Waiters::default());
+    let registered = Arc::new(AtomicUsize::new(0));
+    let ready = Arc::new(AtomicBool::new(false));
+    let woken = Arc::new(AtomicUsize::new(0));
+
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            let waiters = Arc::clone(&waiters);
+            let registered = Arc::clone(&registered);
+            let ready = Arc::clone(&ready);
+            let woken = Arc::clone(&woken);
+            scope.spawn(move || {
+                let mut checks = 0usize;
+                waiters.park_until(|| {
+                    checks += 1;
+                    // Second check happens immediately after registration in the waiter list.
+                    if checks == 2 {
+                        registered.fetch_add(1, Ordering::Release);
+                    }
+                    ready.load(Ordering::Acquire)
+                });
+                woken.fetch_add(1, Ordering::Release);
+            });
+        }
+
+        wait_until("all waiter threads to register", || {
+            registered.load(Ordering::Acquire) == THREADS
+        });
+        assert_eq!(woken.load(Ordering::Acquire), 0);
+        ready.store(true, Ordering::Release);
+        waiters.wake_all();
+        wait_until("all waiter threads to wake", || {
+            woken.load(Ordering::Acquire) == THREADS
+        });
+    });
+}
+
+#[test]
+fn waiters_park_until_deadline_handles_woken_expired_and_already_done() {
+    let waiters = Arc::new(Waiters::new());
+
+    // Already done returns true even with an expired deadline.
+    assert!(waiters.park_until_deadline(Instant::now(), || true));
+    // Expired deadline with false condition returns false immediately.
+    assert!(!waiters.park_until_deadline(Instant::now(), || false));
+
+    // Woken before deadline returns true.
+    let registered = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
+    let result = Arc::new(AtomicBool::new(false));
+
+    thread::scope(|scope| {
+        let waiters_t = Arc::clone(&waiters);
+        let registered_t = Arc::clone(&registered);
+        let ready_t = Arc::clone(&ready);
+        let result_t = Arc::clone(&result);
+        scope.spawn(move || {
+            let mut checks = 0usize;
+            let ok = waiters_t.park_until_deadline(Instant::now() + HANG_GUARD, || {
+                checks += 1;
+                if checks == 2 {
+                    registered_t.store(true, Ordering::Release);
+                }
+                ready_t.load(Ordering::Acquire)
+            });
+            result_t.store(ok, Ordering::Release);
+        });
+
+        wait_until("deadline waiter to register", || {
+            registered.load(Ordering::Acquire)
+        });
+        ready.store(true, Ordering::Release);
+        waiters.wake_all();
+    });
+    assert!(result.load(Ordering::Acquire));
+}
+
+#[test]
+fn waiters_removes_thread_on_unwind() {
+    let waiters = Waiters::new();
+    let mut checks = 0usize;
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        waiters.park_until(|| {
+            checks += 1;
+            if checks == 2 {
+                panic!("unwind after registering");
+            }
+            false
+        });
+    }));
+    assert!(panicked.is_err());
+    // Must not leave a stale waiter or fail subsequent wake/wait operations.
+    waiters.wake_all();
+    assert!(waiters.park_until_deadline(Instant::now(), || true));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn hot_scope_count_lifecycle_locks_counts_only_current_thread_and_restores_hook() {
+    static OUTER_HITS: AtomicUsize = AtomicUsize::new(0);
+    fn outer_hook(_at: &'static std::panic::Location<'static>) {
+        OUTER_HITS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    OUTER_HITS.store(0, Ordering::SeqCst);
+    let _outer = HotScope::install_violation_hook(outer_hook);
+
+    let mutex = LifecycleMutex::new(1u32);
+    let rw = LifecycleRwLock::new(2u32);
+
+    assert_eq!(HotScope::count_lifecycle_locks(|| {}), 0);
+    let count = HotScope::count_lifecycle_locks(|| {
+        let _a = mutex.lock();
+        drop(_a);
+        let _b = mutex.try_lock();
+        drop(_b);
+        let _c = rw.read();
+        drop(_c);
+        let _d = rw.write();
+        drop(_d);
+        let _cold = HotScope::leave();
+        let _e = mutex.lock();
+    });
+    assert_eq!(count, 4);
+    assert_eq!(OUTER_HITS.load(Ordering::SeqCst), 0);
+
+    // Violations on another thread are forwarded to the outer hook, not counted on the watcher.
+    let peer_go = Arc::new(AtomicBool::new(false));
+    let peer_done = Arc::new(AtomicBool::new(false));
+    let watched = thread::scope(|scope| {
+        let peer_go_t = Arc::clone(&peer_go);
+        let peer_done_t = Arc::clone(&peer_done);
+        scope.spawn(move || {
+            let other_lock = LifecycleMutex::new(0u32);
+            wait_until("watcher inside count_lifecycle_locks", || {
+                peer_go_t.load(Ordering::Acquire)
+            });
+            let _hot = HotScope::enter();
+            let _g = other_lock.lock();
+            peer_done_t.store(true, Ordering::Release);
+        });
+
+        HotScope::count_lifecycle_locks(|| {
+            peer_go.store(true, Ordering::Release);
+            wait_until("peer thread to trigger violation", || {
+                peer_done.load(Ordering::Acquire)
+            });
+        })
+    });
+    assert_eq!(watched, 0);
+    assert_eq!(OUTER_HITS.load(Ordering::SeqCst), 1);
+
+    // Unwinding from body still restores the outer hook.
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = HotScope::count_lifecycle_locks(|| {
+            let _g = mutex.lock();
+            panic!("unwind inside count_lifecycle_locks");
+        });
+    }));
+    assert!(unwound.is_err());
+
+    {
+        let _hot = HotScope::enter();
+        let _g = mutex.lock();
+    }
+    assert_eq!(OUTER_HITS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn mailbox_public_api_transfers_and_drops_values() {
+    let mailbox = Mailbox::<u64>::default();
+    assert!(mailbox.is_empty_seq_cst());
+    assert!(format!("{mailbox:?}").contains("Mailbox"));
+    mailbox.replace(10);
+    assert!(!mailbox.is_empty_seq_cst());
+    mailbox.replace_seq_cst(20);
+    assert_eq!(mailbox.take(), Some(20));
+    assert_eq!(mailbox.take(), None);
+    assert!(mailbox.is_empty_seq_cst());
+}
+
+#[test]
+fn newly_public_submodules_and_atomic_double_get_and_add_release() {
+    let atomic = AtomicDouble::new(1.5);
+    assert_eq!(atomic.get_and_add_release(2.25), 1.5);
+    assert_eq!(atomic.get_acquire(), 3.75);
+
+    let _count = ClosableCount::new();
+    let _pad_d = PaddedAtomicDouble::new(0.0);
+    let _pad_da = PaddedAtomicDoubleArray::new(2);
+    let _pad_l = PaddedAtomicLong::new(0);
+    let _pad_la = PaddedAtomicLongArray::new(2);
+    let _adder_d = PaddedDoubleAdder::new();
+    let _adder_l = PaddedLongAdder::new();
+    let _padded = CachePadded::new(7u64);
+
+    let mut idx_pool = IndexPool::new(2);
+    let slot = idx_pool.acquire().unwrap();
+    assert!(idx_pool.release(slot));
+
+    let mut heap = IndexedHeap::<u32>::with_capacity(2);
+    assert_eq!(heap.push(0, 5), Ok(()));
+    assert_eq!(heap.pop(), Some((0, 5)));
+
+    let mut slab = Slab::with_capacity(2);
+    let id = slab.insert(ListLink::new());
+    let mut head = ListHead::new();
+    assert!(head.push_back(&mut slab, id, |link| link));
+    assert_eq!(head.pop_front(&mut slab, |link| link), Some(id));
+
+    let mut map = U32SlotMap::with_max_entries(2).unwrap();
+    assert_eq!(map.insert(1, 0), Ok(None));
+    assert_eq!(map.get(1), Some(0));
+
+    let free = FreeIndexStack::new_full(2).unwrap();
+    let idx = free.pop().unwrap();
+    assert!(free.push(idx));
+
+    let classes = SizeClassPool::<2>::with_max_entries(4).unwrap();
+    assert_eq!(classes.push(0, 99), Ok(()));
+    assert_eq!(classes.pop(0), Some(99));
+
+    let mut plain = PlainQueue::new(4);
+    plain.offer(11u32).unwrap();
+    assert_eq!(plain.poll(), Some(11));
+
+    let claim = ClaimCell::new(5u32);
+    assert_eq!(*claim.try_claim().unwrap(), 5);
+    let hook = CompletionHook::new();
+    hook.fire();
+    let _owned = Owned::new(1u8);
+    let _link = euhedral_data_structures::sync::take_all::Link::<u8>::new();
+    let _ = std::any::type_name::<euhedral_data_structures::sync::take_all::Sealed>();
+}

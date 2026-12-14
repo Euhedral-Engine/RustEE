@@ -9,12 +9,14 @@ use super::sampling::{
     SystemSnapshotProvider,
 };
 
-pub(crate) struct LegacyAdapter<P> {
+/// Adapts a [`SystemSnapshotProvider`] to [`DetailedSnapshotProvider`].
+pub struct LegacyAdapter<P> {
     delegate: P,
 }
 
 impl<P: SystemSnapshotProvider> LegacyAdapter<P> {
-    pub(crate) fn new(delegate: P) -> Self {
+    /// Wraps `delegate` as a detailed snapshot provider.
+    pub fn new(delegate: P) -> Self {
         Self { delegate }
     }
 }

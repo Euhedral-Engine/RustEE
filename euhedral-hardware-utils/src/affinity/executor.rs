@@ -98,8 +98,8 @@ impl std::error::Error for Rejected {
     }
 }
 
-/// The affinity steps around each task, injectable for tests.
-pub(crate) trait TaskBinding: Send + Sync {
+/// The affinity steps around each task, injectable for custom registries and tests.
+pub trait TaskBinding: Send + Sync {
     /// Opens the managed-CPU scope on the task thread; the guard ends it.
     fn bind(&self, cpu: usize) -> Option<Box<dyn Any>>;
     fn set_affinity(&self, cpu: usize) -> bool;
@@ -182,19 +182,29 @@ impl Control {
         self.lock().tasks.is_empty()
     }
 
-    /// Waits until no task is left, or `deadline`; whether none is.
-    fn wait_empty(&self, deadline: Instant) -> bool {
+    /// Waits until no task is left, or `deadline` (if any); returns whether none is left.
+    fn wait_empty(&self, deadline: Option<Instant>) -> bool {
         let mut control = self.lock();
         while !control.tasks.is_empty() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    control = self
+                        .changed
+                        .wait_timeout(control, remaining)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+                None => {
+                    control = self
+                        .changed
+                        .wait(control)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
             }
-            control = self
-                .changed
-                .wait_timeout(control, remaining)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
         }
         true
     }
@@ -276,16 +286,20 @@ impl RegistryShared {
     }
 }
 
-/// A set of executors, at most one live per CPU (upstream `Registry`). The process-wide one backs
-/// [`PinnedThreadExecutor::get_or_create`]; tests build isolated ones.
-pub(crate) struct Registry {
+/// A set of executors, at most one live per CPU (upstream `Registry`).
+///
+/// Thread safe. The process-wide registry backs [`PinnedThreadExecutor::get_or_create`]; callers
+/// may build isolated registries with custom bindings and CPU validators.
+pub struct Registry {
     shared: Arc<RegistryShared>,
 }
 
 static NEXT_ENTRY: AtomicU64 = AtomicU64::new(0);
 
 impl Registry {
-    pub(crate) fn new(
+    /// Creates an isolated executor registry using `binding` for thread pinning and `validator` to
+    /// decide which logical CPU ids are accepted.
+    pub fn new(
         binding: Arc<dyn TaskBinding>,
         validator: impl Fn(usize) -> bool + Send + Sync + 'static,
     ) -> Self {
@@ -317,11 +331,7 @@ impl Registry {
 
     /// A new use of the live executor for `cpu`: a running one as is, a shut-down one restarted under
     /// `name`, or a new one.
-    pub(crate) fn acquire(
-        &self,
-        cpu: usize,
-        name: &str,
-    ) -> Result<PinnedThreadExecutor, ExecutorError> {
+    pub fn acquire(&self, cpu: usize, name: &str) -> Result<PinnedThreadExecutor, ExecutorError> {
         self.validate(cpu)?;
         check_name(name)?;
         // An upgraded executor may be the last reference; drop it only after releasing the registry
@@ -383,13 +393,13 @@ impl Registry {
 
     /// Like [`acquire`](Self::acquire), but a closed executor whose tasks are still winding down is waited for, up to
     /// `timeout`, instead of refused at once.
-    pub(crate) fn acquire_within(
+    pub fn acquire_within(
         &self,
         cpu: usize,
         name: &str,
         timeout: Duration,
     ) -> Result<PinnedThreadExecutor, ExecutorError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             match self.acquire(cpu, name) {
                 Err(ExecutorError::ClosedWithActiveTasks(busy)) => {
@@ -407,7 +417,7 @@ impl Registry {
                                 return Err(ExecutorError::ClosedWithActiveTasks(busy));
                             }
                         }
-                        _ if Instant::now() >= deadline => {
+                        _ if deadline.is_some_and(|d| Instant::now() >= d) => {
                             return Err(ExecutorError::ClosedWithActiveTasks(busy));
                         }
                         _ => {}
@@ -419,7 +429,7 @@ impl Registry {
     }
 
     /// A new use of the running executor for `cpu`, if any; never restarts one.
-    pub(crate) fn get(&self, cpu: usize) -> Result<Option<PinnedThreadExecutor>, ExecutorError> {
+    pub fn get(&self, cpu: usize) -> Result<Option<PinnedThreadExecutor>, ExecutorError> {
         self.validate(cpu)?;
         let live;
         let found = {
@@ -447,7 +457,7 @@ impl Registry {
     }
 
     /// Closes every executor; later acquisitions create new ones.
-    pub(crate) fn close_all(&self) {
+    pub fn close_all(&self) {
         // An executor with running tasks keeps its entry until the last task exits.
         self.shared
             .entries
@@ -455,8 +465,8 @@ impl Registry {
             .retain(|_, entry| !entry.control.close());
     }
 
-    #[cfg(test)]
-    pub(crate) fn entry_count(&self) -> usize {
+    /// Number of CPU entries currently tracked in this registry.
+    pub fn entry_count(&self) -> usize {
         self.shared.entries.lock().len()
     }
 }

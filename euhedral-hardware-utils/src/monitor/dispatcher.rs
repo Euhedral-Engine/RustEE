@@ -12,11 +12,11 @@
 //! An idle dispatch thread parks; an offer or a close unparks it, and the park token is sticky, so
 //! a wake-up that comes before the park is not lost.
 
-use euhedral_data_structures::sync::LifecycleMutex;
+use euhedral_data_structures::sync::{LifecycleMutex, Mailbox};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, Thread, ThreadId};
 
 /// Identifies a registered listener, for
@@ -26,7 +26,8 @@ pub struct ListenerId(u64);
 
 type Listener<T> = Arc<dyn Fn(&T) + Send + Sync>;
 type Listeners<T> = Arc<[(ListenerId, Listener<T>)]>;
-type CloseHook = Box<dyn FnOnce() + Send>;
+/// Callback invoked once on the dispatch thread after shutdown completes.
+pub type CloseHook = Box<dyn FnOnce() + Send>;
 
 /// The cold state: the master listener list and the close hook.
 struct Registry<T> {
@@ -36,61 +37,38 @@ struct Registry<T> {
 }
 
 struct Shared<T> {
-    /// The pending value; a null pointer when there is none. Whoever swaps a pointer out owns it.
-    mailbox: AtomicPtr<T>,
-    /// The latest listener list the dispatch thread has not taken yet, or null.
-    next_listeners: AtomicPtr<Listeners<T>>,
+    /// The pending value; latest offer replaces any undelivered one.
+    mailbox: Mailbox<T>,
+    /// The latest listener list the dispatch thread has not taken yet.
+    next_listeners: Mailbox<Listeners<T>>,
     closing: AtomicBool,
     closed: AtomicBool,
     registry: LifecycleMutex<Registry<T>>,
 }
 
-impl<T> Shared<T> {
-    /// Takes the pending value, if any.
-    fn take_value(&self) -> Option<Box<T>> {
-        let raw = self.mailbox.swap(ptr::null_mut(), Ordering::AcqRel);
-        // SAFETY: a non-null pointer in the cell came from `Box::into_raw` in `offer`, and the swap
-        // made this thread its only owner.
-        (!raw.is_null()).then(|| unsafe { Box::from_raw(raw) })
-    }
-
-    /// Takes the handed-over listener list, if any.
-    fn take_listeners(&self) -> Option<Listeners<T>> {
-        let raw = self.next_listeners.swap(ptr::null_mut(), Ordering::AcqRel);
-        // SAFETY: as for `take_value`, with the pointer made in `publish_listeners`.
-        (!raw.is_null()).then(|| *unsafe { Box::from_raw(raw) })
-    }
-
-    /// Hands a new list over, dropping one the dispatch thread never took: the new list holds
-    /// everything the old one did. Called with the registry held, so lists arrive in order.
-    fn publish_listeners(&self, listeners: Listeners<T>) {
-        let raw = Box::into_raw(Box::new(listeners));
-        let old = self.next_listeners.swap(raw, Ordering::AcqRel);
-        if !old.is_null() {
-            // SAFETY: the swap made this thread the owner of the superseded box.
-            drop(unsafe { Box::from_raw(old) });
-        }
-    }
-}
-
-impl<T> Drop for Shared<T> {
-    fn drop(&mut self) {
-        drop(self.take_value());
-        drop(self.take_listeners());
-    }
-}
-
-pub(crate) struct LatestValueDispatcher<T> {
+/// Delivers the latest offered value to registered listeners on a dedicated thread.
+///
+/// Thread safe. [`offer`](Self::offer) and [`close_detached`](Self::close_detached) take no lock;
+/// listener registration and hooked close take a cold lifecycle lock.
+pub struct LatestValueDispatcher<T> {
     shared: Arc<Shared<T>>,
     thread: Thread,
 }
 
 impl<T: Send + 'static> LatestValueDispatcher<T> {
     /// Starts the dispatch thread.
-    pub(crate) fn new(name: &str) -> std::io::Result<Self> {
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `name` contains a NUL byte, or any spawn error.
+    pub fn new(name: &str) -> io::Result<Self> {
+        if name.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dispatcher thread name may not contain NUL bytes",
+            ));
+        }
         let shared = Arc::new(Shared {
-            mailbox: AtomicPtr::new(ptr::null_mut()),
-            next_listeners: AtomicPtr::new(ptr::null_mut()),
+            mailbox: Mailbox::new(),
+            next_listeners: Mailbox::new(),
             closing: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             registry: LifecycleMutex::new(Registry {
@@ -110,7 +88,7 @@ impl<T: Send + 'static> LatestValueDispatcher<T> {
     }
 
     /// Registers a listener; ignored (but still given an id) once closing has begun.
-    pub(crate) fn add_listener(&self, listener: impl Fn(&T) + Send + Sync + 'static) -> ListenerId {
+    pub fn add_listener(&self, listener: impl Fn(&T) + Send + Sync + 'static) -> ListenerId {
         let mut registry = self.shared.registry.lock();
         let id = ListenerId(registry.next_id);
         registry.next_id += 1;
@@ -119,14 +97,15 @@ impl<T: Send + 'static> LatestValueDispatcher<T> {
             listeners.push((id, Arc::new(listener)));
             registry.listeners = listeners.into();
             self.shared
-                .publish_listeners(Arc::clone(&registry.listeners));
+                .next_listeners
+                .replace(Arc::clone(&registry.listeners));
             self.thread.unpark();
         }
         id
     }
 
     /// Unregisters a listener. A delivery already in progress may still reach it once.
-    pub(crate) fn remove_listener(&self, id: ListenerId) -> bool {
+    pub fn remove_listener(&self, id: ListenerId) -> bool {
         let mut registry = self.shared.registry.lock();
         let before = registry.listeners.len();
         let listeners: Vec<_> = registry
@@ -139,7 +118,8 @@ impl<T: Send + 'static> LatestValueDispatcher<T> {
         let removed = registry.listeners.len() != before;
         if removed {
             self.shared
-                .publish_listeners(Arc::clone(&registry.listeners));
+                .next_listeners
+                .replace(Arc::clone(&registry.listeners));
             // An idle dispatch thread takes the list now, so a removed listener is freed here and
             // not at the next value.
             self.thread.unpark();
@@ -148,32 +128,27 @@ impl<T: Send + 'static> LatestValueDispatcher<T> {
     }
 
     /// Replaces the pending value; dropped once closing has begun.
-    pub(crate) fn offer(&self, value: T) {
+    pub fn offer(&self, value: T) {
         if self.shared.closing.load(Ordering::SeqCst) {
             return;
         }
-        let raw = Box::into_raw(Box::new(value));
-        let old = self.shared.mailbox.swap(raw, Ordering::AcqRel);
-        if !old.is_null() {
-            // SAFETY: the swap made this thread the owner of the replaced value.
-            drop(unsafe { Box::from_raw(old) });
-        }
+        self.shared.mailbox.replace(value);
         self.thread.unpark();
     }
 
     /// Starts shutdown. The first call's hook runs on the dispatch thread after the last delivery,
     /// once [`is_closed`](Self::is_closed) reports true.
-    pub(crate) fn begin_close(&self, hook: Option<CloseHook>) {
+    pub fn begin_close(&self, hook: Option<CloseHook>) {
         self.close(hook);
     }
 
     /// Whether the dispatch thread has finished.
-    pub(crate) fn is_closed(&self) -> bool {
+    pub fn is_closed(&self) -> bool {
         self.shared.closed.load(Ordering::SeqCst)
     }
 
     /// Whether the caller is the dispatch thread, that is, inside a listener.
-    pub(crate) fn is_dispatch_thread(&self) -> bool {
+    pub fn is_dispatch_thread(&self) -> bool {
         thread::current().id() == self.thread_id()
     }
 
@@ -185,7 +160,7 @@ impl<T: Send + 'static> LatestValueDispatcher<T> {
 impl<T> LatestValueDispatcher<T> {
     /// Starts shutdown with no hook, taking no lock. Only for a caller that is the sole user of
     /// the dispatcher, so no hooked close can race it.
-    pub(crate) fn close_detached(&self) {
+    pub fn close_detached(&self) {
         if !self.shared.closing.swap(true, Ordering::SeqCst) {
             self.thread.unpark();
         }
@@ -219,8 +194,8 @@ fn dispatch_loop<T>(shared: &Shared<T>) {
         }
         // The order is load-bearing: the value first, then the list, so a listener added before an
         // offer (on the offering thread) sees that offer.
-        if let Some(value) = shared.take_value() {
-            if let Some(next) = shared.take_listeners() {
+        if let Some(value) = shared.mailbox.take() {
+            if let Some(next) = shared.next_listeners.take() {
                 listeners = next;
             }
             for (_, listener) in listeners.iter() {
@@ -237,7 +212,7 @@ fn dispatch_loop<T>(shared: &Shared<T>) {
             //
             // Dropping the replaced list runs listener destructors, which may block on this
             // thread's park token; the state is looked at again before parking.
-            if let Some(next) = shared.take_listeners() {
+            if let Some(next) = shared.next_listeners.take() {
                 listeners = next;
                 continue;
             }
@@ -245,7 +220,7 @@ fn dispatch_loop<T>(shared: &Shared<T>) {
             thread::park();
         }
     }
-    drop(shared.take_value());
+    drop(shared.mailbox.take());
     drop(listeners);
     // Every publisher holds the registry lock, so emptying the cell inside it leaves nothing
     // behind that a racing `remove_listener` published after this point.
@@ -254,7 +229,7 @@ fn dispatch_loop<T>(shared: &Shared<T>) {
         (
             registry.close_hook.take(),
             std::mem::replace(&mut registry.listeners, Arc::from([])),
-            shared.take_listeners(),
+            shared.next_listeners.take(),
         )
     };
     drop(registered);

@@ -41,7 +41,7 @@ impl StopWatch {
     /// Consumes one skipped pair without starting the clock; returns `true` when this pair is
     /// skipped and `false` when it must be timed (or a measurement is already running).
     #[inline]
-    pub(crate) fn try_skip(&mut self) -> bool {
+    pub fn try_skip(&mut self) -> bool {
         if self.started.is_none() && self.skip > 0 {
             self.skip -= 1;
             true

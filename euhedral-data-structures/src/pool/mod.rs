@@ -7,8 +7,8 @@
 
 #![forbid(unsafe_code)]
 
-mod free_index_stack;
-mod size_class_pool;
+pub mod free_index_stack;
+pub mod size_class_pool;
 
 pub use free_index_stack::{FreeIndexStack, FreeIndexStackCapacityError};
 pub use size_class_pool::{SizeClassPool, SizeClassPoolCapacityError};

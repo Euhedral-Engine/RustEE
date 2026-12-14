@@ -2,10 +2,10 @@
 //! makes or refills them, the stock [`DefaultExecutor`], and [`BaseCloneableObject`], which joins a
 //! fragment to an executor on every core (upstream package `impl`).
 
-mod base_cloneable;
-mod default_executor;
-mod frame_factory;
-mod frame_manager;
+pub mod base_cloneable;
+pub mod default_executor;
+pub mod frame_factory;
+pub mod frame_manager;
 
 pub use base_cloneable::BaseCloneableObject;
 pub use default_executor::DefaultExecutor;
