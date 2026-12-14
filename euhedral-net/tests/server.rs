@@ -48,7 +48,7 @@ use euhedral_net::server::{
 };
 
 #[cfg(feature = "http2")]
-use euhedral_net::proto::h2::{H2Config, H2Conn, H2Event, H2Role};
+use euhedral_net::proto::h2::{H2Config, H2Conn, H2Event, H2Role, frame::H2ErrorCode};
 #[cfg(feature = "http3")]
 use euhedral_net::proto::h3::{
     H3Config, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit, frame::H3ErrorCode,
@@ -576,6 +576,11 @@ impl HttpService for TestService {
                 ordered: true,
                 max_body_bytes: None,
             },
+            "/bidi-limit" | "/bidi-limit-done" => RouteDecision::Handle {
+                method: CommunicationMethod::Bidi,
+                ordered: true,
+                max_body_bytes: Some(16),
+            },
             "/expect-reject" => {
                 let head = ResponseHead::new(401);
                 RouteDecision::EarlyResponse {
@@ -904,7 +909,7 @@ impl HttpService for TestService {
                             .insert(token, Vec::new());
                         return Ok(());
                     }
-                    "/bidi-unary-early" => {
+                    "/bidi-unary-early" | "/bidi-limit-done" => {
                         responder
                             .respond(
                                 ResponseHead::new(200),
@@ -1654,6 +1659,7 @@ struct H2StreamState {
     trailers: Option<HeaderList>,
     ended: bool,
     reset: bool,
+    reset_raw_code: Option<u32>,
 }
 
 #[cfg(feature = "http2")]
@@ -1740,9 +1746,14 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                     st.trailers = Some(trailers);
                     st.ended = true;
                 }
-                H2Event::StreamReset { stream_id, .. } => {
+                H2Event::StreamReset {
+                    stream_id,
+                    raw_code,
+                    ..
+                } => {
                     let st = self.streams.entry(stream_id).or_default();
                     st.reset = true;
+                    st.reset_raw_code = Some(raw_code);
                     st.ended = true;
                 }
                 H2Event::GoAway { .. } => {
@@ -1970,6 +1981,7 @@ struct H3StreamState {
     trailers: Option<HeaderList>,
     ended: bool,
     reset: bool,
+    reset_raw_code: Option<u64>,
     send_stopped: Option<u64>,
 }
 
@@ -2105,9 +2117,14 @@ impl H3LoopbackClient {
                         let st = self.streams.entry(stream_id).or_default();
                         st.ended = true;
                     }
-                    H3Event::StreamReset { stream_id, .. } => {
+                    H3Event::StreamReset {
+                        stream_id,
+                        raw_code,
+                        ..
+                    } => {
                         let st = self.streams.entry(stream_id).or_default();
                         st.reset = true;
+                        st.reset_raw_code = Some(raw_code);
                         st.ended = true;
                     }
                     H3Event::SendStopped {
@@ -5551,4 +5568,391 @@ fn h3_close_after_the_response_still_closes_the_connection() {
     drop(client);
 
     rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_early_response_and_413_on_unfinished_uploads_reset_stream_and_drain_cleanly() {
+    let clock = Arc::new(StepClock::new());
+    let service = TestService::new();
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.h2.max_concurrent_streams = 2;
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::from_secs(5),
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+
+    let mut client = connect_h2c(&rig);
+
+    // 1. RouteDecision::EarlyResponse (401 "denied") on an unfinished POST stream.
+    let s1 = client.send_request(Method::Post, "/expect-reject", false);
+    client.drive_until("early 401 response and RST_STREAM(NO_ERROR)", |c| {
+        c.streams.get(&s1).is_some_and(|s| s.ended && s.reset)
+    });
+    assert_eq!(client.streams[&s1].status, Some(401));
+    assert_eq!(client.streams[&s1].body, b"denied");
+
+    // 2. Content-Length > max_body_bytes (413) on an unfinished POST stream.
+    let mut cl_head = RequestHead::new(Method::Post, Piece::from_static(b"/limit-body"))
+        .with_version(Version::Http2)
+        .with_scheme(Scheme::Http);
+    cl_head.headers.push(
+        HeaderName::Known(KnownHeader::Host),
+        HeaderValue::from_static("localhost").unwrap(),
+    );
+    cl_head.headers.push(
+        HeaderName::Known(KnownHeader::ContentLength),
+        HeaderValue::from_static("1024").unwrap(),
+    );
+    let s3 = client.h2.open_request(&cl_head, false).unwrap();
+    client.flush_out();
+    client.drive_until(
+        "Content-Length 413 response and RST_STREAM(NO_ERROR)",
+        |c| c.streams.get(&s3).is_some_and(|s| s.ended && s.reset),
+    );
+    assert_eq!(client.streams[&s3].status, Some(413));
+
+    // 3. Mid-body DATA exceeding max_body_bytes (16) on an unfinished POST stream. Because
+    //    max_concurrent_streams == 2, opening this third stream proves s1 and s3 freed their slots.
+    let s5 = client.send_request(Method::Post, "/limit-body", false);
+    client
+        .h2
+        .send_data(
+            s5,
+            PieceChain::single(Piece::from_static(b"0123456789abcdef0123456789")),
+            false,
+        )
+        .unwrap();
+    client.flush_out();
+    client.drive_until("mid-body 413 response and RST_STREAM(NO_ERROR)", |c| {
+        c.streams.get(&s5).is_some_and(|s| s.ended && s.reset)
+    });
+    assert_eq!(client.streams[&s5].status, Some(413));
+    assert_eq!(client.h2.active_stream_count(), 0);
+
+    // Graceful stop with drain_limit: None must complete while the client keeps TCP open (no
+    // HalfClosedLocal streams remain to stall h2.is_drained()).
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("graceful GOAWAY after early rejections", |c| c.goaway_seen);
+    read_until_peer_closed(&mut client.stream);
+    recv_patience(
+        &stopped_rx,
+        "graceful stop drains cleanly after early rejections",
+    );
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_early_response_and_413_on_unfinished_uploads_stop_sending_and_drain_cleanly() {
+    let clock = Arc::new(StepClock::new());
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0xb1; 32], [0xb2; 32], b"EuhedralTestCA-EarlyH3");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::from_secs(5),
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_stepped(cfg, TestService::new(), Arc::clone(&clock));
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+    let h3_no_error = H3ErrorCode::NoError as u64;
+
+    // 1. RouteDecision::EarlyResponse (401 "denied") on an unfinished POST stream.
+    let s0 = client.send_request(Method::Post, "/expect-reject", false);
+    client.drive_until("h3 early 401 and STOP_SENDING(H3_NO_ERROR)", |c| {
+        c.streams
+            .get(&s0)
+            .is_some_and(|s| s.ended && s.send_stopped == Some(h3_no_error))
+    });
+    assert_eq!(client.streams[&s0].status, Some(401));
+    assert_eq!(client.streams[&s0].body, b"denied");
+
+    // 2. Content-Length > max_body_bytes (413) on an unfinished POST stream.
+    let mut cl_head = RequestHead::new(Method::Post, Piece::from_static(b"/limit-body"))
+        .with_version(Version::Http3)
+        .with_scheme(Scheme::Https);
+    cl_head.headers.push(
+        HeaderName::Known(KnownHeader::Host),
+        HeaderValue::from_static("localhost").unwrap(),
+    );
+    cl_head.headers.push(
+        HeaderName::Known(KnownHeader::ContentLength),
+        HeaderValue::from_static("1024").unwrap(),
+    );
+    let mut evs = Vec::new();
+    let mut txs = Vec::new();
+    let s4 = client
+        .core
+        .open_request(
+            client.handle,
+            Instant::now(),
+            &cl_head,
+            false,
+            &mut evs,
+            &mut txs,
+        )
+        .unwrap();
+    client.flush_transmits(&mut txs);
+    client.process_events(&mut evs);
+    client.drive_until("h3 Content-Length 413 and STOP_SENDING(H3_NO_ERROR)", |c| {
+        c.streams
+            .get(&s4)
+            .is_some_and(|s| s.ended && s.send_stopped == Some(h3_no_error))
+    });
+    assert_eq!(client.streams[&s4].status, Some(413));
+
+    // 3. Mid-body DATA exceeding max_body_bytes (16) on an unfinished POST stream.
+    let s8 = client.send_request(Method::Post, "/limit-body", false);
+    let mut evs = Vec::new();
+    let mut txs = Vec::new();
+    client
+        .core
+        .send_data(
+            client.handle,
+            Instant::now(),
+            s8,
+            PieceChain::single(Piece::from_static(b"0123456789abcdef0123456789")),
+            false,
+            &mut evs,
+            &mut txs,
+        )
+        .unwrap();
+    client.flush_transmits(&mut txs);
+    client.process_events(&mut evs);
+    client.drive_until("h3 mid-body 413 and STOP_SENDING(H3_NO_ERROR)", |c| {
+        c.streams
+            .get(&s8)
+            .is_some_and(|s| s.ended && s.send_stopped == Some(h3_no_error))
+    });
+    assert_eq!(client.streams[&s8].status, Some(413));
+    assert_eq!(
+        client
+            .core
+            .h3_conn(client.handle)
+            .unwrap()
+            .active_stream_count(),
+        0
+    );
+
+    // Graceful stop with drain_limit: None must complete cleanly.
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h3 graceful GOAWAY and close", |c| c.conn_lost);
+    drop(client);
+    recv_patience(
+        &stopped_rx,
+        "h3 graceful stop drains cleanly after early rejections",
+    );
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_mid_body_limit_after_open_stream_resets_and_drains_cleanly() {
+    let clock = Arc::new(StepClock::new());
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.h2.max_concurrent_streams = 1;
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::from_secs(5),
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_stepped(cfg, TestService::new(), Arc::clone(&clock));
+    let mut client = connect_h2c(&rig);
+
+    // 1. Bidi stream opens response headers (response_head_sent = true, response_done = false),
+    //    then client upload exceeds max_body_bytes (16) -> server resets stream with
+    //    ENHANCE_YOUR_CALM instead of leaking it in H2Conn::streams.
+    let s1 = client.send_request(Method::Post, "/bidi-limit", false);
+    client.drive_until("h2 bidi-limit 200 head", |c| {
+        c.streams.get(&s1).is_some_and(|s| s.status == Some(200))
+    });
+    client
+        .h2
+        .send_data(
+            s1,
+            PieceChain::single(Piece::from_static(b"0123456789abcdef0123456789")),
+            false,
+        )
+        .unwrap();
+    client.flush_out();
+    client.drive_until("h2 bidi-limit reset with ENHANCE_YOUR_CALM", |c| {
+        c.streams.get(&s1).is_some_and(|s| s.reset)
+    });
+    assert_eq!(
+        client.streams[&s1].reset_raw_code,
+        Some(H2ErrorCode::EnhanceYourCalm as u32)
+    );
+    assert_eq!(client.h2.active_stream_count(), 0);
+
+    // 2. Bidi stream finishes response early (response_done = true), then client upload exceeds
+    //    max_body_bytes -> server stops recv with NO_ERROR without attempting a second 413.
+    let s3 = client.send_request(Method::Post, "/bidi-limit-done", false);
+    client.drive_until("h2 bidi-limit-done finished 200 response", |c| {
+        c.streams.get(&s3).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s3].status, Some(200));
+    assert_eq!(client.streams[&s3].body, b"bidi-early-unary");
+    client
+        .h2
+        .send_data(
+            s3,
+            PieceChain::single(Piece::from_static(b"0123456789abcdef0123456789")),
+            false,
+        )
+        .unwrap();
+    client.flush_out();
+    client.drive_until("h2 bidi-limit-done RST_STREAM(NO_ERROR)", |c| {
+        c.streams.get(&s3).is_some_and(|s| s.reset)
+    });
+    assert_eq!(
+        client.streams[&s3].reset_raw_code,
+        Some(H2ErrorCode::NoError as u32)
+    );
+    assert_eq!(client.streams[&s3].status, Some(200));
+    assert_eq!(client.h2.active_stream_count(), 0);
+
+    // 3. With max_concurrent_streams = 1, a follow-up request proves zero slots leaked.
+    let s5 = client.send_request(Method::Post, "/unary", false);
+    client
+        .h2
+        .send_data(s5, PieceChain::single(Piece::from_static(b"ok")), true)
+        .unwrap();
+    client.flush_out();
+    client.drive_until("h2 follow-up unary succeeds", |c| {
+        c.streams.get(&s5).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s5].status, Some(200));
+    assert_eq!(client.streams[&s5].body, b"unary:ok");
+
+    // 4. Graceful stop with drain_limit: None must complete cleanly while TCP stays open.
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h2 graceful GOAWAY after bidi over-limit", |c| {
+        c.goaway_seen
+    });
+    read_until_peer_closed(&mut client.stream);
+    recv_patience(
+        &stopped_rx,
+        "h2 graceful stop drains cleanly after bidi mid-body limit",
+    );
+    rig.teardown_after_stopped();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_mid_body_limit_after_open_stream_resets_and_drains_cleanly() {
+    let clock = Arc::new(StepClock::new());
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0xc1; 32], [0xc2; 32], b"EuhedralTestCA-BidiLimitH3");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let mut cfg = udp_config(loopback_ephemeral(), quic_tls);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::from_secs(5),
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_stepped(cfg, TestService::new(), Arc::clone(&clock));
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    // 1. Bidi stream opens response headers (response_head_sent = true, response_done = false),
+    //    then client upload exceeds max_body_bytes (16) -> server resets stream with
+    //    H3_EXCESSIVE_LOAD instead of leaking it in H3Conn::streams.
+    let s0 = client.send_request(Method::Post, "/bidi-limit", false);
+    client.drive_until("h3 bidi-limit 200 head", |c| {
+        c.streams.get(&s0).is_some_and(|s| s.status == Some(200))
+    });
+    let mut evs = Vec::new();
+    let mut txs = Vec::new();
+    client
+        .core
+        .send_data(
+            client.handle,
+            Instant::now(),
+            s0,
+            PieceChain::single(Piece::from_static(b"0123456789abcdef0123456789")),
+            false,
+            &mut evs,
+            &mut txs,
+        )
+        .unwrap();
+    client.flush_transmits(&mut txs);
+    client.process_events(&mut evs);
+    client.drive_until("h3 bidi-limit reset with H3_EXCESSIVE_LOAD", |c| {
+        c.streams.get(&s0).is_some_and(|s| s.reset)
+    });
+    assert_eq!(
+        client.streams[&s0].reset_raw_code,
+        Some(H3ErrorCode::ExcessiveLoad as u64)
+    );
+    assert_eq!(
+        client
+            .core
+            .h3_conn(client.handle)
+            .unwrap()
+            .active_stream_count(),
+        0
+    );
+
+    // 2. Bidi stream finishes response early (response_done = true), then client upload exceeds
+    //    max_body_bytes -> server sends STOP_SENDING(H3_NO_ERROR) without sending a second 413.
+    let s4 = client.send_request(Method::Post, "/bidi-limit-done", false);
+    client.drive_until("h3 bidi-limit-done finished 200 response", |c| {
+        c.streams.get(&s4).is_some_and(|s| s.ended)
+    });
+    assert_eq!(client.streams[&s4].status, Some(200));
+    assert_eq!(client.streams[&s4].body, b"bidi-early-unary");
+    let mut evs = Vec::new();
+    let mut txs = Vec::new();
+    client
+        .core
+        .send_data(
+            client.handle,
+            Instant::now(),
+            s4,
+            PieceChain::single(Piece::from_static(b"0123456789abcdef0123456789")),
+            false,
+            &mut evs,
+            &mut txs,
+        )
+        .unwrap();
+    client.flush_transmits(&mut txs);
+    client.process_events(&mut evs);
+    client.drive_until("h3 bidi-limit-done STOP_SENDING(H3_NO_ERROR)", |c| {
+        c.streams
+            .get(&s4)
+            .is_some_and(|s| s.send_stopped == Some(H3ErrorCode::NoError as u64))
+    });
+    assert!(!client.streams[&s4].reset);
+    assert_eq!(client.streams[&s4].status, Some(200));
+    assert_eq!(
+        client
+            .core
+            .h3_conn(client.handle)
+            .unwrap()
+            .active_stream_count(),
+        0
+    );
+
+    // 3. Graceful stop with drain_limit: None completes cleanly.
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.stop(stopped_frame);
+    client.drive_until("h3 graceful GOAWAY and close", |c| c.conn_lost);
+    drop(client);
+    recv_patience(
+        &stopped_rx,
+        "h3 graceful stop drains cleanly after bidi mid-body limit",
+    );
+    rig.teardown_after_stopped();
 }

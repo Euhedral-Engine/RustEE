@@ -1666,3 +1666,530 @@ fn stop_recv_after_response_ignores_raced_data_and_trailers_preserving_hpack_and
         if *error_code == H2ErrorCode::StreamClosed as u32
     )));
 }
+
+#[test]
+fn stop_recv_after_response_emits_rst_after_immediate_headers_and_flow_control_queued_data() {
+    let mut server = H2Conn::new(H2Role::Server, H2Config::default()).unwrap();
+    let mut s_ev = Vec::new();
+    let mut enc = FrameEncoder::new();
+    let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+
+    // Handshake with client InitialWindowSize = 0 so DATA frames queue behind flow control.
+    let mut init_wire = PieceChain::empty();
+    enc.encode_preface(&mut init_wire);
+    enc.encode_settings(
+        &[Setting::known(SettingId::InitialWindowSize, 0)],
+        &mut init_wire,
+    )
+    .unwrap();
+    enc.encode_settings_ack(&mut init_wire);
+    for sid in [1u32, 3, 5] {
+        let h = hpack.encode_request(&make_request(Method::Post, "/upload"));
+        enc.encode_headers(sid, h, false, 16_384, &mut init_wire)
+            .unwrap();
+    }
+    for seg in init_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let _ = drain_wire(&mut server, 65_536);
+    s_ev.clear();
+
+    // Stream 1: immediate HEADERS(END_STREAM) with stop_recv_after_response called before flush.
+    server
+        .send_response(
+            1,
+            &ResponseHead::new(401).with_version(Version::Http2),
+            true,
+        )
+        .unwrap();
+    server.stop_recv_after_response(1, H2ErrorCode::NoError);
+    let out1 = parse_all_frames(&drain_wire(&mut server, 65_536));
+    let hdr_pos = out1
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                Frame::Headers {
+                    stream_id: 1,
+                    end_stream: true,
+                    ..
+                }
+            )
+        })
+        .expect("stream 1 HEADERS(END_STREAM)");
+    let rst_pos = out1
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                Frame::RstStream { stream_id: 1, error_code }
+                if *error_code == H2ErrorCode::NoError as u32
+            )
+        })
+        .expect("stream 1 RST_STREAM(NO_ERROR)");
+    assert!(
+        hdr_pos < rst_pos,
+        "RST_STREAM(NO_ERROR) must follow HEADERS(END_STREAM): {out1:?}"
+    );
+    assert!(server.stream_state(1).is_none());
+
+    // Stream 3: HEADERS(END_STREAM) already flushed via poll_write BEFORE stop_recv_after_response.
+    server
+        .send_response(
+            3,
+            &ResponseHead::new(401).with_version(Version::Http2),
+            true,
+        )
+        .unwrap();
+    let out3_hdr = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(out3_hdr.iter().any(|f| matches!(
+        f,
+        Frame::Headers {
+            stream_id: 3,
+            end_stream: true,
+            ..
+        }
+    )));
+    assert_eq!(server.stream_state(3), Some(H2StreamState::HalfClosedLocal));
+    server.stop_recv_after_response(3, H2ErrorCode::NoError);
+    let out3_rst = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(out3_rst.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id: 3, error_code }
+        if *error_code == H2ErrorCode::NoError as u32
+    )));
+    assert!(server.stream_state(3).is_none());
+
+    // Stream 5: DATA(END_STREAM) queued behind peer InitialWindowSize = 0.
+    server
+        .send_response(
+            5,
+            &ResponseHead::new(413).with_version(Version::Http2),
+            false,
+        )
+        .unwrap();
+    server
+        .send_data(
+            5,
+            PieceChain::single(Piece::from_static(b"too-large")),
+            true,
+        )
+        .unwrap();
+    server.stop_recv_after_response(5, H2ErrorCode::NoError);
+    let out5_hdr = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(out5_hdr.iter().any(|f| matches!(
+        f,
+        Frame::Headers {
+            stream_id: 5,
+            end_stream: false,
+            ..
+        }
+    )));
+    assert!(
+        !out5_hdr
+            .iter()
+            .any(|f| matches!(f, Frame::RstStream { stream_id: 5, .. })),
+        "RST_STREAM must not be emitted while DATA(END_STREAM) is still blocked by flow control"
+    );
+    assert_eq!(server.active_stream_ids(), vec![5]);
+
+    // Peer opens stream 5 send window -> DATA(END_STREAM) emits strictly before RST_STREAM(NO_ERROR).
+    let mut wu_wire = PieceChain::empty();
+    enc.encode_window_update(5, 64, &mut wu_wire).unwrap();
+    for seg in wu_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let out5_data = parse_all_frames(&drain_wire(&mut server, 65_536));
+    let data_pos = out5_data
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                Frame::Data {
+                    stream_id: 5,
+                    end_stream: true,
+                    ..
+                }
+            )
+        })
+        .expect("stream 5 DATA(END_STREAM)");
+    let rst5_pos = out5_data
+        .iter()
+        .position(|f| {
+            matches!(
+                f,
+                Frame::RstStream { stream_id: 5, error_code }
+                if *error_code == H2ErrorCode::NoError as u32
+            )
+        })
+        .expect("stream 5 RST_STREAM(NO_ERROR)");
+    assert!(
+        data_pos < rst5_pos,
+        "RST_STREAM(NO_ERROR) must follow DATA(END_STREAM): {out5_data:?}"
+    );
+    assert!(server.active_stream_ids().is_empty());
+
+    // Finalizing graceful shutdown drains immediately because no HalfClosedLocal streams remain.
+    server.finalize_graceful_shutdown();
+    let _ = drain_wire(&mut server, 65_536);
+    assert!(server.is_drained());
+
+    // In-flight peer DATA on stream 5 is ignored cleanly until peer END_STREAM.
+    let mut raced = PieceChain::empty();
+    enc.encode_data(
+        5,
+        PieceChain::single(Piece::from_static(b"in-flight")),
+        false,
+        &mut raced,
+    )
+    .unwrap();
+    enc.encode_data(5, PieceChain::empty(), true, &mut raced)
+        .unwrap();
+    for seg in raced.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let raced_out = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(
+        !raced_out
+            .iter()
+            .any(|f| matches!(f, Frame::RstStream { .. } | Frame::GoAway { .. })),
+        "in-flight DATA until END_STREAM must be ignored cleanly: {raced_out:?}"
+    );
+    assert!(!server.is_locally_reset_peer_open(5));
+}
+
+#[test]
+fn reset_active_stream_on_data_end_stream_does_not_record_locally_reset_peer_open() {
+    let cfg = H2Config {
+        max_body_bytes: 4,
+        ..H2Config::default()
+    };
+    let mut server = H2Conn::new(H2Role::Server, cfg).unwrap();
+    let mut s_ev = Vec::new();
+    let mut enc = FrameEncoder::new();
+    let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+
+    let mut open_wire = PieceChain::empty();
+    enc.encode_preface(&mut open_wire);
+    enc.encode_settings(&[], &mut open_wire).unwrap();
+    enc.encode_settings_ack(&mut open_wire);
+    // Stream 1: Content-Length: 10, will send 2 bytes with END_STREAM (content-length mismatch).
+    let mut req1 = make_request(Method::Post, "/cl-mismatch");
+    req1.headers.push(
+        KnownHeader::ContentLength,
+        HeaderValue::from_static("10").unwrap(),
+    );
+    let h1 = hpack.encode_request(&req1);
+    enc.encode_headers(1, h1, false, 16_384, &mut open_wire)
+        .unwrap();
+    // Stream 3: no Content-Length, will send 8 bytes with END_STREAM (exceeds max_body_bytes = 4).
+    let h3 = hpack.encode_request(&make_request(Method::Post, "/over-max"));
+    enc.encode_headers(3, h3, false, 16_384, &mut open_wire)
+        .unwrap();
+    for seg in open_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let _ = drain_wire(&mut server, 65_536);
+    s_ev.clear();
+
+    // Trigger both stream-level resets with DATA(end_stream = true).
+    let mut bad_wire = PieceChain::empty();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"hi")),
+        true,
+        &mut bad_wire,
+    )
+    .unwrap();
+    enc.encode_data(
+        3,
+        PieceChain::single(Piece::from_static(b"12345678")),
+        true,
+        &mut bad_wire,
+    )
+    .unwrap();
+    for seg in bad_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let rst_frames = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(rst_frames.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id: 1, error_code }
+        if *error_code == H2ErrorCode::ProtocolError as u32
+    )));
+    assert!(rst_frames.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id: 3, error_code }
+        if *error_code == H2ErrorCode::EnhanceYourCalm as u32
+    )));
+    assert!(
+        !server.is_locally_reset_peer_open(1),
+        "DATA(END_STREAM) reset must not record stream 1 in locally_reset_peer_open"
+    );
+    assert!(
+        !server.is_locally_reset_peer_open(3),
+        "DATA(END_STREAM) reset must not record stream 3 in locally_reset_peer_open"
+    );
+
+    // Subsequent DATA frames on streams 1 and 3 must be rejected with STREAM_CLOSED.
+    let mut post_wire = PieceChain::empty();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"late")),
+        false,
+        &mut post_wire,
+    )
+    .unwrap();
+    enc.encode_data(
+        3,
+        PieceChain::single(Piece::from_static(b"late")),
+        false,
+        &mut post_wire,
+    )
+    .unwrap();
+    for seg in post_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let closed_frames = parse_all_frames(&drain_wire(&mut server, 65_536));
+    for sid in [1u32, 3] {
+        assert!(
+            closed_frames.iter().any(|f| matches!(
+                f,
+                Frame::RstStream { stream_id, error_code }
+                if *stream_id == sid && *error_code == H2ErrorCode::StreamClosed as u32
+            )),
+            "post-END_STREAM DATA on stream {sid} must emit RST_STREAM(STREAM_CLOSED): {closed_frames:?}"
+        );
+    }
+}
+
+#[test]
+fn reset_active_stream_on_headers_end_stream_does_not_record_locally_reset_peer_open() {
+    // 1. Server side: invalid trailers and trailer Content-Length mismatch with END_STREAM.
+    let mut server = H2Conn::new(H2Role::Server, H2Config::default()).unwrap();
+    let mut s_ev = Vec::new();
+    let mut enc = FrameEncoder::new();
+    let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+
+    let mut open_wire = PieceChain::empty();
+    enc.encode_preface(&mut open_wire);
+    enc.encode_settings(&[], &mut open_wire).unwrap();
+    enc.encode_settings_ack(&mut open_wire);
+    let h1 = hpack.encode_request(&make_request(Method::Post, "/bad-trailers"));
+    enc.encode_headers(1, h1, false, 16_384, &mut open_wire)
+        .unwrap();
+    let mut req3 = make_request(Method::Post, "/trailer-cl-mismatch");
+    req3.headers.push(
+        KnownHeader::ContentLength,
+        HeaderValue::from_static("10").unwrap(),
+    );
+    let h3 = hpack.encode_request(&req3);
+    enc.encode_headers(3, h3, false, 16_384, &mut open_wire)
+        .unwrap();
+    for seg in open_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let _ = drain_wire(&mut server, 65_536);
+    s_ev.clear();
+
+    // Stream 1: invalid trailers (pseudo-header `:status` is forbidden in trailers) with END_STREAM.
+    let bad_trailer_block = hpack.encode_response(&ResponseHead::new(200));
+    // Stream 3: valid trailers with END_STREAM, but 0 body bytes received vs Content-Length: 10.
+    let mut ok_trailers = HeaderList::new();
+    ok_trailers.push(
+        HeaderName::from_static("x-tail").unwrap(),
+        HeaderValue::from_static("1").unwrap(),
+    );
+    let cl_trailer_block = hpack.encode_trailers(&ok_trailers);
+
+    let mut tr_wire = PieceChain::empty();
+    enc.encode_headers(1, bad_trailer_block, true, 16_384, &mut tr_wire)
+        .unwrap();
+    enc.encode_headers(3, cl_trailer_block, true, 16_384, &mut tr_wire)
+        .unwrap();
+    for seg in tr_wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let _ = drain_wire(&mut server, 65_536);
+    assert!(!server.is_locally_reset_peer_open(1));
+    assert!(!server.is_locally_reset_peer_open(3));
+
+    // Subsequent DATA on stream 1 -> RST_STREAM(STREAM_CLOSED).
+    let mut late_data = PieceChain::empty();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"after-eos")),
+        false,
+        &mut late_data,
+    )
+    .unwrap();
+    for seg in late_data.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let data_reply = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(data_reply.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id: 1, error_code }
+        if *error_code == H2ErrorCode::StreamClosed as u32
+    )));
+
+    // Subsequent HEADERS(END_STREAM) on stream 3 -> connection error STREAM_CLOSED.
+    let extra_trailer = hpack.encode_trailers(&ok_trailers);
+    let mut late_hdr = PieceChain::empty();
+    enc.encode_headers(3, extra_trailer, true, 16_384, &mut late_hdr)
+        .unwrap();
+    let mut conn_err = None;
+    for seg in late_hdr.iter() {
+        if let Err(err) = server.feed(seg.clone(), &mut s_ev) {
+            conn_err = Some(err);
+            break;
+        }
+    }
+    assert_eq!(
+        conn_err.map(|e| e.code),
+        Some(H2ErrorCode::StreamClosed),
+        "post-END_STREAM HEADERS on stream 3 must fail connection with STREAM_CLOSED"
+    );
+
+    // 2. Client side: 1xx response with END_STREAM and final response END_STREAM with Content-Length != 0.
+    let mut client = H2Conn::new(H2Role::Client, H2Config::default()).unwrap();
+    let mut c_ev = Vec::new();
+    let s1 = client
+        .open_request(&make_request(Method::Get, "/interim-eos"), true)
+        .unwrap();
+    let s3 = client
+        .open_request(&make_request(Method::Get, "/cl-eos"), true)
+        .unwrap();
+    let _ = drain_wire(&mut client, 65_536);
+
+    let mut srv_hpack = super::hpack::HpackEncoder::new(4096, 4096);
+    let mut srv_wire = PieceChain::empty();
+    enc.encode_settings(&[], &mut srv_wire).unwrap();
+    enc.encode_settings_ack(&mut srv_wire);
+    let h_103 = srv_hpack.encode_response(&ResponseHead::new(103));
+    enc.encode_headers(s1, h_103, true, 16_384, &mut srv_wire)
+        .unwrap();
+    let mut r_200 = ResponseHead::new(200);
+    r_200.headers.push(
+        KnownHeader::ContentLength,
+        HeaderValue::from_static("5").unwrap(),
+    );
+    let h_200 = srv_hpack.encode_response(&r_200);
+    enc.encode_headers(s3, h_200, true, 16_384, &mut srv_wire)
+        .unwrap();
+    for seg in srv_wire.iter() {
+        client.feed(seg.clone(), &mut c_ev).unwrap();
+    }
+    let _ = drain_wire(&mut client, 65_536);
+    assert!(!client.is_locally_reset_peer_open(s1));
+    assert!(!client.is_locally_reset_peer_open(s3));
+
+    // Subsequent DATA on s1 -> RST_STREAM(STREAM_CLOSED).
+    let mut late_c_data = PieceChain::empty();
+    enc.encode_data(
+        s1,
+        PieceChain::single(Piece::from_static(b"x")),
+        false,
+        &mut late_c_data,
+    )
+    .unwrap();
+    for seg in late_c_data.iter() {
+        client.feed(seg.clone(), &mut c_ev).unwrap();
+    }
+    let c_data_reply = parse_all_frames(&drain_wire(&mut client, 65_536));
+    assert!(c_data_reply.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id, error_code }
+        if *stream_id == s1 && *error_code == H2ErrorCode::StreamClosed as u32
+    )));
+
+    // Subsequent HEADERS on s3 -> connection error STREAM_CLOSED.
+    let h_late = srv_hpack.encode_response(&ResponseHead::new(200));
+    let mut late_c_hdr = PieceChain::empty();
+    enc.encode_headers(s3, h_late, true, 16_384, &mut late_c_hdr)
+        .unwrap();
+    let mut c_err = None;
+    for seg in late_c_hdr.iter() {
+        if let Err(err) = client.feed(seg.clone(), &mut c_ev) {
+            c_err = Some(err);
+            break;
+        }
+    }
+    assert_eq!(c_err.map(|e| e.code), Some(H2ErrorCode::StreamClosed));
+}
+
+#[test]
+fn reset_active_stream_on_non_end_stream_still_records_locally_reset_peer_open() {
+    let cfg = H2Config {
+        max_body_bytes: 4,
+        ..H2Config::default()
+    };
+    let mut server = H2Conn::new(H2Role::Server, cfg).unwrap();
+    let mut s_ev = Vec::new();
+    let mut enc = FrameEncoder::new();
+    let mut hpack = super::hpack::HpackEncoder::new(4096, 4096);
+
+    let mut wire = PieceChain::empty();
+    enc.encode_preface(&mut wire);
+    enc.encode_settings(&[], &mut wire).unwrap();
+    enc.encode_settings_ack(&mut wire);
+    let h1 = hpack.encode_request(&make_request(Method::Post, "/upload"));
+    enc.encode_headers(1, h1, false, 16_384, &mut wire).unwrap();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"123456")),
+        false,
+        &mut wire,
+    )
+    .unwrap();
+    for seg in wire.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let _ = drain_wire(&mut server, 65_536);
+    assert!(
+        server.is_locally_reset_peer_open(1),
+        "non-END_STREAM reset must keep stream 1 in locally_reset_peer_open"
+    );
+
+    // In-flight DATA(end_stream = false) and DATA(end_stream = true) are ignored cleanly.
+    let mut inflight = PieceChain::empty();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"more")),
+        false,
+        &mut inflight,
+    )
+    .unwrap();
+    enc.encode_data(1, PieceChain::empty(), true, &mut inflight)
+        .unwrap();
+    for seg in inflight.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let inflight_reply = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(
+        !inflight_reply
+            .iter()
+            .any(|f| matches!(f, Frame::RstStream { .. } | Frame::GoAway { .. })),
+        "in-flight DATA until peer END_STREAM must be ignored: {inflight_reply:?}"
+    );
+    assert!(!server.is_locally_reset_peer_open(1));
+
+    // Any DATA after peer END_STREAM retired the entry is rejected with STREAM_CLOSED.
+    let mut after_eos = PieceChain::empty();
+    enc.encode_data(
+        1,
+        PieceChain::single(Piece::from_static(b"illegal")),
+        false,
+        &mut after_eos,
+    )
+    .unwrap();
+    for seg in after_eos.iter() {
+        server.feed(seg.clone(), &mut s_ev).unwrap();
+    }
+    let after_reply = parse_all_frames(&drain_wire(&mut server, 65_536));
+    assert!(after_reply.iter().any(|f| matches!(
+        f,
+        Frame::RstStream { stream_id: 1, error_code }
+        if *error_code == H2ErrorCode::StreamClosed as u32
+    )));
+}

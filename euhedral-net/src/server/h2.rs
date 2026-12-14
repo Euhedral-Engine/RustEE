@@ -73,10 +73,13 @@ impl<H: HttpService> TcpConnSource<H> {
                             && let ConnProto::Http2(h2) = &mut conn.proto
                         {
                             let has_body = !body.is_empty();
-                            if h2.send_response(stream_id, &resp_head, !has_body).is_ok()
-                                && has_body
-                            {
-                                let _ = h2.send_data(stream_id, body, true);
+                            if h2.send_response(stream_id, &resp_head, !has_body).is_ok() {
+                                if has_body {
+                                    let _ = h2.send_data(stream_id, body, true);
+                                }
+                                if !end_stream {
+                                    h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
+                                }
                             }
                         }
                     }
@@ -98,6 +101,12 @@ impl<H: HttpService> TcpConnSource<H> {
                                 Some(&head),
                             );
                             self.send_h2_error_reply(state, stream_id, &reply);
+                            if !end_stream
+                                && let Some(conn) = state.conn.as_mut()
+                                && let ConnProto::Http2(h2) = &mut conn.proto
+                            {
+                                h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
+                            }
                             return;
                         }
                         self.open_h2_stream(
@@ -155,24 +164,57 @@ impl<H: HttpService> TcpConnSource<H> {
                         .is_some_and(|limit| stream.body_bytes_seen > limit)
                 };
                 if over_limit {
-                    let req_head = state
+                    let Some((already_sent, response_done, req_head)) = state
                         .conn
                         .as_ref()
                         .and_then(|c| c.streams.get(&gen_id))
-                        .and_then(|s| s.request_head.clone());
-                    let reply = self.format_error_reply(
-                        state,
-                        413,
-                        ServerErrorOrigin::Parse(crate::message::ParseError::BodyTooLarge),
-                        Version::Http2,
-                        req_head.as_ref(),
-                    );
-                    self.send_h2_error_reply(state, stream_id, &reply);
+                        .map(|s| {
+                            (
+                                s.response_head_sent,
+                                s.response_done,
+                                s.request_head.clone(),
+                            )
+                        })
+                    else {
+                        return;
+                    };
+                    if response_done {
+                        if !end_stream
+                            && let Some(conn) = state.conn.as_mut()
+                            && let ConnProto::Http2(h2) = &mut conn.proto
+                        {
+                            h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
+                        }
+                    } else if already_sent {
+                        if let Some(conn) = state.conn.as_mut()
+                            && let ConnProto::Http2(h2) = &mut conn.proto
+                        {
+                            let _ = h2.reset_stream(stream_id, H2ErrorCode::EnhanceYourCalm);
+                        }
+                    } else {
+                        let reply = self.format_error_reply(
+                            state,
+                            413,
+                            ServerErrorOrigin::Parse(crate::message::ParseError::BodyTooLarge),
+                            Version::Http2,
+                            req_head.as_ref(),
+                        );
+                        self.send_h2_error_reply(state, stream_id, &reply);
+                        if !end_stream
+                            && let Some(conn) = state.conn.as_mut()
+                            && let ConnProto::Http2(h2) = &mut conn.proto
+                        {
+                            h2.stop_recv_after_response(stream_id, H2ErrorCode::NoError);
+                        }
+                    }
                     if let Some(conn) = state.conn.as_mut() {
                         conn.h2_id_to_gen.remove(&stream_id);
                         if let Some(s) = conn.streams.remove(&gen_id) {
                             s.close_tx_budget();
                             s.cancel_handle.cancel();
+                            if let Some(src) = &s.subgraph_source {
+                                src.complete();
+                            }
                         }
                     }
                     return;
