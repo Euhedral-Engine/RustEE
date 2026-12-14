@@ -222,7 +222,7 @@ struct ServerRig {
 
 impl ServerRig {
     fn start(config: HttpServerConfig, service: TestService) -> Self {
-        Self::start_with_clock(config, service, Clock::wall())
+        Self::start_with_clock(config, service, Clock::wall(), false)
     }
 
     fn start_stepped(
@@ -230,12 +230,38 @@ impl ServerRig {
         service: TestService,
         clock: Arc<StepClock>,
     ) -> Self {
-        Self::start_with_clock(config, service, Clock::stepped(clock))
+        Self::start_with_clock(config, service, Clock::stepped(clock), false)
     }
 
-    fn start_with_clock(config: HttpServerConfig, service: TestService, clock: Clock) -> Self {
+    #[cfg(feature = "tls")]
+    fn start_stepped_io_deadlines(
+        config: HttpServerConfig,
+        service: TestService,
+        clock: Arc<StepClock>,
+    ) -> Self {
+        // On Linux, io_uring enforces OpOptions::limit with kernel CLOCK_MONOTONIC
+        // IORING_OP_LINK_TIMEOUT rather than AsyncIoOptions::clock; the positional engine
+        // enforces OpOptions::limit directly against StepClock (ignored on Windows, where
+        // AsyncIo already uses host StepClock deadlines).
+        Self::start_with_clock(config, service, Clock::stepped(clock), true)
+    }
+
+    fn start_with_clock(
+        config: HttpServerConfig,
+        service: TestService,
+        clock: Clock,
+        positional_io: bool,
+    ) -> Self {
         let lattice = start_lattice();
-        let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+        let io = AsyncIo::attached(
+            &lattice,
+            AsyncIoOptions {
+                clock: clock.clone(),
+                positional_io,
+                ..AsyncIoOptions::default()
+            },
+        )
+        .expect("open AsyncIo");
         let subgraph_sink = Arc::new(QueueIngestSink::new());
         lattice.add_upstream(subgraph_sink.delegate()).unwrap();
         service.set_subgraph_sink(Arc::clone(&subgraph_sink));
@@ -344,6 +370,12 @@ struct ClientStreamAcc {
     trailer: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AbortedNotice {
+    reason: StreamAbortReason,
+    canceled: bool,
+}
+
 struct ServiceGates {
     server_stream_sender: Mutex<Option<mpsc::Sender<ServerStreamSender>>>,
     parked_sender: Mutex<Option<mpsc::Sender<ServerStreamSender>>>,
@@ -354,7 +386,8 @@ struct ServiceGates {
     hung_drain_fired: Mutex<Option<mpsc::Sender<()>>>,
     hung_cancel_fired: Mutex<Option<mpsc::Sender<()>>>,
     hung_kill_switch: Mutex<Option<Arc<AtomicBool>>>,
-    aborted: Mutex<Option<mpsc::Sender<StreamAbortReason>>>,
+    aborted: Mutex<Option<mpsc::Sender<AbortedNotice>>>,
+    client_stream_data: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     subgraph_delivered: Arc<AtomicUsize>,
     subgraph_sink: Mutex<Option<Arc<QueueIngestSink>>>,
 }
@@ -372,6 +405,7 @@ impl Default for ServiceGates {
             hung_cancel_fired: Mutex::new(None),
             hung_kill_switch: Mutex::new(None),
             aborted: Mutex::new(None),
+            client_stream_data: Mutex::new(None),
             subgraph_delivered: Arc::new(AtomicUsize::new(0)),
             subgraph_sink: Mutex::new(None),
         }
@@ -493,9 +527,16 @@ impl TestService {
         rx
     }
 
-    fn set_aborted_gate(&self) -> mpsc::Receiver<StreamAbortReason> {
+    fn set_aborted_gate(&self) -> mpsc::Receiver<AbortedNotice> {
         let (tx, rx) = mpsc::channel();
         *self.inner.gates.aborted.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    #[cfg(feature = "tls")]
+    fn set_client_stream_data_gate(&self) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        *self.inner.gates.client_stream_data.lock().unwrap() = Some(tx);
         rx
     }
 
@@ -747,15 +788,19 @@ impl HttpService for TestService {
                 if responder.is_detached() || responder.has_responded() {
                     return Ok(());
                 }
+                let chunk = chain_to_vec(pieces);
                 let mut map = self.inner.client_streams.lock().unwrap();
                 let acc = map.entry(token).or_insert_with(|| ClientStreamAcc {
                     body: Vec::new(),
                     trailer: None,
                 });
-                acc.body.extend_from_slice(&chain_to_vec(pieces));
+                acc.body.extend_from_slice(&chunk);
                 if *end_stream {
                     let acc = map.remove(&token).unwrap();
                     drop(map);
+                    if let Some(tx) = self.inner.gates.client_stream_data.lock().unwrap().take() {
+                        let _ = tx.send(chunk);
+                    }
                     let reply = format!(
                         "cs:{}|trailer={}",
                         String::from_utf8_lossy(&acc.body),
@@ -763,6 +808,11 @@ impl HttpService for TestService {
                     );
                     let _ = responder
                         .respond(ResponseHead::new(200), piece_from_vec(reply.into_bytes()));
+                } else {
+                    drop(map);
+                    if let Some(tx) = self.inner.gates.client_stream_data.lock().unwrap().take() {
+                        let _ = tx.send(chunk);
+                    }
                 }
                 Ok(())
             }
@@ -1028,7 +1078,10 @@ impl HttpService for TestService {
             }
             (_, ServerInbound::StreamAborted { reason }) => {
                 if let Some(tx) = self.inner.gates.aborted.lock().unwrap().take() {
-                    let _ = tx.send(*reason);
+                    let _ = tx.send(AbortedNotice {
+                        reason: *reason,
+                        canceled: responder.is_canceled(),
+                    });
                 }
                 self.inner.client_streams.lock().unwrap().remove(&token);
                 self.inner.bidi_senders.lock().unwrap().remove(&token);
@@ -1678,6 +1731,14 @@ struct H2StreamState {
 }
 
 #[cfg(feature = "http2")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H2DrainOutcome {
+    Matched,
+    PeerEof,
+    PeerAborted,
+}
+
+#[cfg(feature = "http2")]
 struct H2LoopbackClient<S: Read + Write> {
     stream: S,
     h2: H2Conn,
@@ -1714,12 +1775,8 @@ impl<S: Read + Write> H2LoopbackClient<S> {
         }
     }
 
-    fn pump_once(&mut self) {
-        self.flush_out();
-        let mut buf = [0u8; 16 * 1024];
-        let n = read_eintr(&mut self.stream, &mut buf).expect("read h2 wire bytes");
-        assert!(n > 0, "unexpected EOF on HTTP/2 connection");
-        let piece = Piece::from_bytes(Bytes::copy_from_slice(&buf[..n]));
+    fn feed_wire_bytes(&mut self, bytes: &[u8]) {
+        let piece = Piece::from_bytes(Bytes::copy_from_slice(bytes));
         self.h2
             .feed(piece, &mut self.events)
             .expect("feed h2 bytes");
@@ -1777,7 +1834,56 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                 _ => {}
             }
         }
+    }
+
+    fn pump_once(&mut self) {
         self.flush_out();
+        let mut buf = [0u8; 16 * 1024];
+        let n = read_eintr(&mut self.stream, &mut buf).expect("read h2 wire bytes");
+        assert!(n > 0, "unexpected EOF on HTTP/2 connection");
+        self.feed_wire_bytes(&buf[..n]);
+        self.flush_out();
+    }
+
+    /// Reads frames from a closing connection without writing back to the socket (writing
+    /// `SETTINGS ACK` or `WINDOW_UPDATE` into a peer-closed socket triggers a TCP RST).
+    fn drain_read_only_until<F: Fn(&Self) -> bool>(
+        &mut self,
+        what: &str,
+        pred: F,
+    ) -> H2DrainOutcome {
+        let deadline = Instant::now() + PATIENCE;
+        let mut buf = [0u8; 16 * 1024];
+        while !pred(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for H2: {what}"
+            );
+            match read_eintr(&mut self.stream, &mut buf) {
+                Ok(0) => {
+                    return if pred(self) {
+                        H2DrainOutcome::Matched
+                    } else {
+                        H2DrainOutcome::PeerEof
+                    };
+                }
+                Ok(n) => self.feed_wire_bytes(&buf[..n]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    return if pred(self) {
+                        H2DrainOutcome::Matched
+                    } else {
+                        H2DrainOutcome::PeerAborted
+                    };
+                }
+                Err(err) => panic!("read h2 wire bytes ({what}): {err}"),
+            }
+        }
+        H2DrainOutcome::Matched
     }
 
     fn drive_until<F: Fn(&Self) -> bool>(&mut self, what: &str, pred: F) {
@@ -2286,6 +2392,38 @@ impl H3LoopbackClient {
                 &mut transmits,
             )
             .expect("send h3 trailers");
+        self.flush_transmits(&mut transmits);
+        self.process_events(&mut events);
+    }
+
+    fn reset_stream(&mut self, stream_id: u64, code: H3ErrorCode) {
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        self.core
+            .reset_stream(
+                self.handle,
+                Instant::now(),
+                stream_id,
+                code,
+                &mut events,
+                &mut transmits,
+            )
+            .expect("reset h3 stream");
+        self.flush_transmits(&mut transmits);
+        self.process_events(&mut events);
+    }
+
+    fn close_connection(&mut self, code: H3ErrorCode) {
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        self.core.close_connection(
+            self.handle,
+            Instant::now(),
+            code,
+            Bytes::from_static(b"client-close"),
+            &mut events,
+            &mut transmits,
+        );
         self.flush_transmits(&mut transmits);
         self.process_events(&mut events);
     }
@@ -3641,13 +3779,17 @@ fn tls_userspace_and_ktls_post_request_disarm_and_rearm_rx_read_limit() {
             make_test_ca_and_leaf_cert([0x95; 32], [0x96; 32], b"EuhedralTestCA-TlsRearm");
         let server_tls =
             make_tcp_tls_server_config(ca.clone(), leaf, key, vec![AlpnProtocol::Http11], offload);
+        let clock = StepClock::new();
         let service = TestService::new();
         let detached_rx = service.set_detached_gate();
+        let req2_data_rx = service.set_client_stream_data_gate();
+        let aborted_rx = service.set_aborted_gate();
+        let body_limit = Duration::from_secs(5);
 
         let mut cfg = tcp_config(loopback_ephemeral());
         cfg.tls = Some(server_tls);
         cfg.header_read_limit = None;
-        cfg.body_read_limit = Some(Duration::ZERO);
+        cfg.body_read_limit = Some(body_limit);
         cfg.idle_limit = None;
         cfg.stop_policy = StopPolicy {
             drain_limit: None,
@@ -3655,14 +3797,14 @@ fn tls_userspace_and_ktls_post_request_disarm_and_rearm_rx_read_limit() {
             stop_linger_limit: Duration::ZERO,
             signal_active_streams: true,
         };
-        let rig = ServerRig::start(cfg, service.clone());
+        let rig = ServerRig::start_stepped_io_deadlines(cfg, service.clone(), Arc::clone(&clock));
         let client_cfg = make_rustls_client_config(ca, &[b"http/1.1"]);
         let mut tls_stream = connect_tls(rig.tcp_addr(), client_cfg).expect("connect tls");
 
         // Pipeline a complete request 1 followed by an incomplete mid-body request 2 in one write:
         // request 1 parks TLS/kTLS recv with limit: None; once request 1's DetachedResponder
         // responds (with no further client write), rx_leftover activates request 2 (!request_ended),
-        // canceling limit: None and re-arming body_read_limit = Duration::ZERO on TLS/kTLS.
+        // canceling limit: None and re-arming body_read_limit on TLS/kTLS.
         write_all_eintr(
             &mut tls_stream,
             b"POST /gated-detached HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\ntls!\
@@ -3671,6 +3813,13 @@ fn tls_userspace_and_ktls_post_request_disarm_and_rearm_rx_read_limit() {
         .unwrap();
         let detached = recv_patience(&detached_rx, "tls gated DetachedResponder");
         assert!(!detached.is_canceled());
+        clock.advance_by(body_limit + Duration::from_secs(1));
+        assert!(
+            !detached.is_canceled(),
+            "complete request 1 must disarm body_read_limit"
+        );
+        assert!(aborted_rx.try_recv().is_err());
+
         service.schedule_async_detached(
             0x3543,
             detached,
@@ -3685,7 +3834,38 @@ fn tls_userspace_and_ktls_post_request_disarm_and_rearm_rx_read_limit() {
         let bd = h1_read_exact_body(&mut tls_stream, &mut buf, 14);
         assert_eq!(bd, b"tls-delayed-ok");
 
-        // Now request 2 (!request_ended) must time out via the re-armed TLS/kTLS recv and close.
+        // Wait deterministically for rx_leftover to activate request 2 and verify it stays open
+        // until the stepped clock crosses body_read_limit.
+        let req2_chunk = recv_patience(&req2_data_rx, "pipelined request 2 StreamData");
+        assert_eq!(req2_chunk, b"half!");
+        assert!(
+            aborted_rx.try_recv().is_err(),
+            "request 2 must not close before body_read_limit elapses"
+        );
+        assert_eq!(rig.handle.counters().active_tcp_connections(), 1);
+
+        // Advance the stepped clock past body_read_limit; if the old limit: None recv was still
+        // finishing cancellation during the first advance, re-advance until the re-armed recv
+        // fires its deadline.
+        let deadline = Instant::now() + PATIENCE;
+        let notice = loop {
+            clock.advance_by(body_limit + Duration::from_secs(1));
+            match aborted_rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(notice) => break notice,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "pipelined stalled TLS/kTLS mid-body request did not time out on re-armed body_read_limit"
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("aborted_rx disconnected before body_read_limit fired");
+                }
+            }
+        };
+        assert_eq!(notice.reason, StreamAbortReason::TimedOut);
+        assert!(notice.canceled);
+
         let mut tmp = [0u8; 64];
         let res = read_eintr(&mut tls_stream, &mut tmp);
         assert!(
@@ -5310,8 +5490,16 @@ fn h2c_closing_silent_connections_frees_their_slots_for_a_third_client() {
 
     for (client, sender) in &mut silent {
         sender.close_connection().expect("close silent connection");
-        client.drive_until("GOAWAY from the closed connection", |c| c.goaway_seen);
-        read_until_peer_closed(&mut client.stream);
+        let outcome =
+            client.drain_read_only_until("GOAWAY from the closed connection", |c| c.goaway_seen);
+        assert_ne!(
+            outcome,
+            H2DrainOutcome::PeerEof,
+            "closed silent connection sent EOF without GOAWAY"
+        );
+        if outcome == H2DrainOutcome::Matched {
+            read_until_peer_closed(&mut client.stream);
+        }
     }
     wait_active_tcp(&rig, 0, "both closed connections give their slots back");
 
@@ -5347,11 +5535,11 @@ fn h2c_close_ends_every_other_stream_on_the_connection() {
     sender_a.close_connection().expect("close from stream A");
 
     recv_patience(&cancel_rx, "stream B cancel callback");
-    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
     let _ = sid_a;
-    client.drive_until("the other stream reset", |c| {
-        c.streams.get(&sid_b).is_some_and(|s| s.reset)
+    let outcome = client.drain_read_only_until("GOAWAY and stream B reset after the close", |c| {
+        c.goaway_seen && c.streams.get(&sid_b).is_some_and(|s| s.reset)
     });
+    assert_eq!(outcome, H2DrainOutcome::Matched);
     assert!(sender_b.is_canceled());
     assert_eq!(
         sender_b
@@ -5376,8 +5564,15 @@ fn h2c_close_twice_and_after_the_peer_left_are_harmless() {
     let (_sid, sender) = open_parked_h2(&mut client, &service);
     sender.close_connection().expect("first close");
     sender.close_connection().expect("second close");
-    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
-    read_until_peer_closed(&mut client.stream);
+    let outcome = client.drain_read_only_until("GOAWAY after the close", |c| c.goaway_seen);
+    assert_ne!(
+        outcome,
+        H2DrainOutcome::PeerEof,
+        "closed connection sent EOF without GOAWAY"
+    );
+    if outcome == H2DrainOutcome::Matched {
+        read_until_peer_closed(&mut client.stream);
+    }
     wait_active_tcp(&rig, 0, "closed connection gives its slot back");
     sender.close_connection().expect("close after the close");
 
@@ -5446,10 +5641,10 @@ fn h2c_bytes_sent_before_a_close_reach_the_peer() {
         .expect("send before close");
     sender.close_connection().expect("close after send");
 
-    client.drive_until("body sent before the close", |c| {
-        c.streams.get(&sid).is_some_and(|s| s.body == b"last-words")
+    let outcome = client.drain_read_only_until("body sent before the close and GOAWAY", |c| {
+        c.streams.get(&sid).is_some_and(|s| s.body == b"last-words") && c.goaway_seen
     });
-    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
+    assert_eq!(outcome, H2DrainOutcome::Matched);
     read_until_peer_closed(&mut client.stream);
     wait_active_tcp(&rig, 0, "closed connection gives its slot back");
 
@@ -5476,7 +5671,8 @@ fn h2c_close_after_the_response_still_closes_the_connection() {
     assert_eq!(client.streams[&sid].body, b"done");
 
     detached.close_connection().expect("close after response");
-    client.drive_until("GOAWAY after the close", |c| c.goaway_seen);
+    let outcome = client.drain_read_only_until("GOAWAY after the close", |c| c.goaway_seen);
+    assert_eq!(outcome, H2DrainOutcome::Matched);
     read_until_peer_closed(&mut client.stream);
     wait_active_tcp(&rig, 0, "closed connection gives its slot back");
 
@@ -5502,9 +5698,47 @@ fn h2c_close_cancels_a_client_streaming_sibling_with_local_cancel() {
     let aborted_rx = service.set_aborted_gate();
 
     sender.close_connection().expect("close");
-    let reason = recv_patience(&aborted_rx, "StreamAborted on the bidi sibling");
-    assert_eq!(reason, StreamAbortReason::LocalCancel);
+    let notice = recv_patience(&aborted_rx, "StreamAborted on the bidi sibling");
+    assert_eq!(notice.reason, StreamAbortReason::LocalCancel);
+    assert!(notice.canceled);
 
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2c_stream_reset_delivers_stream_aborted_to_service() {
+    let service = TestService::new();
+    let rig = ServerRig::start(h2c_cap_two_config(), service.clone());
+
+    let mut client = connect_h2c(&rig);
+    let bidi = client.send_request(Method::Post, "/bidi", false);
+    client
+        .h2
+        .send_data(bidi, PieceChain::single(Piece::from_static(b"one")), false)
+        .unwrap();
+    client.drive_until("bidi stream is live on the server", |c| {
+        c.streams.get(&bidi).is_some_and(|s| s.body == b"echo:one")
+    });
+    let aborted_rx = service.set_aborted_gate();
+
+    client
+        .h2
+        .reset_stream(bidi, H2ErrorCode::Cancel)
+        .expect("send h2 RST_STREAM");
+    client.flush_out();
+
+    let notice = recv_patience(&aborted_rx, "StreamAborted on H2 RST_STREAM");
+    assert_eq!(
+        notice.reason,
+        StreamAbortReason::PeerReset(ProtocolError::Canceled)
+    );
+    assert!(
+        notice.canceled,
+        "responder must observe is_canceled() == true when handling StreamAborted"
+    );
+
+    drop(client);
     rig.stop_now_and_verify();
 }
 
@@ -5615,6 +5849,69 @@ fn h3_close_after_the_response_still_closes_the_connection() {
     client.drive_until("h3 connection closed", |c| c.conn_lost);
     drop(client);
 
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_stream_reset_delivers_stream_aborted_to_service() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0xa5; 32], [0xa6; 32], b"EuhedralTestCA-H3ResetAbort");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let rig = ServerRig::start(udp_config(loopback_ephemeral(), quic_tls), service.clone());
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    let bidi = client.send_request(Method::Post, "/bidi", false);
+    client.send_data(bidi, b"one", false);
+    client.drive_until("h3 bidi stream is live on the server", |c| {
+        c.streams.get(&bidi).is_some_and(|s| s.body == b"echo:one")
+    });
+    let aborted_rx = service.set_aborted_gate();
+
+    client.reset_stream(bidi, H3ErrorCode::RequestCanceled);
+
+    let notice = recv_patience(&aborted_rx, "StreamAborted on H3 StreamReset");
+    assert_eq!(
+        notice.reason,
+        StreamAbortReason::PeerReset(ProtocolError::Canceled)
+    );
+    assert!(
+        notice.canceled,
+        "responder must observe is_canceled() == true when handling StreamAborted"
+    );
+
+    drop(client);
+    rig.stop_now_and_verify();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn h3_connection_close_delivers_stream_aborted_to_service() {
+    let (ca, leaf, key) =
+        make_test_ca_and_leaf_cert([0xa7; 32], [0xa8; 32], b"EuhedralTestCA-H3CloseAbort");
+    let quic_tls = make_quic_tls_server_config(ca.clone(), leaf, key);
+    let service = TestService::new();
+    let rig = ServerRig::start(udp_config(loopback_ephemeral(), quic_tls), service.clone());
+    let mut client = H3LoopbackClient::connect(rig.udp_addr(), ca);
+
+    let bidi = client.send_request(Method::Post, "/bidi", false);
+    client.send_data(bidi, b"one", false);
+    client.drive_until("h3 bidi stream is live on the server", |c| {
+        c.streams.get(&bidi).is_some_and(|s| s.body == b"echo:one")
+    });
+    let aborted_rx = service.set_aborted_gate();
+
+    client.close_connection(H3ErrorCode::NoError);
+
+    let notice = recv_patience(&aborted_rx, "StreamAborted on H3 peer connection close");
+    assert_eq!(notice.reason, StreamAbortReason::PeerClosed);
+    assert!(
+        notice.canceled,
+        "responder must observe is_canceled() == true when handling StreamAborted"
+    );
+
+    drop(client);
     rig.stop_now_and_verify();
 }
 

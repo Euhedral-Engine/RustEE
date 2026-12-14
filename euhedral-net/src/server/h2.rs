@@ -398,22 +398,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     conn.streams.remove(&gen_id)
                 };
                 if let Some(stream) = removed {
-                    stream.close_tx_budget();
-                    stream.cancel_handle.cancel();
-                    if stream.method.is_client_streaming() && !stream.request_ended {
-                        self.emit_stream_frame(
-                            state,
-                            &stream,
-                            ServerInbound::StreamAborted {
-                                reason: StreamAbortReason::PeerReset(error),
-                            },
-                            true,
-                            0,
-                        );
-                    }
-                    if let Some(src) = &stream.subgraph_source {
-                        src.complete();
-                    }
+                    self.end_stream(state, stream, StreamAbortReason::PeerReset(error));
                 }
             }
             H2Event::GoAway { .. }
