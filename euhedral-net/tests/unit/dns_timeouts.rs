@@ -1,14 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::AtomicUsize;
 
-use euhedral_core::frames::Failure;
-use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
+use euhedral_core::generics::AbstractExecutor;
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
+use euhedral_data_structures::queues::MpscQueue;
 use euhedral_graph::testing::StepClock;
 use euhedral_io::AsyncIoOptions;
 
-use crate::station::timeout_tests::Capture;
+use crate::station::timeout_tests::{Capture, CountingCapture};
 
 use super::*;
 
@@ -18,27 +17,6 @@ impl Frame for Delivered {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         Ok(())
     }
-}
-
-struct CountingCapture {
-    producer: Producer<FrameBox, Multi>,
-    completes: Arc<AtomicUsize>,
-}
-
-impl LatticeTerminal for CountingCapture {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for CountingCapture {
-    fn push(&self, frame: FrameBox) {
-        let _ = self.producer.offer(frame);
-    }
-
-    fn on_complete(&self) {
-        self.completes.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn on_error(&self, _error: Failure) {}
 }
 
 struct CountFrame {

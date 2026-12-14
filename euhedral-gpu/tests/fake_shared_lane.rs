@@ -1026,6 +1026,92 @@ fn submit_marked_after_error_from_closure_releases_marker_slot() {
     assert!(lanes.queues.reached(m_b));
 }
 
+/// Work enqueued by a `submit` or `submit_marked_after` closure before returning `Err` still
+/// completes strictly ahead of the next submission on the same lane.
+#[test]
+fn lane_error_after_enqueue_orders_ahead_of_next_submission() {
+    let gpu = gpu();
+    let lanes = open_with(&gpu, 2, 1);
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
+
+    // Case 1: `Lane::submit` closure enqueues device work, then returns `Err`.
+    let buf = gpu.alloc(4);
+    let snap = gpu.alloc(4);
+    let failed: Result<(), GpuError> = lane_a.submit(|q| {
+        // SAFETY: `buf` is a live 4-byte fake device allocation.
+        unsafe { q.memset(buf, 0x11, 4)? };
+        Err(GpuError::Invalid("after submit enqueue".into()))
+    });
+    assert!(matches!(failed, Err(GpuError::Invalid(_))));
+
+    let (_, done_a) = lane_a
+        .submit_marked(|q| {
+            // SAFETY: `buf` and `snap` are disjoint live 4-byte fake device allocations.
+            unsafe {
+                q.copy_on_device(snap, buf, 4)?;
+                q.memset(buf, 0x22, 4)
+            }
+        })
+        .unwrap();
+    gpu.run_until_idle();
+    assert!(lanes.queues.reached(done_a));
+    assert_eq!(
+        word(&gpu, snap),
+        0x1111_1111,
+        "next submit must observe work enqueued before Err"
+    );
+    assert_eq!(word(&gpu, buf), 0x2222_2222);
+
+    // Case 2: `Lane::submit_marked_after` with a cross-lane wait enqueues device work, then returns
+    // `Err`. The enqueued work runs behind the wait and strictly ahead of the next submission, and
+    // the single marker slot on `lane_b` is released for the next submission.
+    let shared_buf = gpu.alloc(4);
+    let mid_snap = gpu.alloc(4);
+    let after_snap = gpu.alloc(4);
+    let (_, m_a) = lane_a
+        .submit_marked(|q| {
+            // SAFETY: `shared_buf` is a live 4-byte fake device allocation.
+            unsafe { q.memset(shared_buf, 0xaa, 4) }
+        })
+        .unwrap();
+
+    let failed_after: Result<((), _), _> = lane_b.submit_marked_after(&[m_a], |q| {
+        // SAFETY: `shared_buf` and `mid_snap` are disjoint live 4-byte fake device allocations.
+        unsafe {
+            q.copy_on_device(mid_snap, shared_buf, 4)?;
+            q.memset(shared_buf, 0xbb, 4)?;
+        }
+        Err(GpuError::Invalid(
+            "after submit_marked_after enqueue".into(),
+        ))
+    });
+    assert!(matches!(failed_after, Err(GpuError::Invalid(_))));
+
+    let (_, done_b) = lane_b
+        .submit_marked(|q| {
+            // SAFETY: `shared_buf` and `after_snap` are disjoint live 4-byte fake device allocations.
+            unsafe {
+                q.copy_on_device(after_snap, shared_buf, 4)?;
+                q.memset(shared_buf, 0xcc, 4)
+            }
+        })
+        .unwrap();
+    gpu.run_until_idle();
+    assert!(lanes.queues.reached(done_b));
+    assert_eq!(
+        word(&gpu, mid_snap),
+        0xaaaa_aaaa,
+        "failing closure's work must still order behind its cross-lane wait"
+    );
+    assert_eq!(
+        word(&gpu, after_snap),
+        0xbbbb_bbbb,
+        "next submission on lane_b must observe work enqueued before Err"
+    );
+    assert_eq!(word(&gpu, shared_buf), 0xcccc_cccc);
+}
+
 /// A foreign-pool or never-made marker anywhere in `waits` is rejected before claiming a slot or enqueuing any wait,
 /// leaving zero partial waits and never calling `f`.
 #[test]

@@ -19,6 +19,13 @@ pub type Lanes<G> = (Arc<LanePool>, Vec<<G as Gpu>::Stream>);
 /// replays, and lent raw-stream library calls serialize exclusively on the lane via
 /// [`SubmitGate`](crate::SubmitGate). Shared lanes keep no values; callers retain buffers in a
 /// [`GraphHold`].
+///
+/// `euhedral-gpu` provides no blocking host wait on a [`Marker`] by design. To free memory or
+/// release host resources once queued work completes without blocking a host thread or
+/// synchronizing the device context, arm a [`RetireSlot`](euhedral_graph::RetireSlot) via
+/// [`LaneControl::notify_retired`] or retire through [`RetirePool`](crate::RetirePool) (using
+/// [`RetirePool::complete_gracefully`](crate::RetirePool::complete_gracefully) and
+/// [`RetirePool::on_complete`](crate::RetirePool::on_complete) when draining a pool).
 pub trait Lane: Timeline + LaneControl + Sized + 'static {
     type Gpu: Gpu;
     type Enqueue<'a>: LaneEnqueue<Kernel = <Self::Gpu as Gpu>::Kernel> + LaneStream
@@ -85,6 +92,12 @@ pub trait Lane: Timeline + LaneControl + Sized + 'static {
 
     /// Records a marker after work submitted so far. Returns `Err(GpuError::Busy)` if no marker
     /// slot is free.
+    ///
+    /// Markers are queried non-blockingly through [`LanePool::reached`] or ordered on the device
+    /// through [`submit_marked_after`](Self::submit_marked_after); there is no blocking host wait
+    /// on a `Marker`. For teardown after queued work, arm a
+    /// [`RetireSlot`](euhedral_graph::RetireSlot) via [`LaneControl::notify_retired`] or retire
+    /// through [`RetirePool`](crate::RetirePool).
     fn mark(&self) -> Result<Marker, GpuError>;
 }
 

@@ -23,8 +23,9 @@ use euhedral_data_structures::sync::Callback;
 use std::cell::UnsafeCell;
 use std::cmp::Reverse;
 use std::convert::Infallible;
+use std::error::Error;
 use std::fmt;
-use std::mem::forget;
+use std::mem::{forget, replace, swap};
 #[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -63,7 +64,7 @@ impl fmt::Display for CopyError {
     }
 }
 
-impl std::error::Error for CopyError {}
+impl Error for CopyError {}
 
 /// A copy of `rows` rows of `row_bytes` bytes each between two layouts that have their own row pitches (the distance in
 /// bytes between the starts of consecutive rows), such as a 2D buffer with padded rows.
@@ -613,7 +614,7 @@ pub enum MoveError {
 ///
 /// Controls the polling backoff windows used by the [`Moves`] pump frame (`pacing_base` and
 /// `pacing_max`). Defaults match [`KeyPacing::BASE_WINDOW`] and [`KeyPacing::MAX_WINDOW`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoverOptions {
     /// Initial backoff wait after an empty pump poll. Must be non-zero.
     pub pacing_base: Duration,
@@ -654,7 +655,7 @@ impl MoverOptions {
 
 /// Error returned when [`MoverOptions::validate`] or [`Mover::with_options`] rejects invalid
 /// options.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoverOptionsError {
     /// `pacing_base` was zero.
     ZeroPacingBase { pacing_base: Duration },
@@ -682,7 +683,7 @@ impl fmt::Display for MoverOptionsError {
     }
 }
 
-impl std::error::Error for MoverOptionsError {}
+impl Error for MoverOptionsError {}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Moves
@@ -742,7 +743,7 @@ impl MoveStepper {
     }
 
     fn take_active(&mut self) -> Option<ActiveMove> {
-        match std::mem::replace(&mut self.phase, MovePhase::Idle) {
+        match replace(&mut self.phase, MovePhase::Idle) {
             MovePhase::InFlight(active) => Some(active),
             other => {
                 self.phase = other;
@@ -756,7 +757,7 @@ impl MoveStepper {
     }
 
     fn take_ready(&mut self) -> Option<(MoveHandler, MoveDone)> {
-        match std::mem::replace(&mut self.phase, MovePhase::Idle) {
+        match replace(&mut self.phase, MovePhase::Idle) {
             MovePhase::Ready { handler, done } => Some((handler, done)),
             other => {
                 self.phase = other;
@@ -1593,7 +1594,7 @@ impl Mover {
                             _ => {
                                 // Could not go on: the data stays in the staging slot, which becomes the resident's.
                                 if let Some(staged) = task.source.take() {
-                                    let dest = std::mem::replace(&mut task.dest, staged);
+                                    let dest = replace(&mut task.dest, staged);
                                     self.return_slot(dest);
                                 }
                                 PollStep::Finish
@@ -1612,7 +1613,7 @@ impl Mover {
                 }
             }
         }
-        std::mem::swap(&mut parked.active, &mut parked.keep);
+        swap(&mut parked.active, &mut parked.keep);
         finished
     }
 

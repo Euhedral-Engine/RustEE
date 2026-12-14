@@ -63,7 +63,7 @@ Configurable settings have documented defaults that callers can override at cons
 
 ## Retirement and graceful shutdown
 
-Submitting work never means completion. Arm explicit retirements when the host needs confirmation or device error status:
+Submitting work never means completion, and `euhedral-gpu` provides no blocking host wait on a `Marker` by design. When freeing memory or releasing host resources after queued submissions, use the non-blocking teardown path -- arm a `RetireSlot` via `LaneControl::notify_retired` or retire through `RetirePool` (with `complete_gracefully` and `on_complete` when draining a pool) -- so resources are released once the queued work completes without blocking a host thread or synchronizing the whole device context:
 
 - **`RetirePool<S, T = ()>` (`Send + Sync`, `LatticeSource`):** Configured via `RetirePoolSpec::new(lanes)` (`with_readiness`, `with_dead_letters`, `with_chunk_size`) and built with `RetirePool::attached(&lattice, spec)`, `RetirePool::unattached(spec)`, or `RetirePool::new(lanes)`.
 - **`retire_into` / `retire_into_with`:** Thread safe. Moves an owned `Stream` (and optional caller state `T`) into a continuation frame delivered through `pool` once the device work retires or the lane pool is declared dead. Refuses foreign streams, closing/completed pools, or failed arming by returning `(stream, state, error)` untouched in `Err(RetireError)`.
