@@ -24,7 +24,7 @@ Every GPU stream opened via `Gpu::open_lanes`, `Gpu::open_lanes_at`, or [`open_s
 
 Each CUDA stream manages its `StreamOptions::markers` event slots (`256` default) through the public, thread-safe (`Send + Sync`), lock-free [`EventPool`](../../../../euhedral-gpu/src/event_pool/mod.rs):
 
-- **Pre-work reservation without skipped holes:** `EventPool::reserve(scan)` pops a free slot index (invoking `scan` once before returning `Err(GpuError::Busy)` if still empty). Monotonic sequence numbers (`1, 2, 3, ...`) are assigned only when `SlotReservation::record` succeeds; dropping, cancelling, or failing a reservation returns the slot immediately without consuming a sequence number.
+- **Pre-work reservation without skipped holes:** `EventPool::reserve(scan)` pops a free slot index (invoking `scan` once before returning `Err(GpuError::Busy)` if still empty). Monotonic sequence numbers (`1, 2, 3, ...`) are assigned only when `SlotReservation::record` succeeds; dropping, canceling, or failing a reservation returns the slot immediately without consuming a sequence number.
 - **Ordered scans and cross-lane pins:** `EventPool::scan` advances `done()` strictly in sequence order, holding a temporary `EventPin` while querying each event. `EventPool::pin(value)` acquires a reference-counted `EventPin` during cross-lane `cuStreamWaitEvent` calls; while pinned, `done()` and all other free slots keep progressing and the pinned slot returns to the pool once its final reference drops.
 
 ---

@@ -13,7 +13,7 @@
 
 ### Enqueue Safety and Submitter Drop Rules
 
-- **`unsafe` device memory access:** `Enqueue` / `LaneEnqueue` operations (`launch`, `copy_to_device`, `copy_to_host`, `copy_device_to_device`, `copy_2d`, `memset`) are `unsafe fn`s because kernels and copies use raw device and host pointers until they retire.
+- **`unsafe` device memory access:** `Enqueue` / `LaneEnqueue` operations (`launch`, `copy_to_device`, `copy_to_host`, `copy_on_device`, `copy_pitched_on_device`, `memset`) are `unsafe fn`s because kernels and copies use raw device and host pointers until they retire.
 - **Keep host buffers alive until retirement:** On an owned `Stream`, pass host staging buffers to `q.keep(value)` inside `submit` so the stream holds them until `confirm_retired`. On a shared `Lane`, store buffers inside the `StageGraph` quantum (or [`GraphHold`](../../../euhedral-gpu/src/lanes/hold.rs)) and drop them in `Stage::retired`.
 - **External GPU libraries (`RawStream`):** Inside `Lane::submit*`, call `q.raw_stream()` to borrow a `!Send` [`RawStream`](../../../euhedral-gpu/src/api/stream.rs) (`CUstream`) for third-party libraries (cuBLAS, cuDNN, NCCL).
 - **Non-reentrancy under exclusive lane access:** Inside `Lane::submit_marked_after` with non-empty `waits`, or after calling `raw_stream()` on a shared lane, do not re-enter the same lane before the closure returns. When pairing `SharedGraphCache` with cross-lane waits, call `submit_marked` (empty waits) and pass `waits` to `SharedGraphCache::run_after`.

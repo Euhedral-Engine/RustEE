@@ -30,28 +30,32 @@ Both single-owner `GraphCache` and multi-worker `SharedGraphCache` build on the 
 | `GraphCache<G, K, E = LruEviction<K>>` | Plain (`&mut self`) | Single-owner cache for one owned `Stream`. Default capacity `DEFAULT_GRAPHS` (`128`). Moves evicted and `retain`-removed graphs to a stale list dropped only when the caller runs `free_stale()` after device retirement. |
 | `SharedGraphCache<G, K, E = LruEviction<K>>` | `Send + Sync` (`&self`, requires `E: Send`) | Multi-worker cache over shared `Lane`s. Guards `CacheCore` and `GraphStats` with `ClaimCell` (`euhedral-data-structures`). Every device call, `retain` predicate, and `G::Graph` drop executes strictly outside the claim guard. |
 
-### Hit, miss, and eviction flow
+### Hit, miss, and eviction flow in `SharedGraphCache`
+
+The flowchart below traces `SharedGraphCache::run` / `run_after`. Owned `GraphCache::run` follows a simpler single-owner path without sighting/unrecordable tracking or slot reservations: if caching is disabled it runs `stream.submit`; on a hit (`peek_free_slot`) it calls `gpu.update` + `graph.replay` (or `gpu.rerecord` on `ShapeChanged`) and notes the hit; on a miss it calls `gpu.record` and `CacheCore::insert`, moving any evicted graph to the stale list until the caller calls `free_stale()` after device retirement.
 
 ```mermaid
 flowchart TB
-    Start["run / run_after (key, body)"] --> En{"Cache enabled?"}
-    En -->|"no"| Direct["Direct submit_held / submit -> Ran::Direct"]
-    En -->|"yes"| Lookup["Lookup idle slot for key in CacheCore"]
-    Lookup -->|"hit (slot checked out and pinned)"| ReplayMode{"replay_as_recorded?"}
-    ReplayMode -->|"yes (debug verifies unchanged)"| Replay["replay_on / replay -> Ran::Replayed"]
+    Start["SharedGraphCache::run / run_after (key, body)"] --> En{"Cache enabled?"}
+    En -->|"no"| Direct["lane.submit_held -> Ran::Direct"]
+    En -->|"yes"| Lookup["CacheCore::checkout(&key) under ClaimCell"]
+    Lookup -->|"hit (Lease pins slot)"| ReplayMode{"replay_as_recorded?"}
+    ReplayMode -->|"yes (debug verifies unchanged)"| Replay["graph.replay_on -> return_instance -> Ran::Replayed"]
     ReplayMode -->|"no"| Update["gpu.update(graph, body)"]
     Update -->|"Ok"| Replay
     Update -->|"asked raw_stream"| MarkUnrec["Discard slot, mark unrecordable -> Direct"]
-    Update -->|"ShapeChanged"| Rerecord["gpu.rerecord_on / rerecord"]
-    Rerecord -->|"Ok"| RetRerec["Return slot, note_recorded -> Ran::Rerecorded"]
-    Rerecord -->|"Capture Err (shared)"| FailRerec["Record failure; discard at MAX_FAILED_RECORDINGS -> Ran::Direct"]
+    Update -->|"ShapeChanged"| Rerecord["gpu.rerecord_on(graph, &[lane], hold, body)"]
+    Rerecord -->|"Ok"| RetRerec["return_instance, note_recorded -> Ran::Rerecorded"]
+    Rerecord -->|"Capture Err"| FailRerec["record_failure; discard at MAX_FAILED_RECORDINGS -> Ran::Direct"]
 
-    Lookup -->|"miss (shared: first sighting or unrecordable)"| Direct
-    Lookup -->|"miss (owned, or shared second sighting / warm)"| Reserve["Reserve slot in CacheCore (evict_victim if full)"]
-    Reserve -->|"all slots pinned/recording (shared)"| Direct
-    Reserve -->|"slot reserved (evicted graph dropped outside guard)"| Record["gpu.record_on / record"]
-    Record -->|"Ok"| Fill["Insert idle slot, on_insert -> Ran::Recorded"]
-    Record -->|"Capture Err (shared)"| FailRec["Cancel reservation, record failure -> Ran::Direct"]
+    Lookup -->|"miss (first sighting or unrecordable)"| Direct
+    Lookup -->|"miss (second sighting or warm)"| Probe["gpu.fingerprint check"]
+    Probe -->|"asked raw_stream (mark unrecordable)"| Direct
+    Probe -->|"recordable"| Reserve["CacheCore::reserve() (evict_victim if full)"]
+    Reserve -->|"all slots pinned/recording"| Direct
+    Reserve -->|"Reservation active (drop evicted outside guard)"| Record["gpu.record_on(&[lane], hold, body)"]
+    Record -->|"Ok"| Fill["fill_reservation, on_insert -> Ran::Recorded"]
+    Record -->|"Capture Err"| FailRec["cancel_reservation, record_failure -> Ran::Direct"]
 ```
 
 ### Concurrent coordination in `SharedGraphCache`
@@ -67,7 +71,7 @@ Because a `CUgraphExec` can only be updated and launched by one thread at a time
 ```mermaid
 sequenceDiagram
     participant W as "Worker thread"
-    participant Cell as "ClaimCell<SharedState>"
+    participant Cell as "ClaimCell (SharedState)"
     participant Core as "CacheCore + EvictionPolicy"
     participant Lane as "Shared Lane (SubmitGate)"
 

@@ -31,7 +31,7 @@ Under the `cuda` feature, `euhedral-gpu` reuses `euhedral-memory`'s shared runti
 
 ## Subsystem folder layout
 
-`euhedral-gpu/src/` groups cohesive responsibilities into public subsystem folders alongside small focused root modules. Every public type is re-exported from the crate root (`euhedral-gpu/src/lib.rs`) as well as its subsystem module.
+`euhedral-gpu/src/` groups cohesive responsibilities into public subsystem folders (`api/`, `lanes/`, `event_pool/`, `graph_cache/`, `retire/`) alongside private root support modules (`args.rs`, `error.rs`, `module_cache.rs`, `shape.rs`, `tensor_map.rs`). All public items from these backend-neutral modules (plus `OnceFrame` from `euhedral-core`) are re-exported from the crate root (`euhedral-gpu/src/lib.rs`). Feature-gated backend types live only under `euhedral_gpu::cuda` (`feature = "cuda"`) and `euhedral_gpu::fake` (`feature = "fake"`) and are not re-exported at the crate root.
 
 ```mermaid
 flowchart LR

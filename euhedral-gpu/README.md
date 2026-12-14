@@ -13,38 +13,34 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 
 ## Modules and thread safety
 
-Every public type is re-exported at the crate root as well as in its module.
+Public types from the backend-neutral subsystem modules (`api`, `lanes`, `event_pool`, `graph_cache`, `retire`) and the crate-root support items are re-exported at the crate root (`euhedral_gpu::*`). Feature-gated backend types live under `euhedral_gpu::cuda` (feature `cuda`) and `euhedral_gpu::fake` (feature `fake`) rather than at the crate root.
 
-| Module | Main types | Thread safety |
+| Module or export group | Main types | Thread safety |
 |---|---|---|
-| [`api`](src/api/mod.rs) | `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `LaneStream`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`, `RetireTicket`, `DeviceAttributes`, `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`. | `Gpu`, `Lane`, `Module`, `Kernel`: `Send + Sync`. `Stream`, `Graph`: `Send + !Sync` (`&mut self`). `RawStream`: `!Send + !Sync`. |
-| [`lanes`](src/lanes/mod.rs) | `open_shared_lanes`, `SharedLanes`, `SubmitGate`, `SharedSubmitGuard`, `ExclusiveSubmitGuard`, `Poison`, `Span`, `SpanBook`, `GraphHold`. | `SharedLanes`, `SubmitGate`, `Poison`: `Send + Sync`. `GraphHold`, `SpanBook`: `Send + !Sync` (`&mut self`). |
+| [`api`](src/api/mod.rs) | `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `LaneStream`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`, `RetireTicket`, `DeviceAttributes`, `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`. | `Gpu`, `Lane`, `Module`, `Kernel`: `Send + Sync`. `Stream`, `Graph`: `Send` (`&mut self`, single-owner). `RawStream`: `!Send + !Sync`. |
+| [`lanes`](src/lanes/mod.rs) | `open_shared_lanes`, `SharedLanes`, `SubmitGate`, `SharedSubmitGuard`, `ExclusiveSubmitGuard`, `Poison`, `Span`, `SpanBook`, `GraphHold`. | `SharedLanes`, `SubmitGate`, `Poison`: `Send + Sync`. `GraphHold`, `SpanBook`: single-owner (`&mut self`, not thread safe). |
 | [`event_pool`](src/event_pool/mod.rs) | `EventPool`, `EventQuery`, `SlotReservation`, `EventPin`. | `Send + Sync`. |
 | [`graph_cache`](src/graph_cache/mod.rs) | `GraphCache`, `SharedGraphCache`, `EvictionPolicy`, `LruEviction`, `LfuEviction`, `CacheCore`, `KeyStates`, `GraphBody`, `GraphStats`, `Ran`. | `SharedGraphCache`: `Send + Sync` (requires `K: Send`, `E: Send`). `GraphCache`, `CacheCore`, `KeyStates`, `LruEviction`, `LfuEviction`: single-owner (`&mut self`, not thread safe). |
-| [`retire`](src/retire/mod.rs) | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`, `retire_into`, `retire_into_with`, `Continuation`, `Parcel`, `RetireError`, `Retirements`, `OnceFrame`. | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`: `Send + Sync`. `Continuation`, `Retirements`: `Send + !Sync`. |
-| [`args`](src/args.rs) | `KernelArg`, `Args`, `Launch`, `Dim3`. | Value types (`Send + Sync`). |
-| [`error`](src/error.rs) | `GpuError`. | `Send + Sync`. |
-| [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. | `Fingerprint`, `CopyKind`: `Copy + Send + Sync`. `ShapeHasher`: single-owner (`&mut self`). |
-| [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `KeyMaterial`, `cache_key`. | `ModuleCache`: `Send + Sync` (blocking disk I/O; use on setup paths). |
-| [`tensor_map`](src/tensor_map.rs), [`cuda::tensor_map`](src/cuda/tensor_map.rs) | `TensorMap`, `TiledMap`, `MapDataType`, `Interleave`, `Swizzle`, `L2Promotion`, `OobFill`. | Value types (`Send + Sync`). |
-| [`cuda::texture`](src/cuda/texture.rs) | `TexObject`, `View`, `Address`, `Filter`, `Format`. | `TexObject`: `Send + Sync`. |
-| [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, `FakeContext`, `FakeStream`, `FakeQueue`, `FakeModule`, `FakeKernel`, `FakeGraph`, `FakeCaller`. | `FakeGpu`, `FakeContext`, `FakeQueue`, `FakeModule`, `FakeKernel`: `Send + Sync`. `FakeStream`, `FakeGraph`: `Send + !Sync`. |
+| [`retire`](src/retire/mod.rs) | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`, `retire_into`, `retire_into_with`, `Continuation`, `Parcel`, `RetireError`, `Retirements`. | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`: `Send + Sync`. `Continuation`: `Send + !Sync`. `Retirements`: single-owner (`&mut self`, not thread safe). |
+| Crate root ([`lib.rs`](src/lib.rs)) | `OnceFrame` (re-exported from `euhedral-core`); argument types (`KernelArg`, `Args`, `Launch`, `Dim3`, [`src/args.rs`](src/args.rs)); `GpuError` ([`src/error.rs`](src/error.rs)); `Fingerprint`, `ShapeHasher`, `CopyKind` ([`src/shape.rs`](src/shape.rs)); `ModuleCache`, `CacheKey`, `KeyMaterial`, `cache_key` ([`src/module_cache.rs`](src/module_cache.rs)); `TensorMap`, `TiledMap`, `MapDataType`, `Interleave`, `Swizzle`, `L2Promotion`, `OobFill` ([`src/tensor_map.rs`](src/tensor_map.rs); `TensorMap::tiled` requires feature `cuda`). | `OnceFrame`, `Args`, `Launch`, `Dim3`, `GpuError`, `Fingerprint`, `CopyKind`, `TensorMap`, `TiledMap`, `ModuleCache`: `Send + Sync` (`ModuleCache` does blocking disk I/O on setup paths). `ShapeHasher`: single-owner (`&mut self`, not thread safe). |
+| [`cuda::texture`](src/cuda/texture.rs) (feature `cuda`) | `TexObject`, `View`, `Address`, `Filter`, `Format`. | `TexObject`: `Send + Sync`. |
+| [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, `FakeContext`, `FakeStream`, `FakeQueue`, `FakeModule`, `FakeKernel`, `FakeGraph`, `FakeCaller`. | `FakeGpu`, `FakeContext`, `FakeQueue`, `FakeModule`, `FakeKernel`: `Send + Sync`. `FakeStream`: `Send + !Sync`. `FakeGraph`: single-owner (`&mut self`, not thread safe). |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaQueue`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. | `CudaGpu`, `CudaQueue`, `CudaModule`, `CudaKernel`, `Nvrtc`: `Send + Sync`. `CudaStream`, `CudaGraph`: `Send + !Sync`. |
 
-## Configurable defaults
+## Configurable defaults and thresholds
 
-All policy choices have documented defaults that callers can override at construction; out-of-range settings are refused with `Err(GpuError::Invalid(_))`:
+Configurable settings have documented defaults that callers can override at construction; out-of-range settings return `Err(GpuError::Invalid(_))` (or clamp to a minimum where noted). Fixed thresholds are marked below:
 
-| Setting | Default | What it controls |
+| Setting or constant | Default / value | What it controls |
 |---|---|---|
-| `StreamOptions::markers` | `256` | Reusable marker slots per stream (`>= 1`). `mark()` and `submit_marked*` return `Err(GpuError::Busy)` when full. |
-| `StreamOptions::priority` | `StreamPriority::Normal` | Device scheduling priority (`Normal` or `High`). |
-| `StreamOptions::spans` | `16` | Reusable timed-span slots per owned stream (`0` disables timed spans). |
-| `DEFAULT_GRAPHS` | `128` | Maximum cached graphs in `GraphCache` / instances in `SharedGraphCache` (clamped to at least `1`). |
-| `GraphCache` / `SharedGraphCache` eviction | `LruEviction<K>` | Default eviction policy; swap with `LfuEviction<K>` or any custom `EvictionPolicy<K>`. |
-| `DEFAULT_FAILED_AGE_OUT_USES` | `1024` | Completed uses in `SharedGraphCache` before failed-recording or unrecordable marks age out (`>= 1`). |
-| `MAX_FAILED_RECORDINGS` | `3` | Consecutive capture failures before `SharedGraphCache` marks a key unrecordable. |
-| `DEFAULT_RETIRE_CHUNK_SIZE` | `256` (`64` under Miri) | Frame chunk size in `RetirePoolSpec::with_chunk_size` (`>= 1`, rounded up to a power of two). |
+| `StreamOptions::markers` | `256` | Configurable: reusable marker slots per stream (`>= 1`). `mark()` and `submit_marked*` return `Err(GpuError::Busy)` when full. |
+| `StreamOptions::priority` | `StreamPriority::Normal` | Configurable: device scheduling priority (`Normal` or `High`). |
+| `StreamOptions::spans` | `16` | Configurable: reusable timed-span slots per owned stream (`0` disables timed spans). |
+| `DEFAULT_GRAPHS` | `128` | Configurable: maximum cached graphs in `GraphCache` / instances in `SharedGraphCache` (capacities below `1` clamp to `1`). |
+| `GraphCache` / `SharedGraphCache` eviction | `LruEviction<K>` | Configurable: default eviction policy; swap with `LfuEviction<K>` or any custom `EvictionPolicy<K>`. |
+| `DEFAULT_FAILED_AGE_OUT_USES` | `1024` | Configurable: completed uses in `SharedGraphCache` before failed-recording or unrecordable marks age out (`>= 1`, `0` refused with `Err(GpuError::Invalid(_))`). |
+| `MAX_FAILED_RECORDINGS` | `3` | Fixed constant threshold: consecutive capture failures before `SharedGraphCache` marks a key unrecordable. |
+| `DEFAULT_RETIRE_CHUNK_SIZE` | `256` (`64` under Miri) | Configurable: frame chunk size in `RetirePoolSpec::with_chunk_size` (`>= 1`, rounded up to a power of two). |
 
 ## Streams, shared lanes, and markers
 
