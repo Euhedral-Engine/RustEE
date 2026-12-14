@@ -30,9 +30,11 @@ use euhedral_hardware_utils::affinity;
 use euhedral_io::{AsyncIo, AsyncIoOptions};
 #[cfg(all(feature = "http2", any(target_os = "linux", target_os = "android")))]
 use euhedral_net::conn_info::ConnInfoHandle;
+#[cfg(any(feature = "tls", feature = "http2", feature = "http3"))]
+use euhedral_net::error::StreamAbortReason;
 use euhedral_net::error::{
     ErrorReply, ErrorReplyContext, ErrorReplyFormatter, ProtocolError, RefuseReason,
-    ServerErrorOrigin, StreamAbortReason,
+    ServerErrorOrigin,
 };
 use euhedral_net::frame::{
     CommunicationMethod, DetachedResponder, HttpService, RouteDecision, ServerInbound,
@@ -370,6 +372,7 @@ struct ClientStreamAcc {
     trailer: Option<String>,
 }
 
+#[cfg(any(feature = "tls", feature = "http2", feature = "http3"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AbortedNotice {
     reason: StreamAbortReason,
@@ -386,6 +389,7 @@ struct ServiceGates {
     hung_drain_fired: Mutex<Option<mpsc::Sender<()>>>,
     hung_cancel_fired: Mutex<Option<mpsc::Sender<()>>>,
     hung_kill_switch: Mutex<Option<Arc<AtomicBool>>>,
+    #[cfg(any(feature = "tls", feature = "http2", feature = "http3"))]
     aborted: Mutex<Option<mpsc::Sender<AbortedNotice>>>,
     client_stream_data: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     subgraph_delivered: Arc<AtomicUsize>,
@@ -404,6 +408,7 @@ impl Default for ServiceGates {
             hung_drain_fired: Mutex::new(None),
             hung_cancel_fired: Mutex::new(None),
             hung_kill_switch: Mutex::new(None),
+            #[cfg(any(feature = "tls", feature = "http2", feature = "http3"))]
             aborted: Mutex::new(None),
             client_stream_data: Mutex::new(None),
             subgraph_delivered: Arc::new(AtomicUsize::new(0)),
@@ -527,6 +532,7 @@ impl TestService {
         rx
     }
 
+    #[cfg(any(feature = "tls", feature = "http2", feature = "http3"))]
     fn set_aborted_gate(&self) -> mpsc::Receiver<AbortedNotice> {
         let (tx, rx) = mpsc::channel();
         *self.inner.gates.aborted.lock().unwrap() = Some(tx);
@@ -1077,12 +1083,15 @@ impl HttpService for TestService {
                 Ok(())
             }
             (_, ServerInbound::StreamAborted { reason }) => {
+                #[cfg(any(feature = "tls", feature = "http2", feature = "http3"))]
                 if let Some(tx) = self.inner.gates.aborted.lock().unwrap().take() {
                     let _ = tx.send(AbortedNotice {
                         reason: *reason,
                         canceled: responder.is_canceled(),
                     });
                 }
+                #[cfg(not(any(feature = "tls", feature = "http2", feature = "http3")))]
+                let _ = reason;
                 self.inner.client_streams.lock().unwrap().remove(&token);
                 self.inner.bidi_senders.lock().unwrap().remove(&token);
                 self.inner.bidi_unary.lock().unwrap().remove(&token);
@@ -1860,13 +1869,7 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                 "timed out waiting for H2: {what}"
             );
             match read_eintr(&mut self.stream, &mut buf) {
-                Ok(0) => {
-                    return if pred(self) {
-                        H2DrainOutcome::Matched
-                    } else {
-                        H2DrainOutcome::PeerEof
-                    };
-                }
+                Ok(0) => return H2DrainOutcome::PeerEof,
                 Ok(n) => self.feed_wire_bytes(&buf[..n]),
                 Err(err)
                     if matches!(
@@ -1874,11 +1877,7 @@ impl<S: Read + Write> H2LoopbackClient<S> {
                         io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
                     ) =>
                 {
-                    return if pred(self) {
-                        H2DrainOutcome::Matched
-                    } else {
-                        H2DrainOutcome::PeerAborted
-                    };
+                    return H2DrainOutcome::PeerAborted;
                 }
                 Err(err) => panic!("read h2 wire bytes ({what}): {err}"),
             }
