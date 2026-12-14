@@ -35,9 +35,14 @@ pub trait Gpu: Send + Sync + fmt::Debug + Sized + 'static {
     /// Opens streams for lanes `first..first + names.len()` of an externally built pool
     /// (`LanePoolBuilder::reserve`), applying `options[i]` to `names[i]`.
     ///
-    /// Markers from lanes opened in a different call are refused by [`Stream::await_marker`] with
-    /// `Err(GpuError::Invalid)`. Returns `Err(GpuError::Invalid)` for empty names, mismatched
-    /// option counts, or lanes past 63.
+    /// Open all streams that need device-side waits against one another (including lanes lent to
+    /// external GPU libraries via [`LaneStream::raw_stream`](crate::LaneStream::raw_stream)) in the
+    /// same call; markers from other calls or foreign host-advanced `Timeline`s are refused by
+    /// [`Stream::await_marker`] with `Err(GpuError::Invalid)`. Owned [`Stream`] submitters cannot
+    /// be reopened on an existing lane; use [`Stream::shared`] or
+    /// [`open_shared_lanes`](crate::open_shared_lanes) when multiple workers or overlapping
+    /// sessions share a lane. Returns `Err(GpuError::Invalid)` for empty names, mismatched option
+    /// counts, or lanes past 63.
     fn open_lanes_at(
         self: &Arc<Self>,
         first: LaneId,

@@ -11,6 +11,8 @@
 | **Owned `Stream` submitter** | `gpu.open_lanes(...)` | A `Sync` query side (`Timeline`) for `LanePool`, and a `Send + !Sync` `&mut` `Stream` submitter (passed across frames via `retire_into`). | Single-owner `GraphCache` or explicit frame chains. |
 | **Shared `Lane` handle** | [`open_shared_lanes`](../../../euhedral-gpu/src/lanes/shared.rs) (`SharedLanes`) or `stream.shared()` | `Sync` handle (`CudaQueue` / `FakeQueue`) supporting `&self` `submit`, `submit_marked`, `submit_marked_after`, `mark`, and `LaneControl`. | [`StageGraph<Q, L>`](../dataflow/stage-graphs.md) stages where any worker submits to `cx.lane_handle()` directly, paired with `SharedGraphCache`; and an ordered `WorkPool` over the lanes, where a frame submits to its lane when it runs (see [Lanes](../dataflow/lanes.md)). |
 
+An owned `Stream` (`CudaStream` / `FakeStream`) is a single-owner submitter (`Send + !Sync`, `&mut self`) and cannot be reopened on an existing lane once opened or dropped. Whenever multiple workers, sessions, or overlapping runtimes need to submit to the same lane, use a shared `Lane` (`open_shared_lanes` or `Stream::shared()`, yielding `Arc<CudaQueue>` / `Arc<FakeQueue>`) instead of trying to share, stash, or reopen an owned `Stream`.
+
 ### Enqueue Safety and Submitter Drop Rules
 
 - **`unsafe` device memory access:** `Enqueue` / `LaneEnqueue` operations (`launch`, `copy_to_device`, `copy_to_host`, `copy_on_device`, `copy_pitched_on_device`, `memset`) are `unsafe fn`s because kernels and copies use raw device and host pointers until they retire.
@@ -21,7 +23,10 @@
 
 ## Cross-Stream Markers (`mark` and `await_marker`)
 
-- **Open interdependent lanes in one call:** All streams that order against one another on the device via `await_marker` **must** come from the same `open_lanes`, `open_lanes_at`, or `open_shared_lanes` call so they share one `QueueId`. Streams from separate open calls reject each other's markers with `Err(GpuError::Invalid)` (a frame behind a foreign marker waits for it with its own `Wait` before it submits).
+- **Open interdependent lanes in one call:** Each stream has its own `QueueId`; opening streams together in one `open_lanes`, `open_lanes_at`, or `open_shared_lanes` call lets them order against one another on the device via `Stream::await_marker`, `Lane::submit_marked_after`, or `LaneControl::await_marker` (enqueuing a device-side event wait, `cuStreamWaitEvent` on CUDA, without waiting on the host). Markers from lanes opened in a different call are rejected with `Err(GpuError::Invalid)` (`ControlError::Invalid` on `LaneControl`).
+- **Foreign and host-advanced timelines:** Device-side waits accept only markers from lanes in the same opening call and return `Err(GpuError::Invalid)` for markers from other pools or foreign timelines (such as a host-advanced `Timeline` that has no GPU event).
+  - **Host-advanced or foreign `Timeline`:** Wait on the host before submitting to the GPU lane. In `StageGraph`, use a completion edge (`EdgeKind::Completion`, which waits on `Timeline::completed()` before running the downstream stage) rather than `EdgeKind::Submission` with `await_marker`.
+  - **External GPU library work:** Open that stream in the same `open_lanes`, `open_lanes_at`, or `open_shared_lanes` call as your compute lanes and lend it to the library via `LaneStream::raw_stream()`.
 - **`StreamOptions::markers` and `Err(Busy)`:** Each stream has `StreamOptions::markers` marker slots (default `256`). When all are in use, `mark()`, `submit_marked` and `submit_marked_after` return `Err(GpuError::Busy)` at once. `submit_marked_after(waits, f)` has no side effect on `Err(Invalid)` or `Err(Busy)`, so a `StageGraph` stage can return `StageError::Retry`.
 
 ## Retirement and Sticky Device Faults (`Poison`)
