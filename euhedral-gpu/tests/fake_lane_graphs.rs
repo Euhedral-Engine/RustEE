@@ -21,8 +21,8 @@ use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_gpu::fake::{FakeGpu, FakeKernel, FakeModule, FakeOp, FakeQueue};
 use euhedral_gpu::{
-    Args, CompileOptions, Enqueue, GpuError, GraphBody, GraphHold, Lane, LaneEnqueue, Launch,
-    Module, Ran, SharedGraphCache, SharedLanes, StreamOptions, open_shared_lanes,
+    Args, CompileOptions, Enqueue, GpuError, GraphBody, GraphHold, Lane, LaneEnqueue, LaneStream,
+    Launch, Module, Ran, SharedGraphCache, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneControl, LaneId, QuantumOutcome,
@@ -518,4 +518,37 @@ fn a_recorded_key_whose_body_starts_to_do_library_work_runs_directly_from_then_o
     assert_eq!(*lock(&calls), 3, "the library call was made every time");
     assert_eq!(word(&gpu, at), 1 + 1 + 3, "and every unit's work ran once");
     assert!(cache.is_empty(), "the instance went");
+}
+
+#[test]
+fn fake_lane_catches_reentrant_submission_under_waits_and_raw_stream() {
+    let gpu = gpu();
+    let lanes = lanes(&gpu, 2);
+    let lane0 = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane1 = lanes.pool.lane(LaneId(1)).unwrap().clone();
+    let (_, m0) = lane0.submit_marked(|_| Ok(())).unwrap();
+
+    // Non-empty waits acquire exclusive access on lane1; re-entering lane1 panics on FakeQueue.
+    let reentered_waits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = lane1.submit_marked_after(&[m0], |_| lane1.submit(|_| Ok(())));
+    }));
+    assert!(
+        reentered_waits.is_err(),
+        "re-entering the same lane inside submit_marked_after with waits must panic on FakeQueue"
+    );
+
+    // Calling raw_stream() acquires exclusive access on lane1; re-entering lane1 panics.
+    let reentered_raw = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = lane1.submit(|q| {
+            let _raw = q.raw_stream().expect("fake lane lends a raw stream");
+            lane1.mark().map(|_| ())
+        });
+    }));
+    assert!(
+        reentered_raw.is_err(),
+        "re-entering the same lane after raw_stream() must panic on FakeQueue"
+    );
+
+    // After panics unwind, the exclusive guard is released cleanly and lane1 remains usable.
+    lane1.submit(|_| Ok(())).unwrap();
 }

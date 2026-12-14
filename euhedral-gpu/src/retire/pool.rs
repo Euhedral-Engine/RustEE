@@ -149,7 +149,9 @@ impl RetireEntry {
     fn try_dispatch(&self) {
         self.shared.active_offers.fetch_add(1, Ordering::SeqCst);
         let _guard = OfferGuard(&self.shared.active_offers);
-        if (self.shared.lifecycle.load(Ordering::Acquire) & COMPLETE_BIT) != 0 {
+        // Paired with `complete()`'s `fetch_or(COMPLETE_BIT, SeqCst)` + `active_offers.load(SeqCst)`
+        // Dekker StoreLoad barrier so neither side can miss the other.
+        if (self.shared.lifecycle.load(Ordering::SeqCst) & COMPLETE_BIT) != 0 {
             return;
         }
         if !self.dispatched.swap(true, Ordering::AcqRel)
@@ -300,8 +302,9 @@ impl<S: Stream, T: Send + 'static> RetirePool<S, T> {
         }
         self.downstream.complete();
         // Wait for any callback or enrollment that observed `!COMPLETE_BIT` to finish its
-        // bounded lock-free queue offer before the final drain.
-        await_while(|| self.shared.active_offers.load(Ordering::Acquire) != 0);
+        // bounded lock-free queue offer before the final drain (`SeqCst` pairs with
+        // `active_offers.fetch_add(1, SeqCst)` + `lifecycle.load(SeqCst)`).
+        await_while(|| self.shared.active_offers.load(Ordering::SeqCst) != 0);
         self.drain_and_abandon();
         self.downstream.fire_completion();
     }
@@ -623,9 +626,27 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
         return Err(RetireError {
             stream,
             state,
-            error: GpuError::Invalid("the continuation pool has completed".into()),
+            error: GpuError::Invalid("the continuation pool is closing or has completed".into()),
         });
     }
+    // Rolls back `in_flight` automatically if arming returns an error or panics.
+    struct EnterGuard<'a, S: Stream, T: Send + 'static> {
+        pool: &'a RetirePool<S, T>,
+        armed: bool,
+    }
+    impl<S: Stream, T: Send + 'static> EnterGuard<'_, S, T> {
+        fn disarm(mut self) {
+            self.armed = false;
+        }
+    }
+    impl<S: Stream, T: Send + 'static> Drop for EnterGuard<'_, S, T> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.pool.leave_in_flight();
+            }
+        }
+    }
+    let enter_guard = EnterGuard { pool, armed: true };
     let slot = Arc::new(RetireSlot::new());
     let entry = Arc::new(RetireEntry::new(
         slot.clone(),
@@ -635,7 +656,7 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
     let seq = match stream.arm_retirement_notify(entry.clone()) {
         Ok(seq) => seq,
         Err(error) => {
-            pool.leave_in_flight();
+            drop(enter_guard);
             return Err(RetireError {
                 stream,
                 state,
@@ -657,17 +678,19 @@ pub fn retire_into_with<S: Stream, T: Send + 'static>(
         *cell = Some(frame);
     }
     // Hold `active_offers` while enrolling so a racing `complete()` either becomes visible here
-    // or waits until `entry` is published to `pending_tx` and/or `ready_tx`.
+    // (`SeqCst` Dekker pair) or waits until `entry` is published to `pending_tx` and/or `ready_tx`.
     pool.shared.active_offers.fetch_add(1, Ordering::SeqCst);
     let offer_guard = OfferGuard(&pool.shared.active_offers);
-    if (pool.shared.lifecycle.load(Ordering::Acquire) & COMPLETE_BIT) != 0 {
+    if (pool.shared.lifecycle.load(Ordering::SeqCst) & COMPLETE_BIT) != 0 {
         let frame = entry.frame.try_claim().and_then(|mut c| c.take());
-        drop(offer_guard);
+        enter_guard.disarm();
         pool.leave_in_flight();
-        drop(frame);
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(frame)));
+        drop(offer_guard);
         return Ok(());
     }
     let _ = pool.pending_tx.offer(entry.clone());
+    enter_guard.disarm();
     entry.armed.store(true, Ordering::Release);
     fence(Ordering::SeqCst);
     if (entry.slot.arrived() || pool.lanes.is_dead())

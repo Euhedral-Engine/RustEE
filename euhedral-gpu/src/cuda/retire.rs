@@ -84,11 +84,13 @@ impl CudaQueue {
     pub(crate) fn arm_slot(&self, slot: &Arc<RetireSlot>) -> Result<(), GpuError> {
         let user = Arc::into_raw(slot.clone()).cast_mut().cast::<c_void>();
         let fns = &self.gpu.fns;
+        let _shared = self.gate.enter_shared();
         // SAFETY: a stream of this device; the user data is the reference the callback takes back; the context is
         // current.
         let armed = self.gpu.check("cuStreamAddCallback", unsafe {
             (fns.stream_add_callback)(self.raw, trampoline_slot, user, 0)
         });
+        drop(_shared);
         if armed.is_err() {
             // SAFETY: the driver refused the callback, so nothing else holds the reference made above.
             drop(unsafe { Arc::from_raw(user.cast::<RetireSlot>()) });
@@ -101,11 +103,13 @@ impl CudaQueue {
     pub(crate) fn arm_notify(&self, notify: Arc<dyn RetireNotify>) -> Result<(), GpuError> {
         let user = Box::into_raw(Box::new(notify)).cast::<c_void>();
         let fns = &self.gpu.fns;
+        let _shared = self.gate.enter_shared();
         // SAFETY: a stream of this device; `user` is the boxed `Arc<dyn RetireNotify>` reclaimed
         // once by `trampoline_notify`; the context is current.
         let armed = self.gpu.check("cuStreamAddCallback", unsafe {
             (fns.stream_add_callback)(self.raw, trampoline_notify, user, 0)
         });
+        drop(_shared);
         if armed.is_err() {
             // SAFETY: the driver refused the callback, so nothing else holds the box made above.
             drop(unsafe { Box::from_raw(user.cast::<Arc<dyn RetireNotify>>()) });

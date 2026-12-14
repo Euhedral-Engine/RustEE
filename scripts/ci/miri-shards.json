@@ -329,7 +329,7 @@
   "commands": [
    "cargo miri test -p euhedral-gpu --test event_pool --",
    "cargo miri test -p euhedral-gpu --test submit_gate -- --skip concurrent_shared_guards_run_in_parallel --skip waiting_exclusive_blocks_new_shared_for_writer_priority --skip threaded_shared_and_exclusive_mutual_exclusion",
-   "cargo miri test -p euhedral-gpu --features fake --test retire_lifecycle --",
+   "cargo miri test -p euhedral-gpu --features fake --test retire_lifecycle -- --skip concurrent_",
    "cargo miri test -p euhedral-gpu --features fake --test fake_graph_cache_eviction --",
    "cargo miri test -p euhedral-gpu --features fake --test fake_lane_graphs --",
    "cargo miri test -p euhedral-gpu --test fake_shared_lane -- --skip many_parties_arming_at_once_each_see_exactly_their_own_retirement --skip many_workers_submit_to_one_lane_and_every_marker_completes"
@@ -362,6 +362,7 @@
   "seeds": 16,
   "commands": [
    "cargo miri test -p euhedral-gpu --test submit_gate -- --exact concurrent_shared_guards_run_in_parallel waiting_exclusive_blocks_new_shared_for_writer_priority threaded_shared_and_exclusive_mutual_exclusion",
+   "cargo miri test -p euhedral-gpu --features fake --test retire_lifecycle -- --exact concurrent_notify_races_retire_into_with_no_loss_or_duplication concurrent_complete_races_notify_and_retire_into_with_exact_accounting concurrent_complete_gracefully_races_retire_into_pull_request_and_complete concurrent_declare_dead_races_notify_with_exact_once_delivery",
    "cargo miri test -p euhedral-gpu --test fake_shared_lane -- --exact many_parties_arming_at_once_each_see_exactly_their_own_retirement many_workers_submit_to_one_lane_and_every_marker_completes",
    "cargo miri test -p euhedral-gpu --test fake_streams -- --exact submitters_move_to_their_own_threads_and_stay_contiguous",
    "cargo miri test -p euhedral-gpu --features fake --lib -- --exact graph_cache::shared::concurrency_tests::all_pinned_cache_runs_directly_without_waiting_or_evicting graph_cache::shared::concurrency_tests::concurrent_age_out_of_one_unrecordable_key_counts_once graph_cache::shared::concurrency_tests::workers_running_one_key_at_once_each_get_their_own_instance_and_no_one_waits"

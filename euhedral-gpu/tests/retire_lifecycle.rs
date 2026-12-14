@@ -4,11 +4,15 @@
 #![cfg(feature = "fake")]
 #![allow(
     clippy::disallowed_types,
-    reason = "test fixtures record delivered frames and callback state behind a mutex"
+    clippy::disallowed_methods,
+    reason = "test fixtures record delivered frames behind a mutex and drive scoped concurrency tests"
 )]
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(miri))]
+use std::time::{Duration, Instant};
 
 use euhedral_core::frames::FrameBox;
 use euhedral_core::generics::{AbstractExecutor as _, LatticeSource};
@@ -17,10 +21,36 @@ use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_gpu::fake::{FakeGpu, FakeStream};
 use euhedral_gpu::{
-    Gpu, GpuError, POISONED_STATUS, RetireNotify, RetirePool, RetirePoolSpec, RetireTicket,
-    SlotNotify, Stream, StreamOptions, retire_into, retire_into_with,
+    Continuation, Gpu, GpuError, POISONED_STATUS, RetireNotify, RetirePool, RetirePoolSpec,
+    RetireTicket, SlotNotify, Stream, StreamOptions, retire_into, retire_into_with,
 };
 use euhedral_graph::{LanePool, RetireSlot};
+
+type SeenEntry = (RetireTicket, Option<GpuError>);
+type SeenList = Arc<Mutex<Vec<SeenEntry>>>;
+type IdSet = Arc<Mutex<HashSet<usize>>>;
+
+#[cfg(not(miri))]
+const HANG_GUARD: Duration = Duration::from_secs(10);
+
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
+    #[cfg(not(miri))]
+    let deadline = Instant::now() + HANG_GUARD;
+    while !cond() {
+        #[cfg(not(miri))]
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        #[cfg(miri)]
+        let _ = what;
+        std::thread::yield_now();
+    }
+}
+
+struct StopOnDrop<'a>(&'a AtomicBool);
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 mod common;
 #[path = "common/inbox.rs"]
@@ -496,7 +526,7 @@ fn cross_lane_declare_dead_releases_pending_via_pull_with_poisoned_status() {
         }
     });
     let pool = RetirePool::<FakeStream>::unattached(spec).unwrap();
-    let seen: Arc<Mutex<Vec<(RetireTicket, Option<GpuError>)>>> = Arc::default();
+    let seen: SeenList = Arc::default();
     let seen_clone = seen.clone();
     retire_into(streams.remove(0), &pool, None, move |mut s, ticket, _| {
         let outcome = s.confirm_retired(ticket);
@@ -520,4 +550,389 @@ fn cross_lane_declare_dead_releases_pending_via_pull_with_poisoned_status() {
     assert_eq!(seen[0].0.status(), POISONED_STATUS);
     assert_eq!(seen[0].1, Some(GpuError::DeclaredDead));
     assert_eq!(pool.in_flight(), 0);
+}
+
+#[test]
+fn concurrent_notify_races_retire_into_with_no_loss_or_duplication() {
+    const LANES: usize = if cfg!(miri) { 4 } else { 16 };
+    const ROUNDS: usize = if cfg!(miri) { 2 } else { 8 };
+    let lane_names: Vec<String> = (0..LANES).map(|i| format!("l{i}")).collect();
+    let name_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
+
+    for _ in 0..ROUNDS {
+        let gpu = FakeGpu::new();
+        let (lanes, streams) = gpu
+            .open_lanes(&name_refs, StreamOptions::default())
+            .unwrap();
+        let pool = RetirePool::<FakeStream, usize>::new(lanes);
+        let inbox = inbox::retire_inbox(&pool);
+        let ran: IdSet = Arc::default();
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let _stop_guard = StopOnDrop(&stop);
+
+            // Stepper thread races `notify()` against `retire_into_with()` enrollment.
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    if !gpu.step() {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            // Worker thread drains ready frames via both `pull()` and `request()`.
+            scope.spawn(|| {
+                let mut use_pull = true;
+                while !stop.load(Ordering::Acquire) {
+                    if use_pull {
+                        let mut batch = Vec::new();
+                        pool.pull(&mut |f| batch.push(f), &mut |_| false, 4);
+                        for f in batch {
+                            DefaultExecutor::new().run(f);
+                        }
+                    } else {
+                        inbox::retire_work(&pool, &inbox);
+                    }
+                    use_pull = !use_pull;
+                    std::thread::yield_now();
+                }
+            });
+
+            for (id, stream) in streams.into_iter().enumerate() {
+                let ran = ran.clone();
+                retire_into_with(stream, id, &pool, None, move |mut s, id, ticket, _| {
+                    assert_eq!(s.confirm_retired(ticket), None);
+                    let inserted = ran.lock().unwrap().insert(id);
+                    assert!(inserted, "duplicate execution for id {id}");
+                })
+                .unwrap();
+            }
+
+            wait_until("all retirements execute exactly once", || {
+                ran.lock().unwrap().len() == LANES
+            });
+            stop.store(true, Ordering::Release);
+        });
+
+        let expected: HashSet<usize> = (0..LANES).collect();
+        assert_eq!(*ran.lock().unwrap(), expected);
+        assert_eq!(pool.in_flight(), 0);
+    }
+}
+
+#[test]
+fn concurrent_complete_races_notify_and_retire_into_with_exact_accounting() {
+    const LANES: usize = if cfg!(miri) { 4 } else { 12 };
+    const ROUNDS: usize = if cfg!(miri) { 3 } else { 16 };
+    let lane_names: Vec<String> = (0..LANES).map(|i| format!("c{i}")).collect();
+    let name_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
+
+    for _ in 0..ROUNDS {
+        let gpu = FakeGpu::new();
+        let (lanes, streams) = gpu
+            .open_lanes(&name_refs, StreamOptions::default())
+            .unwrap();
+        let (dl_queue, dl_inbox) = sink_with_inbox();
+        let dead_lettered: IdSet = Arc::default();
+        let dl_handle = DeadLetterHandle::new(dl_queue.clone(), {
+            let dead_lettered = dead_lettered.clone();
+            move |mut frame, _| {
+                let cont = frame
+                    .downcast_mut::<Continuation<FakeStream, usize>>()
+                    .expect("retire continuation letter");
+                let (_stream, id) = cont.take().expect("non-empty continuation");
+                let inserted = dead_lettered.lock().unwrap().insert(id);
+                assert!(inserted, "duplicate dead-letter for id {id}");
+            }
+        });
+
+        let spec = RetirePoolSpec::new(lanes).with_dead_letters(dl_handle);
+        let pool = RetirePool::<FakeStream, usize>::unattached(spec).unwrap();
+        let fired = Arc::new(AtomicUsize::new(0));
+        assert!(
+            pool.on_complete(Box::new({
+                let fired = fired.clone();
+                move || {
+                    fired.fetch_add(1, Ordering::SeqCst);
+                }
+            }))
+            .is_ok()
+        );
+
+        let ran: IdSet = Arc::default();
+        let refused: IdSet = Arc::default();
+        let stop = AtomicBool::new(false);
+        let armed_one = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let _stop_guard = StopOnDrop(&stop);
+
+            // Stepper thread races callbacks against `complete()`.
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    if !gpu.step() {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            // Completer waits until at least one arm attempt started, then forces `complete()`.
+            scope.spawn(|| {
+                wait_until("armer started", || armed_one.load(Ordering::Acquire));
+                pool.complete();
+            });
+
+            // Worker drains via `pull()` until stopped.
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let mut batch = Vec::new();
+                    pool.pull(&mut |f| batch.push(f), &mut |_| false, 4);
+                    for f in batch {
+                        DefaultExecutor::new().run(f);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            for (id, stream) in streams.into_iter().enumerate() {
+                armed_one.store(true, Ordering::Release);
+                let ran = ran.clone();
+                if let Err(err) =
+                    retire_into_with(stream, id, &pool, None, move |mut s, id, ticket, _| {
+                        let _ = s.confirm_retired(ticket);
+                        let inserted = ran.lock().unwrap().insert(id);
+                        assert!(inserted, "duplicate execution for id {id}");
+                    })
+                {
+                    let inserted = refused.lock().unwrap().insert(err.state);
+                    assert!(inserted, "duplicate refusal for id {}", err.state);
+                }
+            }
+
+            wait_until("pool completes and fires on_complete", || {
+                pool.is_complete() && fired.load(Ordering::Acquire) == 1
+            });
+            stop.store(true, Ordering::Release);
+        });
+
+        gpu.run_until_idle();
+        inbox::work(&dl_queue, &dl_inbox);
+
+        assert!(pool.is_complete());
+        assert_eq!(pool.in_flight(), 0);
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        let ran = ran.lock().unwrap();
+        let dead = dead_lettered.lock().unwrap();
+        let refd = refused.lock().unwrap();
+        assert!(ran.is_disjoint(&dead), "ran and dead_lettered overlap");
+        assert!(ran.is_disjoint(&refd), "ran and refused overlap");
+        assert!(dead.is_disjoint(&refd), "dead_lettered and refused overlap");
+        let mut union: HashSet<usize> = HashSet::new();
+        union.extend(ran.iter().copied());
+        union.extend(dead.iter().copied());
+        union.extend(refd.iter().copied());
+        let expected: HashSet<usize> = (0..LANES).collect();
+        assert_eq!(union, expected, "every stream must be accounted for once");
+    }
+}
+
+#[test]
+fn concurrent_complete_gracefully_races_retire_into_pull_request_and_complete() {
+    const LANES: usize = if cfg!(miri) { 4 } else { 12 };
+    const ROUNDS: usize = if cfg!(miri) { 2 } else { 12 };
+    let lane_names: Vec<String> = (0..LANES).map(|i| format!("g{i}")).collect();
+    let name_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
+
+    for round in 0..ROUNDS {
+        let escalate = round % 2 == 1;
+        let gpu = FakeGpu::new();
+        let (lanes, streams) = gpu
+            .open_lanes(&name_refs, StreamOptions::default())
+            .unwrap();
+        let (dl_queue, dl_inbox) = sink_with_inbox();
+        let dead_lettered: IdSet = Arc::default();
+        let dl_handle = DeadLetterHandle::new(dl_queue.clone(), {
+            let dead_lettered = dead_lettered.clone();
+            move |mut frame, _| {
+                let cont = frame
+                    .downcast_mut::<Continuation<FakeStream, usize>>()
+                    .expect("retire continuation letter");
+                let (_stream, id) = cont.take().expect("non-empty continuation");
+                let inserted = dead_lettered.lock().unwrap().insert(id);
+                assert!(inserted, "duplicate dead-letter for id {id}");
+            }
+        });
+
+        let spec = RetirePoolSpec::new(lanes).with_dead_letters(dl_handle);
+        let pool = RetirePool::<FakeStream, usize>::unattached(spec).unwrap();
+        let inbox = inbox::retire_inbox(&pool);
+        let fired = Arc::new(AtomicUsize::new(0));
+        assert!(
+            pool.on_complete(Box::new({
+                let fired = fired.clone();
+                move || {
+                    fired.fetch_add(1, Ordering::SeqCst);
+                }
+            }))
+            .is_ok()
+        );
+
+        let ran: IdSet = Arc::default();
+        let refused: IdSet = Arc::default();
+        let stop = AtomicBool::new(false);
+        let armed_one = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let _stop_guard = StopOnDrop(&stop);
+
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    if !gpu.step() {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            scope.spawn(|| {
+                wait_until("armer started", || armed_one.load(Ordering::Acquire));
+                pool.complete_gracefully();
+                if escalate {
+                    std::thread::yield_now();
+                    pool.complete();
+                }
+            });
+
+            scope.spawn(|| {
+                let mut use_pull = true;
+                while !stop.load(Ordering::Acquire) {
+                    if use_pull {
+                        let mut batch = Vec::new();
+                        pool.pull(&mut |f| batch.push(f), &mut |_| false, 2);
+                        for f in batch {
+                            DefaultExecutor::new().run(f);
+                        }
+                    } else {
+                        inbox::retire_work(&pool, &inbox);
+                    }
+                    use_pull = !use_pull;
+                    std::thread::yield_now();
+                }
+            });
+
+            for (id, stream) in streams.into_iter().enumerate() {
+                armed_one.store(true, Ordering::Release);
+                let ran = ran.clone();
+                if let Err(err) =
+                    retire_into_with(stream, id, &pool, None, move |mut s, id, ticket, _| {
+                        let _ = s.confirm_retired(ticket);
+                        let inserted = ran.lock().unwrap().insert(id);
+                        assert!(inserted, "duplicate execution for id {id}");
+                    })
+                {
+                    let inserted = refused.lock().unwrap().insert(err.state);
+                    assert!(inserted, "duplicate refusal for id {}", err.state);
+                }
+            }
+
+            wait_until("graceful/escalated pool completes", || {
+                pool.is_complete() && fired.load(Ordering::Acquire) == 1
+            });
+            stop.store(true, Ordering::Release);
+        });
+
+        gpu.run_until_idle();
+        inbox::run_delivered(&inbox);
+        inbox::work(&dl_queue, &dl_inbox);
+
+        assert!(pool.is_complete());
+        assert_eq!(pool.in_flight(), 0);
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        let ran = ran.lock().unwrap();
+        let dead = dead_lettered.lock().unwrap();
+        let refd = refused.lock().unwrap();
+        assert!(ran.is_disjoint(&dead), "ran and dead_lettered overlap");
+        assert!(ran.is_disjoint(&refd), "ran and refused overlap");
+        assert!(dead.is_disjoint(&refd), "dead_lettered and refused overlap");
+        let mut union: HashSet<usize> = HashSet::new();
+        union.extend(ran.iter().copied());
+        union.extend(dead.iter().copied());
+        union.extend(refd.iter().copied());
+        let expected: HashSet<usize> = (0..LANES).collect();
+        assert_eq!(union, expected, "every stream must be accounted for once");
+    }
+}
+
+#[test]
+fn concurrent_declare_dead_races_notify_with_exact_once_delivery() {
+    const LANES: usize = if cfg!(miri) { 4 } else { 12 };
+    const ROUNDS: usize = if cfg!(miri) { 2 } else { 12 };
+    let lane_names: Vec<String> = (0..LANES).map(|i| format!("d{i}")).collect();
+    let name_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
+
+    for _ in 0..ROUNDS {
+        let gpu = FakeGpu::new();
+        let (lanes, streams) = gpu
+            .open_lanes(&name_refs, StreamOptions::default())
+            .unwrap();
+        let pool = RetirePool::<FakeStream, usize>::new(lanes.clone());
+        let ran: IdSet = Arc::default();
+
+        for (id, stream) in streams.into_iter().enumerate() {
+            let ran = ran.clone();
+            retire_into_with(stream, id, &pool, None, move |mut s, id, ticket, _| {
+                let outcome = s.confirm_retired(ticket);
+                assert!(
+                    outcome.is_none() || outcome == Some(GpuError::DeclaredDead),
+                    "unexpected outcome for id {id}: {outcome:?}"
+                );
+                let inserted = ran.lock().unwrap().insert(id);
+                assert!(inserted, "duplicate execution for id {id}");
+            })
+            .unwrap();
+        }
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let _stop_guard = StopOnDrop(&stop);
+
+            // Stepper races driver callbacks against `lanes.declare_dead()`.
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    if !gpu.step() {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            // Health-check thread declares the lane pool dead concurrently.
+            scope.spawn(|| {
+                std::thread::yield_now();
+                lanes.declare_dead();
+            });
+
+            // Worker drains via `pull()` until every stream has executed once.
+            scope.spawn(|| {
+                while !stop.load(Ordering::Acquire) {
+                    let mut batch = Vec::new();
+                    pool.pull(&mut |f| batch.push(f), &mut |_| false, 4);
+                    for f in batch {
+                        DefaultExecutor::new().run(f);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+
+            wait_until("all lanes delivered once under declare_dead race", || {
+                ran.lock().unwrap().len() == LANES
+            });
+            stop.store(true, Ordering::Release);
+        });
+
+        let expected: HashSet<usize> = (0..LANES).collect();
+        assert_eq!(*ran.lock().unwrap(), expected);
+        assert_eq!(pool.in_flight(), 0);
+    }
 }

@@ -257,6 +257,7 @@ impl Stream for FakeStream {
             target: Some(super::enqueue::Real::Stream(self)),
             rec: None,
             hold: None,
+            exclusive: std::cell::RefCell::new(None),
         })
     }
 

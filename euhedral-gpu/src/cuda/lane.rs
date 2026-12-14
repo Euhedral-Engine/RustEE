@@ -30,6 +30,10 @@ impl<'a> CudaLaneEnqueue<'a> {
             inner: CudaEnqueue::on_lane_direct(&queue.gpu, queue, exclusive),
         }
     }
+
+    fn has_exclusive(&self) -> bool {
+        self.inner.exclusive.borrow().is_some()
+    }
 }
 
 impl LaneEnqueue for CudaLaneEnqueue<'_> {
@@ -156,7 +160,9 @@ impl Lane for CudaQueue {
         }
         let mut enq = CudaLaneEnqueue::new(self, pre);
         let result = f(&mut enq)?;
+        let _mark_shared = (!enq.has_exclusive()).then(|| self.gate.enter_shared());
         let marker = self.record_claim(claim)?;
+        drop(_mark_shared);
         drop(enq);
         Ok((result, marker))
     }

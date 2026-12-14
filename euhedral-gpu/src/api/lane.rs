@@ -53,6 +53,13 @@ pub trait Lane: Timeline + LaneControl + Sized + 'static {
     /// Validation and marker reservation happen before any device wait or call to `f`, so
     /// `Err(GpuError::Invalid)` or `Err(GpuError::Busy)` leaves no waits on the lane and does not
     /// run `f`. When `waits` is non-empty, waits and `f` serialize exclusively on the lane.
+    ///
+    /// **Non-reentrant when `waits` is non-empty:** do not submit to the same lane again inside
+    /// `f` (for example via `lane.submit*`, `lane.mark`, `Graph::replay_on`, or
+    /// `SharedGraphCache::run*`) when `waits` is non-empty -- doing so deadlocks on `CudaQueue`
+    /// and panics on `FakeQueue`. Callers driving `SharedGraphCache` with cross-lane waits should
+    /// pass empty waits to [`submit_marked`](Self::submit_marked) and pass `waits` into
+    /// `SharedGraphCache::run_after(..., waits, ...)`.
     fn submit_marked_after<R>(
         &self,
         waits: &[Marker],
@@ -140,8 +147,10 @@ pub trait LaneEnqueue {
 ///
 /// On a shared lane, requesting [`raw_stream`](Self::raw_stream) acquires exclusive submission
 /// access on the lane's [`SubmitGate`](crate::SubmitGate) for the remainder of the closure and
-/// lends the lane's stream directly. In a recording, probe, or update pass there is no stream to
-/// lend, so `raw_stream` returns `None` and sets
+/// lends the lane's stream directly. Once `raw_stream` has been called on a shared lane, do not
+/// re-enter the same lane through another `Lane` or `Graph::replay_on` call before the closure
+/// returns -- doing so deadlocks on `CudaQueue` and panics on `FakeQueue`. In a recording, probe,
+/// or update pass there is no stream to lend, so `raw_stream` returns `None` and sets
 /// [`Sequence::library_stream_requested`](crate::Sequence::library_stream_requested).
 ///
 /// Caller contract for the lent stream:

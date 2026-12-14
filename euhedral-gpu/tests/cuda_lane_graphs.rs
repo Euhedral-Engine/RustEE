@@ -196,7 +196,8 @@ impl Stage<Work, CudaQueue> for Replays {
 ///
 /// With several workers submitting to one stream, a `cuGraphLaunch` could overtake the `cuStreamWaitEvent` its own thread
 /// issued just before it (driver 615.71.09, CUDA 13.4): a replay that launched on the lane lost this ordering in a large
-/// share of the runs of a window of 16 or 32 quanta. A replay now forks a private stream from the lane and joins it back.
+/// share of the runs of a window of 16 or 32 quanta. A replay serializes waits and `cuGraphLaunch` exclusively on the
+/// lane's `SubmitGate`.
 fn overlapping_quanta(window: usize) {
     let Some(gpu) = gpu() else { return };
     let Some(module) = module(&gpu) else { return };

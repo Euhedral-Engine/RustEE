@@ -121,6 +121,14 @@ fn concurrent_shared_guards_run_in_parallel() {
     let release = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
+        struct ReleaseOnDrop<'a>(&'a AtomicBool);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _release_guard = ReleaseOnDrop(&release);
+
         for _ in 0..WORKERS {
             scope.spawn(|| {
                 let _guard = gate.enter_shared();
@@ -135,7 +143,6 @@ fn concurrent_shared_guards_run_in_parallel() {
         });
         assert_eq!(gate.shared_count(), WORKERS as u32);
         assert!(!gate.is_exclusive());
-        release.store(true, Ordering::Release);
     });
 
     assert_eq!(gate.shared_count(), 0);
@@ -144,14 +151,27 @@ fn concurrent_shared_guards_run_in_parallel() {
 #[test]
 fn waiting_exclusive_blocks_new_shared_for_writer_priority() {
     let gate = SubmitGate::new();
-    let shared_held = gate.enter_shared();
-    assert_eq!(gate.shared_count(), 1);
-
     let writer_started = AtomicBool::new(false);
     let writer_acquired = AtomicBool::new(false);
     let writer_release = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
+        struct UnwindCleanup<'a> {
+            shared: Option<SharedSubmitGuard<'a>>,
+            release: &'a AtomicBool,
+        }
+        impl Drop for UnwindCleanup<'_> {
+            fn drop(&mut self) {
+                self.shared.take();
+                self.release.store(true, Ordering::Release);
+            }
+        }
+        let mut cleanup = UnwindCleanup {
+            shared: Some(gate.enter_shared()),
+            release: &writer_release,
+        };
+        assert_eq!(gate.shared_count(), 1);
+
         scope.spawn(|| {
             writer_started.store(true, Ordering::Release);
             let _ex = gate.enter_exclusive();
@@ -169,15 +189,13 @@ fn waiting_exclusive_blocks_new_shared_for_writer_priority() {
         assert_eq!(gate.shared_count(), 1);
 
         // Releasing the active shared guard lets the waiting exclusive writer acquire immediately.
-        drop(shared_held);
+        cleanup.shared.take();
         wait_until("writer acquires exclusive guard", || {
             writer_acquired.load(Ordering::Acquire)
         });
         assert!(gate.is_exclusive());
         assert!(gate.try_enter_shared().is_none());
         assert!(gate.try_enter_exclusive().is_none());
-
-        writer_release.store(true, Ordering::Release);
     });
 
     assert!(!gate.is_exclusive());

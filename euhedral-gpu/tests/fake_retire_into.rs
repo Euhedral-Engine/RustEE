@@ -838,6 +838,40 @@ fn a_complete_that_lands_after_the_checks_drops_the_continuation_without_a_handl
     assert_eq!(ran.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn a_panic_during_arm_rolls_back_in_flight_so_graceful_close_still_completes() {
+    let gpu = gpu_with_fault();
+    let (lanes, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
+    let pool = RetirePool::<RacingStream, ()>::unattached(RetirePoolSpec::new(lanes)).unwrap();
+    let stream = RacingStream {
+        gpu: Arc::new(RacingGpu),
+        inner: streams.remove(0),
+        on_arm: Mutex::new(Some(Box::new(|| {
+            panic!("simulated panic inside arm_retirement_notify")
+        }))),
+    };
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = retire_into(stream, &pool, None, |_, _, _| {});
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        pool.in_flight(),
+        0,
+        "in_flight must roll back when arm_retirement_notify panics"
+    );
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_clone = fired.clone();
+    assert!(
+        pool.on_complete(Box::new(move || {
+            fired_clone.fetch_add(1, Ordering::SeqCst);
+        }))
+        .is_ok()
+    );
+    pool.complete_gracefully();
+    assert!(pool.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
 /// Arms one retirement with no handler; returns the counts of runs and state drops.
 fn armed_without_handler(
     pool: &Pool<Probe>,
