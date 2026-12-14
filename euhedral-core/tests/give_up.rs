@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{
     DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink, give_up,
 };
@@ -128,11 +129,9 @@ fn pull_and_run(sink: &QueueIngestSink) {
     let mut wrappers = Vec::new();
     sink.delegate()
         .pull(&mut |frame| wrappers.push(frame), &mut |_| false, u64::MAX);
-    for mut wrapper in wrappers {
-        if wrapper.is_alive() {
-            wrapper.execute().expect("dead-letter wrapper executes");
-        }
-        wrapper.do_finally();
+    let executor = DefaultExecutor::new();
+    for wrapper in wrappers {
+        executor.run(wrapper);
     }
 }
 

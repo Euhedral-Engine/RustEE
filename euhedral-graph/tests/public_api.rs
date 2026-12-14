@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use euhedral_core::impls::FrameFactory;
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::{DefaultExecutor, FrameFactory};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_graph::graph_work_pool::TrackedWorkPool as ModuleTrackedWorkPool;
 use euhedral_graph::host_completion::{
@@ -360,9 +360,11 @@ fn public_modules_defaults_and_accessors_work() {
     assert_eq!(DEFAULT_CHUNK, MODULE_DEFAULT_CHUNK);
     assert_eq!(DEFAULT_POOLED_RUNS, MODULE_POOLED_RUNS);
     assert_eq!(DEFAULT_POOLED_FRAMES, MODULE_POOLED_FRAMES);
-    assert!(DEFAULT_CHUNK > 0);
-    assert!(DEFAULT_POOLED_RUNS > 0);
-    assert!(DEFAULT_POOLED_FRAMES > 0);
+    const {
+        assert!(DEFAULT_CHUNK > 0);
+        assert!(DEFAULT_POOLED_RUNS > 0);
+        assert!(DEFAULT_POOLED_FRAMES > 0);
+    }
 
     // Verify module re-exports match crate-root types.
     let (hc, hf): (ModuleHostCompletion, ModuleHostFire) = HostCompletion::new();
@@ -679,11 +681,9 @@ fn work_source_close_contains_stranded_panic_and_delivers_alive_frame_to_dead_le
     let mut wrappers = Vec::new();
     sink.delegate()
         .pull(&mut |frame| wrappers.push(frame), &mut |_| false, u64::MAX);
-    for mut wrapper in wrappers {
-        if wrapper.is_alive() {
-            wrapper.execute().unwrap();
-        }
-        wrapper.do_finally();
+    let executor = DefaultExecutor::new();
+    for wrapper in wrappers {
+        executor.run(wrapper);
     }
     assert_eq!(dead_lettered.load(Ordering::SeqCst), 1);
 }
