@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::sync::{Barrier, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn registry() -> Arc<UpstreamRegistry> {
     UpstreamRegistry::with_topology(4, CpuSet::new())
@@ -1003,27 +1003,50 @@ fn retirement_waits_until_no_generation_routes_to_the_child() {
     );
 }
 
+const HANG: Duration = Duration::from_secs(10);
+
+struct GatedRetirement {
+    action: Box<dyn FnOnce() + Send>,
+    release: mpsc::Sender<()>,
+    done: mpsc::Receiver<Option<String>>,
+}
+
+/// A retirement action that records its thread name, blocks until the test opens its release gate,
+/// and then reports the recorded name. Any caller that runs the retirement inline before the gate
+/// opens blocks until `HANG` and fails the test.
+fn gated_retirement() -> GatedRetirement {
+    let (release, release_rx) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    let action = Box::new(move || {
+        let ran_on = thread::current().name().map(str::to_owned);
+        release_rx
+            .recv_timeout(HANG)
+            .expect("retirement waited for release gate: it ran inline on the caller thread");
+        let _ = done_tx.send(ran_on);
+    });
+    GatedRetirement {
+        action,
+        release,
+        done,
+    }
+}
+
 /// A retirement can close a clone and wait for its workers, and the last holder of a retired generation may be one of
 /// those workers (or any worker): it must not wait there. The retirement goes to a thread of its own, and the worker's
 /// `refresh_view` returns at once.
 #[test]
 fn a_retirement_never_runs_on_the_worker_that_let_go_of_the_generation_last() {
-    const WAIT: Duration = Duration::from_millis(400);
     let registry = registry();
     let vertex = Arc::new(LatticeVertex::new(&registry, "retire-worker", 2));
     let (child, _) = receiving_edge(&registry);
     let (other, _) = receiving_edge(&registry);
     assert!(map(&vertex, &[0], &[node(&child)]));
-    let ran_on = Arc::new(Mutex::new(None));
-    let done = Arc::new(AtomicBool::new(false));
-    {
-        let (ran_on, done) = (ran_on.clone(), done.clone());
-        child.defer_retirement(Box::new(move || {
-            *ran_on.lock().unwrap() = thread::current().name().map(str::to_owned);
-            thread::sleep(WAIT);
-            done.store(true, Ordering::Release);
-        }));
-    }
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
+    child.defer_retirement(action);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let worker = {
@@ -1035,29 +1058,30 @@ fn a_retirement_never_runs_on_the_worker_that_let_go_of_the_generation_last() {
                 // The worker's view holds the first generation.
                 assert_eq!(vertex.with_routing_state(|state| state.len()), 1);
                 ready_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
-                let started = Instant::now();
+                go_rx
+                    .recv_timeout(HANG)
+                    .expect("test never signaled worker");
                 registry.refresh_view();
-                started.elapsed()
             })
             .unwrap()
     };
-    ready_rx.recv().unwrap();
+    ready_rx
+        .recv_timeout(HANG)
+        .expect("worker never registered");
     // The new generation no longer routes to the child; the worker's view is the first generation's last holder.
     assert!(map(&vertex, &[1], &[None, node(&other)]));
-    assert!(!done.load(Ordering::Acquire));
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
     go_tx.send(()).unwrap();
-    let refresh = worker.join().unwrap();
-    assert!(
-        refresh < WAIT / 4,
-        "refresh_view took {refresh:?}: the retirement ran on the worker"
+    worker.join().unwrap();
+    assert_eq!(
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "the retirement never ran");
-        thread::sleep(Duration::from_millis(1));
-    }
-    let ran_on = ran_on.lock().unwrap().clone();
+    release
+        .send(())
+        .expect("retirement gate closed early: it ran inline on the worker");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
     assert_eq!(ran_on.as_deref(), Some("retire-worker-retire"));
     assert!(child.is_closed());
 }
@@ -1066,22 +1090,17 @@ fn a_retirement_never_runs_on_the_worker_that_let_go_of_the_generation_last() {
 /// for a read outlives the writer's own hold, and its release at the end of the read must not run the retirement there.
 #[test]
 fn a_retirement_never_runs_on_a_light_reader_that_let_go_of_the_generation_last() {
-    const WAIT: Duration = Duration::from_millis(400);
     let registry = registry();
     let vertex = Arc::new(LatticeVertex::new(&registry, "retire-light", 2));
     let (child, _) = receiving_edge(&registry);
     let (other, _) = receiving_edge(&registry);
     assert!(map(&vertex, &[0], &[node(&child)]));
-    let ran_on = Arc::new(Mutex::new(None));
-    let done = Arc::new(AtomicBool::new(false));
-    {
-        let (ran_on, done) = (ran_on.clone(), done.clone());
-        child.defer_retirement(Box::new(move || {
-            *ran_on.lock().unwrap() = thread::current().name().map(str::to_owned);
-            thread::sleep(WAIT);
-            done.store(true, Ordering::Release);
-        }));
-    }
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
+    child.defer_retirement(action);
     let (reading_tx, reading_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let reader = {
@@ -1090,35 +1109,34 @@ fn a_retirement_never_runs_on_a_light_reader_that_let_go_of_the_generation_last(
             .name("producer".into())
             .spawn(move || {
                 // Not a worker: a light reader. It holds the first generation for the length of this read.
-                let started = vertex.with_routing_state(|state| {
+                vertex.with_routing_state(|state| {
                     assert_eq!(state.len(), 1);
                     reading_tx.send(()).unwrap();
-                    go_rx.recv().unwrap();
-                    Instant::now()
+                    go_rx
+                        .recv_timeout(HANG)
+                        .expect("test never signaled reader");
                 });
-                started.elapsed()
             })
             .unwrap()
     };
-    reading_rx.recv().unwrap();
+    reading_rx
+        .recv_timeout(HANG)
+        .expect("reader never entered routing state");
     // The remap replaces the generation; the reader's upgrade is now the last hold on it.
     assert!(map(&vertex, &[1], &[None, node(&other)]));
-    assert!(!done.load(Ordering::Acquire));
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
     go_tx.send(()).unwrap();
-    let leaving = reader.join().unwrap();
-    assert!(
-        leaving < WAIT / 4,
-        "the end of the read took {leaving:?}: the retirement ran on the reader"
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "the retirement never ran");
-        thread::sleep(Duration::from_millis(1));
-    }
+    reader.join().unwrap();
     assert_eq!(
-        ran_on.lock().unwrap().as_deref(),
-        Some("retire-light-retire")
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
     );
+    release
+        .send(())
+        .expect("retirement gate closed early: it ran inline on the reader");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
+    assert_eq!(ran_on.as_deref(), Some("retire-light-retire"));
 }
 
 /// The vertex's own drop can be the last hold on its generation, on a frame-path thread that held the last upgraded
@@ -1126,68 +1144,58 @@ fn a_retirement_never_runs_on_a_light_reader_that_let_go_of_the_generation_last(
 /// which is gone), so the drop hands them to a thread of their own, and waits for nothing.
 #[test]
 fn dropping_a_vertex_hands_its_pending_retirements_to_a_thread_and_waits_for_nothing() {
-    const WAIT: Duration = Duration::from_millis(400);
     let registry = registry();
     let vertex = Arc::new(LatticeVertex::new(&registry, "retire-drop", 1));
     let (child, _) = receiving_edge(&registry);
     assert!(map(&vertex, &[0], &[node(&child)]));
     // A route holds the generation, so the retirements wait for it.
     let held = vertex.hold_routing();
-    let ran_on = Arc::new(Mutex::new(None));
-    let done = Arc::new(AtomicBool::new(false));
-    {
-        let (ran_on, done) = (ran_on.clone(), done.clone());
-        child.defer_retirement(Box::new(move || {
-            *ran_on.lock().unwrap() = thread::current().name().map(str::to_owned);
-            thread::sleep(WAIT);
-            done.store(true, Ordering::Release);
-        }));
-    }
-    let closed = Arc::new(AtomicBool::new(false));
-    {
-        let closed = closed.clone();
-        vertex.close_after_routes_retire(move || closed.store(true, Ordering::Release));
-    }
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
+    child.defer_retirement(action);
+    let (closed_tx, closed_rx) = mpsc::channel();
+    vertex.close_after_routes_retire(move || {
+        let _ = closed_tx.send(thread::current().name().map(str::to_owned));
+    });
     let worker = thread::Builder::new()
         .name("worker-d".into())
         .spawn({
             let registry = registry.clone();
             move || {
                 registry.register();
-                let started = Instant::now();
                 drop(vertex);
-                started.elapsed()
             }
         })
         .unwrap();
-    let dropping = worker.join().unwrap();
-    assert!(
-        dropping < WAIT / 4,
-        "dropping the vertex took {dropping:?}: a retirement ran on the dropping thread"
-    );
+    worker.join().unwrap();
     drop(held);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !(done.load(Ordering::Acquire) && closed.load(Ordering::Acquire)) {
-        assert!(Instant::now() < deadline, "the retirements never ran");
-        thread::sleep(Duration::from_millis(1));
-    }
     assert_eq!(
-        ran_on.lock().unwrap().as_deref(),
-        Some("retire-drop-retire")
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
     );
+    release
+        .send(())
+        .expect("retirement gate closed early: it ran inline on the dropping thread");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
+    let closed_on = closed_rx
+        .recv_timeout(HANG)
+        .expect("the close retirement never ran");
+    assert_eq!(ran_on.as_deref(), Some("retire-drop-retire"));
+    assert_eq!(closed_on.as_deref(), Some("retire-drop-retire"));
 }
 
 #[test]
 fn a_retirement_never_runs_in_the_exit_of_a_thread_whose_mailbox_held_the_last_generation() {
-    const WAIT: Duration = Duration::from_millis(400);
     let registry = registry();
     let vertex = Arc::new(LatticeVertex::new(&registry, "retire-exit", 2));
     let (child, _) = receiving_edge(&registry);
     let (other, _) = receiving_edge(&registry);
     // The first generation routes to `other` only.
     assert!(map(&vertex, &[1], &[None, node(&other)]));
-    let ran_on = Arc::new(Mutex::new(None));
-    let done = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel();
     let (go_tx, go_rx) = mpsc::channel::<()>();
     let reader = thread::Builder::new()
@@ -1198,42 +1206,39 @@ fn a_retirement_never_runs_in_the_exit_of_a_thread_whose_mailbox_held_the_last_g
                 registry.register_reader();
                 assert_eq!(vertex.with_routing_state(|state| state.len()), 1);
                 ready_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
+                go_rx
+                    .recv_timeout(HANG)
+                    .expect("test never signaled reader");
                 // Exits without draining: the later generations are updates in its mailbox.
             }
         })
         .unwrap();
-    ready_rx.recv().unwrap();
+    ready_rx
+        .recv_timeout(HANG)
+        .expect("reader never registered");
     // Generation two routes to the child; generation three does not. Once the store lets go of two, the reader's
     // mailbox holds the last reference to it.
     assert!(map(&vertex, &[0], &[node(&child)]));
-    {
-        let (ran_on, done) = (ran_on.clone(), done.clone());
-        child.defer_retirement(Box::new(move || {
-            *ran_on.lock().unwrap() = thread::current().name().map(str::to_owned);
-            thread::sleep(WAIT);
-            done.store(true, Ordering::Release);
-        }));
-    }
+    let GatedRetirement {
+        action,
+        release,
+        done,
+    } = gated_retirement();
+    child.defer_retirement(action);
     assert!(map(&vertex, &[1], &[None, node(&other)]));
-    assert!(!done.load(Ordering::Acquire));
-    let started = Instant::now();
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
     go_tx.send(()).unwrap();
     reader.join().unwrap();
-    let exiting = started.elapsed();
-    assert!(
-        exiting < WAIT / 4,
-        "the thread's exit took {exiting:?}: the retirement ran in its destructor"
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !done.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "the retirement never ran");
-        thread::sleep(Duration::from_millis(1));
-    }
     assert_eq!(
-        ran_on.lock().unwrap().as_deref(),
-        Some("retire-exit-retire")
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Empty),
+        "retirement must still be waiting on the release gate (Disconnected means it ran inline and timed out)"
     );
+    release
+        .send(())
+        .expect("retirement gate closed early: it ran in the thread's exit");
+    let ran_on = done.recv_timeout(HANG).expect("the retirement never ran");
+    assert_eq!(ran_on.as_deref(), Some("retire-exit-retire"));
 }
 
 #[test]
