@@ -387,7 +387,7 @@ class Twins(unittest.TestCase):
             self.assertIn(job, GITHUB["jobs"])
 
     def test_the_jobs_that_exist_in_one_file_only(self):
-        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device", "windows-bazel"})
+        self.assertEqual(set(GITEA["jobs"]) - set(GITHUB["jobs"]), {"workflows", "check-repo", "device-bazel", "windows-bazel"})
         self.assertEqual(set(GITHUB["jobs"]) - set(GITEA["jobs"]), {"bazel-windows"})
 
     def test_a_forge_only_step_is_in_its_own_forge(self):
@@ -804,7 +804,7 @@ class Gitea(unittest.TestCase):
     def test_a_lint_only_change_runs_lint_checks_and_no_test_job(self):
         # A comment-only change publishes `lint_*` outputs, `any` false, and no crate output: only `cargo-checks`,
         # `bazel`, and the Windows Bazel job read `lint_any`. Every test step in those jobs (other than the lock
-        # scanner and `--no-run` loom compiles) is gated on `any == 'true'`, and neither `device`, `check-repo`, nor
+        # scanner and `--no-run` loom compiles) is gated on `any == 'true'`, and neither `device-bazel`, `check-repo`, nor
         # Miri runs.
         for doc, lint_jobs in (
             (GITEA, {"cargo-checks", "bazel", "windows-bazel"}),
@@ -888,7 +888,7 @@ class Gitea(unittest.TestCase):
             "cargo-checks": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
-            "device": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
@@ -900,7 +900,7 @@ class Gitea(unittest.TestCase):
             "cargo-checks": ANY_OR_LINT,
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": ANY_OR_LINT,
-            "device": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
+            "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
             "windows-bazel": ANY_OR_LINT,
@@ -1007,7 +1007,8 @@ class Gitea(unittest.TestCase):
         self.assertIn("--cfg loom", warm_text)
 
     def test_the_device_job_runs_bazel_gpu_tests_on_a_shared_grant_of_the_card(self):
-        device = GITEA["jobs"]["device"]
+        self.assertNotIn("device", GITEA["jobs"])
+        device = GITEA["jobs"]["device-bazel"]
         self.assertEqual(device["runs-on"], "arbiter-gpu-bazel")
         self.assertEqual(device["needs"], ["changes"])
         self.assertEqual(device["env"]["ARBITER_ARGS"], "--threads 8 --mem 8G --gpu shared:4")
@@ -1016,6 +1017,7 @@ class Gitea(unittest.TestCase):
         self.assertEqual(device["env"]["MEMORY"], "${{ needs.changes.outputs.euhedral_memory }}")
         self.assertEqual(device["env"]["GPU"], "${{ needs.changes.outputs.euhedral_gpu }}")
         self.assertNotIn("device", GITHUB["jobs"])
+        self.assertNotIn("device-bazel", GITHUB["jobs"])
         # Runs on arbiter-gpu-bazel with no token, no secret, no actions, and no Cargo/mise/rustup.
         self.assertEqual([s for s in device["steps"] if "uses" in s], [])
         text = json.dumps(device)
@@ -1023,7 +1025,7 @@ class Gitea(unittest.TestCase):
         self.assertIsNone(FORGE_TOKEN.search(text))
         for token in ("GITEA_TOKEN", "GITHUB_TOKEN", "--local_resources"):
             self.assertNotIn(token, text)
-        for command in runs(GITEA, "device"):
+        for command in runs(GITEA, "device-bazel"):
             self.assertNotRegex(command, r"\bcargo\b|\bmise\b|\brustup\b")
         self.assertEqual(
             [s.get("name") for s in device["steps"]],
@@ -1052,7 +1054,7 @@ class Gitea(unittest.TestCase):
         self.assertIn("test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
 
     def test_no_device_crate_no_device_job(self):
-        condition = GITEA["jobs"]["device"]["if"]
+        condition = GITEA["jobs"]["device-bazel"]["if"]
         self.assertEqual(sorted(CHANGES_OUTPUT.findall(condition)), ["euhedral_gpu", "euhedral_memory"])
         self.assertNotIn("&&", condition)
 
@@ -1075,7 +1077,7 @@ class Gitea(unittest.TestCase):
             "changes": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
             "cargo-checks": "arbiter-docker",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined",
-            "device": "arbiter-gpu-bazel",
+            "device-bazel": "arbiter-gpu-bazel",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
             "windows-bazel": WINDOWS_LABEL,
         }
@@ -1647,7 +1649,7 @@ class Bazel(unittest.TestCase):
             lines = [line.split() for line in f if line.strip() and not line.startswith("#")]
         cpu = [flag for line in lines if line[0] in ("build:ci", "test:ci", "common:ci") for flag in line[1:]
                if flag.startswith("--local_resources=cpu=")]
-        for job in ("bazel", "device"):
+        for job in ("bazel", "device-bazel"):
             threads = re.fullmatch(
                 r"--threads (\d+) --mem \d+G(?: --gpu shared:\d+)?",
                 GITEA["jobs"][job]["env"]["ARBITER_ARGS"],

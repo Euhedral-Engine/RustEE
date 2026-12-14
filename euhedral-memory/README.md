@@ -91,5 +91,5 @@ mise exec -- cargo test -p euhedral-memory --features cuda       # + the CUDA ba
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example alloc_sweep   # CUDA against Vulkan
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device copy example
 ```
-The device tests are in `tests/cuda.rs` and the `cuda::backends` unit tests. A test that finds no driver or card prints `DEVICE-TEST-SKIPPED` through its `skip` function and returns, never silently. The `device` job of the pipeline (`.gitea/workflows/ci.yml`) runs them on the card with `bazel test --config=ci --config=gpu`, which sets `EUHEDRAL_DEVICE_REQUIRED=1` so any skip fails the test.
+The device tests are in `tests/cuda.rs` and the `cuda::backends` unit tests. A test that finds no driver or card prints `DEVICE-TEST-SKIPPED` through its `skip` function and returns, never silently. The `device-bazel` job of the pipeline (`.gitea/workflows/ci.yml`) runs them on the card with `bazel test --config=ci --config=gpu`, which sets `EUHEDRAL_DEVICE_REQUIRED=1` so any skip fails the test.
 
