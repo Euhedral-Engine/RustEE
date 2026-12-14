@@ -651,3 +651,107 @@ fn submit_marked_after_orders_cross_lane_work_and_refuses_foreign_wait() {
         .reached(copied)));
     assert_eq!(host.load(), 0x3c3c_3c3c);
 }
+
+/// Work enqueued by a `submit` or `submit_marked_after` closure before returning `Err` still
+/// completes strictly ahead of the next submission on the same `CudaQueue` lane.
+#[test]
+fn lane_error_after_enqueue_orders_ahead_of_next_submission() {
+    let Some(gpu) = gpu() else { return };
+    let (_mem, block) = device_word(&gpu);
+    let pinned_snap = Pinned::new(&gpu);
+    let pinned_mid = Pinned::new(&gpu);
+    let pinned_after = Pinned::new(&gpu);
+    let pinned_final = Pinned::new(&gpu);
+    let host_snap = pinned_snap.word();
+    let host_mid = pinned_mid.word();
+    let host_after = pinned_after.word();
+    let host_final = pinned_final.word();
+
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("a", StreamOptions::default()),
+            (
+                "b",
+                StreamOptions {
+                    markers: 1,
+                    ..StreamOptions::default()
+                },
+            ),
+        ],
+    )
+    .unwrap();
+    let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
+    let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
+
+    // Three disjoint 4-byte words inside the 256-byte zeroed device allocation.
+    let buf = block.addr;
+    let snap = block.addr + 16;
+    let mid_snap = block.addr + 32;
+    let after_snap = block.addr + 48;
+
+    // Case 1: `Lane::submit` enqueues a memset and returns `Err`; the next submission copies `buf`
+    // before overwriting it, proving the failing closure's work ran strictly ahead.
+    let failed: Result<(), GpuError> = lane_a.submit(|q| {
+        // SAFETY: `buf` is a live 4-byte device word in `block`.
+        unsafe { q.memset(buf, 0x11, 4)? };
+        Err(GpuError::Invalid("after submit enqueue".into()))
+    });
+    assert!(matches!(failed, Err(GpuError::Invalid(_))));
+
+    let ((), done_a) = lane_a
+        .submit_marked(|q| {
+            // SAFETY: `buf`, `snap`, and `host_snap` are disjoint live allocations until `lanes` drops.
+            unsafe {
+                q.copy_on_device(snap, buf, 4)?;
+                q.memset(buf, 0x22, 4)?;
+                q.copy_to_host(host_snap.bytes(), snap, 4)
+            }
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(10), || lanes
+        .queues
+        .reached(done_a)));
+    assert_eq!(host_snap.load(), 0x1111_1111);
+
+    // Case 2: `Lane::submit_marked_after` behind a cross-lane wait enqueues device work and returns
+    // `Err`; the single marker slot on `lane_b` is released and the next submission observes the
+    // work enqueued before `Err`.
+    let ((), m_a) = lane_a
+        .submit_marked(|q| {
+            // SAFETY: `buf` is a live 4-byte device word in `block`.
+            unsafe { q.memset(buf, 0xaa, 4) }
+        })
+        .unwrap();
+
+    let failed_after: Result<((), _), _> = lane_b.submit_marked_after(&[m_a], |q| {
+        // SAFETY: `buf` and `mid_snap` are disjoint live 4-byte device words in `block`.
+        unsafe {
+            q.copy_on_device(mid_snap, buf, 4)?;
+            q.memset(buf, 0xbb, 4)?;
+        }
+        Err(GpuError::Invalid(
+            "after submit_marked_after enqueue".into(),
+        ))
+    });
+    assert!(matches!(failed_after, Err(GpuError::Invalid(_))));
+
+    let ((), done_b) = lane_b
+        .submit_marked(|q| {
+            // SAFETY: device words and pinned host words are disjoint and live until `lanes` drops.
+            unsafe {
+                q.copy_on_device(after_snap, buf, 4)?;
+                q.memset(buf, 0xcc, 4)?;
+                q.copy_to_host(host_mid.bytes(), mid_snap, 4)?;
+                q.copy_to_host(host_after.bytes(), after_snap, 4)?;
+                q.copy_to_host(host_final.bytes(), buf, 4)
+            }
+        })
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(10), || lanes
+        .queues
+        .reached(done_b)));
+    assert_eq!(host_mid.load(), 0xaaaa_aaaa);
+    assert_eq!(host_after.load(), 0xbbbb_bbbb);
+    assert_eq!(host_final.load(), 0xcccc_cccc);
+}

@@ -2058,6 +2058,65 @@ fn cancel_handle_closes_tx_budget_and_wakes_parked_on_writable_without_shard() {
     assert_eq!(woke_pre.header().id_hash(), 302);
 }
 
+#[test]
+fn attach_tx_budget_reattaching_same_budget_succeeds() {
+    let sink = RecordingSink::new(8);
+    let mut sink_rx = sink.frames.consumer();
+    let outbound = MpscQueue::<OutboundCmd>::bounded(4);
+    let control = MpscQueue::<ControlEvent>::with_pool(4, 1);
+
+    let budget = Arc::new(StreamTxBudget::new(8, Some(sink.clone())));
+    let cancel = CancelHandle::with_control(
+        StreamToken::new(3, 9),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        None,
+        Some(sink.clone()),
+    );
+    let drain = DrainHandle::new(Arc::new(AtomicBool::new(false)), Some(sink));
+    let shared_state = ServerResponder::new_shared_state();
+
+    let first = ServerResponder::new(
+        StreamToken::new(3, 9),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel.clone(),
+        drain.clone(),
+        Arc::clone(&shared_state),
+    )
+    .with_tx_budget(Some(Arc::clone(&budget)));
+
+    // Re-attaching the same StreamTxBudget to the same CancelHandle (as happens across frames of
+    // one stream) succeeds cleanly.
+    let second = ServerResponder::new(
+        StreamToken::new(3, 9),
+        CommunicationMethod::ServerStream,
+        outbound.producer(),
+        control.producer(),
+        None,
+        cancel.clone(),
+        drain,
+        shared_state,
+    )
+    .with_tx_budget(Some(Arc::clone(&budget)));
+
+    assert_eq!(budget.try_reserve(8), ReserveOutcome::Reserved);
+    budget
+        .on_writable(4, || false, BenchmarkFrame::new(309, None).into_box())
+        .expect("park waiter");
+    assert!(sink_rx.poll().is_none());
+
+    cancel.cancel();
+    assert!(budget.is_closed());
+    let woke = sink_rx
+        .poll()
+        .expect("cancel must still close and wake re-attached budget");
+    assert_eq!(woke.header().id_hash(), 309);
+    drop((first, second));
+}
+
 fn test_patience() -> Duration {
     Duration::from_secs(if cfg!(miri) { 600 } else { 15 })
 }
@@ -2309,6 +2368,57 @@ fn frame_notify_slot_concurrent_register_and_trigger_never_strands_or_duplicates
             }
         }
     }
+}
+
+#[test]
+fn frame_notify_slot_without_sink_refuses_before_and_after_trigger() {
+    let slot = FrameNotifySlot::new(Arc::new(AtomicBool::new(false)), None);
+
+    // Before trigger: must refuse upfront and return the frame untouched rather than parking and
+    // silently dropping it on trigger.
+    let refused_before = slot
+        .register(BenchmarkFrame::new(3101, None).into_box())
+        .expect_err("slot without sink must refuse before trigger");
+    assert_eq!(refused_before.header().id_hash(), 3101);
+    assert!(
+        slot.slot.try_claim().expect("slot free").is_none(),
+        "refused frame must not be stored in slot"
+    );
+
+    assert!(slot.trigger());
+
+    // After trigger: also refuses and returns the frame untouched.
+    let refused_after = slot
+        .register(BenchmarkFrame::new(3102, None).into_box())
+        .expect_err("slot without sink must refuse after trigger");
+    assert_eq!(refused_after.header().id_hash(), 3102);
+}
+
+#[test]
+fn frame_notify_slot_contended_claim_refuses_untriggered_and_dispatches_triggered() {
+    let sink = RecordingSink::new(4);
+    let mut sink_rx = sink.frames.consumer();
+    let flag = Arc::new(AtomicBool::new(false));
+    let slot = FrameNotifySlot::new(Arc::clone(&flag), Some(sink));
+
+    // Hold the underlying ClaimCell to deterministically exercise the contended try_claim() path.
+    let held = slot.slot.try_claim().expect("claim notification slot");
+
+    // Untriggered while contended: returns Err(frame) untouched without dispatching.
+    let refused = slot
+        .register(BenchmarkFrame::new(3201, None).into_box())
+        .expect_err("contended untriggered slot must refuse");
+    assert_eq!(refused.header().id_hash(), 3201);
+    assert!(sink_rx.poll().is_none());
+
+    // Triggered while contended: sees flag set and dispatches directly to sink.
+    flag.store(true, Ordering::SeqCst);
+    slot.register(BenchmarkFrame::new(3202, None).into_box())
+        .expect("contended triggered slot must dispatch directly");
+    assert_eq!(sink_rx.poll().unwrap().header().id_hash(), 3202);
+    assert!(sink_rx.poll().is_none());
+
+    drop(held);
 }
 
 #[test]

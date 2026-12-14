@@ -7,6 +7,7 @@ use euhedral_core::generics::{AbstractExecutor, LatticeTerminal};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_graph::testing::StepClock;
 
+use super::timeout_tests::CountingCapture;
 use super::*;
 
 struct Owner {
@@ -429,27 +430,6 @@ fn station_drop_cleans_up_peeked_and_queued_ready_frames_plainly() {
         0,
         "non-core Drop must drop frames plainly without running finalizers"
     );
-}
-
-struct CountingCapture {
-    producer: Producer<FrameBox, Multi>,
-    completes: Arc<AtomicUsize>,
-}
-
-impl LatticeTerminal for CountingCapture {
-    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
-}
-
-impl LatticeReceiver for CountingCapture {
-    fn push(&self, frame: FrameBox) {
-        let _ = self.producer.offer(frame);
-    }
-
-    fn on_complete(&self) {
-        self.completes.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn on_error(&self, _error: Failure) {}
 }
 
 #[test]

@@ -48,9 +48,9 @@ sequenceDiagram
         Coord->>Dns: resolve(host, port, cancel, deadline)
         Dns-->>Coord: SocketAddr list via Station ReadyQueue
     end
-    Coord->>Coord: ConnectionPool acquire_h1 or acquire_mux
+    Coord->>Coord: ConnectionPool acquire_h1 or acquire_mux_stream
     alt Idle or mux connection leased
-        Coord->>Conn: ConnEvent::DispatchCall
+        Coord->>Conn: ConnEvent::DispatchH1 / DispatchH2
     else New connection permitted
         Coord->>Conn: Spawn & attach ClientConnSource + connect_frame_with
     end

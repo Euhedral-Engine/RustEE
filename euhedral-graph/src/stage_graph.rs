@@ -657,6 +657,9 @@ pub trait Stage<Q, L: Timeline + ?Sized = dyn Timeline>: Send + Sync {
     ///   `1 -> 0` transition (once `hold_killed_work` has no unreached timeline markers left to hold). Every write before
     ///   an upstream stage submits or finishes its own `abandoned` hooks therefore happens-before `abandoned` on the
     ///   target quantum.
+    ///
+    /// **Interaction with [`QuantumRef`].** A [`QuantumRef`] held to a killed quantum never delays `abandoned` on
+    /// that quantum's unsubmitted stages; it delays only the quantum's retirement.
     fn abandoned(&self, quantum: &Q, home: Option<&L>) {
         let _ = (quantum, home);
     }
@@ -876,10 +879,12 @@ enum Ends {
 ///
 /// **It pins the quantum:** a quantum retires only once its own stages are done *and* every clone
 /// of its `QuantumRef` has been dropped, so a later quantum that names it in an [`ExternalEdge`]
-/// can still use its results. Drop it at once when nothing will depend on the quantum (`let _ =
-/// graph.start(..)?;`); to keep quantum n's results for n+1, hold n's ref until n+1's
-/// [`StageGraph::start`] has taken its edge (the edge holds its own clone until its stage used it),
-/// and drop held refs on a kill or at the end of the lane, or that quantum never retires.
+/// can still use its results. Holding a `QuantumRef` delays only retirement and never delays
+/// [`Stage::abandoned`] on a killed quantum's unsubmitted stages. Drop it at once when nothing will
+/// depend on the quantum (`let _ = graph.start(..)?;`); to keep quantum n's results for n+1, hold
+/// n's ref until n+1's [`StageGraph::start`] has taken its edge (the edge holds its own clone until
+/// its stage used it), and drop held refs on a kill or at the end of the lane, or that quantum
+/// never retires.
 ///
 /// Dropping the last reference of a quantum that ended runs no `retire` on the dropping thread: the quantum concludes in
 /// one pooled frame (and a quantum's state may hold references of earlier quanta, which then conclude in their own

@@ -448,6 +448,9 @@ impl FrameNotifySlot {
     }
 
     fn register(&self, frame: FrameBox) -> Result<(), FrameBox> {
+        if self.sink.is_none() {
+            return Err(frame);
+        }
         if self.flag.load(Ordering::Acquire) {
             return self.dispatch(frame);
         }
@@ -542,9 +545,24 @@ impl CancelHandle {
     /// Associates a per-stream [`StreamTxBudget`] with this cancel handle so [`cancel`](Self::cancel)
     /// closes the budget and wakes any parked `on_writable` waiter directly. If cancellation has
     /// already fired, closes `budget` immediately.
+    ///
+    /// A `CancelHandle` binds at most one `StreamTxBudget`; re-attaching the same budget is a
+    /// no-op, while binding a different budget violates the one-budget-per-handle contract.
     pub(crate) fn attach_tx_budget(&self, budget: &Arc<StreamTxBudget>) {
-        if self.inner.tx_budget.get().is_none() {
-            let _ = self.inner.tx_budget.set(Arc::downgrade(budget));
+        if let Some(existing) = self.inner.tx_budget.get() {
+            debug_assert!(
+                existing.ptr_eq(&Arc::downgrade(budget)),
+                "CancelHandle already bound to a different StreamTxBudget"
+            );
+        } else {
+            if self.inner.tx_budget.set(Arc::downgrade(budget)).is_err()
+                && let Some(existing) = self.inner.tx_budget.get()
+            {
+                debug_assert!(
+                    existing.ptr_eq(&Arc::downgrade(budget)),
+                    "CancelHandle already bound to a different StreamTxBudget"
+                );
+            }
             fence(Ordering::SeqCst);
         }
         if self.inner.notify.flag.load(Ordering::SeqCst) {
@@ -592,8 +610,8 @@ impl CancelHandle {
     }
 
     /// Registers a one-shot [`FrameBox`] offered to the sink upon cancellation (or immediately if
-    /// already canceled). Returns `Err(frame)` untouched if immediate dispatch has no sink or is
-    /// refused.
+    /// already canceled). Returns `Err(frame)` untouched if no sink is configured, if the
+    /// notification slot is contended while untriggered, or if immediate dispatch is refused.
     pub fn on_cancel(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.inner.notify.register(frame)
     }
@@ -641,7 +659,9 @@ impl DrainHandle {
     }
 
     /// Registers a one-shot [`FrameBox`] offered to the sink when graceful drain begins (or
-    /// immediately if already draining).
+    /// immediately if already draining). Returns `Err(frame)` untouched if no sink is configured,
+    /// if the notification slot is contended while untriggered, or if immediate dispatch is
+    /// refused.
     pub fn on_drain(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.notify.register(frame)
     }
@@ -681,8 +701,9 @@ impl PeerEofHandle {
     }
 
     /// Registers a one-shot [`FrameBox`] offered to the sink upon peer EOF (or immediately if
-    /// peer EOF was already observed). Returns `Err(frame)` untouched if immediate dispatch has no
-    /// sink or is refused.
+    /// peer EOF was already observed). Returns `Err(frame)` untouched if no sink is configured,
+    /// if the notification slot is contended while untriggered, or if immediate dispatch is
+    /// refused.
     pub fn on_peer_eof(&self, frame: FrameBox) -> Result<(), FrameBox> {
         self.notify.register(frame)
     }
@@ -834,6 +855,9 @@ impl StreamTxBudget {
 
     /// Registers a re-armable writability wakeup frame fired when at least `min_free_bytes` are
     /// free (`cap - unsent >= min_free_bytes`), or when closed/canceled.
+    ///
+    /// Only the stream's own sender arms its waiter slot, so a caller that never arms twice never
+    /// sees the waiter-slot contention refusal.
     ///
     /// Returns `Err(frame)` untouched if `min_free_bytes > cap`, if no wakeup sink is configured,
     /// if the waiter slot is contended while not yet writable, or if immediate dispatch to the
@@ -1210,6 +1234,10 @@ impl ServerResponder {
 
     /// Attaches a per-stream [`StreamTxBudget`] to this responder and any [`DetachedResponder`] or
     /// [`ServerStreamSender`] derived from it.
+    ///
+    /// Binds `tx_budget` once to the responder's [`CancelHandle`], so distinct [`StreamTxBudget`]
+    /// instances require distinct [`CancelHandle`]s. Re-attaching the same budget to the same
+    /// handle is allowed.
     #[inline]
     pub fn with_tx_budget(mut self, tx_budget: Option<Arc<StreamTxBudget>>) -> Self {
         if let Some(budget) = &tx_budget {
@@ -1778,9 +1806,12 @@ impl ServerStreamSender {
     /// Registers a re-armable wakeup frame fired once at least `min_free_bytes` of per-stream TX
     /// budget are free, or immediately if already writable, uncapped, closed, or canceled.
     ///
+    /// Only the stream's own sender arms its waiter slot, so a caller that never arms twice never
+    /// sees the waiter-slot contention refusal.
+    ///
     /// Returns `Err(frame)` untouched if `max_tx_bytes()` is `Some(cap)` and
-    /// `min_free_bytes > cap`, if no wakeup sink is attached, or if immediate sink dispatch is
-    /// refused.
+    /// `min_free_bytes > cap`, if no wakeup sink is attached, if the waiter slot is contended
+    /// while not yet writable, or if immediate sink dispatch is refused.
     pub fn on_writable(&self, min_free_bytes: usize, frame: FrameBox) -> Result<(), FrameBox> {
         if let Some(budget) = &self.tx_budget {
             budget.on_writable(
@@ -2126,9 +2157,12 @@ impl ClientStreamHandle {
     /// or aborted. A call that simply ends does not fire it; the response's last event is the
     /// signal there.
     ///
+    /// Only the stream's own sender arms its waiter slot, so a caller that never arms twice never
+    /// sees the waiter-slot contention refusal.
+    ///
     /// Returns `Err(frame)` untouched if the handle has no byte budget, if `min_free_bytes`
-    /// exceeds the budget's limit, if the budget has no wakeup sink, or if immediate dispatch to
-    /// the sink is refused.
+    /// exceeds the budget's limit, if the budget has no wakeup sink, if the waiter slot is
+    /// contended while not yet writable, or if immediate dispatch to the sink is refused.
     pub fn on_writable(&self, min_free_bytes: usize, frame: FrameBox) -> Result<(), FrameBox> {
         let Some(budget) = &self.byte_budget else {
             return Err(frame);

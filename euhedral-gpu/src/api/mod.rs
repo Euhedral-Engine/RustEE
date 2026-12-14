@@ -8,6 +8,12 @@
 //! - [`Enqueue`]: owned-stream and sequence submission operations with value retention.
 //! - [`Module`] and [`Kernel`]: runtime-loaded GPU code and entry points.
 //! - [`Sequence`] and [`Graph`]: recurring submission sequences, recorded once and replayed.
+//!
+//! By design, `euhedral-gpu` provides no blocking host wait on a
+//! [`Marker`](euhedral_graph::Marker). Callers releasing memory after queued submissions use the
+//! non-blocking retirement path: arm a [`RetireSlot`](euhedral_graph::RetireSlot) via
+//! [`LaneControl::notify_retired`](euhedral_graph::LaneControl::notify_retired) or retire through
+//! [`RetirePool`](crate::RetirePool) (with `complete_gracefully` and `on_complete` when draining).
 
 pub mod device;
 pub mod graph;

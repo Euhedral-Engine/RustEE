@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::time::Duration;
 
 use euhedral_core::frames::Failure;
@@ -108,6 +108,27 @@ impl LatticeReceiver for Capture {
     }
 
     fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+pub(crate) struct CountingCapture {
+    pub(crate) producer: Producer<FrameBox, Multi>,
+    pub(crate) completes: Arc<AtomicUsize>,
+}
+
+impl LatticeTerminal for CountingCapture {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for CountingCapture {
+    fn push(&self, frame: FrameBox) {
+        let _ = self.producer.offer(frame);
+    }
+
+    fn on_complete(&self) {
+        self.completes.fetch_add(1, Ordering::AcqRel);
+    }
 
     fn on_error(&self, _error: Failure) {}
 }

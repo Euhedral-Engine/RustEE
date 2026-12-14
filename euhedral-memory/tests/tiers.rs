@@ -1429,6 +1429,114 @@ fn two_hop_give_back_early_cancel_retires_source_and_skips_hop_two() {
 }
 
 #[test]
+fn two_hop_give_back_spill_completes_and_returns_staging_slot() {
+    // Tier order: [a, c, b] where b is staging, so evicting a -> c uses 2 hops (a -> b -> c).
+    let cap = |n: u32| u64::from(n) * SLOT;
+    let planner = Planner::new([
+        LocationSpec {
+            kind: LocationKind::Device { ordinal: 0 },
+            capacity: cap(2),
+            reserve: 0,
+        },
+        LocationSpec {
+            kind: LocationKind::HostPageable,
+            capacity: cap(2),
+            reserve: 0,
+        },
+        LocationSpec {
+            kind: LocationKind::HostPinned,
+            capacity: cap(2),
+            reserve: 0,
+        },
+    ]);
+    let [a, c, b] = [LocationId(0), LocationId(1), LocationId(2)];
+    let pool_owner = planner.open_owner(OwnerSpec::new("tiers", Priority(1), Scope::Process));
+    let mut memory = Vec::new();
+    let mut pools = Vec::new();
+    for l in [a, c, b] {
+        let block = vec![0u64; (SLOT as usize / 8) * 2];
+        let base = block.as_ptr() as u64;
+        memory.push(block);
+        pools.push(TierPool::new(&planner, pool_owner, l, base, SLOT, 2).unwrap());
+    }
+    let copier = Arc::new(SlowCopier {
+        pairs: vec![(a, b), (b, a), (b, c), (c, b)],
+        delay: 2,
+        copies: AtomicU64::new(0),
+    });
+    let mover = Mover::new(&planner, pools.clone(), vec![copier.clone()], Some(b), 8);
+
+    let owner = planner.open_owner(OwnerSpec::new("consumer", Priority(50), Scope::Process));
+    let seen: Arc<std::sync::Mutex<Vec<MoveDone>>> = Arc::default();
+    let log = seen.clone();
+    let id = mover
+        .place(
+            owner,
+            a,
+            SLOT,
+            Arc::new(move |d| log.lock().unwrap().push(d)),
+        )
+        .unwrap();
+    let (placed_loc, src_addr) = mover.whereabouts(id).expect("placed resident has location");
+    assert_eq!(placed_loc, a);
+    // SAFETY: `src_addr` is a live `SLOT`-byte resident slot owned by this test.
+    unsafe { (src_addr as *mut u64).write(0xCAFE_BABE_1234_5678) };
+
+    // Order tier `a` to give back both slots: 1 free slot retires immediately, 1 resident spills
+    // `a -> b -> c` without cancellation.
+    let handler = mover.give_back_handler();
+    handler(GiveBack {
+        owner: pool_owner,
+        location: a,
+        bytes: 2 * SLOT,
+    });
+    assert_eq!(copier.copies.load(Ordering::Acquire), 1, "Hop 1 started");
+    assert_eq!(mover.in_flight(), 1);
+    assert_eq!(pools[0].retired(), 1);
+
+    // Let Hop 1 finish, hand off to Hop 2 (clearing `task.give_back`), and settle completely.
+    settle(&mover);
+
+    assert_eq!(
+        copier.copies.load(Ordering::Acquire),
+        2,
+        "both Hop 1 and Hop 2 must complete"
+    );
+    assert_eq!(pools[0].retired(), 2, "source slot retired for give-back");
+    assert_eq!(pools[0].free(), 0);
+    assert_eq!(
+        pools[2].retired(),
+        0,
+        "staging slot must not be retired on Hop 2 completion"
+    );
+    assert_eq!(
+        pools[2].free(),
+        2,
+        "staging slot must return to free capacity"
+    );
+    assert_eq!(pools[1].free(), 1, "destination holds the resident");
+    let (dst_loc, dst_addr) = mover.whereabouts(id).expect("moved resident has location");
+    assert_eq!(dst_loc, c);
+    // SAFETY: `dst_addr` is the resident's live `SLOT`-byte destination slot.
+    let arrived = unsafe { (dst_addr as *const u64).read() };
+    assert_eq!(arrived, 0xCAFE_BABE_1234_5678);
+
+    let source = mover.moves();
+    assert_eq!(
+        source.pull(&mut |f| DefaultExecutor::new().run(f), &mut |_| false, 8),
+        1
+    );
+    let done = seen.lock().unwrap().clone();
+    assert_eq!(done.len(), 1);
+    assert!(!done[0].cancelled && done[0].from == a && done[0].to == c);
+
+    assert!(mover.release(id));
+    assert_eq!(pools[1].free(), 2);
+    assert!(planner.end_owner(owner).is_clean());
+    drop((mover, pools, memory));
+}
+
+#[test]
 fn move_frames_recycle_across_repeated_moves_through_moves_source() {
     let r = rig([8, 8, 8], 16);
     let [a, b, _] = r.locations;
@@ -1509,6 +1617,8 @@ fn move_frames_recycle_across_repeated_moves_through_moves_source() {
 #[test]
 fn mover_options_validation_accepts_valid_and_rejects_invalid_windows() {
     let defaults = MoverOptions::default();
+    let copied_defaults: MoverOptions = defaults;
+    assert_eq!(copied_defaults, defaults);
     assert_eq!(defaults.pacing_base, KeyPacing::BASE_WINDOW);
     assert_eq!(defaults.pacing_max, KeyPacing::MAX_WINDOW);
     assert!(defaults.validate().is_ok());
@@ -1530,6 +1640,8 @@ fn mover_options_validation_accepts_valid_and_rejects_invalid_windows() {
         pacing_max: Duration::from_micros(100),
     };
     let err = zero_base.validate().unwrap_err();
+    let copied_err: MoverOptionsError = err;
+    assert_eq!(copied_err, err);
     assert_eq!(
         err,
         MoverOptionsError::ZeroPacingBase {
