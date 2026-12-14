@@ -50,7 +50,10 @@ use euhedral_net::server::{
 };
 
 #[cfg(feature = "http2")]
-use euhedral_net::proto::h2::{H2Config, H2Conn, H2Event, H2Role, frame::H2ErrorCode};
+use euhedral_net::proto::h2::{
+    H2Config, H2Conn, H2Event, H2Role,
+    frame::{CLIENT_PREFACE, H2ErrorCode},
+};
 #[cfg(feature = "http3")]
 use euhedral_net::proto::h3::{
     H3Config, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit, frame::H3ErrorCode,
@@ -2720,7 +2723,6 @@ impl Frame for CountingSignalFrame {
 #[cfg(feature = "http2")]
 #[test]
 fn step_clock_stop_now_escalates_running_graceful_stop_and_delivers_stopped_once() {
-    let clock = StepClock::new();
     let service = TestService::new();
 
     let mut cfg = tcp_config(loopback_ephemeral());
@@ -2730,7 +2732,7 @@ fn step_clock_stop_now_escalates_running_graceful_stop_and_delivers_stopped_once
         drain_limit: None,
         ..StopPolicy::default()
     };
-    let rig = ServerRig::start_stepped_io_deadlines(cfg, service.clone(), Arc::clone(&clock));
+    let rig = ServerRig::start_stepped_io_deadlines(cfg, service.clone(), StepClock::new());
 
     // 1. Active HTTP/2 stream in flight, reading normally.
     let (active_open_rx, active_drain_rx, active_cancel_rx) = service.set_hung_stream_gates();
@@ -2776,19 +2778,26 @@ fn step_clock_stop_now_escalates_running_graceful_stop_and_delivers_stopped_once
     );
     assert!(blocked_sender.unsent_bytes() > 0);
 
-    // 3. TCP connection still in its HTTP/2 client preface (partial preface bytes, held open).
-    let mut preface_tcp = TcpStream::connect(rig.tcp_addr()).expect("connect partial preface");
+    // 3. TCP connection still in its HTTP/2 client connection preface: send the 24-byte magic
+    //    without the client's initial SETTINGS frame and read the server's opening SETTINGS frame
+    //    header to prove the server moved the socket into ConnProto::Http2 (AwaitingPeerSettings).
+    let mut preface_tcp = TcpStream::connect(rig.tcp_addr()).expect("connect h2 preface");
     preface_tcp.set_nodelay(true).unwrap();
     preface_tcp.set_read_timeout(Some(PATIENCE)).unwrap();
     preface_tcp.set_write_timeout(Some(PATIENCE)).unwrap();
-    write_all_eintr(&mut preface_tcp, b"PRI * HTTP/2.0\r\n").expect("write partial h2 preface");
-    wait_active_tcp(
-        &rig,
-        3,
-        "active, blocked-send, and partial-preface connections accepted",
+    write_all_eintr(&mut preface_tcp, CLIENT_PREFACE).expect("write h2 client preface magic");
+    let mut settings_hdr = [0u8; 9];
+    preface_tcp
+        .read_exact(&mut settings_hdr)
+        .expect("read server opening SETTINGS header");
+    assert_eq!(
+        settings_hdr[3], 0x04,
+        "expected server opening SETTINGS frame after HTTP/2 preface magic"
     );
+    assert_eq!(rig.handle.counters().active_tcp_connections(), 3);
 
-    // Start graceful stop with drain_limit = None: active streams receive on_drain and stay open.
+    // Start graceful stop with drain_limit = None: active streams receive on_drain and all three
+    // connections stay open across graceful stop (preface_tcp waits on goaway_rtt_grace).
     let graceful_stopped = CountingSignal::new();
     rig.handle.stop(graceful_stopped.frame);
 
@@ -2820,7 +2829,11 @@ fn step_clock_stop_now_escalates_running_graceful_stop_and_delivers_stopped_once
         "graceful stop must not finish while streams remain open"
     );
     assert_eq!(graceful_stopped.hits.load(Ordering::Acquire), 0);
-    assert!(rig.handle.counters().active_tcp_connections() >= 2);
+    assert_eq!(
+        rig.handle.counters().active_tcp_connections(),
+        3,
+        "all three connections must stay open across graceful stop until stop_now"
+    );
 
     // Escalate the running graceful stop with stop_now: every connection is killed and both the
     // original stop frame and the stop_now frame are delivered once.
@@ -4900,8 +4913,7 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
 #[cfg(feature = "http2")]
 #[test]
 fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_sender() {
-    let clock = StepClock::new();
-    let stepped = Clock::stepped(Arc::clone(&clock));
+    let stepped = Clock::stepped(StepClock::new());
     let (stream_tx, stream_rx) = mpsc::channel();
     let service = BackpressureStreamService {
         tx: Arc::new(Mutex::new(stream_tx)),
