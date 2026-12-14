@@ -1110,19 +1110,38 @@ impl<H: HttpService> QuicEndpointSource<H> {
                     }
                 };
                 if over_limit {
-                    let req_head = state.streams.get(&key).and_then(|s| s.request_head.clone());
-                    let reply = self.format_error_reply(
-                        state,
-                        413,
-                        ServerErrorOrigin::Parse(crate::message::ParseError::BodyTooLarge),
-                        req_head.as_ref(),
-                    );
-                    self.send_h3_error_reply(state, handle, stream_id, &reply);
-                    self.stop_h3_recv(state, handle, stream_id);
+                    let Some((already_sent, response_done, req_head)) =
+                        state.streams.get(&key).map(|s| {
+                            (
+                                s.response_head_sent,
+                                s.response_done,
+                                s.request_head.clone(),
+                            )
+                        })
+                    else {
+                        return;
+                    };
+                    if response_done {
+                        self.stop_h3_recv(state, handle, stream_id);
+                    } else if already_sent {
+                        self.reset_h3_stream(state, handle, stream_id, H3ErrorCode::ExcessiveLoad);
+                    } else {
+                        let reply = self.format_error_reply(
+                            state,
+                            413,
+                            ServerErrorOrigin::Parse(crate::message::ParseError::BodyTooLarge),
+                            req_head.as_ref(),
+                        );
+                        self.send_h3_error_reply(state, handle, stream_id, &reply);
+                        self.stop_h3_recv(state, handle, stream_id);
+                    }
                     if let Some(mut s) = state.streams.remove(&key) {
                         state.token_to_stream.remove(&s.token);
                         s.close_tx_budget();
                         s.cancel_handle.cancel();
+                        if let Some(src) = &s.subgraph_source {
+                            src.complete();
+                        }
                     }
                     return;
                 }
@@ -1468,19 +1487,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 self.stop_h3_recv(state, handle, stream_id);
             }
         } else if already_sent {
-            let now = state.now();
-            let mut events = Vec::new();
-            let mut transmits = Vec::new();
-            let _ = state.core.reset_stream(
-                handle,
-                now,
-                stream_id,
-                H3ErrorCode::InternalError,
-                &mut events,
-                &mut transmits,
-            );
-            self.flush_transmits(state, &mut transmits);
-            self.process_endpoint_events(state, &mut events);
+            self.reset_h3_stream(state, handle, stream_id, H3ErrorCode::InternalError);
         } else {
             let reply = self.format_error_reply(state, 500, origin, req_head.as_ref());
             self.send_h3_error_reply(state, handle, stream_id, &reply);
@@ -1648,19 +1655,12 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 finished = true;
             }
             OutboundCmd::Reset { error, .. } => {
-                let now = state.now();
-                let mut events = Vec::new();
-                let mut transmits = Vec::new();
-                let _ = state.core.reset_stream(
+                self.reset_h3_stream(
+                    state,
                     handle,
-                    now,
                     stream_id,
                     H3ErrorCode::from_protocol_error(error),
-                    &mut events,
-                    &mut transmits,
                 );
-                self.flush_transmits(state, &mut transmits);
-                self.process_endpoint_events(state, &mut events);
                 finished = true;
                 force_remove = true;
                 cancel_stream = true;
@@ -1785,6 +1785,23 @@ impl<H: HttpService> QuicEndpointSource<H> {
             &mut events,
             &mut transmits,
         );
+        self.flush_transmits(state, &mut transmits);
+        self.process_endpoint_events(state, &mut events);
+    }
+
+    fn reset_h3_stream(
+        self: &Arc<Self>,
+        state: &mut QuicState<H>,
+        handle: ConnectionHandle,
+        stream_id: u64,
+        code: H3ErrorCode,
+    ) {
+        let now = state.now();
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        let _ = state
+            .core
+            .reset_stream(handle, now, stream_id, code, &mut events, &mut transmits);
         self.flush_transmits(state, &mut transmits);
         self.process_endpoint_events(state, &mut events);
     }
