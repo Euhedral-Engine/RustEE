@@ -185,7 +185,7 @@
   ]
  },
  {
-  "name": "data-structures: sync mailbox",
+  "name": "core: internal mailbox",
   "crate": "euhedral-data-structures",
   "seeds": 8,
   "commands": [
