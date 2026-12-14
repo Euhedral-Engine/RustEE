@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::lanes::{FailureDomain, LaneId, LanePool, Marker, QueueId, Timeline};
 
-mod stage;
+pub mod stage;
 
 pub use stage::{GateEvent, HarnessRun, PassGate, StageHarness};
 

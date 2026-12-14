@@ -9,6 +9,8 @@
 //! - [`SingleUseSource`]: one frame.
 //! - [`DeadLetterHandle`]: when a component cannot deliver an alive frame, runs a handler on that
 //!   frame on a lattice worker, through a [`QueueIngestSink`].
+//! - [`give_up`]: releases an undelivered frame to an optional [`DeadLetterHandle`] or drops it
+//!   plainly without running frame lifecycle methods, containing any `Drop` panic.
 
 mod array;
 mod dead_letter;
@@ -17,7 +19,7 @@ mod queue;
 mod single_use;
 
 pub use array::ArrayIngestSink;
-pub use dead_letter::{DeadLetterHandle, DeadLetterReason};
+pub use dead_letter::{DeadLetterHandle, DeadLetterReason, give_up};
 #[cfg(test)]
 pub(crate) use pipeline_runner::reusable_slot;
 pub use pipeline_runner::{AdmissionClosed, OutcomeSlot, PipelineControl, PipelineRunner};

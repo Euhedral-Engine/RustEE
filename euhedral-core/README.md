@@ -17,7 +17,7 @@ their **lifecycle events**: a frame's `do_finally` can hand the next frame to a 
 |---|---|
 | [`frames`](src/frames/mod.rs) | `Frame`, `FrameHeader`, `FrameError`; stock frames: `RunnableFrame`, `OnceFrame` (calls an `FnOnce(bool)` at most once: `true` when it ran, `false` when an executor skips it because it was killed; nothing on any other end without running), `CallbackFrame`, `ArrayFrame`, `CollectionFrame`, `DummyFrame`, `BenchmarkFrame`; stepped frames: `StepFrame`, `Stepper`, `NextStep`; typed pipelines: `PipelineFrame`, `PipelineBuilder`, `Outcome`, `Status`. |
 | [`generics`](src/generics/mod.rs) | The interfaces frames flow through: `LatticeSource`, `LatticeReceiver` (with `serialize`), `LatticeTerminal`, `LatticeInterceptor`, `FrameSink`, `FramePusher`; `SourceCell` and `SourceGuard` (a source's plain state), `DownstreamSlot` (a source's receiver); `CloneableObject` and `AbstractExecutor`. |
-| [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink`, `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`). |
+| [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink`, `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`, `give_up`). |
 | [`control_plane`](src/control_plane/mod.rs) | `ControlPlaneLattice` (with `LatticeError`, `UtilizationSource`). |
 | [`config`](src/config/mod.rs) | `LatticeConfig`, `FragmentConfig`, `CacheConfig`, `IdlePolicy` with `FixedTiming` and `IdleTimingFunction` (`TimingProvider`, `TimingModel`), `CloneConfig`, `CloneLivenessRegistry`. |
 | [`flow_control`](src/flow_control/mod.rs) | `RoutingPolicy`; `LatticeEdge` and `LatticeNode`; `LatticeVertex`; `UpstreamRegistry`, `UpstreamHandle`, `UpstreamQueue`; `LatticeHotSource`, `LatticeHotReceiver`. |
@@ -168,11 +168,11 @@ The ingest sinks, all ready-made `LatticeSource`s:
 - **`ArrayIngestSink`**: a fixed batch, delivered in order, complete once its last frame is taken.
 - **`SingleUseSource`**: one frame.
 - **`PipelineRunner`**: runs typed `PipelineFrame` chains (below).
-- **`DeadLetterHandle`**: offers alive frames a component could not deliver (its owner dropped or
+- **`DeadLetterHandle` and `give_up`**: `DeadLetterHandle` offers alive frames a component could not deliver (its owner dropped or
   completed with frames still held) to a `QueueIngestSink` you built, so a handler runs on them on a
   worker. `DeadLetterHandle::new(sink, handler)` is cloneable; `send(frame, reason)` drops a frame that is not alive, or that arrives
   after the sink completed, plainly. The handler owns the frame it is given: it re-offers it to a
-  sink or drops it. No lifecycle method is called on a dead-lettered frame.
+  sink or drops it. No lifecycle method is called on a dead-lettered frame. `give_up(frame, dead_letters, reason)` is the thread-safe helper for cleanup and `Drop` paths: it sends an alive frame to an optional `DeadLetterHandle`, or drops it plainly without finalizing it while catching any panic from `Drop`.
 
 `LatticeHotSource` is a simpler source its owner pushes into by hand, without waiting for demand. Its hooks are `Fn + Send + Sync`. A complete hot source stays complete: `add_downstream` on it tells the new receiver `SourceComplete` through `on_error` and changes nothing.
 

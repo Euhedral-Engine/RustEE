@@ -10,7 +10,7 @@ use euhedral_core::generics::{
     DownstreamSlot, LatticeReceiver, LatticeSource, SourceCell, SourceGuard,
     contain_completion_panic,
 };
-use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, give_up};
 use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
@@ -121,14 +121,17 @@ struct Partition<F> {
 }
 
 fn give_up_frame<F: Deferrable>(mut frame: TypedFrame<F>, dead_letters: Option<&DeadLetterHandle>) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         frame.stranded();
-        if let Some(handle) = dead_letters
-            && frame.is_alive()
-        {
-            drop(handle.try_send(frame.into_box(), DeadLetterReason::SourceDropped));
-        }
-    }));
+    })) {
+        log::error!("Deferrable::stranded panicked during give_up_frame");
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
+    }
+    give_up(
+        frame.into_box(),
+        dead_letters,
+        DeadLetterReason::SourceDropped,
+    );
 }
 
 fn drain_partition<F: Deferrable>(
@@ -285,7 +288,10 @@ impl<F: Deferrable> WorkSource<F> {
                         && let Some(wait) = frame.wait()
                         && !frame.is_ready(now)
                     {
-                        deferred.defer(frame, wait);
+                        if let Err(frame) = deferred.defer(frame, wait) {
+                            left.add(1);
+                            give_up_frame(frame, self.dead_letters.get());
+                        }
                         return;
                     }
                     left.add(1);
@@ -329,7 +335,8 @@ impl<F> WorkSource<F> {
     }
 
     /// Whether admission has closed, either by forced close or because a graceful close ended empty.
-    pub(crate) fn is_admission_closed(&self) -> bool {
+    /// Thread safe.
+    pub fn is_admission_closed(&self) -> bool {
         self.downstream.is_complete() || self.entries.is_closed()
     }
 

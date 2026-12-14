@@ -10,12 +10,13 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 | Module | Types | Thread safe |
 |---|---|---|
 | [`sequencer`](src/sequencer.rs) | `Sequencer`, `Entry`, `Progress`, `Ticket`, `Slot`: run in any order, conclude in offer order | Yes: any thread offers or completes |
-| [`work_pool`](src/work_pool/README.md) | `WorkPool`, `WorkPoolSpec`, `WorkSource`, `WorkSourceSpec`, `Readiness`, `Deferrable`, `Wait`: partitions of work for a lattice; standalone or pooled; optional dead-letter drain on close/drop | Yes: any thread offers |
-| (crate root) | `TrackedWorkPool`: `WorkPool` wrapper with live-unit tracking (`admit`, `retire`, `live`), graceful drain, and dead-letter stranding | Yes: any thread offers |
-| [`lanes`](src/lanes.rs) | `LanePool`, `Marker`, `Timeline`, `FailureDomain` (`declare_dead`, `is_dead`): timelines that are queried, never waited on | Yes |
+| [`work_pool`](src/work_pool/README.md) | `WorkPool`, `WorkPoolSpec`, `WorkSource`, `WorkSourceSpec`, `Deferred`, `Readiness`, `Deferrable`, `Wait`, `DEFAULT_CHUNK`: partitions of work for a lattice; standalone or pooled; optional dead-letter drain on close/drop | Yes for `WorkPool`/`WorkSource`; no for `Deferred` (single owner) |
+| [`graph_work_pool`](src/graph_work_pool.rs) | `TrackedWorkPool`: `WorkPool` wrapper with live-unit tracking (`admit`, `retire`, `live`, `pool`), graceful drain, and dead-letter stranding | Yes: any thread offers |
+| [`host_completion`](src/host_completion.rs) | `HostCompletion` (`new`, `park`, `is_done`, `is_failed`), `HostFire`: one-shot completion handle for host work | Yes: fire or park from any thread |
+| [`lanes`](src/lanes.rs) | `LanePool` (`contains_marker`, `reached`, `declare_dead`), `Marker`, `merge_marker`, `Timeline`, `FailureDomain` (`declare_dead`, `is_dead`): timelines that are queried, never waited on | Yes |
 | [`retire_slot`](src/retire_slot.rs) | `RetireSlot` (`arrive`, `arrived`, `status`, `rearm`): one-shot retirement status slot | Yes |
-| [`stage_graph`](src/stage_graph.rs) | `StageGraph`, `Stage`, `StageGraphSpec`, `HostCompletion` (`new`, `park`, `is_done`, `is_failed`), `HostFire`: a DAG of stages run once per quantum | Yes: start quanta from any thread |
-| [`testing`](src/testing.rs) | `FakeTimeline`, `StageHarness` (feature `testing`) | As the types they fake |
+| [`stage_graph`](src/stage_graph.rs) | `StageGraph` (`is_complete`), `Stage`, `StageGraphSpec`, `StageCx::new`, `Gate::from_target`, `GateRef::new`, `GateSource`, `GateTarget`, `DEFAULT_POOLED_RUNS`, `DEFAULT_POOLED_FRAMES`: a DAG of stages run once per quantum and custom runner extension points | Yes: start quanta from any thread |
+| [`testing`](src/testing.rs) | `FakeTimeline`, `StepClock`, [`testing::stage::StageHarness`](src/testing/stage.rs) (feature `testing`) | As the types they fake |
 
 ## Lanes
 

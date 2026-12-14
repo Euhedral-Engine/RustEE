@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::fmt;
 use std::mem;
 use std::time::Instant;
 
@@ -65,32 +66,63 @@ impl<K: Ord, F> Ord for ByKey<K, F> {
     }
 }
 
-/// The frames of one partition that wait: one heap per timeline and one by time. Plain state of one owner.
-pub(super) struct Deferred<F> {
+/// Frames waiting on timelines or deadlines: one min-heap per timeline and one by deadline.
+/// Not thread safe; owned by a single consumer or guarded by an outer lock or [`SourceCell`].
+///
+/// [`SourceCell`]: euhedral_core::generics::SourceCell
+pub struct Deferred<F> {
     timelines: Box<[BinaryHeap<ByKey<u64, F>>]>,
     deadlines: BinaryHeap<ByKey<Instant, F>>,
 }
 
-impl<F: Deferrable> Deferred<F> {
-    pub(super) fn new(timelines: usize) -> Self {
+impl<F> fmt::Debug for Deferred<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let deferred: usize =
+            self.timelines.iter().map(BinaryHeap::len).sum::<usize>() + self.deadlines.len();
+        f.debug_struct("Deferred")
+            .field("timelines", &self.timelines.len())
+            .field("deferred", &deferred)
+            .finish()
+    }
+}
+
+impl<F> Deferred<F> {
+    /// Builds a deferred container with `timelines` timeline heaps and one deadline heap.
+    pub fn new(timelines: usize) -> Self {
         Self {
             timelines: (0..timelines).map(|_| BinaryHeap::new()).collect(),
             deadlines: BinaryHeap::new(),
         }
     }
 
-    /// Holds `frame` in the heap `wait` names. The timeline must be one this holds (checked when the frame is offered).
-    pub(super) fn defer(&mut self, frame: TypedFrame<F>, wait: Wait) {
+    /// Number of timeline heaps held by this container.
+    pub fn timelines(&self) -> usize {
+        self.timelines.len()
+    }
+
+    /// Whether no frames are currently held in any timeline or deadline heap.
+    pub fn is_empty(&self) -> bool {
+        self.deadlines.is_empty() && self.timelines.iter().all(BinaryHeap::is_empty)
+    }
+
+    /// Holds `frame` in the heap `wait` names.
+    ///
+    /// Refuses an out-of-range [`Wait::Timeline`] index by returning `Err(frame)` untouched.
+    pub fn defer(&mut self, frame: TypedFrame<F>, wait: Wait) -> Result<(), TypedFrame<F>> {
         match wait {
             Wait::Timeline { timeline, marker } => {
-                self.timelines[timeline].push(ByKey { key: marker, frame });
+                let Some(heap) = self.timelines.get_mut(timeline) else {
+                    return Err(frame);
+                };
+                heap.push(ByKey { key: marker, frame });
             }
             Wait::Until(at) => self.deadlines.push(ByKey { key: at, frame }),
         }
+        Ok(())
     }
 
-    /// Lets go of every frame held, passing each to `on_frame`; none runs.
-    pub(super) fn drain_all(&mut self, mut on_frame: impl FnMut(TypedFrame<F>)) {
+    /// Releases every held frame to `on_frame` without running or finalizing it.
+    pub fn drain_all(&mut self, mut on_frame: impl FnMut(TypedFrame<F>)) {
         for ByKey { frame, .. } in self.timelines.iter_mut().flat_map(BinaryHeap::drain) {
             on_frame(frame);
         }
@@ -98,12 +130,14 @@ impl<F: Deferrable> Deferred<F> {
             on_frame(frame);
         }
     }
+}
 
+impl<F: Deferrable> Deferred<F> {
     /// Hands `out` the frames at the heap tops that are ready or killed, timelines first, until `limit` frames, or a
     /// top for which `stop` is true. When `sweep_killed` is true and a heap's top is live and not ready, sweeps any
     /// dead frames below it in that heap while honoring `limit` and `stop`. Reports how many, and whether `stop`
     /// ended the release.
-    pub(super) fn release(
+    pub fn release(
         &mut self,
         now: Instant,
         limit: u64,

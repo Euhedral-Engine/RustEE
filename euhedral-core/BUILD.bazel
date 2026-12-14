@@ -209,6 +209,46 @@ rust_test(
 )
 
 rust_test(
+    name = "give_up_test",
+    compile_data = [
+        "//:clippy.toml",
+        "//euhedral-gpu:clippy.toml",
+        "//euhedral-graph:clippy.toml",
+        "//euhedral-io:clippy.toml",
+    ] + glob(
+        [
+            "README.md",
+            "tests/**",
+            "clippy.toml",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_name = "give_up",
+    crate_root = "tests/give_up.rs",
+    deps = [
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_core",
+        "@crates//:log",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/give_up.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
     name = "lock_scanner_test",
     compile_data = [
         "//:clippy.toml",

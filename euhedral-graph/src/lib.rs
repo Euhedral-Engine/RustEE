@@ -19,14 +19,18 @@
 //! | Piece | Module | What it is |
 //! |---|---|---|
 //! | [`Sequencer`] | [`sequencer`] | execute in any order, conclude in offer order |
-//! | [`LanePool`], [`Marker`], [`Timeline`], [`FailureDomain`] | [`lanes`] | lanes, markers and a failure domain's dead flag |
-//! | [`StageGraph`] | [`stage_graph`] | static stage DAGs run per quantum |
-//! | [`WorkPool`] | [`work_pool`] | partitions of work for a lattice; frames that wait until ready |
+//! | [`LanePool`], [`Marker`], [`Timeline`], [`FailureDomain`], [`merge_marker`] | [`lanes`] | lanes, markers and a failure domain's dead flag |
+//! | [`RetireSlot`] | [`retire_slot`] | one-shot retirement status slot |
+//! | [`HostCompletion`], [`HostFire`] | [`host_completion`] | one-shot host work completion handle and fire handle |
+//! | [`StageGraph`], [`StageCx`], [`GateSource`], [`GateTarget`] | [`stage_graph`] | static stage DAGs run per quantum and custom runner extension points |
+//! | [`WorkPool`], [`WorkSource`], [`Deferred`] | [`work_pool`] | partitions of work for a lattice; frames that wait until ready |
+//! | [`TrackedWorkPool`] | [`graph_work_pool`] | `WorkPool` wrapper with live-unit tracking and graceful drain |
+//! | [`Clock`] | [`clock`] | wall or stepped clock |
 //!
-//! Every public type is also re-exported at the crate root. Types of `euhedral-core` (`Frame`,
+//! Every public type, constant, and helper is also re-exported at the crate root. Types of `euhedral-core` (`Frame`,
 //! `LatticeSource`, ...) are not: import them from `euhedral_core`.
 //!
-//! Feature: `testing` adds `testing::FakeTimeline` and `testing::StageHarness`.
+//! Feature: `testing` adds `testing::FakeTimeline`, `testing::StepClock`, and `testing::stage::StageHarness`.
 
 // Modules that need `unsafe` (`Sequencer`, `StageGraph`, `HostCompletion`) allow
 // it themselves, each use with a `// SAFETY:` comment; nowhere else.
@@ -40,8 +44,8 @@
     )
 )]
 pub mod clock;
-pub(crate) mod graph_work_pool;
-pub(crate) mod host_completion;
+pub mod graph_work_pool;
+pub mod host_completion;
 pub mod lanes;
 pub mod retire_slot;
 pub mod sequencer;
@@ -56,18 +60,20 @@ pub use euhedral_hardware_utils::monitor::ThreadUsage;
 pub use graph_work_pool::TrackedWorkPool;
 pub use lanes::{
     ControlError, FailureDomain, LaneControl, LaneId, LanePool, LanePoolBuilder, Marker, QueueId,
-    Timeline,
+    Timeline, merge_marker,
 };
 pub use retire_slot::RetireSlot;
 pub use sequencer::{DEFAULT_TICKETS, Entry, Progress, Sequencer, Slot, Ticket, TicketsRefused};
 pub use stage_graph::{
-    DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge, Gate, GateRef, GraphError, GraphRuntime,
-    HostCompletion, HostFire, Placement, QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx,
-    StageError, StageGraph, StageGraphSpec, StageId, StageSpec, StartError, Submitted,
+    DEFAULT_POOLED_FRAMES, DEFAULT_POOLED_RUNS, DEFAULT_RETRY_BACKSTOP, EdgeKind, ExternalEdge,
+    Gate, GateRef, GateSource, GateTarget, GraphError, GraphRuntime, HostCompletion, HostFire,
+    Placement, QuantumOutcome, QuantumRef, RetryCounts, Stage, StageCx, StageError, StageGraph,
+    StageGraphSpec, StageId, StageSpec, StartError, Submitted,
 };
 
 pub use work_pool::{
-    Deferrable, Readiness, Wait, WorkPool, WorkPoolError, WorkPoolSpec, WorkSource, WorkSourceSpec,
+    DEFAULT_CHUNK, Deferrable, Deferred, Readiness, Wait, WorkPool, WorkPoolError, WorkPoolSpec,
+    WorkSource, WorkSourceSpec,
 };
 
 /// Compiles and runs the examples in the crate README as doctests.
