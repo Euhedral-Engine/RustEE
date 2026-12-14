@@ -684,7 +684,7 @@ fn lane_error_after_enqueue_orders_ahead_of_next_submission() {
     let lane_a = lanes.pool.lane(LaneId(0)).unwrap().clone();
     let lane_b = lanes.pool.lane(LaneId(1)).unwrap().clone();
 
-    // Three disjoint 4-byte words inside the 256-byte zeroed device allocation.
+    // Four disjoint 4-byte words inside the 256-byte zeroed device allocation.
     let buf = block.addr;
     let snap = block.addr + 16;
     let mid_snap = block.addr + 32;

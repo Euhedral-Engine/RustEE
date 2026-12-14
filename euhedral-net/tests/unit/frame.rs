@@ -2117,6 +2117,33 @@ fn attach_tx_budget_reattaching_same_budget_succeeds() {
     drop((first, second));
 }
 
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "CancelHandle already bound to a different StreamTxBudget")]
+fn attach_tx_budget_distinct_budget_panics_in_debug() {
+    let cancel = CancelHandle::new(Arc::new(AtomicBool::new(false)));
+    let first = Arc::new(StreamTxBudget::new(8, None));
+    let second = Arc::new(StreamTxBudget::new(8, None));
+
+    cancel.attach_tx_budget(&first);
+    cancel.attach_tx_budget(&second);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "CancelHandle already bound to a different StreamTxBudget")]
+fn attach_tx_budget_distinct_budget_after_first_dropped_panics_in_debug() {
+    let cancel = CancelHandle::new(Arc::new(AtomicBool::new(false)));
+    let first = Arc::new(StreamTxBudget::new(8, None));
+    cancel.attach_tx_budget(&first);
+    drop(first);
+
+    // `CancelHandle` retains a `Weak<StreamTxBudget>` pointing at the dropped allocation's control
+    // block, so a newly allocated second budget still has a distinct allocation identity.
+    let second = Arc::new(StreamTxBudget::new(8, None));
+    cancel.attach_tx_budget(&second);
+}
+
 fn test_patience() -> Duration {
     Duration::from_secs(if cfg!(miri) { 600 } else { 15 })
 }
