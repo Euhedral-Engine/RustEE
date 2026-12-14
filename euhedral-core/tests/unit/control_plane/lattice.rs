@@ -3,6 +3,7 @@ use crate::control_plane::PlacementPicker;
 use crate::control_plane::testing::TestClone;
 use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
+use crate::generics::LatticeReceiver;
 use euhedral_hardware_utils::monitor::{HardwareUtilizationParts, ResourceMonitor};
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hardware_utils::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
@@ -820,7 +821,12 @@ fn errors_describe_themselves() {
         LatticeError::ZeroTimeout.to_string(),
         "a reset needs a positive timeout"
     );
+    assert_eq!(
+        LatticeError::SourceRefused.to_string(),
+        "the upstream source attached a different upstream during registration"
+    );
     assert!(LatticeError::Closed.source().is_none());
+    assert!(LatticeError::SourceRefused.source().is_none());
 }
 
 #[test]
@@ -1306,4 +1312,60 @@ fn dropping_the_last_handle_of_a_closed_lattice_in_a_hot_scope_takes_no_lock() {
 
     let taken = hot_drop::locks_taken_in_a_hot_scope(|| drop(lattice));
     assert_eq!(taken, 0, "the last drop took a lifecycle lock");
+}
+
+struct DelegatingWrapper {
+    inner: Arc<LatticeHotSource>,
+    complete: AtomicBool,
+}
+
+impl LatticeSource for DelegatingWrapper {
+    fn add_downstream(self: Arc<Self>, downstream: Arc<dyn LatticeReceiver>) {
+        self.inner.clone().add_downstream(downstream);
+    }
+
+    fn request(&self, demand: u64) {
+        self.inner.request(demand);
+    }
+
+    fn pull(
+        &self,
+        consumer: &mut dyn FnMut(FrameBox),
+        stop: &mut dyn FnMut(&FrameBox) -> bool,
+        demand: u64,
+    ) -> u64 {
+        self.inner.pull(consumer, stop, demand)
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete.load(Ordering::Acquire)
+    }
+
+    fn complete(&self) {
+        self.complete.store(true, Ordering::Release);
+        self.inner.complete();
+    }
+}
+
+#[test]
+fn add_upstream_refuses_wrapper_that_attaches_inner_source() {
+    let fixture = Fixture::started(&ALL);
+    let inner = Arc::new(LatticeHotSource::new());
+    let wrapper = Arc::new(DelegatingWrapper {
+        inner: inner.clone(),
+        complete: AtomicBool::new(false),
+    });
+
+    assert!(matches!(
+        fixture.lattice.add_upstream(wrapper.clone()),
+        Err(LatticeError::SourceRefused)
+    ));
+    assert!(wrapper.is_complete());
+    assert!(inner.is_complete());
+    assert_eq!(fixture.lattice.registry().upstream_handle_count(), 0);
+
+    // Standard self-attaching source still succeeds.
+    let good = Arc::new(LatticeHotSource::new());
+    fixture.lattice.add_upstream(good).unwrap();
+    assert_eq!(fixture.lattice.registry().upstream_handle_count(), 1);
 }

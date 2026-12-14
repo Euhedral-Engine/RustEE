@@ -35,7 +35,8 @@ pub use upstream_queue::{
 };
 pub(crate) use vertex::Router;
 pub use vertex::{
-    LatticeClosed, LatticeVertex, RoutingFunction, RoutingState, UpstreamInterceptor, route_by_hash,
+    IngestError, LatticeClosed, LatticeVertex, RoutingFunction, RoutingState, UpstreamInterceptor,
+    route_by_hash,
 };
 pub(crate) use views::ViewHandle;
 pub use views::{Cell, View};
