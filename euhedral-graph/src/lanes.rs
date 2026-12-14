@@ -60,6 +60,17 @@ impl Marker {
     }
 }
 
+/// Inserts `marker` into `markers`, keeping the highest value for each `(queue, lane)` pair.
+pub fn merge_marker(markers: &mut Vec<Marker>, marker: Marker) {
+    match markers
+        .iter_mut()
+        .find(|m| m.queue == marker.queue && m.lane == marker.lane)
+    {
+        Some(m) => m.value = m.value.max(marker.value),
+        None => markers.push(marker),
+    }
+}
+
 /// A timeline that runs its submissions in order: a backend queue with a completion counter, a backend
 /// ring of recorded events, a fixed-function engine behind a session, or a fake.
 ///
@@ -275,6 +286,14 @@ impl<L: Timeline + ?Sized> LanePool<L> {
     /// declaration releases a retirement that will never be answered). Never blocks.
     pub fn retired(&self, slot: &RetireSlot) -> bool {
         slot.arrived() || self.is_dead()
+    }
+
+    /// Whether `marker` names a lane of this pool and matches that lane's [`QueueId`].
+    /// Thread safe; never blocks.
+    pub fn contains_marker(&self, marker: Marker) -> bool {
+        self.lanes
+            .get(usize::from(marker.lane.0))
+            .is_some_and(|queue| queue.id() == marker.queue)
     }
 
     /// Whether `marker`'s work has completed. Never blocks. A marker of another queue, or of a lane

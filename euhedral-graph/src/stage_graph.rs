@@ -69,6 +69,7 @@ use euhedral_data_structures::queues::queue_utils::unsigned_multiply_high;
 use euhedral_data_structures::sync::{
     Callback, HotScope, Link, Linked, Owned, Sealed, TakeAllStack,
 };
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::mem;
@@ -93,7 +94,7 @@ use crate::clock::Clock;
 use crate::graph_work_pool::TrackedWorkPool;
 use crate::host_completion::HostCell;
 pub use crate::host_completion::{HostCompletion, HostFire};
-use crate::lanes::{LaneId, LanePool, Marker, Timeline};
+use crate::lanes::{ControlError, LaneId, LanePool, Marker, Timeline, merge_marker};
 use crate::retire_slot::RetireSlot;
 use crate::sync::{AtomicU64, AtomicUsize, Ordering};
 use crate::work_pool::{
@@ -473,24 +474,28 @@ impl<L: Timeline + ?Sized> fmt::Debug for StageCx<'_, L> {
 }
 
 impl<'a, L: Timeline + ?Sized> StageCx<'a, L> {
-    /// A context for one call made outside a graph (`testing::StageHarness`).
-    #[cfg(feature = "testing")]
-    pub(crate) fn outside_graph(
+    /// Builds a stage context for a custom runner outside [`StageGraph`].
+    ///
+    /// Returns [`ControlError::Invalid`] if `lane` is `Some` and does not exist in `lanes`.
+    pub fn new(
         stage: StageId,
         lane: Option<LaneId>,
         waits: &'a [Marker],
         lanes: &'a LanePool<L>,
         gates: &'a dyn GateSource,
         held: &'a AtomicBool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ControlError> {
+        if let Some(id) = lane {
+            lanes.lane(id)?;
+        }
+        Ok(Self {
             stage,
             lane,
             waits,
             lanes,
             gates,
             held,
-        }
+        })
     }
 }
 
@@ -685,8 +690,8 @@ pub trait Stage<Q, L: Timeline + ?Sized = dyn Timeline>: Send + Sync {
     }
 }
 
-/// What a [`Gate`] releases into: a quantum's run, whatever its types.
-pub(crate) trait GateTarget: Send + Sync {
+/// What a [`Gate`] releases or fails into. Thread safe (`Send + Sync`).
+pub trait GateTarget: Send + Sync {
     /// Publishes `stage`, held by its gate, once: a gate already spent (released or failed) does nothing. A closed
     /// graph drops the stage's frame, which fails its quantum.
     fn release_gate(self: Arc<Self>, stage: StageId);
@@ -718,17 +723,12 @@ pub struct GateRef<'a> {
     source: &'a dyn GateSource,
     stage: StageId,
     /// Set when the stage takes a gate: the arrival's own flag, on its stack.
-    taken: &'a std::cell::Cell<bool>,
+    taken: &'a Cell<bool>,
 }
 
-#[cfg(feature = "testing")]
 impl<'a> GateRef<'a> {
-    /// A reference for one call made outside a graph (`testing::StageHarness`).
-    pub(crate) fn outside_graph(
-        source: &'a dyn GateSource,
-        stage: StageId,
-        taken: &'a std::cell::Cell<bool>,
-    ) -> Self {
+    /// Builds a gate reference for a custom runner calling [`Stage::pass_gate`].
+    pub fn new(source: &'a dyn GateSource, stage: StageId, taken: &'a Cell<bool>) -> Self {
         Self {
             source,
             stage,
@@ -737,8 +737,8 @@ impl<'a> GateRef<'a> {
     }
 }
 
-/// What a [`GateRef`] and a [`StageCx`] take a gate from.
-pub(crate) trait GateSource: Sync {
+/// Source from which [`GateRef`] and [`StageCx`] construct a [`Gate`]. Thread safe (`Sync`).
+pub trait GateSource: Sync {
     /// A gate for `stage`, which is not running: it is being asked whether it may be published.
     fn hold_gate(&self, stage: StageId) -> Gate;
     /// A gate for `stage` from inside its run.
@@ -775,9 +775,8 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// A gate that spends into `target`.
-    #[cfg(feature = "testing")]
-    pub(crate) fn into_target(target: Arc<dyn GateTarget>, stage: StageId) -> Self {
+    /// Builds a gate backed by `target` for `stage`.
+    pub fn from_target(target: Arc<dyn GateTarget>, stage: StageId) -> Self {
         Self {
             held: Some((target, stage)),
         }
@@ -1170,31 +1169,13 @@ fn choose_lane(
 const UNORDERED: u64 = 0x5747_e6a9_0f10_77a1;
 const NO_LANE: u32 = u32::MAX;
 
-/// Adds `marker` to `markers`, keeping the latest per queue and lane (a lane runs in order, so it covers
-/// the earlier ones).
-pub(crate) fn merge(markers: &mut Vec<Marker>, marker: Marker) {
-    match markers
-        .iter_mut()
-        .find(|m| m.queue == marker.queue && m.lane == marker.lane)
-    {
-        Some(m) => m.value = m.value.max(marker.value),
-        None => markers.push(marker),
-    }
-}
-
-/// Whether `marker` is of a lane of `lanes`, and of that lane's queue. (`testing::StageHarness` judges answers with it.)
-pub(crate) fn is_pool_marker<L: Timeline + ?Sized>(lanes: &LanePool<L>, marker: Marker) -> bool {
-    usize::from(marker.lane.0) < lanes.len()
-        && lanes.lane_unchecked(marker.lane).id() == marker.queue
-}
-
 /// The failure of a stage whose marker names a queue that is no lane of `lanes`: the boundary could never reach it.
 pub(crate) fn foreign_marker<L: Timeline + ?Sized>(
     lanes: &LanePool<L>,
     submitted: &Submitted,
 ) -> Option<StageError> {
     let marker = submitted.marker?;
-    (!is_pool_marker(lanes, marker)).then(|| {
+    (!lanes.contains_marker(marker)).then(|| {
         StageError::Fatal(format!(
             "a marker of {} is no lane {} of the lane pool",
             marker.queue, marker.lane.0
@@ -1372,11 +1353,12 @@ impl Topology {
     }
 }
 
-/// Default quanta kept for reuse. Under Miri the pools are small: allocating and initialising a queue of the full size is
-/// most of what a test costs there, and a small pool is the one that fills, so the full-pool path runs too.
-const DEFAULT_POOLED_RUNS: usize = if cfg!(miri) { 16 } else { 256 };
-/// Default frames kept for reuse.
-const DEFAULT_POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
+/// Default quanta kept for reuse unless [`StageGraphSpec::set_pooled_runs`] says otherwise
+/// (256; 16 under Miri).
+pub const DEFAULT_POOLED_RUNS: usize = if cfg!(miri) { 16 } else { 256 };
+/// Default frames kept for reuse unless [`StageGraphSpec::set_pooled_frames`] says otherwise
+/// (4096; 64 under Miri).
+pub const DEFAULT_POOLED_FRAMES: usize = if cfg!(miri) { 64 } else { 4096 };
 
 impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> {
     /// A graph whose frames run on `lattice`: its work pool has `partitions` partitions, each attached for the graph's
@@ -1586,6 +1568,11 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     /// Quanta started and not yet retired.
     pub fn live(&self) -> usize {
         self.core.pool.live()
+    }
+
+    /// Whether every partition source of this graph is complete. Thread safe.
+    pub fn is_complete(&self) -> bool {
+        self.core.pool.is_complete()
     }
 
     /// The source of a graph made by [`new_unattached`](Self::new_unattached): its frames come out of it. `None` for a
@@ -2601,7 +2588,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
             for &predecessor in &topology.submission_predecessors[index] {
                 self.stages[predecessor].out.read(|out| {
                     for &marker in out {
-                        merge(inputs, marker);
+                        merge_marker(inputs, marker);
                     }
                 });
             }
@@ -2615,7 +2602,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
                     if slot.kind == EdgeKind::Submission {
                         slot.markers.read(|markers| {
                             for &marker in markers {
-                                merge(inputs, marker);
+                                merge_marker(inputs, marker);
                             }
                         });
                     }
@@ -2785,7 +2772,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
 
     /// Whether `marker` is of a lane of this graph's pool, and of that lane's queue.
     fn is_lane_marker(&self, marker: Marker) -> bool {
-        is_pool_marker(&self.core.runtime.lanes, marker)
+        self.core.runtime.lanes.contains_marker(marker)
     }
 
     /// A stage frame failed outright (`execute` panicked or returned an error). Returns whether its live count is to be

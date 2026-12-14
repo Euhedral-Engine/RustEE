@@ -1,13 +1,12 @@
 //! Partitioned work for a lattice: see the module README.
 
-mod pool;
-mod source;
-mod waiting;
+pub mod pool;
+pub mod source;
+pub mod waiting;
 
-pub(crate) use pool::DEFAULT_CHUNK;
-pub use pool::{WorkPool, WorkPoolError, WorkPoolSpec};
+pub use pool::{DEFAULT_CHUNK, WorkPool, WorkPoolError, WorkPoolSpec};
 pub use source::{Readiness, WorkSource, WorkSourceSpec};
-pub use waiting::{Deferrable, Wait};
+pub use waiting::{Deferrable, Deferred, Wait};
 
 #[cfg(test)]
 #[path = "../../tests/unit/work_pool.rs"]

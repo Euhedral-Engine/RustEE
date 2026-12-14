@@ -5,12 +5,12 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::lanes::{ControlError, LaneId, LanePool, Marker, Timeline};
+use crate::lanes::{ControlError, LaneId, LanePool, Marker, Timeline, merge_marker};
 use euhedral_data_structures::sync::HotScope;
 
 use crate::stage_graph::{
     Gate, GateRef, GateSource, GateTarget, Stage, StageCx, StageError, StageId, Submitted,
-    foreign_marker, gate_taken_but_not_held, held_at_gate_without_one, held_without_gate, merge,
+    foreign_marker, gate_taken_but_not_held, held_at_gate_without_one, held_without_gate,
 };
 
 /// How a [`Gate`] a stage took was spent.
@@ -106,11 +106,11 @@ impl GateTarget for GateLog {
 
 impl GateSource for Arc<GateLog> {
     fn hold_gate(&self, stage: StageId) -> Gate {
-        Gate::into_target(self.clone(), stage)
+        Gate::from_target(self.clone(), stage)
     }
 
     fn hold_gate_in_run(&self, stage: StageId) -> Gate {
-        Gate::into_target(self.clone(), stage)
+        Gate::from_target(self.clone(), stage)
     }
 }
 
@@ -127,7 +127,7 @@ impl GateSource for Arc<GateLog> {
 /// `testing`.
 ///
 /// What does run is what a graph does around the hook: `run` and `pass_gate` are called inside a
-/// [`HotScope`](euhedral_data_structures::sync::HotScope), so a lifecycle lock taken in them is a violation here (in a
+/// [`HotScope`], so a lifecycle lock taken in them is a violation here (in a
 /// graph `run` is always hot; `pass_gate` is hot except for a root stage with no pending edges, which is asked at
 /// admission; the harness takes the strict side, as a stage's author does not control the topology), and the markers to wait for are normalised as the graph does (see [`waiting_for`](Self::waiting_for)).
 ///
@@ -221,7 +221,7 @@ impl<L: Timeline + ?Sized> StageHarness<L> {
     pub fn waiting_for(mut self, waits: &[Marker]) -> Self {
         self.inputs.clear();
         for &marker in waits {
-            merge(&mut self.inputs, marker);
+            merge_marker(&mut self.inputs, marker);
         }
         self
     }
@@ -237,7 +237,8 @@ impl<L: Timeline + ?Sized> StageHarness<L> {
             .copied()
             .filter(|m| Some(m.lane) != self.lane)
             .collect();
-        let cx = StageCx::outside_graph(self.stage, self.lane, &waits, &self.lanes, &gates, &held);
+        let cx = StageCx::new(self.stage, self.lane, &waits, &self.lanes, &gates, &held)
+            .expect("on_lane validated self.lane");
         let result = {
             // As the graph's `run_stage`: a lifecycle lock in `run` is a violation.
             let _hot = HotScope::enter();
@@ -268,7 +269,7 @@ impl<L: Timeline + ?Sized> StageHarness<L> {
             // The graph's `arrive` offers a stage from inside a hot scope, but a root with no pending edges is asked at
             // admission outside one: the harness takes the strict side, as a stage's author does not control the topology.
             let _hot = HotScope::enter();
-            stage.pass_gate(quantum, GateRef::outside_graph(&gates, self.stage, &taken))
+            stage.pass_gate(quantum, GateRef::new(&gates, self.stage, &taken))
         };
         let held = taken.get();
         PassGate {

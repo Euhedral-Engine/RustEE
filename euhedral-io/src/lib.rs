@@ -47,7 +47,7 @@ use std::time::Duration;
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::{AlreadyAttached, KeyPacing, LatticeReceiver, LatticeSource};
-use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
+use euhedral_core::ingest::DeadLetterHandle;
 use euhedral_data_structures::pool::MAX_CAPACITY as MAX_POOL_CAPACITY;
 use euhedral_data_structures::queues::queue_utils::MAX_SIZE as MAX_QUEUE_SIZE;
 use euhedral_data_structures::sync::{Callback, HotScope};
@@ -555,7 +555,9 @@ pub struct AsyncIoOptions {
     /// positional engine, blocking reads and writes now execute one piece per worker yield.
     pub pieces_per_turn: usize,
     /// Where the last drop of the [`AsyncIo`] sends the alive continuation frames it reaped and
-    /// never handed out, with [`DeadLetterReason::SourceDropped`]; the handle's handler then owns
+    /// never handed out, with
+    /// [`DeadLetterReason::SourceDropped`](euhedral_core::ingest::DeadLetterReason::SourceDropped);
+    /// the handle's handler then owns
     /// each on a lattice worker. Default `None`: such frames are dropped plainly. A frame that is
     /// not alive is always dropped plainly. Either way no lifecycle method of the frame runs on
     /// the dropping thread.
@@ -1801,7 +1803,9 @@ enum AsyncIoInner {
 ///   backend has nothing in a kernel, so it frees them. Every continuation frame that was already
 ///   reaped and not yet handed out is given up in hand-out order when the last reference to the
 ///   `AsyncIo` drops: an alive one goes to the [`AsyncIoOptions::dead_letters`] handle if one is
-///   set (its handler runs on a lattice worker, with [`DeadLetterReason::SourceDropped`]), and any
+///   set (its handler runs on a lattice worker, with
+///   [`DeadLetterReason::SourceDropped`](euhedral_core::ingest::DeadLetterReason::SourceDropped)),
+///   and any
 ///   other is dropped plainly. No `execute`, `do_finally`, `do_finally_with_error` or `recycle`
 ///   runs on the dropping thread, so a finalizer that does forward work when alive never runs at
 ///   teardown. A panic in a frame's `Drop` (or in dropping its panic payload) is contained so
@@ -1836,20 +1840,6 @@ pub struct AsyncIo {
 impl Drop for AsyncIo {
     fn drop(&mut self) {
         self.complete();
-    }
-}
-
-/// Gives up a reaped frame that was never handed out: sent to `dead_letters` while it is alive,
-/// dropped otherwise. A panic from the frame's `Drop` is contained.
-pub(crate) fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>) {
-    let result = catch_unwind(AssertUnwindSafe(|| match dead_letters {
-        Some(handle) if frame.is_alive() => {
-            let _ = handle.try_send(frame, DeadLetterReason::SourceDropped);
-        }
-        _ => drop(frame),
-    }));
-    if let Err(panic) = result {
-        let _ = catch_unwind(AssertUnwindSafe(|| drop(panic)));
     }
 }
 
@@ -2735,7 +2725,8 @@ impl AsyncIo {
 
     /// Forced immediate shutdown: refuses new submissions, completes at once, and gives up any
     /// un-handed-out ready frames (sending alive frames to [`AsyncIoOptions::dead_letters`] with
-    /// [`DeadLetterReason::SourceDropped`] and dropping dead frames plainly without calling any
+    /// [`DeadLetterReason::SourceDropped`](euhedral_core::ingest::DeadLetterReason::SourceDropped)
+    /// and dropping dead frames plainly without calling any
     /// frame lifecycle method). Idempotent and thread safe.
     pub fn complete(&self) {
         #[cfg(any(target_os = "linux", target_os = "android"))]

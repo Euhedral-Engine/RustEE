@@ -5,10 +5,11 @@ runs on a lattice worker once it is ready. Thread safe.
 
 | Type | What it is |
 |---|---|
-| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `take_frame`, `kill`, `reset_kill_switch`, `complete`, `complete_gracefully`, `on_complete`. A `FrameSink` too. |
-| `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity, chunk size, ordering, readiness check and dead-letter handle. |
-| `WorkSource<F>` | One partition (`LatticeSource`), usable inside a `WorkPool` or standalone via `WorkSource::new(WorkSourceSpec)`. Supports `offer`, `close`, `complete_gracefully`, and `set_dead_letters`. |
-| `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size, ordering, readiness check, dead-letter handle and kill switch. |
+| `WorkPool<D, F>` | The partitions and their frames. `attached` joins every partition to a lattice; `unattached` leaves the sources to the caller. `offer`, `offer_by_hash`, `partition_for_hash`, `take_frame`, `kill`, `reset_kill_switch`, `complete`, `complete_gracefully`, `on_complete`. A `FrameSink` too. |
+| `WorkPoolSpec<D, F>` | Partition count, timeline count, `Clock`, frame factory, optional frame capacity, chunk size (`DEFAULT_CHUNK`), ordering, readiness check and dead-letter handle. |
+| `WorkSource<F>` | One partition (`LatticeSource`), usable inside a `WorkPool` or standalone via `WorkSource::new(WorkSourceSpec)`. Supports `offer`, `is_admission_closed`, `close`, `complete_gracefully`, and `set_dead_letters`. |
+| `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size (`DEFAULT_CHUNK`), ordering, readiness check, dead-letter handle and kill switch. |
+| `Deferred<F>` | Single-owner container holding frames waiting on timelines or deadlines (`new`, `timelines`, `is_empty`, `defer`, `release`, `drain_all`). Not thread safe. |
 | `Readiness` | Optional request-time callback `(partition, limit, emit)` that emits up to `limit` ready `FrameBox` values. Never runs on `pull`. |
 | `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over, `stranded()` runs before drop on source close. |
 | `Wait` | `Timeline { timeline, marker }` (a timeline's marker) or `Until(Instant)` (a deadline). |

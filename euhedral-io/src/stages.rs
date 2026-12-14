@@ -25,7 +25,7 @@ use euhedral_core::generics::{
     contain_completion_panic,
 };
 use euhedral_core::impls::DefaultExecutor;
-use euhedral_core::ingest::DeadLetterHandle;
+use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, give_up};
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{Callback, ClaimCell, CompletionHook};
 use euhedral_graph::{
@@ -41,7 +41,7 @@ use crate::transport::{
 };
 use crate::{
     AsyncIoOptions, Buf, Cancelled, DirEntry, IoBuf, LimitPassed, OpId, OpenSpec, SubmitRefused,
-    Then, conclude, conclude_dir_list, give_up, is_lost, map_graph_error, take_lost,
+    Then, conclude, conclude_dir_list, is_lost, map_graph_error, take_lost,
 };
 #[cfg(debug_assertions)]
 use crate::{replace_stray, take_stray};
@@ -647,7 +647,7 @@ impl<T: Transport> Drop for StageEngineShared<T> {
     fn drop(&mut self) {
         let ready = self.completed_consumer.get_mut();
         let dead_letters = self.dead_letters.as_ref();
-        ready.drain_all(|frame| give_up(frame, dead_letters));
+        ready.drain_all(|frame| give_up(frame, dead_letters, DeadLetterReason::SourceDropped));
     }
 }
 
@@ -781,7 +781,7 @@ impl<T: Transport> StageEngineShared<T> {
             let mut drained = 0usize;
             ready.drain_all(|frame| {
                 drained += 1;
-                give_up(frame, dead_letters);
+                give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
             });
             ready.release_seq_cst();
             if drained > 0 {
@@ -864,7 +864,11 @@ impl<T: Transport> StageEngineShared<T> {
             return;
         }
         if self.forced_closed.load(Ordering::Acquire) || self.killing.load(Ordering::Acquire) {
-            give_up(frame, self.dead_letters.as_ref());
+            give_up(
+                frame,
+                self.dead_letters.as_ref(),
+                DeadLetterReason::SourceDropped,
+            );
             self.finish_pending(1);
             return;
         }
@@ -890,7 +894,7 @@ impl<T: Transport> StageEngineShared<T> {
                 let dead_letters = self.dead_letters.as_ref();
                 ready.drain_all(|frame| {
                     finished += 1;
-                    give_up(frame, dead_letters);
+                    give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
                 });
             } else {
                 emitted = ready.drain(
@@ -906,7 +910,7 @@ impl<T: Transport> StageEngineShared<T> {
                 let dead_letters = self.dead_letters.as_ref();
                 ready.drain_all(|frame| {
                     finished += 1;
-                    give_up(frame, dead_letters);
+                    give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
                 });
             }
             ready.release_seq_cst();
@@ -1108,7 +1112,11 @@ impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
         self.finished_direct += 1;
         self.finished_pending += 1;
         if self.shared.forced_closed.load(Ordering::Acquire) {
-            give_up(frame, self.shared.dead_letters.as_ref());
+            give_up(
+                frame,
+                self.shared.dead_letters.as_ref(),
+                DeadLetterReason::SourceDropped,
+            );
             return;
         }
         self.emitted += 1;
@@ -3844,7 +3852,7 @@ impl<T: Transport> IoStageEngine<T> {
                 let dead_letters = self.shared.dead_letters.as_ref();
                 ready.drain_all(|frame| {
                     given_up += 1;
-                    give_up(frame, dead_letters);
+                    give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
                 });
             }
             ready.release_seq_cst();

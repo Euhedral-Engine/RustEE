@@ -4,6 +4,7 @@
 use crate::frames::{Frame, FrameBox, FrameError, FrameHeader};
 use crate::ingest::QueueIngestSink;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -99,6 +100,27 @@ impl DeadLetterHandle {
 impl fmt::Debug for DeadLetterHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeadLetterHandle").finish_non_exhaustive()
+    }
+}
+
+/// Releases `frame` without running or finalizing it (`execute`, `do_finally`, and
+/// `do_finally_with_error` are never called).
+///
+/// If `dead_letters` is `Some` and `frame` is alive, sends `frame` to the handle with `reason`.
+/// Otherwise (a dead frame, `None`, or a completed dead-letter sink), drops `frame` plainly.
+/// Any panic from dropping `frame` is logged and contained so callers in `Drop` or cleanup paths
+/// never unwind or double-panic. Thread safe; callable from any thread.
+pub fn give_up(frame: FrameBox, dead_letters: Option<&DeadLetterHandle>, reason: DeadLetterReason) {
+    let frame = match dead_letters {
+        Some(handle) if frame.is_alive() => match handle.try_send(frame, reason) {
+            Ok(()) => return,
+            Err(frame) => frame,
+        },
+        _ => frame,
+    };
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(frame))) {
+        log::error!("frame Drop panicked during give_up");
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
     }
 }
 

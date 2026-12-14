@@ -18,8 +18,9 @@ use super::source::{Readiness, WorkSource, WorkSourceSpec};
 use super::waiting::Deferrable;
 use crate::clock::Clock;
 
-/// Frames per queue chunk unless [`WorkPoolSpec::with_chunk_size`] says otherwise.
-pub(crate) const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
+/// Frames per queue chunk unless [`WorkPoolSpec::with_chunk_size`] or
+/// [`WorkSourceSpec::with_chunk_size`] says otherwise (1024; 64 under Miri).
+pub const DEFAULT_CHUNK: usize = if cfg!(miri) { 64 } else { 1024 };
 
 type MakeFactory<D, F> = dyn Fn(Recycler<F>) -> FrameFactory<D, F> + Send + Sync;
 
@@ -342,8 +343,8 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
         }
     }
 
-    /// The partition index `hash` maps to.
-    pub(crate) fn partition_for_hash(&self, hash: u64) -> usize {
+    /// The partition index `hash` maps to. Thread safe.
+    pub fn partition_for_hash(&self, hash: u64) -> usize {
         unsigned_multiply_high(hash, self.sources.len() as u64) as usize
     }
 

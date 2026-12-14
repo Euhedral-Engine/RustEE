@@ -177,6 +177,11 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     pub fn sources(&self) -> &[Arc<WorkSource<F>>] {
         self.pool.sources()
     }
+
+    /// The underlying [`WorkPool`]. Thread safe.
+    pub fn pool(&self) -> &WorkPool<D, F> {
+        &self.pool
+    }
 }
 
 impl<D, F> fmt::Debug for TrackedWorkPool<D, F> {
