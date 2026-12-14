@@ -3,7 +3,7 @@
 //! Everything but the affinity calls is plain file parsing, so it builds and is tested on every
 //! platform.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod affinity;
 pub(crate) mod fs;
 pub(crate) mod layout;

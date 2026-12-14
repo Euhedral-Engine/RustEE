@@ -2,6 +2,7 @@
 
 use crate::monitor::sampling::{Signal, SignalValue};
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ pub(crate) fn read_trimmed(path: &Path) -> Option<String> {
 #[derive(Debug)]
 pub(crate) enum Read {
     Text(String),
-    /// The host does not provide it.
+    /// The host does not provide it or denies access to it.
     Absent,
     /// It exists, or existed, but could not be read.
     Failed,
@@ -42,24 +43,52 @@ pub(crate) enum Read {
 
 /// Reads sources and remembers which were ever read, so one that vanishes is a failure rather than
 /// a missing feature.
-#[derive(Debug, Default)]
 pub(crate) struct Sources {
     seen: HashSet<PathBuf>,
+    reader: fn(&Path) -> io::Result<String>,
+}
+
+impl fmt::Debug for Sources {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sources")
+            .field("seen", &self.seen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Sources {
+    fn default() -> Self {
+        Self::with_reader(read_bounded)
+    }
 }
 
 impl Sources {
+    pub(crate) fn with_reader(reader: fn(&Path) -> io::Result<String>) -> Self {
+        Self {
+            seen: HashSet::new(),
+            reader,
+        }
+    }
+
     pub(crate) fn read(&mut self, path: Option<&Path>) -> Read {
         let Some(path) = path else {
             return Read::Absent;
         };
-        match read_bounded(path) {
+        match (self.reader)(path) {
             Ok(text) => {
                 if !self.seen.contains(path) {
                     self.seen.insert(path.to_path_buf());
                 }
                 Read::Text(text)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !self.seen.contains(path) => {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::Unsupported
+                ) && !self.seen.contains(path) =>
+            {
                 Read::Absent
             }
             Err(error) => {

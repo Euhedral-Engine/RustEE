@@ -19,7 +19,7 @@ pub enum OsName {
 }
 
 impl OsName {
-    pub const CURRENT: OsName = if cfg!(target_os = "linux") {
+    pub const CURRENT: OsName = if cfg!(any(target_os = "linux", target_os = "android")) {
         OsName::Linux
     } else if cfg!(target_os = "macos") {
         OsName::MacOs
