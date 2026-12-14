@@ -60,6 +60,8 @@ rust_library(
             "tests/unit/cuda/graph.rs",
             "tests/unit/cuda/nvrtc.rs",
             "tests/unit/cuda/texture.rs",
+            "tests/unit/event_pool/loom.rs",
+            "tests/unit/event_pool/pool.rs",
             "tests/unit/graph_cache/eviction.rs",
             "tests/unit/graph_cache/key_state.rs",
             "tests/unit/graph_cache/owned.rs",
@@ -74,8 +76,6 @@ rust_library(
             "tests/unit/kept.rs",
             "tests/unit/module_cache.rs",
             "tests/unit/poison.rs",
-            "tests/unit/ring.rs",
-            "tests/unit/ring_loom.rs",
             "tests/unit/shape.rs",
             "tests/unit/spans.rs",
             "tests/unit/tensor_map.rs",
@@ -113,6 +113,8 @@ rust_library(
             "tests/unit/cuda/graph.rs",
             "tests/unit/cuda/nvrtc.rs",
             "tests/unit/cuda/texture.rs",
+            "tests/unit/event_pool/loom.rs",
+            "tests/unit/event_pool/pool.rs",
             "tests/unit/graph_cache/eviction.rs",
             "tests/unit/graph_cache/key_state.rs",
             "tests/unit/graph_cache/owned.rs",
@@ -127,8 +129,6 @@ rust_library(
             "tests/unit/kept.rs",
             "tests/unit/module_cache.rs",
             "tests/unit/poison.rs",
-            "tests/unit/ring.rs",
-            "tests/unit/ring_loom.rs",
             "tests/unit/shape.rs",
             "tests/unit/spans.rs",
             "tests/unit/tensor_map.rs",
@@ -171,6 +171,8 @@ rust_library(
             "tests/unit/cuda/graph.rs",
             "tests/unit/cuda/nvrtc.rs",
             "tests/unit/cuda/texture.rs",
+            "tests/unit/event_pool/loom.rs",
+            "tests/unit/event_pool/pool.rs",
             "tests/unit/graph_cache/eviction.rs",
             "tests/unit/graph_cache/key_state.rs",
             "tests/unit/graph_cache/owned.rs",
@@ -185,8 +187,6 @@ rust_library(
             "tests/unit/kept.rs",
             "tests/unit/module_cache.rs",
             "tests/unit/poison.rs",
-            "tests/unit/ring.rs",
-            "tests/unit/ring_loom.rs",
             "tests/unit/shape.rs",
             "tests/unit/spans.rs",
             "tests/unit/tensor_map.rs",
@@ -1219,6 +1219,47 @@ rust_test(
     srcs = glob(
         [
             "tests/cuda_texture.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "event_pool_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+        "test-hooks",
+    ],
+    crate_name = "event_pool",
+    crate_root = "tests/event_pool.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-memory:euhedral_memory_testing",
+        ":euhedral_gpu_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/event_pool.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -2969,6 +3010,52 @@ rust_test(
     srcs = glob(
         [
             "tests/cuda_texture.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "event_pool_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "cuda",
+        "default",
+        "fake",
+        "test-hooks",
+    ],
+    crate_name = "event_pool",
+    crate_root = "tests/event_pool.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-memory:euhedral_memory_cuda_testing",
+        ":euhedral_gpu_cuda_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/event_pool.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

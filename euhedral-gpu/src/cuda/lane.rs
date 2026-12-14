@@ -1,6 +1,6 @@
 //! A CUDA stream as a shared lane: any worker submits to it through `&self`, as a stage of a graph does.
 //!
-//! The state workers share is atomic (the marker ring, see `ring`); the driver serializes the launches it gets on the
+//! The state workers share is atomic (the event pool, see `event_pool`); the driver serializes the launches it gets on the
 //! stream. A retirement names the slot its callback fills (see `retire`), so nothing is claimed or queued.
 
 use std::sync::Arc;

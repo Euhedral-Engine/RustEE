@@ -12,6 +12,7 @@
 //! | [`Sequence`], [`Graph`] | `api` | a recurring sequence of submissions, recorded once and replayed |
 //! | [`GraphCache`], [`SharedGraphCache`], [`EvictionPolicy`], [`GraphHold`] | `graph_cache`, `hold` | graphs by key with pluggable eviction ([`LruEviction`], [`LfuEviction`]): a hit updates and replays, a miss records; on shared lanes, instances per key for any number of workers, and the values the work reads held by the caller |
 //! | [`retire_into`] | `retire` | retirement: the driver's callback fills a slot, and the continuation is a frame that waits in a work pool until its retirement arrives |
+//! | [`EventPool`], [`EventQuery`], [`SlotReservation`], [`EventPin`] | `event_pool` | lock-free pool of reusable event slots with monotonic marker numbers and reference-counted pins |
 //! | [`ModuleCache`] | `module_cache` | compiled modules keyed by a content hash |
 //! | `fake::FakeGpu` (feature `fake`) | `fake` | a stepped device for tests, with no wall clock |
 //! | `cuda::CudaGpu` (feature `cuda`) | `cuda` | the CUDA backend on `euhedral-memory`'s driver and context |
@@ -32,6 +33,7 @@ mod args;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 mod error;
+pub mod event_pool;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod graph_cache;
@@ -43,7 +45,6 @@ mod lanes;
 mod module_cache;
 mod poison;
 mod retire;
-mod ring;
 mod shape;
 mod spans;
 mod sync;
@@ -60,6 +61,7 @@ pub use api::{
 pub use args::{ArgMismatch, Args, Dim3, KernelArg, Launch, MAX_ALIGN, MAX_ARGS};
 pub use error::GpuError;
 pub use euhedral_core::frames::OnceFrame;
+pub use event_pool::{EventPin, EventPool, EventQuery, SlotReservation};
 pub use graph_cache::{
     CacheCore, DEFAULT_FAILED_AGE_OUT_USES, DEFAULT_GRAPHS, EvictionPolicy, FailedOutcome,
     GraphBody, GraphCache, GraphStats, KeyStates, LfuEviction, LruEviction, MAX_FAILED_RECORDINGS,

@@ -1,4 +1,4 @@
-# Streams, Shared Lanes & `MarkerRing`
+# Streams, Shared Lanes & `EventPool`
 
 ## Two Stream Models: Owned `Stream` vs. Shared `Lane`
 
@@ -16,18 +16,12 @@ Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_shared_la
 
 ---
 
-## Lock-Free `MarkerRing` and `SlotPins` Dekker Handshake (`src/ring.rs`)
+## Lock-Free `EventPool` (`src/event_pool/`)
 
-Each stream owns a [`MarkerRing`](../../../../euhedral-gpu/src/ring.rs) of `StreamOptions::markers` event slots (`256` default; Loom-modeled under `ring::loom`), allowing any number of threads to reserve markers, await them from peer streams, and scan completions without locks:
+Each stream manages its `StreamOptions::markers` event slots (`256` default; Loom-modeled under `event_pool::loom`) through a public lock-free [`EventPool`](../../../../euhedral-gpu/src/event_pool/mod.rs) backed by `FreeIndexStack`:
 
-- **Three atomic state arrays (`claimed`, `recorded`, `done`):**
-  - Markers are numbered `1, 2, 3, ...`, mapping marker `v` to ring slot `v % n`.
-  - `MarkerRing::reserve(scan)` checks `value - n <= done` (running `scan` once if the ring looks full before returning `Err(GpuError::Busy)`), verifies `pins[slot] == 0` (`SeqCst`), and claims `value = claimed + 1` via `AcqRel` CAS. Because `reserve` runs *ahead* of work submission, `Claim::record` afterwards can never be refused; if the work or event record fails (or `Claim` drops unrecorded), `recorded[slot]` stores `(v << 1) | 1` (**skipped** hole) with `Release` ordering so `done` still advances past it without querying an unrecorded event.
-  - Completion scans walk numbers strictly in order after `done` (`Acquire` load of `recorded[slot]`), halting at the first number whose `(v << 1)` has not been published yet (preventing an older cycle's completed event in `slot` from being mistaken for `v` while `v`'s claimant is mid-`cuEventRecord`!) or whose backend event is `Query::Pending`.
-- **Preventing slot reuse under concurrent awaiters (`SlotPins` `SeqCst` Dekker handshake):**
-  If stream B finds marker `v` incomplete and calls `cuStreamWaitEvent` on `slot = v % n` just as stream A sees `v` complete and re-records `v + n` into `slot`, stream B could accidentally wait on `v + n` (potentially deadlocking). `SlotPins` eliminates this race without locks:
-  1. **Claimant (`reserve`):** After winning `claimed = w` (having already confirmed `w - n` completed), executes `reserved.fetch_max(w, SeqCst)` (and if a concurrent awaiter raised `pins[slot]` in the meantime, waits/handles the pin over one driver call or yields the number as skipped rather than overwriting a pinned event).
-  2. **Awaiter:** Increments `pins[slot].fetch_add(1, SeqCst)` (`Pin` guard) and then reads `reserved.load(SeqCst)`: if `reserved >= v + n`, `v` has already completed so the awaiter drops `Pin` immediately and enqueues **no** device wait! Otherwise `slot` is guaranteed to hold `v`'s event until `Pin::drop` executes `fetch_sub(1, SeqCst)` after `cuStreamWaitEvent` returns.
+- **Pre-work reservation without skipped holes:** `EventPool::reserve(scan)` pops a free slot index (calling `scan` once before returning `Err(GpuError::Busy)` when empty). Sequence numbers (`1, 2, 3, ...`) are assigned only when `SlotReservation::record` succeeds; dropping, cancelling, or failing a reservation returns the slot immediately without consuming a sequence number.
+- **Reference-counted pins and ordered scans:** Publishing a recorded sequence raises the slot's owner reference (`refs = 1`) and records its active sequence-to-slot mapping. `EventPool::scan` walks live sequences strictly in order after `done`, holding a temporary `EventPin` while querying each event and dropping the pool's owner reference on the unique scanner that advances `done`. `EventPool::pin(value)` acquires a reference-counted `EventPin` for cross-lane `cuStreamWaitEvent` calls; while pinned, `done` and other free slots continue progressing and the pinned slot returns to `FreeIndexStack` as soon as its last reference drops.
 
 ---
 

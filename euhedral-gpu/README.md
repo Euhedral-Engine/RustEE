@@ -26,6 +26,7 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 | [`poison`](src/poison.rs) | `Poison`: a device's first fault, set once. |
 | [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. |
 | [`retire`](src/retire.rs) | `retire_into`: a retirement whose continuation waits in a work pool and runs on a worker once the device's callback marks it. `OnceFrame` (the core frame, re-exported) runs an `FnOnce(bool)` that owns what it carries: `true` when it ran, `false` when an executor skips it because it was killed; nothing on any other end without running. |
+| [`event_pool`](src/event_pool/mod.rs) | `EventPool`, `EventQuery`, `SlotReservation`, `EventPin`: lock-free pool of reusable event slots with monotonic marker numbers and reference-counted pins (`Send + Sync`). |
 | [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `cache_key`: compiled modules keyed by a content hash. |
 | [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, a stepped device with no wall clock, and its streams, modules and graphs. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. |

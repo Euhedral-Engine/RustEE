@@ -1,4 +1,4 @@
-//! The atomics the lock-free marker ring and handle pool are built from. A build with `--cfg loom`
+//! The atomics the lock-free event pool and handle pool are built from. A build with `--cfg loom`
 //! swaps them for the `loom` model checker's, which explores every interleaving the memory model allows.
 
 #[cfg(all(loom, test))]
