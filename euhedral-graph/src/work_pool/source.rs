@@ -91,9 +91,9 @@ impl WorkSourceSpec {
         self
     }
 
-    /// Gives the source the kill switch checked during deferred release: while set, a visit that
-    /// encounters a live, not-due heap top sweeps dead frames below it in that heap so their
-    /// cleanup runs without waiting for the live top.
+    /// Gives the source the kill switch checked when releasing waiting frames: while set, killed
+    /// waiting frames are released on the next visit even when an earlier live frame is not ready
+    /// yet.
     pub fn with_kill_switch(mut self, kill_switch: Arc<AtomicBool>) -> Self {
         self.kill_switch = Some(kill_switch);
         self

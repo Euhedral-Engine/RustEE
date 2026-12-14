@@ -531,13 +531,14 @@ fn a_dropped_graph_with_queued_frames_is_freed_when_its_source_completes() {
 }
 
 #[test]
-fn a_graceful_complete_of_an_idle_graph_completes_it_at_once() {
+fn a_graceful_complete_of_an_idle_graph_completes_on_first_empty_visit() {
     let h = Harness::new(1);
     let (graph, _, _) = chain_graph(&h);
     let source = graph.source().unwrap();
     graph.complete_gracefully();
     let refused = graph.start(1, Vec::new(), Some(0)).unwrap_err();
     assert_eq!(refused.error, GraphError::Closed);
+    assert!(!source.is_complete());
     assert!(take_waiting(std::slice::from_ref(&source))[0].is_empty());
     assert!(source.is_complete());
 }
@@ -610,12 +611,13 @@ fn a_kill_mid_flight_stops_every_stage_ends_the_quantum_killed_and_completes_the
 }
 
 #[test]
-fn a_kill_of_an_idle_graph_completes_it_at_once() {
+fn a_kill_of_an_idle_graph_completes_on_first_empty_visit() {
     let h = Harness::new(1);
     let (graph, _, _) = chain_graph(&h);
     let source = graph.source().unwrap();
     graph.kill_all_and_complete();
     graph.kill_all_and_complete();
+    assert!(!source.is_complete());
     assert!(take_waiting(std::slice::from_ref(&source))[0].is_empty());
     assert!(source.is_complete());
 }

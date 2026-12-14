@@ -15,8 +15,9 @@ runs on a lattice worker once it is ready. Thread safe.
 
 A frame that is ready runs on a worker, in the order offered. A frame that waits is held until `is_ready` is true;
 no order is kept between waiting frames. A killed frame is sent to a worker so its `do_finally` runs. While the pool's
-or source's kill switch is set, a visit sweeps dead frames even below a live, not-due heap top; a frame killed only by
-its own independent switch still waits behind an earlier live top until that top is due, so give it a short deadline. A readiness check, if
+or source's kill switch is set, killed waiting frames are released on the next visit even when an earlier live frame is
+not ready yet; a frame killed only by its own independent switch still waits behind an earlier live frame until it is
+ready, so give it a short deadline. A readiness check, if
 given, is called once per `request()` while demand remains (`limit > 0`) and hands `emit` at most `limit` ready
 `FrameBox` frames; it never runs on `pull()` and must never block.
 

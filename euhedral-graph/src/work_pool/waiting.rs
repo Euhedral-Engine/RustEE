@@ -14,9 +14,10 @@ pub enum Wait {
     Timeline { timeline: usize, marker: u64 },
     /// Until `Instant`.
     ///
-    /// While the pool's or source's kill switch is set, dead frames below an earlier live deadline
-    /// are swept on the next visit. A frame killed only by its own independent switch still waits
-    /// behind an earlier live deadline until that deadline is reached, so give it a short deadline.
+    /// While the pool's or source's kill switch is set, killed waiting frames are released on the
+    /// next visit even when an earlier live deadline is not ready yet. A frame killed only by its
+    /// own independent switch still waits behind an earlier live deadline until that deadline is
+    /// reached, so give it a short deadline.
     Until(Instant),
 }
 

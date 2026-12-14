@@ -698,14 +698,14 @@ impl<T: Transport> StageEngineShared<T> {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if !self.graph_completed.swap(true, Ordering::SeqCst) {
-            if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
-                graph.complete_gracefully();
-                if self.deadline_timers.load(Ordering::SeqCst) > 0 {
-                    // Only orphaned DeadlineTimer quanta remain; complete immediately so
-                    // graceful shutdown does not wait for dead timers.
-                    graph.complete();
-                }
+        if !self.graph_completed.swap(true, Ordering::SeqCst)
+            && let Some(graph) = self.graph.get().and_then(Weak::upgrade)
+        {
+            graph.complete_gracefully();
+            if self.deadline_timers.load(Ordering::SeqCst) > 0 {
+                // Only orphaned DeadlineTimer quanta remain; complete immediately so
+                // graceful shutdown does not wait for dead timers.
+                graph.complete();
             }
         }
     }
@@ -3731,7 +3731,9 @@ impl<T: Transport> IoStageEngine<T> {
         }
         let has_poll_work = self.shared.unreaped.load(Ordering::Acquire) > 0
             || self.shared.transport.has_aux_pending();
-        if !has_poll_work && self.graph.live() == 0 {
+        let closing_graph = self.shared.closing.load(Ordering::Acquire)
+            && !self.shared.graph_reported.load(Ordering::Acquire);
+        if !has_poll_work && self.graph.live() == 0 && !closing_graph {
             return 0;
         }
         let Some(_guard) = self.shared.reap_gate.try_enter() else {
@@ -3773,7 +3775,9 @@ impl<T: Transport> IoStageEngine<T> {
                 break;
             }
         }
-        let _ = self.step_graph_once();
+        if self.step_graph_once() > 0 {
+            let _ = self.step_graph_once();
+        }
         let retired_after = self.shared.retired_ops.load(Ordering::Acquire);
         direct_ended + retired_after.saturating_sub(retired_before)
     }
