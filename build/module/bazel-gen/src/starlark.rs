@@ -67,7 +67,20 @@ impl Rule {
 }
 
 pub fn quote(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn pad(level: usize) -> String {
@@ -173,6 +186,15 @@ fn render(value: &Value, level: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_character_in_a_string_is_escaped_so_the_file_loads() {
+        // Octal, which Starlark takes; a character above 0x7F stays as it is.
+        assert_eq!(
+            quote("a\nb\tc\r\u{1}\u{7f}\u{80}\"\\"),
+            "\"a\\nb\\tc\\r\\001\\177\u{80}\\\"\\\\\""
+        );
+    }
 
     #[test]
     fn a_rule_renders_name_first_then_sorted_attributes() {

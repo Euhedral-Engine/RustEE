@@ -88,6 +88,13 @@ alias(
     visibility = ["//visibility:public"],
 )
 
+# The cuda production world has the same features and dependencies.
+alias(
+    name = "euhedral_data_structures_cuda",
+    actual = ":euhedral_data_structures",
+    visibility = ["//visibility:public"],
+)
+
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",

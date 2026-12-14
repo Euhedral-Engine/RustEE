@@ -29,6 +29,8 @@ pub struct Dep {
     pub features: Vec<String>,
     /// The member this path dependency names, by package name; `None` for a third-party crate.
     pub member: Option<String>,
+    /// The manifest's source for it (`git+https://...`, `registry+...`); `None` for a path dependency.
+    pub source: Option<String>,
 }
 
 impl Dep {
@@ -72,6 +74,8 @@ pub struct Target {
     pub required_features: Vec<String>,
     pub test: bool,
     pub doctest: bool,
+    /// For a library only: its crate types also include `cdylib`, so it is also built as a shared library.
+    pub cdylib: bool,
 }
 
 /// One `[lints.<tool>]` entry.
@@ -96,9 +100,37 @@ pub struct Extras {
     pub cargo: bool,
     /// A target of this name in the root package that is an alias of this binary.
     pub root_alias: Option<String>,
+    /// `size = "small"` on the test rule: one of Bazel's sizes.
+    pub size: Option<String>,
+    /// `timeout = "short"` on the test rule: one of Bazel's timeouts.
+    pub timeout: Option<String>,
+    /// `env = { NAME = "value" }`, merged after the environment the generator sets.
+    pub env: Vec<(String, String)>,
+    /// `features = ["f"]` (a test only): the package's features the test is built with, sorted and without duplicates.
+    pub features: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+/// The sizes a Bazel test takes.
+const SIZES: [&str; 4] = ["small", "medium", "large", "enormous"];
+/// The timeouts a Bazel test takes.
+const TIMEOUTS: [&str; 4] = ["short", "moderate", "long", "eternal"];
+
+/// A string of `value` that is one of `allowed`; the error names `key` and the value.
+fn choice(value: &Json, here: &str, key: &str, allowed: &[&str]) -> Result<String, String> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("{here}.{key} has the wrong type"))?;
+    if allowed.contains(&text) {
+        Ok(text.to_owned())
+    } else {
+        Err(format!(
+            "{here}.{key} is `{text}`; Bazel takes {}",
+            allowed.join(", ")
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Package {
     pub name: String,
     pub version: String,
@@ -114,8 +146,9 @@ pub struct Package {
     pub lints: Vec<Lint>,
     /// The names `[lints.rust] unexpected_cfgs`'s `check-cfg` declares (`cfg(loom)` gives `loom`).
     pub check_cfg: Vec<String>,
-    /// Package-relative files outside `src/` that a `#[path = "..."]` in `src/` names (`tests/common/scratch.rs`), filled
-    /// by [`crate::load_workspace`].
+    /// Package-relative files outside `src/` that `src/` loads with `#[path = "..."]` or `include!`, directly or through
+    /// a chain of them (`tests/common/scratch.rs`, or `tests/unit/stage.rs` loaded by `tests/unit/lib.rs`), filled by
+    /// [`crate::load_workspace`].
     pub path_modules: Vec<String>,
     /// Labels of the files outside the package that a `#[path = "..."]` names (`//other:src/x.rs`), filled by
     /// [`crate::load_workspace`]; every target of the package lists them in `srcs`.
@@ -132,6 +165,9 @@ pub struct Package {
     pub local_data: BTreeMap<String, Vec<String>>,
     /// What the build script loads that way: package-relative files, then labels of other packages' files.
     pub build_data: Vec<String>,
+    /// The binaries of the package each integration test names with `CARGO_BIN_EXE_<bin>` in its sources, by test name,
+    /// filled by [`crate::find_path_modules`]: a test gets only those.
+    pub test_bins: BTreeMap<String, BTreeSet<String>>,
     /// By (`test` or `bin`, target name).
     pub extras: BTreeMap<(String, String), Extras>,
 }
@@ -173,6 +209,25 @@ pub struct Workspace {
     /// The crate hub's own lock (`[root] crate_lock`), read when `[device]` is set: what crate_universe resolved for each
     /// third-party crate (the features Cargo unified, the crates it links).
     pub locked: Option<Locked>,
+    /// The git repositories (normalized by [`git_repository`]) each crate of `Cargo.lock` comes from, by crate name.
+    pub git_repositories: BTreeMap<String, BTreeSet<String>>,
+    /// What `Cargo.lock` resolved each dependency of each package to, by (package, dependency name): whether it is a git
+    /// crate and its repository (empty for a registry or path crate). The lock records a `[patch]`'s replacement, which the
+    /// manifest's own source does not.
+    pub resolved: Resolved,
+    /// `Cargo.lock`'s packages and the edges of their `dependencies` (empty without `[external.crates]` or a test with
+    /// `features`).
+    pub lock_graph: Vec<LockNode>,
+}
+
+/// One package of `Cargo.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockNode {
+    pub name: String,
+    /// [`git_repository`] of its source, when it is a git crate.
+    pub repository: Option<String>,
+    /// Indices (into [`Workspace::lock_graph`]) of the packages its `dependencies` name.
+    pub deps: Vec<usize>,
 }
 
 /// The third-party crates of crate_universe's lock, by crate name (every version and target platform together: more
@@ -183,6 +238,31 @@ pub struct Locked {
     pub features: BTreeMap<String, BTreeSet<String>>,
     /// The crates each crate links (its normal dependencies).
     pub deps: BTreeMap<String, BTreeSet<String>>,
+    /// The `links` key of each crate that has one (from its build script's attributes): the crates whose build script
+    /// gives its dependents `DEP_<links>_*`.
+    pub links: BTreeMap<String, String>,
+}
+
+/// The items of a crate lock attribute: a list, or `{ common = [...], selects = { triple = [...] } }` with every triple's
+/// items together.
+pub fn flat_list(value: Option<&Json>) -> Vec<&Json> {
+    match value {
+        Some(Json::Array(items)) => items.iter().collect(),
+        Some(object) => {
+            let mut out: Vec<&Json> = object
+                .get("common")
+                .and_then(Json::as_array)
+                .map(|a| a.iter().collect())
+                .unwrap_or_default();
+            if let Some(selects) = object.get("selects").and_then(Json::as_object) {
+                for list in selects.values() {
+                    out.extend(list.as_array().into_iter().flatten());
+                }
+            }
+            out
+        }
+        None => Vec::new(),
+    }
 }
 
 impl Locked {
@@ -193,26 +273,6 @@ impl Locked {
             .get("crates")
             .and_then(Json::as_object)
             .ok_or("the crate lock has no `crates` object")?;
-        // A list, or `{ common = [...], selects = { triple = [...] } }`.
-        fn flat(value: Option<&Json>) -> Vec<&Json> {
-            match value {
-                Some(Json::Array(items)) => items.iter().collect(),
-                Some(object) => {
-                    let mut out: Vec<&Json> = object
-                        .get("common")
-                        .and_then(Json::as_array)
-                        .map(|a| a.iter().collect())
-                        .unwrap_or_default();
-                    if let Some(selects) = object.get("selects").and_then(Json::as_object) {
-                        for list in selects.values() {
-                            out.extend(list.as_array().into_iter().flatten());
-                        }
-                    }
-                    out
-                }
-                None => Vec::new(),
-            }
-        }
         let mut locked = Locked::default();
         for (key, krate) in crates {
             let name = krate
@@ -222,11 +282,18 @@ impl Locked {
                 .to_owned();
             let attrs = krate.get("common_attrs");
             let features = locked.features.entry(name.clone()).or_default();
-            for feature in flat(attrs.and_then(|a| a.get("crate_features"))) {
+            for feature in flat_list(attrs.and_then(|a| a.get("crate_features"))) {
                 features.extend(feature.as_str().map(str::to_owned));
             }
+            if let Some(links) = krate
+                .get("build_script_attrs")
+                .and_then(|a| a.get("links"))
+                .and_then(Json::as_str)
+            {
+                locked.links.insert(name.clone(), links.to_owned());
+            }
             let deps = locked.deps.entry(name).or_default();
-            for dep in flat(attrs.and_then(|a| a.get("deps"))) {
+            for dep in flat_list(attrs.and_then(|a| a.get("deps"))) {
                 if let Some(id) = dep.get("id").and_then(Json::as_str) {
                     deps.insert(id.split(' ').next().unwrap_or(id).to_owned());
                 }
@@ -236,7 +303,247 @@ impl Locked {
     }
 }
 
+/// The repository a `Cargo.lock` git source names, comparable across spellings: no `git+`, no `?rev=` query or `#sha`
+/// fragment, no scheme, `user@` or default port, no trailing `/` or `.git`, in lower case (`git+https://h/o/r.git?rev=x#1` and
+/// `ssh://git@h/o/r` are `h/o/r`). `None` for a registry or path source.
+pub fn git_repository(source: &str) -> Option<String> {
+    let url = source.strip_prefix("git+")?;
+    let url = url.split(['#', '?']).next().unwrap_or(url);
+    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let url = url.split_once('@').map_or(url, |(_, rest)| rest);
+    let (host, path) = url.split_once('/').unwrap_or((url, ""));
+    let host = [":22", ":443", ":80"]
+        .iter()
+        .find_map(|port| host.strip_suffix(port))
+        .unwrap_or(host);
+    let url = format!("{host}/{path}");
+    let url = url.trim_end_matches('/');
+    let url = url.strip_suffix(".git").unwrap_or(url);
+    Some(url.to_ascii_lowercase())
+}
+
+type RepositoriesByName = BTreeMap<String, BTreeSet<String>>;
+type Resolved = BTreeMap<(String, String), BTreeSet<(bool, String)>>;
+
+/// Whether a `dependencies` entry's `(source)` names the package source `package`. Cargo writes the entry without the
+/// package's `#<sha>` fragment (and older locks spell a git source's query differently), so git sources compare by
+/// repository and others without the fragment.
+fn same_source(entry: &str, package: &str) -> bool {
+    fn unfragmented(source: &str) -> &str {
+        source.split('#').next().unwrap_or(source)
+    }
+    match (git_repository(entry), git_repository(package)) {
+        (Some(entry), Some(package)) => entry == package,
+        (None, None) => unfragmented(entry) == unfragmented(package),
+        _ => false,
+    }
+}
+
+/// The git repositories of `Cargo.lock`'s crates by crate name, and what each package's `dependencies` entries resolve to.
+/// An entry that names no package of the lock (a stale or hand-edited lock) is an error.
+fn lock_sources(cargo_lock: &str) -> Result<(RepositoriesByName, Resolved, Vec<LockNode>), String> {
+    let entries = crate::cargo_lock_entries(cargo_lock);
+    let mut by_name: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for package in &entries {
+        if let Some(repository) = package.source.as_deref().and_then(git_repository) {
+            by_name
+                .entry(package.name.clone())
+                .or_default()
+                .insert(repository);
+        }
+    }
+    let mut resolved: BTreeMap<(String, String), BTreeSet<(bool, String)>> = BTreeMap::new();
+    let mut graph: Vec<LockNode> = entries
+        .iter()
+        .map(|p| LockNode {
+            name: p.name.clone(),
+            repository: p.source.as_deref().and_then(git_repository),
+            deps: Vec::new(),
+        })
+        .collect();
+    for (index, package) in entries.iter().enumerate() {
+        for entry in &package.dependencies {
+            // `name`, `name version` or `name version (source)`.
+            let (head, source) = match entry.split_once(" (") {
+                Some((head, source)) => (head, Some(source.trim_end_matches(')'))),
+                None => (entry.as_str(), None),
+            };
+            let (name, version) = match head.split_once(' ') {
+                Some((name, version)) => (name, Some(version)),
+                None => (head, None),
+            };
+            let found: Vec<_> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    c.name == name
+                        && version.is_none_or(|v| c.version == v)
+                        && source
+                            .is_none_or(|s| c.source.as_deref().is_some_and(|p| same_source(s, p)))
+                })
+                .collect();
+            if found.is_empty() {
+                return Err(format!(
+                    "Cargo.lock: the dependency `{entry}` of `{}` names no package of the lock: regenerate Cargo.lock",
+                    package.name
+                ));
+            }
+            graph[index].deps.extend(found.iter().map(|(i, _)| *i));
+            resolved
+                .entry((package.name.clone(), name.to_owned()))
+                .or_default()
+                .extend(found.into_iter().map(|(_, c)| {
+                    match c.source.as_deref().and_then(git_repository) {
+                        Some(repository) => (true, repository),
+                        None => (false, String::new()),
+                    }
+                }));
+        }
+    }
+    Ok((by_name, resolved, graph))
+}
+
 impl Workspace {
+    /// The `[external.crates]` crate that comes from a git repository `dep` also comes from in `Cargo.lock`, when `dep` is
+    /// not itself mapped: building `dep` from the crate hub would put a second copy of that module in the build.
+    pub fn unmapped_module_crate(&self, package: &str, dep: &Dep) -> Option<(String, String)> {
+        if dep.member.is_some() || self.config.external_key(dep).is_some() {
+            return None;
+        }
+        let own = self.dependency_repositories(package, dep)?;
+        self.config.external.keys().find_map(|key| {
+            // A key may be a dependency's rename: the crate is that dependency's package.
+            let name = self
+                .packages
+                .iter()
+                .flat_map(|p| &p.deps)
+                .find(|d| d.key() == key)
+                .map_or(key.as_str(), |d| d.name.as_str());
+            let shared = self.git_repositories.get(name)?.intersection(&own).next()?;
+            Some((key.clone(), shared.clone()))
+        })
+    }
+
+    /// The crates `[external.crates]` maps, by their package name (a key may be a dependency's rename).
+    fn mapped_crates(&self) -> BTreeSet<&str> {
+        self.config
+            .external
+            .keys()
+            .map(|key| {
+                self.packages
+                    .iter()
+                    .flat_map(|p| &p.deps)
+                    .find(|d| d.key() == key)
+                    .map_or(key.as_str(), |d| d.name.as_str())
+            })
+            .collect()
+    }
+
+    /// The `Cargo.lock` path from the hub crate `dep` of member `package` to a crate of a mapped crate's git repository
+    /// (`dep` first, the offender last), with that repository and the mapped crate. Every such crate the hub would build
+    /// is an offender, the mapped crate itself included: nothing links a hub crate's dependency to the mapped label, so
+    /// the hub builds its own copy. The walk starts at the lock entries the member's own `dependencies` name (a `[patch]`
+    /// or a version choice is the lock's), and follows the lock's `dependencies`. `None` when `dep` is not a hub crate,
+    /// or nothing of the kind is reachable.
+    pub fn transitive_module_crate(
+        &self,
+        package: &str,
+        dep: &Dep,
+    ) -> Option<(Vec<String>, String, String)> {
+        if dep.member.is_some() || self.config.external_key(dep).is_some() {
+            return None;
+        }
+        let owners: BTreeMap<&String, &str> = self
+            .mapped_crates()
+            .iter()
+            .flat_map(|name| {
+                self.git_repositories
+                    .get(*name)
+                    .into_iter()
+                    .flatten()
+                    .map(move |repository| (repository, *name))
+            })
+            .collect();
+        let named = |index: &usize| self.lock_graph[*index].name == dep.name;
+        let members: Vec<&LockNode> = self
+            .lock_graph
+            .iter()
+            .filter(|n| n.name == package && n.repository.is_none())
+            .collect();
+        // The edges of the member's own entry; a lock that has none for this dependency (behind the manifest) starts from
+        // every crate of the dependency's name, as `dependency_repositories` falls back to the manifest.
+        let edges: BTreeSet<usize> = members
+            .iter()
+            .flat_map(|n| n.deps.iter().copied())
+            .filter(named)
+            .collect();
+        let roots: BTreeSet<usize> = if edges.is_empty() {
+            (0..self.lock_graph.len()).filter(named).collect()
+        } else {
+            edges
+        };
+        // One name resolved to both a registry and a git crate (an ambiguous `dependencies` entry): the manifest's source
+        // kind picks, as in `dependency_repositories`.
+        let any_git = roots
+            .iter()
+            .any(|&i| self.lock_graph[i].repository.is_some());
+        let any_other = roots
+            .iter()
+            .any(|&i| self.lock_graph[i].repository.is_none());
+        let roots: BTreeSet<usize> = match dep.source.as_deref().map(|s| s.starts_with("git+")) {
+            Some(git) if any_git && any_other => roots
+                .into_iter()
+                .filter(|&i| self.lock_graph[i].repository.is_some() == git)
+                .collect(),
+            _ => roots,
+        };
+        let mut parent: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut seen = roots.clone();
+        let mut queue: std::collections::VecDeque<usize> = roots.iter().copied().collect();
+        while let Some(at) = queue.pop_front() {
+            let node = &self.lock_graph[at];
+            if let Some(owner) = node.repository.as_ref().and_then(|r| owners.get(r)) {
+                let mut path = vec![node.name.clone()];
+                let mut up = at;
+                while let Some(&next) = parent.get(&up) {
+                    path.push(self.lock_graph[next].name.clone());
+                    up = next;
+                }
+                path.reverse();
+                let repository = node.repository.clone().unwrap_or_default();
+                return Some((path, repository, (*owner).to_owned()));
+            }
+            for &next in &node.deps {
+                if seen.insert(next) {
+                    parent.insert(next, at);
+                    queue.push_back(next);
+                }
+            }
+        }
+        None
+    }
+
+    /// The git repositories `package`'s dependency `dep` resolves to in `Cargo.lock`. A package whose lock entry does not
+    /// list it (a lock behind the manifest) falls back to the manifest's own source. When the lock resolves one name to
+    /// both a registry and a git crate, the manifest's source kind picks.
+    fn dependency_repositories(&self, package: &str, dep: &Dep) -> Option<BTreeSet<String>> {
+        let manifest_git = dep.source.as_deref().map(|s| s.starts_with("git+"));
+        match self.resolved.get(&(package.to_owned(), dep.name.clone())) {
+            Some(found) => Some(
+                found
+                    .iter()
+                    .filter(|(git, _)| found.len() == 1 || manifest_git.is_none_or(|m| m == *git))
+                    .filter(|(git, _)| *git)
+                    .map(|(_, repository)| repository.clone())
+                    .collect(),
+            ),
+            None => Some(match dep.source.as_deref() {
+                Some(source) => git_repository(source).into_iter().collect(),
+                None => self.git_repositories.get(&dep.name)?.clone(),
+            }),
+        }
+    }
+
     pub fn package(&self, name: &str) -> Option<&Package> {
         self.packages.iter().find(|p| p.name == name)
     }
@@ -265,6 +572,14 @@ fn str_field<'a>(value: &'a Json, key: &str, what: &str) -> Result<&'a str, Stri
         .get(key)
         .and_then(Json::as_str)
         .ok_or_else(|| format!("cargo metadata: {what} has no string `{key}`"))
+}
+
+/// Whether a target's kinds or crate types are a library that is also a cdylib: `cdylib` with `lib` or `rlib`, in
+/// either order (Cargo lists them in the order of `Cargo.toml`).
+fn is_cdylib_library(types: &[&str]) -> bool {
+    let mut sorted = types.to_vec();
+    sorted.sort_unstable();
+    matches!(sorted.as_slice(), ["cdylib", "lib" | "rlib"])
 }
 
 fn str_list(value: Option<&Json>) -> Vec<String> {
@@ -333,11 +648,42 @@ pub fn load(
              the file as the stale test's `lock`"
         ));
     }
-    let locked = match (&config.device, &config.crate_lock) {
-        (Some(_), Some(path)) => Some(Locked::parse(&manifest(path)?).map_err(|e| {
-            format!("{path}: {e} (the device tags read it: give the stale test the file as `lock`)")
-        })?),
-        _ => None,
+    if let Some(path) = &config.crate_lock {
+        let module = manifest("MODULE.bazel").map_err(|e| {
+            format!("{e} (`crate_lock` is checked against the hub's `lockfile` in MODULE.bazel: give the stale test the file as `data`)")
+        })?;
+        hub_lockfile_problem(&module, path)?;
+    }
+    let locked = match &config.crate_lock {
+        Some(path) => {
+            let text = manifest(path).map_err(|e| {
+                format!(
+                    "{e} (the crate lock {path} is read on every run; write it with `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`, and give the stale test the file as `lock`)"
+                )
+            })?;
+            Some(Locked::parse(&text).map_err(|e| {
+                format!(
+                    "{path}: {e} (the device tags and the build scripts' `link_deps` read it: give the stale test the file as `lock`)"
+                )
+            })?)
+        }
+        None => None,
+    };
+    // The git repositories of the crates other modules build: a missing lock would let a second copy of a module through.
+    let tests_with_features = packages
+        .iter()
+        .any(|p| p.extras.values().any(|e| !e.features.is_empty()));
+    let (git_repositories, resolved, lock_graph) = if config.external.is_empty()
+        && !tests_with_features
+    {
+        Default::default()
+    } else {
+        lock_sources(&manifest("Cargo.lock").map_err(|e| {
+            format!(
+                "{e} ([external.crates] or a test's `features` is set, so Cargo.lock is read to see which git repository \
+                 each crate comes from and which third-party crates exist: give the stale test the file as `data`)"
+            )
+        })?)?
     };
     Ok(Workspace {
         packages,
@@ -345,7 +691,170 @@ pub fn load(
         config_file: None,
         exports: BTreeMap::new(),
         locked,
+        git_repositories,
+        resolved,
+        lock_graph,
     })
+}
+
+/// The `supported_platform_triples` of the `crate.from_cargo` call whose `lockfile` is `crate_lock` (root-relative), read
+/// from MODULE.bazel. The list must be a literal list of strings; a missing or computed one is an error naming the hub.
+pub fn hub_platform_triples(module: &str, crate_lock: &str) -> Result<Vec<String>, String> {
+    let label = lockfile_label(crate_lock);
+    let hub = format!("the crate hub with `lockfile = \"{label}\"` in MODULE.bazel");
+    let text: String = module
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let call = hub_call(&text, &label).ok_or_else(|| format!("MODULE.bazel has no {hub}"))?;
+    let key = "supported_platform_triples";
+    let at = word_at(call, key).ok_or_else(|| {
+        format!(
+            "{hub} has no `{key}`, so the platforms its lock is pinned for are unknown: list them in its `crate.from_cargo` call"
+        )
+    })?;
+    let not_literal = || {
+        format!(
+            "{hub} has a `{key}` that is not a literal list of strings, which the generator cannot read: write the triples out in the call"
+        )
+    };
+    let value = call[at + key.len()..]
+        .trim_start()
+        .strip_prefix('=')
+        .ok_or_else(not_literal)?
+        .trim_start()
+        .strip_prefix('[')
+        .ok_or_else(not_literal)?;
+    let (list, after) = value.split_once(']').ok_or_else(not_literal)?;
+    if !after.trim_start().starts_with([',', ')']) {
+        return Err(not_literal());
+    }
+    let mut triples = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let triple = item
+            .strip_prefix('"')
+            .and_then(|i| i.strip_suffix('"'))
+            .filter(|t| !t.contains('"'))
+            .ok_or_else(not_literal)?;
+        triples.push(triple.to_owned());
+    }
+    Ok(triples)
+}
+
+/// The label of the root-relative `crate_lock` as a `lockfile = "..."` names it.
+fn lockfile_label(crate_lock: &str) -> String {
+    match crate_lock.rsplit_once('/') {
+        Some((dir, file)) => format!("//{dir}:{file}"),
+        None => format!("//:{crate_lock}"),
+    }
+}
+
+/// The offset of `word` in `text` as a whole identifier, followed by `=`.
+fn word_at(text: &str, word: &str) -> Option<usize> {
+    text.match_indices(word).map(|(at, _)| at).find(|&at| {
+        let before = text[..at].chars().next_back();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && text[at + word.len()..].trim_start().starts_with('=')
+    })
+}
+
+/// The text of the call (from its `(` to the matching `)`) that has the argument `lockfile = "<label>"`.
+fn hub_call<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(at) = word_at(&text[from..], "lockfile").map(|a| a + from) {
+        from = at + "lockfile".len();
+        let value = text[from..].trim_start().strip_prefix('=')?.trim_start();
+        let named = value
+            .strip_prefix('"')
+            .and_then(|v| v.split_once('"'))
+            .map(|(l, _)| l.trim_start_matches('@'));
+        if named != Some(label) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut start = None;
+        for (i, c) in text[..at].char_indices().rev() {
+            match c {
+                ')' => depth += 1,
+                '(' if depth == 0 => {
+                    start = Some(i);
+                    break;
+                }
+                '(' => depth -= 1,
+                _ => {}
+            }
+        }
+        let start = start?;
+        let mut depth = 0usize;
+        for (i, c) in text[start..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&text[start..start + i + 1]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    None
+}
+
+/// Refuses a `[root] crate_lock` that no `lockfile = "..."` of MODULE.bazel names: the generator would read, and the stale
+/// test would check, a file crate_universe does not use. `crate_lock` is root-relative (`cargo-bazel-lock.json`, or
+/// `locks/hub.json` for the label `//locks:hub.json`).
+pub fn hub_lockfile_problem(module: &str, crate_lock: &str) -> Result<(), String> {
+    let label = lockfile_label(crate_lock);
+    let named = lockfile_labels(module);
+    if named.contains(&label) {
+        return Ok(());
+    }
+    Err(if named.is_empty() {
+        format!(
+            "[root] crate_lock = \"{crate_lock}\" but MODULE.bazel has no `lockfile = \"{label}\"` in `crate.from_cargo`: \
+             crate_universe would not write or check that file"
+        )
+    } else {
+        format!(
+            "[root] crate_lock = \"{crate_lock}\" is not the crate hub's lockfile: MODULE.bazel names {} (expected \
+             `lockfile = \"{label}\"`)",
+            named.join(", ")
+        )
+    })
+}
+
+/// The labels of every `lockfile = "..."` argument of MODULE.bazel (not `cargo_lockfile`, not a comment), `@//` and `@@//`
+/// read as `//`.
+fn lockfile_labels(module: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in module.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut rest = line;
+        while let Some(at) = rest.find("lockfile") {
+            let before = rest[..at].chars().next_back();
+            let after = rest[at + "lockfile".len()..].trim_start();
+            rest = &rest[at + "lockfile".len()..];
+            let is_word = before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let Some(value) = after.strip_prefix('=') else {
+                continue;
+            };
+            let Some(value) = value.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            if is_word {
+                continue;
+            }
+            if let Some((label, _)) = value.split_once('"') {
+                let label = label.trim_start_matches('@');
+                found.push(label.to_owned());
+            }
+        }
+    }
+    found
 }
 
 fn load_package(
@@ -413,6 +922,7 @@ fn load_package(
                 .unwrap_or(true),
             features: str_list(dep.get("features")),
             member,
+            source: dep.get("source").and_then(Json::as_str).map(str::to_owned),
         });
     }
 
@@ -426,7 +936,7 @@ fn load_package(
         let target_name = str_field(target, "name", &name)?.to_owned();
         let kinds = str_list(target.get("kind"));
         let what = format!("{name}'s target {target_name}");
-        let kind = match kinds
+        let (kind, cdylib) = match kinds
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>()
@@ -448,24 +958,30 @@ fn load_package(
                 });
                 continue;
             }
-            ["lib"] => TargetKind::Lib,
-            ["bin"] => TargetKind::Bin,
-            ["test"] => TargetKind::Test,
-            ["example"] => TargetKind::Example,
+            ["lib"] => (TargetKind::Lib, false),
+            ["bin"] => (TargetKind::Bin, false),
+            ["test"] => (TargetKind::Test, false),
+            ["example"] => (TargetKind::Example, false),
+            other if is_cdylib_library(other) => (TargetKind::Lib, true),
             other => {
                 return Err(format!(
-                    "{what} has kind {other:?}: only lib, bin, test and example targets are modelled \
+                    "{what} has kind {other:?}: only lib, bin, test and example targets, and a library that is also a cdylib, are modelled \
                      (a bench, proc-macro or other crate type is a generator change)"
                 ));
             }
         };
         let crate_types = str_list(target.get("crate_types"));
-        let expected = if kind == TargetKind::Lib {
-            "lib"
+        let crate_types_ok = if cdylib {
+            is_cdylib_library(&crate_types.iter().map(String::as_str).collect::<Vec<_>>())
         } else {
-            "bin"
+            let expected = if kind == TargetKind::Lib {
+                "lib"
+            } else {
+                "bin"
+            };
+            crate_types == [expected]
         };
-        if crate_types != [expected] {
+        if !crate_types_ok {
             return Err(format!(
                 "{what} has crate types {crate_types:?}: not modelled"
             ));
@@ -485,6 +1001,7 @@ fn load_package(
                 .get("doctest")
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
+            cdylib,
         });
     }
     targets.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
@@ -531,8 +1048,16 @@ fn load_package(
         local_srcs: BTreeMap::new(),
         local_data: BTreeMap::new(),
         build_data: Vec::new(),
+        test_bins: BTreeMap::new(),
         extras,
     })
+}
+
+/// An environment variable name: letters, digits and `_`, not starting with a digit.
+fn is_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn parse_extras(
@@ -589,6 +1114,29 @@ fn parse_extras(
                     }
                     "root_alias" if kind == TargetKind::Bin => {
                         extras.root_alias = Some(value.as_str().ok_or_else(bad)?.to_owned());
+                    }
+                    "size" => extras.size = Some(choice(value, &here, "size", &SIZES)?),
+                    "timeout" => extras.timeout = Some(choice(value, &here, "timeout", &TIMEOUTS)?),
+                    "features" if kind == TargetKind::Test => {
+                        let items = value.as_array().ok_or_else(bad)?;
+                        let mut features = BTreeSet::new();
+                        for item in items {
+                            features.insert(item.as_str().ok_or_else(bad)?.to_owned());
+                        }
+                        extras.features = features.into_iter().collect();
+                    }
+                    "env" => {
+                        for (name, text) in value.as_object().ok_or_else(bad)? {
+                            if !is_env_name(name) {
+                                return Err(format!(
+                                    "{here}.env: `{name}` is not an environment variable name"
+                                ));
+                            }
+                            let text = text
+                                .as_str()
+                                .ok_or_else(|| format!("{here}.env.{name} is not a string"))?;
+                            extras.env.push((name.clone(), text.to_owned()));
+                        }
                     }
                     other => return Err(format!("{here}: unknown key `{other}`")),
                 }
@@ -1197,5 +1745,45 @@ mod tests {
             Ok("tools/bazel-gen/src/lib.rs".into())
         );
         assert!(relative("/w/r", "/w/rx/src/lib.rs").is_err());
+    }
+}
+
+#[cfg(test)]
+mod hub_lockfile_tests {
+    use super::hub_lockfile_problem;
+
+    const HUB: &str =
+        "crate.from_cargo(\n    name = \"crates\",\n    lockfile = \"//:hub-lock.json\",\n)\n";
+
+    #[test]
+    fn the_crate_lock_must_be_the_hubs_lockfile() {
+        assert_eq!(hub_lockfile_problem(HUB, "hub-lock.json"), Ok(()));
+        let other = hub_lockfile_problem(HUB, "other.json").expect_err("not the hub's file");
+        assert!(
+            other.contains("other.json") && other.contains("//:hub-lock.json"),
+            "{other}"
+        );
+        let none = hub_lockfile_problem("crate.from_cargo(name = \"crates\")\n", "hub-lock.json")
+            .expect_err("a hub with no lockfile");
+        assert!(none.contains("no `lockfile"), "{none}");
+        // A commented-out lockfile is not the hub's.
+        assert!(
+            hub_lockfile_problem("# lockfile = \"//:hub-lock.json\",\n", "hub-lock.json").is_err()
+        );
+        // A subdirectory is a package label.
+        // One-line calls, other arguments before it, and the repository-qualified label forms.
+        let one_line = "crate.from_cargo(name = \"c\", cargo_lockfile = \"//:Cargo.lock\", lockfile = \"//:hub-lock.json\")\n";
+        assert_eq!(hub_lockfile_problem(one_line, "hub-lock.json"), Ok(()));
+        assert!(hub_lockfile_problem(one_line, "Cargo.lock").is_err());
+        assert_eq!(
+            hub_lockfile_problem("lockfile = \"@//:hub-lock.json\",\n", "hub-lock.json"),
+            Ok(())
+        );
+        assert_eq!(
+            hub_lockfile_problem("lockfile = \"@@//:hub-lock.json\",\n", "hub-lock.json"),
+            Ok(())
+        );
+        let nested = "lockfile = \"//locks:hub.json\",\n";
+        assert_eq!(hub_lockfile_problem(nested, "locks/hub.json"), Ok(()));
     }
 }

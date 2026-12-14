@@ -11,3 +11,4 @@ crate_lock = "cargo-bazel-lock.json"
 [device]
 member = "euhedral-memory"
 feature = "cuda"
+production = true

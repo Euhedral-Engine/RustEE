@@ -202,6 +202,59 @@ rust_library(
     visibility = ["//visibility:public"],
 )
 
+# The cuda production world: production plus `cuda`, without tests.
+rust_library(
+    name = "euhedral_io_cuda",
+    compile_data = glob(
+        [
+            "README.md",
+            "src/**",
+            "tests/common/scratch.rs",
+            "tests/unit/ktls.rs",
+            "tests/unit/lib.rs",
+            "tests/unit/linux.rs",
+            "tests/unit/positional.rs",
+            "tests/unit/stages.rs",
+            "tests/unit/udp.rs",
+            "tests/unit/uring.rs",
+            "tests/unit/uring/ops.rs",
+            "tests/unit/vectored.rs",
+            "tests/unit/win/handles.rs",
+            "tests/unit/win/live.rs",
+            "tests/unit/win/sim.rs",
+            "tests/unit/win/slab.rs",
+            "tests/unit/win/tests.rs",
+        ],
+        exclude = ["src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "async-io",
+        "default",
+    ],
+    crate_name = "euhedral_io",
+    crate_root = "src/lib.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph",
+        "//euhedral-memory:euhedral_memory_cuda",
+        "@crates//:bytes",
+    ] + select({
+        "@platforms//os:linux": [
+            "@crates//:io-uring",
+            "@crates//:libc",
+        ],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    srcs = glob(["src/**/*.rs"]),
+    version = "0.1.0",
+    visibility = ["//visibility:public"],
+)
+
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",

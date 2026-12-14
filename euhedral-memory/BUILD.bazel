@@ -161,6 +161,48 @@ rust_library(
     visibility = ["//visibility:public"],
 )
 
+# The cuda production world: production plus `cuda`, without tests.
+rust_library(
+    name = "euhedral_memory_cuda",
+    compile_data = glob(
+        [
+            "README.md",
+            "src/**",
+            "tests/unit/admission.rs",
+            "tests/unit/cuda/backends.rs",
+            "tests/unit/cuda/loader.rs",
+            "tests/unit/deferred.rs",
+            "tests/unit/host.rs",
+            "tests/unit/planner.rs",
+            "tests/unit/tiers.rs",
+        ],
+        exclude = ["src/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "cuda",
+        "default",
+    ],
+    crate_name = "euhedral_memory",
+    crate_root = "src/lib.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    srcs = glob(["src/**/*.rs"]),
+    version = "0.1.0",
+    visibility = ["//visibility:public"],
+)
+
 # The library's unit tests (#[cfg(test)]).
 rust_test(
     name = "unit_test",

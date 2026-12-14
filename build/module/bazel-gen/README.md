@@ -33,11 +33,31 @@ unless `lock_check = false`, in one of two modes:
   `bazel mod deps --lockfile_mode=update`.
 - a hub with `lockfile = "//:cargo-bazel-lock.json"` (needed when another module uses the repo: rules_rust refuses a
   non-root hub without one): `MODULE.bazel.lock` records no manifests, so set `[root] crate_lock` to that file; the test
-  then checks that every package of `Cargo.lock` but the members, from any source, is a crate of the crate lock and the
-  other way round. Repin with `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`.
+  then checks, in this order of what it can see: every crate of the lock is a package of `Cargo.lock` at the same
+  version; the members' `name version` equal the lock's `workspace_members`; and every non-optional dependency a member
+  declares (normal, build or dev) that is active on the target triples the lock records (the values of its
+  `conditions`) is a crate of the lock at the exact version that member's own `dependencies` entry in `Cargo.lock` names,
+  with every feature that member's dependency declaration turns on among the crate's resolved features. A git crate must
+  be built from the revision `Cargo.lock` names (`source = "git+...#<sha>"` against the lock's `repository.Git.commitish.Rev`),
+  and a registry crate must have the `checksum` `Cargo.lock` records (against `repository.Http.sha256`). Only `[[package]]`
+  tables of `Cargo.lock` are read: a `[[patch.unused]]` or `[metadata]` table at its end is not a package.
+  Packages of `Cargo.lock` that crate_universe leaves out (other platforms' crates, crates behind features nothing
+  enables) are not demanded. An optional dependency a member's features turn on is demanded, as the world model resolves them (each member's `default`, plus the features other members' dependency declarations request of it, dev-dependencies included; the device world is not): its features too, unified across every edge that requests them. With a
+  cfg-gated member dependency, the platforms are the hub's `supported_platform_triples` in MODULE.bazel (the `from_cargo`
+  call whose `lockfile` is `crate_lock`; the lock's own `conditions` are not a record of them). It must be a literal list
+  of strings: none, a non-literal one, or a triple the generator cannot evaluate (neither Linux nor Windows; Android is
+  not Linux) is an error. `[root] crate_lock` must be the hub's own `lockfile =` in
+  `MODULE.bazel` (the generator refuses it otherwise, and the stale test carries `MODULE.bazel` in its data). Repin with
+  `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`.
+  Not seen: a transitive crate that appeared without any locked crate changing version, a feature or optional
+  dependency that only the device world turns on. The lock's own `checksum` is crate_universe's digest of its inputs, which the generator cannot
+  recompute; crate_universe itself compares it when it loads a hub with `lockfile =`.
 
-Never edit a generated file by hand, and add no BUILD file of your own inside the workspace: the stale test fails on
-either.
+Never edit a generated file by hand, and add no BUILD file of your own inside the workspace. A stale file fails the stale
+test; a BUILD file the generator did not write is seen only by `bazel run //:gazelle -- -mode=diff`, which walks the real
+tree (the test reads a runfiles copy). check-repo (C6) therefore fails a root that loads this generator unless a workflow
+calls the shared Bazel gate with a literal `stale-build: gazelle` or runs the diff mode in a `run:` line of its own (workflows read at the checkout's top; the diff runs in CI; `--skip-c7` does not skip this),
+and it runs the diff itself when Bazel is there, naming `not generated: <file>` (`--skip-c7` skips only that run, loudly).
 
 Arguments, each also read from the environment: `-mode=fix|diff` (`BAZEL_GEN_MODE`), `-config=PATH`
 (`BAZEL_GEN_CONFIG`, instead of the root's `bazel_gen.toml`), `-lock=PATH` (`BAZEL_GEN_LOCK`, also check that lock).
@@ -46,7 +66,7 @@ Arguments, each also read from the environment: `-mode=fix|diff` (`BAZEL_GEN_MOD
 
 Optional; every key has a default, and an unknown key or a value of the wrong type is refused. The file is not called
 `bazel-gen.toml` because Bazel leaves the root's `bazel-*` entries out of the execroot, so the stale test could not read
-it. The examples are in forge's `build/bazel-gen/examples/`.
+it. The example is forge's `build/bazel-gen/examples/workspace.toml`.
 
 ```toml
 header = "# @generated ..."    # the first line of every file
@@ -58,30 +78,57 @@ gazelle = true                 # emit //:gazelle and //:bazel_gen_stale_test
 lock_check = true              # the stale test also checks the crate hub's lock (see Use)
 crate_lock = "cargo-bazel-lock.json"  # the hub's `lockfile`, if it has one: check it instead of MODULE.bazel.lock
 filegroups = { testdata = ["testdata/**"] }  # root filegroups, for tests that name them
+keep = ["ci/gpu"]              # hand-written packages the generator leaves alone (see below)
 
 [device]                       # the graphics-card feature(s): tags derived from them; a device world only with member or [external.crates]
 member = "example-memory"     # the member whose feature opens the card (the producer); a consumer of it has none
 external = ["example-memory"] # external crates (checked against [external.crates]); kept for existing configurations
 feature = "cuda"
 also = ["vulkan"]              # more device features; a crate resolved with any of them opens the card
+production = true              # also build the device-production world (see "The device-production world"); default false
 
 [external.crates]              # git dependencies built by another Bazel module
 example-core = "@euhedral_example//example-core"   # -> @euhedral_example//example-core:example_core<suffix>
 example-gpu = { package = "@euhedral_example//example-gpu", worlds = { device = "_testing" } }  # per crate
 
+# A crate of `Cargo.lock` from a git repository that a mapped crate also comes from (compared without scheme, `.git`,
+# `?rev=` and `#sha`; the source `Cargo.lock` resolved the member's dependency to, which a `[patch]` may change) must be
+# mapped too: left to the crate hub it would build a second copy of that module, so generation
+# fails naming the crate. The same holds for a crate a hub crate reaches through the lock's `dependencies` (the failure
+# names the path, `hub-crate -> ... -> crate`), the mapped crate itself included: nothing links a hub crate's dependency
+# to the mapped label. The walk starts at the lock entries the member's own `dependencies` name. The generator reads `Cargo.lock` for this whenever `[external.crates]` is set and refuses to
+# load without it, or when a `dependencies` entry of the lock names no package of it (a stale or hand-edited lock:
+# regenerate it); `bazel_gen_stale_test` always has `//:Cargo.lock` in its data (keep it in `[root] exports`).
+
 [external.worlds]              # the label suffix of each world's build of an external crate
 production = ""
 testing = "_testing"
 device = "_cuda_testing"
+device_production = "_cuda"    # only read with `[device] production = true`; default `_<device feature>`
+# a suffix is "", "_testing" or "_<device feature>_testing" (the targets the other module's generator writes), and, for
+# device_production, "_<a feature [device] names>"; any other is refused
 
 [packages.my-crate]
 compile_data = ["kernels/**"]              # globs for every target's compile_data (include_str! and the like)
 test_data = ["//:testdata", "Cargo.toml"]  # labels for the tests' data and compile_data; sets CARGO_MANIFEST_DIR
 build_script_env = { CUDA_HOME = "/opt/cuda" }   # the build script's `build_script_env` (what it reads from the machine)
-build_script_data = ["kernels/**"]         # globs of package files the build script reads: its `data`
-build_script_tags = ["external", "gpu"]    # tags of the build script target only (a package without a build.rs refuses all three)
+build_script_data = ["kernels/**"]         # the build script's `data`: globs of package files, and labels (`//`, `@`, `:`) of files it reads
+build_script_tags = ["external", "gpu"]    # tags of the build script target only (a package without a build.rs refuses all four)
+build_script_uncached = true               # the build script is never cached (it reads what no build_script_env value names)
 card_tests = false                         # true: this package's tests (and its dependents') open the card; false: its own never do
 ```
+
+`[root] keep` names directories whose hand-written `BUILD.bazel` or `BUILD` the generator leaves alone: it neither
+reports the file as `not generated`, nor writes nor deletes it, and every generated test (unit, doc and integration
+tests, and the per-world test copies of a binary) gets `visibility = ["//<dir>:__pkg__", ...]`, one entry per kept
+directory, so the kept package can depend on them without `--nocheck_visibility`. Binaries and libraries are public
+already. With no `keep`, nothing changes in any generated file. Generation fails, naming `keep` and the directory, when an
+entry is listed twice, or when a kept directory is a member directory or inside one (the generator writes that BUILD
+file). When the generator walks the real tree (`bazel run //:gazelle`, with or without `-mode=diff`) it also fails when
+the directory is listed in `.bazelignore` (Bazel does not see it), has no BUILD file, or holds a file one of the
+`[root] filegroups` globs matches: a BUILD file makes its directory a package and cuts the root package's globs, so the
+root filegroup would silently lose that file. The stale test runs on a runfiles copy that holds no kept package, so it
+makes only the member checks.
 
 A renamed git dependency (`k = { workspace = true, features = [...] }` over a workspace `k = { package = "p", git = ... }`)
 picks its world through its own entry: an `[external.crates]` entry named by the key (`k = { package = "@m//p", worlds =
@@ -107,7 +154,7 @@ refuses: Cargo.toml of a member says only what a member asks of a crate, not whi
    `Cargo.lock` edit, as in Use);
 3. `[root] crate_lock = "cargo-bazel-lock.json"` in `bazel_gen.toml`, and `lock = "cargo-bazel-lock.json"` in the root's
    `bazel_gen_stale_test` (the generator writes the call from `bazel_gen.toml`, but name the file in `data`/`lock` of any
-   hand-written one): the stale test reads it, and a missing file is an error naming it.
+   hand-written one, which also needs `MODULE.bazel` in its `data` when `crate_lock` is set (`gazelle = false`); with `lock_check = false` the generated test carries the file in `data`): the stale test reads it, and a missing file is an error naming it.
 
 The generator then reads each crate's resolved features (defaults and enabled features included) and the crates it links, so
 a test that links A is tagged when A links B that has the feature, together with the members' own requests. A workspace with
@@ -131,6 +178,23 @@ by the suffix: the production world links `<label>`, the testing world `<label>_
 `<label>_cuda_testing` (or the crate's own `worlds`). A member's `x/f` on an external crate is recorded; on any other
 third-party crate it is refused.
 
+### The device-production world
+
+`[device] production = true` adds a fourth world: production (no dev-dependencies, no tests) plus the device feature
+(and the `also` features) on every member that declares it. It is for a consumer that links the device build of a
+library (a publisher builds `<crate>_cuda` so that another module's device binary can depend on it) without the testing
+world's dev-dependency features.
+
+- `<crate>_<feature>` (`dev_cuda`): the library in that world; an `alias` of `<crate>` when its features, dependency
+  targets and build script equal the production world's, so every crate has the name. Its external crates link the
+  device_production suffix (`_<feature>` unless `[external.worlds] device_production` or the crate's `worlds` says
+  otherwise).
+- `<bin>_<feature>` (`show_cuda`): a binary, public like the binary, only where its features or dependency targets differ
+  from the one built in the first world with its required features.
+- Nothing in this world gets a `gpu` or `external` tag and it builds no tests (the device testing world still does). A
+  `build_script_tags` of a package stays on every copy of its build script, as the package's own declaration.
+- It needs a device world (`member` or `[external.crates]`); without the key nothing changes.
+
 ## What it writes
 
 It reads `cargo metadata --no-deps` and each member's `[lints]` (or, with `[lints] workspace = true`, the root's
@@ -142,11 +206,16 @@ member's file has:
 - `sources`, the manifest and target files, gathered at the root's `//:workspace_sources`;
 - the library in each feature world: `<crate>` (production: the crate's defaults, as a consumer gets it),
   `<crate>_testing` (`cargo test --workspace`'s features) and, with `[device]`, `<crate>_<feature>_testing` (the
-  testing world plus the device feature on every member that has it). A world whose features and dependency targets
-  equal the previous world's is an `alias` of it;
+  testing world plus the device feature on every member that has it), and with `production = true`, `<crate>_<feature>`
+  (the production world plus the device feature). A world whose features and dependency targets
+  equal the previous world's is an `alias` of it (the testing-world variants below are never aliases: only a copy where
+  features differ);
 - the tests in each test world that needs its own: `unit_test`, `doc_test`, `<test>_test` and `<bin>_bin_test`, with
   `_<feature>` before `_test` in the device world (`unit_cuda_test`);
-- the binaries in the first world with their required features, and the examples in the first test world with theirs.
+- the binaries in the first world with their required features (and `<bin>_<feature>` in the device-production world,
+  where they differ), and the examples in the first test world with theirs.
+  A test, example or binary whose required features no world turns on (the device world's included) is left out, as
+  Cargo skips it, and the package's BUILD file ends with a comment naming its kind, its name and its features.
 
 **Renamed dependencies.** A dependency whose key differs from its package (`package = "..."`, in any of the three
 tables, through `workspace = true` too) gets rules_rust's `aliases`: the label of the real target mapped to the key with
@@ -154,17 +223,51 @@ tables, through `workspace = true` too) gets rules_rust's `aliases`: the label o
 `dep:k` and `k/f` in features refer to the key. A rename is not conditional on the OS (a `[target.*]` rename lists the alias
 on every OS; the label is in `deps` only on its own).
 
+**Shared libraries.** A library whose `crate-type` is `cdylib` with `lib` or `rlib` (in either order) is generated too: its
+`<crate>` library is unchanged, and the production world also gets `<crate>_cdylib`, a `rust_shared_library` that carries
+every attribute of the production library except its name: `crate_name`, `srcs`, `crate_root`, `compile_data`,
+`crate_features`, `deps`, `aliases`, `edition`, `lint_config`, `version` and `visibility`. Bazel never reads a Cargo
+`[profile.*]`, so a profile's settings such as `panic = "abort"` do not reach the shared library; such settings go in
+Bazel flags or the toolchain. Its tests and binaries keep depending on the rlib. Any other crate type (`cdylib` alone,
+`staticlib`, `dylib`, `proc-macro`) is refused.
+
 **Build scripts.** A package with `build.rs` gets a `cargo_build_script` named `build_script` (`build_script_testing`,
-`build_script_<feature>_testing`: an alias of an earlier world's unless features or build-dependencies differ), with
+`build_script_<feature>_testing`, `build_script_<feature>`: an alias of an earlier world's unless features or
+build-dependencies differ), with
 `srcs`, the package's features in that world as `crate_features`, its `[build-dependencies]` as `deps` and `aliases`
 (mapped like normal ones, renames included), `links` from the manifest, and `build_script_env`, `data` and `tags` from
 `bazel_gen.toml`. The package's library, binaries, tests and examples have it in `deps`, so `OUT_DIR` and the script's
 directives reach them as rules_rust gives them. The script's inputs that Cargo cannot say (`kernels/**`, the variables it
-reads) are `build_script_data` and `build_script_env`. Only a script at `build.rs` is modelled. The script's tags are
+reads) are `build_script_data` and `build_script_env`. A label in `build_script_data` (`@module//dir:file`, `//pkg:file`) is a
+file of another package or module, and the script's `data` takes it as a label beside the globs. A consumer's own repository
+rule can bring a file in and watch it, so a change to that file reruns only this script, where an `--action_env` variable
+would rebuild every action. The script reads the path through a make variable:
+
+```toml
+[packages.gpu]
+build_script_env = { LIB_PATH = "$(execpath @tool//:file)" }   # the file's path, read by the script
+build_script_data = ["@tool//:file"]                            # the file is the script's input: its content
+```
+
+Only a script at `build.rs` is modelled. The script's tags are
 its own: the library and tests do not inherit them. Two are derived, not configured: `external` on every target that has
 `gpu`, and `no-cache` with `no-remote-cache` on a script whose `build_script_env` has an absolute path as a value
 (`CUDA_HOME = "/opt/cuda"`: the script reads a tree outside the workspace that the action's inputs do not name, so a cached
-result could outlive a change to it). The script still runs, and still finds the tree.
+result could outlive a change to it). The script still runs, and still finds the tree. A script that finds something
+through a path no value names (a library through the loader's search path, `LD_LIBRARY_PATH` or the system's) is not
+guessed at: set `build_script_uncached = true` on the package (`[packages.probe]`) to give it the same two tags. The key is
+a boolean, and a package without a build script refuses it.
+
+A dependency's `links` reaches the script as `DEP_<links>_*`: the script's `link_deps` lists the libraries of the package's
+normal member dependencies whose own build script has `links`, and the crate hub's (or `[external.crates]`) label of each
+normal third-party dependency whose entry in the crate lock (`[root] crate_lock`) has `links`. Without `crate_lock` a
+third-party crate's `links` is unknown, and a script that reads its `DEP_<links>_*` sees the variable unset. With `crate_lock` set the generator reads the lock on every run, so write it (`CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`) before the first generation.
+
+**Build-dependency features.** Cargo's resolver 2 builds a build-dependency apart from the normal build, so a feature a
+build script asks of a member does not turn it on for the library. The generator links one target of a member per world, so
+a build-dependency edge asks for no feature in the world: when the build script needs a feature of a member (or one a
+member of the build-dependency tree needs of another) that the member's normal build in that world lacks, the generator
+refuses and names the member, the world and the features. Turn them on in the member's `default` when every world may have them; or, for a world only a dev-dependency or a device feature reaches, add a dev-dependency on the member with those features, or put them in the member's own device feature (a device feature never goes in `default`); `member/feature` on the build-dependency edge's own feature does not reach the normal build; or drop the need.
 
 **`#[path]` across packages.** A `#[path = "..."]` in a package's `src/`, `tests/` or `examples/` is resolved as rustc
 does (against the file's directory, plus the module names inside an inline `mod name { }`, and the file's stem first
@@ -174,12 +277,22 @@ the `srcs` of every target of the consuming package, and its owning package's ge
 for exactly it, visible to the consumers and to the root (the stale test reads it). The generator writes no BUILD file in
 a non-member directory. A path that leaves the workspace, a file under a `.bazelignore` entry (narrow `.bazelignore`:
 list the other subdirectories instead of the directory) and a file in a Bazel package the generator does not write are
-refused, naming the file. Every `include_str!`, `include_bytes!` and `include!` of a string literal (or of `concat!(env!("CARGO_MANIFEST_DIR"), "<literal>")`) in a member's `src/`, `tests/`, `examples/`, `benches/` or `build.rs` is resolved the same way, from the including file's directory: a file of the same package outside the includer's directory is a plain `compile_data` entry (`srcs` for `include!` of a source), one of another package or of the root is exported and listed by label, and a missing, ignored or outside file is refused naming the includer. A non-literal argument (`concat!(env!("OUT_DIR"), ...)`, a macro) is not read: name its files with the package's `compile_data` key. A `src/` file that `tests/` or `examples/` name is listed in their `srcs`. Only an attribute that starts a line is read.
+refused, naming the file. Every `include_str!`, `include_bytes!` and `include!` of a string literal (or of `concat!(env!("CARGO_MANIFEST_DIR"), "<literal>")`) in a member's `src/`, `tests/`, `examples/`, `benches/` or `build.rs` is resolved the same way, from the including file's directory: a file of the same package outside the includer's directory is a plain `compile_data` entry (`srcs` for `include!` of a source), one of another package or of the root is exported and listed by label, and a missing, ignored or outside file is refused naming the includer. A non-literal argument (`concat!(env!("OUT_DIR"), ...)`, a macro) is not read: name its files with the package's `compile_data` key. A `src/` file that `tests/` or `examples/` name is listed in their `srcs`. A file that `src/` reaches through `#[path]` or `include!`, directly or through a chain of them and wherever it lives, credits what it names to the `src/` targets too, as its own directory credits it. Only an attribute that starts a line is read.
 
 **Binaries in integration tests.** A package with `[[bin]]` targets gives each integration test (`tests/*`) `data = [":<bin>"]`
 and `rustc_env` `CARGO_BIN_EXE_<bin>` = `$(rootpath :<bin>)`, so `env!("CARGO_BIN_EXE_<bin>")` is the binary's path
 relative to the runfiles root, where a test starts. It is relative, not absolute as under Cargo: a test that changes
 directory or symlinks to it must make the path absolute first.
+
+**Which binaries a test gets.** An integration test gets `data` and `CARGO_BIN_EXE_<bin>` only for the binaries whose
+`CARGO_BIN_EXE_<bin>` it names (as a whole name, or through `cargo_bin!("<bin>")`, `cargo_bin_cmd!("<bin>")` or
+`cargo_bin("<bin>")` of assert_cmd and snapbox: the macros build that name inside `env!`, the function reads it at run
+time, so a test also gets it in `env`; `cargo_bin!()` with no name, or with `env!("CARGO_PKG_NAME")`, names the binary
+called after the package) in its `srcs`: its root file, `tests/*/**/*.rs` (the shared modules and
+other tests' directories, which every test's `srcs` list), the files of the package that `tests/` names by `#[path]` from
+elsewhere (shared by every test, as in `srcs`) and the foreign files its `#[path]` and `include!` reach. A test that names none gets none, so running it builds no binary. No
+`bazel_gen.toml` key overrides this: the name is a literal in the source (or in one of those calls), and one built another
+way (`concat!`) fails to compile with `env!`, so it is never silently dropped.
 
 **Tests and the stale test.** Under Bazel a test runs with `CARGO_TARGET_TMPDIR=unused-under-bazel`: it must read
 `TEST_TMPDIR` at run time, not `env!("CARGO_TARGET_TMPDIR")`. `bazel_gen_stale_test` always carries the tag `stale-build`
@@ -202,7 +315,8 @@ and `--config=gpu` runs it.
   unmapped third-party (`crate/f`) feature entries, first-party dependencies under `[target.*]`, target triples or
   unknown cfg names (`loom` is known, and false: Bazel never sets it), a `harness` key, a `[lib] name` other than the
   package's, a dotted key in a `[lints.<tool>]` table, `[lints] workspace = true` beside lint tables, target layouts
-  other than Cargo's defaults, required features no world has, or two targets with one Bazel name.
+  other than Cargo's defaults, or two targets with one Bazel name. (A target whose required features no world has is not
+  refused: it is skipped, with a comment in the BUILD file.)
 
 Paths in the metadata may use either separator; nothing written contains an absolute path.
 
@@ -211,15 +325,61 @@ Paths in the metadata may use either separator; nothing written contains an abso
 Bazel-only settings of one test or binary, which Cargo ignores:
 
 ```toml
-[package.metadata.bazel.test.<name>]   # or .bin.<name>
+[package.metadata.bazel.test.<name>]   # or .bin.<name> (a bin's test takes the bin table)
 workspace_sources = true   # data: //:workspace_sources; CARGO_MANIFEST_DIR relative to the runfiles root
 data = ["//:Cargo.lock"]   # more data labels (a root file is exported); also sets the relative CARGO_MANIFEST_DIR
 cpus = 4                   # tags: cpu:4 (the test pins that many workers)
 cargo = true               # the toolchain's cargo as data, its path in CARGO
+size = "large"             # the test's size: small, medium, large or enormous
+timeout = "long"           # the test's timeout: short, moderate, long or eternal
+env = { HOST = "$(rootpath //:host)" }   # more environment (a bin's test takes only size, timeout and env)
+features = ["fast"]        # (test) the package's features the test is built with, on the testing base (see below)
 root_alias = "gazelle"     # (bin) an alias of this binary in the root package
 ```
 
-An unknown key, or a name that is not a target of the package, is refused.
+An unknown key, or a name that is not a target of the package, is refused, and so is a size or timeout Bazel does not take
+(the error names the key and the value). `env` may not set a variable the generator sets (`CARGO`, `CARGO_BIN_EXE_<bin>`).
+
+### A test's own features
+
+`features = ["a", "b"]` in a test's table builds that test with those features of its package on, in addition to the
+testing world's, and resolves them as Cargo does for the package (a feature that forwards `dep/f`, turns on `dep:x`, or
+reaches a member's feature does the same here). The result is a variant of the testing world:
+
+- the test is built there only, as `<test>_test` (the testing world and the device world do not build it);
+- a library gets a copy `<crate>_testing_<features>` only where its features, dependency targets or build script differ
+  from the testing world's; every other crate keeps the testing world's target. The variant builds no unit tests, doc tests
+  or examples;
+- the test's `CARGO_BIN_EXE_<bin>` is a copy `<bin>_testing_<features>` of the binary built with the same features (the
+  production binary is not reused unless its features and dependencies are equal), not public;
+- the name is the sorted features joined with `_` (a `-` as `_`), after the package's name when another package asks for
+  the same set. Two names that come out alike (`a_b` and `a`, `b`, or a package's prefix and another's set) and a name that meets an
+  existing target are refused;
+- it links the testing world's label of a crate of another module (`[external.worlds] testing`).
+
+Refused, naming the package, the test, the key and the feature: a device feature (`[device] feature` or `also`) in the list,
+or one that a listed feature reaches in the device member or in a crate of another module (the card would open in a
+testing-world target); a feature the package does not declare; a test that is no integration test of the package; `features`
+in a bin's table; a variant that asks a crate of another module for a feature the testing world does not ask (its
+`_testing` label has the features the testing world's requests chose); and a third-party crate the variant turns on that
+`Cargo.lock` or the hub's lock (`[root] crate_lock`) lacks. A workspace with a test that has `features` also reads `Cargo.lock`
+(to see which crates exist), so keep it in the stale test's data as with `[external.crates]`.
+
+**Optional third-party crates.** crate_universe resolves the hub with `cargo tree` under each member's default features, so a
+crate that only an optional feature turns on (`dep:x` in a feature a test asks for) is not in the hub: `@crates//:x` does
+not exist, and the variant's targets fail at analysis. With `[root] crate_lock` the generator refuses it first, naming the
+crate; in `MODULE.bazel.lock` mode it cannot tell.
+
+The consumer's step (C11 in `build/CONTRACTS.md` has the same recipe for other modules' crates): add an unpublished
+workspace member (`publish = false`) whose `[dependencies]` repeat each such crate's edge as the optional dependency
+declares it (its own `default-features` and `features`), and list the member in the hub's `manifests`. Cargo then
+resolves the crate with those features, so the lock holds it and the hub exposes it built as the variant needs it. It
+works under `--locked` (the lock is an ordinary workspace lock, with one more package entry for the member) and needs no
+change to the spec. The member is an ordinary workspace member: the generator gives it an ordinary `rust_library` BUILD
+file, which nothing links. With `[root] crate_lock` the generator also refuses a variant whose edge asks the hub's crate
+for a feature the hub lacks (a hub member written with `default-features = false` and no `features` produces that); it
+checks the named features, not `default`, because the lock cannot tell a crate with no `default` feature from one built
+without it.
 
 ## Dependencies
 
@@ -229,11 +389,13 @@ carries a small JSON reader, the subset of TOML that `[lints]` and `bazel_gen.to
 ## Tests (forge's `//build/bazel-gen`)
 
 - `unit_test` (renames, build scripts and cross-package `#[path]` files: `src/rename_build_tests.rs`): the JSON and TOML readers, the configuration, the cfg evaluator, the `[lints]` reader, SHA-256, the rule
-  writer, the stale comparison and the lock check, and, on small workspaces (`src/fixture_tests.rs`), the feature worlds,
+  writer, the stale comparison and the lock check, and, on small workspaces (`src/fixture_tests.rs`,
+  `src/feature_world_tests.rs` for the device-production world and the per-test features), the feature worlds,
   the tags, the refusals, Windows paths, git dependency labels, package data, each `[package.metadata.bazel]` key and
   inherited lints.
 - `build/tests/test-bazel-gen-bazel.sh` (in `forge-bazel`): a scratch workspace takes the module, writes its BUILD files
   with `bazel run //:gazelle`, and `bazel test //:bazel_gen_stale_test` passes, fails naming the file after a
   `Cargo.toml` edit, and passes after regenerating; with a crate hub, it passes on a repinned lock and fails naming the
   lock in each mode (a manifest edit against `MODULE.bazel.lock`; a crate the `cargo-bazel-lock.json` has and
-  `Cargo.lock` lacks).
+  `Cargo.lock` lacks); and a device-production binary builds with the device feature, and a test with `features` runs
+  against a binary built with them.
