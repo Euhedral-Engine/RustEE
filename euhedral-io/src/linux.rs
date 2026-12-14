@@ -6,8 +6,6 @@ use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStringExt;
 
-#[cfg(test)]
-use super::IoBackend;
 use super::positional::EpollTransport;
 use super::transport::StepOutcome;
 use super::uring::UringTransport;
@@ -191,14 +189,6 @@ impl Platform {
             Ok(uring) => Ok(Self::Uring(uring)),
             Err(error) if refused(&error) => Ok(Self::Positional(EpollTransport::new(options)?)),
             Err(error) => Err(error),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn backend(&self) -> IoBackend {
-        match self {
-            Self::Uring(_) => IoBackend::IoUring,
-            Self::Positional(_) => IoBackend::Positional,
         }
     }
 }

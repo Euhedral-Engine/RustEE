@@ -37,20 +37,10 @@ use super::transport::{
     PrimitiveOp, StepCompletion, StepOutcome, StepResultCell, SubmitPrimitiveError, Transport,
 };
 use super::udp::{self, UDP_CMSG_BYTES, UDP_CMSG_WORDS, UdpSendMeta};
-#[cfg(test)]
-use super::{
-    AsyncIo, DEFAULT_CANCEL_RESERVE_DIVISOR, DEFAULT_MAX_RINGS, DEFAULT_RING_ENTRIES,
-    DEFAULT_SLAB_MAX_CHUNK, DEFAULT_SLAB_MIN_CHUNK,
-};
 use super::{
     AsyncIoOptions, Buf, Cancelled, Create, DEFAULT_CQ_MULTIPLIER, INLINE_IO_SLICES, IoBackend,
     LimitPassed, MAX_PIECE, OpId, OpenSpec, VectoredBuf, VectoredCursor, note_stray,
 };
-
-#[cfg(test)]
-const RING_ENTRIES: u32 = DEFAULT_RING_ENTRIES;
-#[cfg(test)]
-const MAX_RINGS: usize = DEFAULT_MAX_RINGS;
 
 /// Replaces `io_uring_enter`: the native call, or a test stand-in.
 type Enter = dyn Fn(&Submitter<'_>) -> io::Result<usize> + Send + Sync;
@@ -749,20 +739,6 @@ fn build_uring(ring_entries: u32, cq_multiplier: u32) -> io::Result<IoUring> {
 }
 
 impl Ring {
-    #[cfg(test)]
-    fn new(index: u32, entries: u32) -> io::Result<Self> {
-        let uring = IoUring::builder().setup_clamp().build(entries)?;
-        Ok(Self::from_uring(
-            uring,
-            index,
-            Arc::new(IoTimeline::new(format!("io-uring-test-{index}"))),
-            DEFAULT_CANCEL_RESERVE_DIVISOR,
-            ops::MAX_OPS,
-            DEFAULT_SLAB_MIN_CHUNK,
-            DEFAULT_SLAB_MAX_CHUNK,
-        ))
-    }
-
     fn from_uring(
         uring: IoUring,
         index: u32,
@@ -891,22 +867,6 @@ impl Ring {
             }
         }
     }
-
-    #[cfg(test)]
-    fn push_raw_entry_for_test(&self, entry: squeue::Entry, enter: &Enter) {
-        let guard = self.sq.try_claim().expect("test ring sq is free");
-        {
-            // SAFETY: `guard` holds exclusive access to `self.sq`; test passes a `Nop` entry.
-            let mut sq = unsafe { self.uring.submission_shared() };
-            // SAFETY: test passes a `Nop` entry referencing no user-space memory.
-            let ok = unsafe { sq.push(&entry) }.is_ok();
-            assert!(ok, "test SQ had no room for raw entry");
-            sq.sync();
-            self.in_kernel.fetch_add(1, Ordering::AcqRel);
-        }
-        self.submit_sq(enter);
-        guard.release_seq_cst();
-    }
 }
 
 pub(super) fn c_path(path: &Path) -> io::Result<CString> {
@@ -1012,13 +972,6 @@ impl UringTransport {
         )
     }
 
-    /// As [`with_options`](Self::with_options), after probing that the kernel accepts an
-    /// `io_uring_enter` submission.
-    #[cfg(test)]
-    pub(crate) fn probed(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
-        Self::probed_with_options(enter, max_piece, &AsyncIoOptions::default(), 1)
-    }
-
     fn probed_with_options(
         enter: Box<Enter>,
         max_piece: usize,
@@ -1039,24 +992,6 @@ impl UringTransport {
         enter(&probe.submitter())?;
         drop(probe);
         Self::with_options(enter, max_piece, options, partitions)
-    }
-
-    #[cfg(test)]
-    fn with(enter: Box<Enter>, max_piece: usize) -> io::Result<Self> {
-        Self::with_options(enter, max_piece, &AsyncIoOptions::default(), 1)
-    }
-
-    #[cfg(test)]
-    fn sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Self> {
-        Self::with_options(
-            enter,
-            max_piece,
-            &AsyncIoOptions {
-                ring_entries,
-                ..AsyncIoOptions::default()
-            },
-            1,
-        )
     }
 
     /// Builds a transport with `enter`, `max_piece`, and the validated settings of `options`.
@@ -1094,11 +1029,6 @@ impl UringTransport {
     /// Whether the kernel advertises `IORING_OP_FTRUNCATE`.
     pub(crate) fn supports_ftruncate(&self) -> bool {
         self.supports_ftruncate
-    }
-
-    #[cfg(test)]
-    pub(crate) fn disable_ftruncate(&mut self) {
-        self.supports_ftruncate = false;
     }
 
     /// Calling thread's ring, created lazily on first use without locking.
@@ -1663,51 +1593,6 @@ impl Transport for UringTransport {
                 "operation is not a blocking step on io_uring",
             )),
         }
-    }
-}
-
-#[cfg(test)]
-use super::Platform;
-
-#[cfg(test)]
-impl AsyncIo {
-    /// An `AsyncIo` on `io_uring` with `enter` in place of `io_uring_enter` and pieces of at most
-    /// `max_piece` bytes (tests).
-    #[cfg(test)]
-    fn open_with(enter: Box<Enter>, max_piece: usize) -> io::Result<Arc<Self>> {
-        Ok(Self::from_engine(Platform::Uring(UringTransport::with(
-            enter, max_piece,
-        )?)))
-    }
-
-    /// As [`open_with`](Self::open_with), with `options` (tests).
-    #[cfg(test)]
-    fn open_with_pieces(
-        enter: Box<Enter>,
-        options: crate::AsyncIoOptions,
-    ) -> io::Result<Arc<Self>> {
-        Ok(Self::from_engine_with(
-            Platform::Uring(UringTransport::with_options(enter, MAX_PIECE, &options, 1)?),
-            options,
-        ))
-    }
-
-    /// As [`open_with`](Self::open_with), with rings of `ring_entries` SQ entries (tests).
-    #[cfg(test)]
-    fn open_sized(enter: Box<Enter>, max_piece: usize, ring_entries: u32) -> io::Result<Arc<Self>> {
-        Ok(Self::from_engine(Platform::Uring(UringTransport::sized(
-            enter,
-            max_piece,
-            ring_entries,
-        )?)))
-    }
-
-    /// Native `io_uring` engine with `supports_ftruncate` forced off (tests).
-    #[cfg(test)]
-    fn open_uring_without_ftruncate() -> io::Result<Arc<Self>> {
-        let mut transport = UringTransport::native(&AsyncIoOptions::default(), 1)?;
-        transport.disable_ftruncate();
-        Ok(Self::from_engine(Platform::Uring(transport)))
     }
 }
 

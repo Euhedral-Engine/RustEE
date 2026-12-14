@@ -414,15 +414,6 @@ impl LatticeVertex {
         self.with_routing_state(|state| state.downstream(downstream_id).cloned())
     }
 
-    /// The current generation, held by the caller: it keeps the generation's downstreams open until it drops.
-    #[cfg(test)]
-    pub(crate) fn hold_routing(&self) -> Arc<RoutingState> {
-        self.edge
-            .registry()
-            .cell_value(&self.routing)
-            .expect("a vertex has a routing generation")
-    }
-
     /// Runs `f` on the published generation, unless the vertex is closed. Java's `acquireRoutingState`, with the
     /// worker's view in the place of the count: one acquire load of the closed flag and a read of the view.
     #[inline]

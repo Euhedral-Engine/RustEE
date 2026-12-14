@@ -744,11 +744,6 @@ impl PinnedThreadExecutor {
                 .0;
         }
     }
-
-    #[cfg(test)]
-    fn active_tasks(&self) -> usize {
-        self.inner.control.lock().tasks.len()
-    }
 }
 
 /// Removes a task from its executor when the task thread ends, panicking or not.

@@ -8,8 +8,6 @@
 
 use euhedral_data_structures::sync::Callback;
 use std::fmt;
-#[cfg(test)]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -344,6 +342,7 @@ impl ChildGraph {
         // Walk backwards so prepending onto `first_child[p]` leaves each parent's children in
         // strictly ascending slot-index order.
         for i in (0..n).rev() {
+            #[cfg(test)]
             planner.record_tree_visit();
             let s = &planner.slots[i];
             let generation = s.generation.load(Ordering::Acquire);
@@ -351,9 +350,7 @@ impl ChildGraph {
                 continue;
             }
             #[cfg(test)]
-            if let Some(hook) = planner.on_graph_slot_live.get() {
-                hook(i);
-            }
+            planner.hooks.on_graph_slot_live(i);
             let parent = s.parent.load(Ordering::Acquire);
             let matches_scope = scope_filter.is_some_and(|target| s.scope() == target);
             // Discard the snapshot if the slot was recycled between the two generation loads so a
@@ -500,13 +497,7 @@ pub struct Planner {
     calls: crate::arena::BackendCalls,
     source: Arc<GiveBacks>,
     #[cfg(test)]
-    after_order_offer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(test)]
-    on_graph_slot_live: OnceLock<Arc<dyn Fn(usize) + Send + Sync>>,
-    #[cfg(test)]
-    tree_visits: AtomicU64,
-    #[cfg(test)]
-    admit_item_visits: AtomicU64,
+    hooks: tests::Hooks,
 }
 
 impl fmt::Debug for Planner {
@@ -563,13 +554,7 @@ impl Planner {
             calls: crate::arena::BackendCalls::default(),
             source: Arc::new(GiveBacks::new(weak.clone(), orders_consumer)),
             #[cfg(test)]
-            after_order_offer: OnceLock::new(),
-            #[cfg(test)]
-            on_graph_slot_live: OnceLock::new(),
-            #[cfg(test)]
-            tree_visits: AtomicU64::new(0),
-            #[cfg(test)]
-            admit_item_visits: AtomicU64::new(0),
+            hooks: tests::Hooks::default(),
         })
     }
 
@@ -823,9 +808,7 @@ impl Planner {
                 self.orders_pending.fetch_add(1, Ordering::AcqRel);
                 let offered = self.orders.offer((handler, order.clone())).is_ok();
                 #[cfg(test)]
-                if let Some(hook) = self.after_order_offer.get() {
-                    hook();
-                }
+                self.hooks.on_after_order_offer();
                 if !offered {
                     // An unbounded queue never refuses; roll back accounting rather than stranding ordered bytes.
                     self.orders_pending.fetch_sub(1, Ordering::AcqRel);
@@ -904,36 +887,6 @@ impl Planner {
         self.orders_pending.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn record_tree_visit(&self) {
-        self.tree_visits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(not(test))]
-    #[inline]
-    pub(crate) fn record_tree_visit(&self) {}
-
-    #[cfg(test)]
-    pub(crate) fn take_tree_visits(&self) -> u64 {
-        self.tree_visits.swap(0, Ordering::Relaxed)
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn record_admit_item_visit(&self) {
-        self.admit_item_visits.fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[cfg(not(test))]
-    #[inline]
-    pub(crate) fn record_admit_item_visit(&self) {}
-
-    #[cfg(test)]
-    pub(crate) fn take_admit_item_visits(&self) -> u64 {
-        self.admit_item_visits.swap(0, Ordering::Relaxed)
-    }
-
     /// Ends `owner` and every live descendant. Whatever they still hold is a leak: it is reported (and stays
     /// accounted until its claims drop, since the memory is still allocated); the slot is recycled after that.
     pub fn end_owner(&self, owner: OwnerId) -> LeakReport {
@@ -946,6 +899,7 @@ impl Planner {
         let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
         // Leaf owners are common; avoid allocating the adjacency list when no child exists.
         let has_child = (0..n).any(|i| {
+            #[cfg(test)]
             self.record_tree_visit();
             let c = &self.slots[i];
             c.live() && c.parent.load(Ordering::Acquire) == packed
@@ -1012,6 +966,7 @@ impl Planner {
             while *next_child != NO_SLOT {
                 let child_slot = *next_child as usize;
                 *next_child = graph.next_sibling[child_slot];
+                #[cfg(test)]
                 self.record_tree_visit();
                 if visited[child_slot] || graph.slot_parent[child_slot] != packed {
                     continue;
@@ -1041,6 +996,7 @@ impl Planner {
         let mut report = LeakReport::default();
         let n = (self.fresh.load(Ordering::Acquire) as usize).min(self.slots.len());
         let has_match = (0..n).any(|i| {
+            #[cfg(test)]
             self.record_tree_visit();
             let s = &self.slots[i];
             s.live() && s.scope() == scope

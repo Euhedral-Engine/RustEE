@@ -1,4 +1,46 @@
+use std::sync::OnceLock;
+
 use super::*;
+
+#[derive(Default)]
+pub(super) struct Hooks {
+    pub(super) after_order_offer: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    pub(super) on_graph_slot_live: OnceLock<Arc<dyn Fn(usize) + Send + Sync>>,
+    tree_visits: AtomicU64,
+    admit_item_visits: AtomicU64,
+}
+
+impl Hooks {
+    pub(super) fn on_after_order_offer(&self) {
+        if let Some(hook) = self.after_order_offer.get() {
+            hook();
+        }
+    }
+
+    pub(super) fn on_graph_slot_live(&self, slot_idx: usize) {
+        if let Some(hook) = self.on_graph_slot_live.get() {
+            hook(slot_idx);
+        }
+    }
+}
+
+impl Planner {
+    pub(super) fn record_tree_visit(&self) {
+        self.hooks.tree_visits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_tree_visits(&self) -> u64 {
+        self.hooks.tree_visits.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_admit_item_visit(&self) {
+        self.hooks.admit_item_visits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take_admit_item_visits(&self) -> u64 {
+        self.hooks.admit_item_visits.swap(0, Ordering::Relaxed)
+    }
+}
 
 const GIB: u64 = 1 << 30;
 
@@ -22,7 +64,7 @@ fn orders_pending_never_underflows_when_drained_immediately_after_offer() {
         let p_hook = Arc::downgrade(&p);
         let observed = observed.clone();
         let drained = drained.clone();
-        let _ = p.after_order_offer.set(Arc::new(move || {
+        let _ = p.hooks.after_order_offer.set(Arc::new(move || {
             let p_hook = p_hook.upgrade().expect("planner alive during test hook");
             let source = p_hook.give_backs();
             let n = source.pull(&mut |_| {}, &mut |_| false, 1);
@@ -262,7 +304,7 @@ fn child_graph_discards_slot_recycled_mid_snapshot_without_ending_new_owner() {
     {
         let p_hook = p.clone();
         let reopened = reopened.clone();
-        let _ = p.on_graph_slot_live.set(Arc::new(move |slot_idx| {
+        let _ = p.hooks.on_graph_slot_live.set(Arc::new(move |slot_idx| {
             // `ChildGraph::build` walks slots in reverse (`1`, then `0`).
             if slot_idx == child.slot as usize {
                 // Recycle `child`'s slot: increments generation while stale `parent`/`scope` remain.
@@ -304,7 +346,7 @@ fn child_graph_discards_slot_recycled_mid_snapshot_without_ending_new_owner() {
     {
         let p_hook = p2.clone();
         let reopened_scope = reopened_scope.clone();
-        let _ = p2.on_graph_slot_live.set(Arc::new(move |slot_idx| {
+        let _ = p2.hooks.on_graph_slot_live.set(Arc::new(move |slot_idx| {
             if slot_idx == second.slot as usize {
                 let _ = p_hook.end_owner(second);
             } else if slot_idx == first.slot as usize {

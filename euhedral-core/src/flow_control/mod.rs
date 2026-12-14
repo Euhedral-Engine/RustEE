@@ -19,8 +19,6 @@ pub mod registry;
 #[path = "../../tests/unit/flow_control/testing.rs"]
 pub(crate) mod testing;
 pub mod upstream_queue;
-#[cfg(test)]
-pub(crate) use upstream_queue::note_routed_push;
 pub mod vertex;
 pub mod views;
 

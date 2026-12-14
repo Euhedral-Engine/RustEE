@@ -3,7 +3,7 @@ use crate::flow_control::RoutingPolicy;
 use crate::frames::PlacementMark;
 use crate::frames::testing::{outcome_of, run};
 use crate::frames::{Frame, FrameBox};
-use crate::ingest::reusable_slot;
+use crate::ingest::pipeline_runner::reusable_slot;
 use euhedral_data_structures::pool::SinglePool;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::collections::{HashSet, VecDeque};

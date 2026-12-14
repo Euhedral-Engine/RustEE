@@ -12,6 +12,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 
+impl UpdateGate {
+    fn is_resetting(&self) -> bool {
+        self.state.load(Ordering::Acquire) & GATE_RESETTING_BIT != 0
+    }
+}
+
 /// Two sockets of two cores each; core `c` has CPUs `2c` and `2c + 1` and sits on socket `c / 2`.
 fn two_sockets() -> euhedral_hardware_utils::topology::Topology {
     let cpus = (0..8)

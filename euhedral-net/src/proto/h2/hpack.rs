@@ -25,8 +25,6 @@ use crate::message::{
 };
 use crate::piece::{BufferPool, Piece};
 use crate::proto::h1::is_forbidden_trailer_header;
-#[cfg(test)]
-use crate::proto::huffman::HUFFMAN_TABLE;
 use crate::proto::huffman::{
     HuffmanError, PrefixIntError, decode_prefix_int, encode_prefix_int,
     huffman_decode as shared_huffman_decode, huffman_encode as shared_huffman_encode,

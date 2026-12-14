@@ -85,12 +85,6 @@ pub(super) fn unpack_user_data(user_data: u64) -> (u32, u32) {
     (user_data as u32, (user_data >> 32) as u32)
 }
 
-/// Slot index component of a `user_data` token.
-#[cfg(test)]
-pub(super) fn slot_of(user_data: u64) -> u32 {
-    user_data as u32
-}
-
 /// Atomic state word of an [`OpCell`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Word(u64);
@@ -146,17 +140,6 @@ impl Word {
 
     fn with_aborted_cancel(self) -> Self {
         Self(self.0 | CANCEL_ABORTED)
-    }
-
-    #[cfg(test)]
-    fn with_piece(self, piece: u32) -> Self {
-        let masked = u64::from(piece & PIECE_VALUE_MASK) << PIECE_SHIFT;
-        Self((self.0 & !PIECE_MASK) | masked)
-    }
-
-    #[cfg(test)]
-    fn next_piece(self) -> Self {
-        self.with_piece(self.piece().wrapping_add(1))
     }
 }
 
@@ -224,25 +207,6 @@ impl<T> OpCell<T> {
         f(op)
     }
 
-    /// Transitions `Busy -> Issuing` for the next piece, incrementing the piece counter.
-    ///
-    /// Returns `Ok(next_piece)` when the slot is now `Issuing`, or `Err(())` if cancelled.
-    #[cfg(test)]
-    pub(super) fn begin_resubmit(&self, expected_gen: u32) -> Result<u32, ()> {
-        loop {
-            let seen = self.load();
-            debug_assert_eq!(seen.state(), State::Busy);
-            debug_assert_eq!(seen.generation(), expected_gen);
-            if seen.cancelled() {
-                return Err(());
-            }
-            let next = seen.next_piece().with_state(State::Issuing);
-            if self.swap(seen, next) {
-                return Ok(next.piece());
-            }
-        }
-    }
-
     /// Transitions `(Issuing, expected_piece, expected_gen) -> InFlight`.
     ///
     /// Returns `true` if cancellation was requested while `Issuing`, setting `CANCEL_NEEDED` in
@@ -293,12 +257,6 @@ impl<T> OpCell<T> {
             .store(Word::idle(seen.generation()).0, Ordering::Release);
     }
 }
-
-/// Default slots in the first chunk (chunks double up to [`LARGEST_CHUNK`]).
-#[cfg(test)]
-const FIRST_CHUNK: u32 = 64;
-#[cfg(test)]
-const LARGEST_CHUNK: u32 = 4096;
 
 /// Immutable chunk doubling geometry derived once at slab construction.
 #[derive(Clone, Copy, Debug)]
@@ -377,13 +335,6 @@ unsafe impl<T: Send> Sync for OpSlab<T> {}
 unsafe impl<T: Send> Send for OpSlab<T> {}
 
 impl<T> OpSlab<T> {
-    /// Creates an empty slab holding up to `max` concurrent operations (`1 <= max <= MAX_OPS`)
-    /// with default chunk bounds.
-    #[cfg(test)]
-    pub(super) fn new(max: u32) -> Self {
-        Self::with_chunks(max, FIRST_CHUNK, LARGEST_CHUNK)
-    }
-
     /// Creates an empty slab holding up to `max` concurrent operations (`1 <= max <= MAX_OPS`)
     /// whose chunks double from `min_chunk` up to `max_chunk`.
     pub(super) fn with_chunks(max: u32, min_chunk: u32, max_chunk: u32) -> Self {
@@ -527,30 +478,6 @@ impl<T> OpSlab<T> {
         cell.release();
         self.free(slot);
         op
-    }
-
-    /// Visits every active (non-idle) operation mutably during exclusive teardown, passing its
-    /// packed `(slot, generation)` `user_data` token and payload.
-    #[cfg(test)]
-    pub(super) fn for_each_active_mut(&mut self, mut f: impl FnMut(u64, &mut T)) {
-        for (chunk, entry) in self.chunks.iter().enumerate() {
-            let base = entry.load(Ordering::Acquire);
-            if base.is_null() {
-                continue;
-            }
-            let (start, len) = self.geometry.span(chunk);
-            // SAFETY: `&mut self` grants exclusive access to all `len` cells in this chunk.
-            let cells = unsafe { from_raw_parts_mut(base, len as usize) };
-            for (offset, cell) in cells.iter_mut().enumerate() {
-                let word = cell.load();
-                if word.state() != State::Idle
-                    && let Some(op) = cell.op.get_mut().as_mut()
-                {
-                    let slot = start + offset as u32;
-                    f(pack_user_data(slot, word.generation()), op);
-                }
-            }
-        }
     }
 
     /// Records a cancellation request for `user_data` from any thread without blocking.

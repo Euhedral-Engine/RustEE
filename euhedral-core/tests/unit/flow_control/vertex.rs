@@ -11,6 +11,16 @@ use std::sync::{Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
+impl LatticeVertex {
+    /// The current generation, held by the caller: it keeps the generation's downstreams open until it drops.
+    pub(crate) fn hold_routing(&self) -> Arc<RoutingState> {
+        self.edge
+            .registry()
+            .cell_value(&self.routing)
+            .expect("a vertex has a routing generation")
+    }
+}
+
 fn registry() -> Arc<UpstreamRegistry> {
     UpstreamRegistry::with_topology(4, CpuSet::new())
 }

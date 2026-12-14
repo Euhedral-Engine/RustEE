@@ -21,6 +21,19 @@ use crate::{
     IoDoneOwned, OpenSpec, Region, Then,
 };
 
+impl Restore {
+    pub(crate) fn new(fd: RawFd, flags: Option<i32>) -> Self {
+        Self { fd, flags }
+    }
+}
+
+impl EpollTransport {
+    pub(crate) fn with_piece(max_piece: usize) -> Self {
+        Self::with_piece_and_options(max_piece, &AsyncIoOptions::default())
+            .expect("epoll_create1 succeeded in test")
+    }
+}
+
 struct DoneFrame<T: Send + 'static>(T);
 impl<T: Send + 'static> Frame for DoneFrame<T> {}
 

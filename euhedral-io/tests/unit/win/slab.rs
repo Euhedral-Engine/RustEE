@@ -1,6 +1,56 @@
 use super::*;
 use std::collections::HashSet;
 
+impl<T> SlotCell<T> {
+    /// The holder of a `Busy` slot issues its next piece: a new generation in `state`. Not if it
+    /// was asked to end meanwhile: that is the reason, and the slot stays as it was.
+    fn reissue(&self, state: State) -> Result<u32, End> {
+        loop {
+            let seen = self.load();
+            debug_assert_eq!(seen.state(), State::Busy);
+            if let Some(why) = seen.end() {
+                return Err(why);
+            }
+            let new = seen.next_generation().with_state(state);
+            if self.swap(seen, new) {
+                return Ok(new.generation());
+            }
+        }
+    }
+}
+
+impl<T> Slab<T> {
+    /// Counts a slot as made without making its chunk, as a thread that was paused between the
+    /// two does.
+    pub(in crate::win) fn reserve_without_chunk(&self) {
+        self.made.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Same as [`Self::slot_at`], also returning `(probes, indexed_chunks)` for complexity tests.
+    fn slot_at_counted(&self, address: usize) -> (Option<u32>, usize, usize) {
+        let node = self.index.load(Ordering::Acquire);
+        if node.is_null() {
+            return (None, 0, 0);
+        }
+        // SAFETY: `node` was published via `Box::into_raw`, is immutable after publication, and
+        // is freed only in `Slab::drop`.
+        let ranges = unsafe { &(*node).ranges };
+        let (slot, probes) = lookup_range(ranges, address, size_of::<SlotCell<T>>());
+        (slot, probes, ranges.len())
+    }
+
+    /// Returns a copy of the currently published sorted chunk spans for unit tests.
+    fn published_ranges(&self) -> Vec<ChunkRange> {
+        let node = self.index.load(Ordering::Acquire);
+        if node.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `node` was published via `Box::into_raw`, is immutable after publication, and
+        // is freed only in `Slab::drop`.
+        unsafe { (*node).ranges.to_vec() }
+    }
+}
+
 type Rec = Option<u32>;
 
 #[test]

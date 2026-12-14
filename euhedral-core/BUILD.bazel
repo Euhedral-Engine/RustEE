@@ -104,6 +104,7 @@ rust_library(
             "tests/unit/metrics.rs",
             "tests/unit/metrics/flow.rs",
             "tests/unit/metrics/histogram.rs",
+            "tests/unit/metrics/registry.rs",
             "tests/unit/utils/average_flow.rs",
             "tests/unit/utils/calibration.rs",
             "tests/unit/utils/flow_context.rs",

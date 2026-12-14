@@ -1357,7 +1357,7 @@ impl UpstreamHandle for Entered {
     fn request(&self, claim: &mut Claim, _demand: u64) {
         self.entries.fetch_add(1, Ordering::AcqRel);
         if self.key_once.swap(false, Ordering::AcqRel) {
-            crate::flow_control::note_routed_push(claim.owner(), true);
+            crate::flow_control::upstream_queue::note_routed_push(claim.owner(), true);
         }
     }
 

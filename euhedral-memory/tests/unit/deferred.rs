@@ -7,6 +7,22 @@ use euhedral_graph::{QueueId, Timeline};
 
 use super::*;
 
+/// Test points between a producer's count and its offer, and after a call is counted made.
+#[derive(Default)]
+pub(super) struct Hooks {
+    pub(super) after_count: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pub(super) after_made: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Hooks {
+    pub(super) fn run(slot: &Mutex<Option<Arc<dyn Fn() + Send + Sync>>>) {
+        let hook = slot.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 fn calls() -> Arc<DeferredCalls> {
     DeferredCalls::new(Bounds::default())
 }

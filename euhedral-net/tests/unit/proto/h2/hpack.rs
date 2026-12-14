@@ -3,12 +3,13 @@ use crate::message::{
     ResponseHead, Scheme, Version,
 };
 use crate::piece::Piece;
+use crate::proto::huffman::HUFFMAN_TABLE;
 
 use super::{
-    DEFAULT_HEADER_TABLE_SIZE, HUFFMAN_TABLE, HeaderValidationError, HpackDecoder, HpackEncoder,
-    HpackError, HuffmanMode, RawHeader, STATIC_TABLE, STATIC_TABLE_LEN, decode_int, encode_int,
-    huffman_decode, huffman_encode, static_index_for_known, static_table_get,
-    validate_request_headers, validate_response_headers, validate_trailers,
+    DEFAULT_HEADER_TABLE_SIZE, HeaderValidationError, HpackDecoder, HpackEncoder, HpackError,
+    HuffmanMode, RawHeader, STATIC_TABLE, STATIC_TABLE_LEN, decode_int, encode_int, huffman_decode,
+    huffman_encode, static_index_for_known, static_table_get, validate_request_headers,
+    validate_response_headers, validate_trailers,
 };
 
 fn from_hex(hex: &str) -> Vec<u8> {
