@@ -12,8 +12,11 @@ pub type Lanes<G> = (Arc<LanePool>, Vec<<G as Gpu>::Stream>);
 
 /// Shared submit and query handle for one ordered device queue (`Send + Sync`).
 ///
-/// Any worker may submit through `&self`. Plain operations run concurrently while cross-lane wait
-/// batches, graph replays, and lent raw-stream library calls serialize exclusively on the lane via
+/// Use a shared `Lane` (via [`open_shared_lanes`](crate::open_shared_lanes) or
+/// [`Stream::shared`](crate::Stream::shared)) whenever multiple workers, sessions, or overlapping
+/// runtimes submit to the same lane; an owned [`Stream`](crate::Stream) cannot be reopened once
+/// opened or dropped. Plain operations run concurrently while cross-lane wait batches, graph
+/// replays, and lent raw-stream library calls serialize exclusively on the lane via
 /// [`SubmitGate`](crate::SubmitGate). Shared lanes keep no values; callers retain buffers in a
 /// [`GraphHold`].
 pub trait Lane: Timeline + LaneControl + Sized + 'static {
@@ -53,6 +56,13 @@ pub trait Lane: Timeline + LaneControl + Sized + 'static {
     /// Validation and marker reservation happen before any device wait or call to `f`, so
     /// `Err(GpuError::Invalid)` or `Err(GpuError::Busy)` leaves no waits on the lane and does not
     /// run `f`. When `waits` is non-empty, waits and `f` serialize exclusively on the lane.
+    ///
+    /// Device waits (`cuStreamWaitEvent` on CUDA) accept only markers from lanes opened in the same
+    /// [`Gpu::open_lanes`], [`Gpu::open_lanes_at`], or
+    /// [`open_shared_lanes`](crate::open_shared_lanes) call; markers from other pools or foreign
+    /// host-advanced `Timeline`s return `Err(GpuError::Invalid)` (wait on the host instead, such as
+    /// `EdgeKind::Completion` in `StageGraph`, or open external GPU library lanes in the same call
+    /// and lend them via [`LaneStream::raw_stream`]).
     ///
     /// **Non-reentrant when `waits` is non-empty:** do not submit to the same lane again inside
     /// `f` (for example via `lane.submit*`, `lane.mark`, `Graph::replay_on`, or

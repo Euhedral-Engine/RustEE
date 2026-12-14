@@ -15,9 +15,12 @@ pub const POISONED_STATUS: i32 = -1;
 
 /// Single-owner submitter of one ordered queue of device work and a lane of a `LanePool`.
 ///
-/// `Send` and not `Sync`: every enqueuing method takes `&mut self`. Dropping a submitter is a
-/// shutdown call that waits for the stream's work and armed callbacks to finish; drop it on a
-/// lifecycle stop path rather than inside a frame.
+/// `Send` and not `Sync`: every enqueuing method takes `&mut self`. An owned `Stream` cannot be
+/// reopened on an existing lane once opened or dropped; when multiple workers, sessions, or
+/// overlapping runtimes submit to the same lane, use a shared [`Lane`] via
+/// [`open_shared_lanes`](crate::open_shared_lanes) or [`Stream::shared`] instead. Dropping a
+/// submitter is a shutdown call that waits for the stream's work and armed callbacks to finish;
+/// drop it on a lifecycle stop path rather than inside a frame.
 pub trait Stream: Send + Sized + 'static {
     type Gpu: Gpu<Stream = Self>;
     type Enqueue<'a>: Enqueue<Kernel = <Self::Gpu as Gpu>::Kernel>;
@@ -62,9 +65,15 @@ pub trait Stream: Send + Sized + 'static {
     /// marker slot is free without waiting.
     fn mark(&mut self) -> Result<Marker, GpuError>;
 
-    /// Orders later work on this stream behind `marker` on the device without waiting on the host.
+    /// Orders later work on this stream behind `marker` on the device (`cuStreamWaitEvent` on CUDA)
+    /// without waiting on the host.
     ///
-    /// Returns `Err(GpuError::Invalid)` for markers outside this stream's pool or never issued.
+    /// Accepts only markers from lanes opened in the same [`Gpu::open_lanes`],
+    /// [`Gpu::open_lanes_at`], or [`open_shared_lanes`](crate::open_shared_lanes) call; returns
+    /// `Err(GpuError::Invalid)` for markers never issued, from other pools, or from foreign
+    /// host-advanced `Timeline`s (wait on the host instead, such as `EdgeKind::Completion` in
+    /// `StageGraph`). To order external GPU library work on the device, open that stream in the
+    /// same call and lend it via [`LaneStream::raw_stream`].
     fn await_marker(&mut self, marker: Marker) -> Result<(), GpuError>;
 
     /// Arms a retirement after work submitted so far whose callback fills `slot`, returning its
