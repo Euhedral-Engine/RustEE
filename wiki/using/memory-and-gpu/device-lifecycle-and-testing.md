@@ -9,12 +9,12 @@ A process can completely release a CUDA GPU (so `euhedral_memory::cuda::Driver::
 - **Strong holders (keep primary context active):** `CudaGpu`, `CudaStream`, shared `CudaQueue` (`Lane`), `LanePool` / `SharedLanes`, `StageGraph` frames holding a pool or stream, `retire_into` continuations in flight, `CudaModule` / `CudaKernel`, `CudaGraph` / `GraphCache` / `SharedGraphCache` entries, `DeviceMemory`, `StreamPool`, `Vmm`, `PinnedHost`, `StreamCopier`, `TexObject`, `Mover` (and in-flight `Reaper` / `Moves` tokens), and closures queued inside `DeferredCalls` (plus `DeferredCalls` itself while attached to a lattice).
 - **Non-holders (do not retain context):** `Block` (plain `{ addr, len }` value), `Marker`, `TensorMap`, and the process-wide `Driver::shared()` / `Nvrtc::shared()` dynamic library handles.
 
-## Required 6-Step Device Release Sequence
+## Required 5-Step Device Release Sequence
 
 Execute teardown strictly from outermost consumers inward to `Arc<Device>`:
 
 1. **Drain the graphs:** Wait for `StageGraph::live() == 0` before completing or closing anything it publishes into.
-2. **Complete and drop pools, streams, and movers:** For every lattice-attached work pool, call `pool.complete()` first (detaching from the lattice), then drop owned `Stream` submitters, `Mover` (after completing `Moves`), and `LanePool` / `SharedLanes`. Dropping streams synchronizes any trailing device work.
+2. **Complete and drop pools, streams, and movers:** For every lattice-attached `RetirePool` or `WorkPool`, call `complete_gracefully()` or `complete()` first (detaching from the lattice), then drop owned `Stream` submitters, `Mover` (after completing `Moves`), and `LanePool` / `SharedLanes`. Dropping streams synchronizes any trailing device work.
 3. **Free blocks and drop memory backends:** Return all leased device and pinned host `Block`s/`Allocation`s to their backends, drain any `Reaper`, and drop `PinnedHost`, `DeviceMemory`, `StreamPool`, `Vmm`, and `StreamCopier`.
 4. **Drop code, cached graphs, textures, and `DeferredCalls`:** Drop `CudaKernel`s, `CudaModule`s (`ModuleCache`), `CudaGraph`s (`GraphCache` / `SharedGraphCache`), `TexObject`s, and complete then drop any lattice-attached `DeferredCalls` (dropping `DeferredCalls` executes any remaining queued driver frees synchronously).
 5. **Drop `CudaGpu` and any remaining `Arc<Device>`:** Dropping the last `Arc<Device>` releases the context. Verify clean teardown in tests with `assert!(!Driver::shared()?.primary_context_active(ordinal)?)`.
@@ -23,7 +23,7 @@ Execute teardown strictly from outermost consumers inward to `Arc<Device>`:
 
 Dropping holders out of order never causes undefined behavior unless raw `Block` addresses are dereferenced after backend teardown, **except** in one safety-preserving leak case where the primary context stays retained for the remainder of the process:
 
-- **Stream dropped after a sticky fault with outstanding retirements:** If a device faulted (`Poison`) or lost its context while stream retirement callbacks remain unanswered, `CudaStream::drop` leaks on purpose so a late driver callback cannot write into freed memory. Recovery needs a new process.
+- **Stranded retirement continuation dropped without dead-letter recovery:** If `RetirePool::complete()` abandons an unrun `Continuation` before its retirement arrived and no `DeadLetterHandle` is configured (or the dead-letter channel refuses the letter), `Continuation::drop` leaks the parcel on purpose rather than blocking on unfinished device work on a worker thread, keeping its stream's `Arc<Device>` alive.
 
 ## Deterministic Testing Without a GPU
 

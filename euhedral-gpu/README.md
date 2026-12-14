@@ -1,182 +1,78 @@
 # euhedral-gpu
 
 Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice worker can:
-- submit kernels and copies to a stream, without ever waiting for the device;
+- submit kernels and copies to a stream without waiting for the device;
 - order work across streams on the device with markers;
-- learn that work retired as an ordinary frame;
-- load kernels the application brings with it, from source or from a prebuilt image;
-- record a recurring sequence of submissions once and replay it.
+- receive device retirements as lattice frames;
+- load kernels at run time from source or from a prebuilt image;
+- record a recurring sequence of submissions once and replay it through a graph cache.
 
-**Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for this crate's implementation internals.
+**Documentation.** See [`../wiki/using/memory-and-gpu/INDEX.md`](../wiki/using/memory-and-gpu/INDEX.md) for application usage and teardown contracts, [`../docs/euhedral-gpu/README.md`](../docs/euhedral-gpu/README.md) for architecture and concurrency guides, and [`../wiki/internals/crates/euhedral-gpu/INDEX.md`](../wiki/internals/crates/euhedral-gpu/INDEX.md) for contributor reference.
 
-It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](../euhedral-graph) (`Timeline`, `Marker` and `LanePool`), [`euhedral-memory`](../euhedral-memory) (the CUDA driver, device and allocations) and [`euhedral-hashing`](../euhedral-hashing). It sits at Layer 6 of the workspace alongside [`euhedral-io`](../euhedral-io) (see the [workspace README](../README.md#crates)).
+`euhedral-gpu` sits at Layer 6 alongside [`euhedral-io`](../euhedral-io/README.md) and builds on [`euhedral-core`](../euhedral-core/README.md), [`euhedral-graph`](../euhedral-graph/README.md), [`euhedral-memory`](../euhedral-memory/README.md), [`euhedral-data-structures`](../euhedral-data-structures/README.md), and [`euhedral-hashing`](../euhedral-hashing/README.md).
 
-## Modules
+## Modules and thread safety
 
-| Module | Main types |
-|---|---|
-| [`api`](src/api/mod.rs) | The traits: `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `LaneStream`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`; `RetireTicket`, `DeviceAttributes` (`Gpu::attributes`), `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`. |
-| [`lanes`](src/lanes/mod.rs) | `open_shared_lanes`, `SharedLanes`, `SubmitGate`, `SharedSubmitGuard`, `ExclusiveSubmitGuard`, `Poison`, `Span`, `SpanBook`, `GraphHold`. |
-| [`cuda::texture`](src/cuda/texture.rs) | `TexObject`, `View`: texture objects over pitched device memory (filter, address and coordinate modes). |
-| [`tensor_map`](src/tensor_map.rs), [`cuda::tensor_map`](src/cuda/tensor_map.rs) | `TensorMap`, `TiledMap`: the tensor map a kernel takes by value for the Tensor Memory Accelerator (compute capability 9.0 and newer); `TensorMap::tiled` encodes one, `TensorMap::fake` (feature `fake`) stands in without a driver. |
-| [`graph_cache`](src/graph_cache/mod.rs) | `GraphCache`: an owned lane's graphs by key (`&mut self`, not thread safe); `SharedGraphCache`: the same through a shared lane for any number of workers (`Send + Sync`); `EvictionPolicy`, `LruEviction` (default), `LfuEviction`, `CacheCore`, `KeyStates`, `GraphBody`, `Ran`. |
-| [`args`](src/args.rs) | `KernelArg`, `Args` (the typed argument builder, rewritable in place), `Launch` (geometry and the programmatic-launch flag), `Dim3`. |
-| [`error`](src/error.rs) | `GpuError`, the one error type. |
-| [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. |
-| [`retire`](src/retire/mod.rs) | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`, `retire_into`, `retire_into_with`, `Continuation`, `Parcel`, `RetireError`, `Retirements`: callback-fed pullable `LatticeSource` (`Send + Sync`) with `complete`, `complete_gracefully`, and `on_complete`. `OnceFrame` (re-exported from `euhedral-core`). |
-| [`event_pool`](src/event_pool/mod.rs) | `EventPool`, `EventQuery`, `SlotReservation`, `EventPin`: lock-free pool of reusable event slots with monotonic marker numbers and reference-counted pins (`Send + Sync`). |
-| [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `cache_key`: compiled modules keyed by a content hash. |
-| [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, a stepped device with no wall clock, and its streams, modules and graphs. |
-| [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. |
+Public types from the backend-neutral subsystem modules (`api`, `lanes`, `event_pool`, `graph_cache`, `retire`) and the crate-root support items are re-exported at the crate root (`euhedral_gpu::*`). Feature-gated backend types live under `euhedral_gpu::cuda` (feature `cuda`) and `euhedral_gpu::fake` (feature `fake`) rather than at the crate root.
 
-## Key concepts
+| Module or export group | Main types | Thread safety |
+|---|---|---|
+| [`api`](src/api/mod.rs) | `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `LaneStream`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`, `RetireTicket`, `DeviceAttributes`, `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`. | `Gpu`, `Lane`, `Module`, `Kernel`: `Send + Sync`. `Stream`, `Graph`: `Send` (`&mut self`, single-owner). `RawStream`: `!Send + !Sync`. |
+| [`lanes`](src/lanes/mod.rs) | `open_shared_lanes`, `SharedLanes`, `SubmitGate`, `SharedSubmitGuard`, `ExclusiveSubmitGuard`, `Poison`, `Span`, `SpanBook`, `GraphHold`. | `SharedLanes`, `SubmitGate`, `Poison`: `Send + Sync`. `GraphHold`, `SpanBook`: single-owner (`&mut self`, not thread safe). |
+| [`event_pool`](src/event_pool/mod.rs) | `EventPool`, `EventQuery`, `SlotReservation`, `EventPin`. | `Send + Sync`. |
+| [`graph_cache`](src/graph_cache/mod.rs) | `GraphCache`, `SharedGraphCache`, `EvictionPolicy`, `LruEviction`, `LfuEviction`, `CacheCore`, `KeyStates`, `GraphBody`, `GraphStats`, `Ran`. | `SharedGraphCache`: `Send + Sync` (requires `K: Send`, `E: Send`). `GraphCache`, `CacheCore`, `KeyStates`, `LruEviction`, `LfuEviction`: single-owner (`&mut self`, not thread safe). |
+| [`retire`](src/retire/mod.rs) | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`, `retire_into`, `retire_into_with`, `Continuation`, `Parcel`, `RetireError`, `Retirements`. | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`: `Send + Sync`. `Continuation`: `Send + !Sync`. `Retirements`: single-owner (`&mut self`, not thread safe). |
+| Crate root ([`lib.rs`](src/lib.rs)) | `OnceFrame` (re-exported from `euhedral-core`); argument types (`KernelArg`, `Args`, `Launch`, `Dim3`, [`src/args.rs`](src/args.rs)); `GpuError` ([`src/error.rs`](src/error.rs)); `Fingerprint`, `ShapeHasher`, `CopyKind` ([`src/shape.rs`](src/shape.rs)); `ModuleCache`, `CacheKey`, `KeyMaterial`, `cache_key` ([`src/module_cache.rs`](src/module_cache.rs)); `TensorMap`, `TiledMap`, `MapDataType`, `Interleave`, `Swizzle`, `L2Promotion`, `OobFill` ([`src/tensor_map.rs`](src/tensor_map.rs); `TensorMap::tiled` requires feature `cuda`). | `OnceFrame`, `Args`, `Launch`, `Dim3`, `GpuError`, `Fingerprint`, `CopyKind`, `TensorMap`, `TiledMap`, `ModuleCache`: `Send + Sync` (`ModuleCache` does blocking disk I/O on setup paths). `ShapeHasher`: single-owner (`&mut self`, not thread safe). |
+| [`cuda::texture`](src/cuda/texture.rs) (feature `cuda`) | `TexObject`, `View`, `Address`, `Filter`, `Format`. | `TexObject`: `Send + Sync`. |
+| [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, `FakeContext`, `FakeStream`, `FakeQueue`, `FakeModule`, `FakeKernel`, `FakeGraph`, `FakeCaller`. | `FakeGpu`, `FakeContext`, `FakeQueue`, `FakeModule`, `FakeKernel`: `Send + Sync`. `FakeStream`: `Send + !Sync`. `FakeGraph`: single-owner (`&mut self`, not thread safe). |
+| [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaQueue`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc`. | `CudaGpu`, `CudaQueue`, `CudaModule`, `CudaKernel`, `Nvrtc`: `Send + Sync`. `CudaStream`, `CudaGraph`: `Send + !Sync`. |
 
-- **Streams are lanes, and ownership replaces locking.**
-  - `Gpu::open_lanes` opens streams as the lanes of a new `LanePool` and returns one *submitter* per lane. `Gpu::open_lanes_at` opens them at lane ids a `LanePoolBuilder` reserved, with options per lane (the marker ring, and the **stream priority**). A stream is
-    split in two. Its **queue** (`Timeline`: `id`, `completed`, `name`) is shared and `Sync`. Its **submitter** (`Stream`) is `Send` and not `Sync`, with exactly one owner.
-  - Everything that enqueues takes `&mut`: `submit`, `mark`, `await_marker`, `arm_retirement_into`, `confirm_retired`, and
-    `Graph::replay`. A call on a stream from inside its own `submit` does not compile.
-  - In RustEE's model the owner is a `LatticeSource`. Work for a lane from other frames reaches its source through an
-    `MpscQueue`, or the submitter is handed from frame to frame inside a chain,
-    which is what `retire_into` does, or the work runs on another lane.
-  - Enqueue operations (`launch`, the copies, `memset`) are `unsafe fn`s, as `euhedral_memory::Copier::start` is: a
-    kernel or a copy can touch any device-visible memory.
-- **Shared lanes: any worker submits.** A stage of a stage graph submits to the lane it was given, from whichever worker
-  runs it. `Stream::shared()` is the lane's shared handle
-  (`Lane`: `CudaQueue`, `FakeQueue`): it offers `submit`, `submit_marked`, `submit_marked_after` and `mark` through `&self`, plus
-  `LaneControl` (`await_marker`, `notify_retired`, `confirm_retired`). `open_shared_lanes` opens a device's lanes as a `LanePool` typed over the lane, which a `StageGraph<Q, L>` takes
-  as its runtime's lanes, so a stage reaches its lane with `cx.lane_handle()` and returns the marker of its work in
-  `Submitted::marker`.
-  - **Submit.** A submission's operations are contiguous on the stream, but another worker's submission may come between two calls of one submission.
-  - **Mark** records after all the work submitted so far, which may include another worker's: that only over-waits.
-    `submit_marked` and `submit_marked_after` claim the marker before the work, so a full ring (`Err(Busy)`) is learned before any work is in and a retried
-    stage submitted nothing. `submit_marked_after(waits, f)` validates all `waits` up front, so an `Err(Invalid)` or `Err(Busy)` leaves no waits on the
-    lane.
-  - **Retirement.** `notify_retired(slot)` stores the status of the work before it in that `RetireSlot`, so parties arming on
-    one lane never read each other's retirement. The slot outlives a lane that is dropped first. A stage graph's frame waits
-    for the slot in its work pool and is released once the work retires; nothing polls for it.
-  - **Library calls.** `LaneStream::raw_stream()` on the closure's enqueue handle lends the lane's driver stream (a `RawStream<'_, R>`, which is `!Send`, so it stays inside the closure and on the calling thread), for library calls that
-    enqueue on a stream of their own accord. What the
-    library does with the stream is the caller's contract (see `LaneStream`).
-  - **Held values.** A shared lane keeps none. What a submission's work reads (a host buffer a copy reads) is held by the
-    stage and released in the stage's `retired` hook, which runs once the stage's device work ended.
-  - The owned `Stream` is unchanged.
-- **Markers across streams.** `mark()` records a marker after the work submitted so far; `await_marker(m)` orders later
-  work behind it on the device, and the host does not wait. `await_marker`
-  refuses a marker of a queue that is not in the stream's pool with `Err(Invalid)`. Each CUDA stream has `StreamOptions::markers`
-  markers in flight (default 256). `mark()` returns `Err(Busy)` rather than reuse a marker that has not completed, and never waits; an
-  await on a marker that already completed adds no device wait.
-- **Retirement.**
-  - A retirement is a completion point after the work submitted so far. The driver's callback fills a `RetireSlot`;
-    whoever waits for the retirement reads the slot, and nothing polls for it. `arm_retirement_into(&slot)` arms one on an
-    owned `Stream` and returns its sequence number. It gives no ticket, so it never releases values kept with
-    `Enqueue::keep`: a stream that keeps values uses `retire_into`.
-  - **Device-error contract.** A retirement on the faulting stream or context gets **exactly one** status: `0` on success or
-    the backend's non-zero device error status on a fault. A retirement that waits behind another lane's faulted marker may
-    get none, and nothing looks for it: the user's health check (`LanePool::declare_dead`) ends the wait, and the slot then
-    has no status (`RetireSlot::status` is `None`), which reads as failed (`POISONED_STATUS` in a `retire_into` ticket).
-    `LaneControl::notify_retired` refuses new arms once the device is poisoned. Both the CUDA backend and the `fake`
-    backend uphold this contract.
-  - The CUDA backend needs the driver's `cuStreamAddCallback` entry point (every CUDA 13 driver exports it); a driver without it is a
-    `GpuError::Load` ("libcuda: no cuStreamAddCallback"), not a panic.
-  - `retire_into_with` carries extra state with the stream and returns it on failure.
-  - Dropping a submitter is a shutdown call (it waits for the device and its callbacks): drop it in the
-    owning source's lifecycle stop path, and let a continuation hand the stream back to that source instead of dropping it.
-  - `confirm_retired(ticket)` returns the device failure behind the ticket (`DeclaredDead` when the device was declared dead and no callback ended the retirement), or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
-    confirmed. Settling a ticket on another stream than the one that armed it is `Some(Invalid)` and releases nothing.
-  - `retire_into(stream, &pool, dead_letters, |stream, ticket, pool| ...)` arms a retirement whose continuation is fed into
-    `pool`, a `RetirePool<S, T>` (`LatticeSource`, `Send + Sync`) built with `RetirePool::attached` or `RetirePool::unattached`
-    from `RetirePoolSpec::new(lanes)` over the lanes' `LanePool`. A pool has one state class: `()` for
-    `retire_into`, `T` for `retire_into_with` (state `T`). The device's callback only pushes the ready continuation;
-    it runs on a worker, never on the driver's thread. `RetirePool` supports `complete()`, `complete_gracefully()`, and
-    `on_complete(callback)`.
-    `dead_letters` is an optional `DeadLetterHandle` (falling back to `RetirePoolSpec::with_dead_letters`). The submitter **travels with its continuation**: it is taken by
-    value and handed to the closure with the ticket and the pool (to arm the next retirement), so the frame that
-    continues the work owns the stream and its kept values. The closure returns nothing. A submission finishing never
-    counts as completion. The call refuses, with the stream and state in the error and nothing armed, a stream of
-    another lane pool, or a closing/completed pool. A device already poisoned when
-    `retire_into` is called releases the continuation at once with `POISONED_STATUS`. Keep the pool alive until its continuations have run. A continuation whose pool is gone (or whose source completed
-    first) goes to the dead-letter handle when one is set, and is dropped otherwise. A dead-letter handler downcasts the
-    letter to `Continuation<S, T>` and calls `take()`: it gets the stream and the state back, and dropping the emptied
-    letter destroys nothing and sends nothing. A take of an emptied letter returns `None` and changes nothing. The retirement may not have arrived: keep the state
-    with the stream until the stream is dropped or a later retirement on it is confirmed. The handler runs on a worker; a stream
-    dropped there waits for the device, so hand it to its owner instead. The call is thread safe.
-- **Kernels from outside.** A `Module` loads from `from_source` or from `from_image`; the crate enumerates no kernels.
-  - `from_source` compiles CUDA C with NVRTC for the device's exact architecture (or PTX for the newest architecture
-    NVRTC knows; `CompileOptions::arch_specific` asks for the architecture-specific
-    machine code instead, and is an error naming the architecture when NVRTC does not list it), with the options, include paths and in-memory headers of
-    `CompileOptions`. With `cache_dir` set, the result is cached on disk. A cache entry that will not load is rebuilt.
-  - `from_image` takes PTX, a cubin or a fatbin that the application produced in its own build. No NVRTC is needed.
-  - NVRTC is loaded at run time. The search order on Linux is the
-    explicit `CompileOptions::compiler`, then `EUHEDRAL_NVRTC`, then the loader's own search, then `$CUDA_HOME/lib64`,
-    `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64` and `/usr/local/cuda-*/lib64`. On Windows it is the explicit path,
-    `EUHEDRAL_NVRTC`, `nvrtc64_130_0.dll` and `nvrtc64_120_0.dll` found through the absolute entries of `PATH`
-    (the working directory is never searched), then `bin\x64` and `bin` of
-    `%CUDA_HOME%` and `%CUDA_PATH%`.
-  - `Module::kernel(name)` looks a kernel up by its unmangled symbol (declare kernels `extern "C"`). `Args` packs the
-    arguments (`Args::new().device(addr).arg(2.5f32)`); where the driver reports the kernel's parameter sizes, a launch
-    with arguments that do not fit is `Err(Args)` before the driver sees it.
-  - `Module::kernel_with(name, KernelOptions { max_dynamic_shared_bytes })` opts the kernel in, once at the lookup, to
-    more dynamic shared memory than the driver's default; a launch above the kernel's limit is `Err(Invalid)` naming
-    the kernel, the bytes and the limit.
-  - `Module::image_bytes()` reports the byte length of the loaded image, and
-    `Kernel::local_bytes_per_thread()` reports static per-thread local memory. On the fake backend, `FakeGpu::define_with_local_bytes`
-    configures a kernel's per-thread local memory.
-  - `Kernel::occupancy(block_threads, dynamic_shared_bytes)` queries the maximum number of active blocks that can
-    reside concurrently on one multiprocessor. It returns
-    `Ok(0)` when a configuration cannot reside on a multiprocessor and refuses `block_threads == 0` or
-    `block_threads > i32::MAX as u32` with `Err(GpuError::Invalid(_))`. On CUDA it calls
-    the driver, so query it at setup or planning time rather than on the hot submission path. On the
-    fake backend it is modeled from `DeviceAttributes` and the kernel's dynamic shared limit,
-    and `FakeGpu::set_kernel_occupancy` overrides the model per kernel name for tests.
-- **Recurring sequences.**
-  - `Gpu::record(&mut [&mut a, &mut b], |q| ...)` runs the closure once for real and records it. The same code path then serves
-    `fingerprint` (a probe: nothing reaches the device) and `update` (new argument values: launch *n* of the update
-    is launch *n* of the recording).
-  - The **shape** is the operations in order, their stream indexes, the `order` edges, kernel identities, launch
-    geometry, argument layouts, and the parameters of copies and memsets. A sequence of another shape is
-    `Err(ShapeChanged)` and applies nothing: call `rerecord` (see `Rerecorded`).
-  - A failed capture is `Err(Capture)`, and the work itself ran regardless.
-  - A replay is one submission on the stream it is launched on; its lane marker is that stream's `mark()` afterwards.
-    A replay with the arguments of an update does not touch a replay in flight.
-  - Host memory that a recorded copy reads is read again by every replay: use pinned memory, and hand it to the
-    recording with `Enqueue::keep`. Every pointer a recording names must stay valid for every replay until the graph
-    drops. A replay in flight survives the graph dropping; arm one retirement per replay. `replay` takes
-    `&mut` the graph: the owner of the graph decides which
-    stream replays it, and a graph that several lanes need is one graph per lane. The recording's own run is a real run too, so a failed recording, or a graph dropped right after `record`, leaves the run its buffers.
-  - **Graph caches and eviction.** `GraphCache<G, K, E = LruEviction<K>>` (single-owner, `&mut self`, not thread safe) and
-    `SharedGraphCache<G, K, E = LruEviction<K>>` (thread safe, `Send + Sync`) cache recorded graphs by key. Both default to
-    `LruEviction` (least recently used). Pass `LfuEviction` (least frequently used, breaking ties by least recently used)
-    or any custom `EvictionPolicy<K>` implementation to `with_eviction`, `with_capacity_and_eviction`, or
-    `SharedGraphCache::with_capacity_age_out_and_eviction`. `EvictionPolicy`, `LruEviction`, `LfuEviction`, `CacheCore`, and
-    `KeyStates` are public and plain single-owner types (`&mut self`); `SharedGraphCache` provides synchronization around
-    them (requiring `E: Send`).
+## Configurable defaults and thresholds
+
+Configurable settings have documented defaults that callers can override at construction; out-of-range settings return `Err(GpuError::Invalid(_))` (or clamp to a minimum where noted). Fixed thresholds are marked below:
+
+| Setting or constant | Default / value | What it controls |
+|---|---|---|
+| `StreamOptions::markers` | `256` | Configurable: reusable marker slots per stream (`>= 1`). `mark()` and `submit_marked*` return `Err(GpuError::Busy)` when full. |
+| `StreamOptions::priority` | `StreamPriority::Normal` | Configurable: device scheduling priority (`Normal` or `High`). |
+| `StreamOptions::spans` | `16` | Configurable: reusable timed-span slots per owned stream (`0` disables timed spans). |
+| `DEFAULT_GRAPHS` | `128` | Configurable: maximum cached graphs in `GraphCache` / instances in `SharedGraphCache` (capacities below `1` clamp to `1`). |
+| `GraphCache` / `SharedGraphCache` eviction | `LruEviction<K>` | Configurable: default eviction policy; swap with `LfuEviction<K>` or any custom `EvictionPolicy<K>`. |
+| `DEFAULT_FAILED_AGE_OUT_USES` | `1024` | Configurable: completed uses in `SharedGraphCache` before failed-recording or unrecordable marks age out (`>= 1`, `0` refused with `Err(GpuError::Invalid(_))`). |
+| `MAX_FAILED_RECORDINGS` | `3` | Fixed constant threshold: consecutive capture failures before `SharedGraphCache` marks a key unrecordable. |
+| `DEFAULT_RETIRE_CHUNK_SIZE` | `256` (`64` under Miri) | Configurable: frame chunk size in `RetirePoolSpec::with_chunk_size` (`>= 1`, rounded up to a power of two). |
+
+## Streams, shared lanes, and markers
+
+- **Owned `Stream` (`gpu.open_lanes` / `gpu.open_lanes_at`):** Returns a shared `LanePool` (read-only `Timeline` query side) and one single-owner `Stream` per lane (`Send + !Sync`). All enqueuing, marking, span, and retirement calls take `&mut self`, so re-entering a stream from inside `submit` does not compile.
+  - Enqueue operations (`launch`, copies, `memset`) are `unsafe fn`s because the device reads and writes raw addresses until the work retires.
+  - `Enqueue::keep` retains host values on an owned stream until the next retirement armed after the submission is confirmed via `confirm_retired`.
+  - Dropping an owned `Stream` waits for its device work and armed callbacks; drop it on a shutdown path, never inside a lattice frame.
+- **Shared `Lane` (`open_shared_lanes` or `Stream::shared()`):** Returns a `Send + Sync` handle (`SharedLanes { pool, queues }` or `Arc<Lane>`) that any worker submits to through `&self` (`submit`, `submit_marked`, `submit_marked_after`, `submit_held`, `mark`, and `LaneControl`).
+  - `submit_marked` and `submit_marked_after(waits, f)` validate all `waits` and reserve a marker before enqueuing any waits or calling `f`. Returning `Err(GpuError::Invalid)` or `Err(GpuError::Busy)` leaves the lane untouched.
+  - `LaneStream::raw_stream()` lends a `!Send` `RawStream<'_, R>` for external GPU library calls inside a submission closure.
+  - **Non-reentrancy rule:** Inside `submit_marked_after` with non-empty `waits`, or after calling `raw_stream()` on a shared lane, do not re-enter the same lane before the closure returns. When using `SharedGraphCache` with cross-lane waits, call `submit_marked` (empty waits) and pass `waits` to `SharedGraphCache::run_after`.
+  - Shared lanes keep no host buffers; pass a `GraphHold` to `submit_held` / `replay_on` / `SharedGraphCache::run*` and drop or `release()` it once the work retires.
+- **Cross-stream markers (`mark` and `await_marker`):** `mark()` records a marker after work submitted so far; `await_marker(m)` orders later work behind `m` on the device without host waiting. Streams accept markers only from lanes opened in the same `open_lanes`, `open_lanes_at`, or `open_shared_lanes` call (`Err(GpuError::Invalid)` otherwise).
+- **Reusable `EventPool`:** Public, thread safe (`Send + Sync`), lock-free pool of marker slots for custom backends (`EventPool::new`, `reserve`, `SlotReservation::record`, `cancel`, `scan`, `pin`, `issued`, `done`).
+- **`SubmitGate`:** Public, thread safe (`Send + Sync`), writer-prioritized shared/exclusive atomic gate (`enter_shared`, `try_enter_shared`, `enter_exclusive`, `try_enter_exclusive`).
+
+## Retirement and graceful shutdown
+
+Submitting work never means completion. Arm explicit retirements when the host needs confirmation or device error status:
+
+- **`RetirePool<S, T = ()>` (`Send + Sync`, `LatticeSource`):** Configured via `RetirePoolSpec::new(lanes)` (`with_readiness`, `with_dead_letters`, `with_chunk_size`) and built with `RetirePool::attached(&lattice, spec)`, `RetirePool::unattached(spec)`, or `RetirePool::new(lanes)`.
+- **`retire_into` / `retire_into_with`:** Thread safe. Moves an owned `Stream` (and optional caller state `T`) into a continuation frame delivered through `pool` once the device work retires or the lane pool is declared dead. Refuses foreign streams, closing/completed pools, or failed arming by returning `(stream, state, error)` untouched in `Err(RetireError)`.
+- **Inside the continuation:** `then(stream, [state,] ticket, &pool)` runs on a lattice worker (never on the driver callback thread). Call `stream.confirm_retired(ticket)` to release kept values and inspect any `GpuError` (`None` on success, `Some(GpuError::Poisoned(cause))` on sticky fault, `Some(GpuError::DeclaredDead)` when released by `declare_dead` with no recorded cause, `Some(GpuError::Call { .. })` for non-sticky errors). Hand `stream` onward (into another `retire_into` or back to its owner) instead of dropping it on a worker.
+- **Shutdown and `on_complete`:**
+  - `pool.complete_gracefully()` stops admitting new `retire_into` calls, lets already-armed retirements finish normally through `pull` and `request`, and fires `on_complete` once the last in-flight continuation finishes.
+  - `pool.complete()` stops immediately, abandons remaining pending and ready continuations (forwarding them to the configured `DeadLetterHandle`, where a handler downcasts to `Continuation<S, T>` and calls `take()` to recover `(stream, state)`), and fires `on_complete` once abandonment completes.
+  - `pool.on_complete(callback)` registers a one-shot completion hook (fires immediately if already complete; refuses a second registration by returning `Err(callback)` untouched).
+- **Shared-lane retirement:** `LaneControl::notify_retired(&slot)` writes completion status into an `Arc<RetireSlot>` (`SlotNotify` wraps `Arc<RetireSlot>` as a `RetireNotify`). `Stream::arm_retirement_into(&slot)` and `Stream::arm_retirement_notify(notify)` provide lower-level arming on owned streams.
+- **Sticky faults (`Poison`) and `declare_dead`:** A device fault poisons the device (`gpu.poisoned()`): subsequent submissions fail fast with `Err(GpuError::Poisoned(cause))` and all markers read as reached. Callers run a health check (such as `RetirePoolSpec::with_readiness`) that polls `Timeline::completed()` and calls `LanePool::declare_dead()` when poisoned to release any waits blocked behind another lane's faulted marker. Sticky CUDA context faults require a new OS process.
 
 ```rust
-use euhedral_gpu::fake::FakeGpu;
-use euhedral_gpu::{GraphCache, LfuEviction, SharedGraphCache};
-
-let owned = GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(
-    32,
-    LfuEviction::with_capacity(32),
-);
-let shared = SharedGraphCache::<FakeGpu, u64, _>::with_capacity_age_out_and_eviction(
-    32,
-    256,
-    LfuEviction::with_capacity(32),
-)
-.unwrap();
-assert_eq!(owned.capacity(), 32);
-assert_eq!(shared.capacity(), 32);
-```
-- **Failures are values.** A device fault (an illegal address, a launch failure) surfaces through `confirm_retired`
-  as `Poisoned(cause)` and poisons the device: later calls return `Err(Poisoned(cause))` at once, and every marker
-  reads as reached. A fault is sticky for the process, so recovery is a new process. Nothing panics on the lattice.
-- **Build-time calls.** Module loading (compile, file reads, the driver's load), dropping a stream and dropping a
-  graph block. Run them in the frame or item that needs them; a worker is a CPU. Keep them out of paths that run per item,
-  and before the work they would stall starts: module loads and device frees also wait for the context's running kernels.
-
-```rust
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use euhedral_core::frames::{Failure, FrameBox};
@@ -188,7 +84,6 @@ use euhedral_gpu::{
     Stream, StreamOptions, retire_into,
 };
 
-// The worker's end of the pool's sources: the frames a request delivers wait here.
 #[derive(Default)]
 struct Inbox(Mutex<Vec<FrameBox>>);
 impl LatticeTerminal for Inbox {
@@ -202,7 +97,6 @@ impl LatticeReceiver for Inbox {
     fn on_error(&self, _: Failure) {}
 }
 
-// The fake device stands in for a real one; a kernel is a host closure registered by name.
 let gpu = FakeGpu::new();
 gpu.define("add1", |memory, _launch, args| {
     let word = memory.bytes_mut(args.read::<u64>(0).unwrap(), 4)?;
@@ -210,16 +104,17 @@ gpu.define("add1", |memory, _launch, args| {
     word.copy_from_slice(&value.to_le_bytes());
     Ok(())
 });
-let module = FakeModule::from_source(&gpu, "// the kernels' source", &CompileOptions::default()).unwrap();
+let module = FakeModule::from_source(&gpu, "// source", &CompileOptions::default()).unwrap();
 let add1 = module.kernel("add1").unwrap();
-let (lanes, mut streams) = gpu.open_lanes(&["compute", "copy"], StreamOptions::default()).unwrap();
+let (lanes, mut streams) = gpu
+    .open_lanes(&["compute", "copy"], StreamOptions::default())
+    .unwrap();
 let buffer = gpu.alloc(4);
 let mut out = [0u8; 4];
 
-// Lane 0 launches and marks; lane 1 copies the result out behind that marker, on the device.
 streams[0]
     .submit(|q| {
-        // SAFETY: the kernel adds one to the word at `buffer`, a live allocation nothing else uses.
+        // SAFETY: `buffer` is a live 4-byte device allocation used only here.
         unsafe { q.launch(&add1, Launch::linear(1, 1), &Args::new().device(buffer)) }
     })
     .unwrap();
@@ -227,16 +122,24 @@ let done = streams[0].mark().unwrap();
 streams[1].await_marker(done).unwrap();
 streams[1]
     .submit(|q| {
-        // SAFETY: `out` lives until the run below ends.
+        // SAFETY: `out` remains live until the retirement below is confirmed.
         unsafe { q.copy_to_host(out.as_mut_ptr(), buffer, 4) }
     })
     .unwrap();
 
-// The copy's retirement continues in a direct callback-fed RetirePool over the lanes. The submitter travels with the
-// continuation, which hands it back to its source: dropping a submitter waits for the device, so a continuation never drops one.
 let pool = RetirePool::unattached(RetirePoolSpec::new(lanes.clone())).unwrap();
+let finished = Arc::new(AtomicBool::new(false));
+assert!(
+    pool.on_complete({
+        let finished = finished.clone();
+        Box::new(move || finished.store(true, Ordering::Release))
+    })
+    .is_ok()
+);
+
 let inbox = Arc::new(Inbox::default());
 pool.clone().add_downstream(inbox.clone());
+
 let returned = Arc::new(Mutex::new(None));
 let copy_lane = streams.remove(1);
 retire_into(copy_lane, &pool, None, {
@@ -248,29 +151,98 @@ retire_into(copy_lane, &pool, None, {
 })
 .unwrap_or_else(|e| panic!("{}", e.error));
 
-// A fake device runs when it is stepped; a real one runs by itself. Here the loop is the worker.
+// Begin graceful shutdown while the retirement is still in flight.
+pool.complete_gracefully();
+assert!(pool.is_closing());
+assert!(!finished.load(Ordering::Acquire));
+
+// Step the fake device and deliver the ready continuation.
 gpu.run_until_idle();
-// The callback pushed the continuation into the pool, so a request delivers it: the worker runs it.
 pool.request(u64::MAX);
 for frame in std::mem::take(&mut *inbox.0.lock().unwrap()) {
     DefaultExecutor::new().run(frame);
 }
-let (failure, copy_lane) = returned.lock().unwrap().take().expect("the continuation ran");
-assert_eq!(failure, None); // retired, no failure
+
+assert!(finished.load(Ordering::Acquire));
+assert!(pool.is_complete());
+let (failure, copy_lane) = returned.lock().unwrap().take().expect("continuation ran");
+assert_eq!(failure, None);
 assert_eq!(u32::from_le_bytes(out), 1);
-drop(copy_lane); // a shutdown call: made here, in the source's stop path, never in a frame
+drop(copy_lane);
+```
+
+## Kernels, arguments, textures, and device attributes
+
+- **Loading modules (`Module::from_source` / `Module::from_image`):** Loading blocks (compilation, disk cache I/O, driver load), so run it during setup rather than per item.
+  - `from_source` compiles CUDA C with runtime-loaded NVRTC. Linux search order: `CompileOptions::compiler`, `EUHEDRAL_NVRTC`, dynamic linker default, `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64`, `/usr/local/cuda/lib64`, `/usr/local/cuda-*/lib64`. Windows search order: `CompileOptions::compiler`, `EUHEDRAL_NVRTC`, `nvrtc64_130_0.dll` / `nvrtc64_120_0.dll` on absolute `PATH` entries (never the working directory), then `bin\x64` and `bin` under `%CUDA_HOME%` and `%CUDA_PATH%`.
+  - `CompileOptions::arch_specific = true` requests architecture-specific machine code (`sm_XYa`) with no fallback, returning an error naming the architecture if NVRTC lacks it. Set `CompileOptions::cache_dir` (or use `ModuleCache`) to cache compiled images on disk.
+  - `from_image` loads prebuilt PTX, cubin, or fatbin without NVRTC.
+- **Kernels and arguments:** Declare entry points `extern "C"` and look them up with `Module::kernel(name)` or `Module::kernel_with(name, KernelOptions { max_dynamic_shared_bytes })`. Pack parameters with `Args::new().device(addr).arg(scalar)`; mismatched sizes fail with `Err(GpuError::Args)` before launch. Query `Kernel::occupancy(block_threads, dynamic_shared_bytes)` and `Kernel::local_bytes_per_thread()` at planning time.
+- **Textures and TMA descriptors:** `cuda::texture::TexObject` wraps pitched 2D device memory; `TensorMap::tiled` encodes 128-byte TMA descriptors for compute capability 9.0+ (`TensorMap::fake` under feature `fake`); `Launch::programmatic` enables programmatic dependent launches on compute capability 9.0+.
+- **Device attributes:** `Gpu::attributes()` returns `DeviceAttributes` (`multiprocessors`, `max_shared_memory_per_block_optin`, `max_threads_per_multiprocessor`, plus `max_resident_threads()`) with no driver call.
+
+## Recurring sequences and graph caches
+
+- **Direct `Graph` API:** `Gpu::record` runs a `Sequence` closure once for real and captures it; `Gpu::fingerprint` computes its shape hash without touching the device; `Gpu::update` patches launch arguments (returning `Err(GpuError::ShapeChanged)` unchanged on any shape difference); `Gpu::rerecord` re-captures (`Rerecorded::Updated` or `Rerecorded::Instantiated`); `Graph::replay` / `Graph::replay_on` launches the executable. Host buffers read by recorded copies must be pinned memory retained with `Enqueue::keep` (or `GraphHold` on shared lanes) until every replay retires.
+- **`GraphCache<G, K, E = LruEviction<K>>`:** Single-owner cache (`&mut self`, not thread safe) for an owned `Stream`. Evicted and `retain`-removed graphs wait in a stale list until `free_stale()` drops them after retirement.
+- **`SharedGraphCache<G, K, E = LruEviction<K>>`:** Thread-safe (`Send + Sync`) cache for shared lanes. Records on second sighting (or immediately via `warm`), runs `run_after(gpu, lane, waits, key, body, hold)` behind cross-lane waits, marks keys failing capture `MAX_FAILED_RECORDINGS` times (or requesting `raw_stream()`) unrecordable until `failed_age_out_uses` uses elapse, and supports `set_replay_as_recorded(true)` when `K` uniquely determines every argument and shape.
+- **Pluggable eviction (`EvictionPolicy<K>`):** Both caches default to `LruEviction<K>`. Pass `LfuEviction<K>` or a custom `EvictionPolicy<K>` to `with_eviction`, `with_capacity_and_eviction`, or `SharedGraphCache::with_capacity_age_out_and_eviction`.
+
+```rust
+use std::collections::VecDeque;
+
+use euhedral_gpu::fake::FakeGpu;
+use euhedral_gpu::{
+    EvictionPolicy, GraphCache, LfuEviction, SharedGraphCache,
+};
+
+// Built-in LFU policy (evicts least frequently used, breaking ties by least recently used).
+let lfu_owned = GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(
+    32,
+    LfuEviction::with_capacity(32),
+);
+let lfu_shared = SharedGraphCache::<FakeGpu, u64, _>::with_capacity_age_out_and_eviction(
+    32,
+    256,
+    LfuEviction::with_capacity(32),
+)
+.unwrap();
+assert_eq!(lfu_owned.capacity(), 32);
+assert_eq!(lfu_shared.capacity(), 32);
+
+// Custom EvictionPolicy: simple FIFO over unpinned slots.
+#[derive(Default)]
+struct FifoEviction {
+    order: VecDeque<usize>,
+}
+
+impl<K> EvictionPolicy<K> for FifoEviction {
+    fn on_insert(&mut self, slot: usize, _key: &K) {
+        self.order.push_back(slot);
+    }
+    fn on_hit(&mut self, _slot: usize, _key: &K) {}
+    fn on_pin(&mut self, slot: usize) {
+        self.order.retain(|&s| s != slot);
+    }
+    fn on_unpin(&mut self, slot: usize) {
+        self.order.push_back(slot);
+    }
+    fn on_remove(&mut self, slot: usize) {
+        self.order.retain(|&s| s != slot);
+    }
+    fn evict_victim(&mut self) -> Option<usize> {
+        self.order.pop_front()
+    }
+}
+
+let custom_shared =
+    SharedGraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(16, FifoEviction::default());
+assert_eq!(custom_shared.capacity(), 16);
 ```
 
 ## Lanes under an ordered work pool
 
-[`open_shared_lanes`](src/lanes/shared.rs) opens a device's streams as one typed pool of lanes (`SharedLanes`), and any worker
-submits to a lane (`Lane::submit_marked_after`). To run work on lanes in order, build an ordered `euhedral_graph::WorkPool`
-(`WorkPoolSpec::with_ordered`) with one partition per lane: a frame submits to its lane's stream when it runs, offers its
-successor behind the marker the submission returned, and a frame that must wait for a retirement holds its partition until
-the callback arrives. Nothing in RustEE offers a frame again: a frame that hears `Busy` (the marker ring is full; nothing
-was submitted) hands itself back to its caller, and the caller offers it again, at the back of its partition: order is
-promised only after submission. A front frame that is killed leaves its partition before its callback arrives, so a
-frame that holds memory the device still reads must carry no kill flag. Thread safe: any thread offers frames and any worker runs them.
+`open_shared_lanes` opens a device's streams as a typed `SharedLanes` pool so any worker can submit through `Lane::submit_marked_after`. Pair it with an ordered `euhedral_graph::WorkPool` (`WorkPoolSpec::with_ordered`) with one partition per lane to order frame submissions; a frame that receives `Err(GpuError::Busy)` leaves nothing on the lane and hands itself back to its caller to re-offer. Thread safe: any thread offers frames and any worker runs them.
 
 ```rust,no_run
 use std::sync::{Arc, Mutex};
@@ -284,27 +256,23 @@ use euhedral_graph::{Clock, Deferrable, LaneId, LanePool, Wait, WorkPool, WorkPo
 
 type FakeLane = <FakeStream as Stream>::Lane;
 
-/// A frame that sets a device word on its lane when it runs.
 struct Fill {
     lanes: Arc<LanePool<FakeLane>>,
     at: u64,
-    /// The words whose frame heard `Busy`: nothing re-offers a frame, so the caller reads this and offers again.
     busy: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Frame for Fill {
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         let at = self.at;
-        // SAFETY: `at` is a live allocation of 4 bytes that only this frame touches.
+        // SAFETY: `at` is a live 4-byte device allocation owned by this frame.
         let submitted = self
             .lanes
             .lane(LaneId(0))
             .unwrap()
             .submit_marked_after(&[], |q| unsafe { q.memset(at, 7, 4) });
-        // A marker comes back with the submission: offer the next frame behind it, or ask for a retirement.
         match submitted {
             Ok(_) => Ok(()),
-            // Nothing was submitted: the caller offers this word again.
             Err(GpuError::Busy) => {
                 self.busy.lock().unwrap().push(at);
                 Ok(())
@@ -314,12 +282,10 @@ impl Frame for Fill {
     }
 }
 
-// This frame never waits; a frame that does names where (`Wait::Timeline` for a marker, `Wait::Until` for a time).
 impl Deferrable for Fill {
     fn wait(&self) -> Option<Wait> {
         None
     }
-
     fn is_ready(&self, _now: Instant) -> bool {
         true
     }
@@ -328,8 +294,6 @@ impl Deferrable for Fill {
 let gpu = FakeGpu::new();
 let word = gpu.alloc(4);
 let lanes = open_shared_lanes(&gpu, &[("compute", StreamOptions::default())]).unwrap();
-// One ordered partition per lane. The readiness closure runs once per request of a partition: it is where the caller
-// checks its device (see below).
 let spec = WorkPoolSpec::new(1, 1, Clock::wall(), |_recycler| {
     FrameFactory::without_origin(
         |_, fill: Fill| TypedFrame::new(FrameHeader::new(0), fill),
@@ -339,139 +303,39 @@ let spec = WorkPoolSpec::new(1, 1, Clock::wall(), |_recycler| {
 .with_ordered()
 .with_readiness(|_partition, _limit, _release| {});
 let work = WorkPool::unattached(spec).unwrap();
-// Attach a receiver to each of `work.sources()` (`LatticeSource::add_downstream`); the lattice's workers then run the frame.
 let busy = Arc::new(Mutex::new(Vec::new()));
 let fill = Fill { lanes: lanes.pool.clone(), at: word, busy: busy.clone() };
 assert!(work.offer(0, work.take_frame(fill)).is_ok());
-// Later, after the workers ran the frame: offer again each word whose frame heard `Busy`, behind what is queued.
-for at in std::mem::take(&mut *busy.lock().unwrap()) {
-    let again = Fill { lanes: lanes.pool.clone(), at, busy: busy.clone() };
-    assert!(work.offer(0, work.take_frame(again)).is_ok());
-}
 ```
-
-The device's health is the caller's. RustEE adds no polling and no fault query: a failed submission ends its frame with
-the error, and a device fault that no callback reports is found by the caller's own check, run from the pool's readiness
-closure (which a request of any partition calls): it asks the lanes' queues whether their work completed
-(`Timeline::completed`, which poisons the device on a failed query) and, when `Gpu::poisoned` is set, calls
-`declare_dead` on the pool. A declaration is the device's, not the view's: it reaches every waiter on the device,
-whichever of `SharedLanes::pool` and `SharedLanes::queues`, or any pool built over the same streams, it reads, so a frame
-that waits for a retirement is released instead of waiting for a callback that never comes. A released frame finds its
-retirement slot empty (`RetireSlot::status` is `None`: no callback stored a status) and must treat that as failed. A
-`retire_into` continuation does so itself: its ticket carries `POISONED_STATUS`, and `confirm_retired` answers
-`GpuError::DeclaredDead` (or `Poisoned(cause)` when a cause was recorded). A declaration on any pool over a device reaches every waiter on that device, also through another `CudaGpu` made over the
-same `Device` object. A pool of several devices marks every one of them dead: to keep one device running, build one pool per device.
-
-A pool of several backends is built by hand: `LanePoolBuilder::reserve` a range per backend, `Gpu::open_lanes_at` at the
-range's first lane and `LanePoolBuilder::set` each stream's `queue()`. A lane refuses (`Err(Invalid)`) a marker of a
-lane its own opening call did not make: a frame behind a marker of another backend waits for it with its own `Wait`
-(`LanePool::reached`) before it submits. So lanes of two `open_lanes_at` calls on one device cannot order on the device:
-open the lanes that must order each other in one call.
-
-Every retirement that a callback ends because of a device fault, the faulting work's own included, is confirmed as
-`Poisoned(cause)`, where `cause` is exactly `Gpu::poisoned()`. It is a `Fault` with `call` `"device work"`, the driver's `code` and its `name`. A status that is not a device fault (the work failed, the device is intact) is confirmed as `Call`. A retirement no callback ends (the caller declared the device dead and released the wait) is confirmed as `DeclaredDead`; see above.
-
-`retire_into` is the same shape for a chain of frames: the stream travels inside the continuation instead of living in a
-source, and the last frame hands it back to the source that stops it.
-
-## Device attributes
-
-`Gpu::attributes()` returns a `DeviceAttributes`: the multiprocessor count, the per-block shared-memory opt-in limit in
-bytes, and the maximum resident threads per multiprocessor, plus `DeviceAttributes::max_resident_threads()` for the device-wide resident thread cap, which launch planners and
-device-memory budgeters need. The query makes no driver call and cannot fail: opening the device fails with `Invalid`
-naming an attribute that cannot be read. The fake reports
-`fake::DEFAULT_ATTRIBUTES` until `FakeGpu::set_attributes` sets others; the fake module refuses a kernel opt-in above
-its opt-in limit.
 
 ## Releasing and re-opening a device
 
-A program can release a device completely and open it again in the same process, any number of times. After every holder
-below is dropped, the driver's primary context is gone (`Driver::primary_context_active(ordinal)` reports `false`), the
-process holds no memory on the card, and the next `CudaGpu::open` (or `Device::open`) makes a new context that works as the
-first did.
+A process can release a CUDA device completely (`Driver::primary_context_active(ordinal)` reports `false`) and reopen it cleanly any number of times by dropping strong `Arc<Device>` holders outward-in:
 
-**What holds the context.** The context is released when the last `Arc<Device>` goes. Holders, each directly or
-through another:
-- `CudaGpu`, and so everything that holds a `CudaGpu`: every `CudaStream` and shared `CudaQueue`
-  (a lane), every module and kernel, every graph and so a `GraphCache`'s entries, the shared
-  lane handles, and the retirement continuations of `retire_into`.
-- `LanePool` and `SharedLanes`: a pool kept alive keeps the context.
-- A work pool's frames that hold a lane pool, and a stage graph's frames that own a
-  pool or a stream.
-- `DeviceMemory`, `StreamPool`, `Vmm`, `PinnedHost`, `StreamCopier` and texture objects: they can outlive the gpu, and then they alone keep the context.
-- A `Mover` (its copiers), and the completion tokens of work in flight, until the work retires.
-- A call queued on a device's `DeferredCalls`. A `DeferredCalls` attached to
-  a lattice is held by the lattice until it is completed.
+1. Complete attached sources (`RetirePool`, `WorkPool`, `StageGraph`).
+2. Drop streams, shared lanes, `LanePool` / `SharedLanes`, `Mover`, and frames holding them (dropping streams waits for trailing work).
+3. Return leased device and pinned blocks to their backends, then drop `PinnedHost`, `DeviceMemory`, `StreamPool`, `Vmm`, `StreamCopier`, and `TexObject`.
+4. Drop kernels, modules, graphs, graph caches, and complete then drop any attached `DeferredCalls`.
+5. Drop `CudaGpu` and any remaining `Arc<Device>`.
 
-Not holders: a `Block` (a plain address and size), a marker, and the loaded driver
-and NVRTC.
+`Block`, `Marker`, `TensorMap`, `Driver::shared()`, and `Nvrtc::shared()` do not hold the context. The one case that retains the context for the process lifetime is an unrun `Continuation` whose stream was intentionally leaked because `RetirePool::complete()` stranded it before retirement arrived without a dead-letter handle (or its dead-letter channel refused the letter).
 
-**The order.** Drop outward in:
+## Fake device for deterministic tests
 
-1. Complete the source (`LatticeSource::complete`).
-2. Drop the lane pool and everything holding lanes: the streams and submitters, the `Mover`, and the work pool's frames
-   (complete the pool that is attached to a lattice, then drop it). Dropping a stream
-   waits for its device work.
-3. Return the blocks: free device and pinned blocks to their backends, then drop the backends (`DeviceMemory`, `PinnedHost`, `StreamPool`, `Vmm`, `StreamCopier`).
-4. Drop the kernels, modules, graphs and caches of graphs, and any deferral's queue: complete a `DeferredCalls` that is
-   attached to a lattice, then drop it.
-5. Drop the `CudaGpu` and every other `Arc<Device>`. The last drop releases the context, on the thread that drops it, and
-   waits for the driver to tear it down.
-
-**Out of order.** Nothing crashes; what is wrong is what stays.
-- A holder that outlives the rest keeps the context until that holder drops.
-- A stream dropped after the pool still waits for its own work, and a marker of a dropped pool is never reached.
-- A pinned or device block not returned to its backend before the backend drops is not freed by the backend. A block's address is a plain number: using it after its backend and device are gone is
-  the caller's error, which the crate cannot detect.
-
-**When the context is never released.** One case keeps it for the life of the process; `Driver::primary_context_active`
-reports `true` and a re-open gets the same context.
-- A stream dropped after a sticky fault or a lost context, while retirements it armed are outstanding. The fault is sticky for the context, so
-  the re-open meets the same fault; a program cannot recover in-process.
-
-**What the fake shows and does not.** `FakeContext` counts retains and releases across opens. The fake has no "gpu dropped, pinned
-host alive" except through `FakeContext::hold`, which stands for such a holder. Two opens of a `FakeContext` alive at once
-get separate memory, where a second retain of a live primary context shares the first's.
-
-## The fake device in residency and failure tests
-
-`FakeGpu` can stand in for a card in tests of code that loads, holds and gives up device memory. These are fake-only controls and
-records, beside `FakeGpu::alloc` and `free`:
-
-- **Bytes.** `bytes_held()` and `peak_bytes()` count what was allocated and not freed, and the most held at once.
-  `free_sized(addr, bytes)` frees an allocation only after checking that `addr` is live and its allocated size equals `bytes` (panicking on mismatch).
-  `set_capacity(Some(n))` gives the device a size: `try_alloc` then fails with `Err(Call)` named `OUT_OF_MEMORY` when the
-  allocation would hold more, and holds nothing. `free_bytes()` is the capacity less the bytes held. It is not `euhedral_memory`'s `Device::mem_info`: the fake counts the bytes
-  asked for. The capacity belongs to the `FakeContext`, so a re-open keeps it; the bytes held and the injections belong to
-  one open. The out-of-memory error has code 2: match on the code. `alloc` is
-  `try_alloc` that panics.
-- **Injected failures.** `fail_allocs(skip, count)` lets `skip` allocations through, then fails the next `count`;
-  `fail_module_loads(skip, count)` does the same for `Module::from_source` and `from_image`, which then return
-  `Err(Load)`. A call that fails changes nothing on the device.
-- **Who called.** `calls()` is `log()` with a `FakeCaller` for each operation: the thread, its name, the CPU the
-  submission ran on (where the platform tells) and a label. A frame that wants to be named wraps its work in
-  `let _label = FakeGpu::label_caller("name")`. `memory_log()`
-  lists each allocation and free in order with its caller.
-
-The caller is the one who put the operation on its lane, not the thread that stepped the device.
+Under feature `fake`, `FakeGpu` and `FakeContext` provide a wall-clock-free stepped device (`step`, `run_until_idle`) with residency tracking (`bytes_held`, `peak_bytes`, `free_bytes`, `free_sized`, `set_capacity`), failure injection (`fail_allocs`, `fail_module_loads`), kernel attributes (`define_with_local_bytes`, `set_kernel_occupancy`, `set_attributes`), context hold simulation (`FakeContext::hold`), and submission-time call logs (`FakeGpu::label_caller`, `calls`, `memory_log`).
 
 ## Features
 
 | Feature | What it adds |
 |---|---|
-| `fake` | `FakeGpu`: a deterministic device for tests of code built on this crate; `FakeContext` is its context, with bytes held, a capacity, injected allocation and module-load failures and the caller of each operation (see "The fake device in residency and failure tests"). |
-| `cuda` | The CUDA backend, on the driver and primary context `euhedral-memory` loads (`Driver::shared`): one library, one context. Linux and Windows. |
-
-The traits and the fake compile on every platform the workspace builds on.
+| `fake` | `FakeGpu` and `FakeContext`: deterministic stepped GPU backend for tests without GPU hardware. |
+| `cuda` | `CudaGpu` backend sharing `euhedral-memory`'s `Driver::shared` and primary-context `Device` (Linux and Windows). |
 
 ## Build and test
 
 ```sh
-mise exec -- cargo test -p euhedral-gpu                      # traits and the fake backend: no device needed
-mise exec -- cargo test -p euhedral-gpu --features cuda      # + the CUDA backend (its device tests pass without checking anything when there is no device)
-CUDA_HOME=/path/to/toolkit mise exec -- cargo test -p euhedral-gpu --features cuda   # + kernels compiled from source
+mise exec -- cargo test -p euhedral-gpu --features fake
+mise exec -- cargo test -p euhedral-gpu --features cuda
+CUDA_HOME=/path/to/toolkit mise exec -- cargo test -p euhedral-gpu --features cuda
 mise exec -- cargo run -p euhedral-gpu --features cuda --example graph_replay
 ```
-
-NVRTC is found through `EUHEDRAL_NVRTC` (a library file) or `CUDA_HOME` (a toolkit); without it, tests that compile from
-source skip and prebuilt images still load.
