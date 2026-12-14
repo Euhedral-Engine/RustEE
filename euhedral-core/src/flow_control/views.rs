@@ -185,16 +185,12 @@ impl Store {
 }
 
 /// The lattice's cells and its readers.
-///
-/// Thread safe. Owned by an [`UpstreamRegistry`]; writers update cells under a cold lifecycle lock
-/// while readers observe updates through per-thread views without locking.
-pub struct Views {
+pub(crate) struct Views {
     store: LifecycleMutex<Store>,
 }
 
 impl Views {
-    /// Creates an empty cell store with no registered readers.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             store: LifecycleMutex::new(Store {
                 next_reader: 1,
@@ -248,12 +244,6 @@ impl Views {
         };
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
         drop(replaced);
-    }
-}
-
-impl Default for Views {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

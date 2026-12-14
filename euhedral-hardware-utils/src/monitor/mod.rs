@@ -23,14 +23,13 @@ use crate::topology::TopologyMapper;
 use compat::LegacyAdapter;
 use dispatcher::LatestValueDispatcher;
 use engine::SampleStateEngine;
-use euhedral_data_structures::sync::{ClaimCell, HotScope, LifecycleMutex, Waiters};
+use euhedral_data_structures::sync::{ClaimCell, HotScope, LifecycleMutex, Mailbox, Waiters};
 use pressure::PressureState;
 use sampling::{DetailedSnapshotProvider, SystemSnapshotProvider};
 use std::cell::RefCell;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
@@ -214,23 +213,12 @@ struct Shared {
     /// Single-slot wait-free mailbox for the latest utilization produced on the tick path.
     ///
     /// Written only while holding the `evaluation` claim and drained only while holding `last`, so
-    /// every swap transfers exclusive `Box` ownership and `last` advances monotonically.
-    latest_pending: AtomicPtr<Arc<HardwareUtilization>>,
+    /// `last` advances monotonically.
+    latest_pending: Mailbox<Arc<HardwareUtilization>>,
     /// Cold latest utilization cache drained from `latest_pending` by `utilization()`; never
     /// touched by the tick path.
     last: LifecycleMutex<Option<Arc<HardwareUtilization>>>,
     dispatcher: LatestValueDispatcher<Arc<HardwareUtilization>>,
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let raw = *self.latest_pending.get_mut();
-        if !raw.is_null() {
-            // SAFETY: `&mut self` guarantees exclusive access, and any non-null pointer in
-            // `latest_pending` came from `Box::into_raw` in `publish_utilization`.
-            drop(unsafe { Box::from_raw(raw) });
-        }
-    }
 }
 
 thread_local! {
@@ -268,28 +256,18 @@ impl Shared {
         }
     }
 
-    /// Publishes the latest utilization into the wait-free mailbox, dropping any superseded box.
+    /// Publishes the latest utilization into the wait-free mailbox, dropping any superseded value.
     ///
     /// Must be called while holding the `evaluation` claim so publications arrive in order.
     fn publish_utilization(&self, utilization: Arc<HardwareUtilization>) {
-        let raw = Box::into_raw(Box::new(utilization));
-        let old = self.latest_pending.swap(raw, Ordering::AcqRel);
-        if !old.is_null() {
-            // SAFETY: Every non-null pointer in `latest_pending` came from `Box::into_raw` here,
-            // and `swap` transferred exclusive ownership of `old` to this thread.
-            drop(unsafe { Box::from_raw(old) });
-        }
+        self.latest_pending.replace(utilization);
     }
 
     /// Cold read: drains any pending utilization from `latest_pending` into `last` and clones it.
     fn read_last(&self) -> Option<Arc<HardwareUtilization>> {
         let mut last = self.last.lock();
-        let raw = self.latest_pending.swap(ptr::null_mut(), Ordering::AcqRel);
-        if !raw.is_null() {
-            // SAFETY: Every non-null pointer in `latest_pending` came from `Box::into_raw` in
-            // `publish_utilization`, and `swap` transferred exclusive ownership of `raw` to this
-            // thread while `self.last` serializes all readers.
-            *last = Some(*unsafe { Box::from_raw(raw) });
+        if let Some(latest) = self.latest_pending.take() {
+            *last = Some(latest);
         }
         last.clone()
     }
@@ -563,7 +541,7 @@ impl ResourceMonitor {
                     pressure: PressureState::new(span).expect("span is at least 1"),
                     failures: 0,
                 }),
-                latest_pending: AtomicPtr::new(ptr::null_mut()),
+                latest_pending: Mailbox::new(),
                 last: LifecycleMutex::new(None),
                 dispatcher,
             }),

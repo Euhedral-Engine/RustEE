@@ -30,13 +30,13 @@ pub use hot_source::LatticeHotSource;
 pub use placement::{Placement, PlacementPolicy, PlacementView, SetBeforeStart};
 pub use registry::{ThreadQueueHandle, UpstreamRegistry};
 pub use upstream_queue::{
-    Claim, PullBucketDivisionMode, UpstreamHandle, UpstreamQueue, decay_contention,
+    Claim, ClaimKey, PullBucketDivisionMode, UpstreamHandle, UpstreamQueue, decay_contention,
 };
 pub use vertex::{
     IngestError, LatticeClosed, LatticeVertex, Router, RoutingFunction, RoutingState,
     UpstreamInterceptor, route_by_hash,
 };
-pub use views::{Cell, View, ViewHandle, Views};
+pub use views::{Cell, View, ViewHandle};
 
 /// How close to its [origin](crate::frames::FrameHeader::origin) a frame must stay.
 ///

@@ -200,7 +200,7 @@ pub fn ranges(ids: impl IntoIterator<Item = usize>) -> String {
     };
     for id in ids {
         open = match open {
-            Some((start, prev)) if id == prev + 1 => Some((start, id)),
+            Some((start, prev)) if prev.checked_add(1) == Some(id) => Some((start, id)),
             Some(range) => {
                 flush(&mut text, range);
                 Some((id, id))

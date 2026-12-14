@@ -11,6 +11,7 @@ use std::cell::Cell;
 use std::f64::consts::LN_2;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// What one worker observes of the handle it is servicing: whether a frame was routed through that
@@ -85,13 +86,60 @@ fn satisfied_request() -> u64 {
     FlowContext::with(|context| context.map_or(0, |context| context.satisfied_request()))
 }
 
+/// Monotonic id generator for [`ClaimKey`]s. Zero is reserved for the default
+/// [`UpstreamHandle::try_acquire`].
+static CLAIM_IDS: AtomicU64 = AtomicU64::new(1);
+
+/// Unforgeable capability that mints and verifies [`Claim`]s for one [`UpstreamHandle`].
+///
+/// Not `Copy` or `Clone`: each handle constructs its own `ClaimKey`, calls [`mint`](Self::mint)
+/// when [`UpstreamHandle::try_acquire`] succeeds, and verifies callers with [`owns`](Self::owns)
+/// in [`UpstreamHandle::pull`], [`UpstreamHandle::request`], and [`UpstreamHandle::release`].
+///
+/// Thread safe.
+#[derive(Debug)]
+pub struct ClaimKey(u64);
+
+impl ClaimKey {
+    /// Allocates a fresh, globally unique claim key.
+    pub fn new() -> Self {
+        let id = CLAIM_IDS.fetch_add(1, Ordering::Relaxed);
+        assert!(id != 0, "claim key ids exhausted");
+        Self(id)
+    }
+
+    /// Mints a [`Claim`] owned by this key.
+    #[inline]
+    pub fn mint(&self) -> Claim {
+        Claim::new(self.0)
+    }
+
+    /// Returns whether `claim` was minted by this key.
+    #[inline]
+    pub fn owns(&self, claim: &Claim) -> bool {
+        claim.owner() == self.0
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for ClaimKey {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The proof that a worker holds a handle's claim.
 ///
 /// [`UpstreamHandle::try_acquire`] returns one when it takes the claim. [`pull`](UpstreamHandle::pull)
 /// and [`request`](UpstreamHandle::request) borrow it, and [`release`](UpstreamHandle::release)
 /// consumes it, so a handle's source is entered only by the worker that holds the claim, and the
-/// claim is given back only by that worker. A claim names the handle it was taken from: another
-/// handle refuses it.
+/// claim is given back only by that worker. A claim can only be minted through a [`ClaimKey`], so
+/// callers cannot forge a claim for another handle, and each handle verifies ownership via
+/// [`ClaimKey::owns`].
 ///
 /// A claim that is dropped without `release` leaves its handle claimed for good.
 #[derive(Debug)]
@@ -102,12 +150,12 @@ pub struct Claim {
 
 impl Claim {
     /// A claim on the handle that calls itself `owner`.
-    pub fn new(owner: u64) -> Self {
+    pub(crate) fn new(owner: u64) -> Self {
         Self { owner }
     }
 
     /// The identity of the handle this claim was taken from.
-    pub fn owner(&self) -> u64 {
+    pub(crate) fn owner(&self) -> u64 {
         self.owner
     }
 }

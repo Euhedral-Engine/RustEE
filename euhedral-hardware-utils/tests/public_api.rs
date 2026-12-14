@@ -67,6 +67,11 @@ fn cpu_set_from_owned_words_and_topology_ranges() {
     assert_eq!(ranges([]), "");
     assert_eq!(ranges([3]), "3");
     assert_eq!(ranges([0, 1, 2, 5, 7, 8]), "0-2,5,7-8");
+    assert_eq!(
+        ranges([usize::MAX, 0]),
+        format!("{},0", usize::MAX),
+        "usize::MAX followed by 0 must not overflow"
+    );
 
     let mapper = TopologyMapper::new();
     assert!(mapper.topology().cpu_count() >= 1);

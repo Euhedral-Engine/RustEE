@@ -72,6 +72,7 @@ pub use registry::{Meter, MeterSource, MeterValue, MetricsRegistry, MetricsSnaps
 
 use euhedral_data_structures::atomics::CachePadded;
 use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -170,21 +171,32 @@ fn time_execute_slow<R>(execute: impl FnOnce() -> R) -> R {
     })
 }
 
-/// While held, [`time_execute`] on this thread records into a worker's meters.
-pub struct ServiceTimeSink(());
+/// While held, [`time_execute`] on this thread records into a worker's meters, restoring any
+/// previously installed sink on drop.
+///
+/// Thread-bound (`!Send`, `!Sync`): must drop on the thread that called [`install`](Self::install).
+#[must_use = "the sink is restored when the guard drops"]
+pub struct ServiceTimeSink {
+    previous: Option<Arc<CachePadded<ExecutionMetrics>>>,
+    _not_send_sync: PhantomData<*const ()>,
+}
 
 impl ServiceTimeSink {
-    /// Makes `metrics` this thread's sink until the guard drops.
+    /// Makes `metrics` this thread's sink until the guard drops, restoring any prior sink when
+    /// nested installs return or unwind.
     pub fn install(metrics: Arc<CachePadded<ExecutionMetrics>>) -> Self {
         SINKS_INSTALLED.store(true, Ordering::Relaxed);
-        SINK.set(Some(metrics));
-        Self(())
+        let previous = SINK.replace(Some(metrics));
+        Self {
+            previous,
+            _not_send_sync: PhantomData,
+        }
     }
 }
 
 impl Drop for ServiceTimeSink {
     fn drop(&mut self) {
-        SINK.set(None);
+        SINK.set(self.previous.take());
     }
 }
 
@@ -269,11 +281,12 @@ impl ExecutionMetrics {
         &self.registry
     }
 
-    /// Counts `frames` more frames run. Only the worker whose meters these are calls it; readers load the count.
+    /// Counts `frames` more frames run, saturating at `u64::MAX`. Only the worker whose meters
+    /// these are calls it; readers load the count.
     #[inline]
     pub fn record_frames(&self, frames: u64) {
         self.frames.store(
-            self.frames.load(Ordering::Relaxed) + frames,
+            self.frames.load(Ordering::Relaxed).saturating_add(frames),
             Ordering::Relaxed,
         );
     }

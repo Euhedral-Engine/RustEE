@@ -748,30 +748,18 @@ fn utilization_mailbox_publishes_replaces_and_drains_without_leaking() {
     // Cold read drains `latest_pending` into `last` and returns `u2`.
     let read = monitor.utilization().expect("mailbox held u2");
     assert_eq!(read.timestamp_ns, 20);
-    assert!(
-        monitor
-            .shared
-            .latest_pending
-            .load(Ordering::Acquire)
-            .is_null()
-    );
+    assert!(monitor.shared.latest_pending.is_empty_seq_cst());
     drop(read);
     assert_eq!(w2.strong_count(), 1, "retained in cold `last` cache");
 
-    // Leave `u3` undrained in `latest_pending` and drop the monitor: `Shared::drop` must free it.
+    // Leave `u3` undrained in `latest_pending` and drop the monitor: `Mailbox::drop` must free it.
     let u3 = make(30);
     let w3 = Arc::downgrade(&u3);
     {
         let _hot = HotScope::enter();
         monitor.shared.publish_utilization(u3);
     }
-    assert!(
-        !monitor
-            .shared
-            .latest_pending
-            .load(Ordering::Acquire)
-            .is_null()
-    );
+    assert!(!monitor.shared.latest_pending.is_empty_seq_cst());
     let shared_weak = Arc::downgrade(&monitor.shared);
     drop(monitor);
     // Wait for the dispatcher's close hook to drop its transient `Arc<Shared>` and for

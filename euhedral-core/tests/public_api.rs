@@ -30,9 +30,9 @@ use euhedral_core::flow_control::hot_receiver::LatticeHotReceiver;
 use euhedral_core::flow_control::hot_source::LatticeHotSource;
 use euhedral_core::flow_control::placement::Placement;
 use euhedral_core::flow_control::registry::{ThreadQueueHandle, UpstreamRegistry};
-use euhedral_core::flow_control::upstream_queue::{Claim, PullBucketDivisionMode};
+use euhedral_core::flow_control::upstream_queue::{ClaimKey, PullBucketDivisionMode};
 use euhedral_core::flow_control::vertex::{LatticeVertex, Router};
-use euhedral_core::flow_control::views::{ViewHandle, Views};
+use euhedral_core::flow_control::views::ViewHandle;
 use euhedral_core::frames::array::ArrayFrame;
 use euhedral_core::frames::benchmark::BenchmarkFrame;
 use euhedral_core::frames::callback::CallbackFrame;
@@ -63,7 +63,7 @@ use euhedral_core::metrics::flow::{FlowStats, PublishedFlow};
 use euhedral_core::metrics::histogram::Histogram;
 use euhedral_core::metrics::registry::{Meter, MeterSource, MeterValue, MetricsRegistry};
 use euhedral_core::metrics::{
-    CacheMetrics, ExecutionMetrics, MetricsConfig, ServiceTimeSink, time_execute,
+    CacheMetrics, ExecutionMetrics, FRAMES_SUFFIX, MetricsConfig, ServiceTimeSink, time_execute,
 };
 use euhedral_core::utils::average_flow::AverageFlow;
 use euhedral_core::utils::flow_context::FlowContext;
@@ -128,8 +128,10 @@ fn metrics_extension_points_register_record_and_remove() {
     );
 
     let exec_metrics = ExecutionMetrics::new(&cfg, 0, 0).expect("registry is present");
+    let inner_metrics = ExecutionMetrics::new(&cfg, 0, 1).expect("registry is present");
     assert!(Arc::ptr_eq(exec_metrics.registry(), &registry));
     exec_metrics.record_frames(3);
+    exec_metrics.record_frames(u64::MAX);
     exec_metrics.record_service_time(Duration::from_nanos(250));
     exec_metrics.report_throughput(0.001);
     let stats = FlowStats {
@@ -142,18 +144,34 @@ fn metrics_extension_points_register_record_and_remove() {
     exec_metrics.publish_service_time(&stats);
     exec_metrics.publish_throughput(&stats);
 
+    // Nested ServiceTimeSink installs record into the inner sink while active and restore the
+    // outer sink when the inner guard drops.
     {
-        let _sink = ServiceTimeSink::install(Arc::clone(&exec_metrics));
-        let out = time_execute(|| 123u32);
-        assert_eq!(out, 123);
+        let _outer = ServiceTimeSink::install(Arc::clone(&exec_metrics));
+        assert_eq!(time_execute(|| 123u32), 123);
+        {
+            let _inner = ServiceTimeSink::install(Arc::clone(&inner_metrics));
+            assert_eq!(time_execute(|| 456u32), 456);
+        }
+        assert_eq!(time_execute(|| 789u32), 789);
     }
     let (timed_count, timed_sum) = exec_metrics.service_time_totals();
-    assert_eq!(timed_count, 2);
+    assert_eq!(timed_count, 3);
     assert!(timed_sum >= 250.0);
+    let (inner_count, _) = inner_metrics.service_time_totals();
+    assert_eq!(inner_count, 1);
 
     let mut meters = Vec::new();
     exec_metrics.collect(1, &mut meters);
     assert_eq!(meters.len(), 6);
+    assert_eq!(
+        meters
+            .iter()
+            .find(|m| m.name.ends_with(FRAMES_SUFFIX))
+            .and_then(Meter::counter),
+        Some(u64::MAX),
+        "record_frames must saturate at u64::MAX"
+    );
 
     let cache_metrics = CacheMetrics::new(&cfg, 0, 0).expect("registry is present");
     assert!(Arc::ptr_eq(cache_metrics.registry(), &registry));
@@ -263,7 +281,6 @@ fn control_plane_countdown_decision_tree_participation_and_locality() {
 #[test]
 fn flow_control_router_edge_handles_and_claim_public_api() {
     let registry = UpstreamRegistry::with_topology(2, CpuSet::range(0, 2));
-    let _views = Views::new();
 
     // Register current thread as worker so view_handle and thread_queue_handle both resolve.
     registry.register();
@@ -278,8 +295,14 @@ fn flow_control_router_edge_handles_and_claim_public_api() {
     );
     registry.remove_thread();
 
-    let claim = Claim::new(99);
-    assert_eq!(claim.owner(), 99);
+    let key_a = ClaimKey::new();
+    let key_b = ClaimKey::default();
+    let claim_a = key_a.mint();
+    let claim_b = key_b.mint();
+    assert!(key_a.owns(&claim_a));
+    assert!(!key_a.owns(&claim_b));
+    assert!(key_b.owns(&claim_b));
+    assert!(!key_b.owns(&claim_a));
 
     let vertex = LatticeVertex::with_router(&registry, "custom", 2, Router::ByHash, None);
     assert_eq!(vertex.name(), "custom");
@@ -414,6 +437,20 @@ fn utils_random_task_pool_stop_watch_frame_factory_and_ingest_defaults() {
         .with_cache_directory(Arc::clone(&dir));
     let fragment = ControlPlaneFragment::new(&FragmentConfig::default(), &clone_cfg).unwrap();
     assert!(fragment.await_executors(Duration::ZERO));
+    let cache = fragment.cache();
+    registry.register();
+    let queue_handle = registry
+        .thread_queue_handle()
+        .expect("registered worker has queue handle");
+    assert_eq!(
+        queue_handle.with(|q| {
+            let pulled = cache.upstream_pull_on(q, |_| {}, 0);
+            cache.request_on(q, 0);
+            pulled
+        }),
+        Some(0)
+    );
+    registry.remove_thread();
 
     let shard = ControlPlaneShard::new(
         &dir,
