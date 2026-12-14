@@ -1024,6 +1024,32 @@ impl<H: HttpService> TcpConnSource<H> {
         }
     }
 
+    pub(crate) fn end_stream(
+        &self,
+        state: &mut TcpConnState<H>,
+        stream: ActiveStream,
+        reason: StreamAbortReason,
+    ) {
+        stream.close_tx_budget();
+        stream.cancel_handle.cancel();
+        if stream.method.is_client_streaming() && !stream.request_ended {
+            // The stream's own kill switch is set above, and a frame carrying it would be
+            // dropped unrun: the notice rides a live switch of its own.
+            let mut dispatch = clone_stream_dispatch(&stream);
+            dispatch.kill_switch = Arc::new(AtomicBool::new(false));
+            self.emit_stream_frame_from_dispatch(
+                state,
+                &dispatch,
+                ServerInbound::StreamAborted { reason },
+                true,
+                0,
+            );
+        }
+        if let Some(src) = &stream.subgraph_source {
+            src.complete();
+        }
+    }
+
     fn end_streams(
         &self,
         state: &mut TcpConnState<H>,
@@ -1031,24 +1057,7 @@ impl<H: HttpService> TcpConnSource<H> {
         reason: StreamAbortReason,
     ) {
         for stream in streams {
-            stream.close_tx_budget();
-            stream.cancel_handle.cancel();
-            if stream.method.is_client_streaming() && !stream.request_ended {
-                // The stream's own kill switch is set above, and a frame carrying it would be
-                // dropped unrun: the notice rides a live switch of its own.
-                let mut dispatch = clone_stream_dispatch(&stream);
-                dispatch.kill_switch = Arc::new(AtomicBool::new(false));
-                self.emit_stream_frame_from_dispatch(
-                    state,
-                    &dispatch,
-                    ServerInbound::StreamAborted { reason },
-                    true,
-                    0,
-                );
-            }
-            if let Some(src) = &stream.subgraph_source {
-                src.complete();
-            }
+            self.end_stream(state, stream, reason);
         }
     }
 
@@ -1223,25 +1232,6 @@ impl<H: HttpService> TcpConnSource<H> {
         {
             head.headers.push(KnownHeader::AltSvc, alt_svc.clone());
         }
-    }
-
-    #[cfg(feature = "http2")]
-    pub(crate) fn emit_stream_frame(
-        &self,
-        state: &mut TcpConnState<H>,
-        stream: &ActiveStream,
-        inbound: ServerInbound,
-        end_of_stream: bool,
-        consumed_bytes: u32,
-    ) {
-        let dispatch = clone_stream_dispatch(stream);
-        self.emit_stream_frame_from_dispatch(
-            state,
-            &dispatch,
-            inbound,
-            end_of_stream,
-            consumed_bytes,
-        );
     }
 
     pub(crate) fn emit_stream_frame_from_dispatch(
