@@ -196,11 +196,6 @@ impl UpdateGate {
         self.state.load(Ordering::SeqCst) & GATE_CLOSED_BIT != 0
     }
 
-    #[cfg(test)]
-    fn is_resetting(&self) -> bool {
-        self.state.load(Ordering::Acquire) & GATE_RESETTING_BIT != 0
-    }
-
     /// Enters the gate for an update or shard task, returning `None` if closing or resetting.
     fn try_enter(&self) -> Option<UpdateGateGuard<'_>> {
         let mut state = self.state.load(Ordering::Acquire);

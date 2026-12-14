@@ -114,11 +114,6 @@ impl MetricsRegistry {
         }
         MetricsSnapshot { meters }
     }
-
-    #[cfg(test)]
-    pub(super) fn entry_count(&self) -> usize {
-        self.sources.lock().map.len()
-    }
 }
 
 impl PartialEq for MetricsRegistry {
@@ -274,3 +269,7 @@ impl MetricsSnapshot {
         self.ending_with(super::CAP_FACTOR_SUFFIX)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/metrics/registry.rs"]
+mod tests;

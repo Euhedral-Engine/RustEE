@@ -544,24 +544,6 @@ impl WinTransport {
         self.routes.clear(handle);
     }
 
-    /// Stray completion count observed by this transport (for tests).
-    #[cfg(test)]
-    pub(crate) fn stray_count(&self) -> usize {
-        self.strays.load(Ordering::Relaxed)
-    }
-
-    /// Whether file reads and writes route through IoRing (for tests).
-    #[cfg(test)]
-    pub(crate) fn ring_use(&self) -> (bool, bool) {
-        (self.ring_files, self.ring_files)
-    }
-
-    /// Records that a handle joined the port externally (for tests).
-    #[cfg(test)]
-    fn mark_joined(&self, handle: Handle) {
-        self.routes.claim(handle, RouteState::Joined);
-    }
-
     fn piece_u32(&self, n: usize) -> u32 {
         u32::try_from(n.min(self.max_piece)).unwrap_or(u32::MAX)
     }

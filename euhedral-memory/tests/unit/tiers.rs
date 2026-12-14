@@ -4,6 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
+impl Mover {
+    pub(super) fn record_index_step(&self) {
+        self.index_steps.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 const SLOT: u64 = 4096;
 
 struct StopGuard<'a>(&'a AtomicBool);

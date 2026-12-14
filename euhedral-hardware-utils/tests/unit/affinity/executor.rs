@@ -1,6 +1,12 @@
 use super::*;
 use std::sync::{Mutex, mpsc};
 
+impl PinnedThreadExecutor {
+    fn active_tasks(&self) -> usize {
+        self.inner.control.lock().tasks.len()
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

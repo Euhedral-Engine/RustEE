@@ -179,11 +179,6 @@ impl PressureState {
         });
         value
     }
-
-    #[cfg(test)]
-    fn values(&self) -> impl Iterator<Item = f64> + '_ {
-        self.cells.iter().flatten().map(|cell| cell.value)
-    }
 }
 
 /// Evaluates `sample` at `evaluation_ns`, updating `state`.

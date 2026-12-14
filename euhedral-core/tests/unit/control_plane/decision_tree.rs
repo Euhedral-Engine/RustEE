@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::TimingProvider;
-use crate::flow_control::note_routed_push;
+use crate::flow_control::upstream_queue::note_routed_push;
 use crate::flow_control::{Claim, UpstreamHandle, UpstreamRegistry};
 use crate::frames::FrameBox;
 use euhedral_hardware_utils::util::CpuSet;

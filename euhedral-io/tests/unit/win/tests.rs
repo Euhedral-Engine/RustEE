@@ -31,6 +31,23 @@ use crate::{
     IoDoneOwned, LimitPassed, OpId, OpenSpec, Region, Request, SubmitRefused, Then,
 };
 
+impl WinTransport {
+    /// Stray completion count observed by this transport (for tests).
+    pub(crate) fn stray_count(&self) -> usize {
+        self.strays.load(Ordering::Relaxed)
+    }
+
+    /// Whether file reads and writes route through IoRing (for tests).
+    pub(crate) fn ring_use(&self) -> (bool, bool) {
+        (self.ring_files, self.ring_files)
+    }
+
+    /// Records that a handle joined the port externally (for tests).
+    pub(super) fn mark_joined(&self, handle: Handle) {
+        self.routes.claim(handle, RouteState::Joined);
+    }
+}
+
 /// A completion frame: carries what the operation ended with.
 struct Done {
     done: Option<IoDone>,

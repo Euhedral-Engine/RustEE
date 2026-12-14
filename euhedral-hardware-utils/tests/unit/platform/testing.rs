@@ -1,5 +1,14 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::macos::Sysctl;
+
+impl Sysctl for HashMap<&str, u64> {
+    fn integer(&self, name: &str) -> Option<u64> {
+        self.get(name).copied()
+    }
+}
 
 /// A fresh directory removed on drop.
 pub(crate) struct TempDir(PathBuf);

@@ -10,7 +10,9 @@ use bytes::Bytes;
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{
+    AbstractExecutor, KeyPacing, LatticeReceiver, LatticeSource, LatticeTerminal,
+};
 use euhedral_core::impls::{BaseCloneableObject, DefaultExecutor};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_data_structures::sync::Callback;
@@ -27,6 +29,16 @@ use crate::{
     AsyncIoOptions, Buf, Cancelled, DirEntry, DirEntryKind, IoBackend, IoBuf, IoDone,
     IoDoneVectored, LimitPassed, OpId, OpenSpec, OwnedSlice, Then, VectoredBuf,
 };
+
+impl<T: Transport> IoStageEngine<T> {
+    /// First partition's readiness pacing state, if pacing is enabled (test introspection).
+    pub(crate) fn first_pacing(&self) -> Option<&KeyPacing> {
+        self.shared
+            .pacing
+            .as_deref()
+            .and_then(|slots| slots.first())
+    }
+}
 
 struct ResultFrame<T> {
     value: Option<T>,

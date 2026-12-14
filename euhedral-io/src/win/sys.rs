@@ -378,19 +378,6 @@ impl Overlapped {
         }
     }
 
-    /// The kernel's writes of a completed call (for the simulated `Sys`).
-    ///
-    /// # Safety
-    /// As [`load_internal`](Self::load_internal), and no other thread reads it at once.
-    #[cfg(test)]
-    pub(crate) unsafe fn store_result(ov: *mut Self, status: usize, bytes: usize) {
-        // SAFETY: by this function's contract.
-        unsafe {
-            AtomicUsize::from_ptr(&raw mut (*ov).internal_high).store(bytes, Ordering::Release);
-            AtomicUsize::from_ptr(&raw mut (*ov).internal).store(status, Ordering::Release);
-        }
-    }
-
     /// Cleared for a new operation at `offset` (for handles that have a file position).
     pub(crate) fn reset(&mut self, offset: u64) {
         *self = Self {
@@ -514,11 +501,6 @@ impl SockAddr {
                 format!("unsupported Windows sockaddr family {other}"),
             )),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn family(&self) -> u16 {
-        u16::from_ne_bytes([self.bytes[0], self.bytes[1]])
     }
 }
 
@@ -885,3 +867,7 @@ pub(crate) fn socket_status_error(status: i32) -> Option<i32> {
 pub(crate) fn is_end_of_file(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(38 | 109))
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/win/sys.rs"]
+mod tests;

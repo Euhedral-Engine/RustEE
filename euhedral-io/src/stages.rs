@@ -3583,15 +3583,6 @@ impl<T: Transport> IoStageEngine<T> {
         self.shared.unreaped.load(Ordering::Acquire)
     }
 
-    /// First partition's readiness pacing state, if pacing is enabled (test introspection).
-    #[cfg(test)]
-    pub(crate) fn first_pacing(&self) -> Option<&KeyPacing> {
-        self.shared
-            .pacing
-            .as_deref()
-            .and_then(|slots| slots.first())
-    }
-
     /// Whether the engine is closing or closed (`complete_gracefully`, `complete`, or kill).
     pub(crate) fn is_closing(&self) -> bool {
         self.shared.closing.load(Ordering::Acquire)

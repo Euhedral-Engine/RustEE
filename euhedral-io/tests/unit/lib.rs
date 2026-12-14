@@ -11,20 +11,69 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use euhedral_core::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
-use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{
+    AbstractExecutor, KeyPacing, LatticeReceiver, LatticeSource, LatticeTerminal,
+};
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
 use euhedral_graph::Timeline;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::AsyncIoInner;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use super::Platform;
 use super::stages::{DirectSubmitResult, IoStageEngine};
 use super::transport::{
     BlockingStepResult, CancelBinder, CompletionTarget, DirectCompletion, DirectKind, IoTimeline,
     PollEmit, PrimitiveOp, StepOutcome, SubmitPrimitiveError, Transport,
 };
+#[cfg(windows)]
+use super::win::WinTransport;
 use super::{
     AsyncIo, AsyncIoOptions, Buf, Continuation, DirEntry, IoBackend, IoBuf, IoDone, IoDoneOwned,
     IoMemory, MAX_PIECE, OpId, OpOptions, OpenSpec, RawFile, RawSock, ReadOptions, Refused, Then,
 };
+
+impl AsyncIo {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn from_engine(engine: Platform) -> Arc<Self> {
+        Self::from_engine_with(engine, AsyncIoOptions::default())
+    }
+
+    /// Builds an unattached `AsyncIo` around `engine` with validated `options` (tests).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn from_engine_with(engine: Platform, options: AsyncIoOptions) -> Arc<Self> {
+        Self::build_with(engine, options, None).expect("validated test options")
+    }
+
+    /// Builds an unattached `AsyncIo` around `transport` with validated `options` (tests).
+    #[cfg(windows)]
+    pub(crate) fn from_transport_with(
+        transport: Arc<WinTransport>,
+        options: AsyncIoOptions,
+    ) -> Arc<Self> {
+        let engine =
+            IoStageEngine::unattached(transport, &options).expect("validated test options");
+        Arc::new(Self {
+            engine,
+            options,
+            attached: false,
+        })
+    }
+
+    /// First partition's readiness pacing state, if enabled (test introspection).
+    pub(crate) fn first_pacing(&self) -> Option<&KeyPacing> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        match &self.inner {
+            AsyncIoInner::Uring(engine) => engine.first_pacing(),
+            AsyncIoInner::Positional(engine) => engine.first_pacing(),
+        }
+        #[cfg(windows)]
+        {
+            self.engine.first_pacing()
+        }
+    }
+}
 
 #[derive(Default)]
 struct Record {
