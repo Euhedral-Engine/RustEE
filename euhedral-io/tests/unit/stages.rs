@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -2633,9 +2633,11 @@ fn graceful_shutdown_completes_immediately_with_long_deadline_op_finished_early(
     assert!(engine.is_complete());
     assert!(rx.is_completed());
     assert_eq!(fired.load(Ordering::SeqCst), 1, "the callback ran once");
-    // The orphaned timer is the one quantum the graph still counts: graceful completion ends the graph over it.
+    // The orphaned deadline timer retired cleanly before the graph completed.
     assert_eq!(engine.live(), 0);
-    assert_eq!(raw_live.load(Ordering::SeqCst), 1);
+    assert_eq!(engine.graph.live(), 0);
+    assert_eq!(raw_live.load(Ordering::SeqCst), 0);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -3167,4 +3169,335 @@ fn hand_driven_reap_completes_graceful_close_and_staged_kill_without_source_hand
     assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
     assert_eq!(seen.live.load(Ordering::SeqCst), 0);
     assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn hand_driven_graceful_close_retires_orphaned_long_deadline_timer() {
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    let options = unpaced_options(Clock::stepped(clock));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
+    let submitted = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 78 },
+            IoBuf {
+                bytes: vec![0; 4],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| result_frame(951, done))),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(submitted, DirectSubmitResult::Direct(_)));
+
+    // Park the DeadlineTimer on RetryAt(+10s) without advancing the stepped clock.
+    assert_eq!(engine.reap(), 0);
+    assert_eq!(engine.graph.live(), 1);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 1);
+
+    let raw_live = Arc::new(AtomicUsize::new(usize::MAX));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (probe, record, runs) = (Arc::downgrade(&engine), raw_live.clone(), fired.clone());
+    assert!(
+        engine
+            .on_complete(Box::new(move || {
+                record.store(probe.upgrade().unwrap().graph.live(), Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+
+    engine.complete_gracefully();
+    assert!(!engine.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+    assert_eq!(engine.reap(), 1);
+    let mut pulled = Vec::new();
+    assert_eq!(
+        engine.pull(&mut |frame| pulled.push(frame), &mut |_| false, 4),
+        1
+    );
+    assert_eq!(
+        take_result::<IoDone>(pulled.pop().unwrap()).result.unwrap(),
+        4
+    );
+    assert_eq!(engine.pending(), 0);
+
+    // One more reap retires the killed timer and completes the engine without advancing the clock.
+    assert_eq!(engine.reap(), 0);
+    assert!(engine.is_complete());
+    assert_eq!(engine.live(), 0);
+    assert_eq!(engine.graph.live(), 0);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 0);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert_eq!(raw_live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn kill_all_and_complete_retires_parked_long_deadline_timer() {
+    // 1. Unattached source with pending == 0 and a parked +10s DeadlineTimer.
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    let options = unpaced_options(Clock::stepped(clock));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+    let source = engine.source().expect("unattached source");
+    let rx = Arc::new(Receiver::default());
+    source.clone().add_downstream(rx.clone());
+
+    let submitted = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 79 },
+            IoBuf {
+                bytes: vec![0; 4],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|done| result_frame(952, done))),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(submitted, DirectSubmitResult::Direct(_)));
+
+    // Park the timer on RetryAt(+10s), then complete the op early so only the timer stays live.
+    for _ in 0..2 {
+        let mut step_frames = Vec::new();
+        source.pull(&mut |f| step_frames.push(f), &mut |_| false, 64);
+        for frame in step_frames {
+            DefaultExecutor::new().run(frame);
+        }
+    }
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+    let frames = drive_unattached(&source, &rx, &[952]);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(engine.pending(), 0);
+    assert_eq!(engine.graph.live(), 1);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 1);
+
+    let raw_live = Arc::new(AtomicUsize::new(usize::MAX));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (probe, record, runs) = (Arc::downgrade(&engine), raw_live.clone(), fired.clone());
+    assert!(
+        engine
+            .on_complete(Box::new(move || {
+                record.store(probe.upgrade().unwrap().graph.live(), Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+
+    engine.kill_all_and_complete();
+    assert!(!engine.is_complete());
+    let extra = drive_unattached(&source, &rx, &[]);
+    assert!(extra.is_empty());
+    assert!(engine.is_complete());
+    assert!(rx.is_completed());
+    assert_eq!(engine.live(), 0);
+    assert_eq!(engine.graph.live(), 0);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 0);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert_eq!(raw_live.load(Ordering::SeqCst), 0);
+
+    // 2. Hand-driven reap() with an in-flight direct op and its parked +10s DeadlineTimer.
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    transport.set_complete_on_cancel(true);
+    let options = unpaced_options(Clock::stepped(clock));
+    let engine = IoStageEngine::unattached(transport.clone(), &options).unwrap();
+
+    let submitted = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 80 },
+            IoBuf {
+                bytes: vec![0; 4],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(|_| {
+                panic!("killed direct op must not run its continuation");
+            })),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(submitted, DirectSubmitResult::Direct(_)));
+    assert_eq!(engine.reap(), 0);
+    assert_eq!(engine.graph.live(), 1);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 1);
+
+    let raw_live = Arc::new(AtomicUsize::new(usize::MAX));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (probe, record, runs) = (Arc::downgrade(&engine), raw_live.clone(), fired.clone());
+    assert!(
+        engine
+            .on_complete(Box::new(move || {
+                record.store(probe.upgrade().unwrap().graph.live(), Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+            }))
+            .is_ok()
+    );
+
+    engine.kill_all_and_complete();
+    assert!(!engine.is_complete());
+    let _ = engine.reap();
+    assert!(engine.is_complete());
+    assert_eq!(engine.pending(), 0);
+    assert_eq!(engine.live(), 0);
+    assert_eq!(engine.graph.live(), 0);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 0);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert_eq!(raw_live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn attached_graceful_close_retires_orphaned_long_deadline_timer() {
+    struct NotifyFrame<T> {
+        value: Option<T>,
+        tx: Option<mpsc::Sender<T>>,
+    }
+
+    impl<T: Send + 'static> Frame for NotifyFrame<T> {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            if let (Some(tx), Some(value)) = (self.tx.take(), self.value.take()) {
+                let _ = tx.send(value);
+            }
+            Ok(())
+        }
+    }
+
+    let park = Duration::from_micros(100);
+    let idle = IdlePolicy::fixed(park, IdlePolicy::DEFAULT_CONTENTION_HALF_LIFE)
+        .unwrap()
+        .with_unproductive_park(park);
+    let fragment = FragmentConfig::default().with_idle_policy(idle);
+    let mut cfg = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    cfg.name = "io-stage-graceful-timer-test".into();
+    cfg.shard_name = "io-stage-graceful-timer-test".into();
+    cfg.shutdown_timeout = Duration::from_secs(5);
+    cfg.startup_timeout = Duration::from_secs(10);
+    let lattice = ControlPlaneLattice::new(cfg).unwrap();
+    lattice.start().unwrap();
+
+    struct LatticeGuard(Option<Arc<ControlPlaneLattice>>);
+    impl Drop for LatticeGuard {
+        fn drop(&mut self) {
+            if let Some(lattice) = self.0.take() {
+                lattice.close().wait();
+            }
+        }
+    }
+    let lattice = LatticeGuard(Some(lattice));
+    let lattice_ref = lattice.0.as_deref().unwrap();
+
+    let clock = StepClock::new();
+    let transport = FakeTransport::new();
+    transport.set_host_deadlines(true);
+    let mut attached_opts = unpaced_options(Clock::stepped(clock));
+    attached_opts.partitions = Some(2);
+    let engine = IoStageEngine::attached(transport.clone(), lattice_ref, &attached_opts).unwrap();
+
+    let (op_tx, op_rx) = mpsc::channel();
+    let submitted = engine
+        .submit_direct(
+            PrimitiveOp::Recv { sock: 81 },
+            IoBuf {
+                bytes: vec![0; 4],
+                filled: 0,
+            }
+            .into(),
+            DirectKind::SingleFills,
+            Then::Io(Box::new(move |done| {
+                FrameBox::new(
+                    FrameHeader::new(953),
+                    NotifyFrame {
+                        value: Some(done.result.unwrap()),
+                        tx: Some(op_tx),
+                    },
+                )
+            })),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(submitted, DirectSubmitResult::Direct(_)));
+
+    // Run one blocking op so workers have visited the graph and parked the DeadlineTimer.
+    let (warm_tx, warm_rx) = mpsc::channel();
+    transport.push_blocking(BlockingStepResult::Done(StepOutcome::Unit));
+    engine
+        .start_quantum(
+            IoQuantum::blocking(
+                BlockingOpKind::Single {
+                    op: PrimitiveOp::SyncFile {
+                        file: 81,
+                        data_only: true,
+                    },
+                    fills: false,
+                },
+                None,
+                Then::Unit(Box::new(move |_| {
+                    FrameBox::new(
+                        FrameHeader::new(954),
+                        NotifyFrame {
+                            value: Some(()),
+                            tx: Some(warm_tx),
+                        },
+                    )
+                })),
+            ),
+            None,
+        )
+        .unwrap();
+    warm_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("attached warmup blocking op never finished");
+
+    let raw_live = Arc::new(AtomicUsize::new(usize::MAX));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (done_tx, done_rx) = mpsc::channel();
+    let (probe, record, runs) = (Arc::downgrade(&engine), raw_live.clone(), fired.clone());
+    assert!(
+        engine
+            .on_complete(Box::new(move || {
+                record.store(probe.upgrade().unwrap().graph.live(), Ordering::SeqCst);
+                runs.fetch_add(1, Ordering::SeqCst);
+                let _ = done_tx.send(());
+            }))
+            .is_ok()
+    );
+
+    engine.complete_gracefully();
+    assert!(!engine.is_complete());
+    transport.complete_next_direct(Ok(StepOutcome::Bytes(4)));
+
+    assert_eq!(
+        op_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("attached direct op completion never ran"),
+        4
+    );
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("attached graceful completion callback never fired");
+
+    assert_eq!(engine.pending(), 0);
+    assert!(engine.is_complete());
+    assert_eq!(engine.live(), 0);
+    assert_eq!(engine.graph.live(), 0);
+    assert_eq!(engine.shared.deadline_timers.load(Ordering::SeqCst), 0);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert_eq!(raw_live.load(Ordering::SeqCst), 0);
 }

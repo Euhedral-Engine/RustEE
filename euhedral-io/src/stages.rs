@@ -677,8 +677,7 @@ impl<T: Transport> StageEngineShared<T> {
             if !self.kill_dispatched.swap(true, Ordering::AcqRel) {
                 graph.kill_all_and_complete();
             }
-            let timers = self.deadline_timers.load(Ordering::SeqCst) > 0;
-            if graph.live() == 0 || (self.pending.load(Ordering::SeqCst) == 0 && timers) {
+            if graph.live() == 0 {
                 let first_close = !self.forced_closed.swap(true, Ordering::SeqCst);
                 self.graph_completed.store(true, Ordering::Release);
                 graph.complete();
@@ -701,18 +700,13 @@ impl<T: Transport> StageEngineShared<T> {
         if !self.graph_completed.swap(true, Ordering::SeqCst)
             && let Some(graph) = self.graph.get().and_then(Weak::upgrade)
         {
-            graph.complete_gracefully();
-            if self.deadline_timers.load(Ordering::SeqCst) > 0 {
-                // Only orphaned DeadlineTimer quanta remain; complete immediately so
-                // graceful shutdown does not wait for dead timers.
-                graph.complete();
-            }
+            graph.kill_all_and_complete();
         }
     }
 
     /// Fires the completion once the graph has completed, and after a forced close or a kill once a give-up drain
-    /// that began after it has finished. A graph completes when its last quantum retires, so a graceful fire has no
-    /// quantum live, except a deadline timer when the close completed the graph over it.
+    /// that began after it has finished. Graceful and kill completions wait for every live quantum (including
+    /// deadline timers) to retire before the graph completes.
     fn try_fire_completion(&self) {
         let hard = self.forced_closed.load(Ordering::SeqCst) || self.killing.load(Ordering::SeqCst);
         if self.graph_reported.load(Ordering::SeqCst)
@@ -743,7 +737,11 @@ impl<T: Transport> StageEngineShared<T> {
             return;
         }
         if self.graph_completed.load(Ordering::SeqCst) {
-            graph.complete();
+            if self.forced_closed.load(Ordering::SeqCst) {
+                graph.complete();
+            } else {
+                graph.kill_all_and_complete();
+            }
         }
     }
 
