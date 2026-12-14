@@ -170,7 +170,7 @@ impl<T: SignalValue> Signal<T> {
 
 impl Signal<f64> {
     /// A ratio that must lie in `[0, 1]`: a larger reading is a transient failure.
-    pub(crate) fn ratio(self) -> Self {
+    pub fn ratio(self) -> Self {
         if self.is_valid() && self.value > 1.0 {
             Self::transient_failure(self.observed_at_ns)
         } else {

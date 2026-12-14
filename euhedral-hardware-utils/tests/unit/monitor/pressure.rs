@@ -81,7 +81,7 @@ fn composition_golden() {
         LatencyInterval::new(delta(25_500_000, 100), delta(1, 100)).unwrap();
     sample.system_slow_signals.resolution = SignalResolution::Current;
 
-    let util = evaluate(&sample, &mut PressureState::new(1), NOW);
+    let util = evaluate(&sample, &mut PressureState::new(1).unwrap(), NOW);
     close(util.pressure(), 0.50);
     close(util.per_quota_cpu_pressure[0], 0.50);
     close(util.cpu_throttle_ratio, 0.30);
@@ -96,7 +96,7 @@ fn composition_golden() {
 
 #[test]
 fn smoothing_attacks_fast_and_releases_slowly() {
-    let mut state = PressureState::new(1);
+    let mut state = PressureState::new(1).unwrap();
     let current = SignalResolution::Current;
     assert_eq!(state.smooth(0, 0.0, current, 0), 0.0);
     let up = state.smooth(0, 1.0, current, 1_000_000_000);
@@ -116,11 +116,11 @@ fn smoothing_attacks_fast_and_releases_slowly() {
 fn usage_is_against_the_effective_cpus_without_a_quota() {
     let mut sample = quiet_sample(2, CpuSet::range(0, 2));
     sample.productive_cpu_ns = delta(100, 100);
-    let util = evaluate(&sample, &mut PressureState::new(2), NOW);
+    let util = evaluate(&sample, &mut PressureState::new(2).unwrap(), NOW);
     assert_eq!(util.quota_cpus, 2.0);
     close(util.quota_cpu_usage, 0.5);
     sample.quota_capacity_cpus = current(0.5);
-    let util = evaluate(&sample, &mut PressureState::new(2), NOW);
+    let util = evaluate(&sample, &mut PressureState::new(2).unwrap(), NOW);
     assert_eq!(util.quota_cpus, 0.5);
     close(util.quota_cpu_usage, 1.0);
 }
@@ -132,7 +132,7 @@ fn reclaim_over_a_large_limit_does_not_overflow() {
     sample.memory_signals.hard_limit_bytes = current(limit);
     // 1% of the limit per second for 10 s: half of full reclaim pressure.
     sample.memory_signals.cumulative_reclaim_bytes = delta(limit / 10, 10_000_000_000);
-    let util = evaluate(&sample, &mut PressureState::new(1), NOW);
+    let util = evaluate(&sample, &mut PressureState::new(1).unwrap(), NOW);
     close(util.pressure(), 0.5);
     assert_eq!(util.global_memory_pool, limit);
 }
@@ -142,7 +142,7 @@ fn unknown_memory_limit_publishes_unlimited_pools() {
     let mut sample = quiet_sample(2, CpuSet::range(0, 2));
     sample.memory_signals.usage_bytes = current(600);
     sample.memory_signals.inactive_file_bytes = current(200);
-    let util = evaluate(&sample, &mut PressureState::new(2), NOW);
+    let util = evaluate(&sample, &mut PressureState::new(2).unwrap(), NOW);
     assert_eq!(
         (util.global_memory_pool, util.per_cpu_memory_pool),
         (u64::MAX, u64::MAX)
@@ -157,7 +157,7 @@ fn unknown_memory_limit_publishes_unlimited_pools() {
 
 #[test]
 fn non_effective_cpus_are_cleared_and_read_zero() {
-    let mut state = PressureState::new(2);
+    let mut state = PressureState::new(2).unwrap();
     let mut sample = quiet_sample(2, CpuSet::range(0, 2));
     sample.cpu_signals[1].scheduler_wait = delta(50, 100);
     let util = evaluate(&sample, &mut state, NOW);
@@ -179,12 +179,12 @@ fn throttle_falls_back_to_the_per_cpu_maximum() {
     sample.cpu_signals[0].quota_throttle = delta(10, 100);
     sample.cpu_signals[1].quota_throttle = delta(40, 100);
     close(
-        evaluate(&sample, &mut PressureState::new(2), NOW).cpu_throttle_ratio,
+        evaluate(&sample, &mut PressureState::new(2).unwrap(), NOW).cpu_throttle_ratio,
         0.4,
     );
     sample.scope_quota_throttled_ns = delta(20, 100);
     close(
-        evaluate(&sample, &mut PressureState::new(2), NOW).cpu_throttle_ratio,
+        evaluate(&sample, &mut PressureState::new(2).unwrap(), NOW).cpu_throttle_ratio,
         0.2,
     );
 }
@@ -194,8 +194,8 @@ fn throttle_falls_back_to_the_per_cpu_maximum() {
 fn transient_failure_holds_prior_pressure() {
     const SPAN: usize = 2;
     const PERIOD: i64 = 100_000_000;
-    let mut engine = SampleStateEngine::new(SPAN, PERIOD);
-    let mut state = PressureState::new(SPAN);
+    let mut engine = SampleStateEngine::new(SPAN, PERIOD).unwrap();
+    let mut state = PressureState::new(SPAN).unwrap();
     let mut step = |at: i64, wait| {
         let mut sample = FastHardwareSample::unsupported(at, SPAN, CpuSet::range(0, 1));
         sample.scope_scheduler_wait_ns = wait;
@@ -350,7 +350,7 @@ fn assert_outputs_in_unit(util: &HardwareUtilization, context: &str) {
 #[test]
 fn every_cell_and_output_is_finite_and_in_the_unit_interval() {
     let mut rng = Rng(0x5eed_1234_abcd_ef01);
-    let mut state = PressureState::new(3);
+    let mut state = PressureState::new(3).unwrap();
     let mut at = 1_000_000;
     for step in 0..5_000 {
         at += match rng.below(8) {
@@ -477,7 +477,7 @@ fn raising_one_input_never_lowers_pressure() {
             let mut raised = base.clone();
             raise(&mut raised, &mut rng);
             let run = |last: &IntervalHardwareSample| {
-                let mut state = PressureState::new(SPAN);
+                let mut state = PressureState::new(SPAN).unwrap();
                 let mut at = 1_000_000;
                 for sample in &history {
                     at += 100_000_000;

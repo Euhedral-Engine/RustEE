@@ -16,10 +16,10 @@
 //! - Any other thread starts as a *light* reader on its first read, with a mailbox and view that hold `Weak`s: a read
 //!   upgrades each accessed cell for the length of the call, so a thread that reads a few times and goes idle never
 //!   keeps a replaced generation alive.
-//! - After [`PROMOTE_THRESHOLD`] consecutive reads, an unregistered thread promotes in place (with zero allocations) to
+//! - After `PROMOTE_THRESHOLD` consecutive reads, an unregistered thread promotes in place (with zero allocations) to
 //!   an *auto-full* reader (`ReaderKind::AutoFull`), gaining the same zero-RMW full-reader fast path as a worker.
 //!   Same-thread cell updates drain its view immediately, thread exit withdraws its mailbox and drops held values, and
-//!   if the thread goes idle while updates pile up past [`LIGHT_BACKLOG`], `Store::replace` evicts it just like a light
+//!   if the thread goes idle while updates pile up past `LIGHT_BACKLOG`, `Store::replace` evicts it just like a light
 //!   reader so it recovers cleanly on its next read.
 
 use super::registry::UpstreamRegistry;
@@ -185,12 +185,16 @@ impl Store {
 }
 
 /// The lattice's cells and its readers.
-pub(crate) struct Views {
+///
+/// Thread safe. Owned by an [`UpstreamRegistry`]; writers update cells under a cold lifecycle lock
+/// while readers observe updates through per-thread views without locking.
+pub struct Views {
     store: LifecycleMutex<Store>,
 }
 
 impl Views {
-    pub(crate) fn new() -> Self {
+    /// Creates an empty cell store with no registered readers.
+    pub fn new() -> Self {
         Self {
             store: LifecycleMutex::new(Store {
                 next_reader: 1,
@@ -244,6 +248,12 @@ impl Views {
         };
         // Outside the lock: dropping the last holder of a generation may take lifecycle locks of its own.
         drop(replaced);
+    }
+}
+
+impl Default for Views {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -308,7 +318,9 @@ unsafe impl Sync for ViewState {}
 
 /// Thread-bound handle to a worker's full-reader view, resolved once at worker startup so
 /// `run_cycle` refreshes the view without TLS or `THREAD_VIEWS` lookups.
-pub(crate) struct ViewHandle {
+///
+/// Not `Send` or `Sync`: stays on the worker thread that obtained it.
+pub struct ViewHandle {
     state: Arc<ViewState>,
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -316,7 +328,7 @@ pub(crate) struct ViewHandle {
 impl ViewHandle {
     /// Applies any queued cell updates to the worker's view. One `Acquire` load when clean.
     #[inline]
-    pub(crate) fn refresh(&self) {
+    pub fn refresh(&self) {
         self.state.drain();
     }
 }
@@ -679,7 +691,9 @@ impl UpstreamRegistry {
     }
 
     /// Resolves and returns a thread-bound handle to the calling worker's full-reader view.
-    pub(crate) fn view_handle(&self) -> Option<ViewHandle> {
+    /// Resolves a thread-bound [`ViewHandle`] for the calling thread's full-reader view.
+    /// Returns `None` if this thread is not registered as a full reader or is exiting.
+    pub fn view_handle(&self) -> Option<ViewHandle> {
         let (state, kind) = self.local_view_kind()?;
         if kind.is_light() {
             return None;

@@ -3,10 +3,9 @@ use super::countdown::{Countdown, Done};
 use crate::config::CloneConfig;
 use crate::flow_control::{LatticeEdge, LatticeNode, LatticeVertex, Router};
 use crate::generics::CloneableObject;
-use crate::internal::mailbox::Mailbox;
-use crate::internal::task_pool::TaskPool;
 use crate::utils::spin_wait;
-use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex};
+use crate::utils::task_pool::TaskPool;
+use euhedral_data_structures::sync::{ClaimCell, ClaimGuard, HotScope, LifecycleMutex, Mailbox};
 use euhedral_hardware_utils::monitor::{CoreSnapshot, SocketSnapshot};
 use euhedral_hardware_utils::topology::EffectiveSocketTopology;
 use euhedral_hardware_utils::util::CpuSet;
@@ -174,7 +173,7 @@ impl ControlPlaneShard {
     }
 
     /// Whether the shard is running, ready or not.
-    pub(crate) fn is_running(&self) -> bool {
+    pub fn is_running(&self) -> bool {
         self.started.load(Ordering::Acquire)
     }
 

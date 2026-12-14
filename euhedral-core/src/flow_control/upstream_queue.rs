@@ -90,8 +90,8 @@ fn satisfied_request() -> u64 {
 /// [`UpstreamHandle::try_acquire`] returns one when it takes the claim. [`pull`](UpstreamHandle::pull)
 /// and [`request`](UpstreamHandle::request) borrow it, and [`release`](UpstreamHandle::release)
 /// consumes it, so a handle's source is entered only by the worker that holds the claim, and the
-/// claim is given back only by that worker. Code outside this crate cannot make one, and a claim
-/// names the handle it was taken from: another handle refuses it.
+/// claim is given back only by that worker. A claim names the handle it was taken from: another
+/// handle refuses it.
 ///
 /// A claim that is dropped without `release` leaves its handle claimed for good.
 #[derive(Debug)]
@@ -102,12 +102,12 @@ pub struct Claim {
 
 impl Claim {
     /// A claim on the handle that calls itself `owner`.
-    pub(crate) fn new(owner: u64) -> Self {
+    pub fn new(owner: u64) -> Self {
         Self { owner }
     }
 
     /// The identity of the handle this claim was taken from.
-    pub(crate) fn owner(&self) -> u64 {
+    pub fn owner(&self) -> u64 {
         self.owner
     }
 }
@@ -343,7 +343,7 @@ impl UpstreamQueue {
             requeue: handles.producer(),
             shuffle: Vec::with_capacity(shuffle_window),
             shuffle_window,
-            seed: crate::internal::random::next_u64(),
+            seed: crate::utils::random::next_u64(),
             pending_request: None,
             pending_stopped: false,
             upstream_count,

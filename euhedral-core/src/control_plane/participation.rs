@@ -11,7 +11,7 @@ const INTERCEPT: f64 = -2.643817471080609;
 
 /// Whether the worker of `rank` among `registered_workers` should idle, given its productive
 /// upstream handles, the smoothed body cost in nanoseconds and the contention in `[0, 1]`.
-pub(super) fn should_idle(
+pub fn should_idle(
     rank: usize,
     productive_handles: u64,
     registered_workers: usize,
@@ -28,7 +28,7 @@ pub(super) fn should_idle(
 }
 
 /// The model's logit.
-pub(super) fn score(
+pub fn score(
     rank: usize,
     productive_handles: u64,
     registered_workers: usize,

@@ -16,6 +16,7 @@ the Java code for the same input.
 | [`hasher_api`](src/hasher_api.rs) | The entry point: `hash_bytes`, `hash_str`, `hash_f64s`, their `_with_seed` and `_pair` forms, `mix`, `mix_with_zero_check`, `combine`, `BASE_SEED`, `mix32`, `mix32_with_zero_check` and `BASE_SEED32`. Upstream overloads `getHash`; here each overload has its own name. |
 | [`byte_hasher`](src/byte_hasher.rs) | XXH64 over a byte slice. Plain XXH64 when the seed is `0`. |
 | [`string_hasher`](src/string_hasher.rs) | XXH64 over the UTF-16 code units of a string, so a `&str` hashes like its UTF-16LE bytes. The `utf16` functions take raw code units, lone surrogates included. |
+| [`primitives`](src/primitives.rs) | Stateless XXH64/XXH32 building blocks: `P1`..`P5`, `P32_2`, `P32_3`, `round`, `merge`, `tail1`, `tail2`, `tail3`, `mix`, `mix32`, `combine`, `BASE_SEED`, and `BASE_SEED32`. Pure and thread safe. |
 
 ## Key concepts
 

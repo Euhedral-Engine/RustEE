@@ -2,7 +2,7 @@
 //!
 //! A vertex publishes its routing table as a [`RoutingState`], one generation at a time, as Java's `LatticeVertex`
 //! publishes its `routingState`. The generation lives in a cell of the lattice's registry (see
-//! [`Cell`](super::views::Cell)): a remap builds the next one under the rebalance lock and sends it, through a queue,
+//! [`Cell`]): a remap builds the next one under the rebalance lock and sends it, through a queue,
 //! to every worker, which applies it to its own view at the start of its next cycle or read. A push reads its
 //! worker's view: no atomic and no reference count, where Java's reader count (`admission`) is a compare-and-set up
 //! and a decrement down on a line every pusher shares.
@@ -43,10 +43,14 @@ use std::thread;
 pub type RoutingFunction = Arc<dyn Fn(&FrameBox, &RoutingState) -> usize + Send + Sync>;
 
 /// How a vertex selects an active downstream index for a frame.
-pub(crate) enum Router {
+pub enum Router {
+    /// Routes by the frame's routing hash.
     ByHash,
+    /// Routes to the origin's socket when active and required by the policy, otherwise by hash.
     Socket,
+    /// Routes to the origin's core when active and required by the policy, otherwise by rotated hash.
     ShardCore,
+    /// Routes using a caller-supplied [`RoutingFunction`].
     Custom(RoutingFunction),
 }
 
@@ -330,7 +334,7 @@ impl LatticeVertex {
     }
 
     /// Like [`with_routing`](Self::with_routing), using a built-in concrete [`Router`].
-    pub(crate) fn with_router(
+    pub fn with_router(
         registry: &Arc<UpstreamRegistry>,
         name: impl Into<String>,
         downstream_count: usize,

@@ -176,7 +176,7 @@ impl LatticeEdge {
     }
 
     /// The edge of the node `node` will point to once constructed.
-    pub(crate) fn for_node(
+    pub fn for_node(
         registry: &Arc<UpstreamRegistry>,
         drain: Arc<AtomicBool>,
         node: Weak<dyn LatticeNode>,
@@ -546,13 +546,15 @@ impl LatticeNode for LatticeEdge {
     }
 }
 
-pub(crate) fn no_downstream() -> FrameError {
+/// Error returned when a frame reaches an edge or node with no downstream attached.
+pub fn no_downstream() -> FrameError {
     FrameError::failed("the edge has no downstream")
 }
 
+/// Finishes `frame` through [`FrameBox::do_finally_with_error`] with [`no_downstream`].
 #[cold]
 #[inline(never)]
-pub(crate) fn fail_no_downstream(frame: FrameBox) {
+pub fn fail_no_downstream(frame: FrameBox) {
     frame.do_finally_with_error(no_downstream());
 }
 

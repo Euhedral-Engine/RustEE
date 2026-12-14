@@ -14,19 +14,25 @@ pub const BASE_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 /// produces `0`.
 pub const BASE_SEED32: u32 = 0x9E37_79B9;
 
-// xxHash64 primes
-pub(crate) const P1: u64 = 0x9E37_79B1_85EB_CA87;
-pub(crate) const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-pub(crate) const P3: u64 = 0x1656_67B1_9E37_79F9;
-pub(crate) const P4: u64 = 0x85EB_CA77_C2B2_AE63;
-pub(crate) const P5: u64 = 0x27D4_EB2F_1656_67C5;
+/// xxHash64 prime 1 (`PRIME64_1`).
+pub const P1: u64 = 0x9E37_79B1_85EB_CA87;
+/// xxHash64 prime 2 (`PRIME64_2`).
+pub const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+/// xxHash64 prime 3 (`PRIME64_3`).
+pub const P3: u64 = 0x1656_67B1_9E37_79F9;
+/// xxHash64 prime 4 (`PRIME64_4`).
+pub const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+/// xxHash64 prime 5 (`PRIME64_5`).
+pub const P5: u64 = 0x27D4_EB2F_1656_67C5;
 
-// xxHash32 avalanche primes
-pub(crate) const P32_2: u32 = 0x85EB_CA77;
-pub(crate) const P32_3: u32 = 0xC2B2_AE3D;
+/// xxHash32 avalanche prime 2 (`PRIME32_2`).
+pub const P32_2: u32 = 0x85EB_CA77;
+/// xxHash32 avalanche prime 3 (`PRIME32_3`).
+pub const P32_3: u32 = 0xC2B2_AE3D;
 
+/// Merges four 64-bit stripe accumulators into a single 64-bit state.
 #[inline]
-pub(crate) fn merge(v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
+pub fn merge(v1: u64, v2: u64, v3: u64, v4: u64) -> u64 {
     let mut h64 = v1
         .rotate_left(1)
         .wrapping_add(v2.rotate_left(7))
@@ -43,38 +49,43 @@ fn merge_round(acc: u64, val: u64) -> u64 {
     (acc ^ round(0, val)).wrapping_mul(P1).wrapping_add(P4)
 }
 
+/// Incorporates one 64-bit input lane into a stripe accumulator.
 #[inline]
-pub(crate) fn round(acc: u64, input: u64) -> u64 {
+pub fn round(acc: u64, input: u64) -> u64 {
     acc.wrapping_add(input.wrapping_mul(P2))
         .rotate_left(31)
         .wrapping_mul(P1)
 }
 
+/// Absorbs one remaining 8-byte word into the 64-bit state.
 #[inline]
-pub(crate) fn tail1(h64: u64, val: u64) -> u64 {
+pub fn tail1(h64: u64, val: u64) -> u64 {
     (h64 ^ round(0, val))
         .rotate_left(27)
         .wrapping_mul(P1)
         .wrapping_add(P4)
 }
 
+/// Absorbs one remaining 4-byte word (low 32 bits of `val`) into the 64-bit state.
 #[inline]
-pub(crate) fn tail2(h64: u64, val: u64) -> u64 {
+pub fn tail2(h64: u64, val: u64) -> u64 {
     (h64 ^ (val & 0xFFFF_FFFF).wrapping_mul(P1))
         .rotate_left(23)
         .wrapping_mul(P2)
         .wrapping_add(P3)
 }
 
+/// Absorbs one remaining byte (low 8 bits of `val`) into the 64-bit state.
 #[inline]
-pub(crate) fn tail3(h64: u64, val: u64) -> u64 {
+pub fn tail3(h64: u64, val: u64) -> u64 {
     (h64 ^ (val & 0xFF).wrapping_mul(P5))
         .rotate_left(11)
         .wrapping_mul(P1)
 }
 
+/// Runs the xxHash64 final avalanche mixer on `hash`.
 #[inline]
-pub(crate) fn mix(hash: u64) -> u64 {
+pub fn mix(hash: u64) -> u64 {
     let mut h = hash;
     h ^= h >> 33;
     h = h.wrapping_mul(P2);
@@ -83,8 +94,9 @@ pub(crate) fn mix(hash: u64) -> u64 {
     h ^ (h >> 32)
 }
 
+/// Runs the xxHash32 final avalanche mixer on `hash`.
 #[inline]
-pub(crate) const fn mix32(hash: u32) -> u32 {
+pub const fn mix32(hash: u32) -> u32 {
     let mut h = hash;
     h ^= h >> 15;
     h = h.wrapping_mul(P32_2);

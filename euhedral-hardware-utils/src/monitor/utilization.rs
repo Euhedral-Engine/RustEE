@@ -44,7 +44,7 @@ impl fmt::Display for UtilizationError {
 impl Error for UtilizationError {}
 
 /// `[0, 1]`, with NaN, negatives and infinities at 0.
-pub(crate) fn sanitize_ratio(value: f64) -> f64 {
+pub fn sanitize_ratio(value: f64) -> f64 {
     if value.is_finite() && value > 0.0 {
         value.min(1.0)
     } else {
@@ -53,7 +53,7 @@ pub(crate) fn sanitize_ratio(value: f64) -> f64 {
 }
 
 /// Non-negative and finite: NaN and negatives at 0, `+inf` at `f64::MAX`.
-pub(crate) fn sanitize_telemetry(value: f64) -> f64 {
+pub fn sanitize_telemetry(value: f64) -> f64 {
     if value.is_nan() || value <= 0.0 {
         0.0
     } else {

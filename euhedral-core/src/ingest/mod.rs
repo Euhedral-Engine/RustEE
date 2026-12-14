@@ -12,19 +12,19 @@
 //! - [`give_up`]: releases an undelivered frame to an optional [`DeadLetterHandle`] or drops it
 //!   plainly without running frame lifecycle methods, containing any `Drop` panic.
 
-mod array;
-mod dead_letter;
-mod pipeline_runner;
-mod queue;
-mod single_use;
+pub mod array;
+pub mod dead_letter;
+pub mod pipeline_runner;
+pub mod queue;
+pub mod single_use;
 
 pub use array::ArrayIngestSink;
 pub use dead_letter::{DeadLetterHandle, DeadLetterReason, give_up};
 #[cfg(test)]
 pub(crate) use pipeline_runner::reusable_slot;
 pub use pipeline_runner::{AdmissionClosed, OutcomeSlot, PipelineControl, PipelineRunner};
-pub use queue::QueueIngestSink;
 pub(crate) use queue::QueueSource;
+pub use queue::{DEFAULT_CHUNK, QueueIngestSink};
 pub use single_use::SingleUseSource;
 
 use crate::generics::LatticeSource;

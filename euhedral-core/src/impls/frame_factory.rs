@@ -1,5 +1,5 @@
 use crate::frames::{Frame, TypedFrame};
-use crate::internal::random;
+use crate::utils::random;
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::CpuInfo;
 use euhedral_hashing::hasher_api;
@@ -36,7 +36,7 @@ impl<D, F: Frame> FrameFactory<D, F> {
     }
 
     /// Like [`new`](Self::new), but stamps `origin` instead of reading the CPU.
-    pub(crate) fn with_origin(
+    pub fn with_origin(
         origin: Option<CpuInfo>,
         create: impl FnMut(u64, D) -> TypedFrame<F> + Send + 'static,
         replace: impl FnMut(D, &mut TypedFrame<F>) + Send + 'static,

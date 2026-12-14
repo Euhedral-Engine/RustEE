@@ -146,7 +146,8 @@ impl FragmentConfig {
         }
     }
 
-    pub(crate) fn metrics(&self) -> &MetricsConfig {
+    /// The metrics configuration attached to this fragment config.
+    pub fn metrics(&self) -> &MetricsConfig {
         &self.metrics
     }
 }

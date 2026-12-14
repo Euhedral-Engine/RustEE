@@ -403,7 +403,7 @@ impl ControlPlaneCache {
     /// Like [`upstream_pull`](Self::upstream_pull), using an already-borrowed worker
     /// [`UpstreamQueue`].
     #[inline]
-    pub(crate) fn upstream_pull_on(
+    pub fn upstream_pull_on(
         &self,
         queue: &mut UpstreamQueue,
         mut consume: impl FnMut(FrameBox),
@@ -431,7 +431,7 @@ impl ControlPlaneCache {
 
     /// Like [`request`](Self::request), using an already-borrowed worker [`UpstreamQueue`].
     #[inline]
-    pub(crate) fn request_on(&self, queue: &mut UpstreamQueue, batch_size: u64) {
+    pub fn request_on(&self, queue: &mut UpstreamQueue, batch_size: u64) {
         let demand = batch_size
             .saturating_mul(self.pull_multiplier)
             .min(self.max_local_cache_count());
@@ -780,7 +780,7 @@ fn try_hold(partition: &ClaimCell<Partition>) -> Option<ClaimGuard<'_, Partition
 ///   a hashed core; such a frame keeps to the origin's socket, so it is never left to one worker.
 /// - [`SocketLocal`](RoutingPolicy::SocketLocal): a worker on the origin's socket; one that fell
 ///   back to another socket goes anywhere.
-pub(crate) fn locality_allows(
+pub fn locality_allows(
     frame: &FrameBox,
     here: (usize, usize),
     queued: Option<(usize, usize)>,

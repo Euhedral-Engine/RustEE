@@ -40,8 +40,6 @@ pub mod ingest;
 pub mod metrics;
 pub mod utils;
 
-mod internal;
-
 /// Compiles and runs the examples in the crate README as doctests.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]

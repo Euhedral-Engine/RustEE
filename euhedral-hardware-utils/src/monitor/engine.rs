@@ -9,16 +9,17 @@ use super::sampling::{
     Signal, SignalResolution, SignalValidity, SignalValue, SlowHardwareSample,
     SystemSlowIntervalSignals, ThermalSeverity,
 };
+use super::utilization::UtilizationError;
 use crate::util::CpuSet;
 
 /// Slow samples are attempted on an anchored 5 s grid.
-pub(crate) const SLOW_PERIOD_NS: i64 = 5_000_000_000;
+pub const SLOW_PERIOD_NS: i64 = 5_000_000_000;
 /// A slow sample stays usable for 15 s.
-pub(crate) const SLOW_TTL_NS: i64 = 15_000_000_000;
+pub const SLOW_TTL_NS: i64 = 15_000_000_000;
 
 /// The anchored slow-sample grid and the last good slow sample.
 #[derive(Debug, Default)]
-pub(crate) struct SlowSampleCache {
+pub struct SlowSampleCache {
     next_attempt_ns: Option<i64>,
     last: Option<SlowHardwareSample>,
     refreshed: bool,
@@ -27,14 +28,14 @@ pub(crate) struct SlowSampleCache {
 impl SlowSampleCache {
     /// Due on the first call and once `poll_start_ns` reaches the next grid point. A failed attempt
     /// does not move the grid, so a failure is retried on the next tick.
-    pub(crate) fn is_due(&self, poll_start_ns: i64) -> bool {
+    pub fn is_due(&self, poll_start_ns: i64) -> bool {
         self.next_attempt_ns
             .is_none_or(|next| poll_start_ns.wrapping_sub(next) >= 0)
     }
 
     /// Stores a successful sample and moves the grid to the first point strictly after
     /// `poll_start_ns`, skipping missed points instead of catching up.
-    pub(crate) fn anchor_and_store(&mut self, poll_start_ns: i64, sample: SlowHardwareSample) {
+    pub fn anchor_and_store(&mut self, poll_start_ns: i64, sample: SlowHardwareSample) {
         self.next_attempt_ns = Some(match self.next_attempt_ns {
             None => poll_start_ns.wrapping_add(SLOW_PERIOD_NS),
             Some(next) => {
@@ -52,7 +53,7 @@ impl SlowSampleCache {
 
     /// The cached sample when its age is within the TTL, with `Current` for the first resolution
     /// after it was stored and `Cached` after that; an expired or future-dated sample is dropped.
-    pub(crate) fn resolve(
+    pub fn resolve(
         &mut self,
         evaluation_ns: i64,
     ) -> Option<(&SlowHardwareSample, SignalResolution)> {
@@ -68,7 +69,8 @@ impl SlowSampleCache {
         self.last.as_ref().map(|sample| (sample, resolution))
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Discards the cached slow sample and resets the attempt schedule.
+    pub fn clear(&mut self) {
         *self = Self::default();
     }
 }
@@ -232,8 +234,10 @@ struct ScopeState {
 }
 
 /// Per-monitor sample state (upstream `SampleStateEngine`).
+///
+/// Single-owner (`&mut self`); not synchronized.
 #[derive(Debug)]
-pub(crate) struct SampleStateEngine {
+pub struct SampleStateEngine {
     logical_span: usize,
     fast_ttl_ns: i64,
     scope: ScopeState,
@@ -244,11 +248,15 @@ pub(crate) struct SampleStateEngine {
 }
 
 impl SampleStateEngine {
-    /// `logical_span` must be positive. The fast TTL is `5 * fast_period_ns`, kept within
-    /// `[1 s, 30 s]`.
-    pub(crate) fn new(logical_span: usize, fast_period_ns: i64) -> Self {
-        assert!(logical_span > 0, "logical_span must be positive");
-        Self {
+    /// Creates an engine for `logical_span` CPUs. The fast TTL is `5 * fast_period_ns`, clamped
+    /// to `[1 s, 30 s]`.
+    ///
+    /// Returns [`UtilizationError::ZeroCpus`] if `logical_span == 0`.
+    pub fn new(logical_span: usize, fast_period_ns: i64) -> Result<Self, UtilizationError> {
+        if logical_span == 0 {
+            return Err(UtilizationError::ZeroCpus);
+        }
+        Ok(Self {
             logical_span,
             fast_ttl_ns: fast_period_ns
                 .saturating_mul(5)
@@ -258,20 +266,21 @@ impl SampleStateEngine {
             slow: SlowSampleCache::default(),
             last_evaluation_ns: None,
             membership: None,
-        }
+        })
     }
 
-    #[cfg(test)]
-    pub(crate) fn fast_ttl_ns(&self) -> i64 {
+    /// Configured fast-signal time-to-live in nanoseconds.
+    pub fn fast_ttl_ns(&self) -> i64 {
         self.fast_ttl_ns
     }
 
-    pub(crate) fn is_slow_due(&self, poll_start_ns: i64) -> bool {
+    /// Whether a slow sample is due at `poll_start_ns`.
+    pub fn is_slow_due(&self, poll_start_ns: i64) -> bool {
         self.slow.is_due(poll_start_ns)
     }
 
     /// Stores a successful slow sample; a malformed or missing one is ignored and retried.
-    pub(crate) fn process_slow(&mut self, poll_start_ns: i64, sample: Option<SlowHardwareSample>) {
+    pub fn process_slow(&mut self, poll_start_ns: i64, sample: Option<SlowHardwareSample>) {
         let Some(sample) = sample else { return };
         match sample.check_shape() {
             Ok(()) if sample.logical_span == self.logical_span => {
@@ -289,14 +298,14 @@ impl SampleStateEngine {
     /// Forgets every counter baseline and gauge but keeps the slow cache and membership. The monitor
     /// calls this when it restarts after a stop, so the first interval after a restart does not span
     /// the stopped period.
-    pub(crate) fn reset_counter_state(&mut self) {
+    pub fn reset_counter_state(&mut self) {
         self.last_evaluation_ns = None;
         self.scope = ScopeState::default();
         self.cpus.fill(CpuState::default());
     }
 
     /// Forgets everything, including the slow cache and membership.
-    pub(crate) fn clear_all(&mut self) {
+    pub fn clear_all(&mut self) {
         self.reset_counter_state();
         self.membership = None;
         self.slow.clear();
@@ -310,7 +319,7 @@ impl SampleStateEngine {
     ///
     /// The first sample sets the membership; only a strictly newer sample replaces it. A CPU leaving
     /// the membership loses its per-CPU state immediately.
-    pub(crate) fn process_fast(
+    pub fn process_fast(
         &mut self,
         evaluation_ns: i64,
         sample: Option<&FastHardwareSample>,
