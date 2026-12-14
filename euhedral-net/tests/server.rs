@@ -50,7 +50,10 @@ use euhedral_net::server::{
 };
 
 #[cfg(feature = "http2")]
-use euhedral_net::proto::h2::{H2Config, H2Conn, H2Event, H2Role, frame::H2ErrorCode};
+use euhedral_net::proto::h2::{
+    H2Config, H2Conn, H2Event, H2Role,
+    frame::{CLIENT_PREFACE, H2ErrorCode},
+};
 #[cfg(feature = "http3")]
 use euhedral_net::proto::h3::{
     H3Config, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3Transmit, frame::H3ErrorCode,
@@ -235,7 +238,7 @@ impl ServerRig {
         Self::start_with_clock(config, service, Clock::stepped(clock), false)
     }
 
-    #[cfg(feature = "tls")]
+    #[cfg(any(feature = "tls", feature = "http2"))]
     fn start_stepped_io_deadlines(
         config: HttpServerConfig,
         service: TestService,
@@ -2679,6 +2682,232 @@ fn step_clock_stop_policy_escalates_hung_stream_at_exact_drain_limit() {
     rig.teardown_after_stopped();
 }
 
+#[cfg(feature = "http2")]
+struct CountingSignalFrame {
+    tx: mpsc::Sender<()>,
+    hits: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "http2")]
+struct CountingSignal {
+    frame: FrameBox,
+    rx: mpsc::Receiver<()>,
+    hits: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "http2")]
+impl CountingSignal {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let frame = FrameBox::new(
+            FrameHeader::new(9),
+            CountingSignalFrame {
+                tx,
+                hits: Arc::clone(&hits),
+            },
+        );
+        Self { frame, rx, hits }
+    }
+}
+
+#[cfg(feature = "http2")]
+impl Frame for CountingSignalFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.hits.fetch_add(1, Ordering::AcqRel);
+        let _ = self.tx.send(());
+        Ok(())
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn step_clock_stop_now_escalates_running_graceful_stop_and_delivers_stopped_once() {
+    let service = TestService::new();
+
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    cfg.max_stream_tx_bytes = Some(128 * 1024);
+    cfg.stop_policy = StopPolicy {
+        drain_limit: None,
+        ..StopPolicy::default()
+    };
+    let rig = ServerRig::start_stepped_io_deadlines(cfg, service.clone(), StepClock::new());
+
+    // 1. Active HTTP/2 stream in flight, reading normally.
+    let (active_open_rx, active_drain_rx, active_cancel_rx) = service.set_hung_stream_gates();
+    let active_sender_rx = service.set_parked_gate();
+    let mut active_client = connect_h2c(&rig);
+    let active_sid = active_client.send_request(Method::Get, "/hung-stream", true);
+    recv_patience(&active_open_rx, "active stream open");
+    let active_sender = recv_patience(&active_sender_rx, "active stream sender");
+    let active_ks = service
+        .hung_kill_switch()
+        .expect("active stream kill_switch recorded");
+    active_client.drive_until("active stream receives initial chunk", |c| {
+        c.streams
+            .get(&active_sid)
+            .is_some_and(|s| s.status == Some(200) && s.body == b"started:")
+    });
+
+    // 2. HTTP/2 stream whose outbound send is blocked on a peer that stopped reading.
+    let (blocked_open_rx, blocked_drain_rx, blocked_cancel_rx) = service.set_hung_stream_gates();
+    let blocked_sender_rx = service.set_parked_gate();
+    let mut blocked_client = connect_h2c(&rig);
+    let _blocked_sid = blocked_client.send_request(Method::Get, "/hung-stream", true);
+    recv_patience(&blocked_open_rx, "blocked-send stream open");
+    let blocked_sender = recv_patience(&blocked_sender_rx, "blocked-send stream sender");
+    let blocked_ks = service
+        .hung_kill_switch()
+        .expect("blocked-send stream kill_switch recorded");
+    let mut hit_queue_full = false;
+    for _ in 0..64 {
+        let chunk = PieceChain::single(Piece::from_bytes(Bytes::from(vec![b'b'; 16 * 1024])));
+        match blocked_sender.send_pieces(chunk) {
+            Ok(()) => {}
+            Err(refused) => {
+                assert_eq!(refused.reason, RefuseReason::QueueFull);
+                hit_queue_full = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        hit_queue_full,
+        "silent peer must fill stream TX budget and block outbound sends"
+    );
+    assert!(blocked_sender.unsent_bytes() > 0);
+
+    // 3. TCP connection still in its HTTP/2 client connection preface: send the 24-byte magic
+    //    without the client's initial SETTINGS frame and read the server's opening SETTINGS frame
+    //    header to prove the server moved the socket into ConnProto::Http2 (AwaitingPeerSettings).
+    let mut preface_tcp = TcpStream::connect(rig.tcp_addr()).expect("connect h2 preface");
+    preface_tcp.set_nodelay(true).unwrap();
+    preface_tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    preface_tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(&mut preface_tcp, CLIENT_PREFACE).expect("write h2 client preface magic");
+    let mut settings_hdr = [0u8; 9];
+    preface_tcp
+        .read_exact(&mut settings_hdr)
+        .expect("read server opening SETTINGS header");
+    assert_eq!(
+        settings_hdr[3], 0x04,
+        "expected server opening SETTINGS frame after HTTP/2 preface magic"
+    );
+    assert_eq!(rig.handle.counters().active_tcp_connections(), 3);
+
+    // Start graceful stop with drain_limit = None: active streams receive on_drain and all three
+    // connections stay open across graceful stop (preface_tcp waits on goaway_rtt_grace).
+    let graceful_stopped = CountingSignal::new();
+    rig.handle.stop(graceful_stopped.frame);
+
+    recv_patience(&active_drain_rx, "active stream on_drain");
+    recv_patience(&blocked_drain_rx, "blocked-send stream on_drain");
+
+    // Round-trip one piece on the active stream after on_drain to prove the connection pumped
+    // again during graceful drain without escalating or completing stop.
+    active_sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"draining:")))
+        .expect("send piece during graceful drain");
+    active_client.drive_until("active stream sees GOAWAY and piece during drain", |c| {
+        c.goaway_seen
+            && c.streams
+                .get(&active_sid)
+                .is_some_and(|s| s.body == b"started:draining:")
+    });
+    assert!(active_sender.is_draining());
+    assert!(!active_sender.is_canceled());
+    assert!(!active_ks.load(Ordering::Acquire));
+    assert!(active_cancel_rx.try_recv().is_err());
+    assert!(blocked_sender.is_draining());
+    assert!(!blocked_sender.is_canceled());
+    assert!(!blocked_ks.load(Ordering::Acquire));
+    assert!(blocked_cancel_rx.try_recv().is_err());
+    assert!(blocked_sender.unsent_bytes() > 0);
+    assert!(
+        graceful_stopped.rx.try_recv().is_err(),
+        "graceful stop must not finish while streams remain open"
+    );
+    assert_eq!(graceful_stopped.hits.load(Ordering::Acquire), 0);
+    assert_eq!(
+        rig.handle.counters().active_tcp_connections(),
+        3,
+        "all three connections must stay open across graceful stop until stop_now"
+    );
+
+    // Escalate the running graceful stop with stop_now: every connection is killed and both the
+    // original stop frame and the stop_now frame are delivered once.
+    let escalated_stopped = CountingSignal::new();
+    rig.handle.stop_now(escalated_stopped.frame);
+
+    recv_patience(&active_cancel_rx, "active stream on_cancel after stop_now");
+    recv_patience(
+        &blocked_cancel_rx,
+        "blocked-send stream on_cancel after stop_now",
+    );
+    assert!(active_ks.load(Ordering::Acquire));
+    assert!(active_sender.is_canceled());
+    assert!(blocked_ks.load(Ordering::Acquire));
+    assert!(blocked_sender.is_canceled());
+    assert_eq!(
+        active_sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"late")))
+            .unwrap_err()
+            .reason,
+        RefuseReason::Canceled
+    );
+    assert_eq!(
+        blocked_sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"late")))
+            .unwrap_err()
+            .reason,
+        RefuseReason::Canceled
+    );
+
+    recv_patience(
+        &graceful_stopped.rx,
+        "original graceful stopped frame delivered after stop_now",
+    );
+    recv_patience(
+        &escalated_stopped.rx,
+        "stop_now stopped frame delivered after escalation",
+    );
+    assert_eq!(
+        rig.handle.counters().active_tcp_connections(),
+        0,
+        "all TCP connections must be closed once stopped fires"
+    );
+
+    read_until_peer_closed(&mut active_client.stream);
+    read_until_peer_closed(&mut blocked_client.stream);
+    read_until_peer_closed(&mut preface_tcp);
+    drop(active_client);
+    drop(blocked_client);
+    drop(preface_tcp);
+    drop(active_sender);
+    drop(blocked_sender);
+
+    rig.teardown_after_stopped();
+    assert_eq!(
+        graceful_stopped.hits.load(Ordering::Acquire),
+        1,
+        "original stop frame must be delivered exactly once"
+    );
+    assert_eq!(
+        escalated_stopped.hits.load(Ordering::Acquire),
+        1,
+        "stop_now frame must be delivered exactly once"
+    );
+    assert!(
+        graceful_stopped.rx.try_recv().is_err(),
+        "no duplicate original stop notification"
+    );
+    assert!(
+        escalated_stopped.rx.try_recv().is_err(),
+        "no duplicate stop_now notification"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Regression Tests for Review Findings (Half-Close, Bidi Reset/Early-Done,
 // Dropped Handle After Stop, Burst Cap, Partial Startup Rollback)
@@ -4684,12 +4913,21 @@ fn server_stream_tx_backpressure_h1_h2_and_h3_bound_unsent_and_wake_on_writable(
 #[cfg(feature = "http2")]
 #[test]
 fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_sender() {
+    let stepped = Clock::stepped(StepClock::new());
     let (stream_tx, stream_rx) = mpsc::channel();
     let service = BackpressureStreamService {
         tx: Arc::new(Mutex::new(stream_tx)),
     };
     let lattice = start_lattice();
-    let io = AsyncIo::attached(&lattice, AsyncIoOptions::default()).expect("open AsyncIo");
+    let io = AsyncIo::attached(
+        &lattice,
+        AsyncIoOptions {
+            clock: stepped.clone(),
+            positional_io: true,
+            ..AsyncIoOptions::default()
+        },
+    )
+    .expect("open AsyncIo");
 
     const CAP: usize = 8 * 1024;
     let mut cfg = HttpServerConfig {
@@ -4698,16 +4936,18 @@ fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_se
         ..HttpServerConfig::default()
     };
     cfg.h2.enable_h2c_prior_knowledge = true;
-    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, Clock::wall(), service)
+    let handle = EuhedralHttpServer::serve(cfg, &lattice, &io, stepped, service)
         .expect("serve burst service");
 
     let tcp = TcpStream::connect(handle.tcp_addr().unwrap()).unwrap();
     tcp.set_nodelay(true).unwrap();
     tcp.set_read_timeout(Some(PATIENCE)).unwrap();
     tcp.set_write_timeout(Some(PATIENCE)).unwrap();
+    // Match the client H2Conn's local receive window to the CAP-byte raw WINDOW_UPDATE sent below
+    // so receiving the full burst in a single read never drops recv_window below zero.
     let h2_cfg = H2Config {
-        initial_stream_window_bytes: 4096,
-        stream_window_update_threshold: 2048,
+        initial_stream_window_bytes: CAP as u32,
+        stream_window_update_threshold: (CAP / 2) as u32,
         ..H2Config::default()
     };
     let mut h2 = H2LoopbackClient {
@@ -4761,7 +5001,14 @@ fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_se
         .write_all(&window_update)
         .expect("open stream window");
     let deadline = Instant::now() + PATIENCE;
-    while wake_rx.try_recv().is_err() {
+    loop {
+        if wake_rx.try_recv().is_ok() {
+            break;
+        }
+        if h2.streams.get(&sid).map_or(0, |s| s.body.len()) >= sent {
+            recv_patience(&wake_rx, "on_writable after draining client");
+            break;
+        }
         assert!(Instant::now() < deadline, "on_writable never woke");
         h2.pump_once();
     }
@@ -4775,6 +5022,7 @@ fn h2_burst_of_small_sends_is_bounded_only_by_bytes_and_on_writable_wakes_the_se
     let (stopped_frame, stopped_rx) = SignalFrame::pair();
     handle.stop_now(stopped_frame);
     recv_patience(&stopped_rx, "burst server stop");
+    assert_eq!(io.pending(), 0);
     drop(handle);
     io.complete_gracefully();
     lattice.close().wait();
@@ -5436,12 +5684,23 @@ fn wait_active_tcp(rig: &ServerRig, expected: u64, what: &str) {
     }
 }
 
+#[cfg(feature = "http2")]
 fn read_until_peer_closed(stream: &mut TcpStream) {
     let mut buf = [0u8; 4096];
     loop {
         match read_eintr(stream, &mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return,
             Ok(_) => {}
+            Err(err) => {
+                assert!(
+                    !matches!(
+                        err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ),
+                    "timed out waiting for peer to close socket: {err}"
+                );
+                return;
+            }
         }
     }
 }
