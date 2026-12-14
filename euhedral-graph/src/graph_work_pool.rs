@@ -5,7 +5,7 @@ use std::mem;
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
-use euhedral_core::generics::{FrameSink, LatticeSource};
+use euhedral_core::generics::FrameSink;
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::sync::Callback;
 
@@ -20,8 +20,9 @@ const REFUSING: usize = 1 << (usize::BITS - 1);
 ///
 /// [`complete`](Self::complete) is forced: it refuses every offer at once and drops what is queued.
 /// [`complete_gracefully`](Self::complete_gracefully) refuses new [`admit`](Self::admit) calls
-/// while already-admitted units keep running and offering frames; the underlying pool completes
-/// when the last admitted unit calls [`retire`](Self::retire).
+/// while already-admitted units keep running and offering frames; once [`live`](Self::live)
+/// reaches zero, the underlying pool closes gracefully so queued and deferred frames are served
+/// until each partition is empty and [`on_complete`](Self::on_complete) fires only then.
 pub struct TrackedWorkPool<D, F> {
     pool: WorkPool<D, F>,
     /// Live admitted units, with [`REFUSING`] set once `complete_gracefully` was called.
@@ -84,8 +85,9 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     }
 
     /// Retires one admitted unit (or rolls back an `admit` whose work never started) and returns
-    /// `true`. Completes the underlying pool when the last admitted unit retires after
-    /// [`complete_gracefully`](Self::complete_gracefully).
+    /// `true`. Starts the underlying pool's graceful close when the last admitted unit retires
+    /// after [`complete_gracefully`](Self::complete_gracefully), so queued and deferred frames are
+    /// served until empty before [`on_complete`](Self::on_complete) fires.
     ///
     /// Returns `false` and changes nothing (no count moves, no completion fires) when no admitted
     /// unit is live. While other units are live it cannot tell an unmatched call from a matched
@@ -105,7 +107,7 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
             ) {
                 Ok(_) => {
                     if current == REFUSING | 1 {
-                        self.pool.complete();
+                        self.pool.complete_gracefully();
                     }
                     return true;
                 }
@@ -119,11 +121,12 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
         self.live.load(Ordering::Acquire) & !REFUSING
     }
 
-    /// Refuses new [`admit`](Self::admit) calls and completes the underlying pool once
-    /// [`live`](Self::live) reaches zero. Idempotent and thread safe.
+    /// Refuses new [`admit`](Self::admit) calls and starts the underlying pool's graceful close
+    /// once [`live`](Self::live) reaches zero, so queued and deferred frames are served until
+    /// empty before [`on_complete`](Self::on_complete) fires. Idempotent and thread safe.
     pub fn complete_gracefully(&self) {
         if self.live.fetch_or(REFUSING, Ordering::AcqRel) == 0 {
-            self.pool.complete();
+            self.pool.complete_gracefully();
         }
     }
 
@@ -196,7 +199,7 @@ impl<D: 'static, F: Deferrable> FrameSink for TrackedWorkPool<D, F> {
         match self.pool.offer(partition, frame) {
             Ok(()) => Ok(()),
             Err(frame) => {
-                if self.pool.sources()[partition].is_complete() {
+                if self.pool.sources()[partition].is_admission_closed() {
                     self.strand(frame.into_box());
                     Ok(())
                 } else {

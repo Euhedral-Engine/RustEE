@@ -262,6 +262,7 @@ impl<D: 'static, F: Deferrable> WorkPool<D, F> {
                     readiness: spec.readiness.clone(),
                     ordered: spec.ordered,
                     dead_letters: spec.dead_letters.clone(),
+                    kill_switch: spec.kill_switch.clone(),
                 };
                 WorkSource::new(source_spec).map(Arc::new)
             })

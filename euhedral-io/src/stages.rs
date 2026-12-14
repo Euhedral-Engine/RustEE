@@ -677,9 +677,11 @@ impl<T: Transport> StageEngineShared<T> {
             if !self.kill_dispatched.swap(true, Ordering::AcqRel) {
                 graph.kill_all_and_complete();
             }
-            if self.pending.load(Ordering::SeqCst) == 0 || graph.live() == 0 {
+            let timers = self.deadline_timers.load(Ordering::SeqCst) > 0;
+            if graph.live() == 0 || (self.pending.load(Ordering::SeqCst) == 0 && timers) {
                 let first_close = !self.forced_closed.swap(true, Ordering::SeqCst);
                 self.graph_completed.store(true, Ordering::Release);
+                graph.complete();
                 self.compat_downstream.complete();
                 if first_close {
                     self.drain_completed_give_up();
@@ -696,16 +698,15 @@ impl<T: Transport> StageEngineShared<T> {
         if !self.closing.load(Ordering::SeqCst) || self.pending.load(Ordering::SeqCst) != 0 {
             return;
         }
-        if !self.graph_completed.swap(true, Ordering::SeqCst) {
-            if let Some(graph) = self.graph.get().and_then(Weak::upgrade) {
-                graph.complete_gracefully();
-                if self.deadline_timers.load(Ordering::SeqCst) > 0 {
-                    // Only orphaned DeadlineTimer quanta remain; complete immediately so
-                    // graceful shutdown does not wait for dead timers.
-                    graph.complete();
-                }
+        if !self.graph_completed.swap(true, Ordering::SeqCst)
+            && let Some(graph) = self.graph.get().and_then(Weak::upgrade)
+        {
+            graph.complete_gracefully();
+            if self.deadline_timers.load(Ordering::SeqCst) > 0 {
+                // Only orphaned DeadlineTimer quanta remain; complete immediately so
+                // graceful shutdown does not wait for dead timers.
+                graph.complete();
             }
-            self.compat_downstream.complete();
         }
     }
 
@@ -725,6 +726,7 @@ impl<T: Transport> StageEngineShared<T> {
 
     fn graph_completed_event(&self) {
         self.graph_reported.store(true, Ordering::SeqCst);
+        self.compat_downstream.complete();
         self.try_fire_completion();
     }
 
@@ -3701,7 +3703,7 @@ impl<T: Transport> IoStageEngine<T> {
 
     /// Whether the underlying work sources have completed.
     pub(crate) fn is_complete(&self) -> bool {
-        self.shared.graph_completed.load(Ordering::Acquire)
+        self.shared.graph_reported.load(Ordering::Acquire)
             || self.shared.compat_downstream.is_complete()
             || self.graph.source().is_some_and(|s| s.is_complete())
     }
@@ -3729,7 +3731,9 @@ impl<T: Transport> IoStageEngine<T> {
         }
         let has_poll_work = self.shared.unreaped.load(Ordering::Acquire) > 0
             || self.shared.transport.has_aux_pending();
-        if !has_poll_work && self.graph.live() == 0 {
+        let closing_graph = self.shared.closing.load(Ordering::Acquire)
+            && !self.shared.graph_reported.load(Ordering::Acquire);
+        if !has_poll_work && self.graph.live() == 0 && !closing_graph {
             return 0;
         }
         let Some(_guard) = self.shared.reap_gate.try_enter() else {
@@ -3771,7 +3775,9 @@ impl<T: Transport> IoStageEngine<T> {
                 break;
             }
         }
-        let _ = self.step_graph_once();
+        if self.step_graph_once() > 0 {
+            let _ = self.step_graph_once();
+        }
         let retired_after = self.shared.retired_ops.load(Ordering::Acquire);
         direct_ended + retired_after.saturating_sub(retired_before)
     }

@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
+use std::mem;
 use std::time::Instant;
 
 use euhedral_core::frames::{Frame, FrameBox, TypedFrame};
@@ -13,8 +14,10 @@ pub enum Wait {
     Timeline { timeline: usize, marker: u64 },
     /// Until `Instant`.
     ///
-    /// A killed frame that waits behind an earlier deadline goes out only when that deadline is reached, and holds
-    /// what it owns until then: fine for short backstops, not for long timers.
+    /// While the pool's or source's kill switch is set, killed waiting frames are released on the
+    /// next visit even when an earlier live deadline is not ready yet. A frame killed only by its
+    /// own independent switch still waits behind an earlier live deadline until that deadline is
+    /// reached, so give it a short deadline.
     Until(Instant),
 }
 
@@ -97,32 +100,84 @@ impl<F: Deferrable> Deferred<F> {
     }
 
     /// Hands `out` the frames at the heap tops that are ready or killed, timelines first, until `limit` frames, or a
-    /// top for which `stop` is true. Reports how many, and whether `stop` ended the release.
+    /// top for which `stop` is true. When `sweep_killed` is true and a heap's top is live and not ready, sweeps any
+    /// dead frames below it in that heap while honoring `limit` and `stop`. Reports how many, and whether `stop`
+    /// ended the release.
     pub(super) fn release(
         &mut self,
         now: Instant,
         limit: u64,
+        sweep_killed: bool,
         mut stop: impl FnMut(&FrameBox) -> bool,
         mut out: impl FnMut(FrameBox),
     ) -> (u64, bool) {
         let mut total = 0;
         for heap in &mut self.timelines {
-            let (released, stopped) = release_from(heap, now, limit - total, &mut stop, &mut out);
+            let (released, stopped) =
+                release_from(heap, now, limit - total, sweep_killed, &mut stop, &mut out);
             total += released;
             if stopped {
                 return (total, true);
             }
         }
-        let (released, stopped) =
-            release_from(&mut self.deadlines, now, limit - total, &mut stop, &mut out);
+        let (released, stopped) = release_from(
+            &mut self.deadlines,
+            now,
+            limit - total,
+            sweep_killed,
+            &mut stop,
+            &mut out,
+        );
         (total + released, stopped)
     }
+}
+
+/// Restores `entries` back into `heap` on return or unwind, reusing the backing buffer.
+struct RestoreHeap<'a, K: Ord, F> {
+    heap: &'a mut BinaryHeap<ByKey<K, F>>,
+    entries: Vec<ByKey<K, F>>,
+}
+
+impl<K: Ord, F> Drop for RestoreHeap<'_, K, F> {
+    fn drop(&mut self) {
+        *self.heap = BinaryHeap::from(mem::take(&mut self.entries));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sweep_dead<K: Ord, F: Deferrable>(
+    heap: &mut BinaryHeap<ByKey<K, F>>,
+    limit: u64,
+    stop: &mut impl FnMut(&FrameBox) -> bool,
+    out: &mut impl FnMut(FrameBox),
+) -> (u64, bool) {
+    let mut guard = RestoreHeap {
+        entries: mem::take(heap).into_vec(),
+        heap,
+    };
+    let mut total = 0;
+    let mut i = 0;
+    while i < guard.entries.len() && total < limit {
+        if guard.entries[i].frame.is_alive() {
+            i += 1;
+            continue;
+        }
+        if stop(guard.entries[i].frame.as_box()) {
+            return (total, true);
+        }
+        let ByKey { frame, .. } = guard.entries.swap_remove(i);
+        out(frame.into_box());
+        total += 1;
+    }
+    (total, false)
 }
 
 fn release_from<K: Ord, F: Deferrable>(
     heap: &mut BinaryHeap<ByKey<K, F>>,
     now: Instant,
     limit: u64,
+    sweep_killed: bool,
     stop: &mut impl FnMut(&FrameBox) -> bool,
     out: &mut impl FnMut(FrameBox),
 ) -> (u64, bool) {
@@ -133,6 +188,10 @@ fn release_from<K: Ord, F: Deferrable>(
         };
         let frame = &top.frame;
         if frame.is_alive() && !frame.is_ready(now) {
+            if sweep_killed {
+                let (swept, stopped) = sweep_dead(heap, limit - total, stop, out);
+                return (total + swept, stopped);
+            }
             break;
         }
         if stop(frame.as_box()) {

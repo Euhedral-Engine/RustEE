@@ -263,6 +263,8 @@ fn unattached_complete_gracefully_keeps_source_open_until_pending_is_zero() {
     }
     assert_eq!(rx.ids(), vec![77]);
     assert_eq!(io.pending(), 0);
+    // The visit that delivered frame 77 leaves the gracefully closing source to end on the next empty visit.
+    source.request(1);
     assert!(io.is_complete());
     assert!(rx.is_completed());
     assert_eq!(rx.on_complete_calls(), 1);
@@ -273,15 +275,18 @@ fn unattached_complete_gracefully_keeps_source_open_until_pending_is_zero() {
 }
 
 #[test]
-fn complete_gracefully_with_zero_pending_completes_immediately() {
+fn complete_gracefully_with_zero_pending_completes_on_first_empty_visit() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
     let source = io.source().expect("unattached source");
     let rx = Arc::new(RecordingReceiver::default());
-    source.add_downstream(rx.clone());
+    source.clone().add_downstream(rx.clone());
 
     assert_eq!(io.pending(), 0);
     assert!(!io.is_complete());
     io.complete_gracefully();
+    assert!(!io.is_complete());
+    assert!(!rx.is_completed());
+    source.request(1);
     assert!(io.is_complete());
     assert!(rx.is_completed());
     assert_eq!(rx.on_complete_calls(), 1);
@@ -448,6 +453,13 @@ fn unattached_add_upstream_on_lattice_runs_io_without_completing_on_attach() {
     assert_eq!(io.pending(), 0);
 
     io.complete_gracefully();
+    while !io.is_complete() {
+        assert!(
+            Instant::now() < deadline,
+            "compat upstream did not complete"
+        );
+        std::thread::yield_now();
+    }
     assert!(io.is_complete());
     lattice.close().wait();
 }
@@ -580,10 +592,80 @@ fn on_complete_fires_once_after_a_forced_completion_and_at_once_when_registered_
 }
 
 #[test]
-fn on_complete_fires_at_once_when_a_graceful_completion_has_nothing_pending() {
+fn on_complete_fires_on_first_empty_visit_when_a_graceful_completion_has_nothing_pending() {
     let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
+    let source = io.source().expect("unattached source");
     let fired = Arc::new(AtomicUsize::new(0));
     assert!(io.on_complete(counting(&io, &fired)).is_ok());
     io.complete_gracefully();
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+    source.pull(&mut |_| {}, &mut |_| false, 1);
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn hand_driven_reap_and_pull_complete_gracefully_when_idle_and_after_in_flight_op() {
+    // 1. Idle hand-driven AsyncIo (no source() or add_downstream): reap() finishes graceful close.
+    let idle = AsyncIo::unattached(AsyncIoOptions::default()).expect("open unattached");
+    let idle_fired = Arc::new(AtomicUsize::new(0));
+    assert!(idle.on_complete(counting(&idle, &idle_fired)).is_ok());
+    idle.complete_gracefully();
+    assert!(!idle.is_complete());
+    assert_eq!(idle_fired.load(Ordering::SeqCst), 0);
+    assert_eq!(idle.reap(), 0);
+    assert!(idle.is_complete());
+    assert_eq!(idle_fired.load(Ordering::SeqCst), 1);
+
+    // 2. Hand-driven AsyncIo with an in-flight op: reap() + pull() drains op, next reap() completes.
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 16],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 4);
+            FrameBox::new(
+                FrameHeader::new(88),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    io.complete_gracefully();
+    assert!(!io.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+    theirs.write_all(b"done").expect("write done");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "reap never observed recv");
+        std::thread::yield_now();
+    }
+    let mut pulled_ids = Vec::new();
+    let pulled = io.pull(
+        &mut |frame| pulled_ids.push(frame.header().id_hash()),
+        &mut |_| false,
+        8,
+    );
+    assert_eq!(pulled, 1);
+    assert_eq!(pulled_ids, vec![88]);
+    assert_eq!(io.pending(), 0);
+
+    assert_eq!(io.reap(), 0);
+    assert!(io.is_complete());
     assert_eq!(fired.load(Ordering::SeqCst), 1);
 }

@@ -447,8 +447,12 @@ fn a_graceful_complete_refuses_starts_lets_the_running_quantum_retire_once_and_f
     assert_eq!(*lock(&retired), [4], "the quantum retired once");
     assert_eq!(graph.live(), 0);
     assert!(
+        take_waiting(std::slice::from_ref(&source))[0].is_empty(),
+        "empty visit closes the gracefully draining source"
+    );
+    assert!(
         source.is_complete(),
-        "the last retirement completed the sources"
+        "the empty visit after the last retirement completed the sources"
     );
     drop(graph);
     assert_eq!(core.strong_count(), 0, "the graph is freed");
@@ -527,14 +531,16 @@ fn a_dropped_graph_with_queued_frames_is_freed_when_its_source_completes() {
 }
 
 #[test]
-fn a_graceful_complete_of_an_idle_graph_completes_it_at_once() {
+fn a_graceful_complete_of_an_idle_graph_completes_on_first_empty_visit() {
     let h = Harness::new(1);
     let (graph, _, _) = chain_graph(&h);
     let source = graph.source().unwrap();
     graph.complete_gracefully();
-    assert!(source.is_complete());
     let refused = graph.start(1, Vec::new(), Some(0)).unwrap_err();
     assert_eq!(refused.error, GraphError::Closed);
+    assert!(!source.is_complete());
+    assert!(take_waiting(std::slice::from_ref(&source))[0].is_empty());
+    assert!(source.is_complete());
 }
 
 #[test]
@@ -561,9 +567,10 @@ fn a_graceful_complete_waits_for_the_last_of_several_running_quanta() {
     assert!(!source.is_complete(), "one quantum is still running");
     run_frame(frames.remove(0));
     assert_eq!(lock(&retired).len(), 2);
+    assert!(take_waiting(std::slice::from_ref(&source))[0].is_empty());
     assert!(
         source.is_complete(),
-        "the last retirement completed the sources"
+        "the empty visit after the last retirement completed the sources"
     );
 }
 
@@ -604,12 +611,14 @@ fn a_kill_mid_flight_stops_every_stage_ends_the_quantum_killed_and_completes_the
 }
 
 #[test]
-fn a_kill_of_an_idle_graph_completes_it_at_once() {
+fn a_kill_of_an_idle_graph_completes_on_first_empty_visit() {
     let h = Harness::new(1);
     let (graph, _, _) = chain_graph(&h);
     let source = graph.source().unwrap();
     graph.kill_all_and_complete();
     graph.kill_all_and_complete();
+    assert!(!source.is_complete());
+    assert!(take_waiting(std::slice::from_ref(&source))[0].is_empty());
     assert!(source.is_complete());
 }
 

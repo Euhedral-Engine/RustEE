@@ -1603,7 +1603,8 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     }
 
     /// Refuses new quanta: [`start`](Self::start) returns [`GraphError::Closed`]. Quanta already started run to their
-    /// retirement, and the graph completes when the last one retires. Idempotent. Thread safe.
+    /// retirement, and once the last one retires the underlying pool closes gracefully so each source completes on a
+    /// visit that leaves it empty. Idempotent. Thread safe.
     pub fn complete_gracefully(&self) {
         self.core.pool.complete_gracefully();
     }
@@ -1637,7 +1638,8 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     /// Kills every quantum of the graph and completes the graph. No stage starts after the kill. Every quantum
     /// still running ends [`QuantumOutcome::Killed`] (one that had failed or finished keeps its outcome) and retires
     /// once, with its stages' [`Stage::abandoned`] hooks run. [`start`](Self::start) returns [`GraphError::Closed`],
-    /// and the graph completes when the last quantum retires, at once if none is live. Works after
+    /// and once the last quantum retires (or immediately if none is live) the underlying pool closes gracefully so
+    /// each source completes on a visit that leaves it empty. Works after
     /// [`complete_gracefully`](Self::complete_gracefully); after [`complete`](Self::complete) it cannot retire quanta
     /// already stranded. Frames that hold a killed quantum open until its timeline or host work ends carry no kill flag,
     /// on purpose. Idempotent. Thread safe.

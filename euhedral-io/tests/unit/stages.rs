@@ -2921,11 +2921,13 @@ fn the_graph_completing_by_itself_reaches_the_completion_callback() {
     let transport = FakeTransport::new();
     let engine =
         IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let source = engine.source().expect("unattached source");
     let seen = Arc::new(Seen::default());
     assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
     assert!(!engine.shared.graph_completed.load(Ordering::SeqCst));
     // The third way `is_complete` reports: only the graph's own source completed.
     engine.graph.complete_gracefully();
+    source.pull(&mut |_| {}, &mut |_| false, 1);
     assert!(engine.is_complete());
     assert!(!engine.shared.graph_completed.load(Ordering::SeqCst));
     assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
@@ -3092,4 +3094,77 @@ fn a_kill_fires_the_callback_only_after_the_cancelled_operation_ended() {
     assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
     assert_eq!(seen.live.load(Ordering::SeqCst), 0);
     assert!(seen.released.load(Ordering::SeqCst), "its buffer was freed");
+}
+
+#[test]
+fn hand_driven_reap_completes_graceful_close_and_staged_kill_without_source_handle() {
+    // 1. Hand-driven graceful close with an in-flight staged op, without source() or add_downstream.
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let seen = Arc::new(Seen::default());
+    assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
+    engine
+        .start_quantum(
+            IoQuantum::win_pool(
+                WinPoolOpKind::FileLen { file: 9 },
+                IoBuf::default().into(),
+                None,
+                Then::Len(Box::new(|res| result_frame(901, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine.reap(), 0);
+    engine.complete_gracefully();
+    assert!(!engine.is_complete());
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 0);
+
+    transport.fire_next_host(Ok(StepOutcome::Len(128)));
+    assert_eq!(engine.reap(), 1);
+    let mut pulled = Vec::new();
+    assert_eq!(
+        engine.pull(
+            &mut |frame| pulled.push(frame.header().id_hash()),
+            &mut |_| false,
+            4,
+        ),
+        1
+    );
+    assert_eq!(pulled, [901]);
+    assert_eq!(engine.pending(), 0);
+    assert_eq!(engine.reap(), 0);
+    assert!(engine.is_complete());
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
+
+    // 2. Hand-driven kill_all_and_complete with an in-flight staged op, without source() or add_downstream.
+    let transport = FakeTransport::new();
+    let engine =
+        IoStageEngine::unattached(transport.clone(), &unpaced_options(Clock::wall())).unwrap();
+    let seen = Arc::new(Seen::default());
+    assert!(engine.on_complete(probing(&engine, &seen, || true)).is_ok());
+    engine
+        .start_quantum(
+            IoQuantum::win_pool(
+                WinPoolOpKind::FileLen { file: 10 },
+                IoBuf::default().into(),
+                None,
+                Then::Len(Box::new(|res| result_frame(902, res))),
+            ),
+            None,
+        )
+        .unwrap();
+    assert_eq!(engine.reap(), 0);
+    engine.kill_all_and_complete();
+    assert!(!engine.is_complete());
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 0);
+
+    transport.fire_next_host(Ok(StepOutcome::Len(256)));
+    let _ = engine.reap();
+    assert!(engine.is_complete());
+    assert_eq!(seen.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.live.load(Ordering::SeqCst), 0);
+    assert_eq!(seen.pending.load(Ordering::SeqCst), 0);
 }
