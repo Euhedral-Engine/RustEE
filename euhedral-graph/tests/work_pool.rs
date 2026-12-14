@@ -1073,7 +1073,10 @@ mod lattice {
         assert_eq!(kit.next(), Ev::Ran(1));
         assert_eq!(kit.next(), Ev::Finally(1));
         pool.complete();
-        lattice.close().wait();
+        // Synchronize every worker across a cycle boundary so any visit racing with `complete` releases its source.
+        lattice
+            .clear(HANG, || {})
+            .expect("workers finish in-flight visits after pool completion");
         assert!(
             pool.sources().iter().all(|s| Arc::strong_count(s) == 1),
             "the lattice still holds a source of the completed pool"
@@ -1083,6 +1086,7 @@ mod lattice {
             sources.iter().all(|source| source.upgrade().is_none()),
             "a source is still held after the pool and the lattice let go"
         );
+        lattice.close().wait();
     }
 
     #[test]
