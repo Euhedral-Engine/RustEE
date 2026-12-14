@@ -26,10 +26,9 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_gpu::cuda::{CudaGpu, CudaGraph, CudaKernel, CudaModule, CudaStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, Graph, LaneEnqueue, Launch, Module, RetirePool, Sequence,
-    Stream, StreamOptions, retire_into, retire_into_with, retire_pool_spec,
+    Args, CompileOptions, Gpu, GpuError, Graph, LaneEnqueue, Launch, Module, RetirePool,
+    RetirePoolSpec, Sequence, Stream, StreamOptions, retire_into, retire_into_with,
 };
-use euhedral_graph::WorkPool;
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::util::CpuSet;
 use euhedral_memory::cuda::{DeviceMemory, PinnedHost};
@@ -346,17 +345,14 @@ fn run() -> Result<(), String> {
         streams.next().ok_or("no lane b")?,
     );
     // One pool per state class: the upload carries none, the replay chain carries its graph.
-    let upload_pool = Arc::new(
-        WorkPool::attached(&lattice, retire_pool_spec::<CudaStream, ()>(&lanes, 1))
-            .map_err(|e| format!("{e:?}"))?,
-    );
-    let pool: ChainPool = Arc::new(
-        WorkPool::attached(
-            &lattice,
-            retire_pool_spec::<CudaStream, ChainState>(&lanes, 1),
-        )
-        .map_err(|e| format!("{e:?}"))?,
-    );
+    let upload_pool =
+        RetirePool::<CudaStream, ()>::attached(&lattice, RetirePoolSpec::new(lanes.clone()))
+            .map_err(|e| format!("{e:?}"))?;
+    let pool: ChainPool = RetirePool::<CudaStream, ChainState>::attached(
+        &lattice,
+        RetirePoolSpec::new(lanes.clone()),
+    )
+    .map_err(|e| format!("{e:?}"))?;
 
     // Buffers: device x, y, z, and pinned host memory for the input and the output.
     let mem = DeviceMemory {

@@ -1,6 +1,7 @@
 //! A fake stream as a shared lane: any thread submits to it through `&self`. The fake device keeps its queues in one
 //! state behind a lock, which stands for the hardware (see `FakeGpu`); the lane adds no lock of its own.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use euhedral_graph::{ControlError, LaneControl, LaneId, Marker, RetireSlot, Timeline};
@@ -14,6 +15,39 @@ use super::enqueue::Real;
 use super::stream::FakeQueue;
 use super::{FakeEnqueue, FakeGpu, FakeKernel, QOp};
 
+thread_local! {
+    /// `FakeQueue` addresses currently holding exclusive submission access on this thread.
+    static EXCLUSIVE_LANES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Same-thread guard mirroring `CudaQueue`'s `ExclusiveSubmitGuard` so re-entering the same lane
+/// inside `submit_marked_after` (with waits), `raw_stream`, or `replay_on` panics deterministically
+/// on the fake backend instead of silently passing and deadlocking on CUDA.
+#[derive(Debug)]
+pub(crate) struct FakeExclusiveGuard {
+    key: usize,
+}
+
+impl FakeExclusiveGuard {
+    pub(crate) fn enter(queue: &FakeQueue) -> Self {
+        queue.assert_not_reentrant();
+        let key = std::ptr::from_ref(queue) as usize;
+        EXCLUSIVE_LANES.with(|lanes| lanes.borrow_mut().push(key));
+        Self { key }
+    }
+}
+
+impl Drop for FakeExclusiveGuard {
+    fn drop(&mut self) {
+        EXCLUSIVE_LANES.with(|lanes| {
+            let mut lanes = lanes.borrow_mut();
+            if let Some(pos) = lanes.iter().rposition(|&k| k == self.key) {
+                lanes.remove(pos);
+            }
+        });
+    }
+}
+
 /// What a submission to a shared fake lane enqueues.
 #[derive(Debug)]
 pub struct FakeLaneEnqueue<'a> {
@@ -21,9 +55,9 @@ pub struct FakeLaneEnqueue<'a> {
 }
 
 impl<'a> FakeLaneEnqueue<'a> {
-    fn new(queue: &'a FakeQueue) -> Self {
+    fn new(queue: &'a FakeQueue, exclusive: Option<FakeExclusiveGuard>) -> Self {
         Self {
-            inner: FakeEnqueue::on_lane_direct(queue),
+            inner: FakeEnqueue::on_lane_direct(queue, exclusive),
         }
     }
 }
@@ -114,6 +148,18 @@ impl LaneStream for FakeLaneEnqueue<'_> {
 }
 
 impl FakeQueue {
+    /// Panics if the current thread already holds exclusive submission access on this lane.
+    pub(crate) fn assert_not_reentrant(&self) {
+        let key = std::ptr::from_ref(self) as usize;
+        let reentered = EXCLUSIVE_LANES.with(|lanes| lanes.borrow().contains(&key));
+        assert!(
+            !reentered,
+            "re-entered shared lane {} while holding exclusive access (from submit_marked_after \
+             with waits, raw_stream, or replay_on); this deadlocks on CudaQueue",
+            self.lane.0
+        );
+    }
+
     /// Appends an operation to this lane.
     pub(crate) fn push_op(&self, op: QOp) {
         self.gpu.push(self.global(), self.lane.0, op);
@@ -182,8 +228,9 @@ impl Lane for FakeQueue {
         &self,
         f: impl FnOnce(&mut FakeLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
+        self.assert_not_reentrant();
         self.gpu.alive()?;
-        f(&mut FakeLaneEnqueue::new(self))
+        f(&mut FakeLaneEnqueue::new(self, None))
     }
 
     fn submit_held<R>(
@@ -191,11 +238,13 @@ impl Lane for FakeQueue {
         hold: &mut GraphHold,
         f: impl FnOnce(&mut FakeEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
+        self.assert_not_reentrant();
         self.gpu.alive()?;
         f(&mut FakeEnqueue {
             target: Some(Real::Lane(self)),
             rec: None,
             hold: Some(hold),
+            exclusive: RefCell::new(None),
         })
     }
 
@@ -204,6 +253,7 @@ impl Lane for FakeQueue {
         waits: &[Marker],
         f: impl FnOnce(&mut FakeLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError> {
+        self.assert_not_reentrant();
         self.gpu.alive()?;
         for &marker in waits {
             self.validate_wait(marker)?;
@@ -215,16 +265,20 @@ impl Lane for FakeQueue {
             queue: self,
             kept: false,
         };
+        let pre = (!waits.is_empty()).then(|| FakeExclusiveGuard::enter(self));
         for &marker in waits {
             self.await_now(marker)?;
         }
-        let result = f(&mut FakeLaneEnqueue::new(self))?;
+        let mut enq = FakeLaneEnqueue::new(self, pre);
+        let result = f(&mut enq)?;
         let value = self.gpu.push_reserved_mark(self.global(), self.lane.0);
         reservation.kept = true;
+        drop(enq);
         Ok((result, Marker::new(Timeline::id(self), self.lane, value)))
     }
 
     fn mark(&self) -> Result<Marker, GpuError> {
+        self.assert_not_reentrant();
         self.gpu.alive()?;
         let value = self.gpu.push_mark(self.global(), self.lane.0)?;
         Ok(Marker::new(Timeline::id(self), self.lane, value))
@@ -247,10 +301,12 @@ impl Drop for Reservation<'_> {
 
 impl LaneControl for FakeQueue {
     fn await_marker(&self, marker: Marker) -> Result<(), ControlError> {
+        self.assert_not_reentrant();
         self.await_now(marker).map_err(control_error)
     }
 
     fn notify_retired(&self, slot: &Arc<RetireSlot>) -> Result<(), ControlError> {
+        self.assert_not_reentrant();
         self.gpu.alive().map_err(control_error)?;
         self.gpu.push(
             self.global(),

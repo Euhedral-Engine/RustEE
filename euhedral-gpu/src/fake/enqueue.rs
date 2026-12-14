@@ -1,9 +1,10 @@
 //! What a fake submission enqueues, on a stream or into a recurring sequence's passes.
 
 use std::any::Any;
+use std::cell::RefCell;
 
 use crate::api::check_pitched;
-use crate::hold::{Frozen, freeze};
+use crate::lanes::hold::{Frozen, freeze};
 use crate::shape::{CopyKind, ShapeHasher};
 use euhedral_graph::{LaneId, Marker};
 
@@ -11,6 +12,7 @@ use crate::{
     Args, Enqueue, GpuError, GraphHold, Kernel, Lane, LaneEnqueue, LaneStream, Launch, RawStream,
 };
 
+use super::lane::FakeExclusiveGuard;
 use super::{FakeKernel, FakeQueue, FakeStream, QOp};
 
 /// An operation of a recording, replayed in recording order.
@@ -153,15 +155,21 @@ pub struct FakeEnqueue<'a> {
     pub(crate) rec: Option<(&'a mut Recording, usize)>,
     /// Where the values a body keeps go when it runs directly on a shared lane, which keeps none.
     pub(crate) hold: Option<&'a mut GraphHold>,
+    /// Tracks exclusive access on a shared lane to catch non-reentrant calls in fake tests.
+    pub(crate) exclusive: RefCell<Option<FakeExclusiveGuard>>,
 }
 
 impl<'a> FakeEnqueue<'a> {
     /// A direct run on a shared lane with no hold.
-    pub(crate) fn on_lane_direct(lane: &'a FakeQueue) -> Self {
+    pub(crate) fn on_lane_direct(
+        lane: &'a FakeQueue,
+        exclusive: Option<FakeExclusiveGuard>,
+    ) -> Self {
         Self {
             target: Some(Real::Lane(lane)),
             rec: None,
             hold: None,
+            exclusive: RefCell::new(exclusive),
         }
     }
 
@@ -352,6 +360,11 @@ impl LaneStream for FakeEnqueue<'_> {
             return None;
         }
         self.target.as_ref().map(|target| {
+            if let Real::Lane(lane) = target {
+                self.exclusive
+                    .borrow_mut()
+                    .get_or_insert_with(|| FakeExclusiveGuard::enter(lane));
+            }
             let (lane, global) = target.identity();
             RawStream::new(super::FakeRawStream { lane, global })
         })

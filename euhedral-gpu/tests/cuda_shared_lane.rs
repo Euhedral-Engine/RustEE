@@ -563,12 +563,11 @@ fn a_library_call_enqueues_on_the_lanes_raw_stream_inside_the_marked_submission(
     );
 }
 
-/// The stream a library is lent is private to the closure, never the lane's own: a library may call `cuGraphLaunch`
-/// internally, and a graph launch on a stream that several threads submit to can overtake the wait its own thread issued
-/// before it. What the library enqueued is ordered before what follows on the lane (the lane joins the private stream
-/// when the closure ends), and after what the closure enqueued before it asked.
+/// Requesting `raw_stream` acquires exclusive SubmitGate access on the lane for the remainder of
+/// the closure and lends the lane's stream directly, keeping operations before, during, and after
+/// the library call ordered on the lane.
 #[test]
-fn the_stream_lent_to_a_library_is_private_and_the_lane_joins_it_when_the_closure_ends() {
+fn the_stream_lent_to_a_library_orders_work_on_the_lane() {
     let Some(gpu) = gpu() else { return };
     let Some(module) = module(&gpu) else { return };
     let (_mem, block) = device_word(&gpu);
@@ -583,11 +582,11 @@ fn the_stream_lent_to_a_library_is_private_and_the_lane_joins_it_when_the_closur
             // Work the closure enqueued before it asked for the stream: the library's work follows it.
             // SAFETY: the kernel only spins.
             unsafe { q.launch(&spin, Launch::linear(1, 1), &Args::new().arg(1_000_000u64))? };
-            let raw = q.raw_stream().expect("a lane lends a private stream");
-            assert_ne!(
+            let raw = q.raw_stream().expect("a lane lends its stream exclusively");
+            assert_eq!(
                 raw.as_raw(),
                 lane.raw_stream_for_tests(),
-                "the lane's own stream is never lent"
+                "a shared lane lends its own stream under exclusive SubmitGate access"
             );
             // SAFETY: used inside the closure on this thread; the device word is live; the memset completes on its own.
             let code = unsafe { memset(block.addr, 0x5a, 4, raw.as_raw()) };
@@ -595,7 +594,7 @@ fn the_stream_lent_to_a_library_is_private_and_the_lane_joins_it_when_the_closur
             Ok(())
         })
         .unwrap();
-    // A later submission on the lane follows the library work (the lane joined the private stream).
+    // A later submission on the lane follows the library work.
     let ((), copied) = lane
         .submit_marked(|q| {
             // SAFETY: the pinned word and the device word are live.

@@ -1,23 +1,25 @@
 //! Asynchronous, backend-neutral GPU access on the Euhedral control plane.
 //!
-//! Streams are device lanes, markers order work across streams on the device, retirement is a completion that
-//! continues as a frame, kernels are loaded at run time, and a recurring sequence of submissions is recorded once and
-//! replayed. Nothing here waits on the device from a lattice worker.
+//! Streams are device lanes, markers order work across streams on the device, retirement is a
+//! completion that continues as a frame, kernels are loaded at run time, and a recurring sequence
+//! of submissions is recorded once and replayed. Nothing here waits on the device from a lattice
+//! worker.
 //!
 //! | Piece | Module | What it is |
 //! |---|---|---|
 //! | [`Gpu`], [`Stream`], [`Enqueue`] | `api` | a device, an ordered queue of device work, and what a submission enqueues |
-//! | [`Lane`], [`open_shared_lanes`], [`SharedLanes`] | `api`, `lanes` | a lane that any worker submits to through `&self`, and a device's lanes as a typed pool of them |
+//! | [`Lane`], [`open_shared_lanes`], [`SharedLanes`], [`SubmitGate`] | `api`, `lanes` | a lane that any worker submits to through `&self`, typed lane pools, and the shared/exclusive submission gate |
 //! | [`Module`], [`Kernel`], [`Args`] | `api`, `args` | code loaded at run time and its typed arguments |
 //! | [`Sequence`], [`Graph`] | `api` | a recurring sequence of submissions, recorded once and replayed |
-//! | [`GraphCache`], [`SharedGraphCache`], [`EvictionPolicy`], [`GraphHold`] | `graph_cache`, `hold` | graphs by key with pluggable eviction ([`LruEviction`], [`LfuEviction`]): a hit updates and replays, a miss records; on shared lanes, instances per key for any number of workers, and the values the work reads held by the caller |
-//! | [`retire_into`] | `retire` | retirement: the driver's callback fills a slot, and the continuation is a frame that waits in a work pool until its retirement arrives |
+//! | [`GraphCache`], [`SharedGraphCache`], [`EvictionPolicy`], [`GraphHold`] | `graph_cache`, `lanes` | graphs by key with pluggable eviction ([`LruEviction`], [`LfuEviction`]): a hit updates and replays, a miss records; on shared lanes, instances per key for any number of workers, and caller-held values |
+//! | [`RetirePool`], [`RetirePoolSpec`], [`RetireNotify`], [`retire_into`] | `retire` | direct callback-fed pullable retirement source with forced and graceful completion |
 //! | [`EventPool`], [`EventQuery`], [`SlotReservation`], [`EventPin`] | `event_pool` | lock-free pool of reusable event slots with monotonic marker numbers and reference-counted pins |
 //! | [`ModuleCache`] | `module_cache` | compiled modules keyed by a content hash |
 //! | `fake::FakeGpu` (feature `fake`) | `fake` | a stepped device for tests, with no wall clock |
 //! | `cuda::CudaGpu` (feature `cuda`) | `cuda` | the CUDA backend on `euhedral-memory`'s driver and context |
 //!
-//! Every public type is also re-exported at the crate root. The README has the key concepts and a runnable example.
+//! Every public type is also re-exported at the crate root. The README has the key concepts and a
+//! runnable example.
 
 #![cfg_attr(
     test,
@@ -28,7 +30,7 @@
     )
 )]
 
-mod api;
+pub mod api;
 mod args;
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -37,16 +39,10 @@ pub mod event_pool;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod graph_cache;
-mod handles;
-mod hold;
-#[cfg(any(feature = "fake", feature = "cuda"))]
-mod kept;
-mod lanes;
+pub mod lanes;
 mod module_cache;
-mod poison;
-mod retire;
+pub mod retire;
 mod shape;
-mod spans;
 mod sync;
 mod tensor_map;
 #[cfg(test)]
@@ -67,15 +63,16 @@ pub use graph_cache::{
     GraphBody, GraphCache, GraphStats, KeyStates, LfuEviction, LruEviction, MAX_FAILED_RECORDINGS,
     MarkOutcome, Ran, SeeOutcome, SharedGraphCache,
 };
-pub use hold::GraphHold;
-pub use lanes::{SharedLanes, open_shared_lanes};
+pub use lanes::{
+    ExclusiveSubmitGuard, GraphHold, Poison, SharedLanes, SharedSubmitGuard, Span, SpanBook,
+    SubmitGate, open_shared_lanes,
+};
 pub use module_cache::{CacheKey, KeyMaterial, ModuleCache, cache_key};
-pub use poison::Poison;
 pub use retire::{
-    Continuation, Parcel, RetireError, RetirePool, retire_into, retire_into_with, retire_pool_spec,
+    Continuation, DEFAULT_RETIRE_CHUNK_SIZE, Parcel, RetireError, RetireNotify, RetirePool,
+    RetirePoolSpec, Retirements, SlotNotify, retire_into, retire_into_with,
 };
 pub use shape::{CopyKind, Fingerprint, ShapeHasher};
-pub use spans::Span;
 pub use tensor_map::{
     Interleave, L2Promotion, MAX_RANK, MapDataType, OobFill, Swizzle, TensorMap, TiledMap,
 };

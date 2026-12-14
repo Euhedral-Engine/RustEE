@@ -20,10 +20,9 @@ use std::time::{Duration, Instant};
 
 use euhedral_gpu::cuda::{CudaGpu, CudaModule, CudaStream};
 use euhedral_gpu::{
-    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, Stream, StreamOptions,
-    retire_into, retire_pool_spec,
+    Args, CompileOptions, Gpu, GpuError, LaneEnqueue, Launch, Module, RetirePool, RetirePoolSpec,
+    Stream, StreamOptions, retire_into,
 };
-use euhedral_graph::WorkPool;
 
 const OPS: &str = include_str!("kernels/ops.cu");
 const OPS_PTX: &[u8] = include_bytes!("kernels/ops.ptx");
@@ -81,8 +80,8 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
     retirer.arm(s.remove(0));
     s[0].await_marker(after_poke).unwrap();
     let continuations =
-        Arc::new(WorkPool::unattached(retire_pool_spec::<CudaStream, ()>(&pool, 1)).unwrap());
-    let inbox = inbox::pool_inbox(&continuations);
+        RetirePool::<CudaStream, ()>::unattached(RetirePoolSpec::new(pool.clone())).unwrap();
+    let inbox = inbox::retire_inbox(&continuations);
     let confirmed = Arc::new(Mutex::new(Vec::new()));
     // Lane b's submitter travels with its continuation, which also tries to use the faulted device.
     let b = s.remove(0);
@@ -141,7 +140,7 @@ fn a_device_fault_surfaces_through_confirm_retired_and_poisons_the_device() {
 
     // The continuation behind the fault is still released by the device's callback.
     assert!(wait_until(Duration::from_secs(10), || {
-        inbox::pool_work(&continuations, &inbox);
+        inbox::retire_work(&continuations, &inbox);
         !confirmed.lock().unwrap().is_empty()
     }));
     let confirmed = confirmed.lock().unwrap();

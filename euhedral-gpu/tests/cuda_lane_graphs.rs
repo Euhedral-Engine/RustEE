@@ -24,8 +24,8 @@ use euhedral_data_structures::queues::{Consumer, MpmcQueue, Multi, Producer};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_gpu::cuda::{CudaGpu, CudaKernel, CudaQueue};
 use euhedral_gpu::{
-    Args, Enqueue, Gpu, GpuError, Graph, GraphBody, GraphHold, Lane, LaneEnqueue, LaneStream,
-    Launch, Module, Ran, Sequence, SharedGraphCache, SharedLanes, StreamOptions, open_shared_lanes,
+    Args, Enqueue, GpuError, GraphBody, GraphHold, Lane, LaneEnqueue, Launch, Module, Ran,
+    SharedGraphCache, SharedLanes, StreamOptions, open_shared_lanes,
 };
 use euhedral_graph::{
     Clock, DEFAULT_RETRY_BACKSTOP, EdgeKind, GraphRuntime, LaneId, QuantumOutcome, Stage, StageCx,
@@ -196,7 +196,8 @@ impl Stage<Work, CudaQueue> for Replays {
 ///
 /// With several workers submitting to one stream, a `cuGraphLaunch` could overtake the `cuStreamWaitEvent` its own thread
 /// issued just before it (driver 615.71.09, CUDA 13.4): a replay that launched on the lane lost this ordering in a large
-/// share of the runs of a window of 16 or 32 quanta. A replay now forks a private stream from the lane and joins it back.
+/// share of the runs of a window of 16 or 32 quanta. A replay serializes waits and `cuGraphLaunch` exclusively on the
+/// lane's `SubmitGate`.
 fn overlapping_quanta(window: usize) {
     let Some(gpu) = gpu() else { return };
     let Some(module) = module(&gpu) else { return };
@@ -543,204 +544,4 @@ fn hits_replayed_as_recorded_give_the_results_of_the_eager_run() {
     assert_eq!(seen(0), 3 * UNITS);
     assert_eq!(seen(0), seen(1), "as the eager run");
     drop((hold, hold_eager));
-}
-
-/// Under contention a replay never misses a stocked stream: a take that scanned past a handle another worker moved
-/// retries instead of missing (a miss makes a stream, events and a box on the frame path), and a give always lands. The
-/// lane is stocked with exactly one stream per worker first, so at most six streams are ever held and a correct pool
-/// never has to make one: the count is six before the rounds and six after them, whatever the interleaving.
-#[test]
-fn six_workers_replaying_on_a_lane_stocked_with_six_streams_make_no_other_stream() {
-    const N: usize = 6;
-    let Some(gpu) = gpu() else { return };
-    let Some(module) = module(&gpu) else { return };
-    let (_mem, block) = words(&gpu, 4 * N);
-    let add = module.kernel("add_u32").unwrap();
-    let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
-    let cache = SharedGraphCache::<CudaGpu, u32>::with_capacity(32);
-    lane.stock_forks(N).unwrap();
-    assert_eq!(lane.forks_made(), N);
-
-    struct Add {
-        kernel: CudaKernel,
-        word: u64,
-    }
-    impl GraphBody<CudaGpu> for Add {
-        fn enqueue<E: Enqueue<Kernel = CudaKernel>>(
-            &mut self,
-            enq: &mut E,
-        ) -> Result<(), GpuError> {
-            // SAFETY: the device word is live.
-            unsafe {
-                enq.launch(
-                    &self.kernel,
-                    Launch::linear(1, 1),
-                    &Args::new()
-                        .device(self.word)
-                        .device(self.word)
-                        .arg(1u32)
-                        .arg(1u32),
-                )
-            }
-        }
-    }
-    let rounds = |count: usize| {
-        std::thread::scope(|scope| {
-            for t in 0..N {
-                let (gpu, lane, cache, add) = (&gpu, &lane, &cache, &add);
-                scope.spawn(move || {
-                    let mut body = Add {
-                        kernel: add.clone(),
-                        word: block.addr + 4 * t as u64,
-                    };
-                    for _ in 0..count {
-                        let mut hold = GraphHold::new();
-                        let (ran, _marker) = loop {
-                            match lane
-                                .submit_marked(|_| cache.run(gpu, lane, 3, &mut body, &mut hold))
-                            {
-                                Ok(done) => break done,
-                                Err(GpuError::Busy) => std::thread::yield_now(),
-                                Err(other) => panic!("{other}"),
-                            }
-                        };
-                        assert!(matches!(ran, Ran::Direct | Ran::Recorded | Ran::Replayed));
-                    }
-                });
-            }
-        });
-    };
-    rounds(1_560);
-    let stats = cache.stats();
-    assert_eq!(
-        (stats.failed_records, stats.failed_rerecords),
-        (0, 0),
-        "no recording failed on the device: {stats:?}"
-    );
-    assert_eq!(
-        lane.forks_made(),
-        N,
-        "no stream was made beyond the stocked six: a take missed one (stats {stats:?})"
-    );
-    assert!(stats.replays > 1_000, "{stats:?}");
-}
-
-/// A replay on a lane whose launch succeeded but whose join failed has queued the graph: the hold keeps the recording's
-/// values all the same (a later wait or the release of the quantum may free what the work reads). A replay that fails
-/// before the launch queues nothing and leaves the hold as it was. On a real driver the failed join is made by the test
-/// hook.
-#[test]
-fn a_replay_that_fails_after_its_launch_keeps_the_recordings_values_in_the_hold() {
-    let Some(gpu) = gpu() else { return };
-    let Some(module) = module(&gpu) else { return };
-    let (_mem, block) = device_word(&gpu);
-    let add = module.kernel("add_u32").unwrap();
-    let pinned = Pinned::new(&gpu);
-    let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
-    let token = Arc::new(());
-    let mut record_hold = GraphHold::new();
-    let mut graph = gpu
-        .record_on(&[&*lane], &mut record_hold, |seq| {
-            seq.submit(0, |enq| {
-                enq.keep(Box::new(token.clone()));
-                // SAFETY: the device word is live.
-                unsafe {
-                    enq.launch(
-                        &add,
-                        Launch::linear(1, 1),
-                        &Args::new()
-                            .device(block.addr)
-                            .device(block.addr)
-                            .arg(1u32)
-                            .arg(1u32),
-                    )
-                }
-            })
-        })
-        .unwrap();
-    let settle = || {
-        let (_, marker) = lane.submit_marked(|_| Ok(())).unwrap();
-        assert!(wait_until(Duration::from_secs(10), || lanes
-            .queues
-            .reached(marker)));
-    };
-    // The recording's own work ends, then the record's hold goes: only the graph holds the value.
-    settle();
-    record_hold.release();
-    assert_eq!(Arc::strong_count(&token), 2, "the test and the graph");
-
-    let mut hold = GraphHold::new();
-    graph.fail_next_join();
-    let result = graph.replay_on(&lane, &[], &mut hold);
-    assert!(
-        matches!(
-            result,
-            Err(GpuError::Call {
-                call: "cuEventRecord",
-                ..
-            })
-        ),
-        "{:?}",
-        result.map(|_| ())
-    );
-    assert!(
-        !hold.is_empty(),
-        "the graph was launched: the hold keeps what it reads"
-    );
-    // The graph sits on the private stream, which the lane did not join: no marker covers it, so the device is
-    // unrecoverable and the values are never freed.
-    assert!(gpu.poisoned().is_some(), "the device is unrecoverable");
-    assert_eq!(lane.forks_made(), 1);
-    assert!(
-        graph.replay_on(&lane, &[], &mut GraphHold::new()).is_err(),
-        "later work is refused"
-    );
-    drop(graph);
-    hold.release();
-    // The lane's own work still ends (a marker is refused on a poisoned device, so give the device time instead).
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(
-        Arc::strong_count(&token),
-        2,
-        "the leaked handle keeps the value alive: it never falls to the test's own"
-    );
-    drop(pinned);
-}
-
-/// A library's private stream joined back into the lane fails after work was queued on it: the lane never waited for
-/// that work, so the device is unrecoverable and the stream is never given back, in `submit` as in `submit_held`.
-#[test]
-fn a_failed_join_of_a_lent_private_stream_makes_the_device_unrecoverable() {
-    let Some(gpu) = gpu() else { return };
-    let lanes = lanes(&gpu, 1);
-    let lane = lanes.pool.lane(LaneId(0)).unwrap().clone();
-    // A join that succeeds gives the stream back and leaves the device usable.
-    lane.submit(|q| {
-        assert!(q.raw_stream().is_some());
-        Ok(())
-    })
-    .unwrap();
-    assert!(gpu.poisoned().is_none());
-    assert_eq!(lane.forks_made(), 1);
-
-    lane.fail_next_join();
-    let result = lane.submit(|q| {
-        assert!(q.raw_stream().is_some());
-        Ok(())
-    });
-    assert!(
-        matches!(
-            result,
-            Err(GpuError::Call {
-                call: "cuEventRecord",
-                ..
-            })
-        ),
-        "{:?}",
-        result.map(|_| ())
-    );
-    assert!(gpu.poisoned().is_some(), "the device is unrecoverable");
-    assert!(lane.submit(|_| Ok(())).is_err(), "later work is refused");
 }

@@ -41,7 +41,7 @@ use euhedral_hardware_utils::affinity;
 
 use crate::{
     Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Launch, POISONED_STATUS, Poison,
-    Rerecorded, StreamOptions, StreamPriority,
+    Rerecorded, RetireNotify, StreamOptions, StreamPriority,
 };
 
 pub use enqueue::FakeEnqueue;
@@ -308,10 +308,20 @@ pub(crate) enum QOp {
     Notify {
         slot: Arc<RetireSlot>,
     },
+    /// A retirement armed with a [`RetireNotify`] callback.
+    NotifyCallback {
+        notify: Arc<dyn RetireNotify>,
+    },
     /// A time stamp of a timed span's edge: the device's tick when the lane reaches it.
     Stamp {
         id: u64,
     },
+}
+
+/// Callback delivered after releasing the simulated device lock in [`FakeGpu::step`].
+enum RetireAction {
+    Slot(Arc<RetireSlot>, i32),
+    Callback(Arc<dyn RetireNotify>, i32),
 }
 
 pub(crate) struct Queued {
@@ -864,15 +874,17 @@ impl FakeGpu {
             st.running = Some(caller);
             self.run(&mut st, index, lane, op, fault.as_ref())
         };
-        // The device only fills the slot, as a driver's callback would.
-        if let Some((slot, status)) = retire {
-            slot.arrive(status);
+        // The device delivers retirement notifications after releasing its state lock.
+        match retire {
+            Some(RetireAction::Slot(slot, status)) => slot.arrive(status),
+            Some(RetireAction::Callback(notify, status)) => notify.notify(status),
+            None => {}
         }
         true
     }
 
-    /// Runs one operation under the state lock. A retirement's outcome is returned to be queued after the lock is
-    /// released.
+    /// Runs one operation under the state lock. A retirement's outcome is returned to be delivered
+    /// after the lock is released.
     fn run(
         &self,
         st: &mut State,
@@ -880,7 +892,7 @@ impl FakeGpu {
         lane: u16,
         op: QOp,
         fault: Option<&GpuError>,
-    ) -> Option<(Arc<RetireSlot>, i32)> {
+    ) -> Option<RetireAction> {
         let status = match fault {
             Some(GpuError::Fault { code, .. }) => *code,
             Some(_) => POISONED_STATUS,
@@ -888,10 +900,11 @@ impl FakeGpu {
         };
         if fault.is_some() {
             // A faulted device runs no work and its markers never complete (a query of one reports the fault); every
-            // armed retirement on the faulting stream (`QOp::Notify`) still delivers exactly one
-            // outcome carrying the fault's status, matching CUDA's `cuStreamAddCallback` device-error contract.
+            // armed retirement on the faulting stream still delivers exactly one outcome carrying the fault's status,
+            // matching CUDA's `cuStreamAddCallback` device-error contract.
             return match op {
-                QOp::Notify { slot } => Some((slot, status)),
+                QOp::Notify { slot } => Some(RetireAction::Slot(slot, status)),
+                QOp::NotifyCallback { notify } => Some(RetireAction::Callback(notify, status)),
                 _ => None,
             };
         }
@@ -982,7 +995,8 @@ impl FakeGpu {
                 st.record(FakeOp::Await { lane, value });
                 Ok(())
             }
-            QOp::Notify { slot } => return Some((slot, 0)),
+            QOp::Notify { slot } => return Some(RetireAction::Slot(slot, 0)),
+            QOp::NotifyCallback { notify } => return Some(RetireAction::Callback(notify, 0)),
         };
         if let Err(fault) = outcome {
             st.faulted.get_or_insert(fault.error());

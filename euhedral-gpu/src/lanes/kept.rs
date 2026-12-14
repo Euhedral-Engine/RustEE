@@ -1,13 +1,13 @@
 //! Values an owned submitter holds until a retirement is confirmed.
 //!
-//! Nothing here is shared mutably. A submitter owns its [`Kept`] list and changes it through `&mut self`. (The values a
-//! recording keeps are in [`hold`](crate::hold).)
+//! Single-owner FIFO (`&mut self`, not thread safe). Values kept by recordings and shared-lane
+//! runs live in [`hold`](super::hold).
 
-use euhedral_data_structures::queues::PlainQueue;
 use std::any::Any;
 
-/// Values held until a retirement is confirmed: `(retirement seq, value)`, released in order. Owned by one submitter:
-/// a `PlainQueue`, the single-owner FIFO of `euhedral-data-structures`, which needs no synchronisation.
+use euhedral_data_structures::queues::PlainQueue;
+
+/// Single-owner queue of `(retirement_seq, value)` pairs released in order on confirmation.
 pub(crate) struct Kept {
     values: PlainQueue<(u64, Box<dyn Any + Send>)>,
 }
@@ -51,5 +51,5 @@ impl Kept {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/kept.rs"]
+#[path = "../../tests/unit/kept.rs"]
 mod tests;

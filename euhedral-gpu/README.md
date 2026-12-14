@@ -15,17 +15,15 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
 
 | Module | Main types |
 |---|---|
-| [`api`](src/api.rs) | The traits: `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`; `RetireTicket`, `DeviceAttributes` (`Gpu::attributes`), `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`, `Span` (timed spans, `Stream::span_*`). |
-| [`lanes`](src/lanes.rs) | `open_shared_lanes`: a device's lanes as a typed pool that any worker submits to (`SharedLanes`), for an ordered `WorkPool` over its lanes. |
+| [`api`](src/api/mod.rs) | The traits: `Gpu`, `Stream`, `Lane`, `LaneEnqueue`, `LaneStream`, `Enqueue`, `Module`, `Kernel`, `Sequence`, `Graph`; `RetireTicket`, `DeviceAttributes` (`Gpu::attributes`), `StreamOptions`, `StreamPriority`, `CompileOptions`, `KernelOptions`, `Rerecorded`. |
+| [`lanes`](src/lanes/mod.rs) | `open_shared_lanes`, `SharedLanes`, `SubmitGate`, `SharedSubmitGuard`, `ExclusiveSubmitGuard`, `Poison`, `Span`, `SpanBook`, `GraphHold`. |
 | [`cuda::texture`](src/cuda/texture.rs) | `TexObject`, `View`: texture objects over pitched device memory (filter, address and coordinate modes). |
 | [`tensor_map`](src/tensor_map.rs), [`cuda::tensor_map`](src/cuda/tensor_map.rs) | `TensorMap`, `TiledMap`: the tensor map a kernel takes by value for the Tensor Memory Accelerator (compute capability 9.0 and newer); `TensorMap::tiled` encodes one, `TensorMap::fake` (feature `fake`) stands in without a driver. |
 | [`graph_cache`](src/graph_cache/mod.rs) | `GraphCache`: an owned lane's graphs by key (`&mut self`, not thread safe); `SharedGraphCache`: the same through a shared lane for any number of workers (`Send + Sync`); `EvictionPolicy`, `LruEviction` (default), `LfuEviction`, `CacheCore`, `KeyStates`, `GraphBody`, `Ran`. |
-| [`hold`](src/hold.rs) | `GraphHold`: what the work of a run on a shared lane reads, held by the caller until the work ended. |
 | [`args`](src/args.rs) | `KernelArg`, `Args` (the typed argument builder, rewritable in place), `Launch` (geometry and the programmatic-launch flag), `Dim3`. |
 | [`error`](src/error.rs) | `GpuError`, the one error type. |
-| [`poison`](src/poison.rs) | `Poison`: a device's first fault, set once. |
 | [`shape`](src/shape.rs) | `Fingerprint`, `ShapeHasher`, `CopyKind`. |
-| [`retire`](src/retire.rs) | `retire_into`: a retirement whose continuation waits in a work pool and runs on a worker once the device's callback marks it. `OnceFrame` (the core frame, re-exported) runs an `FnOnce(bool)` that owns what it carries: `true` when it ran, `false` when an executor skips it because it was killed; nothing on any other end without running. |
+| [`retire`](src/retire/mod.rs) | `RetirePool`, `RetirePoolSpec`, `RetireNotify`, `SlotNotify`, `retire_into`, `retire_into_with`, `Continuation`, `Parcel`, `RetireError`, `Retirements`: callback-fed pullable `LatticeSource` (`Send + Sync`) with `complete`, `complete_gracefully`, and `on_complete`. `OnceFrame` (re-exported from `euhedral-core`). |
 | [`event_pool`](src/event_pool/mod.rs) | `EventPool`, `EventQuery`, `SlotReservation`, `EventPin`: lock-free pool of reusable event slots with monotonic marker numbers and reference-counted pins (`Send + Sync`). |
 | [`module_cache`](src/module_cache.rs) | `ModuleCache`, `CacheKey`, `cache_key`: compiled modules keyed by a content hash. |
 | [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, a stepped device with no wall clock, and its streams, modules and graphs. |
@@ -86,15 +84,17 @@ It builds on [`euhedral-core`](../euhedral-core) (frames), [`euhedral-graph`](..
     owning source's lifecycle stop path, and let a continuation hand the stream back to that source instead of dropping it.
   - `confirm_retired(ticket)` returns the device failure behind the ticket (`DeclaredDead` when the device was declared dead and no callback ended the retirement), or `None`. It releases the values kept with `Enqueue::keep`, so the host buffers a copy reads live until the retirement is
     confirmed. Settling a ticket on another stream than the one that armed it is `Some(Invalid)` and releases nothing.
-  - `retire_into(stream, &pool, dead_letters, |stream, ticket, pool| ...)` arms a retirement whose continuation waits in
-    `pool`, a `RetirePool<S, T>` built with `retire_pool_spec::<S, T>` over the lanes' `LanePool`. A pool has one state class: `()` for
-    `retire_into`, `T` for `retire_into_with` (state `T`). The device's callback only marks the
-    retirement arrived; the continuation is released from the pool and runs on a worker, never on the driver's thread.
-    `dead_letters` is an optional `DeadLetterHandle`. The submitter **travels with its continuation**: it is taken by
+  - `retire_into(stream, &pool, dead_letters, |stream, ticket, pool| ...)` arms a retirement whose continuation is fed into
+    `pool`, a `RetirePool<S, T>` (`LatticeSource`, `Send + Sync`) built with `RetirePool::attached` or `RetirePool::unattached`
+    from `RetirePoolSpec::new(lanes)` over the lanes' `LanePool`. A pool has one state class: `()` for
+    `retire_into`, `T` for `retire_into_with` (state `T`). The device's callback only pushes the ready continuation;
+    it runs on a worker, never on the driver's thread. `RetirePool` supports `complete()`, `complete_gracefully()`, and
+    `on_complete(callback)`.
+    `dead_letters` is an optional `DeadLetterHandle` (falling back to `RetirePoolSpec::with_dead_letters`). The submitter **travels with its continuation**: it is taken by
     value and handed to the closure with the ticket and the pool (to arm the next retirement), so the frame that
     continues the work owns the stream and its kept values. The closure returns nothing. A submission finishing never
     counts as completion. The call refuses, with the stream and state in the error and nothing armed, a stream of
-    another lane pool, or a completed pool. A device already poisoned when
+    another lane pool, or a closing/completed pool. A device already poisoned when
     `retire_into` is called releases the continuation at once with `POISONED_STATUS`. Keep the pool alive until its continuations have run. A continuation whose pool is gone (or whose source completed
     first) goes to the dead-letter handle when one is set, and is dropped otherwise. A dead-letter handler downcasts the
     letter to `Continuation<S, T>` and calls `take()`: it gets the stream and the state back, and dropping the emptied
@@ -184,10 +184,9 @@ use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, 
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_gpu::fake::{FakeGpu, FakeModule};
 use euhedral_gpu::{
-    Args, CompileOptions, Enqueue, LaneEnqueue, Gpu, Launch, Module, Stream, StreamOptions, retire_into,
-    retire_pool_spec,
+    Args, CompileOptions, Enqueue, Gpu, LaneEnqueue, Launch, Module, RetirePool, RetirePoolSpec,
+    Stream, StreamOptions, retire_into,
 };
-use euhedral_graph::WorkPool;
 
 // The worker's end of the pool's sources: the frames a request delivers wait here.
 #[derive(Default)]
@@ -233,11 +232,11 @@ streams[1]
     })
     .unwrap();
 
-// The copy's retirement continues in a work pool over the lanes. The submitter travels with the continuation,
-// which hands it back to its source: dropping a submitter waits for the device, so a continuation never drops one.
-let pool = Arc::new(WorkPool::unattached(retire_pool_spec::<_, ()>(&lanes, 1)).unwrap());
+// The copy's retirement continues in a direct callback-fed RetirePool over the lanes. The submitter travels with the
+// continuation, which hands it back to its source: dropping a submitter waits for the device, so a continuation never drops one.
+let pool = RetirePool::unattached(RetirePoolSpec::new(lanes.clone())).unwrap();
 let inbox = Arc::new(Inbox::default());
-pool.sources()[0].clone().add_downstream(inbox.clone());
+pool.clone().add_downstream(inbox.clone());
 let returned = Arc::new(Mutex::new(None));
 let copy_lane = streams.remove(1);
 retire_into(copy_lane, &pool, None, {
@@ -251,8 +250,8 @@ retire_into(copy_lane, &pool, None, {
 
 // A fake device runs when it is stepped; a real one runs by itself. Here the loop is the worker.
 gpu.run_until_idle();
-// The callback marked the retirement arrived, so a request releases the continuation: the worker runs it.
-pool.sources()[0].request(u64::MAX);
+// The callback pushed the continuation into the pool, so a request delivers it: the worker runs it.
+pool.request(u64::MAX);
 for frame in std::mem::take(&mut *inbox.0.lock().unwrap()) {
     DefaultExecutor::new().run(frame);
 }
@@ -264,7 +263,7 @@ drop(copy_lane); // a shutdown call: made here, in the source's stop path, never
 
 ## Lanes under an ordered work pool
 
-[`open_shared_lanes`](src/lanes.rs) opens a device's streams as one typed pool of lanes (`SharedLanes`), and any worker
+[`open_shared_lanes`](src/lanes/shared.rs) opens a device's streams as one typed pool of lanes (`SharedLanes`), and any worker
 submits to a lane (`Lane::submit_marked_after`). To run work on lanes in order, build an ordered `euhedral_graph::WorkPool`
 (`WorkPoolSpec::with_ordered`) with one partition per lane: a frame submits to its lane's stream when it runs, offers its
 successor behind the marker the submission returned, and a frame that must wait for a retirement holds its partition until

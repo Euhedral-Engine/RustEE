@@ -427,7 +427,8 @@ impl<G: Gpu, K: Copy + Eq + Hash + Send, E: EvictionPolicy<K> + Send> SharedGrap
     }
 
     /// As [`run`](Self::run), ordered behind `waits` (the markers of the stage's predecessors on other lanes: a stage's
-    /// `cx.waits`). A replay makes them on its private stream; any other way to run makes them on the lane first.
+    /// `cx.waits`). A replay serializes `waits` and the graph launch exclusively on the lane through its
+    /// [`SubmitGate`](crate::SubmitGate); any other way to run enqueues `waits` on the lane first.
     pub fn run_after<B: GraphBody<G>>(
         &self,
         gpu: &G,

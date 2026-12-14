@@ -4,12 +4,13 @@
 //! on one shadow stream per stream, so a real stream is never in capture mode and a failed capture never disturbs
 //! the work itself.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use euhedral_graph::Marker;
 use euhedral_memory::cuda::{CuEvent, CuStream, STREAM_NON_BLOCKING};
 
-use crate::hold::{Frozen, freeze};
+use crate::lanes::hold::{Frozen, freeze};
 use crate::{
     Args, Fingerprint, GpuError, Graph, GraphHold, Kernel, Launch, MAX_ARGS, Rerecorded, Sequence,
 };
@@ -18,7 +19,6 @@ use super::enqueue::{Dest, Mode, Node, Recording, Target};
 use super::fns::{
     CAPTURE_MODE_RELAXED, CuGraph, CuGraphExec, ExecUpdateResultInfo, KernelNodeParams,
 };
-use super::stream::{Fork, strand_fork};
 use super::{CudaEnqueue, CudaGpu, CudaKernel, CudaQueue, CudaStream, from_cuda};
 
 /// `CU_EVENT_DISABLE_TIMING`.
@@ -41,9 +41,6 @@ pub struct CudaGraph {
     /// The buffers its copies read, frozen and shared with every replay: a replay hands a handle to its stream, which
     /// holds it until the next retirement armed after the replay is confirmed.
     kept: Frozen,
-    /// A test hook: the next replay on a lane fails its join after the launch.
-    #[cfg(feature = "test-hooks")]
-    fail_join: bool,
 }
 
 // SAFETY: the graph and its executable belong to the primary context. Every use is a driver call, and every call
@@ -66,13 +63,6 @@ impl Drop for CudaGraph {
 }
 
 impl CudaGraph {
-    /// A test hook (feature `test-hooks`): the next `replay_on` fails after its launch succeeded, at the record of the
-    /// join event, as a refused driver call would. One shot.
-    #[cfg(feature = "test-hooks")]
-    pub fn fail_next_join(&mut self) {
-        self.fail_join = true;
-    }
-
     /// A test hook (feature `test-hooks`): the types of the edges into the node of launch `launch` in the recorded
     /// graph (0 default, 1 programmatic), or `None` when the driver cannot report them.
     #[cfg(feature = "test-hooks")]
@@ -254,69 +244,20 @@ impl Graph for CudaGraph {
         hold: &mut GraphHold,
     ) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
+        for marker in waits {
+            lane.validate_wait(*marker)?;
+        }
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
-        // The worker launches on a private stream forked from the lane (see `Fork`): never on the lane itself.
-        let fork = lane.take_fork()?;
-        let f = &self.gpu.device().driver.fns;
-        // Before the launch nothing is queued: a failure leaves the hold as it was.
-        let launched = (|| {
-            // SAFETY: events and streams of this device; the lane's and the private stream are in use by this thread (the
-            // private one alone); the context is current.
-            unsafe {
-                self.gpu
-                    .check("cuEventRecord", (f.event_record)(fork.fork, lane.raw))?;
-                self.gpu.check(
-                    "cuStreamWaitEvent",
-                    (self.gpu.fns.stream_wait_event)(fork.stream, fork.fork, 0),
-                )?;
-            }
-            for marker in waits {
-                lane.await_now(fork.stream, *marker)?;
-            }
-            // SAFETY: the executable and a stream of the same device; `&mut self` makes this call the executable's only
-            // user; the private stream is this thread's alone; the context is current.
-            unsafe {
-                self.gpu.check(
-                    "cuGraphLaunch",
-                    (self.gpu.fns.graph_launch)(self.exec, fork.stream),
-                )
-            }
-        })();
-        // Once the launch succeeded the graph is queued and reads the recording's buffers whatever fails after it, and
-        // only a fault poisons the device, so later work may run and free them: the hold takes them now. The lane keeps
-        // nothing: the caller holds the recording's buffers until the work ended.
-        let queued = launched.is_ok();
-        if queued {
-            hold.add_frozen(&self.kept);
+        let _exclusive = lane.gate.enter_exclusive();
+        for marker in waits {
+            lane.await_now(lane.raw, *marker)?;
         }
-        let joined = launched.and_then(|()| {
-            #[cfg(feature = "test-hooks")]
-            if std::mem::take(&mut self.fail_join) {
-                return Err(GpuError::Call {
-                    call: "cuEventRecord",
-                    code: 1,
-                    name: "failed by the test hook".into(),
-                });
-            }
-            // SAFETY: events and streams of this device; the private stream is this thread's alone; the context is
-            // current.
-            unsafe {
-                self.gpu
-                    .check("cuEventRecord", (f.event_record)(fork.join, fork.stream))?;
-                self.gpu.check(
-                    "cuStreamWaitEvent",
-                    (self.gpu.fns.stream_wait_event)(lane.raw, fork.join, 0),
-                )
-            }
-        });
-        // Past the launch, the graph is queued on the private stream and the lane may not wait for it: nothing the caller can wait on
-        // covers it, and it must never see its buffers freed. The device becomes unrecoverable and the values stay
-        // alive forever (see `strand_fork`).
-        match &joined {
-            Err(e) if queued => strand_fork(&self.gpu, fork, e, self.kept.clone()),
-            _ => lane.give_fork(fork),
-        }
-        joined?;
+        // SAFETY: the executable and a stream of the same device; `&mut self` makes this call the executable's only
+        // user; `_exclusive` serializes waits and `cuGraphLaunch` on `lane.raw`; the context is current.
+        self.gpu.check("cuGraphLaunch", unsafe {
+            (self.gpu.fns.graph_launch)(self.exec, lane.raw)
+        })?;
+        hold.add_frozen(&self.kept);
         Ok(())
     }
 }
@@ -326,9 +267,9 @@ impl Graph for CudaGraph {
 pub(crate) struct Real<'a> {
     dest: Dest<'a>,
     shadow: CuStream,
-    /// The lane's private stream the capture runs on (the lane's stock, given back when the pass ends); a stream keeps
-    /// its own shadow.
-    fork: Option<Box<Fork>>,
+    /// Temporary capture shadow stream created for a shared lane; destroyed in `Drop` after
+    /// capture ends.
+    owned_shadow: bool,
 }
 
 /// A pass over a recurring sequence.
@@ -408,6 +349,34 @@ impl CudaSequence<'_> {
         })
     }
 
+    /// Orders real stream `later_idx` behind real stream `earlier_idx`, taking short shared
+    /// submit-gate guards around individual driver calls on shared lanes.
+    fn link_real(&mut self, earlier_idx: usize, later_idx: usize) -> Result<(), GpuError> {
+        self.gpu.poison.check()?;
+        let event = self.event()?;
+        let fns = &self.gpu.device().driver.fns;
+        {
+            let _shared = match &self.real[earlier_idx].dest {
+                Dest::Lane(lane) => Some(lane.gate.enter_shared()),
+                Dest::Stream(_) => None,
+            };
+            // SAFETY: an event of this sequence and a stream borrowed by this recording; the context is current.
+            self.gpu.check("cuEventRecord", unsafe {
+                (fns.event_record)(event, self.raw(earlier_idx))
+            })?;
+        }
+        {
+            let _shared = match &self.real[later_idx].dest {
+                Dest::Lane(lane) => Some(lane.gate.enter_shared()),
+                Dest::Stream(_) => None,
+            };
+            // SAFETY: as above.
+            self.gpu.check("cuStreamWaitEvent", unsafe {
+                (self.gpu.fns.stream_wait_event)(self.raw(later_idx), event, 0)
+            })
+        }
+    }
+
     fn raw(&self, index: usize) -> CuStream {
         self.real[index].dest.raw()
     }
@@ -430,7 +399,7 @@ impl CudaSequence<'_> {
         }
         // The real streams fork the same way, so the real run equals a replay on the first stream.
         for other in 1..self.real.len() {
-            self.link(self.raw(0), self.raw(other))?;
+            self.link_real(0, other)?;
         }
         Ok(())
     }
@@ -441,7 +410,7 @@ impl CudaSequence<'_> {
         let mut failure: Option<GpuError> = None;
         // The real streams join first: the first stream ends behind all the others, whatever happens to the capture.
         for other in 1..self.real.len() {
-            if let Err(e) = self.link(self.raw(other), self.raw(0)) {
+            if let Err(e) = self.link_real(other, 0) {
                 failure.get_or_insert(e);
             }
         }
@@ -490,9 +459,10 @@ impl Drop for CudaSequence<'_> {
             unsafe { (f.event_destroy)(event) };
         }
         for r in &mut self.real {
-            if let (Some(fork), Dest::Lane(lane)) = (r.fork.take(), &r.dest) {
-                // The capture ended, so the stream is out of capture mode and holds no real work.
-                lane.give_fork(fork);
+            if r.owned_shadow {
+                // SAFETY: temporary non-blocking capture stream created by `capture`; capture has
+                // already ended and no real work ran on it; the context is current.
+                unsafe { (f.stream_destroy)(r.shadow) };
             }
         }
     }
@@ -523,7 +493,7 @@ impl Sequence for CudaSequence<'_> {
             target,
             rec: Some((&mut self.rec, stream)),
             hold: None,
-            fork: None,
+            exclusive: RefCell::new(None),
         };
         f(&mut q)
     }
@@ -544,7 +514,7 @@ impl Sequence for CudaSequence<'_> {
         }
         self.rec.hasher.order(after, before);
         if self.rec.mode == Mode::Record {
-            self.link(self.raw(after), self.raw(before))?;
+            self.link_real(after, before)?;
             if self.rec.failed.is_none()
                 && let Err(e) = self.link(self.shadow(after), self.shadow(before))
             {
@@ -622,21 +592,28 @@ impl CudaGpu {
         for mut dest in dests {
             let made = match &mut dest {
                 Dest::Stream(stream) => match stream.shadow {
-                    Some(shadow) => Ok((shadow, None)),
+                    Some(shadow) => Ok((shadow, false)),
                     None => self.shadow_stream().map(|raw| {
                         stream.shadow = Some(raw);
-                        (raw, None)
+                        (raw, false)
                     }),
                 },
-                // One shadow stream per lane, from the lane's stock (made once, reused).
-                Dest::Lane(lane) => lane.take_fork().map(|fork| (fork.stream, Some(fork))),
+                // Shared lanes use a temporary non-blocking capture shadow stream destroyed when
+                // the sequence drops after `cuStreamEndCapture`.
+                Dest::Lane(_) => self.shadow_stream().map(|raw| (raw, true)),
             };
             match made {
-                Ok((shadow, fork)) => real.push(Real { dest, shadow, fork }),
+                Ok((shadow, owned_shadow)) => real.push(Real {
+                    dest,
+                    shadow,
+                    owned_shadow,
+                }),
                 Err(e) => {
-                    for r in &mut real {
-                        if let (Some(fork), Dest::Lane(lane)) = (r.fork.take(), &r.dest) {
-                            lane.give_fork(fork);
+                    let f = &self.device().driver.fns;
+                    for r in &real {
+                        if r.owned_shadow {
+                            // SAFETY: temporary stream created above with no work queued; context is current.
+                            unsafe { (f.stream_destroy)(r.shadow) };
                         }
                     }
                     return Err(e);
@@ -725,8 +702,6 @@ impl CudaGpu {
             fingerprint: rec.hasher.finish(),
             streams,
             kept: rec.frozen,
-            #[cfg(feature = "test-hooks")]
-            fail_join: false,
         })
     }
 }

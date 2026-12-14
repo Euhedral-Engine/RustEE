@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use euhedral_graph::{FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline};
 
-use crate::kept::Kept;
+use crate::lanes::kept::Kept;
+use crate::lanes::spans::{Span, SpanBook};
 use crate::retire::Retirements;
-use crate::spans::{Span, SpanBook};
-use crate::{Gpu, GpuError, POISONED_STATUS, RetireTicket, Stream, StreamPriority};
+use crate::{Gpu, GpuError, POISONED_STATUS, RetireNotify, RetireTicket, Stream, StreamPriority};
 
 use super::{FAKE_GREATEST_PRIORITY, FAKE_NORMAL_PRIORITY, FakeEnqueue, FakeGpu, QOp};
 
@@ -257,6 +257,7 @@ impl Stream for FakeStream {
             target: Some(super::enqueue::Real::Stream(self)),
             rec: None,
             hold: None,
+            exclusive: std::cell::RefCell::new(None),
         })
     }
 
@@ -311,6 +312,16 @@ impl Stream for FakeStream {
         } else {
             self.gpu.alive()?;
             self.push(QOp::Notify { slot: slot.clone() });
+        }
+        Ok(self.retire.handoff())
+    }
+
+    fn arm_retirement_notify(&mut self, notify: Arc<dyn RetireNotify>) -> Result<u64, GpuError> {
+        if self.gpu.poison.get().is_some() {
+            notify.notify(POISONED_STATUS);
+        } else {
+            self.gpu.alive()?;
+            self.push(QOp::NotifyCallback { notify });
         }
         Ok(self.retire.handoff())
     }

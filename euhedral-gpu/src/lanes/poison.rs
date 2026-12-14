@@ -1,4 +1,4 @@
-//! A device's first fault, set once, read without locking.
+//! A device's first sticky fault, published once without locking.
 
 use std::sync::atomic::{AtomicPtr, Ordering};
 
@@ -6,7 +6,7 @@ use crate::GpuError;
 
 /// The first fault of a device. Once set, later submissions fail fast with it.
 ///
-/// Lock-free: the cause is published with one compare-and-swap, so the first setter wins and a reader never waits.
+/// Thread safe (`Send + Sync`), lock-free: the first setter wins via compare-and-swap.
 pub struct Poison {
     /// Null, or a `Box<GpuError>` made by `set` and freed only in `drop`.
     cause: AtomicPtr<GpuError>,
@@ -29,11 +29,12 @@ impl Default for Poison {
 }
 
 impl Poison {
+    /// Creates an unpoisoned fault slot.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records `cause` unless a cause is already recorded: the first fault wins.
+    /// Records `cause` unless a cause is already recorded; the first fault wins.
     pub fn set(&self, cause: GpuError) {
         let boxed = Box::into_raw(Box::new(cause));
         if self
@@ -51,6 +52,7 @@ impl Poison {
         }
     }
 
+    /// Returns the recorded fault cause, or `None` if unpoisoned.
     pub fn get(&self) -> Option<GpuError> {
         let cause = self.cause.load(Ordering::Acquire);
         // SAFETY: a non-null pointer is a published `Box<GpuError>` that is neither changed nor freed before `drop`,
@@ -58,7 +60,7 @@ impl Poison {
         unsafe { cause.as_ref() }.cloned()
     }
 
-    /// `Err(Poisoned(cause))` once poisoned.
+    /// Returns `Err(GpuError::Poisoned(cause))` once poisoned, or `Ok(())`.
     pub fn check(&self) -> Result<(), GpuError> {
         match self.get() {
             Some(cause) => Err(GpuError::Poisoned(Box::new(cause))),
@@ -78,5 +80,5 @@ impl Drop for Poison {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/poison.rs"]
+#[path = "../../tests/unit/poison.rs"]
 mod tests;

@@ -13,7 +13,9 @@ use crate::{
 
 use euhedral_memory::cuda::CuStream;
 
-use super::stream::{CudaQueue, LaneFork};
+use crate::lanes::ExclusiveSubmitGuard;
+
+use super::stream::CudaQueue;
 use super::{CudaEnqueue, CudaGpu, CudaKernel, from_cuda};
 
 /// What a submission to a shared CUDA lane enqueues.
@@ -23,10 +25,14 @@ pub struct CudaLaneEnqueue<'a> {
 }
 
 impl<'a> CudaLaneEnqueue<'a> {
-    fn new(queue: &'a CudaQueue, fork: &'a LaneFork<'a>) -> Self {
+    fn new(queue: &'a CudaQueue, exclusive: Option<ExclusiveSubmitGuard<'a>>) -> Self {
         Self {
-            inner: CudaEnqueue::on_lane_direct(&queue.gpu, queue, fork),
+            inner: CudaEnqueue::on_lane_direct(&queue.gpu, queue, exclusive),
         }
+    }
+
+    fn has_exclusive(&self) -> bool {
+        self.inner.exclusive.borrow().is_some()
     }
 }
 
@@ -121,10 +127,7 @@ impl Lane for CudaQueue {
     ) -> Result<R, GpuError> {
         self.gpu.poison.check()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
-        let fork = LaneFork::new(self);
-        let result = f(&mut CudaLaneEnqueue::new(self, &fork));
-        fork.finish()?;
-        result
+        f(&mut CudaLaneEnqueue::new(self, None))
     }
 
     fn submit_held<R>(
@@ -134,15 +137,7 @@ impl Lane for CudaQueue {
     ) -> Result<R, GpuError> {
         self.gpu.poison.check()?;
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
-        let fork = LaneFork::new(self);
-        let result = f(&mut CudaEnqueue::on_lane(&self.gpu, self, &fork, hold));
-        let finished = fork.finish();
-        if fork.stranded() {
-            // Work may still read what the body kept, and nothing can wait for it.
-            hold.leak();
-        }
-        finished?;
-        result
+        f(&mut CudaEnqueue::on_lane(&self.gpu, self, None, hold))
     }
 
     fn submit_marked_after<R>(
@@ -155,17 +150,20 @@ impl Lane for CudaQueue {
             self.validate_wait(marker)?;
         }
         let _c = self.gpu.device().enter().map_err(from_cuda)?;
-        // The refusal comes here, before any wait or work: the claim is made first.
+        // Reserve the marker before any waits or work so `Err(Busy)` leaves the lane untouched.
         let claim = self.reserve()?;
+        // Pre-acquire exclusive gate access when waits are present so waits and work serialize
+        // together on `self.raw`.
+        let pre = (!waits.is_empty()).then(|| self.gate.enter_exclusive());
         for &marker in waits {
             self.await_now(self.raw, marker)?;
         }
-        let fork = LaneFork::new(self);
-        let result = f(&mut CudaLaneEnqueue::new(self, &fork));
-        // The lane joins the private stream before the marker is recorded: the marker covers the library work too.
-        fork.finish()?;
-        let result = result?;
+        let mut enq = CudaLaneEnqueue::new(self, pre);
+        let result = f(&mut enq)?;
+        let _mark_shared = (!enq.has_exclusive()).then(|| self.gate.enter_shared());
         let marker = self.record_claim(claim)?;
+        drop(_mark_shared);
+        drop(enq);
         Ok((result, marker))
     }
 
@@ -182,6 +180,7 @@ impl LaneControl for CudaQueue {
             .device()
             .enter()
             .map_err(|e| control_error(from_cuda(e)))?;
+        let _shared = self.gate.enter_shared();
         self.await_now(self.raw, marker).map_err(control_error)
     }
 

@@ -16,10 +16,10 @@ use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink as _,
 use euhedral_gpu::fake::{FakeFault, FakeGpu, FakeStream};
 use euhedral_gpu::{
     Args, CompileOptions, Continuation, Gpu, GpuError, LaneEnqueue, Launch, Module, OnceFrame,
-    POISONED_STATUS, RetireError, RetirePool, RetireTicket, Stream, StreamOptions,
-    open_shared_lanes, retire_into, retire_into_with, retire_pool_spec,
+    POISONED_STATUS, RetireError, RetireNotify, RetirePool, RetirePoolSpec, RetireTicket, Stream,
+    StreamOptions, open_shared_lanes, retire_into, retire_into_with,
 };
-use euhedral_graph::{ControlError, LaneControl, LaneId, LanePool, QueueId, Timeline, WorkPool};
+use euhedral_graph::{ControlError, LaneControl, LaneId, LanePool, QueueId, Timeline};
 
 mod common;
 #[path = "common/inbox.rs"]
@@ -59,23 +59,19 @@ fn pool_checked<T: Send + 'static>(
     armed: Arc<AtomicBool>,
 ) -> Pool<T> {
     let check = health_check(gpu, lanes);
-    let spec = retire_pool_spec::<FakeStream, T>(lanes, 2).with_readiness(move |_, _, _| {
+    let spec = RetirePoolSpec::new(lanes.clone()).with_readiness(move || {
         if armed.load(Ordering::Acquire) {
             check();
         }
     });
-    let pool = Arc::new(WorkPool::unattached(spec).unwrap());
-    for source in pool.sources() {
-        source.clone().add_downstream(Arc::new(Runner));
-    }
+    let pool = RetirePool::<FakeStream, T>::unattached(spec).unwrap();
+    pool.clone().add_downstream(Arc::new(Runner));
     pool
 }
 
-/// One round of requests: what a worker pool does when it visits every source.
+/// One round of requests: what a worker pool does when it visits the source.
 fn pump<T: Send + 'static>(pool: &Pool<T>) {
-    for source in pool.sources() {
-        source.request(u64::MAX);
-    }
+    pool.request(u64::MAX);
 }
 
 fn fault(gpu: &Arc<FakeGpu>, stream: &mut FakeStream) {
@@ -245,18 +241,24 @@ fn a_completed_pool_refuses_the_call_and_hands_back_the_stream_and_state() {
 }
 
 #[test]
-fn a_pool_whose_partition_for_the_lane_completed_refuses_before_arming() {
+fn a_gracefully_closing_pool_refuses_new_retirements_before_arming() {
     let gpu = gpu_with_fault();
-    let (pool, lanes, mut streams) = rig(&gpu, &["a", "b"]);
-    // Lane 0 offers to partition 0; the other partition stays open, so the pool as a whole is not complete.
-    pool.sources()[0].complete();
+    let (pool, lanes, mut streams) = rig::<u32>(&gpu, &["a", "b"]);
+    let seen_a = Seen::default();
+    retire_into_with(streams.remove(0), 7u32, &pool, None, {
+        let record = record(&seen_a);
+        move |stream, _, ticket, pool| record(stream, ticket, pool)
+    })
+    .unwrap();
+    pool.complete_gracefully();
+    assert!(pool.is_closing());
     assert!(!pool.is_complete());
-    let seen = Seen::default();
+    let seen_b = Seen::default();
     let Err(error) = retire_into_with(streams.remove(0), 41u32, &pool, None, {
-        let record = record(&seen);
+        let record = record(&seen_b);
         move |stream, _, ticket, pool| record(stream, ticket, pool)
     }) else {
-        panic!("a partition that completed accepted the call")
+        panic!("a gracefully closing pool accepted a new retirement")
     };
     assert!(
         matches!(error.error, GpuError::Invalid(_)),
@@ -265,14 +267,20 @@ fn a_pool_whose_partition_for_the_lane_completed_refuses_before_arming() {
     );
     assert_eq!(error.state, 41);
     gpu.run_until_idle();
-    // Nothing was armed: the next retirement of this stream is still number 0.
-    let again = pool_over(&gpu, &lanes);
-    retire_into(error.stream, &again, None, record(&seen)).unwrap();
+    pump(&pool);
+    assert_eq!(seen_a.lock().unwrap().len(), 1);
+    assert!(
+        pool.is_complete(),
+        "draining the in-flight retirement completes the pool"
+    );
+    // Nothing was armed on stream b: its next retirement is still number 0.
+    let again = pool_over::<()>(&gpu, &lanes);
+    retire_into(error.stream, &again, None, record(&seen_b)).unwrap();
     gpu.run_until_idle();
     pump(&again);
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].0.seq(), 0);
+    let seen_b = seen_b.lock().unwrap();
+    assert_eq!(seen_b.len(), 1);
+    assert_eq!(seen_b[0].0.seq(), 0);
 }
 
 #[test]
@@ -467,69 +475,337 @@ fn takes_out_of_a_stranded_continuation(arrived: bool) {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
 }
 
-/// A queue that runs a hook once when `retire_into` reads the lane's issued marker: after its checks and arming, before
-/// its offer.
-struct Hooked {
-    inner: Arc<dyn Timeline>,
-    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
+/// Minimal test `Gpu`/`Stream` wrapper over `FakeStream` that fires a one-shot hook right after
+/// `arm_retirement_notify` succeeds, deterministically simulating `RetirePool::complete` racing
+/// between arming and enrollment.
+#[derive(Debug)]
+struct RacingGpu;
 
-impl std::fmt::Debug for Hooked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Hooked")
+#[derive(Clone, Debug)]
+struct StubKernel;
+impl euhedral_gpu::Kernel for StubKernel {
+    fn name(&self) -> &str {
+        "stub"
+    }
+    fn id(&self) -> u64 {
+        0
     }
 }
 
-impl Timeline for Hooked {
+#[derive(Debug)]
+struct StubModule;
+impl Module for StubModule {
+    type Gpu = RacingGpu;
+    fn from_source(_: &Arc<RacingGpu>, _: &str, _: &CompileOptions) -> Result<Self, GpuError> {
+        unimplemented!()
+    }
+    fn from_image(_: &Arc<RacingGpu>, _: &[u8]) -> Result<Self, GpuError> {
+        unimplemented!()
+    }
+    fn kernel(&self, _: &str) -> Result<StubKernel, GpuError> {
+        unimplemented!()
+    }
+}
+
+#[derive(Debug)]
+struct StubEnqueue;
+impl LaneEnqueue for StubEnqueue {
+    type Kernel = StubKernel;
+    unsafe fn launch(&mut self, _: &StubKernel, _: Launch, _: &Args) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    unsafe fn copy_to_device(&mut self, _: u64, _: *const u8, _: usize) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    unsafe fn copy_to_host(&mut self, _: *mut u8, _: u64, _: usize) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    unsafe fn copy_on_device(&mut self, _: u64, _: u64, _: usize) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    unsafe fn copy_pitched_on_device(
+        &mut self,
+        _: u64,
+        _: usize,
+        _: u64,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    unsafe fn memset(&mut self, _: u64, _: u8, _: usize) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+}
+impl euhedral_gpu::LaneStream for StubEnqueue {
+    type Raw = ();
+    fn raw_stream(&self) -> Option<euhedral_gpu::RawStream<'_, ()>> {
+        None
+    }
+}
+impl euhedral_gpu::Enqueue for StubEnqueue {
+    fn keep(&mut self, _: Box<dyn std::any::Any + Send>) {}
+}
+
+#[derive(Debug)]
+struct StubSequence;
+impl euhedral_gpu::Sequence for StubSequence {
+    type Kernel = StubKernel;
+    type Enqueue<'a> = StubEnqueue;
+    fn submit(
+        &mut self,
+        _: usize,
+        _: impl FnOnce(&mut StubEnqueue) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    fn order(&mut self, _: usize, _: usize) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    fn library_stream_requested(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
+struct StubGraph;
+impl euhedral_gpu::Graph for StubGraph {
+    type Gpu = RacingGpu;
+    fn fingerprint(&self) -> euhedral_gpu::Fingerprint {
+        unimplemented!()
+    }
+    fn launches(&self) -> usize {
+        0
+    }
+    fn replay(&mut self, _: &mut RacingStream) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+    fn replay_on(
+        &mut self,
+        _: &StubLane,
+        _: &[euhedral_graph::Marker],
+        _: &mut euhedral_gpu::GraphHold,
+    ) -> Result<(), GpuError> {
+        unimplemented!()
+    }
+}
+
+#[derive(Debug)]
+struct StubLane;
+impl Timeline for StubLane {
+    fn id(&self) -> QueueId {
+        unimplemented!()
+    }
+    fn completed(&self) -> u64 {
+        0
+    }
+    fn name(&self) -> &str {
+        "stub"
+    }
+}
+impl LaneControl for StubLane {
+    fn await_marker(&self, _: euhedral_graph::Marker) -> Result<(), ControlError> {
+        unimplemented!()
+    }
+    fn notify_retired(&self, _: &Arc<euhedral_graph::RetireSlot>) -> Result<(), ControlError> {
+        unimplemented!()
+    }
+    fn confirm_retired(&self, _: i32) -> Option<ControlError> {
+        None
+    }
+}
+impl euhedral_gpu::Lane for StubLane {
+    type Gpu = RacingGpu;
+    type Enqueue<'a> = StubEnqueue;
+    type Held<'a> = StubEnqueue;
+    fn lane(&self) -> LaneId {
+        LaneId(0)
+    }
+    fn submit<R>(
+        &self,
+        _: impl FnOnce(&mut StubEnqueue) -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        unimplemented!()
+    }
+    fn submit_marked_after<R>(
+        &self,
+        _: &[euhedral_graph::Marker],
+        _: impl FnOnce(&mut StubEnqueue) -> Result<R, GpuError>,
+    ) -> Result<(R, euhedral_graph::Marker), GpuError> {
+        unimplemented!()
+    }
+    fn submit_held<R>(
+        &self,
+        _: &mut euhedral_gpu::GraphHold,
+        _: impl FnOnce(&mut StubEnqueue) -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        unimplemented!()
+    }
+    fn mark(&self) -> Result<euhedral_graph::Marker, GpuError> {
+        unimplemented!()
+    }
+}
+
+impl Gpu for RacingGpu {
+    type Stream = RacingStream;
+    type Module = StubModule;
+    type Kernel = StubKernel;
+    type Graph = StubGraph;
+    type Sequence<'a> = StubSequence;
+    fn open_lanes_at(
+        self: &Arc<Self>,
+        _: LaneId,
+        _: &[&str],
+        _: &[StreamOptions],
+    ) -> Result<Vec<RacingStream>, GpuError> {
+        unimplemented!()
+    }
+    fn attributes(&self) -> euhedral_gpu::DeviceAttributes {
+        unimplemented!()
+    }
+    fn poisoned(&self) -> Option<GpuError> {
+        None
+    }
+    fn record<F>(&self, _: &mut [&mut RacingStream], _: F) -> Result<StubGraph, GpuError>
+    where
+        F: FnOnce(&mut StubSequence) -> Result<(), GpuError>,
+    {
+        unimplemented!()
+    }
+    fn rerecord<F>(
+        &self,
+        _: &mut StubGraph,
+        _: &mut [&mut RacingStream],
+        _: F,
+    ) -> Result<euhedral_gpu::Rerecorded, GpuError>
+    where
+        F: FnOnce(&mut StubSequence) -> Result<(), GpuError>,
+    {
+        unimplemented!()
+    }
+    fn record_on<F>(
+        &self,
+        _: &[&StubLane],
+        _: &mut euhedral_gpu::GraphHold,
+        _: F,
+    ) -> Result<StubGraph, GpuError>
+    where
+        F: FnOnce(&mut StubSequence) -> Result<(), GpuError>,
+    {
+        unimplemented!()
+    }
+    fn rerecord_on<F>(
+        &self,
+        _: &mut StubGraph,
+        _: &[&StubLane],
+        _: &mut euhedral_gpu::GraphHold,
+        _: F,
+    ) -> Result<euhedral_gpu::Rerecorded, GpuError>
+    where
+        F: FnOnce(&mut StubSequence) -> Result<(), GpuError>,
+    {
+        unimplemented!()
+    }
+    fn fingerprint<F>(&self, _: usize, _: F) -> Result<euhedral_gpu::Fingerprint, GpuError>
+    where
+        F: FnOnce(&mut StubSequence) -> Result<(), GpuError>,
+    {
+        unimplemented!()
+    }
+    fn update<F>(&self, _: &mut StubGraph, _: F) -> Result<(), GpuError>
+    where
+        F: FnOnce(&mut StubSequence) -> Result<(), GpuError>,
+    {
+        unimplemented!()
+    }
+}
+
+struct RacingStream {
+    gpu: Arc<RacingGpu>,
+    inner: FakeStream,
+    on_arm: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Stream for RacingStream {
+    type Gpu = RacingGpu;
+    type Enqueue<'a> = StubEnqueue;
+    type Lane = StubLane;
+
+    fn gpu(&self) -> &Arc<RacingGpu> {
+        &self.gpu
+    }
+    fn lane(&self) -> LaneId {
+        self.inner.lane()
+    }
     fn id(&self) -> QueueId {
         self.inner.id()
     }
-    fn completed(&self) -> u64 {
-        self.inner.completed()
+    fn queue(&self) -> Arc<dyn Timeline> {
+        self.inner.queue()
     }
-    fn issued(&self) -> u64 {
-        if let Some(hook) = self.hook.lock().unwrap().take() {
+    fn shared(&self) -> Arc<StubLane> {
+        Arc::new(StubLane)
+    }
+    fn submit<R>(
+        &mut self,
+        _: impl FnOnce(&mut StubEnqueue) -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        unimplemented!()
+    }
+    fn mark(&mut self) -> Result<euhedral_graph::Marker, GpuError> {
+        self.inner.mark()
+    }
+    fn await_marker(&mut self, marker: euhedral_graph::Marker) -> Result<(), GpuError> {
+        self.inner.await_marker(marker)
+    }
+    fn arm_retirement_into(
+        &mut self,
+        slot: &Arc<euhedral_graph::RetireSlot>,
+    ) -> Result<u64, GpuError> {
+        self.inner.arm_retirement_into(slot)
+    }
+    fn arm_retirement_notify(&mut self, notify: Arc<dyn RetireNotify>) -> Result<u64, GpuError> {
+        let seq = self.inner.arm_retirement_notify(notify)?;
+        if let Some(hook) = self.on_arm.lock().unwrap().take() {
             hook();
         }
-        self.inner.issued()
+        Ok(seq)
     }
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-    fn control(&self) -> Option<&dyn LaneControl> {
-        self.inner.control()
-    }
-    fn failure_domain(&self) -> Option<Arc<euhedral_graph::FailureDomain>> {
-        self.inner.failure_domain()
+    fn confirm_retired(&mut self, ticket: RetireTicket) -> Option<GpuError> {
+        self.inner.confirm_retired(ticket)
     }
 }
 
-/// A one-lane pool of states `T` whose `complete` lands after `retire_into`'s checks and before its offer.
-fn racing_pool<T: Send + 'static>() -> (Arc<FakeGpu>, Pool<T>, FakeStream) {
+/// A one-lane pool of states `T` whose `complete` lands after `retire_into` arms and before it enrolls.
+fn racing_pool<T: Send + 'static>() -> (Arc<FakeGpu>, Arc<RetirePool<RacingStream, T>>, RacingStream)
+{
     let gpu = gpu_with_fault();
     let (lanes, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
-    let hooked = Arc::new(Hooked {
-        inner: lanes.lane(LaneId(0)).unwrap().clone(),
-        hook: Mutex::new(None),
-    });
-    let racing = Arc::new(LanePool::new(vec![hooked.clone() as Arc<dyn Timeline>]).unwrap());
-    let spec = retire_pool_spec::<FakeStream, T>(&racing, 1);
-    let pool: Pool<T> = Arc::new(WorkPool::unattached(spec).unwrap());
-    for source in pool.sources() {
-        source.clone().add_downstream(Arc::new(Runner));
-    }
+    let pool = RetirePool::<RacingStream, T>::unattached(RetirePoolSpec::new(lanes)).unwrap();
+    pool.clone().add_downstream(Arc::new(Runner));
     let completing = pool.clone();
-    *hooked.hook.lock().unwrap() = Some(Box::new(move || completing.complete()));
-    (gpu, pool, streams.remove(0))
+    let stream = RacingStream {
+        gpu: Arc::new(RacingGpu),
+        inner: streams.remove(0),
+        on_arm: Mutex::new(Some(Box::new(move || completing.complete()))),
+    };
+    (gpu, pool, stream)
 }
 
 #[test]
 fn a_complete_that_lands_after_the_checks_sends_the_continuation_to_the_dead_letter_handler() {
     let (gpu, pool, stream) = racing_pool::<()>();
     let (queue, inbox, handle, reasons) = letters();
-    let seen = Seen::default();
-    assert!(retire_into(stream, &pool, Some(&handle), record(&seen)).is_ok());
-    assert!(pool.is_complete(), "the complete landed before the offer");
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ran_clone = ran.clone();
+    assert!(
+        retire_into(stream, &pool, Some(&handle), move |_, _, _| {
+            ran_clone.fetch_add(1, Ordering::Relaxed);
+        })
+        .is_ok()
+    );
+    assert!(pool.is_complete(), "the complete landed before enrollment");
     gpu.run_until_idle();
     assert_eq!(queue.size(), 1, "the refused continuation was given up");
     inbox::work(&queue, &inbox);
@@ -537,7 +813,7 @@ fn a_complete_that_lands_after_the_checks_sends_the_continuation_to_the_dead_let
         *reasons.lock().unwrap(),
         [DeadLetterReason::SourceCompleted]
     );
-    assert!(seen.lock().unwrap().is_empty(), "nothing ran");
+    assert_eq!(ran.load(Ordering::Relaxed), 0, "nothing ran");
 }
 
 #[test]
@@ -560,6 +836,40 @@ fn a_complete_that_lands_after_the_checks_drops_the_continuation_without_a_handl
     );
     gpu.run_until_idle();
     assert_eq!(ran.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_panic_during_arm_rolls_back_in_flight_so_graceful_close_still_completes() {
+    let gpu = gpu_with_fault();
+    let (lanes, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
+    let pool = RetirePool::<RacingStream, ()>::unattached(RetirePoolSpec::new(lanes)).unwrap();
+    let stream = RacingStream {
+        gpu: Arc::new(RacingGpu),
+        inner: streams.remove(0),
+        on_arm: Mutex::new(Some(Box::new(|| {
+            panic!("simulated panic inside arm_retirement_notify")
+        }))),
+    };
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = retire_into(stream, &pool, None, |_, _, _| {});
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        pool.in_flight(),
+        0,
+        "in_flight must roll back when arm_retirement_notify panics"
+    );
+    let fired = Arc::new(AtomicUsize::new(0));
+    let fired_clone = fired.clone();
+    assert!(
+        pool.on_complete(Box::new(move || {
+            fired_clone.fetch_add(1, Ordering::SeqCst);
+        }))
+        .is_ok()
+    );
+    pool.complete_gracefully();
+    assert!(pool.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
 }
 
 /// Arms one retirement with no handler; returns the counts of runs and state drops.

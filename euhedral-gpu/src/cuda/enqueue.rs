@@ -1,13 +1,15 @@
 //! What a CUDA submission enqueues: onto a stream, and while recording also onto the stream's shadow.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::ffi::c_void;
 
 use euhedral_memory::PitchedCopy;
 use euhedral_memory::cuda::{CuStream, Memcpy2D};
 
 use crate::api::check_pitched;
-use crate::hold::{Frozen, freeze};
+use crate::lanes::ExclusiveSubmitGuard;
+use crate::lanes::hold::{Frozen, freeze};
 use crate::shape::{CopyKind, ShapeHasher};
 use crate::{
     Args, Enqueue, GpuError, GraphHold, Kernel, LaneEnqueue, LaneStream, Launch, MAX_ARGS,
@@ -16,7 +18,6 @@ use crate::{
 
 use super::fns::{CAPTURE_STATUS_ACTIVE, CaptureInfo, CuGraph, CuGraphNode};
 use super::launch::{issue, launch_call, supported};
-use super::stream::LaneFork;
 use super::{CudaGpu, CudaKernel, CudaQueue, CudaStream};
 
 /// Which pass a sequence is running.
@@ -133,8 +134,9 @@ pub struct CudaEnqueue<'a> {
     pub(crate) rec: Option<(&'a mut Recording, usize)>,
     /// Where the values a body keeps go when it runs directly on a shared lane, which keeps none.
     pub(crate) hold: Option<&'a mut GraphHold>,
-    /// The private stream a direct run on a shared lane lends to library calls (see `LaneFork`).
-    pub(crate) fork: Option<&'a LaneFork<'a>>,
+    /// Exclusive submit-gate guard held for the remainder of a shared-lane closure once acquired
+    /// (either pre-acquired for cross-lane waits or acquired lazily by `raw_stream()`).
+    pub(crate) exclusive: RefCell<Option<ExclusiveSubmitGuard<'a>>>,
 }
 
 impl<'a> CudaEnqueue<'a> {
@@ -147,7 +149,7 @@ impl<'a> CudaEnqueue<'a> {
             }),
             rec: None,
             hold: None,
-            fork: None,
+            exclusive: RefCell::new(None),
         }
     }
 
@@ -155,7 +157,7 @@ impl<'a> CudaEnqueue<'a> {
     pub(crate) fn on_lane(
         gpu: &'a CudaGpu,
         lane: &'a CudaQueue,
-        fork: &'a LaneFork<'a>,
+        exclusive: Option<ExclusiveSubmitGuard<'a>>,
         hold: &'a mut GraphHold,
     ) -> Self {
         Self {
@@ -166,7 +168,7 @@ impl<'a> CudaEnqueue<'a> {
             }),
             rec: None,
             hold: Some(hold),
-            fork: Some(fork),
+            exclusive: RefCell::new(exclusive),
         }
     }
 
@@ -174,7 +176,7 @@ impl<'a> CudaEnqueue<'a> {
     pub(crate) fn on_lane_direct(
         gpu: &'a CudaGpu,
         lane: &'a CudaQueue,
-        fork: &'a LaneFork<'a>,
+        exclusive: Option<ExclusiveSubmitGuard<'a>>,
     ) -> Self {
         Self {
             gpu,
@@ -184,15 +186,7 @@ impl<'a> CudaEnqueue<'a> {
             }),
             rec: None,
             hold: None,
-            fork: Some(fork),
-        }
-    }
-
-    /// The stream this run\'s operations go to: the lane\'s, or the private one once a library asked for a stream.
-    fn real_stream(&self, target: &Target<'_>) -> CuStream {
-        match (&target.dest, self.fork) {
-            (Dest::Lane(_), Some(fork)) => fork.current(),
-            (dest, _) => dest.raw(),
+            exclusive: RefCell::new(exclusive),
         }
     }
 
@@ -202,7 +196,12 @@ impl<'a> CudaEnqueue<'a> {
         let Some(target) = &self.target else {
             return Ok(());
         };
-        self.gpu.check(call, op(self.real_stream(target)))?;
+        let _shared = match &target.dest {
+            Dest::Lane(lane) if self.exclusive.borrow().is_none() => Some(lane.gate.enter_shared()),
+            _ => None,
+        };
+        self.gpu.check(call, op(target.dest.raw()))?;
+        drop(_shared);
         if let (Some(shadow), Some((rec, _))) = (target.shadow, &mut self.rec)
             && rec.failed.is_none()
             && let Err(e) = self.gpu.check(call, op(shadow))
@@ -483,12 +482,17 @@ impl LaneStream for CudaEnqueue<'_> {
             return None;
         }
         let target = self.target.as_ref()?;
-        match (&target.dest, self.fork) {
-            // A shared lane lends a private stream (it may be launched on from several workers at once), never its own.
-            (Dest::Lane(_), Some(fork)) => fork.private().map(RawStream::new),
-            (Dest::Lane(_), None) => None,
-            // An owned stream has one submitter: its own stream.
-            (dest, _) => Some(RawStream::new(dest.raw())),
+        match &target.dest {
+            // Acquire exclusive access on the lane's SubmitGate for the rest of this submission
+            // closure so library calls serialize safely on the lane's stream.
+            Dest::Lane(lane) => {
+                self.exclusive
+                    .borrow_mut()
+                    .get_or_insert_with(|| lane.gate.enter_exclusive());
+                Some(RawStream::new(lane.raw))
+            }
+            // An owned stream has one submitter: lend its own stream directly.
+            dest => Some(RawStream::new(dest.raw())),
         }
     }
 }

@@ -48,7 +48,7 @@ mod streams {
 
     use euhedral_gpu::cuda::CudaStream;
     use euhedral_gpu::{Enqueue, Gpu, GpuError, LaneEnqueue, Stream, StreamOptions};
-    use euhedral_graph::{LaneId, LanePool, Marker, WorkPool};
+    use euhedral_graph::{LaneId, LanePool, Marker};
     use euhedral_memory::cuda::{DeviceMemory, PinnedHost};
     use euhedral_memory::{Backend, LocationId};
 
@@ -245,11 +245,11 @@ mod streams {
         let (pool, mut s) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
         let mem = device_memory(&gpu);
         let buf = mem.alloc(1 << 20).unwrap();
-        let continuations = Arc::new(
-            WorkPool::unattached(euhedral_gpu::retire_pool_spec::<CudaStream, ()>(&pool, 1))
-                .unwrap(),
-        );
-        let inbox = inbox::pool_inbox(&continuations);
+        let continuations = euhedral_gpu::RetirePool::<CudaStream, ()>::unattached(
+            euhedral_gpu::RetirePoolSpec::new(pool.clone()),
+        )
+        .unwrap();
+        let inbox = inbox::retire_inbox(&continuations);
         let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
         s[0].submit(|q| {
             // SAFETY: a live device allocation, used by nothing else.
@@ -269,7 +269,7 @@ mod streams {
         );
         // The test thread is the worker: it runs what the pool holds until the continuation ran.
         assert!(wait_until(Duration::from_secs(5), || {
-            inbox::pool_work(&continuations, &inbox);
+            inbox::retire_work(&continuations, &inbox);
             !ran.lock().unwrap().is_empty()
         }));
         assert_eq!(*ran.lock().unwrap(), [None]);

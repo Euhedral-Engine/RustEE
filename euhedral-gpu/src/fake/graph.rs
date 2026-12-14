@@ -1,11 +1,14 @@
 //! Fake recurring sequences: record, probe, update, re-record and replay.
 
+use std::cell::RefCell;
+
 use euhedral_graph::Marker;
 
-use crate::hold::{Frozen, freeze};
+use crate::lanes::hold::{Frozen, freeze};
 use crate::{Fingerprint, GpuError, Graph, GraphHold, Kernel, Rerecorded, Sequence, Stream};
 
 use super::enqueue::{Mode, Real, RecOp, Recording};
+use super::lane::FakeExclusiveGuard;
 use super::{FakeEnqueue, FakeGpu, FakeKernel, FakeQueue, FakeStream, QOp};
 
 /// A fake recording.
@@ -18,18 +21,9 @@ pub struct FakeGraph {
     streams: usize,
     /// The buffers the recording reads, frozen and shared with every replay (see `Graph::replay`).
     kept: Frozen,
-    /// A test hook: the next replay on a lane fails after its work was queued.
-    #[cfg(feature = "test-hooks")]
-    fail_join: bool,
 }
 
 impl FakeGraph {
-    /// A test hook (feature `test-hooks`): the next `replay_on` fails after its work was queued. One shot.
-    #[cfg(feature = "test-hooks")]
-    pub fn fail_next_join(&mut self) {
-        self.fail_join = true;
-    }
-
     fn kernels(&self) -> Vec<u64> {
         self.ops
             .iter()
@@ -71,21 +65,13 @@ impl Graph for FakeGraph {
         hold: &mut GraphHold,
     ) -> Result<(), GpuError> {
         lane.gpu.alive()?;
+        let _exclusive = FakeExclusiveGuard::enter(lane);
         for marker in waits {
             lane.await_now(*marker)?;
         }
         self.push_ops(|op| lane.push_op(op));
-        // The lane keeps nothing: the caller holds the recording's buffers until the work ended. The work is queued, so
-        // the hold takes them whatever fails after.
+        // The lane keeps nothing: the caller holds the recording's buffers until the work ended.
         hold.add_frozen(&self.kept);
-        #[cfg(feature = "test-hooks")]
-        if std::mem::take(&mut self.fail_join) {
-            return Err(GpuError::Call {
-                call: "cuEventRecord",
-                code: 1,
-                name: "failed by the test hook".into(),
-            });
-        }
         Ok(())
     }
 }
@@ -169,6 +155,7 @@ impl Sequence for FakeSequence<'_> {
             target,
             rec: Some((&mut self.rec, stream)),
             hold: None,
+            exclusive: RefCell::new(None),
         };
         f(&mut q)
     }
@@ -211,6 +198,11 @@ impl FakeGpu {
         self.alive()?;
         if real.is_empty() {
             return Err(GpuError::Invalid("a recording needs a stream".into()));
+        }
+        for entry in &real {
+            if let Real::Lane(lane) = entry {
+                lane.assert_not_reentrant();
+            }
         }
         // Fork: the other streams start behind real[0], as a replay on real[0] would.
         if real.len() > 1 {
@@ -305,8 +297,6 @@ impl FakeGpu {
             fingerprint,
             streams: count,
             kept: rec.frozen,
-            #[cfg(feature = "test-hooks")]
-            fail_join: false,
         })
     }
 

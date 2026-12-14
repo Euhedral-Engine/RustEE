@@ -2,7 +2,7 @@
 
 ## Two Stream Models: Owned `Stream` vs. Shared `Lane`
 
-Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_shared_lanes` in [`src/lanes.rs`](../../../../euhedral-gpu/src/lanes.rs)) separates read-only timeline queries (`Timeline`, `Sync`) from work submission in one of two ways:
+Every GPU stream opened via `Gpu::open_lanes` / `open_lanes_at` (`open_shared_lanes` in [`src/lanes/shared.rs`](../../../../euhedral-gpu/src/lanes/shared.rs)) separates read-only timeline queries (`Timeline`, `Sync`) from work submission in one of two ways:
 
 | Property | Owned Submitter (`Stream`, e.g. `CudaStream`) | Shared Handle (`Lane`, e.g. `CudaQueue`) |
 |---|---|---|
@@ -27,6 +27,6 @@ Each stream manages its `StreamOptions::markers` event slots (`256` default; Loo
 
 ## `Kept` Values, Timed `Span`s, and `DeviceAttributes`
 
-- **[`Kept`](../../../../euhedral-gpu/src/kept.rs):** Owned streams push `Enqueue::keep(val)` items into a single-owner `PlainQueue` tagged with the next retirement number, dropping them in `confirm_retired`. During `Sequence` recording, kept items freeze into an immutable `Arc<[Box<dyn Any + Send + Sync>]>` shared by the recording's live run, the `Graph` (replaced on `rerecord`), and every `replay` (which hands a clone of the `Arc` to the replaying stream until its post-replay retirement confirms, surviving even if `Graph` drops while the replay is in flight).
-- **Timed `Span`s ([`src/spans.rs`](../../../../euhedral-gpu/src/spans.rs)):** Each stream preallocates `StreamOptions::spans` (`16` default; `0` disables spans) pairs of timing events managed by [`IndexPool`](../euhedral-data-structures/collections.md) for `O(1)` `span_begin` / release (`Err(Busy)` when all slots are open or unread).
-- **`DeviceAttributes` ([`src/api.rs`](../../../../euhedral-gpu/src/api.rs)):** `CudaGpu::open` reads `MULTIPROCESSOR_COUNT`, `MAX_SHARED_MEMORY_PER_BLOCK_OPTIN` (attribute `97`, CUDA 9+), and `MAX_THREADS_PER_MULTIPROCESSOR` once at open (failing `open` with `Invalid` if non-positive or unsupported) so `gpu.attributes()` and `max_resident_threads()` are pure register/struct copies with zero driver calls.
+- **[`Kept`](../../../../euhedral-gpu/src/lanes/kept.rs):** Owned streams push `Enqueue::keep(val)` items into a single-owner `PlainQueue` tagged with the next retirement number, dropping them in `confirm_retired`. During `Sequence` recording, kept items freeze into an immutable `Arc<[Held]>` shared by the recording's live run, the `Graph` (replaced on `rerecord`), and every `replay` (which hands a clone of the `Arc` to the replaying stream until its post-replay retirement confirms, surviving even if `Graph` drops while the replay is in flight).
+- **Timed `Span`s ([`src/lanes/spans.rs`](../../../../euhedral-gpu/src/lanes/spans.rs)):** Each stream preallocates `StreamOptions::spans` (`16` default; `0` disables spans) pairs of timing events managed by [`SpanBook`](../../../../euhedral-gpu/src/lanes/spans.rs) (`IndexPool` from [`euhedral-data-structures`](../euhedral-data-structures/collections.md)) for `O(1)` `span_begin` / release (`Err(Busy)` when all slots are open or unread).
+- **`DeviceAttributes` ([`src/api/device.rs`](../../../../euhedral-gpu/src/api/device.rs)):** `CudaGpu::open` reads `MULTIPROCESSOR_COUNT`, `MAX_SHARED_MEMORY_PER_BLOCK_OPTIN` (attribute `97`, CUDA 9+), and `MAX_THREADS_PER_MULTIPROCESSOR` once at open (failing `open` with `Invalid` if non-positive or unsupported) so `gpu.attributes()` and `max_resident_threads()` are pure register/struct copies with zero driver calls.
