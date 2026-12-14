@@ -8,7 +8,7 @@
 //! one (upstream `getCpuCount()`); size id-indexed arrays by it and iterate [`Topology::cpu_set`]
 //! instead of assuming `0..span` is dense. Lookups for an id that is not active return `None`.
 
-mod mapper;
+pub mod mapper;
 pub mod mask;
 pub mod source;
 
@@ -185,7 +185,7 @@ impl fmt::Display for InactiveIdError {
 impl Error for InactiveIdError {}
 
 /// Linux-style range list such as `0-3,6-7` for ascending ids.
-pub(crate) fn ranges(ids: impl IntoIterator<Item = usize>) -> String {
+pub fn ranges(ids: impl IntoIterator<Item = usize>) -> String {
     let mut text = String::new();
     let mut open: Option<(usize, usize)> = None;
     let flush = |text: &mut String, (start, end): (usize, usize)| {
@@ -200,7 +200,7 @@ pub(crate) fn ranges(ids: impl IntoIterator<Item = usize>) -> String {
     };
     for id in ids {
         open = match open {
-            Some((start, prev)) if id == prev + 1 => Some((start, id)),
+            Some((start, prev)) if prev.checked_add(1) == Some(id) => Some((start, id)),
             Some(range) => {
                 flush(&mut text, range);
                 Some((id, id))

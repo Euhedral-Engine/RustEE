@@ -1,5 +1,8 @@
+//! Fixed-size pool of named worker threads with lock-free submission and dispatch.
+
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::{ClaimCell, ClaimGuard};
+use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
@@ -13,7 +16,8 @@ const CLOSED_BIT: u64 = 1 << 63;
 /// Low 63 bits of [`Shared::state`]: count of `execute` calls currently offering into the queue.
 const ACTIVE_MASK: u64 = !CLOSED_BIT;
 
-pub(crate) type Task = Box<dyn FnOnce() + Send>;
+/// A heap-allocated one-shot closure run by a [`TaskPool`].
+pub type Task = Box<dyn FnOnce() + Send>;
 
 struct WorkerSlot {
     /// Populated by both the spawner and the worker at entry before `parked` can ever become true.
@@ -86,15 +90,19 @@ impl Shared {
 /// A fixed set of named threads running submitted tasks lock-free on the submission and dispatch
 /// paths.
 ///
-/// A panicking task is logged and the thread moves on. [`shutdown`](Self::shutdown) stops taking
-/// new tasks and lets every queued task finish.
-pub(crate) struct TaskPool {
+/// Thread safe. A panicking task is logged and the thread moves on. [`shutdown`](Self::shutdown)
+/// stops taking new tasks and lets every queued task finish.
+pub struct TaskPool {
     shared: Arc<Shared>,
 }
 
 impl TaskPool {
-    /// A pool of `threads` threads (at least one) named `name`.
-    pub(crate) fn new(name: &str, threads: usize) -> Self {
+    /// Creates a pool of `threads.max(1)` threads named `name`.
+    ///
+    /// If `threads == 0`, one worker thread is started. If every thread fails to spawn (or `name`
+    /// contains a NUL byte), the pool starts shut down so [`execute`](Self::execute) returns tasks
+    /// untouched and [`execute_or_run`](Self::execute_or_run) runs them on the calling thread.
+    pub fn new(name: &str, threads: usize) -> Self {
         let count = threads.max(1);
         let queue = MpscQueue::with_pool(JOB_CHUNK_SIZE, JOB_POOLED_CHUNKS);
         let workers: Box<[WorkerSlot]> = (0..count).map(|_| WorkerSlot::new()).collect();
@@ -107,18 +115,22 @@ impl TaskPool {
             wake_cursor: AtomicUsize::new(0),
         });
         let mut spawned = 0usize;
-        for index in 0..count {
-            let worker_shared = Arc::clone(&shared);
-            match thread::Builder::new()
-                .name(name.to_string())
-                .spawn(move || work(&worker_shared, index))
-            {
-                Ok(handle) => {
-                    let _ = shared.workers[index].thread.set(handle.thread().clone());
-                    spawned += 1;
-                }
-                Err(error) => {
-                    log::error!("could not start a {name} thread: {error}");
+        if name.contains('\0') {
+            log::error!("could not start task pool: thread name contains NUL byte");
+        } else {
+            for index in 0..count {
+                let worker_shared = Arc::clone(&shared);
+                match thread::Builder::new()
+                    .name(name.to_string())
+                    .spawn(move || work(&worker_shared, index))
+                {
+                    Ok(handle) => {
+                        let _ = shared.workers[index].thread.set(handle.thread().clone());
+                        spawned += 1;
+                    }
+                    Err(error) => {
+                        log::error!("could not start a {name} thread: {error}");
+                    }
                 }
             }
         }
@@ -129,7 +141,7 @@ impl TaskPool {
     }
 
     /// Queues `task`, or hands it back untouched once the pool is shut down.
-    pub(crate) fn execute(&self, task: impl FnOnce() + Send + 'static) -> Result<(), Task> {
+    pub fn execute(&self, task: impl FnOnce() + Send + 'static) -> Result<(), Task> {
         let mut state = self.shared.state.load(Ordering::Acquire);
         loop {
             if state & CLOSED_BIT != 0 {
@@ -160,19 +172,31 @@ impl TaskPool {
     }
 
     /// Runs `task` on the pool, or on the calling thread once the pool is shut down.
-    pub(crate) fn execute_or_run(&self, task: impl FnOnce() + Send + 'static) {
+    pub fn execute_or_run(&self, task: impl FnOnce() + Send + 'static) {
         if let Err(task) = self.execute(task) {
             task();
         }
     }
 
     /// Stops taking tasks; every already-queued or in-flight task still runs.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         let prev = self.shared.state.fetch_or(CLOSED_BIT, Ordering::SeqCst);
         if prev & CLOSED_BIT == 0 {
             self.shared.needs_poll.swap(true, Ordering::SeqCst);
             self.shared.wake_all();
         }
+    }
+}
+
+impl fmt::Debug for TaskPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskPool")
+            .field("workers", &self.shared.workers.len())
+            .field(
+                "closed",
+                &(self.shared.state.load(Ordering::Relaxed) & CLOSED_BIT != 0),
+            )
+            .finish()
     }
 }
 
@@ -283,5 +307,5 @@ fn work(shared: &Shared, index: usize) {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/internal/task_pool.rs"]
+#[path = "../../tests/unit/utils/task_pool.rs"]
 mod tests;

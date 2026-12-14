@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 const CONTENTION_THRESHOLD: u64 = 850_000;
 
 /// [`benchmark`] cycles as costly as the cheapest body worth confirming as expensive. A tuning knob.
-pub(super) const EXPENSIVE_BODY_WEIGHT: u32 = 288;
+pub const EXPENSIVE_BODY_WEIGHT: u32 = 288;
 /// [`benchmark`] cycles as costly as the dearest body still run straight from upstream under
 /// contention. A tuning knob.
-pub(super) const DIRECT_EXECUTION_BODY_WEIGHT: u32 = 272;
+pub const DIRECT_EXECUTION_BODY_WEIGHT: u32 = 272;
 
 /// The work a direct batch aims for.
 const DIRECT_BATCH_WORK_TARGET_NS: f64 = 250_000.0;
@@ -32,7 +32,7 @@ const EXPENSIVE_CONFIRMATION_WINDOWS: u32 = 2;
 
 /// How a fragment worker serves frames in a cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExecutionPath {
+pub enum ExecutionPath {
     /// Sit the cycle out and park.
     Idle,
     /// Run frames straight from upstream.
@@ -50,7 +50,7 @@ pub(super) enum ExecutionPath {
 /// takes `&mut self` or `&self`. Only a snapshot is shared: the estimate and whether a full window
 /// has been recorded, published through a [`BodyCostView`] once per completed window and on reset,
 /// never per sample.
-pub(super) struct BodyCost {
+pub struct BodyCost {
     /// The window's samples, in nanoseconds.
     samples: [f64; WINDOW],
     /// The cost from which a body counts as expensive.
@@ -64,22 +64,32 @@ pub(super) struct BodyCost {
 }
 
 /// What another thread reads of a [`BodyCost`]: the snapshot its owner publishes.
+///
+/// Thread safe for one publishing [`BodyCost`] owner and any number of concurrent readers.
 #[derive(Debug, Default)]
-pub(super) struct BodyCostView {
+pub struct BodyCostView {
     /// The estimate, as `f64` bits.
     estimate_ns: AtomicU64,
     history: AtomicBool,
 }
 
 impl BodyCostView {
+    /// Creates an empty view with no recorded history.
+    pub const fn new() -> Self {
+        Self {
+            estimate_ns: AtomicU64::new(0),
+            history: AtomicBool::new(false),
+        }
+    }
+
     /// The estimated body cost in nanoseconds as of the last published window; zero before the
     /// first full window.
-    pub(super) fn estimate_ns(&self) -> f64 {
+    pub fn estimate_ns(&self) -> f64 {
         f64::from_bits(self.estimate_ns.load(Ordering::Acquire))
     }
 
     /// Whether a full window has been recorded since the last reset.
-    pub(super) fn has_history(&self) -> bool {
+    pub fn has_history(&self) -> bool {
         self.history.load(Ordering::Acquire)
     }
 
@@ -92,13 +102,12 @@ impl BodyCostView {
 
 impl BodyCost {
     /// An empty estimate that takes no body as expensive until [`calibrate`](Self::calibrate)d.
-    #[cfg(test)]
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self::publishing_to(Arc::new(BodyCostView::default()))
     }
 
     /// An empty estimate that publishes its snapshot to `view`.
-    pub(super) fn publishing_to(view: Arc<BodyCostView>) -> Self {
+    pub fn publishing_to(view: Arc<BodyCostView>) -> Self {
         let cost = Self {
             samples: [0.0; WINDOW],
             expensive_threshold_ns: f64::INFINITY,
@@ -113,7 +122,7 @@ impl BodyCost {
     }
 
     /// Takes bodies costing at least `expensive_threshold` as expensive, and starts over.
-    pub(super) fn calibrate(&mut self, expensive_threshold: Duration) {
+    pub fn calibrate(&mut self, expensive_threshold: Duration) {
         self.expensive_threshold_ns = expensive_threshold.as_nanos() as f64;
         self.reset();
     }
@@ -121,7 +130,7 @@ impl BodyCost {
     /// Runs `body`, which is one body's execution, and records its time when the watch times this
     /// one. The time is taken also when `body` panics.
     #[inline]
-    pub(super) fn timed<R>(&mut self, body: impl FnOnce() -> R) -> R {
+    pub fn timed<R>(&mut self, body: impl FnOnce() -> R) -> R {
         if self.watch.try_skip() {
             return body();
         }
@@ -145,7 +154,7 @@ impl BodyCost {
     }
 
     /// Records one timed body.
-    pub(super) fn record(&mut self, elapsed: Duration) {
+    pub fn record(&mut self, elapsed: Duration) {
         if elapsed.is_zero() {
             return;
         }
@@ -159,17 +168,17 @@ impl BodyCost {
     }
 
     /// The estimated body cost in nanoseconds; zero before the first full window.
-    pub(super) fn estimate_ns(&self) -> f64 {
+    pub fn estimate_ns(&self) -> f64 {
         self.estimate_ns
     }
 
     /// Whether a full window has been recorded.
-    pub(super) fn has_history(&self) -> bool {
+    pub fn has_history(&self) -> bool {
         self.recorded >= WINDOW as u64
     }
 
     /// Forgets every sample and the estimate, keeping the calibration.
-    pub(super) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.confirmations = 0;
         self.recorded = 0;
         self.estimate_ns = 0.0;
@@ -198,8 +207,14 @@ impl BodyCost {
     }
 }
 
+impl Default for BodyCost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The policy one fragment worker runs by. Only that worker uses it.
-pub(super) struct DecisionTree {
+pub struct DecisionTree {
     idle_policy: IdlePolicy,
     direct_threshold_ns: f64,
     body_cost: BodyCost,
@@ -210,7 +225,7 @@ pub(super) struct DecisionTree {
 
 impl DecisionTree {
     /// A policy with thresholds measured on the calling thread's CPU: call it from the worker.
-    pub(super) fn calibrated(idle_policy: IdlePolicy, body_cost: BodyCost) -> Self {
+    pub fn calibrated(idle_policy: IdlePolicy, body_cost: BodyCost) -> Self {
         let expensive = benchmark(EXPENSIVE_BODY_WEIGHT);
         let direct = benchmark(DIRECT_EXECUTION_BODY_WEIGHT);
         Self::with_thresholds(idle_policy, body_cost, expensive, direct)
@@ -218,7 +233,7 @@ impl DecisionTree {
 
     /// A policy that takes bodies costing at least `expensive` as expensive, and runs bodies costing
     /// at most `direct` straight from upstream under contention. Calibrates and resets `body_cost`.
-    pub(super) fn with_thresholds(
+    pub fn with_thresholds(
         idle_policy: IdlePolicy,
         mut body_cost: BodyCost,
         expensive: Duration,
@@ -238,7 +253,7 @@ impl DecisionTree {
     /// Whether the worker of `rank` should sit this cycle out. Never before a body-cost estimate,
     /// for the first-ranked or only worker, or while there is a productive handle per worker;
     /// always when no handle is productive; otherwise as the participation model says.
-    pub(super) fn should_idle(
+    pub fn should_idle(
         &self,
         contention: u64,
         productive_handles: u64,
@@ -269,7 +284,7 @@ impl DecisionTree {
 
     /// How long an idle worker parks, as the idle policy's function picks it from the queue's
     /// contention at `now`. Also installs the half-life the function picks in the queue.
-    pub(super) fn idle_park(
+    pub fn idle_park(
         &self,
         queue: &mut UpstreamQueue,
         now: Instant,
@@ -305,7 +320,7 @@ impl DecisionTree {
     /// Runs frames straight from upstream when there is nothing to stage from, before a body-cost
     /// estimate, for a lone worker, while there is a productive handle per worker, or when cheap
     /// bodies meet moderate contention. Stages them otherwise.
-    pub(super) fn select_path(
+    pub fn select_path(
         &mut self,
         productive_handles: u64,
         upstream_handles: u64,
@@ -327,7 +342,7 @@ impl DecisionTree {
     }
 
     /// Records that `frames` frames took `elapsed` to run, into the service-time average.
-    pub(super) fn record_execution(&mut self, elapsed: Duration, frames: u64) {
+    pub fn record_execution(&mut self, elapsed: Duration, frames: u64) {
         if elapsed.is_zero() || frames == 0 {
             return;
         }
@@ -342,7 +357,7 @@ impl DecisionTree {
     /// Ends a batch and returns the next batch size: the size that fills the current path's work
     /// target at the measured service time, as a power of two, moved at most a halving or a
     /// doubling from the current size, and within `[2, eligible_cap]`.
-    pub(super) fn complete_batch(&mut self, eligible_cap: u64) -> u64 {
+    pub fn complete_batch(&mut self, eligible_cap: u64) -> u64 {
         let cap = eligible_cap.max(2);
         let desired = self.desired_batch_size().min(cap);
         let minimum = self.batch_size.div_ceil(2);
@@ -364,42 +379,41 @@ impl DecisionTree {
     }
 
     /// Back to the direct path, a batch of two, and no timing history.
-    pub(super) fn reset(&mut self) {
+    pub fn reset(&mut self) {
         self.path = ExecutionPath::Direct;
         self.batch_size = 2;
         self.service_time_ns = 0.0;
         self.body_cost.reset();
     }
 
-    #[cfg(test)]
-    pub(super) fn batch_size(&self) -> u64 {
+    /// Current batch size chosen by the policy.
+    pub fn batch_size(&self) -> u64 {
         self.batch_size
     }
 
     /// The service-time average in nanoseconds per frame; zero before the first sample.
-    #[cfg(test)]
-    pub(super) fn service_time_ns(&self) -> f64 {
+    pub fn service_time_ns(&self) -> f64 {
         self.service_time_ns
     }
 
     /// The estimate of what one frame body costs.
-    #[cfg(test)]
-    pub(super) fn body_cost(&self) -> &BodyCost {
+    pub fn body_cost(&self) -> &BodyCost {
         &self.body_cost
     }
 
-    #[cfg(test)]
-    pub(super) fn body_cost_mut(&mut self) -> &mut BodyCost {
+    /// Mutable reference to the body-cost estimator.
+    pub fn body_cost_mut(&mut self) -> &mut BodyCost {
         &mut self.body_cost
     }
 
     /// Runs `body`, one frame body's execution, timing a sample of them into the cost estimate.
     #[inline]
-    pub(super) fn timed_body<R>(&mut self, body: impl FnOnce() -> R) -> R {
+    pub fn timed_body<R>(&mut self, body: impl FnOnce() -> R) -> R {
         self.body_cost.timed(body)
     }
 
-    pub(super) fn idle_policy(&self) -> &IdlePolicy {
+    /// The idle policy configured for this decision tree.
+    pub fn idle_policy(&self) -> &IdlePolicy {
         &self.idle_policy
     }
 }

@@ -1,7 +1,7 @@
 mod chunk;
 mod core;
 pub mod partitioned;
-mod plain_queue;
+pub mod plain_queue;
 pub mod queue;
 pub mod queue_utils;
 

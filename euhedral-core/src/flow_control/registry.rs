@@ -26,14 +26,16 @@ thread_local! {
 /// Thread-bound handle to the calling worker's [`UpstreamQueue`] for one [`UpstreamRegistry`],
 /// resolved once at worker startup so hot cycles avoid per-call TLS and registry-list scans while
 /// remaining re-entrancy safe via `RefCell::try_borrow_mut`.
-pub(crate) struct ThreadQueueHandle {
+///
+/// Not `Send` or `Sync`: stays on the worker thread that obtained it.
+pub struct ThreadQueueHandle {
     queue: Rc<RefCell<UpstreamQueue>>,
 }
 
 impl ThreadQueueHandle {
     /// Runs `f` with the worker's queue, returning `None` if already borrowed further up the stack.
     #[inline]
-    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut UpstreamQueue) -> R) -> Option<R> {
+    pub fn with<R>(&self, f: impl FnOnce(&mut UpstreamQueue) -> R) -> Option<R> {
         let mut queue = self.queue.try_borrow_mut().ok()?;
         Some(f(&mut queue))
     }
@@ -154,7 +156,7 @@ impl UpstreamRegistry {
 
     /// Resolves and returns a thread-bound handle to the calling thread's [`UpstreamQueue`],
     /// creating the queue on first use. Returns `None` while the thread is exiting.
-    pub(crate) fn thread_queue_handle(self: &Arc<Self>) -> Option<ThreadQueueHandle> {
+    pub fn thread_queue_handle(self: &Arc<Self>) -> Option<ThreadQueueHandle> {
         self.thread_queue(affinity::current_cpu, |queue| ThreadQueueHandle {
             queue: queue.queue.clone(),
         })

@@ -4,12 +4,12 @@
 //! smoothed [`HardwareUtilization`], keeps a [`TopologyMapper`] in step with the effective CPUs and
 //! hands each result to its listeners on a dedicated thread.
 
-mod compat;
-mod dispatcher;
-pub(crate) mod engine;
-pub(crate) mod pressure;
+pub mod compat;
+pub mod dispatcher;
+pub mod engine;
+pub mod pressure;
 pub mod sampling;
-mod thread_usage;
+pub mod thread_usage;
 pub mod utilization;
 
 pub use dispatcher::ListenerId;
@@ -23,17 +23,15 @@ use crate::topology::TopologyMapper;
 use compat::LegacyAdapter;
 use dispatcher::LatestValueDispatcher;
 use engine::SampleStateEngine;
-use euhedral_data_structures::sync::{ClaimCell, HotScope, LifecycleMutex};
+use euhedral_data_structures::sync::{ClaimCell, HotScope, LifecycleMutex, Mailbox, Waiters};
 use pressure::PressureState;
 use sampling::{DetailedSnapshotProvider, SystemSnapshotProvider};
 use std::cell::RefCell;
 use std::fmt;
-use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::{self, JoinHandle, Thread, ThreadId};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 /// The default polling cadence.
@@ -209,29 +207,18 @@ struct Shared {
     /// Set once when the poller thread starts so `start`, `stop`, and `close` can unpark it.
     poller_thread: OnceLock<Thread>,
     /// Cold shutdown waiters registered by `close_within`; never touched on normal ticks.
-    close_waiters: LifecycleMutex<Vec<Thread>>,
+    close_waiters: Waiters,
     /// Per-monitor evaluation state claimed without waiting.
     evaluation: ClaimCell<Evaluation>,
     /// Single-slot wait-free mailbox for the latest utilization produced on the tick path.
     ///
     /// Written only while holding the `evaluation` claim and drained only while holding `last`, so
-    /// every swap transfers exclusive `Box` ownership and `last` advances monotonically.
-    latest_pending: AtomicPtr<Arc<HardwareUtilization>>,
+    /// `last` advances monotonically.
+    latest_pending: Mailbox<Arc<HardwareUtilization>>,
     /// Cold latest utilization cache drained from `latest_pending` by `utilization()`; never
     /// touched by the tick path.
     last: LifecycleMutex<Option<Arc<HardwareUtilization>>>,
     dispatcher: LatestValueDispatcher<Arc<HardwareUtilization>>,
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let raw = *self.latest_pending.get_mut();
-        if !raw.is_null() {
-            // SAFETY: `&mut self` guarantees exclusive access, and any non-null pointer in
-            // `latest_pending` came from `Box::into_raw` in `publish_utilization`.
-            drop(unsafe { Box::from_raw(raw) });
-        }
-    }
 }
 
 thread_local! {
@@ -258,19 +245,6 @@ impl Drop for EvaluationGuard<'_> {
     }
 }
 
-/// Removes a waiter's thread handle from `close_waiters` when `close_within` returns or unwinds.
-struct CloseWaiterGuard<'a> {
-    shared: &'a Shared,
-    id: ThreadId,
-}
-
-impl Drop for CloseWaiterGuard<'_> {
-    fn drop(&mut self) {
-        let mut waiters = self.shared.close_waiters.lock();
-        waiters.retain(|thread| thread.id() != self.id);
-    }
-}
-
 impl Shared {
     fn state(&self) -> MonitorState {
         decode_state(self.lifecycle.load(Ordering::Acquire))
@@ -282,35 +256,18 @@ impl Shared {
         }
     }
 
-    fn wake_close_waiters(&self) {
-        let waiters = mem::take(&mut *self.close_waiters.lock());
-        for waiter in waiters {
-            waiter.unpark();
-        }
-    }
-
-    /// Publishes the latest utilization into the wait-free mailbox, dropping any superseded box.
+    /// Publishes the latest utilization into the wait-free mailbox, dropping any superseded value.
     ///
     /// Must be called while holding the `evaluation` claim so publications arrive in order.
     fn publish_utilization(&self, utilization: Arc<HardwareUtilization>) {
-        let raw = Box::into_raw(Box::new(utilization));
-        let old = self.latest_pending.swap(raw, Ordering::AcqRel);
-        if !old.is_null() {
-            // SAFETY: Every non-null pointer in `latest_pending` came from `Box::into_raw` here,
-            // and `swap` transferred exclusive ownership of `old` to this thread.
-            drop(unsafe { Box::from_raw(old) });
-        }
+        self.latest_pending.replace(utilization);
     }
 
     /// Cold read: drains any pending utilization from `latest_pending` into `last` and clones it.
     fn read_last(&self) -> Option<Arc<HardwareUtilization>> {
         let mut last = self.last.lock();
-        let raw = self.latest_pending.swap(ptr::null_mut(), Ordering::AcqRel);
-        if !raw.is_null() {
-            // SAFETY: Every non-null pointer in `latest_pending` came from `Box::into_raw` in
-            // `publish_utilization`, and `swap` transferred exclusive ownership of `raw` to this
-            // thread while `self.last` serializes all readers.
-            *last = Some(*unsafe { Box::from_raw(raw) });
+        if let Some(latest) = self.latest_pending.take() {
+            *last = Some(latest);
         }
         last.clone()
     }
@@ -345,10 +302,10 @@ impl Shared {
         let weak = Arc::downgrade(self);
         self.dispatcher.begin_close(Some(Box::new(move || {
             if let Some(shared) = weak.upgrade() {
-                shared.wake_close_waiters();
+                shared.close_waiters.wake_all();
             }
         })));
-        self.wake_close_waiters();
+        self.close_waiters.wake_all();
     }
 
     /// Starts the shutdown without a lock or a wait, for the last handle's drop: nobody is left to
@@ -430,7 +387,7 @@ impl Shared {
         if decode_state(prev) == MonitorState::Closing && decode_evaluating(prev) == 1 {
             // One-shot cold shutdown wakeup; leave any hot scope before touching `close_waiters`.
             let _cold = HotScope::leave();
-            self.wake_close_waiters();
+            self.close_waiters.wake_all();
         }
     }
 
@@ -577,14 +534,14 @@ impl ResourceMonitor {
                 update_topology,
                 lifecycle: AtomicU64::new(MonitorState::New as u64),
                 poller_thread: OnceLock::new(),
-                close_waiters: LifecycleMutex::new(Vec::new()),
+                close_waiters: Waiters::new(),
                 evaluation: ClaimCell::new(Evaluation {
                     provider,
-                    engine: SampleStateEngine::new(span, period_ns),
-                    pressure: PressureState::new(span),
+                    engine: SampleStateEngine::new(span, period_ns).expect("span is at least 1"),
+                    pressure: PressureState::new(span).expect("span is at least 1"),
                     failures: 0,
                 }),
-                latest_pending: AtomicPtr::new(ptr::null_mut()),
+                latest_pending: Mailbox::new(),
                 last: LifecycleMutex::new(None),
                 dispatcher,
             }),
@@ -699,7 +656,7 @@ impl ResourceMonitor {
                                 decode_state(prev),
                                 MonitorState::Closing | MonitorState::Closed
                             ) {
-                                self.shared.wake_close_waiters();
+                                self.shared.close_waiters.wake_all();
                             }
                             return Err(MonitorError::Spawn(error));
                         }
@@ -751,36 +708,16 @@ impl ResourceMonitor {
         if shared.is_own_thread() {
             return shared.fully_closed();
         }
-        let current = thread::current();
-        let current_id = current.id();
-        let _cleanup = CloseWaiterGuard {
-            shared,
-            id: current_id,
-        };
-        while !shared.fully_closed() {
-            {
-                let mut waiters = shared.close_waiters.lock();
-                if !waiters.iter().any(|thread| thread.id() == current_id) {
-                    waiters.push(current.clone());
+        match deadline {
+            Some(deadline) => {
+                if !shared
+                    .close_waiters
+                    .park_until_deadline(deadline, || shared.fully_closed())
+                {
+                    return false;
                 }
             }
-            if shared.fully_closed() {
-                break;
-            }
-            let wait = match (timeout, deadline) {
-                (None, _) | (Some(_), None) => Duration::from_millis(50),
-                (Some(_), Some(deadline)) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return false;
-                    }
-                    // The dispatcher close hook and poller exit unpark this thread; the bounded
-                    // wait also covers a hook that could not run because the dispatcher was dropped.
-                    remaining.min(Duration::from_millis(50))
-                }
-            };
-            #[allow(clippy::disallowed_methods, reason = "LIFECYCLE(H10)")]
-            thread::park_timeout(wait);
+            None => shared.close_waiters.park_until(|| shared.fully_closed()),
         }
         if let Some(handle) = self.poller.lock().take() {
             let _ = handle.join();
@@ -857,7 +794,7 @@ impl Drop for PollerExit<'_> {
                 }
                 Some(next)
             });
-        shared.wake_close_waiters();
+        shared.close_waiters.wake_all();
     }
 }
 

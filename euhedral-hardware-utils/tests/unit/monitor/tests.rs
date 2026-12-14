@@ -3,6 +3,7 @@ use crate::monitor::sampling::{FastHardwareSample, SlowHardwareSample};
 use crate::topology::TopologyMapper;
 use crate::topology::source::{CoreKind, LogicalCpu, TopologyInput, normalize};
 use crate::util::CpuSet;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize};
 use std::sync::{Condvar, Mutex, Weak, mpsc};
 
@@ -383,52 +384,12 @@ fn state_of(shared: &Shared) -> MonitorState {
 }
 
 #[cfg(debug_assertions)]
-mod hot_drop {
-    use super::*;
-    use std::cell::Cell;
-    use std::panic::Location;
-
-    static VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
-    /// The hook is process-wide, so the tests that install it take turns.
-    static TURN: Mutex<()> = Mutex::new(());
-
-    thread_local! {
-        static WATCHED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Counts the violations of the watching thread; any other thread's is not a test's to swallow.
-    fn record(at: &'static Location<'static>) {
-        if WATCHED.with(Cell::get) {
-            VIOLATIONS.fetch_add(1, Ordering::SeqCst);
-        } else {
-            HotScope::report_default(at);
-        }
-    }
-
-    /// The lifecycle locks taken while `body` runs inside a hot scope.
-    pub(super) fn locks_taken_in_a_hot_scope(body: impl FnOnce()) -> usize {
-        let _turn = TURN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        VIOLATIONS.store(0, Ordering::SeqCst);
-        let _hook = HotScope::install_violation_hook(record);
-        WATCHED.with(|watched| watched.set(true));
-        {
-            let _hot = HotScope::enter();
-            body();
-        }
-        WATCHED.with(|watched| watched.set(false));
-        VIOLATIONS.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(debug_assertions)]
 #[test]
 fn dropping_a_started_monitor_in_a_hot_scope_takes_no_lifecycle_lock() {
     let monitor = with_fn_provider(quiet, Duration::from_millis(1));
     monitor.start().unwrap();
     let shared = Arc::clone(&monitor.shared);
-    let taken = hot_drop::locks_taken_in_a_hot_scope(|| drop(monitor));
+    let taken = HotScope::count_lifecycle_locks(|| drop(monitor));
     assert_eq!(taken, 0, "the drop took a lifecycle lock");
     let deadline = Instant::now() + Duration::from_secs(10);
     while decode_poller_alive(shared.lifecycle.load(Ordering::SeqCst)) {
@@ -444,7 +405,7 @@ fn dropping_a_started_monitor_in_a_hot_scope_takes_no_lifecycle_lock() {
 #[test]
 fn dropping_a_monitor_never_started_in_a_hot_scope_takes_no_lifecycle_lock() {
     let monitor = with_fn_provider(quiet, Duration::from_millis(1));
-    let taken = hot_drop::locks_taken_in_a_hot_scope(|| drop(monitor));
+    let taken = HotScope::count_lifecycle_locks(|| drop(monitor));
     assert_eq!(taken, 0, "the drop took a lifecycle lock");
 }
 
@@ -787,30 +748,18 @@ fn utilization_mailbox_publishes_replaces_and_drains_without_leaking() {
     // Cold read drains `latest_pending` into `last` and returns `u2`.
     let read = monitor.utilization().expect("mailbox held u2");
     assert_eq!(read.timestamp_ns, 20);
-    assert!(
-        monitor
-            .shared
-            .latest_pending
-            .load(Ordering::Acquire)
-            .is_null()
-    );
+    assert!(monitor.shared.latest_pending.is_empty_seq_cst());
     drop(read);
     assert_eq!(w2.strong_count(), 1, "retained in cold `last` cache");
 
-    // Leave `u3` undrained in `latest_pending` and drop the monitor: `Shared::drop` must free it.
+    // Leave `u3` undrained in `latest_pending` and drop the monitor: `Mailbox::drop` must free it.
     let u3 = make(30);
     let w3 = Arc::downgrade(&u3);
     {
         let _hot = HotScope::enter();
         monitor.shared.publish_utilization(u3);
     }
-    assert!(
-        !monitor
-            .shared
-            .latest_pending
-            .load(Ordering::Acquire)
-            .is_null()
-    );
+    assert!(!monitor.shared.latest_pending.is_empty_seq_cst());
     let shared_weak = Arc::downgrade(&monitor.shared);
     drop(monitor);
     // Wait for the dispatcher's close hook to drop its transient `Arc<Shared>` and for

@@ -4,16 +4,16 @@
 //! methods use [`Ordering::SeqCst`](std::sync::atomic::Ordering::SeqCst), `*_acquire` and
 //! `*_release` (`lazy_set`) use `Acquire`/`Release`, and `*_opaque`/`*_plain` use `Relaxed`.
 
-mod atomic_double;
-mod closable_count;
-mod padded_atomic_double;
-mod padded_atomic_double_array;
-mod padded_atomic_long;
-mod padded_atomic_long_array;
-mod padded_double_adder;
-mod padded_long_adder;
+pub mod atomic_double;
+pub mod closable_count;
+pub mod padded_atomic_double;
+pub mod padded_atomic_double_array;
+pub mod padded_atomic_long;
+pub mod padded_atomic_long_array;
+pub mod padded_double_adder;
+pub mod padded_long_adder;
 mod padded_slots;
-mod padding;
+pub mod padding;
 pub mod thread_random;
 
 pub use atomic_double::AtomicDouble;

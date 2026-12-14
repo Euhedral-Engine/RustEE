@@ -5,7 +5,7 @@ use crate::flow_control::RoutingPolicy;
 use crate::generics::FrameSink;
 use crate::impls::{FrameFactory, FrameManager, Recycler};
 use crate::ingest::OutcomeSlot;
-use crate::internal::random;
+use crate::utils::random;
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::CpuInfo;
 use std::convert::Infallible;
@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 type Filter<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
 
 /// Reads the topology record of the calling thread's CPU; tests inject a fixed one.
-pub(crate) type CpuReader = fn() -> Option<CpuInfo>;
+/// Function returning the current logical CPU's topology info, injectable for custom pipeline composition.
+pub type CpuReader = fn() -> Option<CpuInfo>;
 
 /// The reader a pipeline uses outside tests.
 fn system_cpu() -> Option<CpuInfo> {
@@ -655,7 +656,8 @@ impl<C: Chain> PipelineBuilder<C> {
         self.compose(sink, consumer, true, kill_switch)
     }
 
-    pub(crate) fn compose<K: Fn(C::Output) + Send + Sync + 'static>(
+    /// Binds the pipeline to `sink` with a consumer whose ordering is controlled by `terminal_ordered`.
+    pub fn compose<K: Fn(C::Output) + Send + Sync + 'static>(
         &self,
         sink: Arc<dyn FrameSink>,
         consumer: K,
@@ -667,7 +669,7 @@ impl<C: Chain> PipelineBuilder<C> {
     }
 
     /// [`compose`](Self::compose) with the CPU the factory and the routed stages read from `cpu`.
-    pub(crate) fn compose_reading<K: Fn(C::Output) + Send + Sync + 'static>(
+    pub fn compose_reading<K: Fn(C::Output) + Send + Sync + 'static>(
         &self,
         sink: Arc<dyn FrameSink>,
         consumer: K,

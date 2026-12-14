@@ -57,15 +57,15 @@
 //! an `Advance` returns the frame untouched, and the frame finishes in core too, with the stepper's
 //! [`abandoned`](Stepper::abandoned) terminal. [`PipelineFrame`] is a `StepFrame` over [`PipelineStepper`].
 
-mod array;
-mod benchmark;
-mod callback;
-mod collection;
-mod dummy;
-mod once;
-mod pipeline;
-mod runnable;
-mod step;
+pub mod array;
+pub mod benchmark;
+pub mod callback;
+pub mod collection;
+pub mod dummy;
+pub mod once;
+pub mod pipeline;
+pub mod runnable;
+pub mod step;
 
 pub use array::ArrayFrame;
 pub use benchmark::BenchmarkFrame;
@@ -424,8 +424,10 @@ impl FrameHeader {
         self.routing_hash = randomized_hash(self.id_hash, seed);
     }
 
+    /// Sets the routing hash directly. Setting it equal to [`id_hash`](Self::id_hash) makes the
+    /// frame ordered; any other value makes it unordered.
     #[inline]
-    pub(crate) fn set_routing_hash(&mut self, routing_hash: u64) {
+    pub fn set_routing_hash(&mut self, routing_hash: u64) {
         self.routing_hash = routing_hash;
     }
 

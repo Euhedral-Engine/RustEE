@@ -8,7 +8,7 @@
 use super::sampling::{
     CounterDelta, IntervalHardwareSample, Resolved, SignalResolution, ThermalSeverity,
 };
-use super::utilization::{HardwareUtilization, HardwareUtilizationParts};
+use super::utilization::{HardwareUtilization, HardwareUtilizationParts, UtilizationError};
 
 const ATTACK_TAU_SECONDS: f64 = 0.8962840235449102;
 const RELEASE_TAU_SECONDS: f64 = 3.8991451492447347;
@@ -102,23 +102,30 @@ struct Cell {
 }
 
 /// The smoother's memory: one cell per global input and per input of each logical CPU.
+///
+/// Single-owner (`&mut self`); not synchronized.
 #[derive(Clone, Debug)]
-pub(crate) struct PressureState {
+pub struct PressureState {
     logical_span: usize,
     cells: Vec<Option<Cell>>,
 }
 
 impl PressureState {
-    /// `logical_span` must be positive.
-    pub(crate) fn new(logical_span: usize) -> Self {
-        assert!(logical_span > 0, "logical_span must be positive");
-        Self {
+    /// Creates smoother state for `logical_span` logical CPUs.
+    ///
+    /// Returns [`UtilizationError::ZeroCpus`] if `logical_span == 0`.
+    pub fn new(logical_span: usize) -> Result<Self, UtilizationError> {
+        if logical_span == 0 {
+            return Err(UtilizationError::ZeroCpus);
+        }
+        Ok(Self {
             logical_span,
             cells: vec![None; GLOBAL_CELL_COUNT + logical_span * PER_CPU_CELL_COUNT],
-        }
+        })
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Clears every smoothed cell.
+    pub fn clear(&mut self) {
         self.cells.fill(None);
     }
 
@@ -180,12 +187,11 @@ impl PressureState {
 }
 
 /// Evaluates `sample` at `evaluation_ns`, updating `state`.
-pub(crate) fn evaluate(
+pub fn evaluate(
     sample: &IntervalHardwareSample,
     state: &mut PressureState,
     evaluation_ns: i64,
 ) -> HardwareUtilization {
-    debug_assert_eq!(state.logical_span, sample.logical_span);
     let span = sample.logical_span.min(state.logical_span);
     let effective = &sample.effective_cpus;
     let effective_count = effective.len();

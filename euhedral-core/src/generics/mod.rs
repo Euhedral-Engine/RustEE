@@ -1,12 +1,12 @@
 //! The interfaces frames flow through: lattice sources, receivers and interceptors, and the
 //! simpler hand-off points frames use themselves.
 
-mod cloneable;
-mod downstream_slot;
-mod executor;
-mod key_slot;
-mod lattice;
-mod source_cell;
+pub mod cloneable;
+pub mod downstream_slot;
+pub mod executor;
+pub mod key_slot;
+pub mod lattice;
+pub mod source_cell;
 
 pub use cloneable::CloneableObject;
 pub use downstream_slot::{AlreadyAttached, DownstreamSlot, FastReceiverRef, SourceComplete};

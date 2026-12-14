@@ -86,7 +86,7 @@ impl Histogram {
 
     /// The values recorded so far and their sum, read together only if no other thread records.
     #[inline]
-    pub(crate) fn totals(&self) -> (u64, f64) {
+    pub fn totals(&self) -> (u64, f64) {
         (self.count.load(Ordering::Relaxed), self.sum.get_opaque())
     }
 

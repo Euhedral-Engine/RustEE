@@ -1256,41 +1256,6 @@ fn concurrent_updates_and_clear_wait_for_in_flight_update_and_resume() {
 }
 
 #[cfg(debug_assertions)]
-mod hot_drop {
-    use euhedral_data_structures::sync::HotScope;
-    use std::cell::Cell;
-    use std::panic::Location;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
-
-    thread_local! {
-        static WATCHED: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Counts the violations of the watching thread; any other thread's is not a test's to swallow.
-    fn record(at: &'static Location<'static>) {
-        if WATCHED.with(Cell::get) {
-            VIOLATIONS.fetch_add(1, Ordering::SeqCst);
-        } else {
-            HotScope::report_default(at);
-        }
-    }
-
-    /// The lifecycle locks taken while `body` runs inside a hot scope.
-    pub(super) fn locks_taken_in_a_hot_scope(body: impl FnOnce()) -> usize {
-        let _hook = HotScope::install_violation_hook(record);
-        WATCHED.with(|watched| watched.set(true));
-        {
-            let _hot = HotScope::enter();
-            body();
-        }
-        WATCHED.with(|watched| watched.set(false));
-        VIOLATIONS.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(debug_assertions)]
 #[test]
 fn dropping_the_last_handle_of_a_closed_lattice_in_a_hot_scope_takes_no_lock() {
     let mapper = Arc::new(TopologyMapper::with_topology(
@@ -1309,7 +1274,7 @@ fn dropping_the_last_handle_of_a_closed_lattice_in_a_hot_scope_takes_no_lock() {
     });
     drop(monitor);
 
-    let taken = hot_drop::locks_taken_in_a_hot_scope(|| drop(lattice));
+    let taken = HotScope::count_lifecycle_locks(|| drop(lattice));
     assert_eq!(taken, 0, "the last drop took a lifecycle lock");
 }
 

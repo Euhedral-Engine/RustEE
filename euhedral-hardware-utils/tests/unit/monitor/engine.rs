@@ -60,7 +60,7 @@ fn a_grid_anchored_at_zero_stays_anchored() {
 
 #[test]
 fn counters_baseline_then_measure_then_rebaseline_on_reset() {
-    let mut engine = SampleStateEngine::new(2, PERIOD);
+    let mut engine = SampleStateEngine::new(2, PERIOD).unwrap();
     let first = engine
         .process_fast(1_100, Some(&fast(1_000, &[0], 100, 500, 10, 50)))
         .unwrap();
@@ -97,7 +97,7 @@ fn counters_baseline_then_measure_then_rebaseline_on_reset() {
 
 #[test]
 fn gauges_refresh_then_expire_after_the_fast_ttl() {
-    let mut engine = SampleStateEngine::new(2, PERIOD);
+    let mut engine = SampleStateEngine::new(2, PERIOD).unwrap();
     let ttl = engine.fast_ttl_ns();
     assert_eq!(ttl, 1_000_000_000);
     let first = engine
@@ -125,7 +125,7 @@ fn gauges_refresh_then_expire_after_the_fast_ttl() {
 
 #[test]
 fn a_transient_failure_holds_the_gauge_as_cached() {
-    let mut engine = SampleStateEngine::new(2, PERIOD);
+    let mut engine = SampleStateEngine::new(2, PERIOD).unwrap();
     engine
         .process_fast(1_100, Some(&fast(1_000, &[0], 100, 500, 10, 50)))
         .unwrap();
@@ -141,7 +141,7 @@ fn a_transient_failure_holds_the_gauge_as_cached() {
 
 #[test]
 fn a_transient_counter_failure_repeats_the_last_interval() {
-    let mut engine = SampleStateEngine::new(2, PERIOD);
+    let mut engine = SampleStateEngine::new(2, PERIOD).unwrap();
     engine
         .process_fast(1_100, Some(&fast(1_000, &[0], 100, 0, 0, 0)))
         .unwrap();
@@ -184,7 +184,7 @@ fn a_transient_counter_failure_repeats_the_last_interval() {
 
 #[test]
 fn leaving_the_membership_clears_per_cpu_state() {
-    let mut engine = SampleStateEngine::new(2, PERIOD);
+    let mut engine = SampleStateEngine::new(2, PERIOD).unwrap();
     let mut both = fast(1_000, &[0, 1], 100, 500, 10, 50);
     both.cpu_signals[1].scheduler_wait = Signal::valid(5, 1_000);
     engine.process_fast(1_010, Some(&both));
@@ -208,7 +208,7 @@ fn leaving_the_membership_clears_per_cpu_state() {
 
 #[test]
 fn stale_samples_do_not_remap_membership() {
-    let mut engine = SampleStateEngine::new(2, PERIOD);
+    let mut engine = SampleStateEngine::new(2, PERIOD).unwrap();
     engine.process_fast(2_010, Some(&fast(2_000, &[0, 1], 0, 0, 0, 0)));
     let stale = engine
         .process_fast(3_010, Some(&fast(1_000, &[0], 0, 0, 0, 0)))
@@ -218,7 +218,7 @@ fn stale_samples_do_not_remap_membership() {
 
 #[test]
 fn regressing_time_and_future_samples_publish_nothing() {
-    let mut engine = SampleStateEngine::new(2, PERIOD);
+    let mut engine = SampleStateEngine::new(2, PERIOD).unwrap();
     let sample = fast(1_000, &[0], 100, 500, 10, 50);
     assert!(engine.process_fast(1_100, Some(&sample)).is_some());
     assert!(engine.process_fast(1_050, Some(&sample)).is_none());
@@ -233,7 +233,7 @@ fn regressing_time_and_future_samples_publish_nothing() {
 
 #[test]
 fn reset_counter_state_rebaselines_but_keeps_the_slow_sample() {
-    let mut engine = SampleStateEngine::new(1, PERIOD);
+    let mut engine = SampleStateEngine::new(1, PERIOD).unwrap();
     engine.process_slow(
         1_000,
         Some(SlowHardwareSample {

@@ -32,8 +32,8 @@ impl Sources {
     }
 }
 
-/// Something whose meters a [`MetricsRegistry`] reads: a fragment or a cache.
-pub(crate) trait MeterSource: Send + Sync {
+/// Something whose meters a [`MetricsRegistry`] reads: a fragment, a cache, or a custom source.
+pub trait MeterSource: Send + Sync {
     /// Appends the source's current meters to `out`.
     fn collect(&self, out: &mut Vec<Meter>);
 }
@@ -61,7 +61,9 @@ impl MetricsRegistry {
         Arc::new(Self::default())
     }
 
-    pub(crate) fn register(&self, source: Weak<dyn MeterSource>) {
+    /// Registers `source` weakly by its data pointer address so [`snapshot`](Self::snapshot)
+    /// collects its meters while it remains alive.
+    pub fn register(&self, source: Weak<dyn MeterSource>) {
         let key = source.as_ptr().cast::<()>() as usize;
         let mut sources = self.sources.lock();
         if sources.map.len() >= sources.next_compact_len {
@@ -72,8 +74,11 @@ impl MetricsRegistry {
         sources.map.insert(key, (sequence, source));
     }
 
-    /// Removes the source at `address`.
-    pub(crate) fn remove(&self, address: *const ()) {
+    /// Removes the source registered under `address` (`Weak::as_ptr().cast::<()>()`, or
+    /// `Arc::as_ptr().cast::<()>()`).
+    ///
+    /// `address` is only used as a map key and is never dereferenced.
+    pub fn remove(&self, address: *const ()) {
         self.sources.lock().map.remove(&(address as usize));
     }
 

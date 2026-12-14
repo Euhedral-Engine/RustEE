@@ -20,7 +20,8 @@ impl CpuSet {
         Self::from_owned_words(words.to_vec())
     }
 
-    pub(crate) fn from_owned_words(mut words: Vec<u64>) -> Self {
+    /// Builds a set from owned little-endian words, trimming any trailing zero words.
+    pub fn from_owned_words(mut words: Vec<u64>) -> Self {
         while words.last() == Some(&0) {
             words.pop();
         }

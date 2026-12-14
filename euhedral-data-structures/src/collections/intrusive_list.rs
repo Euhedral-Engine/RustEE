@@ -1,4 +1,4 @@
-//! Intrusive index-based doubly-linked list operating over a [`Slab`](super::Slab) or slice.
+//! Intrusive index-based doubly-linked list operating over a [`Slab`] or slice.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -142,7 +142,7 @@ impl ListLink {
 }
 
 /// Head of an intrusive doubly-linked list whose nodes live in a [`SlotStore`] (such as a
-/// [`Slab`](super::Slab) or slice).
+/// [`Slab`] or slice).
 ///
 /// Multiple independent `ListHead`s may share one backing storage (for example, a ready queue and
 /// per-resource waiter lists over a single `Slab<Op>`). Push, pop, unlink, and LRU move operations

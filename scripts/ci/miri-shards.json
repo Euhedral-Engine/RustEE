@@ -186,10 +186,10 @@
  },
  {
   "name": "core: internal mailbox",
-  "crate": "euhedral-core",
+  "crate": "euhedral-data-structures",
   "seeds": 8,
   "commands": [
-   "cargo miri test -p euhedral-core --lib -- internal::mailbox::tests::"
+   "cargo miri test -p euhedral-data-structures --lib -- sync::mailbox::tests::"
   ]
  },
  {

@@ -250,24 +250,37 @@ impl ControlPlaneFragment {
     }
 
     /// Waits up to `timeout` for the worker tasks of this fragment and its buddy to end, and to leave
-    /// their executors.
-    #[cfg(test)]
-    pub(crate) fn await_executors(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+    /// their executors. Cold lifecycle wait; do not call from a hot path.
+    pub fn await_executors(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
         let ended = loop {
             let ended = self
                 .task
                 .lock()
                 .as_ref()
                 .is_none_or(TaskInterrupt::is_finished);
-            if ended || Instant::now() >= deadline {
+            if ended || deadline.is_some_and(|d| Instant::now() >= d) {
                 break ended;
             }
-            thread::sleep(Duration::from_millis(1));
+            let wait = match deadline {
+                Some(d) => d
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(1)),
+                None => Duration::from_millis(1),
+            };
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "LIFECYCLE(C22): cold wait for worker tasks to exit"
+            )]
+            thread::park_timeout(wait);
         };
         ended
             && self.buddy.as_ref().is_none_or(|buddy| {
-                buddy.await_executors(deadline.saturating_duration_since(Instant::now()))
+                let remaining = match deadline {
+                    Some(d) => d.saturating_duration_since(Instant::now()),
+                    None => timeout,
+                };
+                buddy.await_executors(remaining)
             })
     }
 

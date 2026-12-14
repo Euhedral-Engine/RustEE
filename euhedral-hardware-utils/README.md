@@ -22,15 +22,15 @@ RustEE runs on x86 and arm64. It is untested on mobile.
 
 | Module | Main types |
 |---|---|
-| [`topology`](src/topology/mod.rs) | `Topology` (immutable; `Topology::system()` probes the host), `CpuInfo`, `CoreInfo`, `SocketInfo`, `CpuCacheLayout`; `TopologyMapper` and its `EffectiveSystemTopology` / `EffectiveSocketTopology` snapshots; `parse_hex_mask`, `to_hex_mask`. |
+| [`topology`](src/topology/mod.rs) | `Topology` (immutable; `Topology::system()` probes the host), `CpuInfo`, `CoreInfo`, `SocketInfo`, `CpuCacheLayout`; `TopologyMapper` (`topology::mapper`) and its `EffectiveSystemTopology` / `EffectiveSocketTopology` snapshots; `parse_hex_mask`, `to_hex_mask`, `ranges`. |
 | [`topology::source`](src/topology/source.rs) | Raw observations (`TopologyInput`, `LogicalCpu`, `CacheDomain`) and `normalize` / `fallback`, to build a fixture topology or describe a machine this crate does not probe. |
-| [`affinity`](src/affinity/mod.rs) | Free functions on the calling thread (`set_affinity`, `set_affinity_set`, `release_affinity`, `current_cpu`, `current_cpu_info`, `capability`, `base_mask`); `AffinityController`, `AffinityCapability`, `AffinityProvider`; `PinnedThreadExecutor` and `is_interrupted`. |
+| [`affinity`](src/affinity/mod.rs) | Free functions on the calling thread (`set_affinity`, `set_affinity_set`, `release_affinity`, `current_cpu`, `current_cpu_info`, `capability`, `base_mask`); `AffinityController` (`affinity::controller`), `AffinityCapability`, `AffinityProvider`; `PinnedThreadExecutor`, `Registry`, `TaskBinding` (`affinity::executor`, thread safe), and `is_interrupted`. |
 | [`affinity::masks`](src/affinity/masks.rs) | Little-endian CPU masks: word `i`, bit `b` is CPU `64 * i + b`. |
-| [`monitor`](src/monitor/mod.rs) | `ResourceMonitor` and `MonitorState`; the published `HardwareUtilization` with its `SocketSnapshot`, `CoreSnapshot` and `CpuSnapshot`; `system_snapshot`. |
+| [`monitor`](src/monitor/mod.rs) | `ResourceMonitor` and `MonitorState`; `compat::LegacyAdapter`; `dispatcher::LatestValueDispatcher` (thread safe); `engine::{SampleStateEngine, SlowSampleCache}` and `pressure::{PressureState, evaluate}` (single-owner); the published `HardwareUtilization` with its `SocketSnapshot`, `CoreSnapshot` and `CpuSnapshot`; `system_snapshot`. |
 | [`monitor::ThreadUsage`](src/monitor/thread_usage.rs) | `ThreadUsage::now()`: the calling thread's CPU time and involuntary context switches (Linux and Android; the default elsewhere), to tell OS preemption from slow code. A plain value; thread safe. |
-| [`monitor::sampling`](src/monitor/sampling.rs) | Typed signals (`Signal`, `CounterSignal`, gauges), their validity and resolution, and the provider traits a custom back end implements. |
-| [`monitor::utilization`](src/monitor/utilization.rs) | The published records. Ratios are clamped to `[0, 1]`; NaN and negatives become zero. |
-| [`util`](src/util/mod.rs) | `CpuSet`, the immutable sparse set of logical CPU ids every module shares; `OsName`. |
+| [`monitor::sampling`](src/monitor/sampling.rs) | Typed signals (`Signal`, `Signal::ratio`, `CounterSignal`, gauges), their validity and resolution, and the provider traits a custom back end implements. |
+| [`monitor::utilization`](src/monitor/utilization.rs) | The published records, plus `sanitize_ratio` and `sanitize_telemetry`. Ratios are clamped to `[0, 1]`; NaN and negatives become zero. |
+| [`util`](src/util/mod.rs) | `CpuSet` (`util::cpu_set`, including `CpuSet::from_owned_words`), the immutable sparse set of logical CPU ids every module shares; `OsName`. |
 
 ## Key concepts
 

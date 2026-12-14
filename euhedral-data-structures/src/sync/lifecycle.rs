@@ -29,6 +29,10 @@ use std::io::Write;
 use std::marker::PhantomData;
 #[cfg(debug_assertions)]
 use std::panic::Location;
+#[cfg(debug_assertions)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(debug_assertions)]
+use std::thread::ThreadId;
 
 #[cfg(debug_assertions)]
 thread_local! {
@@ -39,6 +43,44 @@ thread_local! {
 /// The installed violation hook, or `None` for the default (print and abort). Read only when a violation happens.
 #[cfg(debug_assertions)]
 static VIOLATION_HOOK: Mutex<Option<ViolationHook>> = Mutex::new(None);
+
+#[cfg(debug_assertions)]
+struct CountState {
+    thread: Option<ThreadId>,
+    previous: Option<ViolationHook>,
+}
+
+/// Serializes concurrent [`HotScope::count_lifecycle_locks`] calls; acquired outside [`HotScope`].
+#[cfg(debug_assertions)]
+static COUNT_TURN: LifecycleMutex<()> = LifecycleMutex::new(());
+
+/// Active watching thread and previous hook for [`HotScope::count_lifecycle_locks`].
+#[cfg(debug_assertions)]
+static COUNT_STATE: Mutex<CountState> = Mutex::new(CountState {
+    thread: None,
+    previous: None,
+});
+
+/// Lifecycle lock count accumulated by the active [`HotScope::count_lifecycle_locks`] call.
+#[cfg(debug_assertions)]
+static COUNT_VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(debug_assertions)]
+fn count_hook(at: &'static Location<'static>) {
+    let current = std::thread::current().id();
+    let forward = {
+        let state = COUNT_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.thread == Some(current) {
+            COUNT_VIOLATIONS.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+        state.previous
+    };
+    match forward {
+        Some(hook) => hook(at),
+        None => HotScope::report_default(at),
+    }
+}
 
 /// What a debug build calls when a lifecycle lock is taken inside a hot scope, instead of aborting.
 #[cfg(debug_assertions)]
@@ -128,6 +170,55 @@ impl HotScope {
             .unwrap_or_else(PoisonError::into_inner)
             .replace(hook);
         ViolationHookGuard { previous }
+    }
+
+    /// Runs `body` inside a [`HotScope`] and returns how many lifecycle locks `body` took on the
+    /// calling thread.
+    ///
+    /// Thread safe across distinct threads: concurrent callers are serialized. Not re-entrant on
+    /// the same thread. Violations on other threads are forwarded to the previously installed
+    /// violation hook (or [`report_default`](Self::report_default)), and the previous hook is
+    /// restored on return or unwind.
+    #[cfg(debug_assertions)]
+    pub fn count_lifecycle_locks(body: impl FnOnce()) -> usize {
+        struct CountGuard {
+            previous: Option<ViolationHook>,
+        }
+
+        impl Drop for CountGuard {
+            fn drop(&mut self) {
+                let mut hook = VIOLATION_HOOK
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *hook = self.previous;
+                let mut state = COUNT_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+                state.thread = None;
+            }
+        }
+
+        let _turn = {
+            let _cold = Self::leave();
+            COUNT_TURN.lock()
+        };
+        COUNT_VIOLATIONS.store(0, Ordering::SeqCst);
+        let previous = {
+            let mut hook = VIOLATION_HOOK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let previous = hook.replace(count_hook);
+            let mut state = COUNT_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+            state.thread = Some(std::thread::current().id());
+            state.previous = previous;
+            previous
+        };
+        let _guard = CountGuard { previous };
+        {
+            let _hot = Self::enter();
+            body();
+        }
+        let count = COUNT_VIOLATIONS.load(Ordering::SeqCst);
+        drop(_guard);
+        count
     }
 
     /// The default report: prints the location straight to stderr (a test harness's output capture would swallow
