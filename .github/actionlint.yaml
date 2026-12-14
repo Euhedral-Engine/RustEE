@@ -5,7 +5,7 @@ self-hosted-runner:
     - arbiter-docker
     - arbiter-docker-unconfined
     - arbiter-docker-bazel
-    - arbiter-gpu
+    - arbiter-gpu-bazel
     - arbiter-windows
 
 # Gitea's artifact backend takes the v3 actions, which actionlint flags as too old for GitHub. Only this message, only in

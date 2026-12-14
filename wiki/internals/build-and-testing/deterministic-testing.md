@@ -70,5 +70,5 @@ RUSTFLAGS="--cfg loom" mise exec -- cargo test -p euhedral-gpu --release --lib -
    - Never write a silent `return;` when `Driver::shared()`, `CudaGpu::open`, `Nvrtc::shared()`, or a driver version/architecture check is unmet.
    - Missing driver, card, or NVRTC must call `skip(...)` ([`euhedral-gpu/tests/common/skip.rs`](../../../euhedral-gpu/tests/common/skip.rs) or `euhedral-memory/tests/cuda.rs`), which prints `DEVICE-TEST-SKIPPED: <reason>`.
    - Hardware capability gaps on an otherwise present GPU (e.g., driver `< 13.1` or compute capability `< 9.0` for TMA `TensorMap` / programmatic launch) must call `skip_hardware(...)`, which prints `DEVICE-TEST-SKIPPED-HARDWARE: <reason>`.
-   - Under `bazel test --config=gpu //...` (which sets `EUHEDRAL_DEVICE_REQUIRED=1`) and CI's `device_check.py`, any `DEVICE-TEST-SKIPPED:` panics/fails the run, whereas `DEVICE-TEST-SKIPPED-HARDWARE:` is reported and accepted.
+   - Under `bazel test --config=gpu //...` (which sets `EUHEDRAL_DEVICE_REQUIRED=1`), any `DEVICE-TEST-SKIPPED:` panics and fails the run, whereas `DEVICE-TEST-SKIPPED-HARDWARE:` is reported and accepted.
    - Sticky fault tests (`cuda_fault.rs`, `cuda_fault_drop.rs`, `cuda_retire_fault.rs`, `cuda_lanes_fault.rs`) must live in dedicated integration test binaries because poisoning a CUDA primary context is irreversible for the life of the process.
