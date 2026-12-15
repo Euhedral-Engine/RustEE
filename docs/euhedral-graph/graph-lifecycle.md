@@ -61,18 +61,21 @@ sequenceDiagram
 |---|---|---|---|
 | none (normal run) | accepted | retire once each | accepted |
 | `complete_gracefully()` | refused | run to retirement; the pool completes at the last one, at once if none is live | accepted |
-| `kill_all_and_complete()` | refused | no further stage starts; each retires as `Killed` (one that had failed or finished keeps its outcome) after its timeline and host work is over; works after `complete_gracefully()` | accepted: a kill completes the pool gracefully |
+| `kill_all_and_complete()` | refused | no further stage starts (including quanta started with `start_with_kill_switch`, without mutating their caller-owned switches); each retires as `Killed` (one that had failed or finished keeps its outcome) after its timeline and host work is over; works after `complete_gracefully()` | accepted: a kill completes the pool gracefully |
 | `complete()` | refused | stranded: they may never retire | refused: to the dead-letter queue if a handle is set and open, else let go |
 
-- **The kill flag** is one flag for the whole graph, shared by all its quanta; the user cannot
-  give a quantum its own (work that must be killed apart goes in its own graph). The frames that
-  run a stage, arrive at a stage over a completion edge or wait for an edge from an earlier quantum
-  carry it as their kill switch, and the lattice checks it before it runs a frame. A killed
-  frame in a heap goes out when it reaches the top of its heap. The frames that hold a killed
-  quantum open until its timeline or host work has ended carry no kill flag, on purpose, and
-  neither do the frames of the quantum's boundary, retirement and final `retire`: they must
-  keep waiting, so that nothing the quantum owns is freed under work that may still use it.
-  A kill does not end a wait on a live timeline.
+- **Kill switches.** The graph has one graph-wide kill flag set by `kill_all_and_complete()`, and
+  `start_with_kill_switch()` attaches an optional caller-owned `Arc<AtomicBool>` to a single
+  quantum so it can be canceled without affecting sibling quanta or closing the graph. The frames
+  that run a stage, arrive at a stage over a completion edge, or wait for an edge from an earlier
+  quantum carry the per-run switch when one was given (else the graph flag) as their kill switch,
+  and the lattice checks it before running a frame. `kill_all_and_complete()` kills every quantum
+  -- including those started with `start_with_kill_switch()`, without mutating their caller-owned
+  switches. A killed frame in a heap goes out when it reaches the top of its heap. The frames that
+  hold a killed quantum open until its timeline or host work has ended carry no kill switch, on
+  purpose, and neither do the frames of the quantum's boundary, retirement, and final `retire`:
+  they must keep waiting, so that nothing the quantum owns is freed under work that may still use
+  it. A kill does not end a wait on a live timeline.
 - **Forced complete drops, it does not run.** Frames the sources hold are dropped without
   running, and a quantum with timeline or host work not yet over keeps what it holds (the frame
   is let go, not freed) so nothing is freed under that work.

@@ -30,11 +30,11 @@ use euhedral_graph::work_pool::waiting::{
 };
 use euhedral_graph::{
     Clock, ControlError, DEFAULT_CHUNK, DEFAULT_POOLED_FRAMES, DEFAULT_POOLED_RUNS,
-    DEFAULT_RETRY_BACKSTOP, Deferrable, Deferred, Gate, GateRef, GateSource, GateTarget,
-    GraphRuntime, HostCompletion, HostFire, LaneId, LanePool, Marker, QuantumOutcome, QueueId,
-    Stage, StageCx, StageError, StageGraph, StageGraphSpec, StageId, StageSpec, Submitted,
-    Timeline, TrackedWorkPool, Wait, WorkPool, WorkPoolSpec, WorkSource, WorkSourceSpec,
-    merge_marker,
+    DEFAULT_RETRY_BACKSTOP, Deferrable, Deferred, EdgeKind, ExternalEdge, Gate, GateRef,
+    GateSource, GateTarget, GraphError, GraphRuntime, HostCompletion, HostFire, LaneId, LanePool,
+    Marker, QuantumOutcome, QueueId, Stage, StageCx, StageError, StageGraph, StageGraphSpec,
+    StageId, StageSpec, Submitted, Timeline, TrackedWorkPool, Wait, WorkPool, WorkPoolSpec,
+    WorkSource, WorkSourceSpec, merge_marker,
 };
 
 #[derive(Debug)]
@@ -709,4 +709,157 @@ fn testing_stage_module_is_public() {
     assert!(pass.open);
     let events: Vec<GateEvent> = harness.gate_events();
     assert!(events.is_empty());
+}
+
+#[test]
+fn stage_graph_start_with_kill_switch_cancels_single_quantum_and_preserves_refusal_contract() {
+    struct CountingStage {
+        runs: Arc<AtomicUsize>,
+        abandoned: Arc<AtomicUsize>,
+    }
+
+    impl Stage<u64> for CountingStage {
+        fn run(&self, _quantum: &u64, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            Ok(Submitted::done())
+        }
+
+        fn abandoned(&self, _quantum: &u64, _home: Option<&dyn Timeline>) {
+            self.abandoned.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let lanes = Arc::new(LanePool::new(vec![StubLane::new() as Arc<dyn Timeline>]).unwrap());
+    let runtime = GraphRuntime {
+        lanes,
+        clock: Clock::wall(),
+        retries: Arc::default(),
+        retry_backstop: DEFAULT_RETRY_BACKSTOP,
+    };
+
+    let mut spec = StageGraphSpec::new();
+    let s0 = spec.stage(StageSpec {
+        name: "first",
+        lanes: Vec::new(),
+    });
+    let s1 = spec.stage(StageSpec {
+        name: "second",
+        lanes: Vec::new(),
+    });
+    spec.edge(s0, s1, EdgeKind::Submission).unwrap();
+
+    let s0_runs = Arc::new(AtomicUsize::new(0));
+    let s1_runs = Arc::new(AtomicUsize::new(0));
+    let s0_abandoned = Arc::new(AtomicUsize::new(0));
+    let s1_abandoned = Arc::new(AtomicUsize::new(0));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let killed = Arc::new(AtomicUsize::new(0));
+    let completed_cb = completed.clone();
+    let killed_cb = killed.clone();
+
+    let graph = StageGraph::new_unattached(
+        spec,
+        vec![
+            Arc::new(CountingStage {
+                runs: s0_runs.clone(),
+                abandoned: s0_abandoned.clone(),
+            }) as Arc<dyn Stage<u64>>,
+            Arc::new(CountingStage {
+                runs: s1_runs.clone(),
+                abandoned: s1_abandoned.clone(),
+            }),
+        ],
+        runtime,
+        move |_q: u64, outcome: QuantumOutcome| match outcome {
+            QuantumOutcome::Completed => {
+                completed_cb.fetch_add(1, Ordering::Relaxed);
+            }
+            QuantumOutcome::Killed => {
+                killed_cb.fetch_add(1, Ordering::Relaxed);
+            }
+            other => panic!("unexpected quantum outcome: {other:?}"),
+        },
+    )
+    .unwrap();
+    let source = graph.source().unwrap();
+    let executor = DefaultExecutor::new();
+    let pump = || {
+        loop {
+            let mut frames = Vec::new();
+            source.pull(&mut |f| frames.push(f), &mut |_| false, u64::MAX);
+            if frames.is_empty() {
+                break;
+            }
+            for frame in frames {
+                executor.run(frame);
+            }
+        }
+    };
+
+    // Start q1 with a per-run kill switch and q2 without one; kill q1 after its first stage.
+    let sw1 = Arc::new(AtomicBool::new(false));
+    let q1_ref = graph
+        .start_with_kill_switch(1, Vec::new(), Some(0), sw1.clone())
+        .unwrap();
+    let q2_ref = graph.start(2, Vec::new(), Some(0)).unwrap();
+
+    // Unknown stage refusal leaves quantum and kill_switch untouched.
+    let bad_switch = Arc::new(AtomicBool::new(false));
+    let err = graph
+        .start_with_kill_switch(
+            99,
+            [ExternalEdge {
+                from: q1_ref.clone(),
+                from_stage: StageId(0),
+                to_stage: StageId(42),
+                kind: EdgeKind::Submission,
+            }],
+            Some(0),
+            bad_switch.clone(),
+        )
+        .unwrap_err();
+    assert_eq!(err.quantum, 99);
+    assert_eq!(err.error, GraphError::UnknownStage(StageId(42)));
+    assert!(!bad_switch.load(Ordering::Acquire));
+
+    drop(q1_ref);
+    drop(q2_ref);
+
+    // Run one frame (q1 stage 0), then flip sw1 so only q1 is canceled.
+    let mut one = Vec::new();
+    source.pull(&mut |f| one.push(f), &mut |_| false, 1);
+    assert_eq!(one.len(), 1);
+    executor.run(one.pop().unwrap());
+    sw1.store(true, Ordering::Release);
+
+    pump();
+    assert_eq!(s0_runs.load(Ordering::Relaxed), 2);
+    assert_eq!(s1_runs.load(Ordering::Relaxed), 1);
+    assert_eq!(s0_abandoned.load(Ordering::Relaxed), 0);
+    assert_eq!(s1_abandoned.load(Ordering::Relaxed), 1);
+    assert_eq!(completed.load(Ordering::Relaxed), 1);
+    assert_eq!(killed.load(Ordering::Relaxed), 1);
+    assert_eq!(graph.live(), 0);
+    assert!(!graph.is_complete());
+
+    // Graph-wide kill_all_and_complete kills a start_with_kill_switch quantum without mutating its
+    // switch, then refuses new starts with GraphError::Closed.
+    let sw3 = Arc::new(AtomicBool::new(false));
+    let _ = graph
+        .start_with_kill_switch(3, Vec::new(), Some(0), sw3.clone())
+        .unwrap();
+    graph.kill_all_and_complete();
+    pump();
+    assert!(!sw3.load(Ordering::Acquire));
+    assert_eq!(killed.load(Ordering::Relaxed), 2);
+    assert_eq!(graph.live(), 0);
+    assert!(graph.is_complete());
+
+    let closed_switch = Arc::new(AtomicBool::new(false));
+    let closed = graph
+        .start_with_kill_switch(4, Vec::new(), Some(0), closed_switch.clone())
+        .unwrap_err();
+    assert_eq!(closed.quantum, 4);
+    assert_eq!(closed.error, GraphError::Closed);
+    assert!(!closed_switch.load(Ordering::Acquire));
 }
