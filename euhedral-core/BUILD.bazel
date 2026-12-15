@@ -87,6 +87,7 @@ rust_library(
             "tests/unit/frames/testing.rs",
             "tests/unit/generics/cloneable.rs",
             "tests/unit/generics/downstream_slot.rs",
+            "tests/unit/generics/drain_count.rs",
             "tests/unit/generics/key_slot.rs",
             "tests/unit/generics/lattice.rs",
             "tests/unit/generics/source_cell.rs",

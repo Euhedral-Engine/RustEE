@@ -204,9 +204,9 @@ flowchart TB
   end
 
   subgraph l0["Below the crate"]
-    ds["euhedral-<br/>data-structures<br/>(MpscQueue,<br/>SharedPool, DrainCount,<br/>TakeAllStack, Owned)"]
+    ds["euhedral-<br/>data-structures<br/>(MpscQueue,<br/>SharedPool,<br/>TakeAllStack, Owned)"]
     hw["euhedral-<br/>hardware-utils<br/>(ThreadUsage,<br/>affinity)"]
-    corem["euhedral-core<br/>(ControlPlaneLattice,<br/>Workers,<br/>LatticeSource,<br/>FrameSink,<br/>StepFrame,<br/>FrameManager,<br/>DeadLetterHandle)"]
+    corem["euhedral-core<br/>(ControlPlaneLattice,<br/>Workers,<br/>LatticeSource,<br/>FrameSink,<br/>DrainCount,<br/>StepFrame,<br/>FrameManager,<br/>DeadLetterHandle)"]
   end
 
   l4 -->|"uses"| l3
@@ -261,7 +261,7 @@ plain and needs no lock.
 | `Clock` | Where the pool, the sources and the graph read the time. Opaque: made with `wall()`, or in tests with a stepped clock. Clones share the time. | `WorkSource`, `StageGraph`. | Yes. |
 | `ThreadUsage` | Reads the CPU time of the calling thread. Lives in `euhedral-hardware-utils`; the crate re-exports it. | Any thread, for itself. | Yes. |
 
-Used from `euhedral-data-structures` (not part of this crate): `DrainCount` (live-unit and
-graceful-drain counter for `TrackedWorkPool`), `TakeAllStack` (the parked frames of a `HostCell`,
-and the stacks external edges wait on) and `Owned` (a cell with one owner at a time, for the
-plain fields of a `Run`).
+Used from `euhedral-data-structures` (not part of this crate): `TakeAllStack` (the parked frames
+of a `HostCell`, and the stacks external edges wait on) and `Owned` (a cell with one owner at a
+time, for the plain fields of a `Run`). Used from `euhedral-core`: `DrainCount` (live-unit and
+graceful-drain counter for `TrackedWorkPool`).

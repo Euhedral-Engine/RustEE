@@ -5,9 +5,9 @@ use std::mem;
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
-use euhedral_core::generics::FrameSink;
+use euhedral_core::generics::{DrainCount, FrameSink, RetireOutcome};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
-use euhedral_data_structures::sync::{Callback, DrainCount, RetireOutcome};
+use euhedral_data_structures::sync::Callback;
 
 use crate::work_pool::{Deferrable, WorkPool, WorkSource};
 

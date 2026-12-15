@@ -41,13 +41,16 @@ use euhedral_core::frames::pipeline::{CpuReader, PipelineFrame};
 use euhedral_core::frames::runnable::RunnableFrame;
 use euhedral_core::frames::step::Stepper;
 use euhedral_core::frames::{FrameBox, FrameHeader, TypedFrame};
-use euhedral_core::generics::FrameSink;
 use euhedral_core::generics::cloneable::CloneableObject;
 use euhedral_core::generics::downstream_slot::DownstreamSlot;
+use euhedral_core::generics::drain_count::{
+    DrainCount as ModuleDrainCount, RetireOutcome as ModuleRetireOutcome,
+};
 use euhedral_core::generics::executor::AbstractExecutor;
 use euhedral_core::generics::key_slot::KeySlot;
 use euhedral_core::generics::lattice::LatticeSource;
 use euhedral_core::generics::source_cell::SourceCell;
+use euhedral_core::generics::{DrainCount, FrameSink, RetireOutcome};
 use euhedral_core::impls::base_cloneable::BaseCloneableObject;
 use euhedral_core::impls::default_executor::DefaultExecutor;
 use euhedral_core::impls::frame_factory::FrameFactory;
@@ -483,4 +486,26 @@ fn utils_random_task_pool_stop_watch_frame_factory_and_ingest_defaults() {
     fn _check_step_module<S: Stepper>(_: euhedral_core::frames::step::NextStep<S>) {}
     assert_executor::<DefaultExecutor>();
     let _ = std::any::type_name::<(&dyn CloneableObject, &dyn LatticeSource)>();
+}
+
+#[test]
+fn drain_count_public_api_covers_follow_up_and_drain_outcomes() {
+    let count: ModuleDrainCount = DrainCount::new();
+    assert_eq!(count.live(), 0);
+    assert!(!count.is_closed());
+    assert!(!count.is_drained());
+    let empty: ModuleRetireOutcome = count.retire();
+    assert_eq!(empty, RetireOutcome::Empty);
+
+    assert!(count.admit());
+    assert!(!count.close());
+    assert!(count.is_closed());
+    assert!(!count.is_drained());
+    assert!(!count.admit());
+    assert!(count.admit_follow_up());
+    assert_eq!(count.live(), 2);
+    assert_eq!(count.retire(), RetireOutcome::Live);
+    assert_eq!(count.retire(), RetireOutcome::Drained);
+    assert!(count.is_drained());
+    assert!(!count.admit_follow_up());
 }

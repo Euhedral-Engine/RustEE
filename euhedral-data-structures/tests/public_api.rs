@@ -23,14 +23,10 @@ use euhedral_data_structures::pool::size_class_pool::SizeClassPool;
 use euhedral_data_structures::queues::plain_queue::PlainQueue;
 use euhedral_data_structures::sync::claim_cell::ClaimCell;
 use euhedral_data_structures::sync::completion_hook::CompletionHook;
-use euhedral_data_structures::sync::drain_count::{
-    DrainCount as ModuleDrainCount, RetireOutcome as ModuleRetireOutcome,
-};
 use euhedral_data_structures::sync::lifecycle::{HotScope, LifecycleMutex, LifecycleRwLock};
 use euhedral_data_structures::sync::mailbox::Mailbox;
 use euhedral_data_structures::sync::owned::Owned;
 use euhedral_data_structures::sync::waiters::Waiters;
-use euhedral_data_structures::sync::{DrainCount, RetireOutcome};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -295,26 +291,4 @@ fn newly_public_submodules_and_atomic_double_get_and_add_release() {
     let _owned = Owned::new(1u8);
     let _link = euhedral_data_structures::sync::take_all::Link::<u8>::new();
     let _ = std::any::type_name::<euhedral_data_structures::sync::take_all::Sealed>();
-}
-
-#[test]
-fn drain_count_public_api_covers_follow_up_and_drain_outcomes() {
-    let count: ModuleDrainCount = DrainCount::new();
-    assert_eq!(count.live(), 0);
-    assert!(!count.is_closed());
-    assert!(!count.is_drained());
-    let empty: ModuleRetireOutcome = count.retire();
-    assert_eq!(empty, RetireOutcome::Empty);
-
-    assert!(count.admit());
-    assert!(!count.close());
-    assert!(count.is_closed());
-    assert!(!count.is_drained());
-    assert!(!count.admit());
-    assert!(count.admit_follow_up());
-    assert_eq!(count.live(), 2);
-    assert_eq!(count.retire(), RetireOutcome::Live);
-    assert_eq!(count.retire(), RetireOutcome::Drained);
-    assert!(count.is_drained());
-    assert!(!count.admit_follow_up());
 }

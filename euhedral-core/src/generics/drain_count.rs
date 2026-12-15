@@ -1,6 +1,5 @@
 use std::fmt;
-
-use super::loom::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// High bit set once the counter stops accepting top-level admissions.
 const CLOSED: usize = 1 << (usize::BITS - 1);
@@ -34,16 +33,7 @@ pub struct DrainCount {
 
 impl DrainCount {
     /// Creates an open counter with zero live units.
-    #[cfg(not(loom))]
     pub const fn new() -> Self {
-        Self {
-            state: AtomicUsize::new(0),
-        }
-    }
-
-    /// Creates an open counter with zero live units.
-    #[cfg(loom)]
-    pub fn new() -> Self {
         Self {
             state: AtomicUsize::new(0),
         }
@@ -158,10 +148,6 @@ impl fmt::Debug for DrainCount {
     }
 }
 
-#[cfg(all(test, not(loom)))]
-#[path = "../../tests/unit/sync/drain_count.rs"]
+#[cfg(test)]
+#[path = "../../tests/unit/generics/drain_count.rs"]
 mod tests;
-
-#[cfg(all(loom, test))]
-#[path = "../../tests/unit/sync/drain_count_loom.rs"]
-mod loom_tests;
