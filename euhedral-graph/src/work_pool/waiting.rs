@@ -6,7 +6,7 @@ use std::fmt;
 use std::mem;
 use std::time::Instant;
 
-use euhedral_core::frames::{Frame, FrameBox, TypedFrame};
+use euhedral_core::frames::{Frame, FrameBox, OnceFrame, TypedFrame};
 
 /// Where a frame waits, and the key that orders it there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +38,20 @@ pub trait Deferrable: Frame {
     /// Called on a frame the pool lets go of without running it, just before it is dropped: the pool is complete and
     /// the frame was still held. A frame dropped any other way is not told. Does nothing by default.
     fn stranded(&mut self) {}
+}
+
+impl<F: FnOnce(bool) + Send + 'static> Deferrable for OnceFrame<F> {
+    fn wait(&self) -> Option<Wait> {
+        None
+    }
+
+    fn is_ready(&self, _now: Instant) -> bool {
+        true
+    }
+
+    fn stranded(&mut self) {
+        let _ = self.cancel();
+    }
 }
 
 /// A frame in a heap: the smallest key is at the top.

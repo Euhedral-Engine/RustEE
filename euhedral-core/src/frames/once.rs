@@ -2,12 +2,13 @@ use super::{Frame, FrameError, FrameHeader, TypedFrame};
 
 /// A frame that calls a continuation at most once and says whether the frame ran.
 ///
-/// The continuation gets `true` when the frame executes, and `false`, once, when an executor skips the
-/// frame because it was killed. Every other way the frame ends without running (a discard on an error
-/// path, a boundary's refusal, a drop, a leak) calls nothing: a refused frame goes back to its caller
-/// untouched, and dropping a frame only drops the continuation and what it captured. The continuation
-/// owns what it captured, so it may carry a value from one frame to the next, and it runs where the
-/// frame ends.
+/// The continuation gets `true` when the frame executes, and `false`, once, when
+/// [`cancel`](Self::cancel) is called or when an executor skips the frame because it was killed
+/// (`do_finally`). Every other way the frame ends without running (a discard on an error path, a
+/// boundary's refusal, a drop, a leak) calls nothing: a refused frame goes back to its caller
+/// untouched, and dropping a frame only drops the continuation and what it captured. The
+/// continuation owns what it captured, so it may carry a value from one frame to the next, and it
+/// runs where the frame ends.
 ///
 /// The continuation is stored in the frame: no allocation beyond the frame's own. Thread safe: the
 /// frame is held by one thread at a time.
@@ -33,6 +34,19 @@ impl<F: FnOnce(bool) + Send + 'static> OnceFrame<F> {
     pub fn with_header(header: FrameHeader, run: F) -> TypedFrame<Self> {
         TypedFrame::new(header, Self { run: Some(run) })
     }
+
+    /// Takes the pending continuation and invokes it with `false`.
+    ///
+    /// Returns `true` if the continuation ran, or `false` if it had already executed or been
+    /// cancelled.
+    pub fn cancel(&mut self) -> bool {
+        if let Some(run) = self.run.take() {
+            run(false);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl<F: FnOnce(bool) + Send + 'static> std::fmt::Debug for OnceFrame<F> {
@@ -52,9 +66,7 @@ impl<F: FnOnce(bool) + Send + 'static> Frame for OnceFrame<F> {
     }
 
     fn do_finally(mut frame: TypedFrame<Self>) {
-        if let Some(run) = frame.run.take() {
-            run(false);
-        }
+        let _ = frame.cancel();
     }
 }
 
