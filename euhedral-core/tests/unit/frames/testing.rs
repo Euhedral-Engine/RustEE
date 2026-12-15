@@ -6,6 +6,7 @@ use crate::impls::DefaultExecutor;
 use crate::ingest::OutcomeSlot;
 use crate::ingest::pipeline_runner::reusable_slot;
 use euhedral_data_structures::pool::SinglePool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// A slot `chain` publishes its outcome to.
@@ -61,5 +62,87 @@ impl Frame for Recording {
             Some(error) => Err(error()),
             None => Ok(()),
         }
+    }
+}
+
+/// Lifecycle counters shared across [`TrackedInner`] frames to prove batch containers never
+/// finalize inner frames and retain them until `replace` or recycler drop.
+#[derive(Default)]
+pub(crate) struct InnerCounts {
+    pub(crate) executed: AtomicUsize,
+    pub(crate) finalized: AtomicUsize,
+    pub(crate) finalized_error: AtomicUsize,
+    pub(crate) recycled: AtomicUsize,
+    pub(crate) dropped: AtomicUsize,
+}
+
+impl InnerCounts {
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
+        (
+            self.executed.load(Ordering::Relaxed),
+            self.finalized.load(Ordering::Relaxed),
+            self.finalized_error.load(Ordering::Relaxed),
+            self.recycled.load(Ordering::Relaxed),
+            self.dropped.load(Ordering::Relaxed),
+        )
+    }
+}
+
+pub(crate) struct TrackedInner {
+    counts: Arc<InnerCounts>,
+    error: Option<fn() -> FrameError>,
+}
+
+impl TrackedInner {
+    pub(crate) fn new(id_hash: u64, counts: &Arc<InnerCounts>) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::new(id_hash),
+            Self {
+                counts: Arc::clone(counts),
+                error: None,
+            },
+        )
+    }
+
+    pub(crate) fn failing(
+        id_hash: u64,
+        counts: &Arc<InnerCounts>,
+        error: fn() -> FrameError,
+    ) -> TypedFrame<Self> {
+        TypedFrame::new(
+            FrameHeader::new(id_hash),
+            Self {
+                counts: Arc::clone(counts),
+                error: Some(error),
+            },
+        )
+    }
+}
+
+impl Frame for TrackedInner {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.counts.executed.fetch_add(1, Ordering::Relaxed);
+        match self.error {
+            Some(error) => Err(error()),
+            None => Ok(()),
+        }
+    }
+
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.counts.finalized.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+        frame.counts.finalized_error.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn recycle(frame: TypedFrame<Self>) {
+        frame.counts.recycled.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for TrackedInner {
+    fn drop(&mut self) {
+        self.counts.dropped.fetch_add(1, Ordering::Relaxed);
     }
 }

@@ -237,7 +237,6 @@ fn a_zero_limit_takes_nothing() {
         cache.greedy_while(|_| panic!("not consumed"), |_| panic!("not asked"), 0),
         0
     );
-    assert_eq!(cache.pull(0), 0);
     assert_eq!(cache.upstream_pull(|_| panic!("not consumed"), 0), 0);
     assert_eq!(cache.local_cache_count(), 1);
 }
@@ -850,26 +849,6 @@ fn a_paired_cache_sends_its_odd_lane_to_the_sibling() {
     FlowContext::clear();
 }
 
-#[test]
-fn a_paired_cache_pulls_for_both_lanes() {
-    let directory = directory();
-    let (first, second) = smt_pair(&directory);
-    let edge = LatticeEdge::new(directory.registry(), Default::default());
-    first.attach(&edge);
-    let _source = source(
-        &directory,
-        (1..=6).map(|id| unordered(id, id + 100)).collect(),
-    );
-
-    assert_eq!(first.pull(10), 6);
-
-    assert_eq!(first.local_cache_count(), 3);
-    assert_eq!(second.local_cache_count(), 3);
-    assert_eq!(taken_ids(&first), [2, 4, 6]);
-    assert_eq!(taken_ids(&second), [1, 3, 5]);
-    directory.registry().remove_thread();
-}
-
 fn lifecycle_with_hash(id: u64, hash: u64, counts: &Arc<LifecycleCounts>) -> FrameBox {
     let mut frame = LifecycleFrame::new(id, counts);
     frame.header_mut().set_routing_hash(hash);
@@ -1024,23 +1003,27 @@ fn an_attached_cache_takes_the_frames_pushed_into_its_edge() {
 }
 
 #[test]
-fn pull_fills_the_cache_through_the_edges_above() {
+fn set_drain_mode_gates_the_edges_drain_flag() {
     let directory = directory();
     let cache = cache_on(&directory, &config(1), 0);
     let edge = LatticeEdge::new(directory.registry(), Default::default());
     cache.attach(&edge);
-    let source = source(&directory, (0..5).map(ordered).collect());
+    let _source = source(&directory, (0..3).map(ordered).collect());
 
     cache.set_drain_mode(true);
-    assert_eq!(cache.pull(3), 0);
-    cache.set_drain_mode(false);
+    assert!(cache.edge().drain_flag().load(Ordering::Acquire));
+    assert_eq!(cache.edge().pull(&mut |_| {}, &mut |_| false, 3), 0);
 
-    assert_eq!(cache.pull(3), 3);
-    assert_eq!(cache.local_cache_count(), 3);
-    let mut taken_frames = Vec::new();
-    cache.greedy(|frame| taken_frames.push(frame), 10);
-    assert_eq!(ids(&taken_frames), [0, 1, 2]);
-    assert_eq!(source.frames.lock().unwrap().len(), 2);
+    cache.set_drain_mode(false);
+    assert!(!cache.edge().drain_flag().load(Ordering::Acquire));
+    let mut pulled = Vec::new();
+    assert_eq!(
+        cache
+            .edge()
+            .pull(&mut |frame| pulled.push(frame), &mut |_| false, 2),
+        2
+    );
+    assert_eq!(ids(&pulled), [0, 1]);
     directory.registry().remove_thread();
 }
 

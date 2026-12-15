@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, TypedFrame};
+use euhedral_core::frames::{Failure, Frame, FrameBox, FrameHeader, OnceFrame, TypedFrame};
 use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
 use euhedral_core::impls::{DefaultExecutor, FrameFactory};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason, IngestSink, QueueIngestSink};
@@ -867,4 +867,34 @@ fn stage_graph_start_with_kill_switch_cancels_single_quantum_and_preserves_refus
     assert_eq!(closed.quantum, 4);
     assert_eq!(closed.error, GraphError::Closed);
     assert!(!closed_switch.load(Ordering::Acquire));
+}
+
+#[test]
+fn once_frame_implements_deferrable_and_cancels_on_stranded() {
+    fn _assert_deferrable<T: Deferrable>() {}
+    _assert_deferrable::<OnceFrame<fn(bool)>>();
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let canceled = Arc::new(AtomicUsize::new(0));
+    let ran_cb = Arc::clone(&ran);
+    let canceled_cb = Arc::clone(&canceled);
+    let mut frame = OnceFrame::new(1, move |did_run| {
+        if did_run {
+            ran_cb.fetch_add(1, Ordering::Relaxed);
+        } else {
+            canceled_cb.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    assert_eq!(frame.wait(), None);
+    assert!(frame.is_ready(Instant::now()));
+
+    frame.stranded();
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled.load(Ordering::Relaxed), 1);
+
+    frame.stranded();
+    drop(frame);
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled.load(Ordering::Relaxed), 1);
 }

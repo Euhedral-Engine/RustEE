@@ -11,7 +11,7 @@ runs on a lattice worker once it is ready. Thread safe.
 | `WorkSourceSpec` | Settings for a standalone `WorkSource`: timeline count, `Clock`, partition index, chunk size (`DEFAULT_CHUNK`), ordering, readiness check, dead-letter handle and kill switch. |
 | `Deferred<F>` | Single-owner container holding frames waiting on timelines or deadlines (`new`, `timelines`, `is_empty`, `defer`, `release`, `drain_all`). Not thread safe. |
 | `Readiness` | Optional request-time callback `(partition, limit, emit)` that emits up to `limit` ready `FrameBox` values. Never runs on `pull`. |
-| `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over, `stranded()` runs before drop on source close. |
+| `Deferrable` | What a frame implements to wait: `wait()` says on what, `is_ready(now)` says when the wait is over, `stranded()` runs before drop on source close. Implemented for `euhedral_core::frames::OnceFrame` (always ready; `stranded()` calls `OnceFrame::cancel`). |
 | `Wait` | `Timeline { timeline, marker }` (a timeline's marker) or `Until(Instant)` (a deadline). |
 
 A frame that is ready runs on a worker, in the order offered. A frame that waits is held until `is_ready` is true;

@@ -18,7 +18,7 @@ impl LatticeVertex {
     pub(crate) fn hold_routing(&self) -> Arc<RoutingState> {
         self.edge
             .registry()
-            .cell_value(&self.routing)
+            .cell_value(&self.core.routing)
             .expect("a vertex has a routing generation")
     }
 }
@@ -2948,4 +2948,61 @@ fn hand_off_spawn_failure_while_unwinding_does_not_abort_or_run_inline() {
         !ran.load(Ordering::SeqCst),
         "retirements must never run inline while unwinding"
     );
+}
+
+#[test]
+fn dropping_vertex_with_live_interceptor_does_not_leak_and_stops_external_push() {
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "drop-live-interceptor", 1);
+    let (edge, receiver) = receiving_edge(&registry);
+    assert!(map(&vertex, &[0], &[node(&edge)]));
+    let edge_weak = Arc::downgrade(&edge);
+    drop(edge);
+    let source = Arc::new(DeferredSource::default());
+    let interceptor = vertex.ingest(source).unwrap();
+
+    // External push routes while the vertex is open.
+    interceptor.push(frame(10));
+    assert_eq!(receiver.received(), [10]);
+
+    // Dropping the vertex without calling close() must not leak it or its downstreams even while
+    // the interceptor stays alive, and subsequent external pushes drop plainly without routing.
+    let weak = Arc::downgrade(&vertex);
+    drop(vertex);
+    assert!(
+        weak.upgrade().is_none(),
+        "UpstreamInterceptor must not keep LatticeVertex alive"
+    );
+    assert!(
+        edge_weak.upgrade().is_none(),
+        "dropping LatticeVertex must release downstreams immediately"
+    );
+
+    let counts = Arc::new(LifecycleCounts::default());
+    interceptor.push(LifecycleFrame::new(11, &counts));
+    interceptor.push(LifecycleFrame::killed(12, &counts));
+    assert_eq!(receiver.received(), [10]);
+    counts.assert_plainly_dropped(2);
+}
+
+#[test]
+fn external_interceptor_push_routes_while_open_and_stops_after_close() {
+    let registry = registry();
+    let vertex = LatticeVertex::new(&registry, "external-push-close", 1);
+    let (edge, receiver) = receiving_edge(&registry);
+    assert!(map(&vertex, &[0], &[node(&edge)]));
+    let source = Arc::new(DeferredSource::default());
+    let interceptor = vertex.ingest(source).unwrap();
+
+    interceptor.push(frame(1));
+    interceptor.push(frame(2));
+    assert_eq!(receiver.received(), [1, 2]);
+
+    vertex.close();
+
+    let counts = Arc::new(LifecycleCounts::default());
+    interceptor.push(LifecycleFrame::new(3, &counts));
+    interceptor.push(LifecycleFrame::killed(4, &counts));
+    assert_eq!(receiver.received(), [1, 2]);
+    counts.assert_plainly_dropped(2);
 }
