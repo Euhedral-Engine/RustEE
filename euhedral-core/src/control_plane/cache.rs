@@ -108,10 +108,9 @@ impl CacheDirectory {
 /// A core-local cache of frames, and the demand that keeps it filled.
 ///
 /// The cache is a lattice node: placed below its core's edge with [`attach`](Self::attach), it
-/// queues the frames pushed to it, and [`pull`](Self::pull) fills it through the edges above.
-/// [`request`](Self::request) asks the calling worker's upstreams for a batch sized to the cache's
-/// capacity, which shrinks under CPU pressure. The owner takes frames out with
-/// [`greedy`](Self::greedy), or one at a time with [`poll`](Self::poll).
+/// queues the frames pushed to it. [`request`](Self::request) asks the calling worker's upstreams
+/// for a batch sized to the cache's capacity, which shrinks under CPU pressure. The owner takes
+/// frames out with [`greedy`](Self::greedy), or one at a time with [`poll`](Self::poll).
 ///
 /// The queue is split into partitions by routing hash, so frames of one ordered stream stay in one
 /// partition, in order. With work stealing on, other caches of the lattice may take a partition's
@@ -298,7 +297,8 @@ impl ControlPlaneCache {
         self.count.load(Ordering::Acquire) <= 0
     }
 
-    /// While set, demand from [`pull`](Self::pull) is ignored and new upstream handles wait.
+    /// Sets or clears the drain flag on the cache's edge. While set, edge demand is ignored and
+    /// new upstream handles wait.
     pub fn set_drain_mode(&self, drain: bool) {
         self.edge.drain_flag().store(drain, Ordering::Release);
     }
@@ -356,36 +356,10 @@ impl ControlPlaneCache {
         self.sibling.get()
     }
 
-    /// Places the cache below `edge`, so the frames pushed into `edge` arrive here and pulls climb
-    /// through it.
+    /// Places the cache below `edge`, so the frames pushed into `edge` arrive here.
     pub fn attach(&self, edge: &LatticeEdge) {
         let this = self.this.upgrade().expect("a live cache is shared");
         edge.add_downstream_node(this);
-    }
-
-    /// Takes up to `limit` frames from the upstreams above into the cache and returns how many
-    /// were taken.
-    pub fn pull(&self, limit: u64) -> u64 {
-        if limit == 0 {
-            return 0;
-        }
-        let (mut own, mut sibling) = (0, 0);
-        let taken = self.edge.pull(
-            &mut |frame| {
-                if ptr::eq(self.offer(frame), self) {
-                    own += 1;
-                } else {
-                    sibling += 1;
-                }
-            },
-            &mut |_| false,
-            limit,
-        );
-        self.count.fetch_add(own, Ordering::AcqRel);
-        if let Some(lane) = self.sibling.get() {
-            lane.count.fetch_add(sibling, Ordering::AcqRel);
-        }
-        taken
     }
 
     /// Takes up to `limit` frames from the calling worker's upstreams straight into `consume`,
