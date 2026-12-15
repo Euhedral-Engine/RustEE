@@ -1,12 +1,12 @@
 # The pipeline on Gitea's runners: the twin of .github/workflows/ci.yml (scripts/ci/test_workflow_twins.py pins the two
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
-# ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests, release
-# stress tests, and GPU device tests. Cargo stays only for checks Bazel does not cover: rustfmt, rustdoc, the Android
-# target check, loom models, and Miri shards. What this file has and the GitHub one lacks: the `workflows` job
-# (actionlint + shellcheck), the `device-bazel` job (the machine's card on `arbiter-gpu-bazel`), the `check-repo` job
-# (forge's conformance check, fetched from forge's main), `windows-bazel` (this file's name for GitHub's
-# `bazel-windows`), and a run on a push to main. What the GitHub one has and this lacks: `bazel-windows` and
-# rust-cache.
+# ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests (`bazel`),
+# release stress and replay tests (`bazel-release`), and GPU device tests (`device-bazel`). Cargo stays only for checks
+# Bazel does not cover: rustfmt, rustdoc, the Android target check, loom models, and Miri shards. What this file has
+# and the GitHub one lacks: the `workflows` job (actionlint + shellcheck), the `device-bazel` job (the machine's card
+# on `arbiter-gpu-bazel`), the `check-repo` job (forge's conformance check, fetched from forge's main), `windows-bazel`
+# (this file's name for GitHub's `bazel-windows`), and a run on a push to main. What the GitHub one has and this lacks:
+# `bazel-windows` and rust-cache.
 #
 # A push to main that is the merge commit of a merged pull request is not run again: `changes` checks first
 # (scripts/ci/merge_push.py: the forge names it, it adds nothing to its parents, the pull request head passed `ci-ok`),
@@ -604,8 +604,8 @@ jobs:
           grep -qE '^check-repo: \.: C5 pins ok \(' "$RUNNER_TEMP/check-repo.out" || { echo "forge's check did not report the pin alignment (C5)"; exit 1; }
           grep -qE '^check-repo: \.: C13 vendored copies ok \([1-9][0-9]* compared' "$RUNNER_TEMP/check-repo.out" || { echo "forge's check did not compare a vendored copy (C13)"; exit 1; }
 
-  # Bazel Clippy, tests (including the stale test of the BUILD files and lock_scanner), release stress tests, and C7 on
-  # Linux (`arbiter-docker-bazel`): Bazel 9.3.3 from the image, the CI-only Bazel store at /bazel and the container rc at
+  # Bazel Clippy, tests (including the stale test of the BUILD files and lock_scanner), and C7 on Linux
+  # (`arbiter-docker-bazel`): Bazel 9.3.3 from the image, the CI-only Bazel store at /bazel and the container rc at
   # /etc/bazel.bazelrc. The runner checks the commit out and binds it read-only at /checkout; the job gets no token and no
   # secret (enforced by the runner), so it copies the tree instead of running actions/checkout. The rc's
   # `--local_resources=memory=5734` is 70% of an 8G lease: a lease of another size passes its own on every Bazel command.
@@ -683,24 +683,6 @@ jobs:
         if: needs.changes.outputs.any == 'true'
         run: bazel test //... --config=ci
 
-      # The memory orderings are tested optimized.
-      - name: Source-invariant stress tests in release (euhedral-core)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_core == 'true'
-        run: >
-          bazel test //euhedral-core:unit_test --config=ci --config=release
-          --test_arg=flow_control::vertex --test_arg=generics:: --test_arg=ingest::
-          --test_arg=flow_control::hot_source --test_arg=utils::stop_watch --test_arg=flow_control::edge
-          --test_arg=control_plane::cache --test_arg=flow_control::views
-
-      - name: Source-invariant stress tests in release (euhedral-graph)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_graph == 'true'
-        run: bazel test //euhedral-graph:unit_test --config=ci --config=release --test_arg=sequencer
-
-      # The build without debug assertions: a hit replayed as recorded runs no pass of the body.
-      - name: Replay as recorded, release (euhedral-gpu)
-        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'
-        run: bazel test //euhedral-gpu:unit_test --config=ci --config=release --test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded
-
       # forge's C7, the query of build/scripts/check-repo.sh (the `check-repo` job skips it): every target tagged gpu is also
       # tagged external, so no configuration caches a device result. A failed query fails the step.
       - name: Every gpu target is also external (C7)
@@ -711,6 +693,45 @@ jobs:
             printf 'tagged gpu but not external:\n%s\n' "$untagged"
             exit 1
           fi
+
+      - name: Stop the Bazel server
+        if: always()
+        run: bazel shutdown
+
+  # Release-mode (`--config=release`) stress and replay tests on Linux (`arbiter-docker-bazel`), running in parallel with
+  # `bazel` under its own arbiter lease. The runner checks the commit out and binds it read-only at /checkout with no
+  # token and no secret; the Bazel server is shut down last so caches are collected and the lease released.
+  bazel-release:
+    needs: changes
+    if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_core == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
+    runs-on: arbiter-docker-bazel
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARBITER_ARGS: "--threads 8 --mem 8G"
+      ARBITER_EST: "600"
+    steps:
+      - name: Copy the runner's checkout (gitea)
+        run: cp -a /checkout/. .
+
+      # The memory orderings are tested optimized.
+      - name: Source-invariant stress tests in release (euhedral-core)
+        if: needs.changes.outputs.euhedral_core == 'true'
+        run: >
+          bazel test //euhedral-core:unit_test --config=ci --config=release
+          --test_arg=flow_control::vertex --test_arg=generics:: --test_arg=ingest::
+          --test_arg=flow_control::hot_source --test_arg=utils::stop_watch --test_arg=flow_control::edge
+          --test_arg=control_plane::cache --test_arg=flow_control::views
+
+      - name: Source-invariant stress tests in release (euhedral-graph)
+        if: needs.changes.outputs.euhedral_graph == 'true'
+        run: bazel test //euhedral-graph:unit_test --config=ci --config=release --test_arg=sequencer
+
+      # The build without debug assertions: a hit replayed as recorded runs no pass of the body.
+      - name: Replay as recorded, release (euhedral-gpu)
+        if: needs.changes.outputs.euhedral_gpu == 'true'
+        run: bazel test //euhedral-gpu:unit_test --config=ci --config=release --test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded
 
       - name: Stop the Bazel server
         if: always()
@@ -804,7 +825,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, cargo-checks, check-repo, bazel, device-bazel, miri-build, miri, windows-bazel]
+    needs: [changes, workflows, cargo-checks, check-repo, bazel, bazel-release, device-bazel, miri-build, miri, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:

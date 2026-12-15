@@ -6,11 +6,12 @@ The two files are twins: for the jobs both have, the steps that are not forge-on
 order. A forge-only step has a name that ends in `(gitea)` or `(github)`; a step that `uses` an action may differ, since
 the actions differ (checkout, caches, artifacts). The `ci-ok` needs list may differ. Everything else a job promises
 (which jobs a change runs, the leases, the device job, the one place a secret is read) is pinned for the Gitea file below.
-The Bazel jobs are pinned in `Bazel`: `bazel test //... --config=ci`, Bazel Clippy, release stress tests, and forge's
-C7 in both files, on the bazel label with no token on Gitea, forge's repo check fetched from forge's main, the GPU
-device job on `arbiter-gpu-bazel`, all of it in `ci-ok`, and every Bazel input running them. On both forges Windows runs
-Bazel-only (`windows-bazel` on Gitea, `bazel-windows` on GitHub), Linux Cargo runs only checks Bazel does not cover
-(`cargo-checks`, `miri-build`, `miri`), and no job calls a workflow or reads a secret.
+The Bazel jobs are pinned in `Bazel`: `bazel test //... --config=ci`, Bazel Clippy, and forge's C7 in `bazel`,
+release stress and replay tests in the parallel `bazel-release` job (both files, on `arbiter-docker-bazel` with no
+token on Gitea), forge's repo check fetched from forge's main, the GPU device job on `arbiter-gpu-bazel`, all of it in
+`ci-ok`, and every Bazel input running them. On both forges Windows runs Bazel-only (`windows-bazel` on Gitea,
+`bazel-windows` on GitHub), Linux Cargo runs only checks Bazel does not cover (`cargo-checks`, `miri-build`, `miri`),
+and no job calls a workflow or reads a secret.
 """
 
 import ast
@@ -42,13 +43,19 @@ def load(path):
 GITEA = load(".gitea/workflows/ci.yml")
 GITHUB = load(".github/workflows/ci.yml")
 CACHE_WARM = load(".github/workflows/cache-warm.yml")
-TWIN_JOBS = ["changes", "cargo-checks", "bazel", "miri-build", "miri", "ci-ok"]
+TWIN_JOBS = ["changes", "cargo-checks", "bazel", "bazel-release", "miri-build", "miri", "ci-ok"]
 DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu-bazel"}
 WINDOWS_LABEL = "arbiter-windows"
 ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
 SECRETS = re.compile(r"\bsecrets\b")  # `secrets.X`, `toJSON(secrets)` and `secrets[...]` alike
 CHANGES_OUTPUT = re.compile(r"needs\.changes\.outputs\.(\w+)")
 ANY_OR_LINT = "needs.changes.outputs.any == 'true' || needs.changes.outputs.lint_any == 'true'"
+BAZEL_RELEASE_IF = (
+    "needs.changes.outputs.any == 'true' && ("
+    "needs.changes.outputs.euhedral_core == 'true' || "
+    "needs.changes.outputs.euhedral_graph == 'true' || "
+    "needs.changes.outputs.euhedral_gpu == 'true')"
+)
 BAZEL_WINDOWS = "bazel test //... --config=ci --platforms=@euhedral_build//platforms:windows_x86_64"
 BAZEL_WINDOWS_RING = (
     "bazel test //euhedral-io:unit_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
@@ -804,8 +811,8 @@ class Gitea(unittest.TestCase):
     def test_a_lint_only_change_runs_lint_checks_and_no_test_job(self):
         # A comment-only change publishes `lint_*` outputs, `any` false, and no crate output: only `cargo-checks`,
         # `bazel`, and the Windows Bazel job read `lint_any`. Every test step in those jobs (other than the lock
-        # scanner and `--no-run` loom compiles) is gated on `any == 'true'`, and neither `device-bazel`, `check-repo`, nor
-        # Miri runs.
+        # scanner and `--no-run` loom compiles) is gated on `any == 'true'`, and none of `bazel-release`,
+        # `device-bazel`, `check-repo`, or Miri runs.
         for doc, lint_jobs in (
             (GITEA, {"cargo-checks", "bazel", "windows-bazel"}),
             (GITHUB, {"cargo-checks", "bazel", "bazel-windows"}),
@@ -815,6 +822,9 @@ class Gitea(unittest.TestCase):
                     continue
                 reads_lint = "lint_" in json.dumps({k: v for k, v in body.items() if k != "steps"})
                 self.assertEqual(reads_lint, job in lint_jobs, job)
+            # `bazel-release` requires `any == 'true'` and never reads `lint_any`, so comment-only changes skip it.
+            self.assertEqual(doc["jobs"]["bazel-release"]["if"], BAZEL_RELEASE_IF)
+            self.assertNotIn("lint_", json.dumps(doc["jobs"]["bazel-release"]))
             for job in lint_jobs:
                 self.assertEqual(doc["jobs"][job]["needs"], "changes", job)
                 self.assertEqual(doc["jobs"][job]["if"], ANY_OR_LINT, job)
@@ -888,6 +898,7 @@ class Gitea(unittest.TestCase):
             "cargo-checks": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "check-repo": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
+            "bazel-release": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
@@ -900,6 +911,7 @@ class Gitea(unittest.TestCase):
             "cargo-checks": ANY_OR_LINT,
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": ANY_OR_LINT,
+            "bazel-release": BAZEL_RELEASE_IF,
             "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
@@ -1079,6 +1091,7 @@ class Gitea(unittest.TestCase):
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined",
             "device-bazel": "arbiter-gpu-bazel",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
+            "bazel-release": "arbiter-docker-bazel",
             "windows-bazel": WINDOWS_LABEL,
         }
         self.assertEqual({j: b["runs-on"] for j, b in local_jobs(GITEA).items()}, expected)
@@ -1563,8 +1576,18 @@ BAZEL_STEPS = [
         "run": "bazel test //... --config=ci",
     },
     {
+        "name": "Every gpu target is also external (C7)",
+        "if": "needs.changes.outputs.any == 'true'",
+        "run": C7_RUN,
+    },
+    # Whatever failed: the caches are collected only in an idle server, and a running one holds the lease.
+    {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
+]
+# The shared steps of both files' `bazel-release` job, exactly: the three `--config=release` stress/replay steps and shutdown.
+BAZEL_RELEASE_STEPS = [
+    {
         "name": "Source-invariant stress tests in release (euhedral-core)",
-        "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_core == 'true'",
+        "if": "needs.changes.outputs.euhedral_core == 'true'",
         "run": "bazel test //euhedral-core:unit_test --config=ci --config=release "
         "--test_arg=flow_control::vertex --test_arg=generics:: --test_arg=ingest:: "
         "--test_arg=flow_control::hot_source --test_arg=utils::stop_watch --test_arg=flow_control::edge "
@@ -1572,21 +1595,15 @@ BAZEL_STEPS = [
     },
     {
         "name": "Source-invariant stress tests in release (euhedral-graph)",
-        "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_graph == 'true'",
+        "if": "needs.changes.outputs.euhedral_graph == 'true'",
         "run": "bazel test //euhedral-graph:unit_test --config=ci --config=release --test_arg=sequencer",
     },
     {
         "name": "Replay as recorded, release (euhedral-gpu)",
-        "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'",
+        "if": "needs.changes.outputs.euhedral_gpu == 'true'",
         "run": "bazel test //euhedral-gpu:unit_test --config=ci --config=release "
         "--test_arg=graph_cache::shared::replay_tests::a_hit_replayed_as_recorded",
     },
-    {
-        "name": "Every gpu target is also external (C7)",
-        "if": "needs.changes.outputs.any == 'true'",
-        "run": C7_RUN,
-    },
-    # Whatever failed: the caches are collected only in an idle server, and a running one holds the lease.
     {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
 ]
 
@@ -1629,27 +1646,85 @@ class Bazel(unittest.TestCase):
         for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
             self.assertEqual(doc["jobs"]["bazel"]["defaults"], {"run": {"shell": "bash"}}, name)
             self.assertIn("bazel", doc["jobs"]["ci-ok"]["needs"], name)
+            self.assertNotIn("--config=release", json.dumps(doc["jobs"]["bazel"]), name)
+
+    def test_both_files_run_exactly_the_bazel_release_steps_and_shutdown(self):
+        gitea = [
+            {"name": "Copy the runner's checkout (gitea)", "run": "cp -a /checkout/. ."},
+        ] + BAZEL_RELEASE_STEPS
+        github = [
+            CHECKOUT,
+            step(GITHUB, "bazel", "Bazel is the version in .bazelversion (github)"),
+        ] + BAZEL_RELEASE_STEPS
+        self.assertEqual(steps(GITEA, "bazel-release"), gitea)
+        self.assertEqual(steps(GITHUB, "bazel-release"), github)
+        for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
+            job = doc["jobs"]["bazel-release"]
+            self.assertEqual(job["needs"], "changes", name)
+            self.assertEqual(job["if"], BAZEL_RELEASE_IF, name)
+            self.assertEqual(job["defaults"], {"run": {"shell": "bash"}}, name)
+            self.assertIn("bazel-release", doc["jobs"]["ci-ok"]["needs"], name)
+        self.assertEqual(GITHUB["jobs"]["bazel-release"]["runs-on"], "ubuntu-latest")
+        self.assertEqual(GITHUB["jobs"]["bazel-release"]["timeout-minutes"], 60)
 
     def test_the_gitea_bazel_job_is_on_the_bazel_label_and_reads_no_token(self):
-        job = GITEA["jobs"]["bazel"]
-        self.assertEqual(job["runs-on"], "arbiter-docker-bazel")
-        # The runner gives the job no token, so actions/checkout cannot work: the job copies the runner's checkout.
-        self.assertEqual([s for s in job["steps"] if "uses" in s], [])
-        text = json.dumps(job)
-        self.assertIsNone(SECRETS.search(text))
-        self.assertIsNone(FORGE_TOKEN.search(text))
-        for token in ("GITEA_TOKEN", "GITHUB_TOKEN", "vars."):
-            self.assertNotIn(token, text)
-        # The container rc's --local_resources=memory=5734 is 70 % of an 8G lease; no command passes another.
-        self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem 8G")
-        self.assertNotIn("--local_resources", text)
+        for job_name in ("bazel", "bazel-release"):
+            job = GITEA["jobs"][job_name]
+            self.assertEqual(job["runs-on"], "arbiter-docker-bazel", job_name)
+            # The runner gives the job no token, so actions/checkout cannot work: the job copies the runner's checkout.
+            self.assertEqual([s for s in job["steps"] if "uses" in s], [], job_name)
+            text = json.dumps(job)
+            self.assertIsNone(SECRETS.search(text), job_name)
+            self.assertIsNone(FORGE_TOKEN.search(text), job_name)
+            for token in ("GITEA_TOKEN", "GITHUB_TOKEN", "vars."):
+                self.assertNotIn(token, text, job_name)
+            # The container rc's --local_resources=memory=5734 is 70 % of an 8G lease; no command passes another.
+            self.assertEqual(job["env"]["ARBITER_ARGS"], "--threads 8 --mem 8G", job_name)
+            self.assertEqual(job["env"]["ARBITER_EST"], "600", job_name)
+            self.assertNotIn("--local_resources", text, job_name)
+
+    def test_bazel_release_gating_covers_only_release_stress_crates_and_never_comment_only_changes(self):
+        for doc, name in ((GITEA, "gitea"), (GITHUB, "github")):
+            job = doc["jobs"]["bazel-release"]
+            self.assertEqual(job["needs"], "changes", name)
+            self.assertEqual(job["if"], BAZEL_RELEASE_IF, name)
+            self.assertEqual(
+                sorted(CHANGES_OUTPUT.findall(job["if"])),
+                ["any", "euhedral_core", "euhedral_gpu", "euhedral_graph"],
+                name,
+            )
+            self.assertNotIn("lint_", job["if"], name)
+            release_steps = [s for s in steps(doc, "bazel-release") if "--config=release" in s.get("run", "")]
+            self.assertEqual(
+                [(s["name"], s["if"]) for s in release_steps],
+                [
+                    ("Source-invariant stress tests in release (euhedral-core)", "needs.changes.outputs.euhedral_core == 'true'"),
+                    ("Source-invariant stress tests in release (euhedral-graph)", "needs.changes.outputs.euhedral_graph == 'true'"),
+                    ("Replay as recorded, release (euhedral-gpu)", "needs.changes.outputs.euhedral_gpu == 'true'"),
+                ],
+                name,
+            )
+        # Comment-only changes leave `any` false and `lint_any` true, so `bazel-release` stays skipped.
+        graph = affected.Graph(
+            {"euhedral-core": "euhedral-core", "euhedral-graph": "euhedral-graph", "euhedral-gpu": "euhedral-gpu"},
+            {"euhedral-core": {"euhedral-graph", "euhedral-gpu"}, "euhedral-graph": set(), "euhedral-gpu": set()},
+        )
+        crates, everything, reason, lint = affected.classify(
+            graph, ["euhedral-core/src/lib.rs"], comment_only={"euhedral-core/src/lib.rs"}
+        )
+        lint_out = affected.outputs(graph, crates, everything, reason, lint=lint)
+        self.assertEqual(lint_out["any"], "false")
+        self.assertEqual(lint_out["lint_any"], "true")
+        self.assertEqual(lint_out["euhedral_core"], "false")
+        self.assertEqual(lint_out["euhedral_graph"], "false")
+        self.assertEqual(lint_out["euhedral_gpu"], "false")
 
     def test_bazel_in_ci_is_held_to_the_leases_threads(self):
         with open(os.path.join(ROOT, ".bazelrc")) as f:
             lines = [line.split() for line in f if line.strip() and not line.startswith("#")]
         cpu = [flag for line in lines if line[0] in ("build:ci", "test:ci", "common:ci") for flag in line[1:]
                if flag.startswith("--local_resources=cpu=")]
-        for job in ("bazel", "device-bazel"):
+        for job in ("bazel", "bazel-release", "device-bazel"):
             threads = re.fullmatch(
                 r"--threads (\d+) --mem \d+G(?: --gpu shared:\d+)?",
                 GITEA["jobs"][job]["env"]["ARBITER_ARGS"],
@@ -1950,9 +2025,12 @@ class Bazel(unittest.TestCase):
         ]
         for f in inputs:
             crates, everything, reason = affected.affected(graph, [f])
-            self.assertEqual(affected.outputs(graph, crates, everything, reason)["any"], "true", f)
+            out = affected.outputs(graph, crates, everything, reason)
+            self.assertEqual(out["any"], "true", f)
+            self.assertEqual(out["euhedral_core"], "true", f)
         for doc in (GITEA, GITHUB):
             self.assertTrue(doc["jobs"]["bazel"]["if"].startswith("needs.changes.outputs.any == 'true'"))
+            self.assertTrue(doc["jobs"]["bazel-release"]["if"].startswith("needs.changes.outputs.any == 'true'"))
         self.assertEqual(GITEA["jobs"]["check-repo"]["if"], "needs.changes.outputs.any == 'true'")
 
 
