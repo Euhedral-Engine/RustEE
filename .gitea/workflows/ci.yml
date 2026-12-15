@@ -572,19 +572,34 @@ jobs:
           test -f "$RUNNER_TEMP/forge/build/scripts/check-repo.sh" || { echo "forge's main has no repo check script"; exit 1; }
           echo "forge main at $(git -C "$RUNNER_TEMP/forge" rev-parse HEAD)"
 
-      # The `bazel` job runs C7 from its own copy of the query, so forge's script must still build exactly that query: these
-      # are its two lines that do (the tag pattern and the query; test_workflow_twins.py checks that they render to the
-      # `bazel` job's query). When forge changes C7, this fails until both are updated.
+      # The `bazel` job runs C7 from its own copy of the query, so forge's script must still build that query: these are
+      # its two lines that do (the tag pattern and the query; test_workflow_twins.py checks that they render to the
+      # expected queries). Two forms are accepted while forge moves from "gpu except external" to "gpu except external
+      # except gpu-cached": the tag helper plus either query. A script with neither fails.
       - name: forge's C7 is the query the bazel job runs (gitea)
         env:
           PATH: /usr/bin:/bin
         run: |
-          while IFS= read -r line; do
-            grep -qF -- "$line" "$RUNNER_TEMP/forge/build/scripts/check-repo.sh" || { printf "forge's C7 no longer has: %s\n" "$line"; exit 1; }
-          done <<'C7'
+          script="$RUNNER_TEMP/forge/build/scripts/check-repo.sh"
+          has() { grep -qF -- "$1" "$script"; }
+          has "$(sed -n 1p <<'TAG'
           tag() { printf '(\\[|, )%s(,|\\])' "$1"; }
+          TAG
+          )" || { echo "forge's C7 no longer has its tag helper"; exit 1; }
+          if has "$(sed -n 1p <<'OLD'
           query "attr(tags, \"$(tag gpu)\", //...) except attr(tags, \"$(tag external)\", //...)"
-          C7
+          OLD
+          )"; then
+            echo "forge's C7 is the old query: gpu except external"
+          elif has "$(sed -n 1p <<'NEW'
+          query "attr(tags, \"$(tag gpu)\", //...) except attr(tags, \"$(tag external)\", //...) except attr(tags, \"$(tag gpu-cached)\", //...)"
+          NEW
+          )"; then
+            echo "forge's C7 is the new query: gpu except external except gpu-cached"
+          else
+            echo "forge's C7 is neither the old query nor the new one"
+            exit 1
+          fi
 
       # C5 and C13 fetch forge's registry and the euhedral repositories this one pins, with the job token as
       # FORGE_READ_TOKEN: only the checkout step, the forge fetch step, and this step hold the job token in their

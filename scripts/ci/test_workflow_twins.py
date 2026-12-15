@@ -23,6 +23,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import yaml
@@ -1404,6 +1405,10 @@ class Gitea(unittest.TestCase):
 # this query itself and the `check-repo` job runs the rest with --skip-c7, after checking that forge's script still builds
 # this query.
 FORGE_C7 = 'attr(tags, "(\\[|, )gpu(,|\\])", //...) except attr(tags, "(\\[|, )external(,|\\])", //...)'
+FORGE_C7_NEW = (
+    'attr(tags, "(\\[|, )gpu(,|\\])", //...) except attr(tags, "(\\[|, )external(,|\\])", //...) '
+    'except attr(tags, "(\\[|, )gpu-cached(,|\\])", //...)'
+)
 FORGE_CHECK = '"$RUNNER_TEMP/forge/build/scripts/check-repo.sh"'
 SYSTEM_PATH = {"PATH": "/usr/bin:/bin"}  # the image's own tools: /cache, first on its PATH, is writable by earlier jobs
 CHECK_REPO_CHECKOUT_ENV = {
@@ -1617,7 +1622,7 @@ def render_forge_c7(lines):
     tag_line, query_line = lines
     pattern = re.fullmatch(r"""tag\(\) \{ printf '(.*)' "\$1"; \}""", tag_line).group(1).replace("\\\\", "\\")
     query = re.fullmatch(r'query "(.*)"', query_line).group(1).replace('\\"', '"')
-    return re.sub(r"\$\(tag (\w+)\)", lambda m: pattern.replace("%s", m.group(1)), query)
+    return re.sub(r"\$\(tag ([\w-]+)\)", lambda m: pattern.replace("%s", m.group(1)), query)
 
 
 class Bazel(unittest.TestCase):
@@ -1984,19 +1989,81 @@ class Bazel(unittest.TestCase):
                 self.assertTrue(any(expected in v for v in violations), f"{desc}: expected {expected!r} in {violations}")
 
     def test_forges_c7_lines_build_the_query_the_bazel_job_runs(self):
-        lines = [
-            """tag() { printf '(\\\\[|, )%s(,|\\\\])' "$1"; }""",
-            '''query "attr(tags, \\"$(tag gpu)\\", //...) except attr(tags, \\"$(tag external)\\", //...)"''',
-        ]
+        tag_line = """tag() { printf '(\\\\[|, )%s(,|\\\\])' "$1"; }"""
+        old_line = '''query "attr(tags, \\"$(tag gpu)\\", //...) except attr(tags, \\"$(tag external)\\", //...)"'''
+        new_line = (
+            '''query "attr(tags, \\"$(tag gpu)\\", //...) except attr(tags, \\"$(tag external)\\", //...) '''
+            '''except attr(tags, \\"$(tag gpu-cached)\\", //...)"'''
+        )
         c7 = step(GITEA, "check-repo", "forge's C7 is the query the bazel job runs (gitea)")["run"]
         self.assertEqual(
             c7,
-            "while IFS= read -r line; do\n"
-            f'  grep -qF -- "$line" {FORGE_CHECK} || '
-            '{ printf "forge\'s C7 no longer has: %s\\n" "$line"; exit 1; }\n'
-            "done <<'C7'\n" + "\n".join(lines) + "\nC7\n",
+            f"script={FORGE_CHECK}\n"
+            'has() { grep -qF -- "$1" "$script"; }\n'
+            "has \"$(sed -n 1p <<'TAG'\n"
+            f"{tag_line}\n"
+            "TAG\n"
+            ")\" || { echo \"forge's C7 no longer has its tag helper\"; exit 1; }\n"
+            "if has \"$(sed -n 1p <<'OLD'\n"
+            f"{old_line}\n"
+            "OLD\n"
+            ")\"; then\n"
+            '  echo "forge\'s C7 is the old query: gpu except external"\n'
+            "elif has \"$(sed -n 1p <<'NEW'\n"
+            f"{new_line}\n"
+            "NEW\n"
+            ")\"; then\n"
+            '  echo "forge\'s C7 is the new query: gpu except external except gpu-cached"\n'
+            "else\n"
+            '  echo "forge\'s C7 is neither the old query nor the new one"\n'
+            "  exit 1\n"
+            "fi\n",
         )
-        self.assertEqual(render_forge_c7(lines), FORGE_C7)
+        self.assertEqual(render_forge_c7([tag_line, old_line]), FORGE_C7)
+        self.assertEqual(render_forge_c7([tag_line, new_line]), FORGE_C7_NEW)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script_path = os.path.join(tmp, "forge", "build", "scripts", "check-repo.sh")
+            os.makedirs(os.path.dirname(script_path))
+            env = {"RUNNER_TEMP": tmp, "PATH": "/usr/bin:/bin"}
+            cases = [
+                (
+                    "old C7 query",
+                    f"{tag_line}\n{old_line}\n",
+                    0,
+                    "forge's C7 is the old query: gpu except external",
+                ),
+                (
+                    "new C7 query",
+                    f"{tag_line}\n{new_line}\n",
+                    0,
+                    "forge's C7 is the new query: gpu except external except gpu-cached",
+                ),
+                (
+                    "missing tag helper",
+                    f"{old_line}\n",
+                    1,
+                    "forge's C7 no longer has its tag helper",
+                ),
+                (
+                    "neither query",
+                    f'{tag_line}\nquery "attr(tags, \\"$(tag gpu)\\", //...)"\n',
+                    1,
+                    "forge's C7 is neither the old query nor the new one",
+                ),
+            ]
+            for desc, body, expected_rc, expected_out in cases:
+                with self.subTest(desc):
+                    with open(script_path, "w", encoding="ascii") as f:
+                        f.write(body)
+                    result = subprocess.run(
+                        ["/usr/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", c7],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, expected_rc, result.stderr or result.stdout)
+                    self.assertIn(expected_out, result.stdout)
 
     def test_no_job_runs_a_check_repo_script_of_the_checkout(self):
         # The code under test must not supply its own checker: every check-repo.sh named is the one fetched from forge.
