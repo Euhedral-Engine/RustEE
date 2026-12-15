@@ -1,6 +1,6 @@
 use super::*;
 use crate::control_plane::testing::TestClone;
-use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
+use crate::flow_control::testing::{LifecycleCounts, LifecycleFrame, frame};
 use crate::flow_control::{RoutingPolicy, UpstreamRegistry};
 use crate::frames::FrameBox;
 use euhedral_hardware_utils::monitor::{HardwareUtilization, HardwareUtilizationParts};
@@ -332,16 +332,16 @@ fn a_rebalance_with_no_previous_clones_reopens_ingest() {
 }
 
 #[test]
-fn a_shard_without_cores_primes_and_fails_the_frames_it_gets() {
+fn a_shard_without_cores_primes_and_drops_the_frames_it_gets_plainly() {
     let fixture = Fixture::started(&[]);
     assert!(fixture.shard.is_started());
     assert!(fixture.shard.is_drained());
     assert!(!fixture.shard.is_rebalancing());
     assert_eq!(fixture.shard.active_cores(), 0);
 
-    let fates = Fates::default();
-    fixture.push(Tracked::new(1, &fates));
-    let mut cache_local = Tracked::new(2, &fates);
+    let counts = Arc::new(LifecycleCounts::default());
+    fixture.push(LifecycleFrame::new(1, &counts));
+    let mut cache_local = LifecycleFrame::new(2, &counts);
     cache_local
         .header_mut()
         .set_routing_policy(RoutingPolicy::CacheLocal);
@@ -351,14 +351,9 @@ fn a_shard_without_cores_primes_and_fails_the_frames_it_gets() {
         socket: 0,
     }));
     fixture.push(cache_local);
+    fixture.push(LifecycleFrame::killed(3, &counts));
 
-    let fates = fates.lock().unwrap().clone();
-    assert_eq!(fates.len(), 2);
-    assert!(
-        fates
-            .iter()
-            .all(|(_, fate)| matches!(fate, Fate::Failed(_)))
-    );
+    counts.assert_plainly_dropped(3);
     assert_eq!(fixture.shard.reset_for_next_trial(Instant::now()), Ok(0));
 }
 

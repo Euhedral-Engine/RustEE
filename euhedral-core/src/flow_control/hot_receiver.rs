@@ -8,9 +8,9 @@ pub enum Response<T> {
     Ok,
     /// The frame could not be taken yet; it is handed back to be offered again.
     Retry(T),
-    /// The frame is refused; it is recycled.
+    /// The frame is refused; it is dropped plainly.
     Cancel(T),
-    /// The frame is refused and its work stopped: it is killed, then recycled.
+    /// The frame is refused and its work stopped: it is killed, then dropped plainly.
     Terminate(T),
 }
 
@@ -58,14 +58,9 @@ where
                 }
             }
         });
-        match refused {
-            Some(Response::Cancel(frame)) => frame.into().recycle(),
-            Some(Response::Terminate(frame)) => {
-                let mut frame = frame.into();
-                frame.kill();
-                frame.recycle();
-            }
-            _ => {}
+        if let Some(Response::Terminate(frame)) = refused {
+            let mut frame = frame.into();
+            frame.kill();
         }
     }
 }

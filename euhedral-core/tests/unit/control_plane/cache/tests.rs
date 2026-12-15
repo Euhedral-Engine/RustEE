@@ -1,6 +1,6 @@
 use super::*;
 use crate::flow_control::route_by_hash;
-use crate::flow_control::testing::{Fate, Fates, Tracked, frame};
+use crate::flow_control::testing::{LifecycleCounts, LifecycleFrame, frame};
 use crate::flow_control::{Claim, UpstreamHandle};
 use euhedral_hardware_utils::monitor::{HardwareUtilization, HardwareUtilizationParts};
 use euhedral_hardware_utils::topology::CpuInfo;
@@ -781,7 +781,7 @@ fn stealers_racing_a_greedy_owner_never_take_an_ordered_frame() {
 }
 
 #[test]
-fn a_closed_cache_fails_new_frames_and_keeps_its_queue() {
+fn a_closed_cache_queues_new_frames_without_finalizing_and_drops_them_plainly() {
     let directory = directory();
     let thief = cache_on(&directory, &config(1), 0);
     let victim = cache_on(&directory, &config(1), 1);
@@ -798,13 +798,14 @@ fn a_closed_cache_fails_new_frames_and_keeps_its_queue() {
         0
     );
 
-    let fates = Fates::default();
-    victim.push(Tracked::new(2, &fates));
-    let fates = fates.lock().unwrap().clone();
-    assert_eq!(fates.len(), 1);
-    assert!(matches!(fates[0].1, Fate::Failed(_)));
-    assert_eq!(victim.local_cache_count(), 1);
-    assert_eq!(victim.greedy(drop, 10), 1);
+    let counts = Arc::new(LifecycleCounts::default());
+    victim.push(LifecycleFrame::new(2, &counts));
+    victim.push(LifecycleFrame::killed(3, &counts));
+    assert_eq!(counts.snapshot(), (0, 0, 0, 0), "queued without finalizing");
+    assert_eq!(victim.local_cache_count(), 3);
+    assert_eq!(victim.drop_queued(), 3);
+    counts.assert_plainly_dropped(2);
+    assert!(victim.is_drained());
 }
 
 /// A cache on core 0's first CPU paired with one on its second.
@@ -865,39 +866,34 @@ fn a_paired_cache_pulls_for_both_lanes() {
     directory.registry().remove_thread();
 }
 
-fn tracked(id: u64, hash: u64, fates: &Fates) -> FrameBox {
-    let mut frame = Tracked::new(id, fates);
+fn lifecycle_with_hash(id: u64, hash: u64, counts: &Arc<LifecycleCounts>) -> FrameBox {
+    let mut frame = LifecycleFrame::new(id, counts);
     frame.header_mut().set_routing_hash(hash);
     frame
 }
 
 #[test]
-fn a_retired_lane_fails_its_frames() {
+fn a_retired_lane_queues_frames_without_finalizing_and_frees_on_drop() {
     let directory = directory();
     let (first, second) = smt_pair(&directory);
     second.close();
-    let fates = Fates::default();
-    first.push(tracked(1, 3, &fates));
-    first.push(tracked(2, 2, &fates));
-    assert!(matches!(fates.lock().unwrap()[..], [(1, Fate::Failed(_))]));
+    let counts = Arc::new(LifecycleCounts::default());
+    first.push(lifecycle_with_hash(1, 3, &counts));
+    first.push(lifecycle_with_hash(2, 2, &counts));
     assert_eq!(first.local_cache_count(), 1);
-    assert_eq!(second.local_cache_count(), 0);
+    assert_eq!(second.local_cache_count(), 1);
+    assert_eq!(counts.snapshot(), (0, 0, 0, 0));
 
     first.close();
-    first.push(tracked(3, 2, &fates));
-    assert!(matches!(fates.lock().unwrap()[1], (3, Fate::Failed(_))));
-    assert_eq!(first.local_cache_count(), 1);
-}
+    first.push(lifecycle_with_hash(3, 2, &counts));
+    first.push(lifecycle_with_hash(4, 3, &counts));
+    assert_eq!(first.local_cache_count(), 2);
+    assert_eq!(second.local_cache_count(), 2);
+    assert_eq!(counts.snapshot(), (0, 0, 0, 0));
 
-#[test]
-fn a_retired_cache_fails_its_siblings_lane_too() {
-    let directory = directory();
-    let (first, second) = smt_pair(&directory);
-    first.close();
-    let fates = Fates::default();
-    first.push(tracked(1, 3, &fates));
-    assert!(matches!(fates.lock().unwrap()[..], [(1, Fate::Failed(_))]));
-    assert_eq!(second.local_cache_count(), 0);
+    assert_eq!(first.drop_queued(), 2);
+    assert_eq!(second.drop_queued(), 2);
+    counts.assert_plainly_dropped(4);
 }
 
 #[test]

@@ -6,7 +6,7 @@
 // The compare-and-set winner is the frame cell's only user.
 #![allow(unsafe_code, reason = "the compare-and-set winner owns the frame")]
 
-use crate::frames::{FrameBox, FrameError};
+use crate::frames::FrameBox;
 use crate::generics::{DownstreamSlot, LatticeReceiver, LatticeSource};
 use euhedral_data_structures::sync::Callback;
 use std::any::Any;
@@ -15,8 +15,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
 
-/// A source of one frame. It completes once the frame is taken; completed before that, it cancels
-/// the frame.
+/// A source of one frame. It completes once the frame is taken; completed before that, it drops
+/// the frame plainly.
 ///
 /// `taken` is Java's `COMPLETE`: `pull`, `request` and `complete` each try to flip it, and the one
 /// that does owns the frame. A `pull` whose stop condition matches the frame gives it back and
@@ -63,12 +63,10 @@ impl SingleUseSource {
         unsafe { &mut *self.frame.get() }
     }
 
-    /// Cancels the frame if nobody has taken it.
-    fn cancel_untaken(&self) {
-        if self.try_take()
-            && let Some(frame) = self.frame_mut().take()
-        {
-            frame.do_finally_with_error(FrameError::Cancelled);
+    /// Drops the frame plainly if nobody has taken it.
+    fn drop_untaken(&self) {
+        if self.try_take() {
+            drop(self.frame_mut().take());
         }
     }
 
@@ -86,8 +84,8 @@ impl SingleUseSource {
         let Some(frame) = self.frame_mut().take() else {
             return 0;
         };
-        // A panicking stop condition ends the frame (cancelled) and the source, so the frame is
-        // neither lost nor left claimed with nothing to complete the source.
+        // A panicking stop condition drops the frame plainly and completes the source, so the frame
+        // is neither lost nor left claimed with nothing to complete the source.
         let mut stop_guard = StopGuard {
             source: self,
             frame: Some(frame),
@@ -102,7 +100,7 @@ impl SingleUseSource {
             // completion first, and the fence orders our store before this read.
             fence(Ordering::SeqCst);
             if self.downstream.is_complete() {
-                self.cancel_untaken();
+                self.drop_untaken();
             }
             return 0;
         }
@@ -140,16 +138,7 @@ impl SingleUseSource {
     }
 }
 
-impl Drop for SingleUseSource {
-    /// A frame nobody took is cancelled.
-    fn drop(&mut self) {
-        if let Some(frame) = self.frame.get_mut().take() {
-            frame.do_finally_with_error(FrameError::Cancelled);
-        }
-    }
-}
-
-/// Cancels the frame and completes the source if `stop` unwinds before the guard is disarmed.
+/// Drops the frame plainly and completes the source if `stop` unwinds before the guard is disarmed.
 struct StopGuard<'a> {
     source: &'a SingleUseSource,
     frame: Option<FrameBox>,
@@ -158,9 +147,7 @@ struct StopGuard<'a> {
 impl Drop for StopGuard<'_> {
     fn drop(&mut self) {
         if let Some(frame) = self.frame.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                frame.do_finally_with_error(FrameError::Cancelled);
-            }));
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(frame)));
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 self.source.complete();
             }));
@@ -210,11 +197,11 @@ impl LatticeSource for SingleUseSource {
         self.request_direct(demand);
     }
 
-    /// Completes the source, cancelling the frame if it was not taken.
+    /// Completes the source, dropping the frame plainly if it was not taken.
     fn complete(&self) {
         // The callback runs after the release even if the receiver panics.
         self.downstream.complete();
-        self.cancel_untaken();
+        self.drop_untaken();
         self.downstream.fire_completion();
     }
 

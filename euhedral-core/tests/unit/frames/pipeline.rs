@@ -783,17 +783,26 @@ fn a_recycled_chain_publishes_cancelled_and_forgets_its_slot() {
 }
 
 #[test]
-fn a_chain_dropped_before_it_ends_publishes_cancelled() {
+fn a_chain_dropped_before_it_ends_publishes_cancelled_and_runs_completion_once() {
     let sink = TestSink::new();
     let mut manager = PipelineFrame::<i32>::builder()
         .fan_out(|value| value)
         .compose_fanned_out(sink.clone(), |_| {}, switch());
     let mut root = manager.get_or_create(1);
-    let outcome = outcome_of(&mut root);
+    let outcome = reusable_slot(&mut SinglePool::new());
+    let completions = Arc::new(AtomicUsize::new(0));
+    let counter = completions.clone();
+    root.report_to(
+        Some(outcome.clone()),
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
     drop(root);
 
     assert_eq!(status(&outcome), Some(Status::Cancelled));
     assert_eq!(status(&outcome), None, "published once");
+    assert_eq!(completions.load(Ordering::SeqCst), 1, "completed once");
 }
 
 #[test]

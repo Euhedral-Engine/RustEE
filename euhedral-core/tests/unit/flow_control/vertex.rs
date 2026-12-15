@@ -1,5 +1,7 @@
 use super::*;
-use crate::flow_control::testing::{DelegatingWrapper, Fate, Fates, TestReceiver, Tracked, frame};
+use crate::flow_control::testing::{
+    DelegatingWrapper, Fates, LifecycleCounts, LifecycleFrame, TestReceiver, Tracked, frame,
+};
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
 use crate::frames::BenchmarkFrame;
 use crate::generics::{DownstreamSlot, LatticeTerminal, SourceCell};
@@ -249,21 +251,23 @@ fn an_out_of_range_route_panics() {
 }
 
 #[test]
-fn a_frame_without_an_active_downstream_is_refused() {
+fn a_frame_without_an_active_downstream_is_refused_or_dropped_plainly() {
     let vertex = LatticeVertex::new(&registry(), "empty", 1);
-    let fates = Fates::default();
+    let counts = Arc::new(LifecycleCounts::default());
 
-    let refused = vertex.try_push(Tracked::new(1, &fates)).unwrap_err();
+    let refused = vertex
+        .try_push(LifecycleFrame::new(1, &counts))
+        .unwrap_err();
     assert_eq!(refused.header().id_hash(), 1);
-    vertex.push(refused);
-
     assert_eq!(
-        *fates.lock().unwrap(),
-        [(
-            1,
-            Fate::Failed("frame failed: no active downstream to route the frame to".into())
-        )]
+        counts.snapshot(),
+        (0, 0, 0, 0),
+        "try_push refuses untouched"
     );
+    vertex.push(refused);
+    vertex.push(LifecycleFrame::killed(2, &counts));
+
+    counts.assert_plainly_dropped(2);
 }
 
 #[test]
@@ -305,9 +309,10 @@ fn closing_closes_every_downstream_and_unmaps_them() {
     assert!(first_receiver.is_completed());
     assert_eq!(vertex.active_downstream_index(0), None);
     assert_eq!(vertex.active_downstream_index(1), None);
-    let fates = Fates::default();
-    vertex.push(Tracked::new(1, &fates));
-    assert!(matches!(fates.lock().unwrap()[0], (1, Fate::Failed(_))));
+    let counts = Arc::new(LifecycleCounts::default());
+    vertex.push(LifecycleFrame::new(1, &counts));
+    vertex.push(LifecycleFrame::killed(2, &counts));
+    counts.assert_plainly_dropped(2);
     vertex.on_error("after close".into());
     assert!(first_receiver.errors().is_empty());
 }
@@ -652,7 +657,7 @@ fn a_push_after_a_remap_uses_the_live_generation() {
 }
 
 #[test]
-fn a_push_after_an_empty_remap_fails_on_the_producer_thread() {
+fn a_push_after_an_empty_remap_drops_plainly_on_the_producer_thread() {
     let registry = registry();
     let vertex = LatticeVertex::new(&registry, "asynchronous-empty", 1);
     let (edge, receiver) = receiving_edge(&registry);
@@ -661,19 +666,13 @@ fn a_push_after_an_empty_remap_fails_on_the_producer_thread() {
     vertex.ingest(source.clone()).unwrap();
     assert!(map(&vertex, &[], &[node(&edge)]));
 
-    let fates = Fates::default();
-    let (emitter, tracked) = (source.clone(), Tracked::new(5, &fates));
-    thread::spawn(move || emitter.emit(tracked)).join().unwrap();
+    let counts = Arc::new(LifecycleCounts::default());
+    let (emitter, frame) = (source.clone(), LifecycleFrame::new(5, &counts));
+    thread::spawn(move || emitter.emit(frame)).join().unwrap();
 
     assert!(edge.is_closed());
     assert!(receiver.received().is_empty());
-    assert_eq!(
-        *fates.lock().unwrap(),
-        [(
-            5,
-            Fate::Failed("frame failed: no active downstream to route the frame to".into())
-        )]
-    );
+    counts.assert_plainly_dropped(1);
 }
 
 #[test]
@@ -1428,9 +1427,10 @@ fn attaching_after_the_vertex_is_gone_completes_the_source() {
     assert!(interceptor.is_complete());
     assert!(source.is_complete());
     assert_eq!(registry.upstream_handle_count(), 0);
-    let fates = Fates::default();
-    interceptor.push(Tracked::new(1, &fates));
-    assert!(matches!(fates.lock().unwrap()[0], (1, Fate::Failed(_))));
+    let counts = Arc::new(LifecycleCounts::default());
+    interceptor.push(LifecycleFrame::new(1, &counts));
+    interceptor.push(LifecycleFrame::killed(2, &counts));
+    counts.assert_plainly_dropped(2);
 }
 
 /// A source that records what it is doing, so a test can see actions interleave with it.
@@ -2611,29 +2611,19 @@ fn multi_hop_concrete_dispatch_routes_to_cache_and_handles_close_and_custom_node
     global.on_error("upstream failure".into());
     assert_eq!(custom_receiver.errors(), ["upstream failure"]);
 
-    // Closing the child shard fails frames routed to it with `unroutable()`.
+    // Closing the child shard drops frames routed to it plainly (alive or killed).
     shard_a.close();
-    let fates = Fates::default();
-    global.push(Tracked::new(3, &fates));
-    assert_eq!(
-        *fates.lock().unwrap(),
-        [(
-            3,
-            Fate::Failed("frame failed: no active downstream to route the frame to".into())
-        )]
-    );
+    let counts = Arc::new(LifecycleCounts::default());
+    global.push(LifecycleFrame::new(3, &counts));
+    global.push(LifecycleFrame::killed(5, &counts));
+    counts.assert_plainly_dropped(2);
 
-    // Closing the leaf edge fails frames routed to it with `no_downstream()`.
+    // Closing the leaf edge drops frames routed to it plainly (alive or killed).
     leaf_edge_b.close_edge();
-    let fates_b = Fates::default();
-    global.push(Tracked::new(4, &fates_b));
-    assert_eq!(
-        *fates_b.lock().unwrap(),
-        [(
-            4,
-            Fate::Failed("frame failed: the edge has no downstream".into())
-        )]
-    );
+    let counts_b = Arc::new(LifecycleCounts::default());
+    global.push(LifecycleFrame::new(4, &counts_b));
+    global.push(LifecycleFrame::killed(6, &counts_b));
+    counts_b.assert_plainly_dropped(2);
 
     registry.remove_reader();
 }
@@ -2653,15 +2643,10 @@ fn depth_three_vertex_graph_uses_iterative_fallback_without_error() {
     assert_eq!(receiver.received(), [42]);
 
     level3.close();
-    let fates = Fates::default();
-    level1.push(Tracked::new(43, &fates));
-    assert_eq!(
-        *fates.lock().unwrap(),
-        [(
-            43,
-            Fate::Failed("frame failed: no active downstream to route the frame to".into())
-        )]
-    );
+    let counts = Arc::new(LifecycleCounts::default());
+    level1.push(LifecycleFrame::new(43, &counts));
+    level1.push(LifecycleFrame::killed(44, &counts));
+    counts.assert_plainly_dropped(2);
 }
 
 #[test]

@@ -1,8 +1,6 @@
 use super::IngestSink;
 use super::queue::{DEFAULT_CHUNK, Ending, Owner, QueueSource};
-use crate::frames::{
-    Chain, FrameBox, FrameError, Outcome, PipelineBuilder, PipelineFrame, TypedFrame,
-};
+use crate::frames::{Chain, FrameBox, Outcome, PipelineBuilder, PipelineFrame, TypedFrame};
 use crate::generics::{FrameSink, LatticeSource};
 use crate::impls::FrameManager;
 use euhedral_data_structures::pool::{PoolRecycler, SinglePool};
@@ -160,8 +158,8 @@ impl Shared {
         self.admission.fetch_or(ADMISSION_CLOSED, Ordering::AcqRel) & !ADMISSION_CLOSED == 0
     }
 
-    /// Ends the source once no chain is left: completes it, cancels what a kill left queued, then runs its
-    /// completion callback.
+    /// Ends the source once no chain is left: completes it, drops what a kill left queued, then
+    /// runs its completion callback.
     fn end(&self) {
         self.source.close_unfired();
         self.cancel_queued(&self.source);
@@ -174,8 +172,9 @@ impl Shared {
         }
     }
 
-    /// Kills every chain, closes admission and the source, then cancels whatever is queued. The kill counts as
-    /// a chain until then, so the source ends after the last running chain and this cancel, whichever is later.
+    /// Kills every chain, closes admission and the source, then drops whatever is queued. The kill
+    /// counts as a chain until then, so the source ends after the last running chain and this drop,
+    /// whichever is later.
     fn kill(&self) {
         // Sequentially consistent, as a volatile write is: a drain that holds the queue reads it
         // after letting go, and the kill's own claim attempt must not both miss it.
@@ -192,7 +191,7 @@ impl Shared {
 
     fn cancel_queued(&self, source: &QueueSource) {
         if self.kill_switch.load(Ordering::SeqCst) {
-            source.discard_queued(|frame| frame.do_finally_with_error(FrameError::Cancelled));
+            source.discard_queued(drop);
         }
     }
 }
@@ -215,9 +214,9 @@ impl Owner for Shared {
 ///
 /// [`complete_gracefully`](Self::complete_gracefully) stops admission and completes the runner
 /// once every accepted chain has finished. [`complete`](IngestSink::complete), or the lattice
-/// completing the delegate, kills the chains instead: queued ones end cancelled, and running ones
-/// end cancelled when their stage returns. Complete a runner before dropping it: queued chains
-/// keep its queue alive.
+/// completing the delegate, kills the chains instead: queued ones are dropped plainly (reporting
+/// cancelled), and running ones end cancelled when their stage returns. Complete a runner before
+/// dropping it: queued chains keep its queue alive.
 pub struct PipelineRunner<I: Send + 'static, C: Chain<Input = I>> {
     manager: FrameManager<I, PipelineFrame<I, C>>,
     /// The slots of ended chains, for the next submissions.
@@ -374,16 +373,14 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
         Ok(root)
     }
 
-    /// Queues `root` with `offer`, cancelling it if the runner has completed.
+    /// Queues `root` with `offer`, dropping it plainly if the runner has completed.
     #[inline]
     fn publish(
         &self,
         root: TypedFrame<PipelineFrame<I, C>>,
         offer: impl FnOnce(&QueueSource, FrameBox) -> Result<(), FrameBox>,
     ) {
-        if let Err(root) = offer(&self.shared.source, root.into_box()) {
-            root.do_finally_with_error(FrameError::Cancelled);
-        }
+        let _ = offer(&self.shared.source, root.into_box());
     }
 }
 
@@ -416,8 +413,8 @@ impl<I: Send + 'static, C: Chain<Input = I>> IngestSink for PipelineRunner<I, C>
         self.shared.source.clone()
     }
 
-    /// Kills every chain: queued ones end cancelled at once, running ones when their stage
-    /// returns. Admission closes.
+    /// Kills every chain: queued ones are dropped plainly (reporting cancelled), running ones end
+    /// cancelled when their stage returns. Admission closes.
     fn complete(&self) {
         self.shared.kill();
     }

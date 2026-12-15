@@ -2,7 +2,7 @@ use crate::config::{CacheConfig, CloneConfig};
 use crate::flow_control::{
     Cell, LatticeEdge, LatticeNode, RoutingPolicy, UpstreamQueue, UpstreamRegistry,
 };
-use crate::frames::{DummyFrame, Failure, FrameBox, FrameError};
+use crate::frames::{DummyFrame, Failure, FrameBox};
 use crate::metrics::{CacheMetrics, Meter, MeterSource};
 use crate::utils::FlowContext;
 use crate::utils::math::{ewma, unsigned_multiply_high};
@@ -130,8 +130,9 @@ impl CacheDirectory {
 /// Build the cache on its owner's CPU and call [`first_touch`](Self::first_touch) there before it
 /// receives work, so its queue's memory lands on that CPU's NUMA node.
 ///
-/// A closed cache fails new frames and leaves the lattice's work stealing, but keeps what it holds
-/// for its owner to drain.
+/// A closed cache leaves the lattice's work stealing and closes its edge, while keeping what it
+/// holds for its owner to drain; frames still pushed to it are queued and freed when drained or
+/// dropped.
 pub struct ControlPlaneCache {
     name: String,
     core: usize,
@@ -370,10 +371,12 @@ impl ControlPlaneCache {
         }
         let (mut own, mut sibling) = (0, 0);
         let taken = self.edge.pull(
-            &mut |frame| match self.offer(frame) {
-                Some(lane) if ptr::eq(lane, self) => own += 1,
-                Some(_) => sibling += 1,
-                None => {}
+            &mut |frame| {
+                if ptr::eq(self.offer(frame), self) {
+                    own += 1;
+                } else {
+                    sibling += 1;
+                }
             },
             &mut |_| false,
             limit,
@@ -640,8 +643,8 @@ impl ControlPlaneCache {
         dropped
     }
 
-    /// Retires the cache: new frames fail, other caches stop stealing from it, its edge closes,
-    /// and its meters leave their registry. What it holds stays for its owner to drain.
+    /// Retires the cache: other caches stop stealing from it, its edge closes, and its meters
+    /// leave their registry. What it holds stays for its owner to drain.
     pub fn close(&self) {
         if self.retired.swap(true, Ordering::AcqRel) {
             return;
@@ -657,14 +660,13 @@ impl ControlPlaneCache {
     #[inline]
     pub(crate) fn push_direct(&self, frame: FrameBox) {
         let _hot = HotScope::enter();
-        if let Some(lane) = self.offer(frame) {
-            lane.count.fetch_add(1, Ordering::AcqRel);
-            FlowContext::with(|context| {
-                if let Some(context) = context {
-                    context.add_satisfied_request(1);
-                }
-            });
-        }
+        let lane = self.offer(frame);
+        lane.count.fetch_add(1, Ordering::AcqRel);
+        FlowContext::with(|context| {
+            if let Some(context) = context {
+                context.add_satisfied_request(1);
+            }
+        });
     }
 
     /// Queues `frame` in its partition of this cache or its SMT sibling, and returns the cache
@@ -673,10 +675,9 @@ impl ControlPlaneCache {
     /// When paired with a sibling cache, a [`RoutingPolicy::CacheLocal`] frame with an origin
     /// prefers the cache whose owning CPU matches `origin.cpu` (leaving the SMT buddy on the same
     /// physical core free to work-steal it). Frames with a looser policy, no origin, or an origin
-    /// CPU matching neither sibling split by `routing_hash & 1 == 1`. Fails the frame once either
-    /// cache is retired.
+    /// CPU matching neither sibling split by `routing_hash & 1 == 1`.
     #[inline]
-    fn offer(&self, frame: FrameBox) -> Option<&ControlPlaneCache> {
+    fn offer(&self, frame: FrameBox) -> &ControlPlaneCache {
         let header = frame.header();
         let hash = header.routing_hash();
         let lane = match self.sibling.get() {
@@ -699,15 +700,11 @@ impl ControlPlaneCache {
             }
             None => self,
         };
-        if self.retired.load(Ordering::Acquire) || lane.retired.load(Ordering::Acquire) {
-            frame.do_finally_with_error(FrameError::failed("the cache retired"));
-            return None;
-        }
         let partition = unsigned_multiply_high(hash, lane.partitions.len() as u64) as usize;
         if lane.producer.offer_to(partition, frame).is_err() {
             unreachable!("an unbounded partition takes every frame");
         }
-        Some(lane)
+        lane
     }
 }
 

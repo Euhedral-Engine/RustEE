@@ -1,5 +1,5 @@
 use super::IngestSink;
-use crate::frames::{FrameBox, FrameError};
+use crate::frames::FrameBox;
 use crate::generics::{
     AbstractExecutor, DownstreamSlot, FastReceiverKind, FrameSink, LatticeReceiver, LatticeSource,
 };
@@ -54,7 +54,7 @@ pub(super) trait Owner: Send + Sync {
 /// Lifecycle calls set atomics and try the claim once: `close` closes the entry count and
 /// completes the downstream slot, a kill sets the owner's kill switch, and `clear` sets
 /// `clear_requested`. A holder applies them as it lets go (`drain_finished`), and the next
-/// `request` or `pull` otherwise. `Drop` finishes what is still queued.
+/// `request` or `pull` otherwise. `Drop` drops what is still queued plainly.
 pub(crate) struct QueueSource {
     downstream: DownstreamSlot,
     /// Demand asked for and not yet delivered (Java's padded `demand`).
@@ -306,8 +306,8 @@ impl QueueSource {
         });
     }
 
-    /// Cancels every queued frame. A drain that holds the queue cancels them when it lets go, so the
-    /// call never waits.
+    /// Drops every queued frame plainly. A drain that holds the queue drops them when it lets go,
+    /// so the call never waits.
     pub(super) fn clear(&self) {
         self.clear_requested.store(true, Ordering::SeqCst);
         let panicked = self.apply_clear();
@@ -317,9 +317,9 @@ impl QueueSource {
         }
     }
 
-    /// Cancels the queued frames while a `clear` is waiting, if the queue can be had. Only a holder
-    /// takes the request off, so a `clear` that finds the queue held is answered by the holder.
-    /// Returns the first panic of a cancellation; the rest were cancelled all the same.
+    /// Drops the queued frames plainly while a `clear` is waiting, if the queue can be had. Only a
+    /// holder takes the request off, so a `clear` that finds the queue held is answered by the
+    /// holder. Returns the first panic from dropping a frame; the rest were dropped all the same.
     fn apply_clear(&self) -> Option<Box<dyn Any + Send>> {
         let mut panicked = None;
         while self.clear_requested.load(Ordering::SeqCst) {
@@ -327,11 +327,7 @@ impl QueueSource {
                 break;
             };
             if self.clear_requested.swap(false, Ordering::SeqCst) {
-                self.drain_catching(
-                    &mut consumer,
-                    |frame| frame.do_finally_with_error(FrameError::Cancelled),
-                    &mut panicked,
-                );
+                self.drain_catching(&mut consumer, drop, &mut panicked);
             }
             consumer.release_seq_cst();
         }
@@ -515,12 +511,9 @@ impl Drop for PullDrainGuard<'_> {
 }
 
 impl Drop for QueueSource {
-    /// Finishes every frame still queued: a frame is owned by whoever holds its `Box`, and nothing
-    /// is left to deliver it.
+    /// Drops every frame still queued plainly.
     fn drop(&mut self) {
-        self.consumer
-            .get_mut()
-            .drain_all(|frame| frame.do_finally_with_error(FrameError::Cancelled));
+        self.consumer.get_mut().drain_all(drop);
     }
 }
 
@@ -636,8 +629,8 @@ impl QueueIngestSink {
         self.source.offer_to(partition, frame)
     }
 
-    /// Cancels every queued frame. If a drain holds the queue it cancels them when it lets go, so the
-    /// call never waits, and may be made from a drain.
+    /// Drops every queued frame plainly. If a drain holds the queue it drops them when it lets go,
+    /// so the call never waits, and may be made from a drain.
     pub fn clear(&self) {
         self.source.clear();
     }

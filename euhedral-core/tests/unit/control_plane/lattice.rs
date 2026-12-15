@@ -1,7 +1,9 @@
 use super::*;
 use crate::control_plane::PlacementPicker;
 use crate::control_plane::testing::TestClone;
-use crate::flow_control::testing::{DelegatingWrapper, Fate, Fates, Tracked, frame};
+use crate::flow_control::testing::{
+    DelegatingWrapper, Fates, LifecycleCounts, LifecycleFrame, Tracked, frame,
+};
 use crate::flow_control::{LatticeHotSource, RoutingPolicy};
 use euhedral_hardware_utils::monitor::{HardwareUtilizationParts, ResourceMonitor};
 use euhedral_hardware_utils::topology::CpuInfo;
@@ -350,7 +352,7 @@ fn a_socket_without_effective_cpus_neither_blocks_startup_nor_takes_frames() {
 }
 
 #[test]
-fn a_lattice_without_any_effective_cpu_starts_and_fails_frames_cleanly() {
+fn a_lattice_without_any_effective_cpu_starts_and_drops_frames_plainly() {
     let fixture = Fixture::new(&ALL, |_| {});
     fixture.source.set(utilization(&[], 0.0));
 
@@ -358,13 +360,12 @@ fn a_lattice_without_any_effective_cpu_starts_and_fails_frames_cleanly() {
 
     assert_eq!(fixture.lattice.active_workers(), 0);
     assert!(!fixture.drained());
-    let fates = Fates::default();
+    let counts = Arc::new(LifecycleCounts::default());
     let source = Arc::new(LatticeHotSource::new());
     fixture.lattice.add_upstream(source.clone()).unwrap();
-    source.accept(Tracked::new(1, &fates));
-    let fates = fates.lock().unwrap().clone();
-    assert_eq!(fates.len(), 1);
-    assert!(matches!(fates[0].1, Fate::Failed(_)));
+    source.accept(LifecycleFrame::new(1, &counts));
+    source.accept(LifecycleFrame::killed(2, &counts));
+    counts.assert_plainly_dropped(2);
 }
 
 #[test]

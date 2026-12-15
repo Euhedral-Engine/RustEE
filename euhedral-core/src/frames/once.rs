@@ -51,6 +51,10 @@ impl<F: FnOnce(bool) + Send + 'static> Frame for OnceFrame<F> {
         Ok(())
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: OnceFrame::do_finally delegates to Frame::recycle"
+    )]
     fn do_finally(mut frame: TypedFrame<Self>) {
         if let Some(run) = frame.run.take() {
             run(false);

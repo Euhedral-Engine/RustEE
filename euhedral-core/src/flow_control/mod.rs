@@ -22,7 +22,7 @@ pub mod upstream_queue;
 pub mod vertex;
 pub mod views;
 
-pub use edge::{LatticeEdge, LatticeNode, Retirement, fail_no_downstream, no_downstream};
+pub use edge::{LatticeEdge, LatticeNode, Retirement};
 pub use hot_receiver::{LatticeHotReceiver, PushHook, Response};
 pub use hot_source::LatticeHotSource;
 pub use placement::{Placement, PlacementPolicy, PlacementView, SetBeforeStart};

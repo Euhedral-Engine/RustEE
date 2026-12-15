@@ -3,7 +3,7 @@ use super::upstream_queue::UpstreamHandle;
 use super::vertex::LatticeVertex;
 use super::views::{Cell, View};
 use crate::control_plane::ControlPlaneCache;
-use crate::frames::{Failure, FrameBox, FrameError};
+use crate::frames::{Failure, FrameBox};
 use crate::generics::LatticeReceiver;
 use crate::utils::spin_wait;
 use std::any::Any;
@@ -23,8 +23,7 @@ pub trait LatticeNode: Send + Sync {
     /// The edge this node is built on.
     fn edge(&self) -> &LatticeEdge;
 
-    /// Sends `frame` on toward the receivers. A frame that cannot be sent on is finished with an
-    /// error.
+    /// Sends `frame` on toward the receivers, or drops it plainly if it cannot be sent on.
     fn push(&self, frame: FrameBox);
 
     /// Passes `error` on toward the receivers.
@@ -404,7 +403,7 @@ impl LatticeEdge {
         }
     }
 
-    /// Sends `frame` to the downstream, or finishes it with an error if there is none or the edge has closed.
+    /// Sends `frame` to the downstream, or drops it plainly if there is none or the edge has closed.
     #[inline]
     pub fn push_downstream(&self, frame: FrameBox) {
         let mut edge = self;
@@ -427,16 +426,13 @@ impl LatticeEdge {
                     node.push(frame);
                     return;
                 }
-                None => {
-                    fail_no_downstream(frame);
-                    return;
-                }
+                None => return,
             }
         }
     }
 
     /// Sends `frame` to the downstream using an already-borrowed `view` of the shared registry,
-    /// or finishes it with an error if there is none or the edge has closed.
+    /// or drops it plainly if there is none or the edge has closed.
     #[inline(always)]
     pub(crate) fn push_in_view(&self, view: &View<'_>, frame: FrameBox) {
         match self.live_downstream() {
@@ -447,7 +443,7 @@ impl LatticeEdge {
             Some(Downstream::Edge(next)) => {
                 LatticeVertex::push_edge_in_view_loop(view, next, frame)
             }
-            None => fail_no_downstream(frame),
+            None => {}
         }
     }
 
@@ -544,18 +540,6 @@ impl LatticeNode for LatticeEdge {
             .upgrade()
             .map(|edge| Box::new(edge) as Box<dyn Any>)
     }
-}
-
-/// Error returned when a frame reaches an edge or node with no downstream attached.
-pub fn no_downstream() -> FrameError {
-    FrameError::failed("the edge has no downstream")
-}
-
-/// Finishes `frame` through [`FrameBox::do_finally_with_error`] with [`no_downstream`].
-#[cold]
-#[inline(never)]
-pub fn fail_no_downstream(frame: FrameBox) {
-    frame.do_finally_with_error(no_downstream());
 }
 
 fn already_attached() -> Failure {

@@ -42,6 +42,10 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// overrides `run` opts in by wrapping its call to [`execute`](Self::execute) in
     /// [`time_execute`].
     #[inline]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: AbstractExecutor drives frame finalization"
+    )]
     fn run(&self, mut frame: FrameBox) {
         if !frame.is_alive() {
             finalize_dead(frame);
@@ -64,6 +68,10 @@ pub trait AbstractExecutor: Sized + Send + Sync + 'static {
     /// finalizer, recovery matches [`run`](Self::run) frame-for-frame and resumes with the
     /// remaining frames in `frames`.
     #[inline]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: AbstractExecutor drives batch frame finalization"
+    )]
     fn run_batch(&self, frames: &mut Vec<FrameBox>) {
         if frames.is_empty() {
             return;
@@ -139,12 +147,20 @@ impl<E: AbstractExecutor> LatticeReceiver for ExecutionTerminal<E> {
 
 #[cold]
 #[inline(never)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: AbstractExecutor finalizes dead frames"
+)]
 fn finalize_dead(frame: FrameBox) {
     finalize(|| frame.do_finally());
 }
 
 #[cold]
 #[inline(never)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: AbstractExecutor finalizes errored frames"
+)]
 fn finish_error(frame: FrameBox, error: FrameError) {
     log::error!("Uncaught error while executing frame: {error}");
     finalize(|| frame.do_finally_with_error(error));
@@ -152,6 +168,10 @@ fn finish_error(frame: FrameBox, error: FrameError) {
 
 #[cold]
 #[inline(never)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: AbstractExecutor finalizes errored batch frames"
+)]
 fn finish_error_unchecked(frame: FrameBox, error: FrameError) {
     log::error!("Uncaught error while executing frame: {error}");
     frame.do_finally_with_error(error);
@@ -168,6 +188,10 @@ fn recover_batch_panic(active: Option<FrameBox>, panic: Box<dyn Any + Send>) {
 
 #[cold]
 #[inline(never)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: AbstractExecutor finalizes panicked frames"
+)]
 fn finish_panic(frame: FrameBox, panic: Box<dyn Any + Send>) {
     let failure = panic_failure(panic);
     log::error!("Frame panicked while executing: {failure}");

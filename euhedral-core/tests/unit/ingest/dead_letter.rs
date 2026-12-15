@@ -120,13 +120,14 @@ fn pull_all(sink: &QueueIngestSink) -> Vec<FrameBox> {
     taken
 }
 
-/// Runs the wrappers the way a worker does: `execute`, then `do_finally`.
+/// Runs the wrappers through [`DefaultExecutor`](crate::impls::DefaultExecutor).
 fn run(wrappers: Vec<FrameBox>) {
-    for mut wrapper in wrappers {
-        if wrapper.is_alive() {
-            wrapper.execute().expect("a wrapper succeeds");
-        }
-        wrapper.do_finally();
+    use crate::generics::AbstractExecutor;
+    use crate::impls::DefaultExecutor;
+
+    let executor = DefaultExecutor::new();
+    for wrapper in wrappers {
+        executor.run(wrapper);
     }
 }
 

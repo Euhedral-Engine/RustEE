@@ -25,6 +25,10 @@ impl AbstractExecutor for DefaultExecutor {
     }
 
     #[inline]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: DefaultExecutor implements AbstractExecutor::execute"
+    )]
     fn execute(&self, frame: &mut FrameBox) -> Result<(), FrameError> {
         frame.execute()
     }
