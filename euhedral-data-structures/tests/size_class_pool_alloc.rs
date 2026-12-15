@@ -1,23 +1,41 @@
 //! Verifies zero upfront heap allocations for `SizeClassPool::new()` / `with_max_entries` until
 //! the first valid `push()`, and zero steady-state allocations for recycled `SizeClassPool` and
-//! `FreeIndexStack` operations. This binary installs a process-wide counting allocator, so it holds
-//! one test and runs alone.
+//! `FreeIndexStack` operations.
+//!
+//! This integration binary installs a counting `#[global_allocator]` that counts per thread, so
+//! only the allocations made by the measuring thread are counted, not those of other test threads.
 #![cfg(not(loom))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::hint::{black_box, spin_loop};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use euhedral_data_structures::pool::{FreeIndexStack, SizeClassPool};
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Allocations the calling thread has made so far.
+fn allocations() -> usize {
+    ALLOCATIONS.with(Cell::get)
+}
+
+fn count_allocation() {
+    // Absent while the thread is being torn down; nothing is measured then.
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
 
 struct Counting;
 
-// SAFETY: every call is forwarded unchanged to the system allocator; the counter is an atomic.
+// SAFETY: every call forwards unchanged to the system allocator; the counter is thread-local and
+// const-initialized, so counting does not allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count_allocation();
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.alloc(layout) }
     }
@@ -28,7 +46,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        count_allocation();
         // SAFETY: the caller's contract, forwarded.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -37,18 +55,23 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
+struct StopGuard<'a>(&'a AtomicBool);
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 #[test]
 fn size_class_pool_lazy_init_and_steady_state_zero_alloc() {
     // Prove the counting allocator observes heap allocations.
-    let probe = ALLOCATIONS.load(Ordering::Relaxed);
+    let probe = allocations();
     drop(black_box(Box::new(7u64)));
-    assert!(
-        ALLOCATIONS.load(Ordering::Relaxed) > probe,
-        "the counting allocator is live"
-    );
+    assert!(allocations() > probe, "the counting allocator is live");
 
     // 1. Construction and read/refused ops on untouched SizeClassPool do zero heap allocations.
-    let before_new = ALLOCATIONS.load(Ordering::Relaxed);
+    let before_new = allocations();
     let default_pool = SizeClassPool::<16>::new();
     let bounded_pool = SizeClassPool::<8>::with_max_entries(256).unwrap();
     assert_eq!(default_pool.pop(0), None);
@@ -59,23 +82,23 @@ fn size_class_pool_lazy_init_and_steady_state_zero_alloc() {
     assert_eq!(bounded_pool.pop(7), None);
     assert_eq!(bounded_pool.push(8, 99), Err(99));
     assert_eq!(
-        ALLOCATIONS.load(Ordering::Relaxed) - before_new,
+        allocations() - before_new,
         0,
         "SizeClassPool::new(), with_max_entries(), and untouched ops must perform zero heap allocations"
     );
 
     // 2. First valid push lazily allocates the chunk directory and chunk 0.
-    let before_first_push = ALLOCATIONS.load(Ordering::Relaxed);
+    let before_first_push = allocations();
     assert_eq!(bounded_pool.push(3, 100), Ok(()));
     assert!(
-        ALLOCATIONS.load(Ordering::Relaxed) > before_first_push,
+        allocations() > before_first_push,
         "first valid push should initialize lazy chunk storage"
     );
     assert_eq!(bounded_pool.pop(3), Some(100));
 
     // 3. Steady-state push/pop/drain_class reuse within chunk 0 (<= 64 live entries) does zero
     // additional heap allocations across all 8 classes.
-    let before_steady = ALLOCATIONS.load(Ordering::Relaxed);
+    let before_steady = allocations();
     for round in 0..2_000u64 {
         for i in 0..64u64 {
             let class = (i as usize) & 7;
@@ -99,7 +122,7 @@ fn size_class_pool_lazy_init_and_steady_state_zero_alloc() {
         }
     }
     assert_eq!(
-        ALLOCATIONS.load(Ordering::Relaxed) - before_steady,
+        allocations() - before_steady,
         0,
         "steady-state SizeClassPool reuse within allocated chunks must not allocate"
     );
@@ -108,7 +131,7 @@ fn size_class_pool_lazy_init_and_steady_state_zero_alloc() {
     for i in 0..65u64 {
         assert_eq!(bounded_pool.push(0, i), Ok(()));
     }
-    let before_chunk1_steady = ALLOCATIONS.load(Ordering::Relaxed);
+    let before_chunk1_steady = allocations();
     let mut drained = 0usize;
     bounded_pool.drain_class(0, |_| drained += 1);
     assert_eq!(drained, 65);
@@ -121,14 +144,14 @@ fn size_class_pool_lazy_init_and_steady_state_zero_alloc() {
         }
     }
     assert_eq!(
-        ALLOCATIONS.load(Ordering::Relaxed) - before_chunk1_steady,
+        allocations() - before_chunk1_steady,
         0,
         "steady-state SizeClassPool reuse across chunks 0..=1 must not allocate"
     );
 
     // 5. FreeIndexStack performs zero heap allocations after construction.
     let stack = FreeIndexStack::new_full(256).unwrap();
-    let before_stack = ALLOCATIONS.load(Ordering::Relaxed);
+    let before_stack = allocations();
     for _ in 0..1_000 {
         assert!(!stack.push(0));
         assert!(!stack.push(256));
@@ -141,8 +164,89 @@ fn size_class_pool_lazy_init_and_steady_state_zero_alloc() {
         }
     }
     assert_eq!(
-        ALLOCATIONS.load(Ordering::Relaxed) - before_stack,
+        allocations() - before_stack,
         0,
         "steady-state FreeIndexStack pop/push must not allocate"
     );
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture gates peer thread while measuring main-thread allocations"
+)]
+fn other_thread_allocations_do_not_affect_measuring_thread() {
+    let stop = AtomicBool::new(false);
+    let ready = AtomicBool::new(false);
+    let go = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let release_exit = AtomicBool::new(false);
+    let peer_allocs = AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    thread::scope(|scope| {
+        let _stop_guard = StopGuard(&stop);
+
+        scope.spawn(|| {
+            ready.store(true, Ordering::Release);
+            while !go.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "peer thread timed out waiting to start allocations"
+                );
+                spin_loop();
+            }
+
+            let peer_before = allocations();
+            let boxed = black_box(Box::new(42u64));
+            let mut vec = Vec::with_capacity(64);
+            vec.push(black_box(*boxed));
+            drop(black_box(vec));
+            drop(boxed);
+            peer_allocs.store(allocations() - peer_before, Ordering::Release);
+
+            done.store(true, Ordering::Release);
+            while !release_exit.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "peer thread timed out waiting for main thread measurement"
+                );
+                spin_loop();
+            }
+        });
+
+        while !ready.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "main thread timed out waiting for peer thread startup"
+            );
+            spin_loop();
+        }
+
+        let before = allocations();
+        go.store(true, Ordering::Release);
+
+        while !done.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "main thread timed out waiting for peer thread allocations"
+            );
+            spin_loop();
+        }
+
+        let observed = allocations() - before;
+        release_exit.store(true, Ordering::Release);
+
+        assert!(
+            peer_allocs.load(Ordering::Acquire) >= 2,
+            "peer thread must observe its own Box and Vec heap allocations"
+        );
+        assert_eq!(
+            observed, 0,
+            "allocations on another thread must not increment the measuring thread's counter"
+        );
+    });
 }
