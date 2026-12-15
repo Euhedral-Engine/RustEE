@@ -54,10 +54,10 @@ heavy multi-source contention using pre-allocated no-op frames:
 - **Workload:** 32,000,000 completions (`TASKS`) per invocation executed via `DefaultExecutor`.
 - **Contention topology:** 32 concurrent upstream sources (one per logical CPU) feeding one
   lattice. Each source circulates 2,048 frames.
-  - Default mode circulates `FrameBox`es round-trip back to each source's `MpscQueue` on completion,
-    so every measured operation includes full ownership return and recycling.
-  - `--pooled` reuses pooled frames across workers to measure steady-state lattice scheduling and
-    routing with lower per-source return overhead.
+  - Default mode circulates `FrameBox`es round-trip back to each source's `PointerMpscQueue` on
+    completion, so every measured operation includes full ownership return and recycling.
+  - `--pooled` returns completed frames to per-thread local pools on the finishing worker (avoiding
+    cross-core return traffic when that worker pulls next).
 - **Harness core isolation:** The driver thread pins itself to efficiency core 23 (CPU 31) and
   excludes it from `LatticeConfig::allowed_cpus`, leaving 31 worker CPUs (`0..=30`) exclusively for
   the lattice.
@@ -157,8 +157,9 @@ total threads started by the lattice including non-active/helper threads).
 | `--lanes 32` | 31 | 1.200 s (12.0%) | 37.19 s | 1,753,485 | 53 | 3,507,439 | 109,607 (109,486 - 109,659) | - |
 | `--lanes 16 --push-only 16 --push-every 100` | 31 | 1.322 s (13.2%) | 40.99 s | 1,724,239 | 764 | 2,795,319 | 174,707 (174,583 - 174,824) | 2,792,554 |
 
-In the 32-lane and mixed 16+16 runs, per-source poll rates stayed within 0.2% between P0 and P100,
-reflecting even Fisher-Yates handle shuffling across all workers.
+In the 32-lane and mixed 16+16 runs, per-lane poll rates across the empty lanes stayed within 0.2%
+between P0 and P100 (0.16% and 0.14%), and the 16 push-only sources stayed within 0.44% (173,893 to
+174,657 polls/s), reflecting even Fisher-Yates handle shuffling across all workers.
 
 ## Known limitations
 

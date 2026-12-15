@@ -15,8 +15,8 @@ Highlights on this machine (commit `fd6bcd153bd8`, RTX 5090 PCIe Gen 5 x16, driv
     cost (2,814 ms vs 183 ms / 217 ms per GiB).
 - **Busy-device driver stalls (`alloc_sweep`, unrelated CUDA kernel 189.8 ms / Vulkan 133.0 ms):**
   - Synchronous CUDA calls (`cuMemAlloc`+`cuMemFree`, `cuMemFree`, `cuMemFreeHost`, and dropping a
-    Vulkan-imported CUDA allocation) stall **159-169 ms** behind unrelated CUDA work on another
-    stream.
+    CUDA import of a Vulkan-exported allocation) stall **159-169 ms** behind unrelated CUDA work on
+    another stream.
   - CUDA VMM (`cuMemCreate` / `cuMemRelease`: **193 us** alloc, **67 us** free) and stream-ordered
     async (`cuMemAllocAsync`+`cuMemFreeAsync`: **12 us**) do not stall behind unrelated GPU work.
 - **Device-to-device copy throughput (`alloc_sweep`, 100 MiB, p50 of 10):** **771.0 GB/s** on CUDA,
