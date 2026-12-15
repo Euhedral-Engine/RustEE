@@ -45,6 +45,7 @@ The [`wiki/`](wiki/INDEX.md) organizes RustEE's architecture, contracts, and tun
 - [`wiki/using/`](wiki/using/INDEX.md): building applications on RustEE (runtime guarantees, frames and sources, dataflow, async I/O, HTTP, memory planning, GPU streams, and teardown).
 - [`wiki/optimizing/`](wiki/optimizing/INDEX.md): workload tuning by trade-off (locality, batching, offloads, GPU pipelining, worker idling, observability, and PGO/BOLT builds).
 - [`wiki/internals/`](wiki/internals/INDEX.md): contributor reference (layering, per-crate architecture, test harnesses, and build rules).
+- [`benchmarks/`](benchmarks/README.md): recorded benchmark campaigns with full hardware, OS, driver, toolchain, and reproduction details.
 
 For symbol-level API reference, build and open workspace `rustdoc`:
 

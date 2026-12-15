@@ -1,6 +1,6 @@
 # euhedral-benchmarks
 
-End-to-end benchmarks of the control plane. Nothing depends on this crate. See [`../wiki/optimizing/observability-and-builds.md`](../wiki/optimizing/observability-and-builds.md) for running and interpreting benchmarks, [`../wiki/internals/crates/euhedral-benchmarks.md`](../wiki/internals/crates/euhedral-benchmarks.md) for harness internals, and [`../wiki/INDEX.md`](../wiki/INDEX.md#workspace-crate-layers) for the layers it measures.
+End-to-end benchmarks of the control plane. Nothing depends on this crate. See [`../benchmarks/README.md`](../benchmarks/README.md) for recorded benchmark reports with hardware and toolchain details, [`../wiki/optimizing/observability-and-builds.md`](../wiki/optimizing/observability-and-builds.md) for running and interpreting benchmarks, [`../wiki/internals/crates/euhedral-benchmarks.md`](../wiki/internals/crates/euhedral-benchmarks.md) for harness internals, and [`../wiki/INDEX.md`](../wiki/INDEX.md#workspace-crate-layers) for the layers it measures.
 
 ## High-contention throughput
 
