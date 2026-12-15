@@ -40,7 +40,7 @@ mechanism.
 ```mermaid
 flowchart TB
   user["Graph user<br/>(any thread)"]
-  sg["StageGraph<br/>(stages, one kill<br/>flag, pool of Runs)"]
+  sg["StageGraph<br/>(stages, graph kill<br/>flag, pool of Runs)"]
   gwp["TrackedWorkPool<br/>(live units count,<br/>refusing flag,<br/>optional handle<br/>for dead letters)"]
   wp["WorkPool: router<br/>and frame pool<br/>(frames for reuse,<br/>the sources)"]
   ws0["WorkSource 0<br/>(MPSC queue,<br/>Deferred heaps:<br/>one per lane,<br/>one by deadline)"]
@@ -51,7 +51,7 @@ flowchart TB
     exec["Frame execute"]
   end
 
-  user -->|"start(quantum, edges, hash)"| sg
+  user -->|"start() /<br/>start_with_kill_switch()"| sg
   sg -->|"admit(), take_frame(),<br/>offer_by_hash()"| gwp
   gwp -->|"offer_by_hash()"| wp
   wp -->|"offer()"| ws0
@@ -236,9 +236,9 @@ plain and needs no lock.
 
 | Component | What it does | Who calls it | Thread safe |
 |---|---|---|---|
-| `StageGraph` | Runs each quantum through a fixed graph of stages and calls the user's `retire` once per quantum. Owns its `TrackedWorkPool`. Made on a lattice with N partitions, or unattached with one partition whose source the caller drives. Sizes (reused runs and frames, queue chunk) and the health check are settings with documented defaults. | The user: `start`, `complete`, `complete_gracefully`, `kill_all_and_complete`, `set_dead_letters`. | Yes. |
+| `StageGraph` | Runs each quantum through a fixed graph of stages and calls the user's `retire` once per quantum. Owns its `TrackedWorkPool`. Made on a lattice with N partitions, or unattached with one partition whose source the caller drives. Sizes (reused runs and frames, queue chunk) and the health check are settings with documented defaults. | The user: `start`, `start_with_kill_switch`, `complete`, `complete_gracefully`, `kill_all_and_complete`, `set_dead_letters`. | Yes. |
 | `Stage` | The user's code for one stage: `run` computes or submits timeline work and says what to wait for. Optional hooks: `pass_gate`, `abandoned`, `retired`. | A worker, through a graph frame. | Must be: quanta run in parallel. |
-| `Run` | The state of one quantum: its stages' results, the lanes it used, its live count. Pooled. | Graph frames. | Yes. |
+| `Run` | The state of one quantum: its stages' results, optional per-run kill switch, the lanes it used, its live count. Pooled. | Graph frames. | Yes. |
 | `GraphFrame` | The one frame type of a graph. It runs a stage, or waits for a stage's timeline or host work, an edge from another quantum, or the quantum's retirement, then carries on in place as the next piece of work (offered through the router), waits, or goes back to the pool. | The lattice. | One worker at a time. |
 | `ExternalEdge`, `QuantumRef` | Links a stage of a later quantum to a stage of an earlier one. The reference keeps the earlier quantum from retiring while a later one may link to it. | The user, at `start`. | Yes. |
 | `Gate` | A stage holds itself until something outside releases or fails the gate; the stage then runs once. | Any thread releases. | Yes. |

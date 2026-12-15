@@ -384,10 +384,11 @@ pub enum StageError {
     /// and stop, and never ends the quantum on its own.
     Yield,
     /// The stage re-runs once the graph's clock reaches `Instant`, without moving [`RetryCounts`]
-    /// or waking early on lane progress. Not a failure: [`StageGraph::kill_all_and_complete`]
+    /// or waking early on lane progress. Not a failure: a per-run kill switch
+    /// ([`StageGraph::start_with_kill_switch`]) or [`StageGraph::kill_all_and_complete`]
     /// releases parked `RetryAt` stages without waiting for their deadline, while a stage stopped
-    /// by a sibling failure behind an earlier live `RetryAt` deadline waits until that earlier
-    /// deadline is reached, so use short deadlines.
+    /// by a sibling failure or a per-run kill behind an earlier live `RetryAt` deadline waits until
+    /// that earlier deadline is reached, so use short deadlines.
     RetryAt(Instant),
     /// The stage found, while running, that what it needs does not exist yet, and holds itself at a [`Gate`] it took with
     /// [`StageCx::hold`]: it runs again, once, when the gate is released. Not a failure: answered without a gate taken,
@@ -444,7 +445,9 @@ pub enum QuantumOutcome {
     TimelineFailed {
         cause: String,
     },
-    /// The graph was killed with [`StageGraph::kill_all_and_complete`] before the quantum finished.
+    /// The quantum was killed by its per-run kill switch
+    /// ([`StageGraph::start_with_kill_switch`]) or by [`StageGraph::kill_all_and_complete`]
+    /// before it finished.
     Killed,
 }
 
@@ -983,7 +986,8 @@ impl fmt::Display for GraphError {
 
 impl std::error::Error for GraphError {}
 
-/// Why [`StageGraph::start`] refused a quantum, handing `quantum` back to the caller.
+/// Why [`StageGraph::start`] or [`StageGraph::start_with_kill_switch`] refused a quantum, handing
+/// `quantum` back to the caller.
 #[derive(PartialEq, Eq)]
 pub struct StartError<Q> {
     pub quantum: Q,
@@ -1067,7 +1071,8 @@ impl<Q> std::error::Error for StartError<Q> {
 ///   its run ([`StageCx::hold`], answering [`StageError::Held`]). A held stage keeps its live count, so the quantum
 ///   cannot retire while a gate is out; the release publishes the stage once. No retry is involved, and nothing is
 ///   allocated.
-/// - **Stage frames** carry the graph's kill flag and run the stage in `execute` (RustEE turns a panic there into
+/// - **Stage frames** carry the quantum's per-run kill switch (or the graph's kill flag when started
+///   without one) and run the stage in `execute` (RustEE turns a panic there into
 ///   `do_finally_with_error`).
 /// - **Order.** Nothing orders one quantum against another: a quantum that needs another is linked to it with an
 ///   [`ExternalEdge`]. Inside a quantum a stage runs after its predecessors: a submission edge publishes the successor
@@ -1493,7 +1498,10 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         }))
     }
 
-    /// Starts `quantum`; it is killed with the graph's other quanta by [`kill_all_and_complete`](Self::kill_all_and_complete).
+    /// Starts `quantum` without a per-run kill switch; it is killed with the graph's other quanta
+    /// by [`kill_all_and_complete`](Self::kill_all_and_complete). Use
+    /// [`start_with_kill_switch`](Self::start_with_kill_switch) to cancel one quantum without
+    /// affecting others or closing the graph.
     ///
     /// `hash` picks the lane of the quantum's first stages among the pool's lanes that are not reserved (the split a work
     /// pool makes over its partitions): quanta started with one hash put their first stages on
@@ -1507,12 +1515,47 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     ///
     /// The quantum is a pooled run: with reuse on, after warm-up, a start allocates nothing unless its pool take meets a concurrent take or return, which
     /// allocates one run (the external edges are taken from
-    /// `external` one by one, and their records are pooled too).
+    /// `external` one by one, and their records are pooled too). Thread safe.
     pub fn start(
         &self,
         quantum: Q,
         external: impl IntoIterator<Item = ExternalEdge>,
         hash: Option<u64>,
+    ) -> Result<QuantumRef, StartError<Q>> {
+        self.start_inner(quantum, external, hash, None)
+    }
+
+    /// Starts `quantum` with a caller-owned one-shot `kill_switch`.
+    ///
+    /// Storing `true` to `kill_switch` cancels only this quantum without affecting other quanta or
+    /// closing the graph: no further stage runs, already-submitted timeline and host work finishes
+    /// first, unsubmitted stages run [`Stage::abandoned`], and the quantum retires with
+    /// [`QuantumOutcome::Killed`] (unless an earlier failure already stood).
+    /// [`kill_all_and_complete`](Self::kill_all_and_complete) also kills this quantum without
+    /// mutating `kill_switch`.
+    ///
+    /// If `kill_switch` is already `true` when this is called, neither [`Stage::pass_gate`] nor
+    /// [`Stage::run`] runs; the quantum abandons its stages (after any incoming [`ExternalEdge`]
+    /// arrives) and retires [`QuantumOutcome::Killed`] once its [`QuantumRef`] drops.
+    ///
+    /// Returns [`StartError`] without touching `quantum` or mutating `kill_switch` if the graph is
+    /// closed or any external edge names an unknown stage. Thread safe.
+    pub fn start_with_kill_switch(
+        &self,
+        quantum: Q,
+        external: impl IntoIterator<Item = ExternalEdge>,
+        hash: Option<u64>,
+        kill_switch: Arc<AtomicBool>,
+    ) -> Result<QuantumRef, StartError<Q>> {
+        self.start_inner(quantum, external, hash, Some(kill_switch))
+    }
+
+    fn start_inner(
+        &self,
+        quantum: Q,
+        external: impl IntoIterator<Item = ExternalEdge>,
+        hash: Option<u64>,
+        kill_switch: Option<Arc<AtomicBool>>,
     ) -> Result<QuantumRef, StartError<Q>> {
         let core = &self.core;
         if !core.pool.admit() {
@@ -1541,7 +1584,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         };
         let hash = hash.unwrap_or_else(thread_random::next_u64);
         let root = core.compute[unsigned_multiply_high(hash, core.compute.len() as u64) as usize];
-        run.bind(quantum, root);
+        run.bind(quantum, root, kill_switch);
         if edges > 0 {
             run.apply_staged_externals();
         }
@@ -1560,11 +1603,21 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         };
         for &root in &core.topology.roots {
             if run.stages[root.0].pending.load(Ordering::Acquire) == 0 {
-                run.publishing(|next| run.gate_and_offer(root, next));
+                if run.halted() {
+                    if run.kill_set() {
+                        run.note(QuantumOutcome::Killed);
+                    }
+                    run.publishing(|next| run.finish_one(Ends::Elsewhere, next));
+                } else {
+                    run.publishing(|next| run.gate_and_offer(root, next));
+                }
             }
         }
         for index in 0..edges {
             run.register_external(index);
+        }
+        if core.spec.stages.is_empty() && run.kill_set() {
+            run.note(QuantumOutcome::Killed);
         }
         run.publishing(|next| run.finish_one(Ends::Elsewhere, next));
         Ok(reference)
@@ -1586,17 +1639,20 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         self.source.clone()
     }
 
-    /// Ends the graph at once: [`start`](Self::start) returns [`GraphError::Closed`] and a quantum still running is
-    /// stranded: it may never retire. Idempotent. Thread safe. Call this when the graph's work is done: queued work
-    /// keeps the graph alive, so dropping the handle alone does not release it, and closing the lattice does not
-    /// either.
+    /// Ends the graph at once: [`start`](Self::start) and
+    /// [`start_with_kill_switch`](Self::start_with_kill_switch) return [`GraphError::Closed`] and a
+    /// quantum still running is stranded: it may never retire. Idempotent. Thread safe. Call this
+    /// when the graph's work is done: queued work keeps the graph alive, so dropping the handle
+    /// alone does not release it, and closing the lattice does not either.
     pub fn complete(&self) {
         self.core.pool.complete();
     }
 
-    /// Refuses new quanta: [`start`](Self::start) returns [`GraphError::Closed`]. Quanta already started run to their
-    /// retirement, and once the last one retires the underlying pool closes gracefully so each source completes on a
-    /// visit that leaves it empty. Idempotent. Thread safe.
+    /// Refuses new quanta: [`start`](Self::start) and
+    /// [`start_with_kill_switch`](Self::start_with_kill_switch) return [`GraphError::Closed`].
+    /// Quanta already started run to their retirement, and once the last one retires the underlying
+    /// pool closes gracefully so each source completes on a visit that leaves it empty. Idempotent.
+    /// Thread safe.
     pub fn complete_gracefully(&self) {
         self.core.pool.complete_gracefully();
     }
@@ -1628,10 +1684,12 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
     }
 
     /// Kills every quantum of the graph and completes the graph. No stage starts after the kill. Every quantum
-    /// still running ends [`QuantumOutcome::Killed`] (one that had failed or finished keeps its outcome) and retires
-    /// once, with its stages' [`Stage::abandoned`] hooks run. [`start`](Self::start) returns [`GraphError::Closed`],
-    /// and once the last quantum retires (or immediately if none is live) the underlying pool closes gracefully so
-    /// each source completes on a visit that leaves it empty. Works after
+    /// still running -- including quanta started with [`start_with_kill_switch`](Self::start_with_kill_switch),
+    /// without mutating their caller-owned kill switches -- ends [`QuantumOutcome::Killed`] (one that had failed
+    /// or finished keeps its outcome) and retires once, with its stages' [`Stage::abandoned`] hooks run.
+    /// [`start`](Self::start) and [`start_with_kill_switch`](Self::start_with_kill_switch) return
+    /// [`GraphError::Closed`], and once the last quantum retires (or immediately if none is live) the underlying
+    /// pool closes gracefully so each source completes on a visit that leaves it empty. Works after
     /// [`complete_gracefully`](Self::complete_gracefully); after [`complete`](Self::complete) it cannot retire quanta
     /// already stranded. Frames that hold a killed quantum open until its timeline or host work ends carry no kill flag,
     /// on purpose. Idempotent. Thread safe.
@@ -2095,6 +2153,8 @@ struct Run<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> {
     home_lane: Owned<LaneId>,
     /// Read while stages run (concurrently); taken by the retirement, after every stage is done.
     quantum: Owned<Option<Q>>,
+    /// Optional per-run kill switch bound by `start_with_kill_switch` and cleared on `unbind`.
+    kill_switch: Owned<Option<Arc<AtomicBool>>>,
     /// Published frames, armed completion edges and host completions, external edges not yet arrived, and
     /// admission's hold.
     live: AtomicUsize,
@@ -2135,6 +2195,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
             home,
             home_lane: Owned::new(LaneId(0)),
             quantum: Owned::new(None),
+            kill_switch: Owned::new(None),
             live: AtomicUsize::new(0),
             holds: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
@@ -2150,12 +2211,13 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         })
     }
 
-    /// Binds `quantum`, its roots on lane `root`.
-    fn bind(&self, quantum: Q, root: LaneId) {
+    /// Binds `quantum`, its roots on lane `root`, and an optional per-run kill switch.
+    fn bind(&self, quantum: Q, root: LaneId, kill_switch: Option<Arc<AtomicBool>>) {
         // SAFETY: this thread took the run out of the pool (or made it): nothing else holds it, and the pool's queue
         // handed over every earlier access.
         unsafe {
             self.quantum.write(|q| *q = Some(quantum));
+            self.kill_switch.write(|k| *k = kill_switch);
         }
         // SAFETY: as above: this thread owns the run until it publishes a frame or a reference.
         unsafe {
@@ -2196,6 +2258,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         // SAFETY: the retirement is the last thing that touches a quantum's run: every frame, pin and external edge
         // of it is done.
         unsafe {
+            self.kill_switch.write(|k| *k = None);
             self.ext.write(|ext| {
                 while let Some(slot) = ext.active.pop() {
                     ext.stage_lists[slot.to_stage.0] = (NO_EXT_SLOT, NO_EXT_SLOT);
@@ -2334,7 +2397,15 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
     }
 
     fn kill_set(&self) -> bool {
-        self.core.kill.load(Ordering::Acquire)
+        if self.core.kill.load(Ordering::Acquire) {
+            return true;
+        }
+        // SAFETY: `kill_switch` is written in `bind` before any frame or reference is published,
+        // and cleared only in `unbind` after every frame, pin, and external edge has ended.
+        unsafe {
+            self.kill_switch
+                .read(|k| k.as_ref().is_some_and(|s| s.load(Ordering::Acquire)))
+        }
     }
 
     /// Claims the cause if no one did.
@@ -2364,7 +2435,15 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
     }
 
     fn header(&self, kill: bool) -> FrameHeader {
-        let kill = kill.then(|| self.core.kill.clone());
+        let kill = kill.then(|| {
+            // SAFETY: `kill_switch` is written in `bind` before any frame or reference is
+            // published, and cleared only in `unbind` after every frame, pin, and external edge
+            // has ended.
+            unsafe {
+                self.kill_switch
+                    .read(|k| k.clone().unwrap_or_else(|| self.core.kill.clone()))
+            }
+        });
         let mut header = FrameHeader::with_kill_switch(UNORDERED, kill);
         header.randomize_hash(self.core.next_seed());
         header
@@ -2551,7 +2630,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         })
     }
 
-    /// Runs `stage` (in its frame's `execute`), unless the quantum stopped. `inputs` and `waits` are the frame's
+    /// Runs `stage` (in its frame's `execute`), unless the quantum halted. `inputs` and `waits` are the frame's
     /// scratch: the markers the stage's predecessors and external edges brought, and those of them on other lanes.
     fn run_stage(
         &self,
@@ -2561,7 +2640,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Run<Q, L> {
         held: &AtomicBool,
     ) -> Option<Result<Submitted, StageError>> {
         let _hot = HotScope::enter();
-        if self.stopped.load(Ordering::Acquire) {
+        if self.halted() {
             return None;
         }
         let index = stage.0;
@@ -3704,6 +3783,14 @@ enum Kind {
 }
 
 impl Kind {
+    /// Whether a frame of this kind may be skipped by a per-run or graph-wide kill switch.
+    fn is_killable(self) -> bool {
+        matches!(
+            self,
+            Self::Stage(_) | Self::Completed(_) | Self::External(_)
+        )
+    }
+
     /// Whether a frame of this kind with `host` waits for the work in the handle: a completion, or the wait a kill
     /// left, while the work has not fired.
     fn parks_in_host(self, host: Option<&Arc<HostCell>>) -> bool {
@@ -3717,6 +3804,14 @@ impl Kind {
             Self::Stage(stage) | Self::Completed(stage) | Self::HostWork(stage) => Some(stage),
             _ => None,
         }
+    }
+}
+
+fn same_kill_switch(a: Option<&Arc<AtomicBool>>, b: Option<&Arc<AtomicBool>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
     }
 }
 
@@ -3790,6 +3885,9 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Deferrable for Gr
         let step = self.stepper();
         catch_unwind(AssertUnwindSafe(|| match (step.marker, step.not_before) {
             (Some(marker), _) => step.run.as_ref().is_none_or(|run| {
+                if step.kind.is_killable() && run.kill_set() {
+                    return true;
+                }
                 let lanes = &run.core.runtime.lanes;
                 match &step.retirement {
                     Some(slot) => lanes.retired(slot),
@@ -3799,7 +3897,10 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Deferrable for Gr
             (None, at) => {
                 at.is_none_or(|at| now >= at)
                     || step.progressed()
-                    || (!step.retried && step.run.as_ref().is_some_and(|run| run.halted()))
+                    || step
+                        .run
+                        .as_ref()
+                        .is_some_and(|run| run.kill_set() || (!step.retried && run.halted()))
             }
         }))
         .unwrap_or(false)
@@ -3987,6 +4088,9 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Stepper for Graph
 
     fn execute_step(&mut self) -> Result<(), FrameError> {
         if let (Kind::Stage(stage), Some(run)) = (self.kind, &self.run) {
+            if run.kill_set() {
+                return Ok(());
+            }
             if self.retried {
                 let counts = &run.core.runtime.retries;
                 let woken = if self.progressed() {
@@ -4005,14 +4109,17 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Stepper for Graph
     /// Parks a frame made from queued work that waits; else ends the work and carries on with what follows: parks
     /// for its wait, or advances in place when the header keeps its id and kill switch.
     fn next_step(&mut self, header: &FrameHeader) -> NextStep<Self> {
-        if self.kind.parks_in_host(self.host.as_ref()) {
+        if self.kind.parks_in_host(self.host.as_ref())
+            && !(self.kind.is_killable() && self.run.as_ref().is_some_and(|run| run.kill_set()))
+        {
             return NextStep::Park(None);
         }
         let Some(run) = self.run.take() else {
             return NextStep::Finish(());
         };
         let mut next = None;
-        run.end(self, true, &mut next);
+        let alive = !run.kill_set();
+        run.end(self, alive, &mut next);
         let Some(work) = next else {
             return NextStep::Finish(());
         };
@@ -4021,7 +4128,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Stepper for Graph
             return NextStep::Park(Some(header));
         }
         if work.header.id_hash() != header.id_hash()
-            || work.header.kill_switch().is_some() != header.kill_switch().is_some()
+            || !same_kill_switch(work.header.kill_switch(), header.kill_switch())
         {
             run.core.publish(work);
             return NextStep::Finish(());
@@ -4068,7 +4175,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Stepper for Graph
         let Some(run) = self.run.take() else {
             return;
         };
-        if alive {
+        if alive && !(self.kind.is_killable() && run.kill_set()) {
             self.lost(&run);
         } else {
             run.publishing(|next| run.end(self, false, next));
@@ -4086,7 +4193,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> Stepper for Graph
                     run.finish_one(Ends::OwnFrame, next);
                 }
             }
-            _ => run.end(self, true, next),
+            _ => run.end(self, !run.kill_set(), next),
         });
     }
 

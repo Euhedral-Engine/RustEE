@@ -15,7 +15,7 @@ not re-export (import `Frame`, `LatticeSource` and the rest from there). Usage a
 | [`host_completion`](src/host_completion.rs) | `HostCompletion` (`new`, `park`, `is_done`, `is_failed`), `HostFire`: one-shot completion handle for host work | Yes: fire or park from any thread |
 | [`lanes`](src/lanes.rs) | `LanePool` (`contains_marker`, `reached`, `declare_dead`), `Marker`, `merge_marker`, `Timeline`, `FailureDomain` (`declare_dead`, `is_dead`): timelines that are queried, never waited on | Yes |
 | [`retire_slot`](src/retire_slot.rs) | `RetireSlot` (`arrive`, `arrived`, `status`, `rearm`): one-shot retirement status slot | Yes |
-| [`stage_graph`](src/stage_graph.rs) | `StageGraph` (`is_complete`), `Stage`, `StageGraphSpec`, `StageCx::new`, `Gate::from_target`, `GateRef::new`, `GateSource`, `GateTarget`, `DEFAULT_POOLED_RUNS`, `DEFAULT_POOLED_FRAMES`: a DAG of stages run once per quantum and custom runner extension points | Yes: start quanta from any thread |
+| [`stage_graph`](src/stage_graph.rs) | `StageGraph` (`start`, `start_with_kill_switch`, `is_complete`), `Stage`, `StageGraphSpec`, `StageCx::new`, `Gate::from_target`, `GateRef::new`, `GateSource`, `GateTarget`, `DEFAULT_POOLED_RUNS`, `DEFAULT_POOLED_FRAMES`: a DAG of stages run once per quantum and custom runner extension points | Yes: start quanta from any thread |
 | [`testing`](src/testing.rs) | `FakeTimeline`, `StepClock`, [`testing::stage::StageHarness`](src/testing/stage.rs) (feature `testing`) | As the types they fake |
 
 ## Lanes
@@ -33,16 +33,16 @@ lattice, partitions, retire)` (the runtime carries the `Clock` the graph reads),
 - a completion edge: it may run once the predecessor's work completed;
 - an external edge (`ExternalEdge`): a stage of a new quantum depends on a stage of an earlier one.
 
-`start(quantum, edges, hash)` runs a quantum: quanta started with one `hash` put their first stages on one lane, and `None` picks one random hash for the whole quantum, used for all of its first stages (not a new pick per stage). A stage's `run` submits or computes and returns a `Submitted`; it never
+`start(quantum, edges, hash)` runs a quantum: quanta started with one `hash` put their first stages on one lane, and `None` picks one random hash for the whole quantum, used for all of its first stages (not a new pick per stage). `start_with_kill_switch(quantum, edges, hash, kill_switch)` does the same with a caller-owned `Arc<AtomicBool>`: storing `true` cancels only that quantum (skipping further stages, finishing already-submitted work, running `Stage::abandoned`, and retiring `Killed`) without affecting sibling quanta or closing the graph. A stage's `run` submits or computes and returns a `Submitted`; it never
 waits (host work returns a `HostCompletion` and fires its `HostFire` when done). A stage can take a routing policy (`StageGraphSpec::set_routing_policy`), hold
 itself at a `Gate`, answer `StageError::Retry` to run again when a lane progressed, answer `StageError::Yield` to re-run on a fresh dispatch with zero wait, or answer `StageError::RetryAt(instant)` to re-run once the graph's clock reaches `instant`. A quantum retires through the
 function given to `new` with a `QuantumOutcome` (`Completed`, `Failed`, `TimelineFailed` or `Killed`); `live()` counts the
-quanta not retired. After `complete_gracefully()`, `start` returns the quantum in a `StartError` with
+quanta not retired. After `complete_gracefully()`, `start` and `start_with_kill_switch` return the quantum in a `StartError` with
 `GraphError::Closed`, quanta already started run to their retirement, and the graph completes with the last one.
 A quantum's own steps run in order. Quanta are not ordered against each other: restore an order with a `Sequencer`.
-`complete()` ends the graph at once: `start` refuses, and a quantum still running may never retire.
-`kill_all_and_complete()` kills every frame of every quantum: no stage runs again, every quantum still running retires
-`Killed`, `start` refuses, and the graph completes with the last retirement. All three are idempotent and thread safe.
+`complete()` ends the graph at once: `start` and `start_with_kill_switch` refuse, and a quantum still running may never retire.
+`kill_all_and_complete()` kills every frame of every quantum (including quanta started with `start_with_kill_switch`, without mutating their caller-owned switches): no stage runs again, every quantum still running retires
+`Killed`, `start` and `start_with_kill_switch` refuse, and the graph completes with the last retirement. All three are idempotent and thread safe.
 
 If a timeline fails and never answers, a quantum waiting on it never retires. Give the graph a health check with
 `StageGraphSpec::set_health_check`: a worker calls it with the partition index each time it asks the graph for work, so
