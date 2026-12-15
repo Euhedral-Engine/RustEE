@@ -152,6 +152,7 @@ rust_library(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -194,6 +195,7 @@ rust_library(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -214,6 +216,7 @@ rust_test(
     deps = ["@crates//:ash"] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -232,6 +235,7 @@ rust_doc_test(
     deps = ["@crates//:ash"] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
 )
@@ -263,6 +267,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -307,6 +312,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -351,6 +357,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -395,6 +402,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -439,6 +447,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -483,6 +492,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -527,6 +537,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -571,6 +582,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -651,6 +663,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -700,6 +713,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -749,6 +763,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -798,6 +813,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -847,6 +863,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -896,6 +913,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -945,6 +963,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -994,6 +1013,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -1044,6 +1064,7 @@ rust_binary(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -1087,6 +1108,7 @@ rust_binary(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",

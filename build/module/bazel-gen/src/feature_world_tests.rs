@@ -224,6 +224,10 @@ fn a_test_with_features_is_built_with_them_and_runs_a_binary_built_the_same_way(
         "{it}"
     );
     let srv = rule(app, "srv_testing_fast_slow").expect("a binary with the test's features");
+    assert!(
+        srv.contains("visibility = [\"//visibility:public\"]"),
+        "{srv}"
+    );
     assert!(srv.contains("\"fast\",\n        \"slow\",\n"), "{srv}");
     // The test without features keeps the testing world's, and the production binary.
     let plain = rule(app, "plain_it_test").expect("the other test");
@@ -346,6 +350,43 @@ fn the_device_production_world_links_crates_of_other_modules_by_their_fourth_suf
     let error = Config::parse("[device]\nfeature = \"cuda\"\nproduction = true\n")
         .expect_err("no member, no crates");
     assert!(error.contains("device.production"), "{error}");
+}
+
+#[test]
+fn the_device_production_world_leaves_out_also_features_and_the_dependency_features_they_turn_on() {
+    // `dev`'s `vulkan` is an `also` feature, a test feature: it turns on `dep`'s `fake`.
+    let pkgs = vec![
+        Pkg {
+            name: "dev",
+            features: &[("cuda", &[]), ("vulkan", &["dep/fake"])],
+            deps: &[("dep", false, true, false, &[])],
+            ..NONE
+        },
+        Pkg {
+            name: "dep",
+            features: &[("fake", &[])],
+            ..NONE
+        },
+    ];
+    let config = format!("{DEVICE}also = [\"vulkan\"]\n");
+    let files = try_generate(&pkgs, &config, "").expect("generates");
+    let shipped =
+        rule(&files["dev/BUILD.bazel"], "dev_cuda").expect("the device-production library");
+    assert!(
+        shipped.contains("\"cuda\"") && !shipped.contains("\"vulkan\""),
+        "{shipped}"
+    );
+    let dep = rule(&files["dep/BUILD.bazel"], "dep_cuda").expect("dep's device-production copy");
+    assert!(
+        dep.starts_with("alias("),
+        "dep_cuda builds fake, an also feature's effect: {dep}"
+    );
+    // The device world keeps `also` features and what they turn on.
+    let tested = rule(&files["dev/BUILD.bazel"], "dev_cuda_testing").expect("the device library");
+    assert!(tested.contains("\"vulkan\""), "{tested}");
+    let dep_tested =
+        rule(&files["dep/BUILD.bazel"], "dep_cuda_testing").expect("dep's device library");
+    assert!(dep_tested.contains("\"fake\""), "{dep_tested}");
 }
 
 /// `app` with the optional third-party `tp` that `fast` turns on.
@@ -537,4 +578,132 @@ fn only_the_production_world_gets_a_shared_library() {
     assert!(rule(dev, "dev_cuda").is_some(), "{dev}");
     assert!(rule(dev, "dev_testing_fast").is_some(), "{dev}");
     assert_eq!(dev.matches("rust_shared_library(").count(), 1, "{dev}");
+}
+
+#[test]
+fn manual_tests_make_their_variant_manual_and_other_targets_stay_untagged() {
+    let files = try_generate(
+        &with_bazel(r#"{"bazel":{"test":{"it":{"features":["fast"],"tags":["manual","a"]}}}}"#),
+        "",
+        "",
+    )
+    .expect("generates");
+    let app = &files["app/BUILD.bazel"];
+    let it = rule(app, "it_test").expect("the test");
+    assert!(it.contains("\"a\",\n        \"manual\","), "{it}");
+    // Every test of the variant is manual, so what only it builds is manual too: a wildcard build skips it.
+    for name in ["srv_testing_fast", "app_testing_fast"] {
+        let target = rule(app, name).expect("the variant's target");
+        assert!(target.contains("tags = [\"manual\"]"), "{target}");
+    }
+    let helper = rule(&files["helper/BUILD.bazel"], "helper_testing_fast").expect("helper's copy");
+    assert!(helper.contains("tags = [\"manual\"]"), "{helper}");
+    let production = rule(app, "srv").expect("the production binary");
+    assert!(!production.contains("manual"), "{production}");
+    let plain = rule(app, "plain_it_test").expect("the other test");
+    assert!(!plain.contains("manual"), "{plain}");
+}
+
+#[test]
+fn a_variant_with_a_test_that_is_not_manual_has_no_manual_target() {
+    let files = try_generate(
+        &with_bazel(
+            r#"{"bazel":{"test":{"it":{"features":["fast"],"tags":["manual"]},"plain_it":{"features":["fast"]}}}}"#,
+        ),
+        "",
+        "",
+    )
+    .expect("generates");
+    for (file, name) in [
+        ("app", "srv_testing_fast"),
+        ("app", "app_testing_fast"),
+        ("helper", "helper_testing_fast"),
+    ] {
+        let build = &files[&format!("{file}/BUILD.bazel")];
+        let target = rule(build, name).expect("the variant's target");
+        assert!(!target.contains("manual"), "{target}");
+    }
+    let it = rule(&files["app/BUILD.bazel"], "it_test").expect("the manual test");
+    assert!(it.contains("\"manual\""), "{it}");
+}
+
+#[test]
+fn a_label_of_a_variant_binary_no_test_builds_is_refused_naming_it() {
+    let asks = |label: &'static str| -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"bazel":{{"test":{{"it":{{"features":["fast"],"data":["{label}"]}},"plain_it":{{"env":{{"H":"$(rootpath {label})"}}}}}}}}}}"#
+            )
+            .into_boxed_str(),
+        )
+    };
+    let built = try_generate(&with_bazel(asks("//app:srv_testing_fast")), "", "");
+    assert!(built.is_ok(), "{built:?}");
+    let error = try_generate(&with_bazel(asks("//app:srv_testing_slow")), "", "")
+        .expect_err("no test builds srv with `slow` alone");
+    assert!(
+        error.contains("//app:srv_testing_slow") && error.contains("CARGO_BIN_EXE_"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_missing_variant_binary_is_refused_in_env_alone_and_beside_another_label() {
+    let one = |env: &'static str| -> &'static str {
+        Box::leak(
+            format!(r#"{{"bazel":{{"test":{{"plain_it":{{"env":{{"H":"{env}"}}}}}}}}}}"#)
+                .into_boxed_str(),
+        )
+    };
+    let error = try_generate(
+        &with_bazel(one("$(rootpath //app:srv_testing_slow)")),
+        "",
+        "",
+    )
+    .expect_err("env alone names a binary no test builds");
+    assert!(error.contains("//app:srv_testing_slow"), "{error}");
+    let error = try_generate(
+        &with_bazel(one(
+            "$(rootpath :srv_testing_slow) $(rootpath //helper:other)",
+        )),
+        "",
+        "",
+    )
+    .expect_err("a later `//` label does not hide the earlier `:` one");
+    assert!(error.contains("srv_testing_slow"), "{error}");
+}
+
+#[test]
+fn the_lib_table_sets_the_size_and_timeout_of_each_worlds_unit_test() {
+    let mut pkgs = device_workspace();
+    pkgs[0].bazel = r#"{"bazel":{"lib":{"size":"large","timeout":"long"}}}"#;
+    let files = try_generate(
+        &pkgs,
+        "[device]\nmember = \"dev\"\nfeature = \"cuda\"\n",
+        "",
+    )
+    .expect("generates");
+    let dev = &files["dev/BUILD.bazel"];
+    for name in ["unit_test", "unit_cuda_test"] {
+        let unit = rule(dev, name).unwrap_or_else(|| panic!("{name} is missing: {dev}"));
+        assert!(unit.contains("size = \"large\""), "{unit}");
+        assert!(unit.contains("timeout = \"long\""), "{unit}");
+    }
+}
+
+#[test]
+fn the_lib_table_names_a_variant_binary_no_build_file_defines_and_is_refused() {
+    let mut pkgs = device_workspace();
+    pkgs[0].bazel = r#"{"bazel":{"lib":{"env":{"BIN":"$(rootpath //dev:tool_testing_cuda)"}}}}"#;
+    let error = try_generate(
+        &pkgs,
+        "[device]\nmember = \"dev\"\nfeature = \"cuda\"\n",
+        "",
+    )
+    .expect_err("no build file defines the variant binary");
+    assert!(
+        error.contains("dev's [package.metadata.bazel.lib]"),
+        "{error}"
+    );
+    assert!(error.contains("//dev:tool_testing_cuda"), "{error}");
 }
