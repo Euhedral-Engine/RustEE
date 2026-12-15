@@ -45,8 +45,8 @@ unless `lock_check = false`, in one of two modes:
   enables) are not demanded. An optional dependency a member's features turn on is demanded, as the world model resolves them (each member's `default`, plus the features other members' dependency declarations request of it, dev-dependencies included; the device world is not): its features too, unified across every edge that requests them. With a
   cfg-gated member dependency, the platforms are the hub's `supported_platform_triples` in MODULE.bazel (the `from_cargo`
   call whose `lockfile` is `crate_lock`; the lock's own `conditions` are not a record of them). It must be a literal list
-  of strings: none, a non-literal one, or a triple the generator cannot evaluate (neither Linux nor Windows; Android is
-  not Linux) is an error. `[root] crate_lock` must be the hub's own `lockfile =` in
+  of strings: none, a non-literal one, or a triple the generator cannot evaluate (not Linux, Windows or Android) is an
+  error. `[root] crate_lock` must be the hub's own `lockfile =` in
   `MODULE.bazel` (the generator refuses it otherwise, and the stale test carries `MODULE.bazel` in its data). Repin with
   `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`.
   Not seen: a transitive crate that appeared without any locked crate changing version, a feature or optional
@@ -181,7 +181,7 @@ third-party crate it is refused.
 ### The device-production world
 
 `[device] production = true` adds a fourth world: production (no dev-dependencies, no tests) plus the device feature
-(and the `also` features) on every member that declares it. It is for a consumer that links the device build of a
+(`[device] feature` only, never the `also` features, which are test features) on every member that declares it. It is for a consumer that links the device build of a
 library (a publisher builds `<crate>_cuda` so that another module's device binary can depend on it) without the testing
 world's dev-dependency features.
 
@@ -320,25 +320,87 @@ and `--config=gpu` runs it.
 
 Paths in the metadata may use either separator; nothing written contains an absolute path.
 
+## Android
+
+A `cfg(...)` is evaluated over Linux and Windows, plus Android (`@platforms//os:android`, family `unix`,
+`target_os = "android"`) only when the crate hub's `supported_platform_triples` lists a triple matching
+`*-linux-android*`; `crate_universe` resolves only the listed triples, so an Android arm in a repo with none would name
+crates the hub lacks. With an Android triple, `cfg(unix)` and `not(windows)` cover Linux and Android,
+`cfg(target_os = "android")` covers Android, and a dependency on every OS of the set stays unconditional. Without one,
+or with no `crate_lock` or an unreadable hub, the files are the same as before Android was modelled.
+
+The consuming repo registers the NDK toolchain itself, in a `--config` with `--extra_toolchains=@androidndk//:all` (a
+`bazel_dep(rules_android_ndk)` and an `androidndk` repo from `android_ndk_repository_extension`), never in
+`MODULE.bazel`: that repo fails to fetch without `ANDROID_NDK_HOME` (build/CONTRACTS.md, phase 6).
+
 ## `[package.metadata.bazel]`
 
 Bazel-only settings of one test or binary, which Cargo ignores:
 
 ```toml
 [package.metadata.bazel.test.<name>]   # or .bin.<name> (a bin's test takes the bin table)
+[package.metadata.bazel.lib]           # the library's unit test (no target name under it), see below
 workspace_sources = true   # data: //:workspace_sources; CARGO_MANIFEST_DIR relative to the runfiles root
 data = ["//:Cargo.lock"]   # more data labels (a root file is exported); also sets the relative CARGO_MANIFEST_DIR
 cpus = 4                   # tags: cpu:4 (the test pins that many workers)
+tags = ["manual"]          # more tags on the test target (a bin's test takes them too), see below
 cargo = true               # the toolchain's cargo as data, its path in CARGO
 size = "large"             # the test's size: small, medium, large or enormous
 timeout = "long"           # the test's timeout: short, moderate, long or eternal
-env = { HOST = "$(rootpath //:host)" }   # more environment (a bin's test takes only size, timeout and env)
+env = { HOST = "$(rootpath //:host)" }   # more environment (a bin's test takes only size, timeout, env and tags)
 features = ["fast"]        # (test) the package's features the test is built with, on the testing base (see below)
 root_alias = "gazelle"     # (bin) an alias of this binary in the root package
 ```
 
+**`lib`.** The `lib` table sets the settings of the library's unit test in every test world (`unit_test`, and
+`unit_<world>_test`). It takes the keys above that a test takes: `size`, `timeout`, `tags`, `env`, `data`,
+`workspace_sources`, `cargo` and `cpus`, applied as an integration test applies them, except that the `CARGO_BIN_EXE_*`
+variables and `CARGO_TARGET_TMPDIR` stay with integration tests. It is refused, naming the package, the section and the
+key, where it has `features` or `root_alias` (the unit test is built with the package's features), where the key is
+unknown, and where the package has no library or its `[lib] test = false` (the library has no unit test). The doc test,
+the library itself and the variant worlds do not take it.
+
 An unknown key, or a name that is not a target of the package, is refused, and so is a size or timeout Bazel does not take
 (the error names the key and the value). `env` may not set a variable the generator sets (`CARGO`, `CARGO_BIN_EXE_<bin>`).
+
+**`tags`.** The listed tags are added to the tags the generator derives, and the whole list is sorted without
+duplicates. They go on the test target only (each world's copy of it where a test has several; a `lib` table's tags go on the
+library's unit test; never on a library, a binary or a variant binary). The generator owns `external` and `gpu` (they follow the card) and `cpu:N` (`cpus` sets it):
+those, an empty string, a tag with whitespace and a value that is not a string are refused, naming the package, the test,
+the key and the value.
+
+`tags = ["manual"]` keeps the test out of wildcard patterns: `bazel test //...` and `//pkg:all` skip it, and Bazel builds
+it only when its label is named (`bazel test //pkg:cef_page_test`). Use it for a test that needs something the shared
+gate should not fetch or build:
+
+```toml
+# crates/browser-host/Cargo.toml: the test that builds with the heavy feature
+[package.metadata.bazel.test.cef_smoke]
+features = ["cef"]
+tags = ["manual"]
+
+# crates/browser/Cargo.toml: the test that runs the host binary built with it
+[package.metadata.bazel.test.cef_page]
+tags = ["manual"]
+env = { MYSPHERE_CEF_HOST = "$(rootpath //crates/browser-host:mysphere-browser-host_testing_cef)" }
+data = ["//crates/browser-host:mysphere-browser-host_testing_cef"]
+```
+
+When every test of a `features` variant is `manual`, the generator tags the variant's own targets `manual` too (its
+binary `<bin>_testing_<features>`, its library copies and its build-script copies): `bazel test //...` builds
+untagged targets even when no test needs them, so the tests alone would not keep the variant's dependencies out of it.
+Naming one of the tests builds them, as does naming the binary. When one test of the variant is not `manual`, nothing of
+the variant is tagged.
+
+A member that exists only so the crate hub holds its dependencies is tagged `manual` on every target when its library's
+crate root holds no code (after comments and whitespace are stripped, only inner attributes and inner doc comments that
+hold no code block, and no `doc` attribute) and it has no build script, binary, integration test, example or bench: its
+library, its unit and doc tests, each world's copy and each world's alias. `bazel test //...` then does not build the crates it names. Its BUILD file is still written, and a member another
+member depends on is tagged too (`manual` drops it from wildcards only).
+
+A `data` or `env` label of the metadata that names a `<bin>_testing_<features>` binary is refused when no BUILD file
+defines it: the binary exists only for a test of the same package with exactly those `features` whose source names
+`CARGO_BIN_EXE_<bin>`.
 
 ### A test's own features
 
@@ -351,7 +413,8 @@ reaches a member's feature does the same here). The result is a variant of the t
   from the testing world's; every other crate keeps the testing world's target. The variant builds no unit tests, doc tests
   or examples;
 - the test's `CARGO_BIN_EXE_<bin>` is a copy `<bin>_testing_<features>` of the binary built with the same features (the
-  production binary is not reused unless its features and dependencies are equal), not public;
+  production binary is not reused unless its features and dependencies are equal), public like every binary, so a test of
+  another package can name it in `env` or `data`;
 - the name is the sorted features joined with `_` (a `-` as `_`), after the package's name when another package asks for
   the same set. Two names that come out alike (`a_b` and `a`, `b`, or a package's prefix and another's set) and a name that meets an
   existing target are refused;
@@ -376,9 +439,10 @@ declares it (its own `default-features` and `features`), and list the member in 
 resolves the crate with those features, so the lock holds it and the hub exposes it built as the variant needs it. It
 works under `--locked` (the lock is an ordinary workspace lock, with one more package entry for the member) and needs no
 change to the spec. The member is an ordinary workspace member: the generator gives it an ordinary `rust_library` BUILD
-file, which nothing links. With `[root] crate_lock` the generator also refuses a variant whose edge asks the hub's crate
-for a feature the hub lacks (a hub member written with `default-features = false` and no `features` produces that); it
-checks the named features, not `default`, because the lock cannot tell a crate with no `default` feature from one built
+file, which nothing links; when the member has no code it is `manual` on every target (the rule is in the
+`[package.metadata.bazel]` section above). With `[root] crate_lock` the generator also refuses a variant whose edge asks
+the hub's crate for a feature the hub lacks (a hub member written with `default-features = false` and no `features`
+produces that); it checks the named features, not `default`, because the lock cannot tell a crate with no `default` feature from one built
 without it.
 
 ## Dependencies

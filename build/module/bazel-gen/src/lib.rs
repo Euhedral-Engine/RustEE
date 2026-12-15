@@ -10,6 +10,8 @@ pub mod starlark;
 pub mod worlds;
 
 #[cfg(test)]
+mod android_tests;
+#[cfg(test)]
 mod feature_world_tests;
 #[cfg(test)]
 mod fixture_tests;
@@ -781,17 +783,6 @@ pub fn cargo_lock_packages(cargo_lock: &str) -> Vec<String> {
     found
 }
 
-/// The operating system a target triple names, when the generator models it.
-fn triple_os(triple: &str) -> Option<cfg::Os> {
-    if triple.contains("-linux") && !triple.contains("-android") {
-        Some(cfg::Os::Linux)
-    } else if triple.contains("-windows") {
-        Some(cfg::Os::Windows)
-    } else {
-        None
-    }
-}
-
 /// The `crate_features` of one crate of the crate lock, every platform together.
 fn locked_features(krate: &json::Json) -> BTreeSet<String> {
     model::flat_list(
@@ -912,16 +903,16 @@ pub fn crate_lock_problems(
     } else {
         Vec::new()
     };
-    if let Some(triple) = triples.iter().find(|t| triple_os(t).is_none()) {
+    if let Some(triple) = triples.iter().find(|t| cfg::Os::of_triple(t).is_none()) {
         return Err(format!(
-            "the hub's `supported_platform_triples` in MODULE.bazel names {triple}, which the generator cannot evaluate a cfg-gated dependency for (only Linux and Windows; a member has one): remove it from the list or gate the dependency differently"
+            "the hub's `supported_platform_triples` in MODULE.bazel names {triple}, which the generator cannot evaluate a cfg-gated dependency for (only Linux, Windows and Android; a member has one): remove it from the list or gate the dependency differently"
         ));
     }
     let active = |applies: &cfg::Applies| match applies {
         cfg::Applies::Always => true,
         cfg::Applies::On(oses) => triples
             .iter()
-            .any(|t| triple_os(t).is_some_and(|os| oses.contains(&os))),
+            .any(|t| cfg::Os::of_triple(t).is_some_and(|os| oses.contains(&os))),
     };
     let mut problems = Vec::new();
     for package in locked.iter().filter(|p| !cargo_packages.contains(p)) {
@@ -1186,6 +1177,7 @@ mod tests {
             git_repositories: BTreeMap::new(),
             resolved: Default::default(),
             lock_graph: Vec::new(),
+            oses: cfg::Os::DEFAULT.to_vec(),
         };
         super::crate_lock_problems(cargo_lock, crate_lock, &ws, module, "hub.json")
     }
@@ -1437,6 +1429,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_android_triple_is_accepted_and_demands_the_unix_dependencies_of_its_os() {
+        // A Windows-only dependency is not demanded of a hub listing Linux and Android; an Android-only one is.
+        let hub = module(&["x86_64-unknown-linux-gnu", "aarch64-linux-android"]);
+        let lock = crate_lock(PRUNED, LINUX);
+        assert_eq!(
+            with_module(CARGO_LOCK, &lock, &members(), &hub).unwrap(),
+            Vec::<String>::new()
+        );
+        let mut packages = members();
+        packages[0].deps.push(dep(
+            "w",
+            model::DepKind::Normal,
+            cfg::Applies::On(vec![cfg::Os::Android]),
+            false,
+        ));
+        assert_eq!(
+            with_module(CARGO_LOCK, &lock, &packages, &hub).unwrap(),
+            ["w 4.0.0 is a dependency of workspace member m but not in the crate lock"]
+        );
+    }
+
     /// Two members: `a`, whose feature `fast` turns on its optional dependency `o`, and `b`, whose `request` dependency on
     /// `a` asks for `fast`. The crate lock has neither `o` nor any feature of it. Returns Cargo.lock, the crate lock and the members.
     fn feature_workspace(request: model::DepKind) -> (String, String, Vec<model::Package>) {
@@ -1525,11 +1539,11 @@ mod tests {
     }
 
     #[test]
-    fn a_triple_naming_android_is_not_read_as_linux() {
+    fn a_triple_naming_an_unmodelled_os_is_refused() {
         let lock = crate_lock(PRUNED, LINUX);
-        let android = module(&["aarch64-linux-android"]);
-        let error = with_module(CARGO_LOCK, &lock, &members(), &android).unwrap_err();
-        assert!(error.contains("aarch64-linux-android"), "{error}");
+        let apple = module(&["aarch64-apple-darwin"]);
+        let error = with_module(CARGO_LOCK, &lock, &members(), &apple).unwrap_err();
+        assert!(error.contains("aarch64-apple-darwin"), "{error}");
     }
 
     #[test]
