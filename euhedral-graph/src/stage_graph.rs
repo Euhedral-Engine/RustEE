@@ -1616,7 +1616,7 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         for index in 0..edges {
             run.register_external(index);
         }
-        if run.kill_set() {
+        if core.spec.stages.is_empty() && run.kill_set() {
             run.note(QuantumOutcome::Killed);
         }
         run.publishing(|next| run.finish_one(Ends::Elsewhere, next));
@@ -1639,17 +1639,20 @@ impl<Q: Send + Sync + 'static, L: Timeline + ?Sized + 'static> StageGraph<Q, L> 
         self.source.clone()
     }
 
-    /// Ends the graph at once: [`start`](Self::start) returns [`GraphError::Closed`] and a quantum still running is
-    /// stranded: it may never retire. Idempotent. Thread safe. Call this when the graph's work is done: queued work
-    /// keeps the graph alive, so dropping the handle alone does not release it, and closing the lattice does not
-    /// either.
+    /// Ends the graph at once: [`start`](Self::start) and
+    /// [`start_with_kill_switch`](Self::start_with_kill_switch) return [`GraphError::Closed`] and a
+    /// quantum still running is stranded: it may never retire. Idempotent. Thread safe. Call this
+    /// when the graph's work is done: queued work keeps the graph alive, so dropping the handle
+    /// alone does not release it, and closing the lattice does not either.
     pub fn complete(&self) {
         self.core.pool.complete();
     }
 
-    /// Refuses new quanta: [`start`](Self::start) returns [`GraphError::Closed`]. Quanta already started run to their
-    /// retirement, and once the last one retires the underlying pool closes gracefully so each source completes on a
-    /// visit that leaves it empty. Idempotent. Thread safe.
+    /// Refuses new quanta: [`start`](Self::start) and
+    /// [`start_with_kill_switch`](Self::start_with_kill_switch) return [`GraphError::Closed`].
+    /// Quanta already started run to their retirement, and once the last one retires the underlying
+    /// pool closes gracefully so each source completes on a visit that leaves it empty. Idempotent.
+    /// Thread safe.
     pub fn complete_gracefully(&self) {
         self.core.pool.complete_gracefully();
     }

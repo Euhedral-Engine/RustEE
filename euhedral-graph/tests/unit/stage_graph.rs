@@ -1881,32 +1881,90 @@ fn per_run_kill_stops_only_the_killed_quantum_and_leaves_siblings_and_graph_runn
     assert_eq!(graph.live(), 0);
 }
 
+struct RetryStage {
+    runs: Arc<Mutex<Vec<u64>>>,
+    abandoned: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Stage<u64> for RetryStage {
+    fn run(&self, quantum: &u64, _cx: &StageCx<'_>) -> Result<Submitted, StageError> {
+        lock(&self.runs).push(*quantum);
+        Err(StageError::Retry)
+    }
+
+    fn abandoned(&self, quantum: &u64, _home: Option<&dyn crate::Timeline>) {
+        lock(&self.abandoned).push(*quantum);
+    }
+}
+
 #[test]
 fn per_run_kill_while_parked_on_retry_does_not_rerun_stage_and_retires_killed() {
     let h = Harness::new(1);
-    let retries_left = Arc::new(AtomicU32::new(5));
-    let graph = h.graph(&[(&[], Act::Retry(retries_left))], &[]);
+    let clock = StepClock::new();
+    let runtime = step_clock_runtime(&h, &clock);
+    let retries = runtime.retries.clone();
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let abandoned = Arc::new(Mutex::new(Vec::new()));
+    let retired = Arc::new(Mutex::new(Vec::new()));
+    let log = retired.clone();
+
+    let graph = StageGraph::new_unattached(
+        stage_specs(1),
+        vec![Arc::new(RetryStage {
+            runs: runs.clone(),
+            abandoned: abandoned.clone(),
+        }) as Arc<dyn Stage<u64>>],
+        runtime,
+        move |q, outcome| lock(&log).push((q, outcome)),
+    )
+    .unwrap();
+    let source = graph.source().unwrap();
     let kill = Arc::new(AtomicBool::new(false));
     let _ = graph
         .start_with_kill_switch(1, Vec::new(), Some(0), kill.clone())
         .unwrap();
 
-    // First dispatch answers StageError::Retry and parks in the retry heap.
-    assert!(run_next(&h));
-    assert_eq!(h.ran(1), [0]);
-    assert_eq!(h.runtime.retries.retries(), 1);
-    assert_eq!(h.runtime.retries.progress(), 0);
-    assert_eq!(h.runtime.retries.backstops(), 0);
+    // First dispatch answers StageError::Retry and offers the retry frame back to the source.
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
+        run_frame(frame);
+    }
+    // A second visit pulls the retry frame from incoming and parks it in Deferred (frozen clock).
+    assert!(
+        take_waiting(std::slice::from_ref(&source))[0].is_empty(),
+        "retry frame must park in Deferred with frozen StepClock"
+    );
+    assert_eq!(*lock(&runs), [1]);
+    assert_eq!(retries.retries(), 1);
+    assert_eq!(retries.progress(), 0);
+    assert_eq!(retries.backstops(), 0);
     assert_eq!(graph.live(), 1);
 
     // Per-run kill releases the parked retry frame without lane progress or backstop.
     kill.store(true, Ordering::Release);
-    h.pump();
-    assert_eq!(h.ran(1), [0], "stage must not run again after per-run kill");
-    assert_eq!(h.runtime.retries.progress(), 0);
-    assert_eq!(h.runtime.retries.backstops(), 0);
-    assert_eq!(h.abandoned(1), [0]);
-    assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
+    loop {
+        let frames: Vec<_> = take_waiting(std::slice::from_ref(&source))
+            .into_iter()
+            .flatten()
+            .collect();
+        if frames.is_empty() {
+            break;
+        }
+        for frame in frames {
+            run_frame(frame);
+        }
+    }
+    assert_eq!(
+        *lock(&runs),
+        [1],
+        "stage must not run again after per-run kill"
+    );
+    assert_eq!(retries.progress(), 0);
+    assert_eq!(retries.backstops(), 0);
+    assert_eq!(*lock(&abandoned), [1]);
+    assert_eq!(*lock(&retired), [(1, QuantumOutcome::Killed)]);
     assert_eq!(graph.live(), 0);
 }
 
@@ -2179,20 +2237,45 @@ fn per_run_kill_while_parked_on_host_completion_holds_host_and_timeline_work_bef
 
 #[test]
 fn kill_all_and_complete_kills_queued_retry_and_retry_at_per_run_quanta_without_mutating_switch() {
-    // 1. Queued stage and parked Retry.
+    // 1. Queued stage and parked Retry (frozen StepClock).
     let h = Harness::new(1);
-    let retries_left = Arc::new(AtomicU32::new(5));
-    let graph = h.graph(&[(&[], Act::Retry(retries_left))], &[]);
+    let clock = StepClock::new();
+    let runtime = step_clock_runtime(&h, &clock);
+    let retries = runtime.retries.clone();
+    let runs = Arc::new(Mutex::new(Vec::new()));
+    let abandoned = Arc::new(Mutex::new(Vec::new()));
+    let retired = Arc::new(Mutex::new(Vec::new()));
+    let log = retired.clone();
+    let graph = StageGraph::new_unattached(
+        stage_specs(1),
+        vec![Arc::new(RetryStage {
+            runs: runs.clone(),
+            abandoned: abandoned.clone(),
+        }) as Arc<dyn Stage<u64>>],
+        runtime,
+        move |q, outcome| lock(&log).push((q, outcome)),
+    )
+    .unwrap();
+    let source = graph.source().unwrap();
     let sw_retry = Arc::new(AtomicBool::new(false));
     let sw_queued = Arc::new(AtomicBool::new(false));
     let _ = graph
         .start_with_kill_switch(1, Vec::new(), Some(0), sw_retry.clone())
         .unwrap();
-    // Run q1 once so it parks in the Retry heap.
-    assert!(run_next(&h));
-    assert_eq!(h.ran(1), [0]);
-    assert_eq!(h.runtime.retries.retries(), 1);
-    // Start q2 so its root sits queued, never executed.
+    // Run q1 once so it answers StageError::Retry, then pull once so it parks in Deferred.
+    for frame in take_waiting(std::slice::from_ref(&source))
+        .into_iter()
+        .flatten()
+    {
+        run_frame(frame);
+    }
+    assert!(
+        take_waiting(std::slice::from_ref(&source))[0].is_empty(),
+        "q1 retry frame must park in Deferred with frozen StepClock"
+    );
+    assert_eq!(*lock(&runs), [1]);
+    assert_eq!(retries.retries(), 1);
+    // Start q2 so its root sits queued in incoming, never executed.
     let _ = graph
         .start_with_kill_switch(2, Vec::new(), Some(0), sw_queued.clone())
         .unwrap();
@@ -2207,21 +2290,42 @@ fn kill_all_and_complete_kills_queued_retry_and_retry_at_per_run_quanta_without_
         "kill_all_and_complete must never mutate caller kill_switch"
     );
 
-    h.pump();
-    assert_eq!(h.ran(1), [0], "retried stage must not re-run");
-    assert_eq!(h.runtime.retries.progress(), 0);
-    assert_eq!(h.runtime.retries.backstops(), 0);
-    assert!(h.ran(2).is_empty(), "queued stage must not run");
-    assert_eq!(h.abandoned(1), [0]);
-    assert_eq!(h.abandoned(2), [0]);
-    assert_eq!(h.retired(1), [QuantumOutcome::Killed]);
-    assert_eq!(h.retired(2), [QuantumOutcome::Killed]);
+    loop {
+        let frames: Vec<_> = take_waiting(std::slice::from_ref(&source))
+            .into_iter()
+            .flatten()
+            .collect();
+        if frames.is_empty() {
+            break;
+        }
+        for frame in frames {
+            run_frame(frame);
+        }
+    }
+    // One empty visit completes the gracefully-closing source.
+    assert!(take_waiting(std::slice::from_ref(&source))[0].is_empty());
+    assert_eq!(
+        *lock(&runs),
+        [1],
+        "retried stage must not re-run and queued stage must not run"
+    );
+    assert_eq!(retries.progress(), 0);
+    assert_eq!(retries.backstops(), 0);
+    let mut abandoned_ids = lock(&abandoned).clone();
+    abandoned_ids.sort_unstable();
+    assert_eq!(abandoned_ids, [1, 2]);
+    let mut retired_list = lock(&retired).clone();
+    retired_list.sort_by_key(|(q, _)| *q);
+    assert_eq!(
+        retired_list,
+        [(1, QuantumOutcome::Killed), (2, QuantumOutcome::Killed)]
+    );
     assert_eq!(graph.live(), 0);
     assert!(graph.is_complete());
     assert!(!sw_retry.load(Ordering::Acquire));
     assert!(!sw_queued.load(Ordering::Acquire));
 
-    // 2. Parked RetryAt.
+    // 2. Parked RetryAt (frozen StepClock).
     let clock = StepClock::new();
     let runtime = step_clock_runtime(&h, &clock);
     let runs = Arc::new(AtomicUsize::new(0));
@@ -2251,16 +2355,27 @@ fn kill_all_and_complete_kills_queued_retry_and_retry_at_per_run_quanta_without_
     {
         run_frame(frame);
     }
+    assert!(
+        take_waiting(std::slice::from_ref(&source))[0].is_empty(),
+        "RetryAt frame must park in Deferred before kill_all_and_complete"
+    );
     assert_eq!(runs.load(Ordering::Relaxed), 1);
 
     g.kill_all_and_complete();
     assert!(!sw_retry_at.load(Ordering::Acquire));
-    for frame in take_waiting(std::slice::from_ref(&source))
-        .into_iter()
-        .flatten()
-    {
-        run_frame(frame);
+    loop {
+        let frames: Vec<_> = take_waiting(std::slice::from_ref(&source))
+            .into_iter()
+            .flatten()
+            .collect();
+        if frames.is_empty() {
+            break;
+        }
+        for frame in frames {
+            run_frame(frame);
+        }
     }
+    assert!(take_waiting(std::slice::from_ref(&source))[0].is_empty());
     assert_eq!(
         runs.load(Ordering::Relaxed),
         1,
@@ -2269,6 +2384,7 @@ fn kill_all_and_complete_kills_queued_retry_and_retry_at_per_run_quanta_without_
     assert_eq!(abandoned.load(Ordering::Relaxed), 1);
     assert_eq!(*lock(&retired), [(3, QuantumOutcome::Killed)]);
     assert_eq!(g.live(), 0);
+    assert!(g.is_complete());
     assert!(!sw_retry_at.load(Ordering::Acquire));
 }
 
@@ -2509,6 +2625,66 @@ fn already_set_kill_switch_skips_pass_gate_and_run_and_retires_killed_after_ref_
     }
     assert_eq!(*lock(&retired_empty), [(7, QuantumOutcome::Killed)]);
     assert_eq!(empty_graph.live(), 0);
+
+    // Edge-only start (every root has an incoming ExternalEdge, so roots == 0 and edges > 0)
+    // with an already-set kill_switch skips pass_gate and stage.run, holds abandoned until the
+    // external edge arrives, and retires Killed once its QuantumRef drops.
+    let up = h.graph(&[(&[], Act::Cpu)], &[]);
+    let down = h.graph(&[(&[], Act::Cpu)], &[]);
+    let up_ref = up.start(10, Vec::new(), Some(0)).unwrap();
+    let down_kill = Arc::new(AtomicBool::new(true));
+    let down_ref = down
+        .start_with_kill_switch(
+            11,
+            [ExternalEdge {
+                from: up_ref.clone(),
+                from_stage: StageId(0),
+                to_stage: StageId(0),
+                kind: Submission,
+            }],
+            Some(0),
+            down_kill.clone(),
+        )
+        .unwrap();
+    drop(up_ref);
+    assert!(
+        h.abandoned(11).is_empty(),
+        "abandoned must wait for incoming external edge even when already killed at start"
+    );
+    assert_eq!(down.live(), 1);
+
+    // Run upstream so the external edge arrives at q11.
+    h.pump();
+    let gated_down: Vec<usize> = h
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Gated { q: 11, stage } => Some(stage),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        gated_down.is_empty(),
+        "pass_gate must never run on edge-only already-killed quantum"
+    );
+    assert!(
+        h.ran(11).is_empty(),
+        "stage.run must never run on edge-only already-killed quantum"
+    );
+    assert_eq!(h.abandoned(11), [0]);
+    assert!(
+        h.retired(11).is_empty(),
+        "held QuantumRef delays retirement"
+    );
+    assert_eq!(down.live(), 1);
+
+    drop(down_ref);
+    h.pump();
+    assert_eq!(h.retired(11), [QuantumOutcome::Killed]);
+    assert_eq!(down.live(), 0);
+    assert_eq!(h.retired(10), [QuantumOutcome::Completed]);
+    assert_eq!(up.live(), 0);
+    assert!(down_kill.load(Ordering::Acquire));
 }
 
 #[test]
