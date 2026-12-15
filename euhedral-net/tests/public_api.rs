@@ -369,3 +369,12 @@ fn tls12_gcm_tx_explicit_iv_flips_msb_and_clears_low_bits() {
         [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+#[test]
+fn http_server_handle_intake_closed_methods_are_public() {
+    use euhedral_net::HttpServerHandle;
+
+    let _: fn(&HttpServerHandle, FrameBox) = HttpServerHandle::on_intake_closed;
+    let _: fn(&HttpServerHandle) -> bool = HttpServerHandle::is_intake_closed;
+}

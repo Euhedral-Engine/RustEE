@@ -560,31 +560,41 @@ impl fmt::Debug for HttpServerCounters {
     }
 }
 
-/// Lightweight Phase 4 completion barrier attached as a `LatticeSource` once per server.
+/// Lightweight shutdown and intake-closed barrier attached as a `LatticeSource` once per server.
 ///
-/// Holds registered `stopped: FrameBox` waiters until every listener, TCP connection source, and
-/// QUIC endpoint has reaped all `AsyncIo` ops and completed its `LatticeSource`, then exposes
-/// those waiters via `pull()` and `request()` (using `DownstreamSlot::fast_receiver()`). Completes
-/// cleanly once drained after the last [`HttpServerHandle`] drops.
+/// Holds registered `on_intake_closed` waiters until the listener socket drops and every active
+/// connection refuses new requests and streams, and holds `stopped` waiters until every listener,
+/// TCP connection source, and QUIC endpoint has reaped all `AsyncIo` ops and completed its
+/// `LatticeSource`. Exposes both queues via `pull()` and `request()` (using
+/// `DownstreamSlot::fast_receiver()`), always draining intake waiters before stopped waiters, and
+/// completes cleanly once both queues drain after the last [`HttpServerHandle`] drops.
 pub(crate) struct StopBarrier {
     pending_components: AtomicUsize,
+    pending_intake: AtomicUsize,
     stop_started: AtomicBool,
+    intake_closed: AtomicBool,
     done: AtomicBool,
     handle_dropped: AtomicBool,
+    closing: AtomicBool,
     downstream: DownstreamSlot,
+    intake_waiters: ReadyQueue,
     waiters: ReadyQueue,
 }
 
 impl StopBarrier {
     pub(crate) fn new(initial_components: usize) -> Arc<Self> {
         Arc::new(Self {
-            // +1 sentinel released when stop is first initiated, preventing premature completion
-            // during dynamic per-connection churn.
+            // +1 sentinel on both counts released when stop is first initiated, preventing
+            // premature completion during dynamic per-connection churn.
             pending_components: AtomicUsize::new(initial_components + 1),
+            pending_intake: AtomicUsize::new(initial_components + 1),
             stop_started: AtomicBool::new(false),
+            intake_closed: AtomicBool::new(false),
             done: AtomicBool::new(false),
             handle_dropped: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             downstream: DownstreamSlot::new(),
+            intake_waiters: ReadyQueue::with_pool(8, 2),
             waiters: ReadyQueue::with_pool(8, 2),
         })
     }
@@ -594,8 +604,22 @@ impl StopBarrier {
         self.pending_components.fetch_add(1, Ordering::AcqRel);
     }
 
+    #[inline]
+    pub(crate) fn add_intake(&self) {
+        self.pending_intake.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn register_intake_waiter(&self, intake_closed: FrameBox) {
+        let _ = self.intake_waiters.offer(intake_closed);
+    }
+
     pub(crate) fn register_waiter(&self, stopped: FrameBox) {
         let _ = self.waiters.offer(stopped);
+    }
+
+    #[inline]
+    pub(crate) fn is_intake_closed(&self) -> bool {
+        self.intake_closed.load(Ordering::Acquire)
     }
 
     /// Whether a stop has begun; connection sources arm their stop timeouts only after it.
@@ -607,24 +631,53 @@ impl StopBarrier {
         !self.stop_started.swap(true, Ordering::AcqRel)
     }
 
+    /// Signals that one component has closed intake. Every component must call this before
+    /// [`component_done`](Self::component_done) so `intake_closed` is published before `done`.
+    pub(crate) fn intake_done(&self) {
+        let prev = self.pending_intake.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.intake_closed.store(true, Ordering::Release);
+        }
+    }
+
     pub(crate) fn component_done(&self) {
         let prev = self.pending_components.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             // Dekker handoff with `mark_handle_dropped`: whichever sees both flags true starts
-            // graceful drain-before-complete on `waiters`.
+            // graceful drain-before-complete on both waiter queues.
             self.done.store(true, Ordering::SeqCst);
             if self.handle_dropped.load(Ordering::SeqCst) {
-                self.waiters.finish(&self.downstream);
+                self.begin_closing();
             }
         }
     }
 
     /// Called once when the last [`HttpServerHandle`] drops; allows the barrier source to complete
-    /// once `done == true` and all registered `stopped` waiters have drained.
+    /// once `done == true` and all registered intake and stop waiters have drained.
     pub(crate) fn mark_handle_dropped(&self) {
         self.handle_dropped.store(true, Ordering::SeqCst);
         if self.done.load(Ordering::SeqCst) {
-            self.waiters.finish(&self.downstream);
+            self.begin_closing();
+        }
+    }
+
+    fn begin_closing(&self) {
+        // Mark both queues finishing before publishing `closing` so any worker observing
+        // `closing == true` sees both queues ready for `try_close_if_empty`.
+        self.intake_waiters.mark_finishing();
+        self.waiters.mark_finishing();
+        self.closing.store(true, Ordering::SeqCst);
+        let _ = self.try_complete();
+    }
+
+    fn try_complete(&self) -> bool {
+        if self.downstream.is_complete() {
+            return false;
+        }
+        if self.intake_waiters.try_close_if_empty() && self.waiters.try_close_if_empty() {
+            self.downstream.complete_and_fire()
+        } else {
+            false
         }
     }
 }
@@ -640,28 +693,53 @@ impl LatticeSource for StopBarrier {
         stop: &mut dyn FnMut(&FrameBox) -> bool,
         demand: u64,
     ) -> u64 {
-        if demand == 0 || !self.done.load(Ordering::Acquire) || self.downstream.is_complete() {
+        if demand == 0
+            || !self.intake_closed.load(Ordering::Acquire)
+            || self.downstream.is_complete()
+        {
             return 0;
         }
-        self.waiters
-            .pull(&self.downstream, consumer, stop, demand)
-            .0
+        let mut pulled = self.intake_waiters.pull_items(consumer, stop, demand);
+        let rem = demand.saturating_sub(pulled);
+        if rem > 0 && !self.intake_waiters.has_ready() && self.done.load(Ordering::Acquire) {
+            pulled += self.waiters.pull_items(consumer, stop, rem);
+        }
+        if self.closing.load(Ordering::SeqCst) {
+            let _ = self.try_complete();
+        }
+        pulled
     }
 
     fn request(&self, demand: u64) {
-        if demand == 0 || !self.done.load(Ordering::Acquire) || self.downstream.is_complete() {
+        if demand == 0
+            || !self.intake_closed.load(Ordering::Acquire)
+            || self.downstream.is_complete()
+        {
             return;
         }
         let Some(downstream) = self.downstream.fast_receiver() else {
             return;
         };
-        let _ = self
-            .waiters
-            .drain_to_receiver(&self.downstream, &downstream, demand);
+        let pushed = self
+            .intake_waiters
+            .drain_items(&self.downstream, &downstream, demand);
+        let rem = demand.saturating_sub(pushed);
+        if rem > 0
+            && !self.intake_waiters.has_ready()
+            && self.done.load(Ordering::Acquire)
+            && !self.downstream.is_complete()
+        {
+            let _ = self.waiters.drain_items(&self.downstream, &downstream, rem);
+        }
+        if self.closing.load(Ordering::SeqCst) {
+            let _ = self.try_complete();
+        }
     }
 
     fn complete(&self) {
-        self.waiters.complete(&self.downstream);
+        self.intake_waiters.close_now();
+        self.waiters.close_now();
+        self.downstream.complete_and_fire();
     }
 
     fn is_complete(&self) -> bool {
@@ -758,6 +836,7 @@ impl Drop for HandleInner {
     fn drop(&mut self) {
         if self.barrier.begin_stop() {
             self.control.initiate_stop(StopPolicy::immediate());
+            self.barrier.intake_done();
             self.barrier.component_done();
         }
         self.barrier.mark_handle_dropped();
@@ -806,6 +885,24 @@ impl HttpServerHandle {
         self.inner.control.reload_quic_tls(config);
     }
 
+    /// Registers `intake_closed` to be delivered once the server stops accepting new connections
+    /// and every open HTTP/1.1, HTTP/2, and HTTP/3 connection refuses new requests and streams
+    /// (including HTTP/2 and HTTP/3 Phase 2 `GOAWAY` when `StopPolicy::goaway_rtt_grace > 0`).
+    ///
+    /// Delivered before `stopped` while in-flight requests and streams continue draining.
+    /// May be called before or after `stop` / `stop_with` / `stop_now`; if intake is already
+    /// closed, `intake_closed` is delivered on the next worker visit. Idempotent and thread safe.
+    pub fn on_intake_closed(&self, intake_closed: FrameBox) {
+        self.inner.barrier.register_intake_waiter(intake_closed);
+    }
+
+    /// Returns `true` once server intake has closed (listener dropped and all open connections
+    /// refusing new requests and streams). Thread safe.
+    #[inline]
+    pub fn is_intake_closed(&self) -> bool {
+        self.inner.barrier.is_intake_closed()
+    }
+
     /// Stops the server using `HttpServerConfig::stop_policy` and delivers `stopped` once drained.
     /// Idempotent (`ES-6`).
     pub fn stop(&self, stopped: FrameBox) {
@@ -819,6 +916,7 @@ impl HttpServerHandle {
         self.inner.barrier.register_waiter(stopped);
         if self.inner.barrier.begin_stop() {
             self.inner.control.initiate_stop(policy);
+            self.inner.barrier.intake_done();
             self.inner.barrier.component_done();
         } else if policy.drain_limit == Some(Duration::ZERO) {
             self.inner.control.escalate_now();

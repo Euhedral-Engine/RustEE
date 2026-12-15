@@ -326,6 +326,7 @@ impl<H: HttpService> TcpListenerSource<H> {
 
         let conn_id = state.next_conn_id;
         state.next_conn_id = conn_id.wrapping_add(1);
+        state.barrier.add_intake();
         state.barrier.add_component();
 
         let conn = TcpConnSource::new(
@@ -344,6 +345,7 @@ impl<H: HttpService> TcpListenerSource<H> {
                 io.forget_socket(raw_sock(&sock));
             }
             state.counters.release_tcp_connection();
+            state.barrier.intake_done();
             state.barrier.component_done();
             return;
         }
@@ -390,6 +392,7 @@ impl<H: HttpService> TcpListenerSource<H> {
         state.io = Weak::new();
         state.lattice = Weak::new();
         self.station.complete();
+        state.barrier.intake_done();
         state.barrier.component_done();
     }
 }

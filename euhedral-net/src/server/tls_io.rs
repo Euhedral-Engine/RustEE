@@ -495,6 +495,13 @@ impl<H: HttpService> TcpConnSource<H> {
 
     #[cfg(feature = "tls")]
     pub(crate) fn on_tls_ciphertext(&self, state: &mut TcpConnState<H>, bytes: &[u8]) {
+        if state
+            .conn
+            .as_ref()
+            .is_none_or(|c| c.abort_now || c.closing_after_tx)
+        {
+            return;
+        }
         let Some(io) = state.io.upgrade() else {
             return;
         };
@@ -627,6 +634,10 @@ impl<H: HttpService> TcpConnSource<H> {
                         ConnProto::Http2(h2) => {
                             h2.start_graceful_shutdown();
                             h2.finalize_graceful_shutdown();
+                            if state.stop_policy.is_some() {
+                                state.goaway_grace = None;
+                                self.notify_intake_done();
+                            }
                         }
                         _ => {
                             conn.closing_after_tx = true;

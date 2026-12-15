@@ -10,14 +10,14 @@ This page shows how `EuhedralHttpServer<H>` accepts TCP and QUIC traffic, dispat
 flowchart TB
     Handle["HttpServerHandle (Clone + Send + Sync)"] -->|"ListenerEvent::ReloadTls / Stop"| Listener["TcpListenerSource (Station)"]
     Handle -->|"QuicControl::ReloadTls / Stop"| Quic["QuicEndpointSource (1 per UDP socket)"]
-    Handle -->|"register stopped FrameBox"| Barrier["StopBarrier (ReadyQueue)"]
+    Handle -->|"register intake_closed / stopped FrameBox"| Barrier["StopBarrier (ReadyQueue)"]
 
     Listener -->|"accept_frame_with -> spawn & attach"| Conn["TcpConnSource x N (1 per TCP conn)"]
     Listener -.->|"ConnControl::ReloadTls / Stop"| Conn
 
     Conn -->|"ReadyQueue pull / request"| Lattice["ControlPlaneLattice workers"]
     Quic -->|"ReadyQueue pull / request"| Lattice
-    Barrier -->|"stopped FrameBox when all sources finish"| Lattice
+    Barrier -->|"intake_closed then stopped FrameBox"| Lattice
 
     Conn -.->|"AttachSubgraph"| Sub["StreamSourceHandle (opt-in stream)"]
     Quic -.->|"AttachSubgraph"| Sub
@@ -73,9 +73,9 @@ Server-generated 4xx and 5xx replies call `ErrorReplyFormatter` inside `catch_un
 `HttpServerHandle::stop`, `stop_with`, and `stop_now` drive an idempotent four-phase cascade:
 
 1. **Stop intake:** Cancel the listener `accept_frame_with` op, close the listener on reap, refuse new QUIC handshakes, and close idle HTTP/1.1 sockets.
-2. **Protocol drain and stream signal:** Mark active HTTP/1.1 responses `Connection: close`. Send initial max-ID `GOAWAY` on HTTP/2 and HTTP/3, followed after `PING ACK` or `goaway_rtt_grace` by final accepted-boundary `GOAWAY`. If `signal_active_streams` is true, trigger `DrainHandle` so `on_drain` frames enter each connection's `ReadyQueue`.
+2. **Protocol drain and stream signal:** Mark active HTTP/1.1 responses `Connection: close`. Send initial max-ID `GOAWAY` on HTTP/2 and HTTP/3, followed after `PING ACK` or `goaway_rtt_grace` by final accepted-boundary `GOAWAY`. Once the listener has dropped and every open HTTP/1.1, HTTP/2, and HTTP/3 connection refuses new requests and streams, `StopBarrier` sets `is_intake_closed()` and delivers all `on_intake_closed` waiters before `stopped`. If `signal_active_streams` is true, trigger `DrainHandle` so `on_drain` frames enter each connection's `ReadyQueue`.
 3. **Bounded escalation:** Arm `drain_limit` in each active source's `Clock`-driven `Timeouts`. On expiry (or `stop_now`), trigger `CancelHandle`, emit `RST_STREAM(CANCEL)` or close sockets within `stop_linger_limit`.
-4. **Completion barrier:** `StopBarrier` emits every registered `stopped: FrameBox` through its own `ReadyQueue` only after every `AsyncIo` op has reaped, every listener, TCP, and QUIC source has completed, and all server references to `H`, `AsyncIo`, and `ControlPlaneLattice` have dropped.
+4. **Completion barrier:** `StopBarrier` emits every registered `stopped: FrameBox` through its own `ReadyQueue` (always after draining `on_intake_closed` waiters) only after every `AsyncIo` op has reaped, every listener, TCP, and QUIC source has completed, and all server references to `H`, `AsyncIo`, and `ControlPlaneLattice` have dropped.
 
 ## Implementation anchors
 

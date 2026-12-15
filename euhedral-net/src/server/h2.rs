@@ -49,6 +49,16 @@ impl<H: HttpService> TcpConnSource<H> {
                 conn.closing_after_tx = true;
             }
         }
+
+        if state.stop_policy.is_some()
+            && state.conn.as_ref().is_some_and(|c| match &c.proto {
+                ConnProto::Http2(h2) => h2.is_goaway_finalized(),
+                _ => false,
+            })
+        {
+            state.goaway_grace = None;
+            self.notify_intake_done();
+        }
     }
 
     fn handle_h2_event(&self, state: &mut TcpConnState<H>, ev: H2Event) {

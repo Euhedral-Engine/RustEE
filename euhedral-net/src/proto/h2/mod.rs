@@ -917,6 +917,14 @@ impl H2Conn {
         self.peer_goaway
     }
 
+    /// Returns `true` once Phase 2 final `GOAWAY` has been queued (or the connection has hit a
+    /// fatal error) so no higher-numbered peer streams will be accepted.
+    #[inline]
+    pub fn is_goaway_finalized(&self) -> bool {
+        matches!(self.goaway_phase, GoAwayPhase::Phase2FinalSent { .. })
+            || self.fatal_error.is_some()
+    }
+
     /// Returns `true` when graceful shutdown completed (`GOAWAY` phase 2 sent or peer `GOAWAY`
     /// received), no streams remain active, and all outbound bytes have been flushed.
     #[inline]
