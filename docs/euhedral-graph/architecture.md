@@ -41,7 +41,7 @@ mechanism.
 flowchart TB
   user["Graph user<br/>(any thread)"]
   sg["StageGraph<br/>(stages, graph kill<br/>flag, pool of Runs)"]
-  gwp["TrackedWorkPool<br/>(live units count,<br/>refusing flag,<br/>optional handle<br/>for dead letters)"]
+  gwp["TrackedWorkPool<br/>(DrainCount live units<br/>and closing flag,<br/>optional handle<br/>for dead letters)"]
   wp["WorkPool: router<br/>and frame pool<br/>(frames for reuse,<br/>the sources)"]
   ws0["WorkSource 0<br/>(MPSC queue,<br/>Deferred heaps:<br/>one per lane,<br/>one by deadline)"]
   wsn["WorkSources<br/>1 to N-1<br/>(the same each)"]
@@ -204,7 +204,7 @@ flowchart TB
   end
 
   subgraph l0["Below the crate"]
-    ds["euhedral-<br/>data-structures<br/>(MpscQueue,<br/>SharedPool,<br/>TakeAllStack, Owned)"]
+    ds["euhedral-<br/>data-structures<br/>(MpscQueue,<br/>SharedPool, DrainCount,<br/>TakeAllStack, Owned)"]
     hw["euhedral-<br/>hardware-utils<br/>(ThreadUsage,<br/>affinity)"]
     corem["euhedral-core<br/>(ControlPlaneLattice,<br/>Workers,<br/>LatticeSource,<br/>FrameSink,<br/>StepFrame,<br/>FrameManager,<br/>DeadLetterHandle)"]
   end
@@ -242,7 +242,7 @@ plain and needs no lock.
 | `GraphFrame` | The one frame type of a graph. It runs a stage, or waits for a stage's timeline or host work, an edge from another quantum, or the quantum's retirement, then carries on in place as the next piece of work (offered through the router), waits, or goes back to the pool. | The lattice. | One worker at a time. |
 | `ExternalEdge`, `QuantumRef` | Links a stage of a later quantum to a stage of an earlier one. The reference keeps the earlier quantum from retiring while a later one may link to it. | The user, at `start`. | Yes. |
 | `Gate` | A stage holds itself until something outside releases or fails the gate; the stage then runs once. | Any thread releases. | Yes. |
-| `TrackedWorkPool` | A `WorkPool` plus live-unit tracking (`admit`, `retire`, `live`), graceful and forced completion, and the stranding rule for frames refused by a completed pool (dead-letter queue if a handle is set, else leak without dropping on the calling thread). | `StageGraph`, higher layers, and host-fire resumptions. | Yes. |
+| `TrackedWorkPool` | A `WorkPool` plus live-unit tracking (`admit`, `admit_follow_up`, `retire`, `live`, `is_closing`), graceful and forced completion, and the stranding rule for frames refused by a completed pool (dead-letter queue if a handle is set, else leak without dropping on the calling thread). | `StageGraph`, higher layers, and host-fire resumptions. | Yes. |
 | `WorkPool` | Builds the `WorkSource`s and one pool of reusable frames, and routes a frame to the source its routing hash picks. `complete()` refuses further offers, completes the sources and drops what they hold, plainly. Generic: it knows nothing of graphs. Can also hand out each partition's frames in offer order (the graph does not use this). | Any thread offers. | Yes. |
 | `WorkSource` | One partition, attached to the lattice for the pool's life. It owns the partition's MPSC queue (both ends) and its `Deferred` as plain state. Each visit: release heap tops that are ready or killed, call the optional readiness check (on a `request`), then pop the queue (a frame that waits goes into a heap, any other goes out). | Lattice workers: `request`, `pull`. Any thread offers. | Yes: one worker at a time inside; offers from any thread. |
 | `Deferred` | The frames that wait inside one `WorkSource`: one heap per lane ordered by marker, one heap ordered by deadline. | Only its `WorkSource`. | Plain state. |
@@ -261,6 +261,7 @@ plain and needs no lock.
 | `Clock` | Where the pool, the sources and the graph read the time. Opaque: made with `wall()`, or in tests with a stepped clock. Clones share the time. | `WorkSource`, `StageGraph`. | Yes. |
 | `ThreadUsage` | Reads the CPU time of the calling thread. Lives in `euhedral-hardware-utils`; the crate re-exports it. | Any thread, for itself. | Yes. |
 
-Used from `euhedral-data-structures` (not part of this crate): `TakeAllStack` (the parked frames
-of a `HostCell`, and the stacks external edges wait on) and `Owned` (a cell with one owner at a
-time, for the plain fields of a `Run`).
+Used from `euhedral-data-structures` (not part of this crate): `DrainCount` (live-unit and
+graceful-drain counter for `TrackedWorkPool`), `TakeAllStack` (the parked frames of a `HostCell`,
+and the stacks external edges wait on) and `Owned` (a cell with one owner at a time, for the
+plain fields of a `Run`).
