@@ -403,8 +403,8 @@ fn close_while_pushing_drops_or_delivers_every_frame() {
         }
         assert!(closer.join().unwrap());
         let delivered = held.kept.lock().unwrap().len();
-        let (executed, finalized, failed, dropped) = counts.snapshot();
-        assert_eq!((executed, finalized, failed), (0, 0, 0));
+        let (executed, finalized, failed, recycled, dropped) = counts.snapshot();
+        assert_eq!((executed, finalized, failed, recycled), (0, 0, 0, 0));
         assert_eq!(
             delivered + dropped,
             150,

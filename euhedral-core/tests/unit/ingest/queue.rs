@@ -711,7 +711,7 @@ fn frames_queued_when_the_source_drops_are_dropped_plainly() {
     sink.complete();
     assert_eq!(
         counts.snapshot(),
-        (0, 0, 0, 0),
+        (0, 0, 0, 0, 0),
         "a complete sink keeps its queue"
     );
     drop(sink);

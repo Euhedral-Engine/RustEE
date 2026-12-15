@@ -801,7 +801,11 @@ fn a_closed_cache_queues_new_frames_without_finalizing_and_drops_them_plainly() 
     let counts = Arc::new(LifecycleCounts::default());
     victim.push(LifecycleFrame::new(2, &counts));
     victim.push(LifecycleFrame::killed(3, &counts));
-    assert_eq!(counts.snapshot(), (0, 0, 0, 0), "queued without finalizing");
+    assert_eq!(
+        counts.snapshot(),
+        (0, 0, 0, 0, 0),
+        "queued without finalizing"
+    );
     assert_eq!(victim.local_cache_count(), 3);
     assert_eq!(victim.drop_queued(), 3);
     counts.assert_plainly_dropped(2);
@@ -882,18 +886,27 @@ fn a_retired_lane_queues_frames_without_finalizing_and_frees_on_drop() {
     first.push(lifecycle_with_hash(2, 2, &counts));
     assert_eq!(first.local_cache_count(), 1);
     assert_eq!(second.local_cache_count(), 1);
-    assert_eq!(counts.snapshot(), (0, 0, 0, 0));
+    assert_eq!(counts.snapshot(), (0, 0, 0, 0, 0));
 
     first.close();
     first.push(lifecycle_with_hash(3, 2, &counts));
     first.push(lifecycle_with_hash(4, 3, &counts));
     assert_eq!(first.local_cache_count(), 2);
     assert_eq!(second.local_cache_count(), 2);
-    assert_eq!(counts.snapshot(), (0, 0, 0, 0));
+    assert_eq!(counts.snapshot(), (0, 0, 0, 0, 0));
 
     assert_eq!(first.drop_queued(), 2);
     assert_eq!(second.drop_queued(), 2);
     counts.assert_plainly_dropped(4);
+
+    // Remaining frames queued in a closed cache are freed plainly on Drop with zero lifecycle calls.
+    first.push(lifecycle_with_hash(5, 2, &counts));
+    first.push(lifecycle_with_hash(6, 3, &counts));
+    assert_eq!(counts.snapshot(), (0, 0, 0, 0, 4));
+    drop(first);
+    drop(second);
+    drop(directory);
+    counts.assert_plainly_dropped(6);
 }
 
 #[test]

@@ -12,16 +12,18 @@ pub(crate) struct LifecycleCounts {
     pub(crate) executed: AtomicUsize,
     pub(crate) do_finally: AtomicUsize,
     pub(crate) do_finally_with_error: AtomicUsize,
+    pub(crate) recycled: AtomicUsize,
     pub(crate) dropped: AtomicUsize,
 }
 
 impl LifecycleCounts {
-    /// Returns `(executed, do_finally, do_finally_with_error, dropped)`.
-    pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize) {
+    /// Returns `(executed, do_finally, do_finally_with_error, recycled, dropped)`.
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
         (
             self.executed.load(Ordering::SeqCst),
             self.do_finally.load(Ordering::SeqCst),
             self.do_finally_with_error.load(Ordering::SeqCst),
+            self.recycled.load(Ordering::SeqCst),
             self.dropped.load(Ordering::SeqCst),
         )
     }
@@ -29,8 +31,8 @@ impl LifecycleCounts {
     pub(crate) fn assert_plainly_dropped(&self, expected: usize) {
         assert_eq!(
             self.snapshot(),
-            (0, 0, 0, expected),
-            "expected plain drop with zero lifecycle calls (executed, do_finally, do_finally_with_error, dropped)"
+            (0, 0, 0, 0, expected),
+            "expected plain drop with zero lifecycle calls (executed, do_finally, do_finally_with_error, recycled, dropped)"
         );
     }
 }
@@ -97,6 +99,10 @@ impl Frame for LifecycleFrame {
             .counts
             .do_finally_with_error
             .fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn recycle(frame: TypedFrame<Self>) {
+        frame.counts.recycled.fetch_add(1, Ordering::SeqCst);
     }
 }
 

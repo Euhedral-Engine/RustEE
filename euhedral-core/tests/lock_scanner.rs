@@ -35,14 +35,12 @@ const JAVA_BACKOFF: &str = "JAVA-BACKOFF";
 const EXECUTOR_LIFECYCLE: &str = "EXECUTOR-LIFECYCLE";
 
 /// The only library files permitted to use `EXECUTOR-LIFECYCLE` on `clippy::disallowed_methods`:
-/// `AbstractExecutor`, `DefaultExecutor`, and internal `Frame`/`Stepper` trait implementations.
+/// `AbstractExecutor`, `DefaultExecutor`, and the core `Frame`/`Stepper` trait implementations.
 const EXECUTOR_LIFECYCLE_FILES: &[&str] = &[
     "euhedral-core/src/generics/executor.rs",
     "euhedral-core/src/impls/default_executor.rs",
     "euhedral-core/src/frames/mod.rs",
     "euhedral-core/src/frames/step.rs",
-    "euhedral-core/src/frames/callback.rs",
-    "euhedral-core/src/frames/once.rs",
 ];
 
 /// Types that make a lock, a wait, or a channel.
@@ -430,6 +428,37 @@ fn next_silencer(text: &str, from: usize) -> Option<(usize, usize)> {
         .min()
 }
 
+/// Whether the attribute enclosing `before` is an inner attribute (`#![...]`), including inner
+/// `cfg_attr(..., allow/expect(...))`.
+fn is_inner_attribute(before: &str) -> bool {
+    let mut bracket = 0_usize;
+    let mut in_string = false;
+    let bytes = before.as_bytes();
+    let mut at = bytes.len();
+    while at > 0 {
+        at -= 1;
+        match bytes[at] {
+            b'"' => {
+                let mut backslashes = 0;
+                let mut check = at;
+                while check > 0 && bytes[check - 1] == b'\\' {
+                    backslashes += 1;
+                    check -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    in_string = !in_string;
+                }
+            }
+            _ if in_string => {}
+            b']' => bracket += 1,
+            b'[' if bracket > 0 => bracket -= 1,
+            b'[' => return before[..at].trim_end().ends_with("#!"),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The problems in one library source: an `allow` or `expect` of a disallowed type or call (by name or by a group
 /// that holds the lint) with no explanation, and a type alias of a lock type.
 fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
@@ -447,7 +476,7 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
             .iter()
             .any(|lint| *lint != "clippy::disallowed_methods" && SILENCING.contains(lint));
         let before = text[..start].trim_end();
-        let file_level = before.ends_with("#![");
+        let file_level = is_inner_attribute(before);
         let test_only = before.ends_with("test,") && before.contains("cfg_attr(");
         let line = text[..start].matches('\n').count() + 1;
         if test_only || (file_level && EXEMPT_FILES.contains(&path)) {
@@ -739,6 +768,8 @@ fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
         );
     }
     for rejected in [
+        "euhedral-core/src/frames/callback.rs",
+        "euhedral-core/src/frames/once.rs",
         "euhedral-core/src/ingest/queue.rs",
         "euhedral-core/src/control_plane/cache.rs",
         "euhedral-core/src/flow_control/vertex.rs",
@@ -749,14 +780,28 @@ fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
         "euhedral-core/src/ingest/pipeline_runner.rs",
         "euhedral-graph/src/stage_graph.rs",
     ] {
-        let found = problems(rejected, ok, audit);
-        assert_eq!(found.len(), 1, "{rejected}: {found:?}");
-        assert!(
-            found[0].contains("allowed only in executor and internal frame implementations"),
-            "{rejected}: {found:?}"
-        );
+        for attr in [
+            ok,
+            "#[expect(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
+        ] {
+            let found = problems(rejected, attr, audit);
+            assert_eq!(found.len(), 1, "{rejected}: {found:?}");
+            assert!(
+                found[0].contains("allowed only in executor and internal frame implementations"),
+                "{rejected}: {found:?}"
+            );
+        }
     }
     let allowed = "euhedral-core/src/generics/executor.rs";
+    assert!(
+        problems(
+            allowed,
+            "#[cfg_attr(all(), allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\"))]\nfn a() {}\n",
+            audit
+        )
+        .is_empty(),
+        "outer cfg_attr allow on an allowlisted file is item-level"
+    );
     for bad in [
         "#[allow(clippy::disallowed_types, reason = \"EXECUTOR-LIFECYCLE: x\")]\nstruct A;\n",
         "#[allow(clippy::disallowed_types, clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
@@ -764,10 +809,19 @@ fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
         "#[allow(clippy::all, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
         "#[allow(clippy::restriction, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
         "#[allow(warnings, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
-        "#![allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\n",
     ] {
         let found = problems(allowed, bad, audit);
         assert_eq!(found.len(), 1, "{bad}: {found:?}");
+    }
+    for inner in [
+        "#![allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\n",
+        "#![expect(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\n",
+        "#![cfg_attr(all(), allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\"))]\n",
+        "#![cfg_attr(all(), expect(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\"))]\n",
+    ] {
+        let found = problems(allowed, inner, audit);
+        assert_eq!(found.len(), 1, "{inner}: {found:?}");
+        assert!(found[0].contains("on an inner allow"), "{inner}: {found:?}");
     }
 }
 

@@ -261,7 +261,7 @@ fn a_frame_without_an_active_downstream_is_refused_or_dropped_plainly() {
     assert_eq!(refused.header().id_hash(), 1);
     assert_eq!(
         counts.snapshot(),
-        (0, 0, 0, 0),
+        (0, 0, 0, 0, 0),
         "try_push refuses untouched"
     );
     vertex.push(refused);

@@ -73,6 +73,11 @@ impl<T: Send + 'static, R: Send + 'static> CallbackFrame<T, R> {
         self.ret_val = None;
         std::mem::replace(&mut self.payload, payload)
     }
+
+    fn return_to_pool(mut frame: TypedFrame<Self>) {
+        frame.ret_val = None;
+        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
+    }
 }
 
 impl<T, R> Frame for CallbackFrame<T, R>
@@ -86,23 +91,18 @@ where
     }
 
     /// Hands a frame that ran to the receiver; returns one that did not to its pool.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "EXECUTOR-LIFECYCLE: CallbackFrame::do_finally recycles an unexecuted frame"
-    )]
     fn do_finally(frame: TypedFrame<Self>) {
         if frame.ret_val.is_some() {
             let receiver = Arc::clone(&frame.receiver);
             receiver.push(frame);
         } else {
-            frame.recycle();
+            Self::return_to_pool(frame);
         }
     }
 
     /// Clears the result and returns the frame to its pool, if it has one.
-    fn recycle(mut frame: TypedFrame<Self>) {
-        frame.ret_val = None;
-        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
+    fn recycle(frame: TypedFrame<Self>) {
+        Self::return_to_pool(frame);
     }
 }
 
