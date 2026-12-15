@@ -38,7 +38,7 @@ impl<F: FnOnce(bool) + Send + 'static> OnceFrame<F> {
     /// Takes the pending continuation and invokes it with `false`.
     ///
     /// Returns `true` if the continuation ran, or `false` if it had already executed or been
-    /// cancelled.
+    /// canceled.
     pub fn cancel(&mut self) -> bool {
         if let Some(run) = self.run.take() {
             run(false);

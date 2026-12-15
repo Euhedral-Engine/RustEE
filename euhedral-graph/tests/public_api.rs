@@ -875,14 +875,14 @@ fn once_frame_implements_deferrable_and_cancels_on_stranded() {
     _assert_deferrable::<OnceFrame<fn(bool)>>();
 
     let ran = Arc::new(AtomicUsize::new(0));
-    let cancelled = Arc::new(AtomicUsize::new(0));
+    let canceled = Arc::new(AtomicUsize::new(0));
     let ran_cb = Arc::clone(&ran);
-    let cancelled_cb = Arc::clone(&cancelled);
+    let canceled_cb = Arc::clone(&canceled);
     let mut frame = OnceFrame::new(1, move |did_run| {
         if did_run {
             ran_cb.fetch_add(1, Ordering::Relaxed);
         } else {
-            cancelled_cb.fetch_add(1, Ordering::Relaxed);
+            canceled_cb.fetch_add(1, Ordering::Relaxed);
         }
     });
 
@@ -891,10 +891,10 @@ fn once_frame_implements_deferrable_and_cancels_on_stranded() {
 
     frame.stranded();
     assert_eq!(ran.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(canceled.load(Ordering::Relaxed), 1);
 
     frame.stranded();
     drop(frame);
     assert_eq!(ran.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(canceled.load(Ordering::Relaxed), 1);
 }

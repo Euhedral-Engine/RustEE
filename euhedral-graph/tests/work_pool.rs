@@ -3211,15 +3211,15 @@ fn once_frame_through_work_pool_executes_strands_refuses_and_handles_kill() {
 
     let make_once = |id: u64,
                      ran: &Arc<AtomicU64>,
-                     cancelled: &Arc<AtomicU64>,
+                     canceled: &Arc<AtomicU64>,
                      kill: Option<Arc<AtomicBool>>| {
         let ran = Arc::clone(ran);
-        let cancelled = Arc::clone(cancelled);
+        let canceled = Arc::clone(canceled);
         let cb: Box<dyn FnOnce(bool) + Send> = Box::new(move |did_run| {
             if did_run {
                 ran.fetch_add(1, Ordering::Relaxed);
             } else {
-                cancelled.fetch_add(1, Ordering::Relaxed);
+                canceled.fetch_add(1, Ordering::Relaxed);
             }
         });
         OnceFrame::with_header(FrameHeader::with_kill_switch(id, kill), cb)
@@ -3231,10 +3231,7 @@ fn once_frame_through_work_pool_executes_strands_refuses_and_handles_kill() {
             0,
             Clock::stepped(StepClock::new()),
             |_recycler| {
-                FrameFactory::new(
-                    |id, cb| OnceFrame::new(id, cb),
-                    |_cb, _frame: &mut TypedFrame<BoxOnce>| {},
-                )
+                FrameFactory::new(OnceFrame::new, |_cb, _frame: &mut TypedFrame<BoxOnce>| {})
             },
         )
         .with_frame_capacity(0);
@@ -3244,10 +3241,10 @@ fn once_frame_through_work_pool_executes_strands_refuses_and_handles_kill() {
     let executor = DefaultExecutor::new();
 
     // 1. Executing OnceFrames through WorkPool calls continuation with true.
-    let (ran, cancelled) = (gauge(), gauge());
+    let (ran, canceled) = (gauge(), gauge());
     let pool = make_pool();
-    pool.offer(0, make_once(1, &ran, &cancelled, None)).unwrap();
-    pool.offer(1, make_once(2, &ran, &cancelled, None)).unwrap();
+    pool.offer(0, make_once(1, &ran, &canceled, None)).unwrap();
+    pool.offer(1, make_once(2, &ran, &canceled, None)).unwrap();
     for source in pool.sources() {
         let mut taken = Vec::new();
         source.pull(&mut |f| taken.push(f), &mut |_| false, u64::MAX);
@@ -3256,74 +3253,74 @@ fn once_frame_through_work_pool_executes_strands_refuses_and_handles_kill() {
         }
     }
     assert_eq!(ran.load(Ordering::Relaxed), 2);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled.load(Ordering::Relaxed), 0);
 
     // 2. A killed OnceFrame pulled from WorkPool and finalized by an executor calls false once.
-    let (ran, cancelled) = (gauge(), gauge());
+    let (ran, canceled) = (gauge(), gauge());
     let kill = Arc::new(AtomicBool::new(false));
-    let mut killed = make_once(3, &ran, &cancelled, Some(Arc::clone(&kill)));
+    let mut killed = make_once(3, &ran, &canceled, Some(Arc::clone(&kill)));
     killed.kill();
     pool.offer(0, killed).unwrap();
     let mut taken = Vec::new();
     pool.sources()[0].pull(&mut |f| taken.push(f), &mut |_| false, u64::MAX);
     assert_eq!(taken.len(), 1);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled.load(Ordering::Relaxed), 0);
     executor.run(taken.pop().unwrap());
     assert_eq!(ran.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 1);
+    assert_eq!(canceled.load(Ordering::Relaxed), 1);
 
     // 3. Refusing a OnceFrame on an out-of-range partition returns Err(frame) untouched.
-    let (ran, cancelled) = (gauge(), gauge());
+    let (ran, canceled) = (gauge(), gauge());
     let refused = pool
-        .offer(99, make_once(4, &ran, &cancelled, None))
+        .offer(99, make_once(4, &ran, &canceled, None))
         .unwrap_err();
     assert_eq!(ran.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled.load(Ordering::Relaxed), 0);
     drop(refused);
     assert_eq!(ran.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled.load(Ordering::Relaxed), 0);
 
     // 4. Closing WorkPool with held OnceFrames calls Deferrable::stranded -> false once.
-    let (ran, cancelled) = (gauge(), gauge());
-    pool.offer(0, make_once(5, &ran, &cancelled, None)).unwrap();
-    pool.offer(1, make_once(6, &ran, &cancelled, None)).unwrap();
+    let (ran, canceled) = (gauge(), gauge());
+    pool.offer(0, make_once(5, &ran, &canceled, None)).unwrap();
+    pool.offer(1, make_once(6, &ran, &canceled, None)).unwrap();
     pool.complete();
     assert_eq!(ran.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 2);
+    assert_eq!(canceled.load(Ordering::Relaxed), 2);
 
     // 5. Refusing a OnceFrame on a closed WorkPool returns Err(frame) untouched (even on drop).
-    let (ran_closed, cancelled_closed) = (gauge(), gauge());
+    let (ran_closed, canceled_closed) = (gauge(), gauge());
     let refused_closed = pool
-        .offer(0, make_once(7, &ran_closed, &cancelled_closed, None))
+        .offer(0, make_once(7, &ran_closed, &canceled_closed, None))
         .unwrap_err();
     assert_eq!(ran_closed.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled_closed.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled_closed.load(Ordering::Relaxed), 0);
     drop(refused_closed);
     assert_eq!(ran_closed.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled_closed.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled_closed.load(Ordering::Relaxed), 0);
     // Dropping the closed pool does not invoke stranded continuations a second time.
     drop(pool);
-    assert_eq!(cancelled.load(Ordering::Relaxed), 2);
+    assert_eq!(canceled.load(Ordering::Relaxed), 2);
 
     // 6. Standalone WorkSource: close invokes stranded once, and refusal after close calls nothing.
-    let (ran_src, cancelled_src) = (gauge(), gauge());
+    let (ran_src, canceled_src) = (gauge(), gauge());
     let source =
         WorkSource::<BoxOnce>::new(WorkSourceSpec::new(0, Clock::stepped(StepClock::new())))
             .unwrap();
     source
-        .offer(make_once(8, &ran_src, &cancelled_src, None))
+        .offer(make_once(8, &ran_src, &canceled_src, None))
         .unwrap();
     source.close();
     assert_eq!(ran_src.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled_src.load(Ordering::Relaxed), 1);
+    assert_eq!(canceled_src.load(Ordering::Relaxed), 1);
 
-    let (ran_ref, cancelled_ref) = (gauge(), gauge());
+    let (ran_ref, canceled_ref) = (gauge(), gauge());
     let refused_src = source
-        .offer(make_once(9, &ran_ref, &cancelled_ref, None))
+        .offer(make_once(9, &ran_ref, &canceled_ref, None))
         .unwrap_err();
     drop(refused_src);
     assert_eq!(ran_ref.load(Ordering::Relaxed), 0);
-    assert_eq!(cancelled_ref.load(Ordering::Relaxed), 0);
+    assert_eq!(canceled_ref.load(Ordering::Relaxed), 0);
     drop(source);
-    assert_eq!(cancelled_src.load(Ordering::Relaxed), 1);
+    assert_eq!(canceled_src.load(Ordering::Relaxed), 1);
 }
