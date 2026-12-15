@@ -11,20 +11,20 @@ use crate::worlds::{World, resolve_world};
 
 /// One dependency of the fixture: (name, dev, path member, features); the feature `!default` is `default-features = false`
 /// and `?optional` is `optional = true`.
-type FixtureDep<'a> = (&'a str, bool, Option<&'a str>, &'a [&'a str]);
+pub(crate) type FixtureDep<'a> = (&'a str, bool, Option<&'a str>, &'a [&'a str]);
 
-struct Fixture<'a> {
-    name: &'a str,
-    features: &'a [(&'a str, &'a [&'a str])],
-    deps: Vec<FixtureDep<'a>>,
-    tests: &'a [&'a str],
+pub(crate) struct Fixture<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) features: &'a [(&'a str, &'a [&'a str])],
+    pub(crate) deps: Vec<FixtureDep<'a>>,
+    pub(crate) tests: &'a [&'a str],
 }
 
 /// A workspace of:
 /// - `example-memory`, with `cuda`;
 /// - `user`, whose `cuda` turns on `example-memory/cuda`, with the test `t`;
 /// - `plain`, which has a `testing` feature its own dev-dependency on itself turns on, with the test `p`, linking neither.
-fn members<'a>() -> Vec<Fixture<'a>> {
+pub(crate) fn members<'a>() -> Vec<Fixture<'a>> {
     vec![
         Fixture {
             name: "example-memory",
@@ -48,7 +48,7 @@ fn members<'a>() -> Vec<Fixture<'a>> {
 }
 
 /// `cargo metadata --no-deps` for `members` under `root`, with `sep` as the path separator.
-fn metadata(members: &[Fixture], root: &str, sep: &str) -> String {
+pub(crate) fn metadata(members: &[Fixture], root: &str, sep: &str) -> String {
     let path = |parts: &[&str]| json_str(&parts.join(sep));
     let list = |items: &[&str]| {
         format!(
@@ -119,7 +119,7 @@ fn metadata(members: &[Fixture], root: &str, sep: &str) -> String {
 }
 
 /// The producer's device: `example-memory/cuda` opens the card.
-fn config() -> Config {
+pub(crate) fn config() -> Config {
     Config {
         device: Some(Device {
             member: Some("example-memory".to_owned()),
@@ -151,7 +151,7 @@ fn files(members: &[Fixture]) -> BTreeMap<String, String> {
 }
 
 /// The rule named `name` in a BUILD file.
-fn rule<'a>(file: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn rule<'a>(file: &'a str, name: &str) -> Option<&'a str> {
     let at = file.find(&format!("    name = \"{name}\",\n"))?;
     let start = file[..at - 1].rfind('\n').map_or(0, |i| i + 1);
     let end = at + file[at..].find("\n)\n")? + 3;
@@ -452,7 +452,7 @@ fn a_member_inherits_the_workspace_lints() {
 #[test]
 fn each_package_metadata_key_reaches_its_target() {
     let bin = r#"{"name":"tool","kind":["bin"],"crate_types":["bin"],"src_path":"/w/app/src/main.rs","edition":"2024","test":true,"doctest":false}"#;
-    let bazel = r#"{"bazel":{"test":{"t":{"cpus":4,"workspace_sources":true,"cargo":true,"size":"large","timeout":"long","data":["//:scripts/x.py"],"env":{"SCRIPT":"$(rootpath //:scripts/x.py)"}}},"bin":{"tool":{"root_alias":"tool","cpus":2,"size":"small","timeout":"short","env":{"HOST":"x"},"data":["//:fixtures"]}}}}"#;
+    let bazel = r#"{"bazel":{"test":{"t":{"cpus":4,"tags":["manual","a","manual"],"workspace_sources":true,"cargo":true,"size":"large","timeout":"long","data":["//:scripts/x.py"],"env":{"SCRIPT":"$(rootpath //:scripts/x.py)"}}},"bin":{"tool":{"root_alias":"tool","tags":["manual"],"cpus":2,"size":"small","timeout":"short","env":{"HOST":"x"},"data":["//:fixtures"]}}}}"#;
     let metadata = metadata(&git_dependency_user(), "/w", "/")
         .replacen("\"targets\":[", &format!("\"targets\":[{bin},"), 1)
         .replacen("\"metadata\":null", &format!("\"metadata\":{bazel}"), 1);
@@ -466,7 +466,10 @@ fn each_package_metadata_key_reaches_its_target() {
     let files = generate(&ws).expect("generates");
     let app = &files["app/BUILD.bazel"];
     let test = rule(app, "t_test").expect("the test");
-    assert!(test.contains("\"cpu:4\""), "{test}");
+    assert!(
+        test.contains("\"a\",\n        \"cpu:4\",\n        \"manual\","),
+        "{test}"
+    );
     assert!(test.contains("size = \"large\""), "{test}");
     assert!(test.contains("timeout = \"long\""), "{test}");
     assert!(test.contains("\"//:scripts/x.py\""), "{test}");
@@ -486,7 +489,9 @@ fn each_package_metadata_key_reaches_its_target() {
     );
     // The keys belong to the test they name: the device world's copy of it gets them, other targets do not.
     assert!(
-        rule(app, "t_cuda_test").is_some_and(|r| r.contains("\"cpu:4\"")),
+        rule(app, "t_cuda_test").is_some_and(|r| r.contains("\"cpu:4\"")
+            && r.contains("\"manual\"")
+            && r.contains("\"gpu\"")),
         "{app}"
     );
     assert!(
@@ -501,6 +506,9 @@ fn each_package_metadata_key_reaches_its_target() {
     assert!(bin_test.contains("timeout = \"short\""), "{bin_test}");
     assert!(bin_test.contains("\"HOST\": \"x\""), "{bin_test}");
     assert!(!bin_test.contains("cpu:2"), "{bin_test}");
+    assert!(bin_test.contains("\"manual\""), "{bin_test}");
+    let tool = rule(app, "tool").expect("the binary");
+    assert!(!tool.contains("manual"), "{tool}");
     assert!(!bin_test.contains("//:fixtures"), "{bin_test}");
     // The package's config `test_data` gives the bin test its `//:testdata` as before; the bin table does not.
     assert!(
@@ -525,6 +533,28 @@ fn app_build(bazel: &str) -> Result<BTreeMap<String, String>, String> {
         config,
     )?;
     generate(&ws)
+}
+
+#[test]
+fn a_tag_that_cannot_be_kept_is_refused_naming_the_test_the_key_and_the_value() {
+    for (value, shown) in [
+        (r#"[""]"#, "``"),
+        (r#"["a b"]"#, "`a b`"),
+        (r#"["a\tb"]"#, "`a\tb`"),
+        (r#"["cpu:2"]"#, "`cpu:2`"),
+        (r#"["gpu"]"#, "`gpu`"),
+        (r#"["external"]"#, "`external`"),
+        (r#"[3]"#, "`3` is not a string"),
+        (r#""manual""#, "`manual` is not a list"),
+    ] {
+        let bazel = format!(r#"{{"test":{{"t":{{"tags":{value}}}}}}}"#);
+        let error = app_build(&bazel).expect_err(value);
+        assert!(
+            error.contains("app's [package.metadata.bazel].test.t.tags"),
+            "{value}: {error}"
+        );
+        assert!(error.contains(shown), "{value}: {error}");
+    }
 }
 
 #[test]
@@ -1240,5 +1270,342 @@ fn a_cdylib_alone_or_a_staticlib_library_is_refused_naming_its_crate_type() {
     ] {
         let error = generate_text(&user_library(kind, crate_types)).expect_err("refused");
         assert!(error.contains(named), "{error}");
+    }
+}
+
+#[test]
+fn the_lib_table_sets_the_unit_tests_size_and_timeout() {
+    let files = app_build(r#"{"lib":{"size":"large","timeout":"long"}}"#).expect("generates");
+    let unit = rule(&files["app/BUILD.bazel"], "unit_test").expect("the unit test");
+    assert!(unit.contains("size = \"large\""), "{unit}");
+    assert!(unit.contains("timeout = \"long\""), "{unit}");
+}
+
+#[test]
+fn the_lib_table_tags_merge_into_the_unit_tests_tags_and_an_owned_tag_is_refused() {
+    let files = app_build(r#"{"lib":{"tags":["manual","a"]}}"#).expect("generates");
+    let unit = rule(&files["app/BUILD.bazel"], "unit_test").expect("the unit test");
+    assert!(unit.contains("\"manual\""), "{unit}");
+    assert!(unit.contains("\"a\""), "{unit}");
+    let error = app_build(r#"{"lib":{"tags":["gpu"]}}"#).expect_err("gpu is the generator's");
+    assert!(
+        error.contains("app's [package.metadata.bazel].lib.tags"),
+        "{error}"
+    );
+    assert!(error.contains("`gpu`"), "{error}");
+}
+
+#[test]
+fn the_lib_table_env_and_data_reach_the_unit_test() {
+    let files = app_build(
+        r#"{"lib":{"data":["//:scripts/x.py"],"env":{"SCRIPT":"$(rootpath //:scripts/x.py)"}}}"#,
+    )
+    .expect("generates");
+    let unit = rule(&files["app/BUILD.bazel"], "unit_test").expect("the unit test");
+    assert!(unit.contains("\"//:scripts/x.py\""), "{unit}");
+    assert!(
+        unit.contains("\"SCRIPT\": \"$(rootpath //:scripts/x.py)\""),
+        "{unit}"
+    );
+    assert!(unit.contains("\"CARGO_MANIFEST_DIR\": \"app\""), "{unit}");
+}
+
+#[test]
+fn the_lib_table_refuses_features_and_root_alias_naming_the_package_and_the_key() {
+    for key in ["features", "root_alias"] {
+        let value = if key == "features" {
+            r#"["fast"]"#
+        } else {
+            r#""x""#
+        };
+        let error = app_build(&format!(r#"{{"lib":{{"{key}":{value}}}}}"#)).expect_err(key);
+        assert!(
+            error.contains("app's [package.metadata.bazel].lib"),
+            "{error}"
+        );
+        assert!(error.contains(&format!("lib.{key}")), "{error}");
+    }
+}
+
+#[test]
+fn the_lib_table_refuses_an_unknown_key_naming_the_package_and_the_key() {
+    let error = app_build(r#"{"lib":{"nope":1}}"#).expect_err("unknown");
+    assert!(
+        error.contains("app's [package.metadata.bazel].lib"),
+        "{error}"
+    );
+    assert!(error.contains("`nope`"), "{error}");
+}
+
+#[test]
+fn the_lib_table_is_refused_where_the_library_has_no_unit_test() {
+    let metadata = metadata(&git_dependency_user(), "/w", "/").replacen(
+        r#""kind":["lib"],"crate_types":["lib"],"src_path":"/w/app/src/lib.rs","edition":"2024","test":true"#,
+        r#""kind":["lib"],"crate_types":["lib"],"src_path":"/w/app/src/lib.rs","edition":"2024","test":false"#,
+        1,
+    );
+    let metadata = metadata.replacen(
+        "\"metadata\":null",
+        r#""metadata":{"bazel":{"lib":{"size":"large"}}}"#,
+        1,
+    );
+    let config = Config::parse(GIT_DEPENDENCY_CONFIG).expect("the configuration parses");
+    let error = load(
+        &json::parse(&metadata).expect("json"),
+        &|_| Ok("[package]\n".to_owned()),
+        config,
+    )
+    .expect_err("the library has no unit test");
+    assert!(
+        error.contains("app's [package.metadata.bazel].lib"),
+        "{error}"
+    );
+    assert!(error.contains("app has no library unit test"), "{error}");
+}
+
+#[test]
+fn the_lib_table_stays_off_the_doc_test() {
+    let files = app_build(r#"{"lib":{"size":"large","tags":["manual"]}}"#).expect("generates");
+    let doc = rule(&files["app/BUILD.bazel"], "doc_test").expect("the doc test");
+    assert!(!doc.contains("size ="), "{doc}");
+    assert!(!doc.contains("\"manual\""), "{doc}");
+}
+
+#[test]
+fn the_lib_table_cpus_tags_the_unit_test() {
+    let files = app_build(r#"{"lib":{"cpus":4}}"#).expect("generates");
+    let unit = rule(&files["app/BUILD.bazel"], "unit_test").expect("the unit test");
+    assert!(unit.contains("\"cpu:4\""), "{unit}");
+}
+
+#[test]
+fn the_lib_table_is_refused_where_the_package_has_no_library() {
+    let metadata = metadata(&git_dependency_user(), "/w", "/")
+        .replacen(
+            r#"{"name":"app","kind":["lib"],"crate_types":["lib"],"src_path":"/w/app/src/lib.rs","edition":"2024","test":true,"doctest":true},"#,
+            "",
+            1,
+        )
+        .replacen(
+            "\"metadata\":null",
+            r#""metadata":{"bazel":{"lib":{"size":"large"}}}"#,
+            1,
+        );
+    let config = Config::parse(GIT_DEPENDENCY_CONFIG).expect("the configuration parses");
+    let error = load(
+        &json::parse(&metadata).expect("json"),
+        &|_| Ok("[package]\n".to_owned()),
+        config,
+    )
+    .expect_err("the package has no library");
+    assert!(
+        error.contains("app's [package.metadata.bazel].lib"),
+        "{error}"
+    );
+    assert!(error.contains("app has no library unit test"), "{error}");
+}
+
+/// Generates `members` under `config`, with each `(member, text)` of `roots` as that member's crate root and every
+/// other file read as an empty manifest, the lock as an empty crate lock and `MODULE.bazel` with the crate hub.
+fn generate_with_roots(
+    members: &[Fixture],
+    config: &str,
+    roots: &[(&str, &str)],
+) -> Result<BTreeMap<String, String>, String> {
+    let metadata = json::parse(&metadata(members, "/w", "/")).expect("json");
+    let config = Config::parse(config).expect("the configuration parses");
+    let read = |path: &str| {
+        let root = roots
+            .iter()
+            .find(|(member, _)| path == format!("{member}/src/lib.rs"));
+        Ok(if path == "l.json" {
+            "{\"crates\":{}}"
+        } else if path == "MODULE.bazel" {
+            MODULE
+        } else {
+            root.map_or("[package]\n", |(_, text)| *text)
+        }
+        .to_owned())
+    };
+    generate(&load(&metadata, &read, config)?)
+}
+
+/// Whether the rule `target` of `package`'s BUILD file is tagged `manual`.
+fn manual(files: &BTreeMap<String, String>, package: &str, target: &str) -> bool {
+    let text = &files[&format!("{package}/BUILD.bazel")];
+    rule(text, target)
+        .unwrap_or_else(|| panic!("{package} has no {target}"))
+        .contains("\"manual\"")
+}
+
+/// A member that has no tests and depends on the third-party crate `gpu`, as the crate hub's member does.
+fn hub_member<'a>(name: &'a str) -> Fixture<'a> {
+    Fixture {
+        name,
+        features: &[],
+        deps: vec![("gpu", false, None, &[])],
+        tests: &[],
+    }
+}
+
+#[test]
+fn a_member_with_no_code_and_dependencies_is_manual_on_its_library_and_its_tests() {
+    let root = "//! The crate hub's dependencies.\n#![no_std]\n";
+    let files = generate_with_roots(&[hub_member("hub")], "", &[("hub", root)]).expect("generates");
+    for target in ["hub", "unit_test", "doc_test"] {
+        assert!(manual(&files, "hub", target), "hub/{target} is not manual");
+    }
+}
+
+#[test]
+fn a_member_with_no_code_is_manual_on_each_worlds_copy() {
+    let roots = [
+        ("hub", "//! The crate hub's dependencies.\n"),
+        ("app", "pub fn app() {}\n"),
+    ];
+    let mut app = hub_member("app");
+    app.deps = vec![("hub", false, Some("hub"), &[])];
+    app.tests = &["a"];
+    let members = [
+        Fixture {
+            name: "hub",
+            features: &[],
+            deps: vec![("gpu", false, None, &["cuda"])],
+            tests: &[],
+        },
+        app,
+    ];
+    let files = generate_with_roots(&members, DEVICE_ONLY, &roots).expect("generates");
+    let text = &files["hub/BUILD.bazel"];
+    // Every rule that names a dependency, a crate or an alias target: the libraries, the tests and the world aliases.
+    // The lints table and the load lines name none of them.
+    let reaches = |block: &&str| {
+        block.lines().any(|l| {
+            l.starts_with("    deps = ")
+                || l.starts_with("    crate = ")
+                || l.starts_with("    actual = ")
+        })
+    };
+    let mut rules = 0;
+    for block in text.split("\n)\n").filter(reaches) {
+        rules += 1;
+        assert!(
+            block.contains("\"manual\""),
+            "a hub rule that reaches the hub crates is not manual:\n{block}"
+        );
+    }
+    assert!(
+        text.contains("name = \"hub_testing\""),
+        "the hub's world alias is missing:\n{text}"
+    );
+    assert!(rules > 3, "the hub's worlds gave {rules} rules:\n{text}");
+}
+
+#[test]
+fn a_member_whose_root_holds_an_item_or_a_module_is_not_manual() {
+    let members = [
+        Fixture {
+            name: "item",
+            features: &[],
+            deps: vec![],
+            tests: &[],
+        },
+        Fixture {
+            name: "module",
+            features: &[],
+            deps: vec![],
+            tests: &[],
+        },
+    ];
+    let files = generate_with_roots(
+        &members,
+        "",
+        &[
+            ("item", "fn one() {}\n"),
+            ("module", "//! Docs.\nmod inner;\n"),
+        ],
+    )
+    .expect("generates");
+    for package in ["item", "module"] {
+        for target in [package, "unit_test", "doc_test"] {
+            assert!(
+                !manual(&files, package, target),
+                "{package}/{target} is manual"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_member_with_no_code_that_has_a_build_script_or_an_integration_test_is_not_manual() {
+    let root = "//! Docs.\n";
+    let with_test = Fixture {
+        name: "tested",
+        features: &[],
+        deps: vec![("gpu", false, None, &[])],
+        tests: &["t"],
+    };
+    let files = generate_with_roots(&[with_test], "", &[("tested", root)]).expect("generates");
+    for target in ["tested", "unit_test"] {
+        assert!(
+            !manual(&files, "tested", target),
+            "tested/{target} is manual"
+        );
+    }
+    // A build script is a `custom-build` target in the metadata, which the fixture's metadata does not write.
+    let text = metadata(&[hub_member("scripted")], "/w", "/").replace(
+        "\"targets\":[{\"name\":\"scripted\",",
+        "\"targets\":[{\"name\":\"build-script-build\",\"kind\":[\"custom-build\"],\"crate_types\":[\"bin\"],\"src_path\":\"/w/scripted/build.rs\",\"edition\":\"2024\",\"test\":false,\"doctest\":false},{\"name\":\"scripted\",",
+    );
+    assert!(
+        text.contains("custom-build"),
+        "the build script target was not inserted"
+    );
+    let metadata = json::parse(&text).expect("json");
+    let read = |path: &str| {
+        Ok(if path == "scripted/src/lib.rs" {
+            root
+        } else {
+            "[package]\n"
+        }
+        .to_owned())
+    };
+    let files =
+        generate(&load(&metadata, &read, Config::default()).expect("loads")).expect("generates");
+    for target in ["scripted", "unit_test"] {
+        assert!(
+            !manual(&files, "scripted", target),
+            "scripted/{target} is manual"
+        );
+    }
+}
+
+#[test]
+fn a_member_whose_root_holds_a_doc_test_or_a_doc_attribute_is_not_manual() {
+    let members = [
+        hub_member("doctested"),
+        Fixture {
+            name: "readme",
+            features: &[],
+            deps: vec![],
+            tests: &[],
+        },
+    ];
+    let files = generate_with_roots(
+        &members,
+        "",
+        &[
+            ("doctested", "//! ```\n//! assert_eq!(1, 2);\n//! ```\n"),
+            ("readme", "#![doc = include_str!(\"../README.md\")]\n"),
+        ],
+    )
+    .expect("generates");
+    for package in ["doctested", "readme"] {
+        for target in [package, "unit_test", "doc_test"] {
+            assert!(
+                !manual(&files, package, target),
+                "{package}/{target} is manual"
+            );
+        }
     }
 }

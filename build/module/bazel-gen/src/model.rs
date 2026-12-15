@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cfg::{self, Applies};
+use crate::cfg::{self, Applies, Os};
 use crate::config::Config;
 use crate::json::Json;
 
@@ -92,8 +92,10 @@ pub struct Lint {
 pub struct Extras {
     /// `data = ["//:workspace_sources"]` and a package-relative `CARGO_MANIFEST_DIR`.
     pub workspace_sources: bool,
-    /// `tags = ["cpu:N"]`.
+    /// `cpus = N`: the test is tagged `cpu:N`.
     pub cpus: Option<u32>,
+    /// `tags = ["manual"]`: more tags on the test target, sorted and without duplicates.
+    pub tags: Vec<String>,
     /// More `data` labels; the target also gets the package-relative `CARGO_MANIFEST_DIR`.
     pub data: Vec<String>,
     /// The toolchain's cargo as `data`, its path in `CARGO`.
@@ -114,6 +116,53 @@ pub struct Extras {
 const SIZES: [&str; 4] = ["small", "medium", "large", "enormous"];
 /// The timeouts a Bazel test takes.
 const TIMEOUTS: [&str; 4] = ["short", "moderate", "long", "eternal"];
+
+/// The tags the generator sets itself: `external` and `gpu` (a test that opens the card) and `cpu:N` (`cpus`).
+fn is_owned_tag(tag: &str) -> bool {
+    matches!(tag, "external" | "gpu") || tag.starts_with("cpu:")
+}
+
+/// A scalar as the user wrote it; any other value in its debug form.
+fn shown(value: &Json) -> String {
+    match value {
+        Json::String(text) | Json::Number(text) => text.clone(),
+        Json::Bool(b) => b.to_string(),
+        Json::Null => "null".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The tags of `value`, sorted and without duplicates; the error names `here`, the key and the value.
+fn tag_list(value: &Json, here: &str) -> Result<Vec<String>, String> {
+    let items = value.as_array().ok_or_else(|| {
+        format!(
+            "{here}.tags has the wrong type: `{}` is not a list",
+            shown(value)
+        )
+    })?;
+    let mut tags = BTreeSet::new();
+    for item in items {
+        let tag = item.as_str().ok_or_else(|| {
+            format!(
+                "{here}.tags has the wrong type: `{}` is not a string",
+                shown(item)
+            )
+        })?;
+        if tag.is_empty() || tag.contains(char::is_whitespace) {
+            return Err(format!(
+                "{here}.tags: `{tag}` is empty or has whitespace; a tag is one word"
+            ));
+        }
+        if is_owned_tag(tag) {
+            return Err(format!(
+                "{here}.tags: `{tag}` is a tag the generator sets itself (`external` and `gpu` follow the card, \
+                 `cpu:N` follows `cpus`); remove it"
+            ));
+        }
+        tags.insert(tag.to_owned());
+    }
+    Ok(tags.into_iter().collect())
+}
 
 /// A string of `value` that is one of `allowed`; the error names `key` and the value.
 fn choice(value: &Json, here: &str, key: &str, allowed: &[&str]) -> Result<String, String> {
@@ -141,6 +190,8 @@ pub struct Package {
     pub targets: Vec<Target>,
     /// The build script, when the package has one.
     pub build_script: Option<BuildScript>,
+    /// Whether the library's crate root holds no code ([`holds_no_code`]); `false` without a library.
+    pub lib_has_no_code: bool,
     /// The manifest's `links` key.
     pub links: Option<String>,
     pub lints: Vec<Lint>,
@@ -218,6 +269,9 @@ pub struct Workspace {
     /// `Cargo.lock`'s packages and the edges of their `dependencies` (empty without `[external.crates]` or a test with
     /// `features`).
     pub lock_graph: Vec<LockNode>,
+    /// The OSes the cfgs are evaluated over and the selects name: Linux and Windows, and Android when the crate hub lists
+    /// an Android triple.
+    pub oses: Vec<Os>,
 }
 
 /// One package of `Cargo.lock`.
@@ -595,6 +649,140 @@ fn str_list(value: Option<&Json>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Whether a crate root holds no code: once its comments and whitespace are stripped, only inner attributes (`#![...]`)
+/// and inner doc comments (`//!`, `/*! */`) remain. A doc comment that holds a code block (a ``` or ~~~ fence, or a line
+/// indented four spaces) is code, as is an inner `doc` attribute (`#![doc = ...]`). Plain comments are stripped. An outer
+/// doc comment (`///`, `/** */`), any item, `mod`, `use` or outer attribute is code, and so is text this scan does not
+/// read (a comment or a raw string or a char literal inside an inner attribute, an unterminated comment): the answer is
+/// then `false`, which tags nothing.
+pub fn holds_no_code(text: &str) -> bool {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        if rest.starts_with("///") && !rest.starts_with("////") {
+            return false;
+        }
+        if let Some(after) = rest.strip_prefix("/**")
+            && !after.starts_with(['*', '/'])
+        {
+            return false;
+        }
+        if let Some(doc) = rest.strip_prefix("//!") {
+            let line = doc.split('\n').next().unwrap_or("");
+            if doc_line_is_code(line) {
+                return false;
+            }
+            rest = doc.find('\n').map_or("", |i| &doc[i + 1..]);
+        } else if rest.starts_with("//") {
+            rest = rest.find('\n').map_or("", |i| &rest[i + 1..]);
+        } else if rest.starts_with("/*") {
+            match skip_block_comment(rest) {
+                Some(next) => {
+                    if rest.starts_with("/*!")
+                        && rest[3..rest.len() - next.len()]
+                            .lines()
+                            .any(doc_block_line_is_code)
+                    {
+                        return false;
+                    }
+                    rest = next;
+                }
+                None => return false,
+            }
+        } else if let Some(attribute) = rest.strip_prefix("#![") {
+            match skip_inner_attribute(attribute) {
+                Some(next) => {
+                    let body = &attribute[..attribute.len() - next.len()];
+                    if body
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|word| word == "doc")
+                    {
+                        return false;
+                    }
+                    rest = next;
+                }
+                None => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+}
+
+/// Whether one line of a `//!` doc comment (the text after the marker) is part of a code block: it holds a fence
+/// anywhere (a blockquote's `> ```` too), or its indent is four columns or more or holds a tab.
+fn doc_line_is_code(line: &str) -> bool {
+    let indent = &line[..line.len() - line.trim_start().len()];
+    line.contains("```") || line.contains("~~~") || indent.len() >= 4 || indent.contains('\t')
+}
+
+/// Whether one line of a `/*! */` doc comment is part of a code block. rustdoc strips an optional leading `*` and the
+/// one space after it, so the indent is measured after that (` *     x` is an indented line).
+fn doc_block_line_is_code(line: &str) -> bool {
+    let content = match line.trim_start().strip_prefix('*') {
+        Some(rest) => rest.strip_prefix(' ').unwrap_or(rest),
+        None => line,
+    };
+    doc_line_is_code(content)
+}
+
+/// The text after the block comment that opens `text`, nested comments included; `None` when it never ends.
+fn skip_block_comment(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some(&text[i..]);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The text after the `]` that closes an inner attribute whose body (after `#![`) is `text`; `None` when the
+/// attribute holds a comment, a string or a char literal the scan does not read, or never closes.
+fn skip_inner_attribute(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[i + 1..]);
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' | b'/' => return None,
+            b'r' if matches!(bytes.get(i + 1), Some(b'"' | b'#')) => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Reads the workspace from `cargo metadata --no-deps --format-version 1` and each member's manifest text, which `manifest`
 /// returns for a path relative to the root (`example-core/Cargo.toml`).
 pub fn load(
@@ -623,9 +811,18 @@ pub fn load(
         }
         dirs.insert(dir, name.to_owned());
     }
+    // MODULE.bazel is read once: for the OSes here and for the hub check below. Linux and Windows are always in the set,
+    // and Android joins when the hub lists an Android triple. A hub that cannot be read here is refused by the lock
+    // check when a dependency is gated, so it counts as listing no Android triple.
+    let module = config.crate_lock.as_ref().map(|_| manifest("MODULE.bazel"));
+    let oses = match (&config.crate_lock, &module) {
+        (Some(path), Some(Ok(module))) => hub_platform_triples(module, path)
+            .map_or_else(|_| Os::DEFAULT.to_vec(), |triples| Os::of_triples(&triples)),
+        _ => Os::DEFAULT.to_vec(),
+    };
     let mut packages = Vec::new();
     for package in packages_json {
-        packages.push(load_package(root, package, &dirs, manifest)?);
+        packages.push(load_package(root, package, &dirs, manifest, &oses)?);
     }
     packages.sort_by(|a, b| a.dir.cmp(&b.dir));
     // The tags need what crate_universe resolved for the third-party crates: Cargo.toml of a member only says what a
@@ -648,8 +845,8 @@ pub fn load(
              the file as the stale test's `lock`"
         ));
     }
-    if let Some(path) = &config.crate_lock {
-        let module = manifest("MODULE.bazel").map_err(|e| {
+    if let (Some(path), Some(module)) = (&config.crate_lock, module) {
+        let module = module.map_err(|e| {
             format!("{e} (`crate_lock` is checked against the hub's `lockfile` in MODULE.bazel: give the stale test the file as `data`)")
         })?;
         hub_lockfile_problem(&module, path)?;
@@ -694,6 +891,7 @@ pub fn load(
         git_repositories,
         resolved,
         lock_graph,
+        oses,
     })
 }
 
@@ -862,6 +1060,7 @@ fn load_package(
     package: &Json,
     dirs: &BTreeMap<String, String>,
     manifest: &dyn Fn(&str) -> Result<String, String>,
+    oses: &[Os],
 ) -> Result<Package, String> {
     let name = str_field(package, "name", "a package")?.to_owned();
     let version = str_field(package, "version", &name)?.to_owned();
@@ -895,7 +1094,7 @@ fn load_package(
         };
         let rename = dep.get("rename").and_then(Json::as_str).map(str::to_owned);
         let target = dep.get("target").and_then(Json::as_str);
-        let applies = cfg::applies(target).map_err(|e| format!("{what}: {e}"))?;
+        let applies = cfg::applies(target, oses).map_err(|e| format!("{what}: {e}"))?;
         let member = match dep.get("path").and_then(Json::as_str) {
             Some(path) => {
                 let dep_dir = relative(root, path)?;
@@ -1028,6 +1227,10 @@ fn load_package(
         ));
     }
     let extras = parse_extras(&name, package.get("metadata"), &targets)?;
+    let lib_has_no_code = match targets.iter().find(|t| t.kind == TargetKind::Lib) {
+        Some(lib) => holds_no_code(&manifest(&format!("{dir}/{}", lib.src))?),
+        None => false,
+    };
     Ok(Package {
         name,
         version,
@@ -1036,6 +1239,7 @@ fn load_package(
         deps,
         targets,
         build_script,
+        lib_has_no_code,
         links: package
             .get("links")
             .and_then(Json::as_str)
@@ -1074,12 +1278,24 @@ fn parse_extras(
         .as_object()
         .ok_or_else(|| format!("{what} is not a table"))?;
     for (section, entries) in table {
+        if section == "lib" {
+            // The library's unit test takes this table itself: it has no target name under it.
+            if !targets.iter().any(|t| t.kind == TargetKind::Lib && t.test) {
+                return Err(format!(
+                    "{what}.lib: {package} has no library unit test (it has no library, or its `[lib] test = false`)"
+                ));
+            }
+            let here = format!("{what}.lib");
+            let extras = settings(&here, entries, Role::LibUnitTest)?;
+            out.insert(("lib".to_owned(), String::new()), extras);
+            continue;
+        }
         let kind = match section.as_str() {
             "test" => TargetKind::Test,
             "bin" => TargetKind::Bin,
-            other => return Err(format!("{what}: unknown key `{other}` (test, bin)")),
+            other => return Err(format!("{what}: unknown key `{other}` (test, bin, lib)")),
         };
-        for (target, settings) in entries
+        for (target, entries) in entries
             .as_object()
             .ok_or_else(|| format!("{what}.{section} is not a table"))?
         {
@@ -1089,62 +1305,80 @@ fn parse_extras(
                     "{here}: {package} has no {section} target `{target}`"
                 ));
             }
-            let mut extras = Extras::default();
-            for (key, value) in settings
-                .as_object()
-                .ok_or_else(|| format!("{here} is not a table"))?
-            {
-                let bad = || format!("{here}.{key} has the wrong type");
-                match key.as_str() {
-                    "workspace_sources" => {
-                        extras.workspace_sources = value.as_bool().ok_or_else(bad)?
-                    }
-                    "cargo" => extras.cargo = value.as_bool().ok_or_else(bad)?,
-                    "cpus" => {
-                        let Json::Number(n) = value else {
-                            return Err(bad());
-                        };
-                        extras.cpus = Some(n.parse().map_err(|_| bad())?);
-                    }
-                    "data" => {
-                        let items = value.as_array().ok_or_else(bad)?;
-                        for item in items {
-                            extras.data.push(item.as_str().ok_or_else(bad)?.to_owned());
-                        }
-                    }
-                    "root_alias" if kind == TargetKind::Bin => {
-                        extras.root_alias = Some(value.as_str().ok_or_else(bad)?.to_owned());
-                    }
-                    "size" => extras.size = Some(choice(value, &here, "size", &SIZES)?),
-                    "timeout" => extras.timeout = Some(choice(value, &here, "timeout", &TIMEOUTS)?),
-                    "features" if kind == TargetKind::Test => {
-                        let items = value.as_array().ok_or_else(bad)?;
-                        let mut features = BTreeSet::new();
-                        for item in items {
-                            features.insert(item.as_str().ok_or_else(bad)?.to_owned());
-                        }
-                        extras.features = features.into_iter().collect();
-                    }
-                    "env" => {
-                        for (name, text) in value.as_object().ok_or_else(bad)? {
-                            if !is_env_name(name) {
-                                return Err(format!(
-                                    "{here}.env: `{name}` is not an environment variable name"
-                                ));
-                            }
-                            let text = text
-                                .as_str()
-                                .ok_or_else(|| format!("{here}.env.{name} is not a string"))?;
-                            extras.env.push((name.clone(), text.to_owned()));
-                        }
-                    }
-                    other => return Err(format!("{here}: unknown key `{other}`")),
-                }
-            }
+            let extras = settings(&here, entries, Role::Target(kind))?;
             out.insert((section.clone(), target.clone()), extras);
         }
     }
     Ok(out)
+}
+
+/// Whose settings a `[package.metadata.bazel]` table is: a test's or a bin's, or the library's unit test's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Target(TargetKind),
+    LibUnitTest,
+}
+
+/// One `[package.metadata.bazel]` table of `role`. `here` names the table in the errors.
+fn settings(here: &str, table: &Json, role: Role) -> Result<Extras, String> {
+    let mut extras = Extras::default();
+    for (key, value) in table
+        .as_object()
+        .ok_or_else(|| format!("{here} is not a table"))?
+    {
+        let bad = || format!("{here}.{key} has the wrong type");
+        match key.as_str() {
+            "workspace_sources" => extras.workspace_sources = value.as_bool().ok_or_else(bad)?,
+            "cargo" => extras.cargo = value.as_bool().ok_or_else(bad)?,
+            "cpus" => {
+                let Json::Number(n) = value else {
+                    return Err(bad());
+                };
+                extras.cpus = Some(n.parse().map_err(|_| bad())?);
+            }
+            "tags" => extras.tags = tag_list(value, here)?,
+            "data" => {
+                let items = value.as_array().ok_or_else(bad)?;
+                for item in items {
+                    extras.data.push(item.as_str().ok_or_else(bad)?.to_owned());
+                }
+            }
+            "root_alias" if role == Role::Target(TargetKind::Bin) => {
+                extras.root_alias = Some(value.as_str().ok_or_else(bad)?.to_owned());
+            }
+            "features" | "root_alias" if role == Role::LibUnitTest => {
+                return Err(format!(
+                    "{here}.{key}: the library's unit test takes no `{key}`: it is built with the package's features \
+                     and is not an alias; remove it"
+                ));
+            }
+            "size" => extras.size = Some(choice(value, here, "size", &SIZES)?),
+            "timeout" => extras.timeout = Some(choice(value, here, "timeout", &TIMEOUTS)?),
+            "features" if role == Role::Target(TargetKind::Test) => {
+                let items = value.as_array().ok_or_else(bad)?;
+                let mut features = BTreeSet::new();
+                for item in items {
+                    features.insert(item.as_str().ok_or_else(bad)?.to_owned());
+                }
+                extras.features = features.into_iter().collect();
+            }
+            "env" => {
+                for (name, text) in value.as_object().ok_or_else(bad)? {
+                    if !is_env_name(name) {
+                        return Err(format!(
+                            "{here}.env: `{name}` is not an environment variable name"
+                        ));
+                    }
+                    let text = text
+                        .as_str()
+                        .ok_or_else(|| format!("{here}.env.{name} is not a string"))?;
+                    extras.env.push((name.clone(), text.to_owned()));
+                }
+            }
+            other => return Err(format!("{here}: unknown key `{other}`")),
+        }
+    }
+    Ok(extras)
 }
 
 /// A piece of one manifest line: a quoted string (its content), a bare word, or one punctuation character.
@@ -1675,6 +1909,35 @@ mod tests {
         ] {
             assert!(!sets_harness(text), "{text} was refused");
         }
+    }
+
+    #[test]
+    fn a_crate_root_holds_no_code_only_without_items_doc_code_or_a_comment_in_an_attribute() {
+        assert!(holds_no_code("//! Docs.\n#![no_std]\n"));
+        assert!(holds_no_code(""));
+        assert!(holds_no_code(
+            "/*! Docs. */\n// plain\n#![allow(dead_code)]\n"
+        ));
+        assert!(holds_no_code("#![cfg_attr(docsrs, feature(doc_cfg))]\n"));
+        assert!(!holds_no_code("fn one() {}\n"));
+        assert!(!holds_no_code("mod inner;\n"));
+        assert!(!holds_no_code("/// outer\n"));
+        assert!(!holds_no_code("/** outer */\n"));
+        assert!(!holds_no_code("//! ```\n//! assert_eq!(1, 2);\n//! ```\n"));
+        assert!(!holds_no_code("//! ~~~\n"));
+        assert!(!holds_no_code("//!     let x = 1;\n"));
+        assert!(!holds_no_code("/*! ```\n * code\n``` */\n"));
+        assert!(!holds_no_code("#![doc = include_str!(\"../README.md\")]\n"));
+        assert!(!holds_no_code("#![doc(html_root_url = \"x\")]\n"));
+        assert!(!holds_no_code(
+            "#![allow(unused /* [ */)]\nfn real() {}\n// ]\n"
+        ));
+        assert!(!holds_no_code("#![allow(unused // ]\n)]\n"));
+        assert!(!holds_no_code(
+            "/*!\n * Docs.\n *\n *     assert!(false);\n */\n"
+        ));
+        assert!(!holds_no_code("//! > ```\n//! assert!(false);\n//! ```\n"));
+        assert!(!holds_no_code("//!\tassert!(false);\n"));
     }
 
     #[test]

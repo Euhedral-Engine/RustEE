@@ -672,17 +672,23 @@ pub fn resolve_world(ws: &Workspace, world: World) -> Result<Resolved, String> {
     }
     let members: Vec<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
     let extras = |name: &str| -> Vec<String> {
-        match device {
-            Some(device) if matches!(world, World::CudaTesting | World::CudaProduction) => device
-                .all_features()
-                .filter(|f| {
-                    ws.package(name)
-                        .is_some_and(|p| p.features.contains_key(*f))
-                })
-                .map(str::to_owned)
-                .collect(),
-            _ => Vec::new(),
-        }
+        let Some(device) = device else {
+            return Vec::new();
+        };
+        // The device-production world ships: its device feature only, since the `also` features are test features.
+        let features: Vec<&str> = match world {
+            World::CudaTesting => device.all_features().collect(),
+            World::CudaProduction => vec![device.feature.as_str()],
+            _ => return Vec::new(),
+        };
+        features
+            .into_iter()
+            .filter(|f| {
+                ws.package(name)
+                    .is_some_and(|p| p.features.contains_key(*f))
+            })
+            .map(str::to_owned)
+            .collect()
     };
     let resolved = resolve(ws, &members, &extras, world.builds_tests())?;
     check_build_features(ws, &resolved, &format!("{world:?}"))?;

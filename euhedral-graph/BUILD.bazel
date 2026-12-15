@@ -137,6 +137,7 @@ rust_test(
     deps = select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -152,6 +153,7 @@ rust_doc_test(
     deps = select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
 )
@@ -178,6 +180,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -218,6 +221,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -257,6 +261,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -296,6 +301,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -335,6 +341,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -374,6 +381,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -413,6 +421,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -452,6 +461,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -491,6 +501,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -530,6 +541,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -569,6 +581,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -608,6 +621,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -647,6 +661,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -686,6 +701,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",
@@ -725,6 +741,7 @@ rust_test(
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
     edition = "2024",

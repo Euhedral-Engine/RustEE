@@ -63,6 +63,7 @@ pub fn generate(ws: &Workspace) -> Result<BTreeMap<String, String>, String> {
         );
     }
     files.insert("BUILD.bazel".to_owned(), root(ws, &aliases));
+    check_variant_binary_labels(ws, &files)?;
     for (owner, wanted) in &ws.exports {
         let path = if owner.is_empty() {
             "BUILD.bazel".to_owned()
@@ -332,8 +333,9 @@ fn strings(items: &[&str]) -> Vec<String> {
 
 /// The dependency labels of one target, merged by label (an entry on Linux from one edge and on every OS from another
 /// is on every OS).
-#[derive(Default)]
 struct DepSet {
+    /// The OSes of the workspace: a label on all of them is unconditional.
+    oses: Vec<Os>,
     labels: BTreeMap<String, BTreeSet<Os>>,
     /// The names the crate's code uses for each label when they differ from the target's own (the `aliases` attribute),
     /// with `-` as `_` as Cargo does.
@@ -343,9 +345,18 @@ struct DepSet {
 }
 
 impl DepSet {
+    fn new(oses: &[Os]) -> DepSet {
+        DepSet {
+            oses: oses.to_vec(),
+            labels: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            keys: BTreeMap::new(),
+        }
+    }
+
     fn add(&mut self, label: String, applies: &Applies) {
         let oses: Vec<Os> = match applies {
-            Applies::Always => Os::ALL.to_vec(),
+            Applies::Always => self.oses.clone(),
             Applies::On(oses) => oses.clone(),
         };
         if oses.is_empty() {
@@ -401,6 +412,7 @@ impl DepSet {
     /// The entries of `self` on the OSes `other` does not have them on.
     fn without(&self, other: &DepSet) -> DepSet {
         DepSet {
+            oses: self.oses.clone(),
             aliases: self.aliases.clone(),
             keys: self.keys.clone(),
             labels: self
@@ -420,9 +432,9 @@ impl DepSet {
     fn value(&self) -> Value {
         let mut always = Vec::new();
         let mut by_os: Vec<(Os, Vec<String>)> =
-            Os::ALL.iter().map(|os| (*os, Vec::new())).collect();
+            self.oses.iter().map(|os| (*os, Vec::new())).collect();
         for (label, oses) in &self.labels {
-            if oses.len() == Os::ALL.len() {
+            if self.oses.iter().all(|os| oses.contains(os)) {
                 always.push(label.clone());
             } else {
                 for (os, deps) in &mut by_os {
@@ -436,7 +448,85 @@ impl DepSet {
     }
 }
 
+/// The labels in `text`: each word that starts `//dir:name` or (for the package itself) `:name`, as (dir, name). Words
+/// end at whitespace, `(`, `)`, `"`, `,` and `=`.
+fn labels_in(text: &str, own: &str) -> Vec<(String, String)> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"' | ',' | '='))
+        .filter_map(|word| match word.strip_prefix("//") {
+            Some(path) => path
+                .split_once(':')
+                .map(|(dir, name)| (dir.to_owned(), name.to_owned())),
+            None => word
+                .strip_prefix(':')
+                .map(|name| (own.to_owned(), name.to_owned())),
+        })
+        .collect()
+}
+
+/// Refuses a `data` or `env` label of the metadata that names a `<bin>_testing_<features>` target no BUILD file
+/// defines: the variant's binary exists only where a test of the package with exactly those features runs it through
+/// `CARGO_BIN_EXE_<bin>`.
+fn check_variant_binary_labels(
+    ws: &Workspace,
+    files: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for package in &ws.packages {
+        for ((section, target), extras) in &package.extras {
+            let texts = extras
+                .data
+                .iter()
+                .chain(extras.env.iter().map(|(_, text)| text));
+            for text in texts {
+                for (dir, name) in labels_in(text, &package.dir) {
+                    let Some(owner) = ws.packages.iter().find(|p| p.dir == dir) else {
+                        continue;
+                    };
+                    let is_variant_bin = owner.targets.iter().any(|t| {
+                        t.kind == TargetKind::Bin
+                            && name.starts_with(&format!("{}_testing_", t.name))
+                    });
+                    let defined = files
+                        .get(&format!("{dir}/BUILD.bazel"))
+                        .is_some_and(|text| text.contains(&format!("    name = \"{name}\",\n")));
+                    if is_variant_bin && !defined {
+                        let here = if target.is_empty() {
+                            section.clone()
+                        } else {
+                            format!("{section}.{target}")
+                        };
+                        return Err(format!(
+                            "{}'s [package.metadata.bazel.{here}] names //{dir}:{name}, which no BUILD file \
+                             defines: a `<bin>_testing_<features>` binary is built only for a test of {} with exactly \
+                             those `features` that runs the binary (its source names `CARGO_BIN_EXE_<bin>`)",
+                            package.name, owner.name
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Gen<'_> {
+    /// Whether `world` is a variant all of whose tests carry the `manual` tag: its libraries, build scripts and
+    /// binaries are then `manual` too, so a wildcard build does not build them.
+    fn is_manual_variant(&self, world: World) -> bool {
+        let World::Variant(index) = world else {
+            return false;
+        };
+        let variant = &self.variants[usize::from(index)];
+        self.ws.package(&variant.package).is_some_and(|package| {
+            variant.tests.iter().all(|test| {
+                package
+                    .extras("test", test)
+                    .tags
+                    .iter()
+                    .any(|tag| tag == "manual")
+            })
+        })
+    }
+
     /// The suffix of `world`'s library, build script and binary targets.
     fn suffix(&self, world: World) -> String {
         match world {
@@ -572,7 +662,7 @@ impl Gen<'_> {
     /// build script.
     fn link_deps(&mut self, world: World, package: &Package) -> Result<DepSet, String> {
         let ws = self.ws;
-        let mut set = DepSet::default();
+        let mut set = DepSet::new(&ws.oses);
         for dep in &package.deps {
             if dep.member.is_none() {
                 if dep.kind == DepKind::Normal
@@ -651,7 +741,7 @@ impl Gen<'_> {
         package: &Package,
         kinds: &dyn Fn(DepKind) -> bool,
     ) -> Result<DepSet, String> {
-        let mut set = DepSet::default();
+        let mut set = DepSet::new(&self.ws.oses);
         let deps: Vec<Dep> = package
             .deps
             .iter()
@@ -1042,7 +1132,18 @@ impl Gen<'_> {
                         "build_script_env",
                         Value::Dict(extra.build_script_env.clone()),
                     )
-                    .attr("tags", Value::List(script_tags(&extra)))
+                    .attr(
+                        "tags",
+                        Value::List({
+                            let mut tags = script_tags(&extra);
+                            if self.is_manual_variant(world) {
+                                tags.push("manual".to_owned());
+                                tags.sort();
+                                tags.dedup();
+                            }
+                            tags
+                        }),
+                    )
                     .attr("version", Value::Str(package.version.clone()));
                 if !package.build_data.is_empty() {
                     rule.attr("compile_data", Value::List(package.build_data.clone()));
@@ -1109,6 +1210,9 @@ impl Gen<'_> {
                             Value::Str(format!(":{}{}", package.crate_name(), self.suffix(owner))),
                         )
                         .attr("visibility", public());
+                    if is_hub_only(package) {
+                        alias.attr("tags", Value::List(strings(&["manual"])));
+                    }
                     push(alias, Some(world_comment(config, world, true)), &mut names)?;
                     continue;
                 }
@@ -1141,6 +1245,9 @@ impl Gen<'_> {
                     );
                 self.deps(world, package, false)?.set(&mut rule);
                 common(&mut rule, package, lib);
+                if self.is_manual_variant(world) || is_hub_only(package) {
+                    rule.attr("tags", Value::List(strings(&["manual"])));
+                }
                 rule.attr("visibility", public());
                 // A crate that is also a cdylib: its production library, built as a shared library too.
                 let shared = (lib.cdylib && world == World::Production).then(|| {
@@ -1243,11 +1350,14 @@ impl Gen<'_> {
             };
             let key = self.test_key(world, package)?;
             let infix = world.test_infix(config);
-            let tags = if self.opens_the_card(world, package) {
+            let mut tags = if self.opens_the_card(world, package) {
                 strings(&["external", "gpu"])
             } else {
                 Vec::new()
             };
+            if is_hub_only(package) {
+                tags.push("manual".to_owned());
+            }
             let features = Value::List(self.resolved(world).features_of(&package.name));
             let normal = self.deps(world, package, false)?;
             let all = self.deps(world, package, true)?;
@@ -1263,13 +1373,17 @@ impl Gen<'_> {
                 let lib_name = self.lib_name(world, package)?;
                 let dev_only = all.without(&normal);
                 if lib.test && changed("lib".to_owned()) {
+                    // The `[package.metadata.bazel.lib]` table: what an integration test takes, but for the unit test.
+                    let extras = package.extras("lib", "");
                     let mut rule = Rule::new("rust_test", &format!("unit{infix}_test"));
                     rule.attr("crate", Value::Str(format!(":{lib_name}")))
                         .attr("crate_features", features.clone())
-                        .attr("tags", Value::List(tags.clone()));
+                        .attr("tags", Value::List(test_tags(&tags, &extras)));
                     dev_only.set(&mut rule);
                     common(&mut rule, package, lib);
+                    run_extras(&mut rule, package, &extras, None, "lib")?;
                     kept_visibility(&mut rule, config);
+                    size_and_timeout(&mut rule, &extras);
                     push(
                         rule,
                         Some("The library's unit tests (#[cfg(test)]).".to_owned()),
@@ -1348,7 +1462,15 @@ impl Gen<'_> {
                     None,
                     &format!("bin.{}", bin.name),
                 )?;
-                kept_visibility(&mut rule, config);
+                if self.is_manual_variant(world) {
+                    rule.attr("tags", Value::List(strings(&["manual"])));
+                }
+                if variant.is_some() {
+                    // A test of another package may run the variant binary (`$(rootpath ...)`), like the production one.
+                    rule.attr("visibility", public());
+                } else {
+                    kept_visibility(&mut rule, config);
+                }
                 push(
                     rule,
                     Some(format!("`{}` as the tests of this world run it.", bin.name)),
@@ -1394,11 +1516,7 @@ impl Gen<'_> {
                             )
                         };
                         let mut rule = Rule::new("rust_test", &name);
-                        let mut tags = tags.clone();
-                        if let Some(cpus) = extras.cpus {
-                            tags.push(format!("cpu:{cpus}"));
-                        }
-                        tags.sort();
+                        let tags = test_tags(&tags, &extras);
                         rule.attr("crate_name", Value::Str(crate_name))
                             .attr("srcs", srcs)
                             .attr("crate_root", Value::Str(target.src.clone()))
@@ -1449,12 +1567,7 @@ impl Gen<'_> {
                         );
                         run_extras(&mut rule, package, &extras, integration, &here)?;
                         kept_visibility(&mut rule, config);
-                        if let Some(size) = &extras.size {
-                            rule.attr("size", Value::Str(size.clone()));
-                        }
-                        if let Some(timeout) = &extras.timeout {
-                            rule.attr("timeout", Value::Str(timeout.clone()));
-                        }
+                        size_and_timeout(&mut rule, &extras);
                         push(rule, None, &mut names)?;
                     }
                     TargetKind::Example if !satisfied || examples_done.contains(&target.name) => {}
@@ -1650,6 +1763,37 @@ fn common(rule: &mut Rule, package: &Package, target: &Target) {
         .attr("version", Value::Str(package.version.clone()));
 }
 
+/// Whether `package` exists only so the crate hub holds its dependencies: its library has no code, and it has no build
+/// script, binary, integration test, example or bench. Its targets are then `manual`, so a wildcard build does not build
+/// the crates it names; its BUILD file is still written.
+fn is_hub_only(package: &Package) -> bool {
+    package.lib_has_no_code
+        && package.build_script.is_none()
+        && package.targets.iter().all(|t| t.kind == TargetKind::Lib)
+}
+
+/// The tags of a test: the `derived` ones, `cpu:N` for `cpus`, and the table's `tags`, sorted without duplicates.
+fn test_tags(derived: &[String], extras: &crate::model::Extras) -> Vec<String> {
+    let mut tags = derived.to_vec();
+    if let Some(cpus) = extras.cpus {
+        tags.push(format!("cpu:{cpus}"));
+    }
+    tags.extend(extras.tags.iter().cloned());
+    tags.sort();
+    tags.dedup();
+    tags
+}
+
+/// The `size` and `timeout` the table sets on a test rule.
+fn size_and_timeout(rule: &mut Rule, extras: &crate::model::Extras) {
+    if let Some(size) = &extras.size {
+        rule.attr("size", Value::Str(size.clone()));
+    }
+    if let Some(timeout) = &extras.timeout {
+        rule.attr("timeout", Value::Str(timeout.clone()));
+    }
+}
+
 /// The data and environment `[package.metadata.bazel]` asks for; `integration` adds what Cargo gives an integration test:
 /// `CARGO_TARGET_TMPDIR` and `CARGO_BIN_EXE_<bin>` for each of `integration`'s binaries (the ones the test names), as
 /// (binary, target) pairs.
@@ -1659,6 +1803,7 @@ fn bin_test_extras(bin: crate::model::Extras) -> crate::model::Extras {
         size: bin.size,
         timeout: bin.timeout,
         env: bin.env,
+        tags: bin.tags,
         ..Default::default()
     }
 }
