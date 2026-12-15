@@ -4,8 +4,8 @@
 //!   workspace lint (`clippy.toml`) refuses the standard lock types everywhere else.
 //! - Every `allow(clippy::disallowed_types)` or `allow(clippy::disallowed_methods)` in the library
 //!   sources begins its reason with `LIFECYCLE(<id>)` (a row of the audit) or, for a call,
-//!   `JAVA-BACKOFF`; or it is a test-only `cfg_attr`, or a file-level allow of a file on
-//!   [`EXEMPT_FILES`].
+//!   `JAVA-BACKOFF` or `EXECUTOR-LIFECYCLE` (only in executor and internal frame files); or it is a
+//!   test-only `cfg_attr`, or a file-level allow of a file on [`EXEMPT_FILES`].
 //! - No library source calls the `lock!` macro (which names no lock type, so the lint cannot see it).
 //! - A type alias may not name a lock type: the lint reports the alias, not its uses, so an alias
 //!   would hide the lock from every site that uses it.
@@ -32,6 +32,16 @@ const AUDIT: &str = "docs/euhedral-core/lock-free-hot-path-audit.md";
 
 const LIFECYCLE: &str = "LIFECYCLE(";
 const JAVA_BACKOFF: &str = "JAVA-BACKOFF";
+const EXECUTOR_LIFECYCLE: &str = "EXECUTOR-LIFECYCLE";
+
+/// The only library files permitted to use `EXECUTOR-LIFECYCLE` on `clippy::disallowed_methods`:
+/// `AbstractExecutor`, `DefaultExecutor`, and the core `Frame`/`Stepper` trait implementations.
+const EXECUTOR_LIFECYCLE_FILES: &[&str] = &[
+    "euhedral-core/src/generics/executor.rs",
+    "euhedral-core/src/impls/default_executor.rs",
+    "euhedral-core/src/frames/mod.rs",
+    "euhedral-core/src/frames/step.rs",
+];
 
 /// Types that make a lock, a wait, or a channel.
 const LOCK_TYPES: &[&str] = &[
@@ -351,16 +361,27 @@ fn reason_of(body: &str) -> Option<&str> {
 
 /// What is wrong with a reason that must begin with an explanation, if anything. `methods_only` says the allow names
 /// no disallowed type; `audit` is the audit's text.
-fn reason_problem(reason: &str, methods_only: bool, audit: &str) -> Option<String> {
+fn reason_problem(path: &str, reason: &str, methods_only: bool, audit: &str) -> Option<String> {
     let id_of = |rest: &str| rest.split_once(')').map(|(id, _)| id.to_owned());
     if let Some(tagged) = reason.strip_prefix(LIFECYCLE) {
         let id = id_of(tagged).unwrap_or_default();
         (!is_a_finding(audit, &id)).then(|| format!("`LIFECYCLE({id})` is no row of the audit"))
     } else if reason.starts_with(JAVA_BACKOFF) {
         (!methods_only).then(|| "`JAVA-BACKOFF` explains a call, not a type".to_owned())
+    } else if reason.starts_with(EXECUTOR_LIFECYCLE) {
+        if !methods_only {
+            Some("`EXECUTOR-LIFECYCLE` explains a call, not a type".to_owned())
+        } else if !EXECUTOR_LIFECYCLE_FILES.contains(&path) {
+            Some(
+                "`EXECUTOR-LIFECYCLE` is allowed only in executor and internal frame implementations"
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
     } else {
         Some(format!(
-            "the reason `{reason}` begins with no LIFECYCLE or JAVA-BACKOFF tag"
+            "the reason `{reason}` begins with no LIFECYCLE, JAVA-BACKOFF or EXECUTOR-LIFECYCLE tag"
         ))
     }
 }
@@ -407,6 +428,37 @@ fn next_silencer(text: &str, from: usize) -> Option<(usize, usize)> {
         .min()
 }
 
+/// Whether the attribute enclosing `before` is an inner attribute (`#![...]`), including inner
+/// `cfg_attr(..., allow/expect(...))`.
+fn is_inner_attribute(before: &str) -> bool {
+    let mut bracket = 0_usize;
+    let mut in_string = false;
+    let bytes = before.as_bytes();
+    let mut at = bytes.len();
+    while at > 0 {
+        at -= 1;
+        match bytes[at] {
+            b'"' => {
+                let mut backslashes = 0;
+                let mut check = at;
+                while check > 0 && bytes[check - 1] == b'\\' {
+                    backslashes += 1;
+                    check -= 1;
+                }
+                if backslashes % 2 == 0 {
+                    in_string = !in_string;
+                }
+            }
+            _ if in_string => {}
+            b']' => bracket += 1,
+            b'[' if bracket > 0 => bracket -= 1,
+            b'[' => return before[..at].trim_end().ends_with("#!"),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The problems in one library source: an `allow` or `expect` of a disallowed type or call (by name or by a group
 /// that holds the lint) with no explanation, and a type alias of a lock type.
 fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
@@ -424,7 +476,7 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
             .iter()
             .any(|lint| *lint != "clippy::disallowed_methods" && SILENCING.contains(lint));
         let before = text[..start].trim_end();
-        let file_level = before.ends_with("#![");
+        let file_level = is_inner_attribute(before);
         let test_only = before.ends_with("test,") && before.contains("cfg_attr(");
         let line = text[..start].matches('\n').count() + 1;
         if test_only || (file_level && EXEMPT_FILES.contains(&path)) {
@@ -432,13 +484,17 @@ fn problems(path: &str, text: &str, audit: &str) -> Vec<String> {
         }
         let problem = match reason_of(body) {
             None => Some("an allow of a disallowed type or call has no reason".to_owned()),
-            // An inner allow covers the whole module, the lifecycle calls with it: a back-off
-            // reason for one call does not explain that.
+            // An inner allow covers the whole module, the lifecycle calls with it: a back-off or
+            // executor-lifecycle reason for one call does not explain that.
             Some(reason) if file_level && reason.starts_with(JAVA_BACKOFF) => Some(
                 "`JAVA-BACKOFF` on an inner allow silences every call of the module; use an outer allow on the call"
                     .to_owned(),
             ),
-            Some(reason) => reason_problem(reason, !types, audit),
+            Some(reason) if file_level && reason.starts_with(EXECUTOR_LIFECYCLE) => Some(
+                "`EXECUTOR-LIFECYCLE` on an inner allow silences every call of the module; use an outer allow on the item"
+                    .to_owned(),
+            ),
+            Some(reason) => reason_problem(path, reason, !types, audit),
         };
         if let Some(problem) = problem {
             found.push(format!("{path}:{line}: {problem}"));
@@ -676,7 +732,7 @@ fn the_scan_finds_what_it_looks_for() {
     );
     assert_eq!(hot_fix.len(), 1, "{hot_fix:?}");
     assert!(
-        hot_fix[0].contains("begins with no LIFECYCLE or JAVA-BACKOFF tag"),
+        hot_fix[0].contains("begins with no LIFECYCLE, JAVA-BACKOFF or EXECUTOR-LIFECYCLE tag"),
         "{hot_fix:?}"
     );
 
@@ -699,6 +755,74 @@ fn the_scan_finds_what_it_looks_for() {
     assert!(check("a.rs", lookalike).is_empty());
     let other = "#[allow(clippy::needless_range_loop)]\ntype Mutexes = Vec<u8>;\n";
     assert!(check("a.rs", other).is_empty());
+}
+
+#[test]
+fn executor_lifecycle_allow_is_scoped_to_methods_and_allowlisted_files() {
+    let audit = "";
+    let ok = "#[allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: dispatch\")]\nfn a() {}\n";
+    for allowed in EXECUTOR_LIFECYCLE_FILES {
+        assert!(
+            problems(allowed, ok, audit).is_empty(),
+            "{allowed} should accept EXECUTOR-LIFECYCLE on disallowed_methods"
+        );
+    }
+    for rejected in [
+        "euhedral-core/src/frames/callback.rs",
+        "euhedral-core/src/frames/once.rs",
+        "euhedral-core/src/ingest/queue.rs",
+        "euhedral-core/src/control_plane/cache.rs",
+        "euhedral-core/src/flow_control/vertex.rs",
+        "euhedral-core/src/flow_control/edge.rs",
+        "euhedral-core/src/flow_control/hot_source.rs",
+        "euhedral-core/src/flow_control/hot_receiver.rs",
+        "euhedral-core/src/ingest/single_use.rs",
+        "euhedral-core/src/ingest/pipeline_runner.rs",
+        "euhedral-graph/src/stage_graph.rs",
+    ] {
+        for attr in [
+            ok,
+            "#[expect(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
+        ] {
+            let found = problems(rejected, attr, audit);
+            assert_eq!(found.len(), 1, "{rejected}: {found:?}");
+            assert!(
+                found[0].contains("allowed only in executor and internal frame implementations"),
+                "{rejected}: {found:?}"
+            );
+        }
+    }
+    let allowed = "euhedral-core/src/generics/executor.rs";
+    assert!(
+        problems(
+            allowed,
+            "#[cfg_attr(all(), allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\"))]\nfn a() {}\n",
+            audit
+        )
+        .is_empty(),
+        "outer cfg_attr allow on an allowlisted file is item-level"
+    );
+    for bad in [
+        "#[allow(clippy::disallowed_types, reason = \"EXECUTOR-LIFECYCLE: x\")]\nstruct A;\n",
+        "#[allow(clippy::disallowed_types, clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
+        "#[allow(clippy::style, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
+        "#[allow(clippy::all, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
+        "#[allow(clippy::restriction, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
+        "#[allow(warnings, reason = \"EXECUTOR-LIFECYCLE: x\")]\nfn a() {}\n",
+    ] {
+        let found = problems(allowed, bad, audit);
+        assert_eq!(found.len(), 1, "{bad}: {found:?}");
+    }
+    for inner in [
+        "#![allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\n",
+        "#![expect(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\")]\n",
+        "#![cfg_attr(all(), allow(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\"))]\n",
+        "#![cfg_attr(all(), expect(clippy::disallowed_methods, reason = \"EXECUTOR-LIFECYCLE: x\"))]\n",
+    ] {
+        let found = problems(allowed, inner, audit);
+        assert_eq!(found.len(), 1, "{inner}: {found:?}");
+        assert!(found[0].contains("on an inner allow"), "{inner}: {found:?}");
+    }
 }
 
 #[test]
@@ -759,12 +883,12 @@ fn the_audit_names_findings_by_row() {
     assert!(!is_a_finding(audit, ""));
 }
 
-// The frame lifecycle ban. Only `euhedral-core` calls `execute`, `do_finally`, `do_finally_with_error` or `recycle` on
-// `Frame`, `FrameBox` or `TypedFrame`, or `run`, `run_batch` or `execute` on an executor, and returns no frame to a frame pool by hand. Clippy reads only the first
-// `clippy.toml` found walking up from a crate and does not merge, so every file a crate resolves to must carry the ban,
-// and `euhedral-core`'s own file must carry the lock rules the root has.
+// The frame lifecycle ban. No code in the workspace calls `execute`, `do_finally`, `do_finally_with_error` or
+// `recycle` on `Frame`, `FrameBox` or `TypedFrame`, calls `Stepper` step methods, or returns a frame to a frame
+// pool by hand outside `AbstractExecutor`, its implementations, and internal `Frame`/`Stepper` trait
+// implementations in `euhedral-core`. Clippy reads only the first `clippy.toml` found walking up from a crate and
+// does not merge, so every file a crate resolves to (including `euhedral-core`) must carry the ban.
 
-const CORE: &str = "euhedral-core";
 const LIFECYCLE_TYPES: [&str; 3] = ["Frame", "FrameBox", "TypedFrame"];
 const LIFECYCLE_METHODS: [&str; 4] = ["execute", "do_finally", "do_finally_with_error", "recycle"];
 /// The step methods of `Stepper`, which only the lattice calls through `StepFrame`.
@@ -843,22 +967,9 @@ fn clippy_problems(root: &str, members: &[(String, Option<String>)]) -> Vec<Stri
     };
     carries_ban("<root>", &root_entries, &mut found);
     for (member, own) in members {
-        match (member == CORE, own) {
-            (true, None) => found.push(format!(
-                "{CORE} has no clippy.toml: it would resolve to the root file and its own lattice would meet the ban"
-            )),
-            (true, Some(text)) => {
-                let entries = clippy_entries(text);
-                for path in entries.intersection(&ban) {
-                    found.push(format!("{CORE}/clippy.toml carries the lifecycle ban `{path}`"));
-                }
-                for path in root_entries.difference(&ban).filter(|p| !entries.contains(*p)) {
-                    found.push(format!("{CORE}/clippy.toml lacks the root entry `{path}`"));
-                }
-            }
-            // A member without a file resolves to the root, which was checked above.
-            (false, None) => {}
-            (false, Some(text)) => carries_ban(member, &clippy_entries(text), &mut found),
+        // A member without a file resolves to the root, which was checked above.
+        if let Some(text) = own {
+            carries_ban(member, &clippy_entries(text), &mut found);
         }
     }
     found
@@ -866,9 +977,8 @@ fn clippy_problems(root: &str, members: &[(String, Option<String>)]) -> Vec<Stri
 
 /// The clippy files of the workspace by owner (`""` is the root), embedded so that the Bazel build, which derives a
 /// test's data from such paths, ships them. Another file on disk must be named here.
-const CLIPPY_FILES: [(&str, &str); 5] = [
+const CLIPPY_FILES: [(&str, &str); 4] = [
     ("", include_str!("../../clippy.toml")),
-    (CORE, include_str!("../clippy.toml")),
     (
         "euhedral-gpu",
         include_str!("../../euhedral-gpu/clippy.toml"),
@@ -881,7 +991,7 @@ const CLIPPY_FILES: [(&str, &str); 5] = [
 ];
 
 #[test]
-fn the_frame_lifecycle_ban_is_in_every_clippy_file_but_cores() {
+fn the_frame_lifecycle_ban_is_in_every_clippy_file() {
     let manifest =
         fs::read_to_string(workspace().join("Cargo.toml")).expect("the workspace manifest");
     let embedded = |owner: &str| {
@@ -906,10 +1016,6 @@ fn the_frame_lifecycle_ban_is_in_every_clippy_file_but_cores() {
         })
         .collect();
     assert!(unnamed.is_empty(), "{}", unnamed.join("\n"));
-    assert!(
-        members.iter().any(|(member, _)| member == CORE),
-        "the workspace has no `{CORE}` member"
-    );
     let root = embedded("").expect("the root clippy.toml");
     let found = clippy_problems(&root, &members);
     assert!(found.is_empty(), "{}", found.join("\n"));
@@ -1127,17 +1233,17 @@ fn no_other_clippy_configuration_can_shadow_the_files() {
 }
 
 #[test]
-fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
+fn the_clippy_check_finds_a_dropped_path_in_any_crate() {
     let ban: String = lifecycle_paths()
         .iter()
         .map(|path| format!("    {{ path = \"{path}\", reason = \"r\" }},\n"))
         .collect();
     let locks = "    { path = \"std::thread::park\", reason = \"p\" },\n";
     let root = format!("disallowed-methods = [\n{ban}{locks}]\n");
-    let core = format!("disallowed-methods = [\n{locks}]\n");
+    let without_ban = format!("disallowed-methods = [\n{locks}]\n");
     let member = |name: &str, text: Option<&str>| (name.to_owned(), text.map(str::to_owned));
     let good = [
-        member(CORE, Some(&core)),
+        member("euhedral-core", None),
         member("a", Some(&root)),
         member("b", None),
     ];
@@ -1149,9 +1255,7 @@ fn the_clippy_check_finds_a_dropped_path_and_a_ruined_core_file() {
     assert!(found[0].contains("FrameBox::recycle"), "{found:?}");
     assert_eq!(clippy_problems(&one_short, &[]).len(), 1);
 
-    let banned_core = [member(CORE, Some(&root))];
-    assert_eq!(clippy_problems(&root, &banned_core).len(), 22);
-    let thin_core = [member(CORE, Some("disallowed-methods = [\n]\n"))];
-    assert_eq!(clippy_problems(&root, &thin_core).len(), 1);
-    assert_eq!(clippy_problems(&root, &[member(CORE, None)]).len(), 1);
+    // Even euhedral-core cannot ship a clippy.toml that omits the lifecycle ban.
+    let unbanned_core = [member("euhedral-core", Some(&without_ban))];
+    assert_eq!(clippy_problems(&root, &unbanned_core).len(), 22);
 }

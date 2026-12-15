@@ -20,7 +20,7 @@ their **lifecycle events**: a frame's `do_finally` can hand the next frame to a 
 | [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink` (`DEFAULT_CHUNK`), `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`, `give_up`). |
 | [`control_plane`](src/control_plane/mod.rs) | `ControlPlaneLattice` (with `LatticeError`, `UtilizationSource`), `ControlPlaneShard`, `ControlPlaneFragment`, `ControlPlaneCache`, `CacheDirectory`, `PlacementPicker`, `Countdown`, `DecisionTree`, `BodyCost`, `BodyCostView`, `ExecutionPath`, `participation`, and `locality_allows`. |
 | [`config`](src/config/mod.rs) | `LatticeConfig`, `FragmentConfig`, `CacheConfig`, `IdlePolicy` with `FixedTiming` and `IdleTimingFunction` (`TimingProvider`, `TimingModel`), `CloneConfig`, `CloneLivenessRegistry`. |
-| [`flow_control`](src/flow_control/mod.rs) | `RoutingPolicy`; `LatticeEdge` (with `for_node`, `no_downstream`, `fail_no_downstream`) and `LatticeNode`; `LatticeVertex` (with `Router`); `UpstreamRegistry`, `UpstreamHandle`, `UpstreamQueue`, `Claim`, `ClaimKey`, `ThreadQueueHandle`, `ViewHandle`; `LatticeHotSource`, `LatticeHotReceiver`. |
+| [`flow_control`](src/flow_control/mod.rs) | `RoutingPolicy`; `LatticeEdge` (with `for_node`) and `LatticeNode`; `LatticeVertex` (with `Router`); `UpstreamRegistry`, `UpstreamHandle`, `UpstreamQueue`, `Claim`, `ClaimKey`, `ThreadQueueHandle`, `ViewHandle`; `LatticeHotSource`, `LatticeHotReceiver`. |
 | [`impls`](src/impls/mod.rs) | `BaseCloneableObject`, `DefaultExecutor`, and frame pooling: `FrameManager`, `FrameFactory` (including `with_origin`), `Recycler`. |
 | [`metrics`](src/metrics/mod.rs) | `time_execute` (times an executor's `execute` call); `MeterSource`, `MetricsConfig`, `ExecutionMetrics`, `CacheMetrics`, `PublishedFlow`, `ServiceTimeSink`; `MetricsRegistry` (`register`, `remove`, `snapshot`) and its `MetricsSnapshot` of `Meter`s (`MeterValue`: gauge, counter, summary, flow); `Histogram` and `HistogramSnapshot`; `FlowStats`; the metric names (`metric_name`, `DEFAULT_PREFIX`, the `*_SUFFIX` constants, `CORE_TAG`, `CPU_TAG`). |
 | [`utils`](src/utils/mod.rs) | `math`, `random`, `spin_wait`, `StopWatch`, `TaskPool`, `AverageFlow`, `FlowRecorder`, `FlowContext`, `calibration`. |
@@ -164,7 +164,7 @@ The ingest sinks, all ready-made `LatticeSource`s:
 
 - **`QueueIngestSink`**: a partitioned queue any thread offers frames to (`offer`, `offer_seeded`,
   `offer_to`); frames of one partition are delivered in order. `complete_gracefully` completes it
-  once the lattice has drained it; `complete` stops it at once and leaves what is queued. `clear` cancels the queued frames.
+  once the lattice has drained it; `complete` stops it at once and leaves what is queued. `clear` drops the queued frames plainly.
 - **`ArrayIngestSink`**: a fixed batch, delivered in order, complete once its last frame is taken.
 - **`SingleUseSource`**: one frame.
 - **`PipelineRunner`**: runs typed `PipelineFrame` chains (below).

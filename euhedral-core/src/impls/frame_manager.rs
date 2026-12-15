@@ -217,7 +217,8 @@ impl<F: Frame> Recycler<F> {
     ///
     /// ```
     /// # use euhedral_core::frames::{Frame, FrameHeader, TypedFrame};
-    /// # use euhedral_core::impls::{FrameManager, Recycler};
+    /// # use euhedral_core::generics::AbstractExecutor;
+    /// # use euhedral_core::impls::{DefaultExecutor, FrameManager, Recycler};
     /// struct Pooled {
     ///     recycler: Option<Recycler<Pooled>>,
     /// }
@@ -230,7 +231,7 @@ impl<F: Frame> Recycler<F> {
     ///
     /// let mut manager = FrameManager::<(), Pooled>::new();
     /// let frame = TypedFrame::new(FrameHeader::new(1), Pooled { recycler: Some(manager.recycler()) });
-    /// frame.do_finally();
+    /// DefaultExecutor::new().run(frame.into_box());
     /// assert!(manager.get().is_some());
     /// ```
     pub fn recycle_owned(

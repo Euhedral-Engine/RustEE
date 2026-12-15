@@ -1,6 +1,6 @@
 use super::*;
 use crate::control_plane::testing::PATIENCE;
-use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
+use crate::flow_control::testing::{LifecycleCounts, LifecycleFrame, TestReceiver, frame};
 use crate::frames::Failure;
 use crate::generics::LatticeTerminal;
 use std::sync::atomic::AtomicUsize;
@@ -296,19 +296,16 @@ fn completing_during_a_pull_stops_it() {
 }
 
 #[test]
-fn clearing_cancels_every_queued_frame() {
+fn clearing_drops_every_queued_frame_plainly() {
     let (sink, source, receiver) = attached();
-    let fates = Fates::default();
+    let counts = Arc::new(LifecycleCounts::default());
     for id in 0..3 {
-        assert!(sink.offer(Tracked::new(id, &fates)).is_ok());
+        assert!(sink.offer(LifecycleFrame::new(id, &counts)).is_ok());
     }
+    assert!(sink.offer(LifecycleFrame::killed(3, &counts)).is_ok());
     sink.clear();
     assert_eq!(sink.size(), 0);
-    let cancelled = Fate::Failed(FrameError::Cancelled.to_string());
-    assert_eq!(
-        *fates.lock().unwrap(),
-        (0..3).map(|id| (id, cancelled.clone())).collect::<Vec<_>>()
-    );
+    counts.assert_plainly_dropped(4);
     source.request(3);
     assert!(receiver.received().is_empty());
     assert!(!sink.is_complete());
@@ -581,12 +578,12 @@ struct Discarding;
 impl Owner for Discarding {
     fn complete(&self, source: &QueueSource) {
         source.close();
-        source.discard_queued(|frame| frame.do_finally_with_error(FrameError::Cancelled));
+        source.discard_queued(drop);
     }
 
     fn drain_finished(&self, source: &QueueSource) {
         if source.is_complete() {
-            source.discard_queued(|frame| frame.do_finally_with_error(FrameError::Cancelled));
+            source.discard_queued(drop);
         }
     }
 }
@@ -602,7 +599,7 @@ impl Owner for Killing {
 
     fn drain_finished(&self, source: &QueueSource) {
         if self.0.load(Ordering::SeqCst) {
-            source.discard_queued(|frame| frame.do_finally_with_error(FrameError::Cancelled));
+            source.discard_queued(drop);
         }
     }
 }
@@ -654,7 +651,8 @@ fn a_publish_after_close_is_discarded_by_someone() {
     const PUBLISHERS: u64 = 4;
     const EACH: u64 = if cfg!(miri) { 5 } else { 500 };
     for round in 0..if cfg!(miri) { 2 } else { 50 } {
-        let fates = Fates::default();
+        let counts = Arc::new(LifecycleCounts::default());
+        let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
         let source = QueueSource::new(NonZeroUsize::MIN, 64, Ending::Gracefully);
         let owner: Arc<dyn Owner> = Arc::new(Discarding);
         source.set_owner(Arc::downgrade(&owner));
@@ -662,13 +660,15 @@ fn a_publish_after_close_is_discarded_by_someone() {
         source.clone().add_downstream(receiver.clone());
         thread::scope(|scope| {
             for publisher in 0..PUBLISHERS {
-                let (source, fates) = (&source, &fates);
+                let (source, counts, dropped) = (&source, &counts, &dropped);
                 scope.spawn(move || {
                     for id in 0..EACH {
-                        let tracked = Tracked::new(publisher * EACH + id, fates);
-                        if let Err(refused) = source.offer(tracked) {
-                            refused.do_finally_with_error(FrameError::Cancelled);
-                        }
+                        let frame = LifecycleFrame::with_dropped_ids(
+                            publisher * EACH + id,
+                            counts,
+                            dropped,
+                        );
+                        let _ = source.offer(frame);
                     }
                 });
             }
@@ -676,11 +676,7 @@ fn a_publish_after_close_is_discarded_by_someone() {
                 let source = source.clone();
                 scope.spawn(move || {
                     for _ in 0..EACH {
-                        source.pull(
-                            &mut |frame| frame.do_finally_with_error(FrameError::Cancelled),
-                            &mut |_| false,
-                            8,
-                        );
+                        source.pull(&mut drop, &mut |_| false, 8);
                         thread::yield_now();
                     }
                 })
@@ -689,33 +685,40 @@ fn a_publish_after_close_is_discarded_by_someone() {
             owner.complete(&source);
             puller.join().unwrap();
         });
-        let mut ids: Vec<u64> = fates.lock().unwrap().iter().map(|(id, _)| *id).collect();
+        let mut ids = dropped.lock().unwrap().clone();
         ids.sort_unstable();
         assert_eq!(
             ids,
             (0..PUBLISHERS * EACH).collect::<Vec<_>>(),
-            "round {round}: every frame finished exactly once"
+            "round {round}: every frame dropped plainly exactly once"
         );
+        counts.assert_plainly_dropped((PUBLISHERS * EACH) as usize);
         assert_eq!(source.size(), 0, "round {round}: none left queued");
     }
 }
 
 #[test]
-fn frames_queued_when_the_source_drops_are_finished() {
-    let fates = Fates::default();
+fn frames_queued_when_the_source_drops_are_dropped_plainly() {
+    let counts = Arc::new(LifecycleCounts::default());
+    let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = QueueIngestSink::new();
     for id in 0..10 {
-        assert!(sink.offer(Tracked::new(id, &fates)).is_ok());
+        assert!(
+            sink.offer(LifecycleFrame::with_dropped_ids(id, &counts, &dropped))
+                .is_ok()
+        );
     }
     sink.complete();
-    assert!(
-        fates.lock().unwrap().is_empty(),
+    assert_eq!(
+        counts.snapshot(),
+        (0, 0, 0, 0, 0),
         "a complete sink keeps its queue"
     );
     drop(sink);
-    let mut ids: Vec<u64> = fates.lock().unwrap().iter().map(|(id, _)| *id).collect();
+    let mut ids = dropped.lock().unwrap().clone();
     ids.sort_unstable();
     assert_eq!(ids, (0..10).collect::<Vec<_>>());
+    counts.assert_plainly_dropped(10);
 }
 
 #[test]
@@ -726,19 +729,22 @@ fn clear_racing_a_pull_discards_every_frame_once() {
         let source = sink.delegate();
         let receiver = TestReceiver::new();
         source.clone().add_downstream(receiver.clone());
-        let fates = Fates::default();
+        let counts = Arc::new(LifecycleCounts::default());
+        let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
         for id in 0..FRAMES {
-            assert!(sink.offer(Tracked::new(id, &fates)).is_ok());
+            assert!(
+                sink.offer(LifecycleFrame::with_dropped_ids(id, &counts, &dropped))
+                    .is_ok()
+            );
         }
-        let delivered = Fates::default();
+        let delivered = std::sync::Mutex::new(Vec::<FrameBox>::new());
         thread::scope(|scope| {
             let puller = {
                 let (source, delivered) = (source.clone(), &delivered);
                 scope.spawn(move || {
                     while source.pull(
                         &mut |frame| {
-                            let id = frame.header().id_hash();
-                            delivered.lock().unwrap().push((id, Fate::Finished));
+                            delivered.lock().unwrap().push(frame);
                         },
                         &mut |_| false,
                         1,
@@ -753,31 +759,38 @@ fn clear_racing_a_pull_discards_every_frame_once() {
         // A clear that found the pull holding the queue is answered by the pull; one more pull
         // (any call that lets go of the queue) is not needed.
         assert_eq!(sink.size(), 0, "nothing left queued");
-        let mut ids: Vec<u64> = fates
+        let delivered = delivered.into_inner().unwrap();
+        let mut ids: Vec<u64> = dropped
             .lock()
             .unwrap()
             .iter()
-            .map(|(id, _)| *id)
-            .chain(delivered.lock().unwrap().iter().map(|(id, _)| *id))
+            .copied()
+            .chain(delivered.iter().map(|frame| frame.header().id_hash()))
             .collect();
         ids.sort_unstable();
         assert_eq!(
             ids,
             (0..FRAMES).collect::<Vec<_>>(),
-            "every frame delivered or cancelled, exactly once"
+            "every frame delivered or dropped plainly, exactly once"
         );
+        let cleared = dropped.lock().unwrap().len();
+        counts.assert_plainly_dropped(cleared);
+        drop(delivered);
+        counts.assert_plainly_dropped(FRAMES as usize);
     }
 }
 
-/// A frame whose cancellation waits for the test: it reports that it is inside, then waits to go on.
-struct SlowCancel {
+/// A frame whose drop waits for the test: it reports that it is inside, then waits to go on.
+struct SlowDrop {
     gate: Arc<(std::sync::Barrier, std::sync::Barrier)>,
 }
 
-impl crate::frames::Frame for SlowCancel {
-    fn do_finally_with_error(frame: crate::frames::TypedFrame<Self>, _error: FrameError) {
-        frame.gate.0.wait();
-        frame.gate.1.wait();
+impl crate::frames::Frame for SlowDrop {}
+
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        self.gate.0.wait();
+        self.gate.1.wait();
     }
 }
 
@@ -789,11 +802,11 @@ fn a_request_refused_by_a_clear_holder_is_served() {
     let receiver = TestReceiver::new();
     source.clone().add_downstream(receiver.clone());
     let gate = Arc::new((Barrier::new(2), Barrier::new(2)));
-    // The slow frame sits in the last partition, so the clear is inside its cancellation after it
-    // has visited the first one.
+    // The slow frame sits in the last partition, so the clear is inside its drop after it has
+    // visited the first one.
     let slow = FrameBox::new(
         crate::frames::FrameHeader::new(100),
-        SlowCancel { gate: gate.clone() },
+        SlowDrop { gate: gate.clone() },
     );
     assert!(sink.offer_to(1, slow).is_ok());
     thread::scope(|scope| {
@@ -815,33 +828,28 @@ fn a_request_refused_by_a_clear_holder_is_served() {
     assert_eq!(sink.demand(), 0);
 }
 
-/// A frame whose cancellation panics.
-struct PanicCancel;
+/// A frame whose drop panics.
+struct PanicDrop;
 
-impl crate::frames::Frame for PanicCancel {
-    fn do_finally_with_error(_frame: crate::frames::TypedFrame<Self>, _error: FrameError) {
-        panic!("cancel failed");
+impl crate::frames::Frame for PanicDrop {}
+
+impl Drop for PanicDrop {
+    fn drop(&mut self) {
+        panic!("drop failed");
     }
 }
 
 #[test]
-fn a_panicking_cancel_does_not_stop_the_clear_or_wedge_the_queue() {
+fn a_panicking_drop_does_not_stop_the_clear_or_wedge_the_queue() {
     let (sink, source, receiver) = attached();
-    let fates = Fates::default();
+    let counts = Arc::new(LifecycleCounts::default());
     assert!(
-        sink.offer(FrameBox::new(
-            crate::frames::FrameHeader::new(1),
-            PanicCancel
-        ))
-        .is_ok()
+        sink.offer(FrameBox::new(crate::frames::FrameHeader::new(1), PanicDrop))
+            .is_ok()
     );
-    assert!(sink.offer(Tracked::new(2, &fates)).is_ok());
+    assert!(sink.offer(LifecycleFrame::new(2, &counts)).is_ok());
     assert!(panic::catch_unwind(AssertUnwindSafe(|| sink.clear())).is_err());
-    assert_eq!(
-        *fates.lock().unwrap(),
-        [(2, Fate::Failed(FrameError::Cancelled.to_string()))],
-        "the frame behind the panicking one was still cancelled"
-    );
+    counts.assert_plainly_dropped(1);
     assert_eq!(sink.size(), 0);
     offer(&sink, [3]);
     source.request(1);

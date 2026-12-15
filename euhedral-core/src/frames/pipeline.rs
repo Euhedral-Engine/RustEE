@@ -247,8 +247,9 @@ where
 /// to its pool, then reports its [`Outcome`].
 ///
 /// ```
-/// use euhedral_core::frames::{FrameBox, FrameError, PipelineFrame};
-/// use euhedral_core::generics::FrameSink;
+/// use euhedral_core::frames::{FrameBox, PipelineFrame};
+/// use euhedral_core::generics::{AbstractExecutor, FrameSink};
+/// use euhedral_core::impls::DefaultExecutor;
 /// use std::collections::VecDeque;
 /// use std::sync::atomic::AtomicBool;
 /// use std::sync::{Arc, Mutex};
@@ -272,12 +273,10 @@ where
 ///     .compose_fanned_out(sink.clone(), move |text| consumer_output.lock().unwrap().push(text),
 ///         Arc::new(AtomicBool::new(false)));
 ///
+/// let executor = DefaultExecutor::new();
 /// let mut frame: FrameBox = chains.get_or_create(21).into_box();
 /// loop {
-///     match frame.execute() {
-///         Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-///         Err(error) => frame.do_finally_with_error(error),
-///     }
+///     executor.run(frame);
 ///     let Some(next) = sink.0.lock().unwrap().pop_front() else { break };
 ///     frame = next;
 /// }
@@ -361,7 +360,7 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineFrame<I, C> {
     }
 
     /// Publishes this run's outcome to `outcome`, if any, and then runs `completion`. A run dropped
-    /// or recycled before it ends publishes [`Outcome::Cancelled`] and does not run `completion`.
+    /// or recycled before it ends publishes [`Outcome::Cancelled`] and runs `completion`.
     pub(crate) fn report_to(
         &mut self,
         outcome: Option<Arc<OutcomeSlot>>,
@@ -394,12 +393,16 @@ impl<I, C: Chain<Input = I>> PipelineStepper<I, C> {
 }
 
 impl<I, C> PipelineStepper<I, C> {
-    /// Ends a run that will not report its outcome as cancelled.
+    /// Ends a run that will not report its outcome as cancelled, then notifies its completion.
     fn abandon(&mut self) {
-        if let Some(outcome) = self.outcome.take() {
+        let outcome = self.outcome.take();
+        let completion = self.completion.take();
+        if let Some(outcome) = outcome {
             outcome.finish(Outcome::Cancelled);
         }
-        self.completion = None;
+        if let Some(completion) = completion {
+            completion();
+        }
     }
 }
 

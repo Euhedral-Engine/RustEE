@@ -12,14 +12,14 @@
 //! it, and the drop releases the downstreams no later generation routes to.
 
 use super::RoutingPolicy;
-use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement, fail_no_downstream};
+use super::edge::{Downstream, FastNode, LatticeEdge, LatticeNode, Retirement};
 use super::placement::{Placement, SetBeforeStart};
 use super::registry::UpstreamRegistry;
 use super::upstream_queue::{Claim, ClaimKey, UpstreamHandle, note_routed_push};
 use super::views::Cell;
 use super::views::View;
 use crate::control_plane::locality_allows;
-use crate::frames::{Failure, FrameBox, FrameError};
+use crate::frames::{Failure, FrameBox};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal, SourceCell};
 use crate::ingest::{QueueSource, SingleUseSource};
 use crate::utils::math::unsigned_multiply_high;
@@ -668,7 +668,6 @@ impl LatticeVertex {
         mut frame: FrameBox,
     ) {
         let Some(second) = shard.route_one(view, &mut frame, true) else {
-            fail_unroutable(frame);
             return;
         };
         match second {
@@ -689,7 +688,7 @@ impl LatticeVertex {
             Some(Downstream::CustomNode(node)) => node.push(frame),
             Some(Downstream::Vertex(vertex)) => Self::push_in_view_loop(view, vertex, frame),
             Some(Downstream::Edge(next)) => Self::push_edge_in_view_loop(view, next, frame),
-            None => fail_no_downstream(frame),
+            None => {}
         }
     }
 
@@ -703,7 +702,6 @@ impl LatticeVertex {
     ) {
         loop {
             let Some(next) = vertex.route_one(view, &mut frame, true) else {
-                fail_unroutable(frame);
                 return;
             };
             match next {
@@ -729,10 +727,7 @@ impl LatticeVertex {
                                 node.push(frame);
                                 return;
                             }
-                            None => {
-                                fail_no_downstream(frame);
-                                return;
-                            }
+                            None => return,
                         }
                     }
                 }
@@ -775,10 +770,7 @@ impl LatticeVertex {
                     node.push(frame);
                     return;
                 }
-                None => {
-                    fail_no_downstream(frame);
-                    return;
-                }
+                None => return,
             }
         }
     }
@@ -872,11 +864,9 @@ impl LatticeNode for LatticeVertex {
         &self.edge
     }
 
-    /// Routes `frame`, or finishes it with an error if no downstream is active.
+    /// Routes `frame`, or drops it plainly if no downstream is active.
     fn push(&self, frame: FrameBox) {
-        if let Err(frame) = self.try_push(frame) {
-            fail_unroutable(frame);
-        }
+        let _ = self.try_push(frame);
     }
 
     /// Passes `error` to every active downstream once.
@@ -976,16 +966,6 @@ fn thread_token() -> u64 {
         static TOKEN: u64 = NEXT.fetch_add(1, Ordering::Relaxed);
     }
     TOKEN.with(|token| *token)
-}
-
-fn unroutable() -> FrameError {
-    FrameError::failed("no active downstream to route the frame to")
-}
-
-#[cold]
-#[inline(never)]
-fn fail_unroutable(frame: FrameBox) {
-    frame.do_finally_with_error(unroutable());
 }
 
 /// One error handed to several downstreams.
@@ -1443,13 +1423,8 @@ impl UpstreamInterceptor {
                         if placement.apply(&mut frame)
                             && !here.is_some_and(|here| locality_allows(&frame, here, None))
                         {
-                            match vertex.route_frame(frame, false) {
-                                Ok(()) => note_routed_push(self.claim_key.id(), true),
-                                Err(frame) => {
-                                    note_routed_push(self.claim_key.id(), false);
-                                    frame.do_finally_with_error(unroutable());
-                                }
-                            }
+                            let routed = vertex.route_frame(frame, false).is_ok();
+                            note_routed_push(self.claim_key.id(), routed);
                         } else {
                             consumer(frame);
                         }
@@ -1511,26 +1486,18 @@ impl UpstreamInterceptor {
         if self.serving_by.load(Ordering::Relaxed) == thread_token() {
             // SAFETY: only the thread that stored its token is inside the call that holds the vertex, and it clears
             // the token before it lets the vertex go.
-            match unsafe { &*self.serving.load(Ordering::Relaxed) }.try_push(frame) {
-                Ok(()) => self.serving_pushed.store(2, Ordering::Relaxed),
-                Err(frame) => {
-                    self.serving_pushed.store(1, Ordering::Relaxed);
-                    fail_unroutable(frame);
-                }
-            }
+            let outcome = match unsafe { &*self.serving.load(Ordering::Relaxed) }.try_push(frame) {
+                Ok(()) => 2,
+                Err(_frame) => 1,
+            };
+            self.serving_pushed.store(outcome, Ordering::Relaxed);
             return;
         }
-        let routed = match self.vertex.upgrade() {
-            Some(vertex) => vertex.try_push(frame),
-            None => Err(frame),
-        };
-        match routed {
-            Ok(()) => note_routed_push(self.claim_key.id(), true),
-            Err(frame) => {
-                note_routed_push(self.claim_key.id(), false);
-                fail_unroutable(frame);
-            }
-        }
+        let routed = self
+            .vertex
+            .upgrade()
+            .is_some_and(|vertex| vertex.try_push(frame).is_ok());
+        note_routed_push(self.claim_key.id(), routed);
     }
 }
 
@@ -1591,7 +1558,7 @@ impl LatticeTerminal for UpstreamInterceptor {
 }
 
 impl LatticeReceiver for UpstreamInterceptor {
-    /// Routes `frame` through the vertex, or finishes it with an error if it cannot be routed.
+    /// Routes `frame` through the vertex, or drops it plainly if it cannot be routed.
     #[inline]
     fn push(&self, frame: FrameBox) {
         self.push_direct(frame);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::control_plane::testing::{PATIENCE, wait_until};
 use crate::flow_control::testing::TestReceiver;
-use crate::frames::{Failure, Status};
+use crate::frames::{Failure, FrameError, Status};
 use crate::generics::{AbstractExecutor, CloneableObject, LatticeReceiver, LatticeTerminal};
 use crate::impls::DefaultExecutor;
 use euhedral_data_structures::sync::Callback;
@@ -327,7 +327,7 @@ fn the_consumer_runs_in_order_unless_it_may_run_in_parallel() {
         runner.run(1).unwrap();
         let root = hold(&source);
         assert_eq!(root.header().is_ordered(), !parallel);
-        root.do_finally_with_error(FrameError::Cancelled);
+        drop(root);
     }
 }
 
@@ -407,8 +407,26 @@ fn completing_cancels_queued_chains_and_held_ones_when_they_return() {
         assert_eq!(status(active), Status::Cancelled);
         assert!(output.lock().unwrap().is_empty());
         assert_eq!(refused(runner.submit(3)), 3);
-        assert_eq!(runner.manager.recycle_queue_size(), 2);
+        // Only the frame driven by DefaultExecutor recycled; the queued one dropped plainly.
+        assert_eq!(runner.manager.recycle_queue_size(), 1);
     }
+}
+
+#[test]
+fn a_plainly_dropped_chain_reports_cancelled_and_decrements_admission() {
+    let mut runner = PipelineRunner::new(&PipelineFrame::<i32>::builder(), drop, true);
+    let source = recorded(&runner);
+    let outcome = runner.submit(1).unwrap();
+    let frame = hold(&source);
+    runner.complete_gracefully();
+    assert!(!runner.is_complete(), "in-flight chain still admitted");
+
+    drop(frame);
+    assert_eq!(status(outcome), Status::Cancelled);
+    assert!(
+        runner.is_complete(),
+        "dropping the chain decremented admission and ended graceful completion"
+    );
 }
 
 #[test]

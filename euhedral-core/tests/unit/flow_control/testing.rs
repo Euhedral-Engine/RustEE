@@ -3,8 +3,117 @@
 use crate::flow_control::LatticeHotSource;
 use crate::frames::{Failure, Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
 use crate::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Counters tracking every lifecycle callback and plain drop on [`LifecycleFrame`].
+#[derive(Default)]
+pub(crate) struct LifecycleCounts {
+    pub(crate) executed: AtomicUsize,
+    pub(crate) do_finally: AtomicUsize,
+    pub(crate) do_finally_with_error: AtomicUsize,
+    pub(crate) recycled: AtomicUsize,
+    pub(crate) dropped: AtomicUsize,
+}
+
+impl LifecycleCounts {
+    /// Returns `(executed, do_finally, do_finally_with_error, recycled, dropped)`.
+    pub(crate) fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
+        (
+            self.executed.load(Ordering::SeqCst),
+            self.do_finally.load(Ordering::SeqCst),
+            self.do_finally_with_error.load(Ordering::SeqCst),
+            self.recycled.load(Ordering::SeqCst),
+            self.dropped.load(Ordering::SeqCst),
+        )
+    }
+
+    pub(crate) fn assert_plainly_dropped(&self, expected: usize) {
+        assert_eq!(
+            self.snapshot(),
+            (0, 0, 0, 0, expected),
+            "expected plain drop with zero lifecycle calls (executed, do_finally, do_finally_with_error, recycled, dropped)"
+        );
+    }
+}
+
+/// A frame recording all lifecycle calls and plain drops.
+pub(crate) struct LifecycleFrame {
+    id: u64,
+    counts: Arc<LifecycleCounts>,
+    dropped_ids: Option<Arc<Mutex<Vec<u64>>>>,
+}
+
+impl LifecycleFrame {
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "test fixture constructs a type-erased FrameBox directly"
+    )]
+    pub(crate) fn new(id_hash: u64, counts: &Arc<LifecycleCounts>) -> FrameBox {
+        Self::with_header(FrameHeader::new(id_hash), counts, None)
+    }
+
+    pub(crate) fn killed(id_hash: u64, counts: &Arc<LifecycleCounts>) -> FrameBox {
+        let mut header = FrameHeader::new(id_hash);
+        header.kill();
+        Self::with_header(header, counts, None)
+    }
+
+    pub(crate) fn with_dropped_ids(
+        id_hash: u64,
+        counts: &Arc<LifecycleCounts>,
+        dropped_ids: &Arc<Mutex<Vec<u64>>>,
+    ) -> FrameBox {
+        Self::with_header(FrameHeader::new(id_hash), counts, Some(dropped_ids.clone()))
+    }
+
+    pub(crate) fn with_header(
+        header: FrameHeader,
+        counts: &Arc<LifecycleCounts>,
+        dropped_ids: Option<Arc<Mutex<Vec<u64>>>>,
+    ) -> FrameBox {
+        let id = header.id_hash();
+        FrameBox::new(
+            header,
+            Self {
+                id,
+                counts: counts.clone(),
+                dropped_ids,
+            },
+        )
+    }
+}
+
+impl Frame for LifecycleFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        self.counts.executed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn do_finally(frame: TypedFrame<Self>) {
+        frame.counts.do_finally.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
+        frame
+            .counts
+            .do_finally_with_error
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn recycle(frame: TypedFrame<Self>) {
+        frame.counts.recycled.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for LifecycleFrame {
+    fn drop(&mut self) {
+        self.counts.dropped.fetch_add(1, Ordering::SeqCst);
+        if let Some(ids) = &self.dropped_ids {
+            ids.lock().unwrap().push(self.id);
+        }
+    }
+}
 
 /// How a [`Tracked`] frame was finished.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -574,11 +574,19 @@ pub trait Frame: Any + Send + Sized {
 
     /// Runs after [`execute`](Self::execute) returned `Ok` or [`FrameError::Cancelled`], or after the
     /// executor skipped a dead frame. The default recycles the frame.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: default Frame::do_finally delegates to Frame::recycle"
+    )]
     fn do_finally(frame: TypedFrame<Self>) {
         Self::recycle(frame);
     }
 
     /// Runs after [`execute`](Self::execute) failed. The default recycles the frame.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: default Frame::do_finally_with_error delegates to Frame::recycle"
+    )]
     fn do_finally_with_error(frame: TypedFrame<Self>, error: FrameError) {
         let _ = error;
         Self::recycle(frame);
@@ -626,6 +634,10 @@ struct FrameInner<F> {
     body: F,
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::execute"
+)]
 unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {
     // SAFETY: `ptr` was allocated as `Box<FrameInner<F>>` with full provenance and the caller
     // holds `&mut FrameBox`, guaranteeing exclusive access.
@@ -633,6 +645,10 @@ unsafe fn execute_erased<F: Frame>(ptr: NonNull<FrameHead>) -> RawExecResult {
     RawExecResult::from_result(inner.body.execute(&mut inner.head.header))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally"
+)]
 unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
     let frame = TypedFrame::<F> {
         raw: FrameBox { ptr },
@@ -641,6 +657,10 @@ unsafe fn do_finally_erased<F: Frame>(ptr: NonNull<FrameHead>) {
     F::do_finally(frame);
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::do_finally_with_error"
+)]
 unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error: FrameError) {
     let frame = TypedFrame::<F> {
         raw: FrameBox { ptr },
@@ -649,6 +669,10 @@ unsafe fn do_finally_with_error_erased<F: Frame>(ptr: NonNull<FrameHead>, error:
     F::do_finally_with_error(frame, error);
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: FrameBox vtable shim delegates to Frame::recycle"
+)]
 unsafe fn recycle_erased<F: Frame>(ptr: NonNull<FrameHead>) {
     let frame = TypedFrame::<F> {
         raw: FrameBox { ptr },
@@ -916,6 +940,10 @@ impl<F: Frame> TypedFrame<F> {
 
     /// Runs [`Frame::execute`] directly without virtual dispatch.
     #[inline]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::execute"
+    )]
     pub fn execute(&mut self) -> Result<(), FrameError> {
         let (header, body) = self.parts_mut();
         body.execute(header)
@@ -923,18 +951,30 @@ impl<F: Frame> TypedFrame<F> {
 
     /// Runs [`Frame::do_finally`] directly without virtual dispatch.
     #[inline]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::do_finally"
+    )]
     pub fn do_finally(self) {
         F::do_finally(self);
     }
 
     /// Runs [`Frame::do_finally_with_error`] directly without virtual dispatch.
     #[inline]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::do_finally_with_error"
+    )]
     pub fn do_finally_with_error(self, error: FrameError) {
         F::do_finally_with_error(self, error);
     }
 
     /// Runs [`Frame::recycle`] directly without virtual dispatch.
     #[inline]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: TypedFrame delegates to Frame::recycle"
+    )]
     pub fn recycle(self) {
         F::recycle(self);
     }
@@ -1049,6 +1089,10 @@ fn randomized_hash(id_hash: u64, seed: u64) -> u64 {
 }
 
 /// Executes each live frame in turn, stopping at the first error.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "EXECUTOR-LIFECYCLE: batch Frame::execute helper for ArrayFrame and CollectionFrame"
+)]
 fn execute_all<'a>(frames: impl IntoIterator<Item = &'a mut FrameBox>) -> Result<(), FrameError> {
     for frame in frames {
         if frame.is_alive() {

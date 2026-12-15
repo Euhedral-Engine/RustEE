@@ -1,6 +1,6 @@
 use super::*;
 use crate::flow_control::Claim;
-use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
+use crate::flow_control::testing::{LifecycleCounts, LifecycleFrame, TestReceiver, frame};
 use euhedral_hardware_utils::util::CpuSet;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -78,18 +78,13 @@ fn pushes_and_errors_reach_the_receiver() {
 }
 
 #[test]
-fn a_frame_without_a_downstream_fails() {
+fn a_frame_without_a_downstream_is_dropped_plainly() {
     let edge = edge(&registry());
-    let fates = Fates::default();
-    edge.push(Tracked::new(2, &fates));
+    let counts = Arc::new(LifecycleCounts::default());
+    edge.push(LifecycleFrame::new(2, &counts));
+    edge.push(LifecycleFrame::killed(3, &counts));
     edge.on_error("ignored".into());
-    assert_eq!(
-        *fates.lock().unwrap(),
-        [(
-            2,
-            Fate::Failed("frame failed: the edge has no downstream".into())
-        )]
-    );
+    counts.assert_plainly_dropped(2);
 }
 
 #[test]
@@ -105,10 +100,11 @@ fn closing_completes_and_detaches_the_receiver_once() {
     edge.close();
     assert!(!receiver.is_completed());
 
-    let fates = Fates::default();
-    edge.push(Tracked::new(3, &fates));
+    let counts = Arc::new(LifecycleCounts::default());
+    edge.push(LifecycleFrame::new(3, &counts));
+    edge.push(LifecycleFrame::killed(4, &counts));
     assert!(receiver.received().is_empty());
-    assert_eq!(fates.lock().unwrap().len(), 1);
+    counts.assert_plainly_dropped(2);
 }
 
 #[test]
@@ -364,18 +360,36 @@ const ROUNDS: usize = 2_000;
 const ROUNDS: usize = 20;
 
 #[test]
-fn close_while_pushing_finishes_or_delivers_every_frame() {
+fn close_while_pushing_drops_or_delivers_every_frame() {
+    #[derive(Default)]
+    struct Holding {
+        kept: Mutex<Vec<FrameBox>>,
+        completions: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::generics::LatticeTerminal for Holding {
+        fn add_upstream(&self, _upstream: Arc<dyn crate::generics::LatticeSource>) {}
+    }
+    impl LatticeReceiver for Holding {
+        fn push(&self, frame: FrameBox) {
+            self.kept.lock().unwrap().push(frame);
+        }
+        fn on_complete(&self) {
+            self.completions.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_error(&self, _error: Failure) {}
+    }
+
     for _ in 0..ROUNDS / 10 {
         let edge = edge(&registry());
-        let told = Arc::new(Told::default());
-        edge.add_downstream(told.clone());
-        let fates = Fates::default();
+        let held = Arc::new(Holding::default());
+        edge.add_downstream(held.clone());
+        let counts = Arc::new(LifecycleCounts::default());
         let pushers: Vec<_> = (0..3)
             .map(|pusher| {
-                let (edge, fates) = (edge.clone(), fates.clone());
+                let (edge, counts) = (edge.clone(), counts.clone());
                 thread::spawn(move || {
                     for id in 0..50_u64 {
-                        edge.push(Tracked::new(pusher * 1_000 + id, &fates));
+                        edge.push(LifecycleFrame::new(pusher * 1_000 + id, &counts));
                     }
                 })
             })
@@ -388,13 +402,18 @@ fn close_while_pushing_finishes_or_delivers_every_frame() {
             pusher.join().unwrap();
         }
         assert!(closer.join().unwrap());
-        let failed = fates.lock().unwrap().len();
+        let delivered = held.kept.lock().unwrap().len();
+        let (executed, finalized, failed, recycled, dropped) = counts.snapshot();
+        assert_eq!((executed, finalized, failed, recycled), (0, 0, 0, 0));
         assert_eq!(
-            told.pushed.load(Ordering::SeqCst) + failed,
+            delivered + dropped,
             150,
-            "every frame is delivered or finished"
+            "every frame is delivered or dropped plainly"
         );
-        assert_eq!(told.completions.load(Ordering::SeqCst), 1);
+        assert_eq!(held.completions.load(Ordering::SeqCst), 1);
+        drop(edge);
+        drop(held);
+        counts.assert_plainly_dropped(150);
     }
 }
 
@@ -411,10 +430,10 @@ fn a_closed_edge_refuses_a_new_downstream() {
         "a receiver of a closed edge is told it is complete"
     );
 
-    let fates = Fates::default();
-    edge.push(Tracked::new(1, &fates));
+    let counts = Arc::new(LifecycleCounts::default());
+    edge.push(LifecycleFrame::new(1, &counts));
     assert_eq!(told.pushed.load(Ordering::SeqCst), 0);
-    assert_eq!(fates.lock().unwrap().len(), 1);
+    counts.assert_plainly_dropped(1);
     edge.close_edge();
     assert_eq!(told.completions.load(Ordering::SeqCst), 1, "told once");
 }

@@ -1,7 +1,10 @@
 use super::*;
-use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked, frame};
-use crate::frames::FrameHeader;
-use crate::generics::LatticeTerminal;
+use crate::flow_control::testing::{
+    Fate, Fates, LifecycleCounts, LifecycleFrame, TestReceiver, Tracked, frame,
+};
+use crate::frames::{FrameError, FrameHeader};
+use crate::generics::{AbstractExecutor, LatticeTerminal};
+use crate::impls::DefaultExecutor;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Barrier, Mutex, Weak};
@@ -116,17 +119,12 @@ fn hooks_run_around_each_push_from_one_pusher() {
 }
 
 #[test]
-fn a_frame_without_a_downstream_fails_instead_of_vanishing() {
+fn a_frame_without_a_downstream_is_dropped_plainly() {
     let source = LatticeHotSource::new().before_each(|_| panic!("nothing is pushed"));
-    let fates = Fates::default();
-    source.accept(Tracked::new(3, &fates));
-    assert_eq!(
-        *fates.lock().unwrap(),
-        [(
-            3,
-            Fate::Failed("frame failed: the source has no downstream".into())
-        )]
-    );
+    let counts = Arc::new(LifecycleCounts::default());
+    source.accept(LifecycleFrame::new(3, &counts));
+    source.accept(LifecycleFrame::killed(4, &counts));
+    counts.assert_plainly_dropped(2);
 }
 
 #[test]
@@ -142,10 +140,10 @@ fn completing_detaches_and_notifies_the_downstream_once() {
     source.complete();
     assert!(!receiver.is_completed());
 
-    let fates = Fates::default();
-    source.accept(Tracked::new(4, &fates));
+    let counts = Arc::new(LifecycleCounts::default());
+    source.accept(LifecycleFrame::new(4, &counts));
     assert!(receiver.received().is_empty());
-    assert!(matches!(fates.lock().unwrap()[0], (4, Fate::Failed(_))));
+    counts.assert_plainly_dropped(1);
 }
 
 #[test]
@@ -202,20 +200,27 @@ fn has_nothing_to_pull_and_ignores_demand() {
     assert!(receiver.received().is_empty());
 }
 
-/// How many frames were finished, and how many were failed.
+/// How many frames were executed/finished, failed, and dropped.
 #[derive(Default)]
 struct Outcomes {
     finished: AtomicUsize,
     failed: AtomicUsize,
+    dropped: AtomicUsize,
 }
 
 impl Outcomes {
-    fn total(&self) -> usize {
-        self.finished.load(Ordering::SeqCst) + self.failed.load(Ordering::SeqCst)
+    fn dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+    }
+
+    fn plainly_dropped(&self) -> usize {
+        self.dropped.load(Ordering::SeqCst)
+            - self.finished.load(Ordering::SeqCst)
+            - self.failed.load(Ordering::SeqCst)
     }
 }
 
-/// A frame that reports how it was finished.
+/// A frame that reports how it was finished or dropped.
 struct Counted {
     outcomes: Arc<Outcomes>,
 }
@@ -245,7 +250,14 @@ impl crate::frames::Frame for Counted {
     }
 }
 
-/// Counts what it is told, and finishes the frames it is pushed. It holds no reference to its source.
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.outcomes.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts what it is told, and runs the frames it is pushed through [`DefaultExecutor`]. It holds
+/// no reference to its source.
 #[derive(Default)]
 struct Tally {
     pushes: AtomicUsize,
@@ -263,7 +275,7 @@ impl LatticeTerminal for Tally {
 impl LatticeReceiver for Tally {
     fn push(&self, frame: FrameBox) {
         self.pushes.fetch_add(1, Ordering::SeqCst);
-        frame.do_finally();
+        DefaultExecutor::new().run(frame);
     }
 
     fn on_complete(&self) {
@@ -358,16 +370,14 @@ fn complete_while_accepting_never_frees_the_receiver_in_use() {
     });
     drop(first);
 
-    // Frames 0..=HELD_AT reached the receiver; every later one failed with no downstream.
-    assert_eq!(outcomes.total(), FRAMES as usize);
+    // Frames 0..=HELD_AT reached the receiver; every later one was dropped plainly.
+    assert_eq!(outcomes.dropped(), FRAMES as usize);
     assert_eq!(
         outcomes.finished.load(Ordering::SeqCst),
         HELD_AT as usize + 1
     );
-    assert_eq!(
-        outcomes.failed.load(Ordering::SeqCst),
-        (FRAMES - HELD_AT - 1) as usize
-    );
+    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 0);
+    assert_eq!(outcomes.plainly_dropped(), (FRAMES - HELD_AT - 1) as usize);
     let first = kept.upgrade().unwrap();
     let tally = &first.tally;
     assert_eq!(tally.pushes.load(Ordering::SeqCst), HELD_AT as usize + 1);
@@ -464,7 +474,8 @@ fn attaching_and_completing_from_many_threads_leaves_every_receiver_told_at_most
         }
         pusher.join().unwrap();
     });
-    assert_eq!(outcomes.total(), FRAMES as usize);
+    assert_eq!(outcomes.dropped(), FRAMES as usize);
+    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 0);
     let attempts = attempts.into_inner().unwrap();
     let delivered: usize = attempts
         .iter()
@@ -515,7 +526,7 @@ fn dropping_the_source_drops_every_receiver_it_kept() {
 }
 
 #[test]
-fn a_source_completed_by_its_before_hook_fails_the_frame_and_runs_the_after_hook() {
+fn a_source_completed_by_its_before_hook_drops_the_frame_and_runs_the_after_hook() {
     let after = Arc::new(AtomicUsize::new(0));
     let source = Arc::new_cyclic(|this: &Weak<LatticeHotSource>| {
         let this = this.clone();
@@ -532,7 +543,9 @@ fn a_source_completed_by_its_before_hook_fails_the_frame_and_runs_the_after_hook
     source.clone().add_downstream(receiver.clone());
     let outcomes = Arc::new(Outcomes::default());
     source.accept(Counted::new(1, &outcomes));
-    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 1);
+    assert_eq!(outcomes.dropped(), 1);
+    assert_eq!(outcomes.finished.load(Ordering::SeqCst), 0);
+    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 0);
     assert_eq!(receiver.pushes.load(Ordering::SeqCst), 0);
     assert_eq!(receiver.completes.load(Ordering::SeqCst), 1);
     assert_eq!(after.load(Ordering::SeqCst), 1);
@@ -578,8 +591,10 @@ fn attach_racing_complete_tells_every_receiver_exactly_once() {
         let outcomes = Arc::new(Outcomes::default());
         source.accept(Counted::new(1, &outcomes));
         if source.is_complete() {
-            // Every receiver the source held was told.
-            assert_eq!(outcomes.failed.load(Ordering::SeqCst), 1);
+            // Every receiver the source held was told; the frame was dropped plainly.
+            assert_eq!(outcomes.dropped(), 1);
+            assert_eq!(outcomes.finished.load(Ordering::SeqCst), 0);
+            assert_eq!(outcomes.failed.load(Ordering::SeqCst), 0);
             for tally in all.iter().filter(|tally| live(tally)) {
                 assert_eq!(told(tally), 1, "round {round}: a receiver was never told");
             }
@@ -649,7 +664,7 @@ fn the_after_hook_runs_when_the_push_panics() {
 }
 
 #[test]
-fn a_panicking_before_hook_fails_the_frame_and_the_panic_goes_on() {
+fn a_panicking_before_hook_drops_the_frame_and_the_panic_goes_on() {
     let after = Arc::new(AtomicUsize::new(0));
     let source = Arc::new(
         LatticeHotSource::new()
@@ -668,7 +683,9 @@ fn a_panicking_before_hook_fails_the_frame_and_the_panic_goes_on() {
         source.accept(Counted::new(1, &outcomes));
     }));
     assert!(result.is_err());
-    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 1);
+    assert_eq!(outcomes.dropped(), 1);
+    assert_eq!(outcomes.finished.load(Ordering::SeqCst), 0);
+    assert_eq!(outcomes.failed.load(Ordering::SeqCst), 0);
     assert_eq!(receiver.pushes.load(Ordering::SeqCst), 0);
     // The hooks pair up after a before-hook that returned.
     assert_eq!(after.load(Ordering::SeqCst), 0);
@@ -692,12 +709,13 @@ fn fast_receiver_dispatch_works_for_default_executor_and_interceptor() {
         *fates.lock().unwrap(),
         [(11, Fate::Finished), (12, Fate::Finished)]
     );
-    // Completing detaches and subsequent frames fail cleanly.
+    // Completing detaches and subsequent frames are dropped plainly.
     hot.complete();
     assert!(hot.is_complete());
-    hot.accept(Tracked::new(13, &fates));
-    assert_eq!(fates.lock().unwrap().len(), 3);
-    assert!(matches!(fates.lock().unwrap()[2], (13, Fate::Failed(_))));
+    let counts = Arc::new(LifecycleCounts::default());
+    hot.accept(LifecycleFrame::new(13, &counts));
+    counts.assert_plainly_dropped(1);
+    assert_eq!(fates.lock().unwrap().len(), 2);
 
     // A built-in `UpstreamInterceptor` routes frames and propagates completion.
     let registry = UpstreamRegistry::with_topology(4, CpuSet::new());
@@ -722,7 +740,7 @@ fn fast_receiver_dispatch_works_for_default_executor_and_interceptor() {
 }
 
 #[test]
-fn accept_batch_pushes_all_frames_and_fails_without_downstream() {
+fn accept_batch_pushes_all_frames_and_drops_without_downstream() {
     use crate::generics::CloneableObject;
     use crate::impls::DefaultExecutor;
 
@@ -741,14 +759,14 @@ fn accept_batch_pushes_all_frames_and_fails_without_downstream() {
     );
 
     hot.complete();
-    batch.push(Tracked::new(3, &fates));
-    batch.push(Tracked::new(4, &fates));
+    let counts = Arc::new(LifecycleCounts::default());
+    batch.push(LifecycleFrame::new(3, &counts));
+    batch.push(LifecycleFrame::killed(4, &counts));
     hot.accept_batch(&mut batch);
     assert!(batch.is_empty());
-    let recorded = fates.lock().unwrap();
-    assert_eq!(recorded.len(), 4);
-    assert!(matches!(recorded[2], (3, Fate::Failed(_))));
-    assert!(matches!(recorded[3], (4, Fate::Failed(_))));
+    assert!(batch.capacity() >= 4);
+    counts.assert_plainly_dropped(2);
+    assert_eq!(fates.lock().unwrap().len(), 2);
 }
 
 #[test]

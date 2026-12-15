@@ -23,9 +23,7 @@ use euhedral_core::control_plane::participation;
 use euhedral_core::control_plane::placement::PlacementPicker;
 use euhedral_core::control_plane::shard::ControlPlaneShard;
 use euhedral_core::flow_control::RoutingPolicy;
-use euhedral_core::flow_control::edge::{
-    LatticeEdge, LatticeNode, fail_no_downstream, no_downstream,
-};
+use euhedral_core::flow_control::edge::{LatticeEdge, LatticeNode};
 use euhedral_core::flow_control::hot_receiver::LatticeHotReceiver;
 use euhedral_core::flow_control::hot_source::LatticeHotSource;
 use euhedral_core::flow_control::placement::Placement;
@@ -42,7 +40,7 @@ use euhedral_core::frames::once::OnceFrame;
 use euhedral_core::frames::pipeline::{CpuReader, PipelineFrame};
 use euhedral_core::frames::runnable::RunnableFrame;
 use euhedral_core::frames::step::Stepper;
-use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader, TypedFrame};
+use euhedral_core::frames::{FrameBox, FrameHeader, TypedFrame};
 use euhedral_core::generics::FrameSink;
 use euhedral_core::generics::cloneable::CloneableObject;
 use euhedral_core::generics::downstream_slot::DownstreamSlot;
@@ -307,22 +305,6 @@ fn flow_control_router_edge_handles_and_claim_public_api() {
     let vertex = LatticeVertex::with_router(&registry, "custom", 2, Router::ByHash, None);
     assert_eq!(vertex.name(), "custom");
 
-    let err = no_downstream();
-    assert!(!err.is_cancelled());
-
-    struct RecordError(Arc<AtomicBool>);
-    impl Frame for RecordError {
-        fn do_finally_with_error(frame: TypedFrame<Self>, _error: FrameError) {
-            frame.0.store(true, Ordering::SeqCst);
-        }
-    }
-    let errored = Arc::new(AtomicBool::new(false));
-    fail_no_downstream(FrameBox::new(
-        FrameHeader::new(1),
-        RecordError(Arc::clone(&errored)),
-    ));
-    assert!(errored.load(Ordering::SeqCst));
-
     // Verify LatticeEdge::for_node is callable for custom LatticeNode implementations.
     struct CustomNode {
         edge: LatticeEdge,
@@ -332,7 +314,7 @@ fn flow_control_router_edge_handles_and_claim_public_api() {
             &self.edge
         }
         fn push(&self, frame: FrameBox) {
-            fail_no_downstream(frame);
+            self.edge.push_downstream(frame);
         }
         fn on_error(&self, _error: euhedral_core::frames::Failure) {}
         fn close(&self) {

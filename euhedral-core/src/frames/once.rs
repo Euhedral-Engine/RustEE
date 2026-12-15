@@ -55,7 +55,6 @@ impl<F: FnOnce(bool) + Send + 'static> Frame for OnceFrame<F> {
         if let Some(run) = frame.run.take() {
             run(false);
         }
-        Self::recycle(frame);
     }
 }
 

@@ -73,6 +73,11 @@ impl<T: Send + 'static, R: Send + 'static> CallbackFrame<T, R> {
         self.ret_val = None;
         std::mem::replace(&mut self.payload, payload)
     }
+
+    fn return_to_pool(mut frame: TypedFrame<Self>) {
+        frame.ret_val = None;
+        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
+    }
 }
 
 impl<T, R> Frame for CallbackFrame<T, R>
@@ -91,14 +96,13 @@ where
             let receiver = Arc::clone(&frame.receiver);
             receiver.push(frame);
         } else {
-            frame.recycle();
+            Self::return_to_pool(frame);
         }
     }
 
     /// Clears the result and returns the frame to its pool, if it has one.
-    fn recycle(mut frame: TypedFrame<Self>) {
-        frame.ret_val = None;
-        Recycler::recycle_owned(frame, |frame| frame.recycler.as_ref());
+    fn recycle(frame: TypedFrame<Self>) {
+        Self::return_to_pool(frame);
     }
 }
 

@@ -17,7 +17,7 @@
     reason = "links are kept until the source drops, so the pointer a pusher read stays valid"
 )]
 
-use crate::frames::{Failure, FrameBox, FrameError};
+use crate::frames::{Failure, FrameBox};
 use crate::generics::{
     AlreadyAttached, FastReceiver, LatticeReceiver, LatticeSource, SourceComplete,
     contain_completion_panic,
@@ -61,20 +61,6 @@ unsafe fn link_in<'a>(word: *mut Link) -> Option<&'a Link> {
 
 /// Runs the after-hook when dropped, so it follows the before-hook whether or not the push returns.
 struct AfterGuard<'a>(Option<&'a AfterEach>);
-
-#[cold]
-#[inline(never)]
-fn fail_no_downstream(frame: FrameBox) {
-    frame.do_finally_with_error(FrameError::failed("the source has no downstream"));
-}
-
-#[cold]
-#[inline(never)]
-fn fail_batch_no_downstream(frames: &mut Vec<FrameBox>) {
-    for frame in frames.drain(..) {
-        fail_no_downstream(frame);
-    }
-}
 
 impl Drop for AfterGuard<'_> {
     fn drop(&mut self) {
@@ -130,8 +116,8 @@ impl LatticeHotSource {
     }
 
     /// Pushes `frame` to the downstream. Without a downstream, or once the source is complete, the
-    /// frame is finished with an error instead. A before-hook that panics finishes the frame with an
-    /// error too, and the panic goes on.
+    /// frame is dropped plainly. A before-hook that panics drops the frame plainly as the panic
+    /// unwinds.
     ///
     /// A frame accepted while another thread completes the source may still reach the downstream
     /// being detached.
@@ -140,9 +126,8 @@ impl LatticeHotSource {
         // SAFETY: `&self` borrows the source.
         let link = unsafe { link_in(self.downstream.load(Ordering::Acquire)) };
         if self.before_each.is_none() && self.after_each.is_none() {
-            match link {
-                Some(link) => link.receiver.push(frame),
-                None => fail_no_downstream(frame),
+            if let Some(link) = link {
+                link.receiver.push(frame);
             }
             return;
         }
@@ -150,8 +135,8 @@ impl LatticeHotSource {
     }
 
     /// Pushes every frame in `frames` to the downstream in order, draining `frames` while
-    /// preserving its capacity. Without a downstream, or once the source is complete, each frame
-    /// is finished with an error instead.
+    /// preserving its capacity. Without a downstream, or once the source is complete, the frames
+    /// are dropped plainly.
     #[inline]
     pub fn accept_batch(&self, frames: &mut Vec<FrameBox>) {
         if frames.is_empty() {
@@ -162,7 +147,7 @@ impl LatticeHotSource {
         if self.before_each.is_none() && self.after_each.is_none() {
             match link {
                 Some(link) => link.receiver.push_batch(frames),
-                None => fail_batch_no_downstream(frames),
+                None => frames.clear(),
             }
             return;
         }
@@ -173,21 +158,16 @@ impl LatticeHotSource {
     #[inline(never)]
     fn accept_with_hooks(&self, frame: FrameBox, link: Option<&Link>) {
         if link.is_none() {
-            fail_no_downstream(frame);
             return;
         }
-        if let Some(before_each) = &self.before_each
-            && let Err(panic) = panic::catch_unwind(AssertUnwindSafe(|| before_each(&frame)))
-        {
-            frame.do_finally_with_error(FrameError::failed("the source's before-hook panicked"));
-            panic::resume_unwind(panic);
+        if let Some(before_each) = &self.before_each {
+            before_each(&frame);
         }
         let _after = AfterGuard(self.after_each.as_ref());
         // Read again after the hook, as Java does: the source may have completed meanwhile.
         // SAFETY: `&self` borrows the source.
-        match unsafe { link_in(self.downstream.load(Ordering::Acquire)) } {
-            Some(link) => link.receiver.push(frame),
-            None => fail_no_downstream(frame),
+        if let Some(link) = unsafe { link_in(self.downstream.load(Ordering::Acquire)) } {
+            link.receiver.push(frame);
         }
     }
 

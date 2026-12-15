@@ -96,6 +96,10 @@ impl<S: Stepper> StepFrame<S> {
         &mut self.stepper
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame advances and abandons its Stepper"
+    )]
     fn advance(
         mut frame: TypedFrame<Self>,
         routing_hash: u64,
@@ -120,6 +124,10 @@ impl<S: Stepper> StepFrame<S> {
     }
 
     /// Returns the frame to its pool, then reports `terminal`, also when returning it panics.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame finishes and recycles its Stepper"
+    )]
     fn finish(mut frame: TypedFrame<Self>, terminal: S::Terminal) {
         let after = frame.stepper.take_terminal(terminal);
         let recycled = panic::catch_unwind(AssertUnwindSafe(|| Self::recycle(frame)));
@@ -131,10 +139,18 @@ impl<S: Stepper> StepFrame<S> {
 }
 
 impl<S: Stepper> Frame for StepFrame<S> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::execute delegates to Stepper::execute_step"
+    )]
     fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
         self.stepper.execute_step()
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::do_finally drives Stepper transitions"
+    )]
     fn do_finally(mut frame: TypedFrame<Self>) {
         if !frame.is_alive() {
             let terminal = frame.stepper.abandoned(false);
@@ -151,11 +167,19 @@ impl<S: Stepper> Frame for StepFrame<S> {
         }
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::do_finally_with_error delegates to Stepper::failed"
+    )]
     fn do_finally_with_error(mut frame: TypedFrame<Self>, error: FrameError) {
         let terminal = frame.stepper.failed(error);
         Self::finish(frame, terminal);
     }
 
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "EXECUTOR-LIFECYCLE: StepFrame::recycle delegates to Stepper::reset"
+    )]
     fn recycle(mut frame: TypedFrame<Self>) {
         let (header, body) = frame.parts_mut();
         body.stepper.reset(header);

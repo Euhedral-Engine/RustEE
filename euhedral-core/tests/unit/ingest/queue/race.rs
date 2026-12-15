@@ -5,7 +5,9 @@ use super::*;
 
 mod tests {
     use super::*;
-    use crate::flow_control::testing::{Fate, Fates, TestReceiver, Tracked};
+    use crate::flow_control::testing::{
+        Fates, LifecycleCounts, LifecycleFrame, TestReceiver, Tracked,
+    };
     use crate::generics::{LatticeReceiver, LatticeTerminal};
     use std::sync::atomic::AtomicBool;
 
@@ -57,12 +59,12 @@ mod tests {
     }
 
     #[test]
-    fn a_forced_complete_inside_an_offer_cancels_the_frame_with_the_queue_and_never_runs_it() {
-        let fates = Fates::default();
+    fn a_forced_complete_inside_an_offer_drops_the_frame_with_the_queue_and_never_runs_it() {
+        let counts = Arc::new(LifecycleCounts::default());
         let (sink, receiver) = attached();
         let published = sink
             .source
-            .publish(Tracked::new(7, &fates), |producer, frame| {
+            .publish(LifecycleFrame::new(7, &counts), |producer, frame| {
                 IngestSink::complete(&sink);
                 producer.offer(frame)
             });
@@ -73,32 +75,30 @@ mod tests {
         sink.delegate().request(1);
         assert!(receiver.received().is_empty(), "never run");
         sink.clear();
-        assert_eq!(
-            *fates.lock().unwrap(),
-            vec![(7, Fate::Failed(FrameError::Cancelled.to_string()))]
-        );
+        counts.assert_plainly_dropped(1);
         assert!(
-            sink.offer(Tracked::new(8, &fates)).is_err(),
+            sink.offer(LifecycleFrame::new(8, &counts)).is_err(),
             "later offers are refused"
         );
+        counts.assert_plainly_dropped(2);
     }
 
     #[test]
     fn a_clear_a_discard_and_a_pull_leave_the_count_so_the_source_still_ends() {
-        let fates = Fates::default();
+        let counts = Arc::new(LifecycleCounts::default());
         let (sink, receiver) = attached();
         let source = sink.delegate();
         for id in 1..=2 {
-            assert!(sink.offer(Tracked::new(id, &fates)).is_ok());
+            assert!(sink.offer(LifecycleFrame::new(id, &counts)).is_ok());
         }
         sink.clear();
         for id in 3..=4 {
-            assert!(sink.offer(Tracked::new(id, &fates)).is_ok());
+            assert!(sink.offer(LifecycleFrame::new(id, &counts)).is_ok());
         }
-        sink.source
-            .discard_queued(|frame| frame.do_finally_with_error(FrameError::Cancelled));
+        sink.source.discard_queued(drop);
+        counts.assert_plainly_dropped(4);
         for id in 5..=6 {
-            assert!(sink.offer(Tracked::new(id, &fates)).is_ok());
+            assert!(sink.offer(LifecycleFrame::new(id, &counts)).is_ok());
         }
         let mut pulled = Vec::new();
         assert_eq!(

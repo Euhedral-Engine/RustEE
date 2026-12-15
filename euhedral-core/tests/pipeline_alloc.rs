@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use euhedral_core::frames::{Chain, Failure, FrameBox, FrameError, PipelineFrame, Status};
-use euhedral_core::generics::{LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
 use euhedral_core::ingest::{IngestSink, PipelineRunner};
 
 thread_local! {
@@ -76,14 +77,12 @@ impl LatticeReceiver for Idle {
 
 /// Pulls and runs queued frames on this thread until the runner holds none.
 fn drive<C: Chain<Input = u64>>(runner: &PipelineRunner<u64, C>, source: &Arc<dyn LatticeSource>) {
+    let executor = DefaultExecutor::new();
     while runner.size() > 0 {
         let mut held: Option<FrameBox> = None;
         source.pull(&mut |frame| held = Some(frame), &mut |_| false, 1);
-        let mut frame = held.expect("a queued chain was pulled");
-        match frame.execute() {
-            Ok(()) | Err(FrameError::Cancelled) => frame.do_finally(),
-            Err(error) => frame.do_finally_with_error(error),
-        }
+        let frame = held.expect("a queued chain was pulled");
+        executor.run(frame);
     }
 }
 
