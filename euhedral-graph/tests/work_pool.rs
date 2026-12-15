@@ -3106,3 +3106,99 @@ fn standalone_work_source_with_kill_switch_sweeps_dead_frames_below_live_top() {
     assert_eq!(sink.ids(), [2, 1]);
     assert_eq!(sink.dead(), [2]);
 }
+
+#[test]
+fn tracked_work_pool_admit_follow_up_keeps_pool_open_until_last_retire_and_refuses_after_drain_or_complete()
+ {
+    let kit = Kit::new();
+    let clock = Clock::stepped(StepClock::new());
+    let pool = WorkPool::unattached(kit.spec(1, 1, clock)).unwrap();
+    let trace = Trace::default();
+    let sink = Sink::new(&trace);
+    pool.sources()[0].clone().add_downstream(sink.clone());
+    let tracked = TrackedWorkPool::new(pool);
+
+    let (seen, runs) = (gauge(), gauge());
+    assert!(
+        tracked
+            .on_complete(seeing_handed_out(&sink, &seen, &runs))
+            .is_ok()
+    );
+
+    // Open with live == 0: admit_follow_up succeeds and is_closing is false.
+    assert!(!tracked.is_closing());
+    assert!(tracked.admit_follow_up());
+    assert_eq!(tracked.live(), 1);
+    assert!(tracked.retire());
+    assert_eq!(tracked.live(), 0);
+    assert!(!tracked.is_closing());
+
+    // Parent admits, then complete_gracefully refuses admit() while allowing follow-ups.
+    assert!(tracked.admit());
+    assert_eq!(tracked.live(), 1);
+    tracked.complete_gracefully();
+    assert!(tracked.is_closing());
+    assert!(!tracked.admit());
+    assert!(!tracked.is_complete());
+
+    assert!(
+        tracked.admit_follow_up(),
+        "follow-up must succeed while parent is live"
+    );
+    assert_eq!(tracked.live(), 2);
+
+    // Parent retires: follow-up is still live, so the pool has not started graceful drain yet.
+    assert!(tracked.retire());
+    assert_eq!(tracked.live(), 1);
+    tracked.sources()[0].request(u64::MAX);
+    assert!(
+        !tracked.is_complete(),
+        "empty visit while follow-up is live must not complete the pool"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    // Follow-up offers a deferred frame and retires, triggering WorkPool::complete_gracefully.
+    tracked.offer(0, kit.frame(41, timeline(5))).unwrap();
+    tracked.sources()[0].request(u64::MAX);
+    assert!(sink.ids().is_empty(), "deferred frame waits on marker 5");
+    assert!(tracked.retire());
+    assert_eq!(tracked.live(), 0);
+    assert!(
+        !tracked.admit_follow_up(),
+        "follow-up must be refused once last unit retired after complete_gracefully"
+    );
+    assert!(
+        !tracked.is_complete(),
+        "deferred frame keeps the pool open after last retire"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    // Advance timeline marker: deferred frame is served, then the next empty visit completes once.
+    kit.gauge.store(5, Ordering::SeqCst);
+    tracked.sources()[0].request(u64::MAX);
+    assert_eq!(sink.ids(), [41]);
+    assert!(!tracked.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    tracked.sources()[0].request(u64::MAX);
+    assert!(tracked.is_complete());
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    assert!(!tracked.admit_follow_up());
+
+    // Forced complete() refuses admit_follow_up even while live > 0.
+    let forced = TrackedWorkPool::new(
+        WorkPool::unattached(kit.spec(1, 0, Clock::stepped(StepClock::new()))).unwrap(),
+    );
+    assert!(forced.admit());
+    assert_eq!(forced.live(), 1);
+    assert!(!forced.is_closing());
+    forced.complete();
+    assert!(forced.is_complete());
+    assert!(!forced.admit());
+    assert!(
+        !forced.admit_follow_up(),
+        "forced complete must refuse follow-up admission even while live > 0"
+    );
+    assert_eq!(forced.live(), 1);
+}

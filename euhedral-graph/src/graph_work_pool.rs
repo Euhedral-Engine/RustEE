@@ -5,28 +5,25 @@ use std::mem;
 use std::sync::{Arc, OnceLock};
 
 use euhedral_core::frames::{FrameBox, TypedFrame};
-use euhedral_core::generics::FrameSink;
+use euhedral_core::generics::{DrainCount, FrameSink, RetireOutcome};
 use euhedral_core::ingest::{DeadLetterHandle, DeadLetterReason};
 use euhedral_data_structures::sync::Callback;
 
-use crate::sync::{AtomicUsize, Ordering};
 use crate::work_pool::{Deferrable, WorkPool, WorkSource};
-
-/// Set in the count once the pool refuses new admissions.
-const REFUSING: usize = 1 << (usize::BITS - 1);
 
 /// A [`WorkPool`] with a live-unit counter, graceful vs. forced completion, and a dead-letter
 /// stranding rule for frames refused after completion. Thread safe.
 ///
 /// [`complete`](Self::complete) is forced: it refuses every offer at once and drops what is queued.
 /// [`complete_gracefully`](Self::complete_gracefully) refuses new [`admit`](Self::admit) calls
-/// while already-admitted units keep running and offering frames; once [`live`](Self::live)
+/// while already-admitted units keep running, may admit follow-ups via
+/// [`admit_follow_up`](Self::admit_follow_up), and keep offering frames; once [`live`](Self::live)
 /// reaches zero, the underlying pool closes gracefully so queued and deferred frames are served
 /// until each partition is empty and [`on_complete`](Self::on_complete) fires only then.
 pub struct TrackedWorkPool<D, F> {
     pool: WorkPool<D, F>,
-    /// Live admitted units, with [`REFUSING`] set once `complete_gracefully` was called.
-    live: AtomicUsize,
+    /// Live admitted units and one-shot graceful-drain gate.
+    live: DrainCount,
     /// Where an alive frame refused by the completed pool goes, if the caller set one.
     dead_letters: OnceLock<DeadLetterHandle>,
 }
@@ -36,7 +33,7 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     pub fn new(pool: WorkPool<D, F>) -> Self {
         Self {
             pool,
-            live: AtomicUsize::new(0),
+            live: DrainCount::new(),
             dead_letters: OnceLock::new(),
         }
     }
@@ -64,24 +61,24 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
         mem::forget(frame);
     }
 
-    /// Admits one live unit unless the pool is complete or refusing new admissions. Thread safe.
+    /// Admits one live unit unless the pool is complete or closing. Thread safe.
+    #[inline]
     pub fn admit(&self) -> bool {
         if self.pool.is_complete() {
             return false;
         }
-        let mut count = self.live.load(Ordering::Acquire);
-        while count & REFUSING == 0 && count + 1 < REFUSING {
-            match self.live.compare_exchange_weak(
-                count,
-                count + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(now) => count = now,
-            }
+        self.live.admit()
+    }
+
+    /// Admits one follow-up unit while the pool is open or while closing with at least one live
+    /// unit. Returns `false` without changing state once the pool is complete or all live units
+    /// have retired after [`complete_gracefully`](Self::complete_gracefully). Thread safe.
+    #[inline]
+    pub fn admit_follow_up(&self) -> bool {
+        if self.pool.is_complete() {
+            return false;
         }
-        false
+        self.live.admit_follow_up()
     }
 
     /// Retires one admitted unit (or rolls back an `admit` whose work never started) and returns
@@ -93,39 +90,37 @@ impl<D: 'static, F: Deferrable> TrackedWorkPool<D, F> {
     /// unit is live. While other units are live it cannot tell an unmatched call from a matched
     /// one: it retires one of them. Thread safe.
     #[must_use]
+    #[inline]
     pub fn retire(&self) -> bool {
-        let mut current = self.live.load(Ordering::Acquire);
-        loop {
-            if current & !REFUSING == 0 {
-                return false;
-            }
-            match self.live.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    if current == REFUSING | 1 {
-                        self.pool.complete_gracefully();
-                    }
-                    return true;
-                }
-                Err(now) => current = now,
+        match self.live.retire() {
+            RetireOutcome::Empty => false,
+            RetireOutcome::Live => true,
+            RetireOutcome::Drained => {
+                self.pool.complete_gracefully();
+                true
             }
         }
     }
 
     /// The number of admitted units not yet retired. Thread safe.
+    #[inline]
     pub fn live(&self) -> usize {
-        self.live.load(Ordering::Acquire) & !REFUSING
+        self.live.live()
     }
 
-    /// Refuses new [`admit`](Self::admit) calls and starts the underlying pool's graceful close
-    /// once [`live`](Self::live) reaches zero, so queued and deferred frames are served until
-    /// empty before [`on_complete`](Self::on_complete) fires. Idempotent and thread safe.
+    /// Whether [`complete_gracefully`](Self::complete_gracefully) has been called. Thread safe.
+    #[inline]
+    pub fn is_closing(&self) -> bool {
+        self.live.is_closed()
+    }
+
+    /// Refuses new [`admit`](Self::admit) calls while allowing already-admitted live units to admit
+    /// follow-ups via [`admit_follow_up`](Self::admit_follow_up), and starts the underlying pool's
+    /// graceful close once [`live`](Self::live) reaches zero, so queued and deferred frames are
+    /// served until empty before [`on_complete`](Self::on_complete) fires. Idempotent and thread
+    /// safe.
     pub fn complete_gracefully(&self) {
-        if self.live.fetch_or(REFUSING, Ordering::AcqRel) == 0 {
+        if self.live.close() {
             self.pool.complete_gracefully();
         }
     }
@@ -188,7 +183,8 @@ impl<D, F> fmt::Debug for TrackedWorkPool<D, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrackedWorkPool")
             .field("pool", &self.pool)
-            .field("live", &(self.live.load(Ordering::Relaxed) & !REFUSING))
+            .field("live", &self.live.live())
+            .field("closing", &self.live.is_closed())
             .finish()
     }
 }
