@@ -405,6 +405,11 @@ fn public_modules_defaults_and_accessors_work() {
         tracked.pool().kill_switch().expect("kill switch set"),
         &kill_switch
     ));
+    assert!(!tracked.is_closing());
+    assert!(tracked.admit_follow_up());
+    assert_eq!(tracked.live(), 1);
+    assert!(tracked.retire());
+    assert_eq!(tracked.live(), 0);
 
     let frame = tracked.take_frame(77);
     let hash = frame.header().routing_hash();

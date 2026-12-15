@@ -3,6 +3,8 @@
 //! - [`ClaimCell`]: plain state that one thread at a time claims with a compare-and-set that fails instead of
 //!   waiting.
 //! - [`CompletionHook`]: a callback that runs once, when something finishes, on the thread that finishes it.
+//! - [`DrainCount`], [`RetireOutcome`]: a lock-free live-unit counter with one-shot graceful drain and
+//!   follow-up admission while live units remain.
 //! - [`Mailbox`]: a single-slot, latest-wins hand-off cell holding at most one owned value.
 //! - [`Owned`]: plain state handed from owner to owner by an ordering the surrounding code establishes; every access is
 //!   `unsafe`.
@@ -18,6 +20,7 @@
 
 pub mod claim_cell;
 pub mod completion_hook;
+pub mod drain_count;
 pub mod lifecycle;
 pub(crate) mod loom;
 pub mod mailbox;
@@ -27,6 +30,7 @@ pub mod waiters;
 
 pub use claim_cell::{ClaimCell, ClaimGuard};
 pub use completion_hook::{Callback, CompletionHook};
+pub use drain_count::{DrainCount, RetireOutcome};
 pub use lifecycle::{ColdGuard, HotGuard, HotScope, LifecycleMutex, LifecycleRwLock};
 pub use mailbox::Mailbox;
 pub use owned::Owned;
