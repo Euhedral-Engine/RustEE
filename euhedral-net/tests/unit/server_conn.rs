@@ -2970,6 +2970,21 @@ fn h2_conn_intake_closes_on_ping_ack_or_goaway_grace_and_refuses_later_streams()
             .collect()
     };
 
+    let encode_raw_get_headers = |stream_id: u32| -> Vec<u8> {
+        let mut hpack = vec![0x82, 0x86, 0x84, 0x41, 9];
+        hpack.extend_from_slice(b"localhost");
+        let len = hpack.len() as u32;
+        let mut frame = Vec::with_capacity(9 + hpack.len());
+        frame.push(((len >> 16) & 0xFF) as u8);
+        frame.push(((len >> 8) & 0xFF) as u8);
+        frame.push((len & 0xFF) as u8);
+        frame.push(0x01); // HEADERS
+        frame.push(0x05); // END_STREAM | END_HEADERS
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&hpack);
+        frame
+    };
+
     // Case 1: goaway_rtt_grace > 0, peer sends PING ACK -> intake closes before grace expires.
     {
         let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
@@ -3042,6 +3057,13 @@ fn h2_conn_intake_closes_on_ping_ack_or_goaway_grace_and_refuses_later_streams()
                 st.goaway_grace.is_none(),
                 "PING ACK must clear pending goaway_grace timer"
             );
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(encode_raw_get_headers(3)));
+            assert_eq!(
+                st.counters.requests(),
+                1,
+                "post-Phase-2 stream 3 must be refused after PING ACK"
+            );
         }
         assert!(
             rig.barrier.is_intake_closed(),
@@ -3109,6 +3131,16 @@ fn h2_conn_intake_closes_on_ping_ack_or_goaway_grace_and_refuses_later_streams()
             rig.barrier.is_intake_closed(),
             "H2 intake must close once goaway_rtt_grace expires"
         );
+        {
+            let mut st = rig.source.state.enter();
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(encode_raw_get_headers(3)));
+            assert_eq!(
+                st.counters.requests(),
+                1,
+                "post-Phase-2 stream 3 must be refused after goaway_rtt_grace expires"
+            );
+        }
     }
 
     // Case 3: goaway_rtt_grace == 0 -> intake closes immediately on DrainOrStop.
@@ -3149,6 +3181,13 @@ fn h2_conn_intake_closes_on_ping_ack_or_goaway_grace_and_refuses_later_streams()
         {
             let mut st = rig.source.state.enter();
             rig.source.on_drain_or_stop(&mut st, policy);
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(encode_raw_get_headers(3)));
+            assert_eq!(
+                st.counters.requests(),
+                1,
+                "post-Phase-2 stream 3 must be refused when goaway_rtt_grace is zero"
+            );
         }
         assert!(
             rig.barrier.is_intake_closed(),

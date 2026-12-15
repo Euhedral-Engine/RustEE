@@ -378,3 +378,11 @@ fn http_server_handle_intake_closed_methods_are_public() {
     let _: fn(&HttpServerHandle, FrameBox) = HttpServerHandle::on_intake_closed;
     let _: fn(&HttpServerHandle) -> bool = HttpServerHandle::is_intake_closed;
 }
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_conn_is_goaway_finalized_is_public() {
+    use euhedral_net::proto::h2::H2Conn;
+
+    let _: fn(&H2Conn) -> bool = H2Conn::is_goaway_finalized;
+}

@@ -7000,12 +7000,9 @@ fn on_intake_closed_supports_multiple_late_registrations_and_handle_drop() {
 fn h2_intake_closed_waits_for_phase2_goaway_and_refuses_new_streams() {
     // Raw HTTP/2 HEADERS frame (END_STREAM | END_HEADERS) for GET http://localhost/ on `stream_id`.
     let encode_raw_get_headers = |stream_id: u32| -> Vec<u8> {
-        let mut hpack = Vec::new();
-        hpack.push(0x82); // :method: GET
-        hpack.push(0x86); // :scheme: http
-        hpack.push(0x84); // :path: /
-        hpack.push(0x41); // :authority (indexed name 1, incremental indexing)
-        hpack.push(9);
+        // :method: GET (0x82), :scheme: http (0x86), :path: / (0x84),
+        // :authority literal indexed name 1 (0x41), len 9, "localhost".
+        let mut hpack = vec![0x82, 0x86, 0x84, 0x41, 9];
         hpack.extend_from_slice(b"localhost");
         let len = hpack.len() as u32;
         let mut frame = Vec::with_capacity(9 + hpack.len());

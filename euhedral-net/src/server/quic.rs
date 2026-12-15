@@ -733,6 +733,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
     }
 
     fn on_udp_recv_done(self: &Arc<Self>, state: &mut QuicState<H>, done: UdpRecvDone) {
+        if state.closing_udp || state.escalated {
+            return;
+        }
         match done.result {
             Ok(meta) => {
                 let total = meta.bytes_received.min(done.buf.bytes.len());
@@ -1956,6 +1959,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.escalated = true;
         state.drain_limit = None;
         state.goaway_grace = None;
+        state.core.stop_accepting();
         for stream in state.streams.values_mut() {
             stream.close_tx_budget();
             stream.cancel_handle.cancel();
