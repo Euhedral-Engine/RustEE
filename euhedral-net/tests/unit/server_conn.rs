@@ -2192,7 +2192,9 @@ fn stop_barrier_source_delivers_waiters_only_after_done_and_completes_after_hand
 
     // Begin stop (releases sentinel) and finish the 1 component -> done == true.
     assert!(barrier.begin_stop());
+    barrier.intake_done();
     barrier.component_done(); // sentinel
+    barrier.intake_done();
     barrier.component_done(); // component 1 -> done == true
 
     // pull() delivers the unordered waiter and stops on the ordered waiter (retaining peeked).
@@ -2792,6 +2794,404 @@ fn h1_pipelined_error_replies_honor_keep_alive_false_on_close_and_http10() {
         assert!(
             wire_lower.contains("connection: close"),
             "non-keep-alive pipelined error must send connection: close, got: {wire_lower:?}"
+        );
+    }
+}
+
+#[test]
+fn stop_barrier_delivers_intake_waiters_before_stopped_and_respects_stop_predicate() {
+    let barrier = StopBarrier::new(1);
+    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut pushed = queue.consumer();
+    barrier.clone().add_downstream(Arc::new(Capture {
+        producer: queue.producer(),
+    }));
+
+    let mut intake_unord = BenchmarkFrame::new(0x6001, None);
+    intake_unord.header_mut().randomize_hash(3);
+    let intake_ord = BenchmarkFrame::new(0x6002, None);
+    let mut stopped_unord = BenchmarkFrame::new(0x7001, None);
+    stopped_unord.header_mut().randomize_hash(5);
+
+    barrier.register_intake_waiter(intake_unord.into_box());
+    barrier.register_intake_waiter(intake_ord.into_box());
+    barrier.register_waiter(stopped_unord.into_box());
+
+    assert!(!barrier.is_intake_closed());
+    let mut pulled = Vec::new();
+    assert_eq!(
+        barrier.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8),
+        0
+    );
+    barrier.request(8);
+    assert!(pushed.poll().is_none());
+
+    // Close intake on both sentinel and component while component is still draining (done == false).
+    assert!(barrier.begin_stop());
+    barrier.intake_done();
+    barrier.component_done(); // sentinel
+    assert!(!barrier.is_intake_closed());
+    barrier.intake_done(); // component intake closed -> intake_closed == true, done == false
+    assert!(barrier.is_intake_closed());
+
+    // pull() drains unordered intake waiter and stops at the ordered intake waiter without leaking
+    // the unordered stopped waiter.
+    let n = barrier.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(n, 1);
+    assert_eq!(pulled[0].header().id_hash(), 0x6001);
+    assert!(
+        !barrier.is_complete(),
+        "must stay open while component drains"
+    );
+
+    // Even once done == true, pull() stopping on the peeked ordered intake waiter must NOT leak
+    // the unordered stopped waiter ahead of it.
+    barrier.component_done(); // component done -> done == true
+    assert_eq!(
+        barrier.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8),
+        0,
+        "stopped waiter must not overtake a peeked intake waiter"
+    );
+
+    // request() drains the ordered intake waiter FIRST, then the stopped waiter SECOND.
+    barrier.request(8);
+    let first = pushed.poll().expect("ordered intake waiter");
+    let second = pushed.poll().expect("stopped waiter after intake waiter");
+    assert_eq!(first.header().id_hash(), 0x6002);
+    assert_eq!(second.header().id_hash(), 0x7001);
+    assert!(pushed.poll().is_none());
+    assert!(!barrier.is_complete(), "handle still alive");
+
+    // Late intake waiter registered while handle is alive still drains cleanly, and dropping the
+    // handle without another stop call completes StopBarrier only after the waiter drains.
+    let late_intake = BenchmarkFrame::new(0x6003, None);
+    barrier.register_intake_waiter(late_intake.into_box());
+    barrier.mark_handle_dropped();
+    assert!(
+        !barrier.is_complete(),
+        "must not complete while a registered intake waiter is still queued"
+    );
+    barrier.request(4);
+    let late = pushed.poll().expect("late intake waiter drained");
+    assert_eq!(late.header().id_hash(), 0x6003);
+    assert!(
+        barrier.is_complete(),
+        "StopBarrier must complete once both intake and stop queues drain after handle drop"
+    );
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn detecting_h2c_ignores_racing_bytes_after_drain_or_stop_and_closes_intake() {
+    use crate::message::{Authority, Method, Scheme};
+    use crate::proto::h2::H2Config;
+
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let mut cfg = HttpServerConfig::default();
+    cfg.h2.enable_h2c_prior_knowledge = true;
+    let rig = Rig::with_config(NoService, Arc::downgrade(&io), cfg);
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+    let (accepted, _) = listener.accept().expect("accept");
+    {
+        let mut st = rig.source.state.enter();
+        assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+        assert!(matches!(
+            st.conn.as_ref().expect("conn").proto,
+            ConnProto::DetectingH2c { .. }
+        ));
+    }
+
+    // Release StopBarrier sentinel and trigger DrainOrStop while still in DetectingH2c.
+    assert!(rig.barrier.begin_stop());
+    rig.barrier.intake_done();
+    rig.barrier.component_done();
+    assert!(!rig.barrier.is_intake_closed());
+    {
+        let mut st = rig.source.state.enter();
+        rig.source.on_drain_or_stop(&mut st, StopPolicy::default());
+    }
+    assert!(
+        rig.barrier.is_intake_closed(),
+        "DetectingH2c must close intake immediately on DrainOrStop"
+    );
+
+    // Feed racing h2c client preface + HEADERS bytes after DrainOrStop.
+    let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).expect("client H2Conn");
+    let req = RequestHead::new(Method::Get, Piece::from_static(b"/race"))
+        .with_scheme(Scheme::Http)
+        .with_authority(Authority::parse_static("localhost").expect("authority"));
+    h2_client.open_request(&req, true).expect("open request");
+    let mut chain = PieceChain::empty();
+    while h2_client.has_pending_write() {
+        if h2_client.poll_write(&mut chain, 64 * 1024) == 0 {
+            break;
+        }
+    }
+    let wire: Vec<u8> = chain
+        .iter()
+        .flat_map(|p| p.as_slice().iter().copied())
+        .collect();
+    {
+        let mut st = rig.source.state.enter();
+        rig.source.feed_plaintext(&mut st, Piece::from(wire));
+        assert!(
+            matches!(
+                st.conn.as_ref().expect("conn").proto,
+                ConnProto::DetectingH2c { .. }
+            ),
+            "DetectingH2c must not upgrade to Http2 after DrainOrStop"
+        );
+        assert_eq!(
+            st.counters.requests(),
+            0,
+            "racing h2c request after DrainOrStop must not be dispatched"
+        );
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_conn_intake_closes_on_ping_ack_or_goaway_grace_and_refuses_later_streams() {
+    use crate::message::{Authority, Method, Scheme};
+    use crate::proto::h2::H2Config;
+
+    let drain_h2 = |h2: &mut H2Conn| -> Vec<u8> {
+        let mut chain = PieceChain::empty();
+        while h2.has_pending_write() {
+            if h2.poll_write(&mut chain, 64 * 1024) == 0 {
+                break;
+            }
+        }
+        chain
+            .iter()
+            .flat_map(|p| p.as_slice().iter().copied())
+            .collect()
+    };
+
+    let encode_raw_get_headers = |stream_id: u32| -> Vec<u8> {
+        let mut hpack = vec![0x82, 0x86, 0x84, 0x41, 9];
+        hpack.extend_from_slice(b"localhost");
+        let len = hpack.len() as u32;
+        let mut frame = Vec::with_capacity(9 + hpack.len());
+        frame.push(((len >> 16) & 0xFF) as u8);
+        frame.push(((len >> 8) & 0xFF) as u8);
+        frame.push((len & 0xFF) as u8);
+        frame.push(0x01); // HEADERS
+        frame.push(0x05); // END_STREAM | END_HEADERS
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&hpack);
+        frame
+    };
+
+    // Case 1: goaway_rtt_grace > 0, peer sends PING ACK -> intake closes before grace expires.
+    {
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+        let mut cfg = HttpServerConfig::default();
+        cfg.h2.enable_h2c_prior_knowledge = true;
+        let rig = Rig::with_config(NoService, Arc::downgrade(&io), cfg);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _client =
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        {
+            let mut st = rig.source.state.enter();
+            assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+        }
+
+        let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).expect("client");
+        let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/s1"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").expect("authority"));
+        let _sid1 = h2_client.open_request(&req1, false).expect("open stream 1");
+        {
+            let mut st = rig.source.state.enter();
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(drain_h2(&mut h2_client)));
+            assert_eq!(st.counters.requests(), 1);
+            assert!(matches!(
+                st.conn.as_ref().expect("conn").proto,
+                ConnProto::Http2(_)
+            ));
+        }
+
+        assert!(rig.barrier.begin_stop());
+        rig.barrier.intake_done();
+        rig.barrier.component_done();
+        let policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(10)),
+            goaway_rtt_grace: Duration::from_secs(2),
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        let server_phase1_bytes = {
+            let mut st = rig.source.state.enter();
+            rig.source.on_drain_or_stop(&mut st, policy);
+            rig.source.poll_h2_outbound(&mut st);
+            let conn = st.conn.as_mut().expect("conn");
+            let flat: Vec<u8> = conn
+                .tx_plain
+                .iter()
+                .flat_map(|p| p.as_slice().iter().copied())
+                .collect();
+            conn.tx_plain = PieceChain::empty();
+            flat
+        };
+        assert!(
+            !rig.barrier.is_intake_closed(),
+            "H2 intake must remain open during Phase 1 GOAWAY grace"
+        );
+
+        // Client receives Phase 1 GOAWAY + PING and generates PING ACK.
+        let mut client_events = Vec::new();
+        h2_client
+            .feed(Piece::from(server_phase1_bytes), &mut client_events)
+            .expect("client feed phase1");
+        let ping_ack_bytes = drain_h2(&mut h2_client);
+        {
+            let mut st = rig.source.state.enter();
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(ping_ack_bytes));
+            assert!(
+                st.goaway_grace.is_none(),
+                "PING ACK must clear pending goaway_grace timer"
+            );
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(encode_raw_get_headers(3)));
+            assert_eq!(
+                st.counters.requests(),
+                1,
+                "post-Phase-2 stream 3 must be refused after PING ACK"
+            );
+        }
+        assert!(
+            rig.barrier.is_intake_closed(),
+            "H2 intake must close immediately on Phase 2 PING ACK"
+        );
+        assert!(
+            !rig.source.is_complete(),
+            "active H2 stream keeps connection open until drained"
+        );
+    }
+
+    // Case 2: goaway_rtt_grace > 0, no PING ACK -> intake closes when StepClock passes grace.
+    {
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+        let mut cfg = HttpServerConfig::default();
+        cfg.h2.enable_h2c_prior_knowledge = true;
+        let mut rig = Rig::with_config(NoService, Arc::downgrade(&io), cfg);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _client =
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        {
+            let mut st = rig.source.state.enter();
+            assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+        }
+
+        let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).expect("client");
+        let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/s1"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").expect("authority"));
+        let _sid1 = h2_client.open_request(&req1, false).expect("open stream 1");
+        {
+            let mut st = rig.source.state.enter();
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(drain_h2(&mut h2_client)));
+        }
+
+        assert!(rig.barrier.begin_stop());
+        rig.barrier.intake_done();
+        rig.barrier.component_done();
+        let grace = Duration::from_millis(250);
+        let policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(10)),
+            goaway_rtt_grace: grace,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        {
+            let mut st = rig.source.state.enter();
+            rig.source.on_drain_or_stop(&mut st, policy);
+        }
+        rig.clock.advance_by(grace - Duration::from_millis(1));
+        rig.source.request(1);
+        assert!(
+            rig.frames.poll().is_none(),
+            "grace deadline must not fire early"
+        );
+        assert!(!rig.barrier.is_intake_closed());
+
+        rig.clock.advance_by(Duration::from_millis(1));
+        rig.source.request(1);
+        let key = rig.frames.poll().expect("key pushed on grace deadline");
+        DefaultExecutor::new().run(key);
+        assert!(
+            rig.barrier.is_intake_closed(),
+            "H2 intake must close once goaway_rtt_grace expires"
+        );
+        {
+            let mut st = rig.source.state.enter();
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(encode_raw_get_headers(3)));
+            assert_eq!(
+                st.counters.requests(),
+                1,
+                "post-Phase-2 stream 3 must be refused after goaway_rtt_grace expires"
+            );
+        }
+    }
+
+    // Case 3: goaway_rtt_grace == 0 -> intake closes immediately on DrainOrStop.
+    {
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+        let mut cfg = HttpServerConfig::default();
+        cfg.h2.enable_h2c_prior_knowledge = true;
+        let rig = Rig::with_config(NoService, Arc::downgrade(&io), cfg);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _client =
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        {
+            let mut st = rig.source.state.enter();
+            assert!(rig.source.on_accept_socket(&mut st, accepted.into()));
+        }
+
+        let mut h2_client = H2Conn::new(H2Role::Client, H2Config::default()).expect("client");
+        let req1 = RequestHead::new(Method::Get, Piece::from_static(b"/s1"))
+            .with_scheme(Scheme::Http)
+            .with_authority(Authority::parse_static("localhost").expect("authority"));
+        let _sid1 = h2_client.open_request(&req1, false).expect("open stream 1");
+        {
+            let mut st = rig.source.state.enter();
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(drain_h2(&mut h2_client)));
+        }
+
+        assert!(rig.barrier.begin_stop());
+        rig.barrier.intake_done();
+        rig.barrier.component_done();
+        let policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(10)),
+            goaway_rtt_grace: Duration::ZERO,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        {
+            let mut st = rig.source.state.enter();
+            rig.source.on_drain_or_stop(&mut st, policy);
+            rig.source
+                .feed_plaintext(&mut st, Piece::from(encode_raw_get_headers(3)));
+            assert_eq!(
+                st.counters.requests(),
+                1,
+                "post-Phase-2 stream 3 must be refused when goaway_rtt_grace is zero"
+            );
+        }
+        assert!(
+            rig.barrier.is_intake_closed(),
+            "H2 intake must close immediately when goaway_rtt_grace is zero"
         );
     }
 }

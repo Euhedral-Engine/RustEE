@@ -141,8 +141,6 @@ impl Rig {
             barrier,
         )
         .expect("bind the QUIC endpoint");
-        // No receive is armed: the rig posts the datagrams itself.
-        source.state.enter().closing_udp = true;
         let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
         let frames = queue.consumer();
         source.clone().add_downstream(Arc::new(Capture {
@@ -464,4 +462,268 @@ fn quic_pull_hands_out_unordered_frames_stops_on_ordered_and_request_drains_both
     assert!(f2.header().is_ordered());
     assert!(!f3.header().is_ordered());
     assert!(rig.frames.poll().is_none());
+}
+
+#[test]
+fn quic_intake_closes_after_goaway_phase2_while_stream_drains_and_refuses_new_streams() {
+    let mut rig = Rig::connect(HttpServerConfig::default());
+    let req1 = rig.request("/active-1");
+    rig.source.post_control(datagram(rig.peer(), &req1));
+    rig.visit();
+    assert_eq!(rig.service.classified.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.source.state.enter().streams.len(), 1);
+
+    // Release StopBarrier sentinel and initiate graceful stop with non-zero goaway_rtt_grace.
+    assert!(rig.source.barrier.begin_stop());
+    rig.source.barrier.intake_done();
+    rig.source.barrier.component_done();
+    let grace = Duration::from_millis(250);
+    let policy = StopPolicy {
+        drain_limit: Some(Duration::from_secs(10)),
+        goaway_rtt_grace: grace,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    rig.source.post_control(QuicControl::DrainOrStop(policy));
+    rig.visit();
+
+    assert!(
+        !rig.source.barrier.is_intake_closed(),
+        "QUIC intake must stay open during Phase 1 GOAWAY grace with an active connection"
+    );
+    assert!(!rig.source.is_complete());
+
+    // Just before grace expires: visiting may fire QUIC endpoint timers, but not GoAwayGrace.
+    rig.clock.advance_by(grace - Duration::from_millis(1));
+    rig.source.request(16);
+    while let Some(frame) = rig.frames.poll() {
+        DefaultExecutor::new().run(frame);
+    }
+    assert!(
+        !rig.source.barrier.is_intake_closed(),
+        "QUIC intake must remain open before goaway_rtt_grace deadline"
+    );
+    assert!(
+        !rig.source.state.enter().goaway_phase2_sent,
+        "Phase 2 GOAWAY must not be sent before goaway_rtt_grace deadline"
+    );
+
+    // At the exact grace deadline: Phase 2 GOAWAY is sent and intake closes while stream drains.
+    rig.clock.advance_by(Duration::from_millis(1));
+    rig.visit();
+    assert!(
+        rig.source.barrier.is_intake_closed(),
+        "QUIC intake must close once Phase 2 GOAWAY is sent"
+    );
+    assert!(
+        !rig.source.is_complete(),
+        "QUIC source must stay open while the active H3 stream is still draining"
+    );
+    assert_eq!(rig.source.state.enter().streams.len(), 1);
+
+    // A new H3 request stream opened after Phase 2 GOAWAY is refused without reaching HttpService.
+    let req2 = rig.request("/after-phase2");
+    {
+        let mut st = rig.source.state.enter();
+        let now = st.now();
+        let mut events = Vec::new();
+        let mut transmits = Vec::new();
+        st.core.handle_datagram(
+            now,
+            rig.peer(),
+            None,
+            None,
+            BytesMut::from(req2.as_slice()),
+            &mut events,
+            &mut transmits,
+        );
+        rig.source.process_endpoint_events(&mut st, &mut events);
+    }
+    assert_eq!(
+        rig.service.classified.load(Ordering::Relaxed),
+        1,
+        "requests opened after Phase 2 GOAWAY must be refused before reaching HttpService"
+    );
+}
+
+#[test]
+fn quic_intake_closes_immediately_when_grace_is_zero_or_no_connections() {
+    // Case 1: active connection with goaway_rtt_grace == 0 closes intake immediately while stream drains.
+    {
+        let mut rig = Rig::connect(HttpServerConfig::default());
+        let req1 = rig.request("/active-zero-grace");
+        rig.source.post_control(datagram(rig.peer(), &req1));
+        rig.visit();
+
+        assert!(rig.source.barrier.begin_stop());
+        rig.source.barrier.intake_done();
+        rig.source.barrier.component_done();
+        let policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(10)),
+            goaway_rtt_grace: Duration::ZERO,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        rig.source.post_control(QuicControl::DrainOrStop(policy));
+        rig.visit();
+
+        assert!(
+            rig.source.barrier.is_intake_closed(),
+            "QUIC intake must close immediately when goaway_rtt_grace is zero"
+        );
+        assert!(
+            !rig.source.is_complete(),
+            "QUIC source must keep draining the active H3 stream"
+        );
+    }
+
+    // Case 2: idle endpoint (zero active connections) with non-zero grace closes intake immediately.
+    {
+        let (ca, leaf, key) =
+            crate::test_certs::make_test_ca_and_leaf_cert([0x63; 32], [0x64; 32], b"QuicIdleCA");
+        let mut tls = TlsServerOptions::new(ServerCertSource::Single {
+            certs: vec![leaf, ca],
+            key,
+        });
+        tls.alpn_protocols = vec![AlpnProtocol::Http3];
+        tls.tls_versions = vec![TlsProtocolVersion::Tls13];
+        tls.offload = TlsOffloadMode::UserspaceOnly;
+        let config = HttpServerConfig {
+            quic_tls: Some(Arc::new(
+                TlsServerConfig::new_for_quic(tls).expect("build QUIC TlsServerConfig"),
+            )),
+            ..HttpServerConfig::default()
+        };
+        let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+        let clock = StepClock::new();
+        let barrier = StopBarrier::new(1);
+        let (source, _) = QuicEndpointSource::bind_and_start(
+            "127.0.0.1:0".parse().expect("loopback"),
+            Arc::new(config),
+            Svc::new(),
+            &io,
+            Clock::stepped(Arc::clone(&clock)),
+            Arc::new(HttpServerCounters::new()),
+            Arc::clone(&barrier),
+        )
+        .expect("bind idle QUIC endpoint");
+        let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+        let mut frames = queue.consumer();
+        source.clone().add_downstream(Arc::new(Capture {
+            producer: queue.producer(),
+        }));
+
+        assert!(barrier.begin_stop());
+        barrier.intake_done();
+        barrier.component_done();
+        let policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(10)),
+            goaway_rtt_grace: Duration::from_secs(2),
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        source.post_control(QuicControl::DrainOrStop(policy));
+        source.request(16);
+        let key = frames.poll().expect("key frame");
+        DefaultExecutor::new().run(key);
+
+        assert!(
+            barrier.is_intake_closed(),
+            "idle QUIC endpoint must close intake immediately without waiting for goaway_rtt_grace"
+        );
+    }
+}
+
+#[test]
+fn quic_escalate_now_before_drain_or_stop_closes_intake_and_ignores_racing_initial_datagram() {
+    let (ca, leaf, key) =
+        crate::test_certs::make_test_ca_and_leaf_cert([0x65; 32], [0x66; 32], b"QuicEscalateCA");
+    let mut tls = TlsServerOptions::new(ServerCertSource::Single {
+        certs: vec![leaf, ca.clone()],
+        key,
+    });
+    tls.alpn_protocols = vec![AlpnProtocol::Http3];
+    tls.tls_versions = vec![TlsProtocolVersion::Tls13];
+    tls.offload = TlsOffloadMode::UserspaceOnly;
+    let config = HttpServerConfig {
+        quic_tls: Some(Arc::new(
+            TlsServerConfig::new_for_quic(tls).expect("build QUIC TlsServerConfig"),
+        )),
+        ..HttpServerConfig::default()
+    };
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).expect("open AsyncIo");
+    let clock = StepClock::new();
+    let barrier = StopBarrier::new(1);
+    let (source, server_addr) = QuicEndpointSource::bind_and_start(
+        "127.0.0.1:0".parse().expect("loopback"),
+        Arc::new(config),
+        Svc::new(),
+        &io,
+        Clock::stepped(Arc::clone(&clock)),
+        Arc::new(HttpServerCounters::new()),
+        Arc::clone(&barrier),
+    )
+    .expect("bind QUIC endpoint");
+    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut frames = queue.consumer();
+    source.clone().add_downstream(Arc::new(Capture {
+        producer: queue.producer(),
+    }));
+
+    // Build a valid client QUIC Initial datagram targeting `server_addr`.
+    let client_sock = UdpSocket::bind("127.0.0.1:0").expect("bind client udp");
+    let client_peer = client_sock.local_addr().expect("client addr");
+    let mut client = H3EndpointCore::new(
+        H3Role::Client,
+        Arc::new(EndpointConfig::default()),
+        None,
+        H3Config::default(),
+        false,
+        None,
+    )
+    .expect("client H3EndpointCore");
+    let mut c_events = Vec::new();
+    let mut c_transmits = Vec::new();
+    let _ = client
+        .connect(
+            Instant::now(),
+            client_config(ca),
+            server_addr,
+            "localhost",
+            &mut c_events,
+            &mut c_transmits,
+        )
+        .expect("client connect");
+    assert!(!c_transmits.is_empty(), "client must emit Initial datagram");
+    let initial_bytes = c_transmits[0].payload.to_vec();
+
+    // Release sentinel and deliver EscalateNow BEFORE any DrainOrStop, followed by a racing
+    // UdpRecvDone carrying the client's QUIC Initial datagram.
+    assert!(barrier.begin_stop());
+    barrier.intake_done();
+    barrier.component_done();
+    source.post_control(QuicControl::EscalateNow);
+    source.post_control(datagram(client_peer, &initial_bytes));
+
+    source.request(16);
+    let key = frames.poll().expect("key frame");
+    DefaultExecutor::new().run(key);
+
+    assert!(
+        barrier.is_intake_closed(),
+        "EscalateNow must close intake immediately"
+    );
+    let st = source.state.enter();
+    assert!(st.escalated);
+    assert!(st.closing_udp);
+    assert!(st.recv_op.is_none());
+    assert_eq!(
+        st.core.active_connections(),
+        0,
+        "racing Initial datagram after EscalateNow must not accept a QUIC connection"
+    );
+    assert!(
+        st.pending_sends.is_empty(),
+        "racing Initial datagram after EscalateNow must not queue UDP transmits"
+    );
 }

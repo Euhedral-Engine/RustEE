@@ -2193,3 +2193,32 @@ fn reset_active_stream_on_non_end_stream_still_records_locally_reset_peer_open()
         if *error_code == H2ErrorCode::StreamClosed as u32
     )));
 }
+
+#[test]
+fn is_goaway_finalized_tracks_goaway_phases_and_fatal_error() {
+    let mut server = H2Conn::new(H2Role::Server, H2Config::default()).unwrap();
+    assert!(!server.is_goaway_finalized());
+
+    server.start_graceful_shutdown();
+    assert!(
+        !server.is_goaway_finalized(),
+        "Phase 1 GOAWAY + PING must not report finalized"
+    );
+
+    let _ = server.finalize_graceful_shutdown();
+    assert!(
+        server.is_goaway_finalized(),
+        "Phase 2 final GOAWAY must report finalized"
+    );
+
+    // A connection that hits a fatal protocol error also reports finalized.
+    let mut fatal_server = H2Conn::new(H2Role::Server, H2Config::default()).unwrap();
+    assert!(!fatal_server.is_goaway_finalized());
+    let mut ev = Vec::new();
+    let res = fatal_server.feed(Piece::from_static(b"NOT_A_VALID_HTTP2_PREFACE!"), &mut ev);
+    assert!(res.is_err());
+    assert!(
+        fatal_server.is_goaway_finalized(),
+        "fatal error must report is_goaway_finalized() == true"
+    );
+}

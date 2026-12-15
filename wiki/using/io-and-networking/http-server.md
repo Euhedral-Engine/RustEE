@@ -43,7 +43,7 @@ Start the server with `EuhedralHttpServer::serve(config, &lattice, &io, Clock::w
 - **Four-phase graceful shutdown (`StopPolicy`):** Calling `handle.stop(stopped_frame)` (or `stop_with(policy, stopped_frame)`, or immediate `stop_now(stopped_frame)`) runs these phases:
   1. Closes the TCP listeners and rejects new QUIC handshakes.
   2. Tells peers to stop (HTTP/1.1 `Connection: close`, HTTP/2 and HTTP/3 `GOAWAY`) and signals `DrainHandle` on active streams (`StopPolicy::signal_active_streams`).
-  3. After `goaway_rtt_grace` (default `250 ms`), sends the final `GOAWAY` and waits up to `drain_limit` (default `Some(30 s)`) for streams to finish.
+  3. After `goaway_rtt_grace` (default `250 ms`), sends the final `GOAWAY` and waits up to `drain_limit` (default `Some(30 s)`) for streams to finish. Once listeners are closed and every open HTTP/1.1, HTTP/2, and HTTP/3 connection refuses new requests and streams, `handle.is_intake_closed()` becomes `true` and any frames registered with `handle.on_intake_closed(frame)` are delivered (before `stopped_frame`, while in-flight streams continue draining). Both `on_intake_closed` and `is_intake_closed` are thread safe and may be called before or after `stop`.
   4. When `drain_limit` expires (or on `stop_now`), resets the remaining streams and closes sockets (bounded by `stop_linger_limit`). Then it offers `stopped_frame`.
 
 ## Standalone Sans-IO Codecs

@@ -369,3 +369,20 @@ fn tls12_gcm_tx_explicit_iv_flips_msb_and_clears_low_bits() {
         [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+#[test]
+fn http_server_handle_intake_closed_methods_are_public() {
+    use euhedral_net::HttpServerHandle;
+
+    let _: fn(&HttpServerHandle, FrameBox) = HttpServerHandle::on_intake_closed;
+    let _: fn(&HttpServerHandle) -> bool = HttpServerHandle::is_intake_closed;
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_conn_is_goaway_finalized_is_public() {
+    use euhedral_net::proto::h2::H2Conn;
+
+    let _: fn(&H2Conn) -> bool = H2Conn::is_goaway_finalized;
+}

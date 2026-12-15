@@ -6775,3 +6775,491 @@ fn h3_unanswered_sync_server_stream_and_ordered_bidi_emit_responder_dropped() {
     drop(client);
     rig.teardown_after_stopped();
 }
+
+// ---------------------------------------------------------------------------
+// Intake-Closed Notification Tests (on_intake_closed / is_intake_closed)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn graceful_stop_delivers_intake_closed_before_stopped_and_refuses_new_h1_requests() {
+    let clock = StepClock::new();
+    let service = TestService::new();
+    let (open_rx, drain_rx, _cancel_rx) = service.set_hung_stream_gates();
+    let sender_rx = service.set_parked_gate();
+
+    let mut cfg = tcp_config(loopback_ephemeral());
+    cfg.header_read_limit = None;
+    cfg.idle_limit = None;
+    cfg.body_read_limit = None;
+    cfg.stop_policy = StopPolicy {
+        drain_limit: Some(Duration::from_secs(10)),
+        goaway_rtt_grace: Duration::ZERO,
+        stop_linger_limit: Duration::ZERO,
+        signal_active_streams: true,
+    };
+    let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+    let addr = rig.tcp_addr();
+
+    // Connection 1: active long-lived streaming request.
+    let mut active_tcp = TcpStream::connect(addr).unwrap();
+    active_tcp.set_nodelay(true).unwrap();
+    active_tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(
+        &mut active_tcp,
+        b"GET /hung-stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    recv_patience(&open_rx, "active stream open");
+    let sender = recv_patience(&sender_rx, "active stream sender");
+    let mut active_buf = Vec::new();
+    let head = h1_read_head(&mut active_tcp, &mut active_buf);
+    assert_eq!(head.status, 200);
+    let (c1, _) = h1_read_next_chunk(&mut active_tcp, &mut active_buf);
+    assert_eq!(c1.as_deref(), Some(b"started:".as_slice()));
+
+    // Connection 2: already-open idle keep-alive HTTP/1.1 connection.
+    let mut idle_tcp = TcpStream::connect(addr).unwrap();
+    idle_tcp.set_nodelay(true).unwrap();
+    idle_tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+    write_all_eintr(
+        &mut idle_tcp,
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+    )
+    .unwrap();
+    let mut idle_buf = Vec::new();
+    let warmup_head = h1_read_head(&mut idle_tcp, &mut idle_buf);
+    assert_eq!(warmup_head.status, 200);
+    let warmup_len: usize = warmup_head
+        .header("content-length")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let _ = h1_read_exact_body(&mut idle_tcp, &mut idle_buf, warmup_len);
+    let requests_before_stop = rig.handle.counters().requests();
+    assert!(!rig.handle.is_intake_closed());
+
+    // Register on_intake_closed and initiate graceful stop.
+    let (intake_frame, intake_rx) = SignalFrame::pair();
+    let (stopped_frame, stopped_rx) = SignalFrame::pair();
+    rig.handle.on_intake_closed(intake_frame);
+    rig.handle.stop(stopped_frame);
+
+    // Intake closes while the active long-lived stream is still open.
+    recv_patience(&intake_rx, "intake_closed fires before stopped");
+    assert!(rig.handle.is_intake_closed());
+    recv_patience(&drain_rx, "active stream on_drain");
+    assert!(
+        stopped_rx.try_recv().is_err(),
+        "stopped must not fire while the long-lived stream is still in flight"
+    );
+
+    // (a) A new TCP connection is refused because the listener socket is already dropped.
+    assert!(
+        TcpStream::connect(addr).is_err(),
+        "new TCP connect must be refused once intake_closed fires"
+    );
+
+    // (b) Sending a new HTTP/1.1 request on the previously-idle open connection is refused /
+    // closed without ever reaching HttpService.
+    let write_res = write_all_eintr(
+        &mut idle_tcp,
+        b"GET /unary HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    if write_res.is_ok() {
+        let mut resp_buf = [0u8; 64];
+        match read_eintr(&mut idle_tcp, &mut resp_buf) {
+            Ok(0) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::BrokenPipe
+                ) => {}
+            other => panic!(
+                "expected EOF or reset on idle connection after intake_closed, got {other:?}"
+            ),
+        }
+    }
+    assert_eq!(
+        rig.handle.counters().requests(),
+        requests_before_stop,
+        "no new request may be dispatched after intake_closed"
+    );
+
+    // Finish the in-flight stream -> it completes cleanly and then `stopped` fires.
+    sender
+        .send_pieces(PieceChain::single(Piece::from_static(b"finished")))
+        .expect("send final chunk");
+    sender.complete().expect("complete stream");
+    let (c2, _) = h1_read_next_chunk(&mut active_tcp, &mut active_buf);
+    assert_eq!(c2.as_deref(), Some(b"finished".as_slice()));
+    let (end, _) = h1_read_next_chunk(&mut active_tcp, &mut active_buf);
+    assert!(end.is_none());
+
+    recv_patience(&stopped_rx, "stopped fires after active stream completes");
+    drop(idle_tcp);
+    drop(active_tcp);
+    rig.teardown_after_stopped();
+}
+
+#[test]
+fn on_intake_closed_supports_multiple_late_registrations_and_handle_drop() {
+    // Part A: multiple pre-stop registrations + late registration after intake closed while
+    // an active stream continues draining.
+    {
+        let clock = StepClock::new();
+        let service = TestService::new();
+        let (open_rx, drain_rx, _cancel_rx) = service.set_hung_stream_gates();
+        let sender_rx = service.set_parked_gate();
+
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.header_read_limit = None;
+        cfg.idle_limit = None;
+        cfg.body_read_limit = None;
+        cfg.stop_policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(10)),
+            goaway_rtt_grace: Duration::ZERO,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+
+        let mut tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        write_all_eintr(
+            &mut tcp,
+            b"GET /hung-stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .unwrap();
+        recv_patience(&open_rx, "stream open");
+        let sender = recv_patience(&sender_rx, "stream sender");
+        let mut buf = Vec::new();
+        let head = h1_read_head(&mut tcp, &mut buf);
+        assert_eq!(head.status, 200);
+        let _ = h1_read_next_chunk(&mut tcp, &mut buf);
+
+        let (i1, i1_rx) = SignalFrame::pair();
+        let (i2, i2_rx) = SignalFrame::pair();
+        let (stopped_frame, stopped_rx) = SignalFrame::pair();
+        rig.handle.on_intake_closed(i1);
+        rig.handle.on_intake_closed(i2);
+        rig.handle.stop(stopped_frame);
+
+        recv_patience(&i1_rx, "first intake_closed waiter");
+        recv_patience(&i2_rx, "second intake_closed waiter");
+        recv_patience(&drain_rx, "active stream drain");
+        assert!(rig.handle.is_intake_closed());
+        assert!(stopped_rx.try_recv().is_err());
+
+        // Register a late waiter AFTER intake has already closed while stream is still draining.
+        let (i3, i3_rx) = SignalFrame::pair();
+        rig.handle.on_intake_closed(i3);
+        recv_patience(&i3_rx, "late intake_closed waiter delivered on next visit");
+        assert!(stopped_rx.try_recv().is_err());
+
+        sender.complete().expect("complete stream");
+        let (end, _) = h1_read_next_chunk(&mut tcp, &mut buf);
+        assert!(end.is_none());
+        recv_patience(&stopped_rx, "stopped fires after stream completes");
+        drop(tcp);
+        rig.teardown_after_stopped();
+    }
+
+    // Part B: dropping the last HttpServerHandle without calling stop() still delivers
+    // previously registered on_intake_closed frames and completes StopBarrier cleanly.
+    {
+        let clock = StepClock::new();
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.header_read_limit = None;
+        cfg.idle_limit = None;
+        cfg.body_read_limit = None;
+        let rig = ServerRig::start_stepped(cfg, TestService::new(), Arc::clone(&clock));
+        let ServerRig {
+            lattice,
+            io,
+            subgraph_sink,
+            handle,
+        } = rig;
+
+        let (intake_frame, intake_rx) = SignalFrame::pair();
+        handle.on_intake_closed(intake_frame);
+        drop(handle);
+
+        recv_patience(&intake_rx, "intake_closed delivered on last handle drop");
+        io.complete_gracefully();
+        subgraph_sink.complete_gracefully();
+        lattice.close().wait();
+        assert_eq!(io.pending(), 0);
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn h2_intake_closed_waits_for_phase2_goaway_and_refuses_new_streams() {
+    // Raw HTTP/2 HEADERS frame (END_STREAM | END_HEADERS) for GET http://localhost/ on `stream_id`.
+    let encode_raw_get_headers = |stream_id: u32| -> Vec<u8> {
+        // :method: GET (0x82), :scheme: http (0x86), :path: / (0x84),
+        // :authority literal indexed name 1 (0x41), len 9, "localhost".
+        let mut hpack = vec![0x82, 0x86, 0x84, 0x41, 9];
+        hpack.extend_from_slice(b"localhost");
+        let len = hpack.len() as u32;
+        let mut frame = Vec::with_capacity(9 + hpack.len());
+        frame.push(((len >> 16) & 0xFF) as u8);
+        frame.push(((len >> 8) & 0xFF) as u8);
+        frame.push((len & 0xFF) as u8);
+        frame.push(0x01); // HEADERS
+        frame.push(0x05); // END_STREAM | END_HEADERS
+        frame.extend_from_slice(&stream_id.to_be_bytes());
+        frame.extend_from_slice(&hpack);
+        frame
+    };
+
+    // Subtest 1: goaway_rtt_grace > 0, no client PING ACK -> intake_closed waits for StepClock
+    // grace expiry, then fires while stream 1 is still active, and stream 3 gets REFUSED_STREAM.
+    {
+        let clock = StepClock::new();
+        let service = TestService::new();
+        let (open_rx, drain_rx, _cancel_rx) = service.set_hung_stream_gates();
+        let sender_rx = service.set_parked_gate();
+
+        let grace = Duration::from_secs(5);
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.header_read_limit = None;
+        cfg.idle_limit = None;
+        cfg.body_read_limit = None;
+        cfg.h2.enable_h2c_prior_knowledge = true;
+        cfg.stop_policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(30)),
+            goaway_rtt_grace: grace,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+
+        let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut client = H2LoopbackClient::new(tcp);
+
+        let s1 = client.send_request(Method::Get, "/hung-stream", true);
+        recv_patience(&open_rx, "h2 active stream open");
+        let sender = recv_patience(&sender_rx, "h2 active stream sender");
+        client.drive_until("h2 stream 1 initial chunk", |c| {
+            c.streams
+                .get(&s1)
+                .is_some_and(|st| st.status == Some(200) && st.body == b"started:")
+        });
+        let reqs_before = rig.handle.counters().requests();
+
+        let (intake_frame, intake_rx) = SignalFrame::pair();
+        let (stopped_frame, stopped_rx) = SignalFrame::pair();
+        rig.handle.on_intake_closed(intake_frame);
+        rig.handle.stop(stopped_frame);
+        recv_patience(&drain_rx, "h2 stream 1 on_drain");
+
+        // Read Phase 1 GOAWAY without flushing PING ACK back to the server.
+        assert_eq!(
+            client.drain_read_only_until("h2 phase 1 GOAWAY", |c| c.goaway_seen),
+            H2DrainOutcome::Matched
+        );
+        assert!(
+            !rig.handle.is_intake_closed(),
+            "H2 intake must stay open during Phase 1 GOAWAY grace"
+        );
+        assert!(intake_rx.try_recv().is_err());
+
+        // Advance StepClock past goaway_rtt_grace -> Phase 2 GOAWAY sent -> intake_closed fires!
+        clock.advance_by(grace);
+        recv_patience(&intake_rx, "h2 intake_closed after goaway_rtt_grace");
+        assert!(rig.handle.is_intake_closed());
+        assert!(
+            stopped_rx.try_recv().is_err(),
+            "stopped must not fire while H2 stream 1 is still draining"
+        );
+
+        // Sending a new H2 stream (ID 3) after Phase 2 GOAWAY gets RST_STREAM(REFUSED_STREAM = 7).
+        // Because stream 3 bypasses `client.h2` (which already saw GOAWAY), scan raw H2 frames
+        // from the wire for stream 3's RST_STREAM while forwarding other frames into `client.h2`.
+        let raw_s3 = encode_raw_get_headers(3);
+        write_all_eintr(&mut client.stream, &raw_s3).expect("write raw stream 3 HEADERS");
+        let mut raw_buf = Vec::new();
+        let mut saw_refused_s3 = false;
+        let deadline = Instant::now() + PATIENCE;
+        while !saw_refused_s3 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for RST_STREAM(REFUSED_STREAM) on stream 3"
+            );
+            while raw_buf.len() >= 9 {
+                let len = ((raw_buf[0] as usize) << 16)
+                    | ((raw_buf[1] as usize) << 8)
+                    | (raw_buf[2] as usize);
+                if raw_buf.len() < 9 + len {
+                    break;
+                }
+                let frame: Vec<u8> = raw_buf.drain(..9 + len).collect();
+                let frame_type = frame[3];
+                let sid = u32::from_be_bytes([frame[5] & 0x7F, frame[6], frame[7], frame[8]]);
+                if frame_type == 0x03 && sid == 3 {
+                    assert_eq!(len, 4, "RST_STREAM payload must be 4 bytes");
+                    let code = u32::from_be_bytes([frame[9], frame[10], frame[11], frame[12]]);
+                    assert_eq!(
+                        code, 7,
+                        "new stream after Phase 2 GOAWAY must be reset with REFUSED_STREAM (7)"
+                    );
+                    saw_refused_s3 = true;
+                } else {
+                    client.feed_wire_bytes(&frame);
+                }
+            }
+            if !saw_refused_s3 {
+                let mut tmp = [0u8; 4096];
+                let n = read_eintr(&mut client.stream, &mut tmp).expect("read h2 wire bytes");
+                assert!(n > 0, "unexpected EOF waiting for stream 3 RST_STREAM");
+                raw_buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+        if !raw_buf.is_empty() {
+            client.feed_wire_bytes(&raw_buf);
+        }
+        assert_eq!(
+            rig.handle.counters().requests(),
+            reqs_before,
+            "refused stream must not reach HttpService"
+        );
+
+        // Complete stream 1 cleanly -> stopped fires.
+        sender
+            .send_pieces(PieceChain::single(Piece::from_static(b"done")))
+            .expect("send h2 final data");
+        sender.complete().expect("complete h2 stream 1");
+        assert_eq!(
+            client.drain_read_only_until("h2 stream 1 finished", |c| {
+                c.streams.get(&s1).is_some_and(|st| st.ended)
+            }),
+            H2DrainOutcome::Matched
+        );
+        assert_eq!(client.streams[&s1].body, b"started:done");
+        recv_patience(&stopped_rx, "h2 stopped after stream 1 drains");
+        drop(client);
+        rig.teardown_after_stopped();
+    }
+
+    // Subtest 2: goaway_rtt_grace > 0, client replies with PING ACK -> intake_closed fires
+    // immediately without advancing StepClock while stream 1 is still active.
+    {
+        let clock = StepClock::new();
+        let service = TestService::new();
+        let (open_rx, drain_rx, _cancel_rx) = service.set_hung_stream_gates();
+        let sender_rx = service.set_parked_gate();
+
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.header_read_limit = None;
+        cfg.idle_limit = None;
+        cfg.body_read_limit = None;
+        cfg.h2.enable_h2c_prior_knowledge = true;
+        cfg.stop_policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(30)),
+            goaway_rtt_grace: Duration::from_secs(10),
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+
+        let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut client = H2LoopbackClient::new(tcp);
+
+        let s1 = client.send_request(Method::Get, "/hung-stream", true);
+        recv_patience(&open_rx, "h2 ping-ack stream open");
+        let sender = recv_patience(&sender_rx, "h2 ping-ack stream sender");
+        client.drive_until("h2 ping-ack stream 1 initial chunk", |c| {
+            c.streams
+                .get(&s1)
+                .is_some_and(|st| st.status == Some(200) && st.body == b"started:")
+        });
+
+        let (intake_frame, intake_rx) = SignalFrame::pair();
+        let (stopped_frame, stopped_rx) = SignalFrame::pair();
+        rig.handle.on_intake_closed(intake_frame);
+        rig.handle.stop(stopped_frame);
+        recv_patience(&drain_rx, "h2 ping-ack stream on_drain");
+
+        // Drive client to receive Phase 1 GOAWAY + PING and flush PING ACK back.
+        client.drive_until("h2 receive phase 1 GOAWAY and flush PING ACK", |c| {
+            c.goaway_seen
+        });
+        recv_patience(
+            &intake_rx,
+            "h2 intake_closed on PING ACK without clock step",
+        );
+        assert!(rig.handle.is_intake_closed());
+        assert!(stopped_rx.try_recv().is_err());
+
+        sender.complete().expect("complete h2 stream 1");
+        client.drive_until("h2 ping-ack stream 1 ended", |c| {
+            c.streams.get(&s1).is_some_and(|st| st.ended)
+        });
+        recv_patience(&stopped_rx, "h2 ping-ack stopped");
+        drop(client);
+        rig.teardown_after_stopped();
+    }
+
+    // Subtest 3: goaway_rtt_grace == 0 -> intake_closed fires immediately while stream 1 drains.
+    {
+        let clock = StepClock::new();
+        let service = TestService::new();
+        let (open_rx, _drain_rx, _cancel_rx) = service.set_hung_stream_gates();
+        let sender_rx = service.set_parked_gate();
+
+        let mut cfg = tcp_config(loopback_ephemeral());
+        cfg.header_read_limit = None;
+        cfg.idle_limit = None;
+        cfg.body_read_limit = None;
+        cfg.h2.enable_h2c_prior_knowledge = true;
+        cfg.stop_policy = StopPolicy {
+            drain_limit: Some(Duration::from_secs(30)),
+            goaway_rtt_grace: Duration::ZERO,
+            stop_linger_limit: Duration::ZERO,
+            signal_active_streams: true,
+        };
+        let rig = ServerRig::start_stepped(cfg, service, Arc::clone(&clock));
+
+        let tcp = TcpStream::connect(rig.tcp_addr()).unwrap();
+        tcp.set_nodelay(true).unwrap();
+        tcp.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut client = H2LoopbackClient::new(tcp);
+
+        let s1 = client.send_request(Method::Get, "/hung-stream", true);
+        recv_patience(&open_rx, "h2 zero-grace stream open");
+        let sender = recv_patience(&sender_rx, "h2 zero-grace stream sender");
+        client.drive_until("h2 zero-grace stream 1 initial chunk", |c| {
+            c.streams
+                .get(&s1)
+                .is_some_and(|st| st.status == Some(200) && st.body == b"started:")
+        });
+
+        let (intake_frame, intake_rx) = SignalFrame::pair();
+        let (stopped_frame, stopped_rx) = SignalFrame::pair();
+        rig.handle.on_intake_closed(intake_frame);
+        rig.handle.stop(stopped_frame);
+
+        recv_patience(&intake_rx, "h2 intake_closed immediately with zero grace");
+        assert!(rig.handle.is_intake_closed());
+        assert!(stopped_rx.try_recv().is_err());
+
+        sender.complete().expect("complete h2 zero-grace stream");
+        assert_eq!(
+            client.drain_read_only_until("h2 zero-grace stream 1 ended", |c| {
+                c.streams.get(&s1).is_some_and(|st| st.ended)
+            }),
+            H2DrainOutcome::Matched
+        );
+        recv_patience(&stopped_rx, "h2 zero-grace stopped");
+        drop(client);
+        rig.teardown_after_stopped();
+    }
+}

@@ -451,6 +451,7 @@ pub(crate) struct QuicEndpointSource<H: HttpService> {
     /// Whether a timeout is armed in `state`; a visit to an idle endpoint with none reads only.
     timer_armed: AtomicBool,
     barrier: Arc<StopBarrier>,
+    intake_notified: AtomicBool,
     barrier_notified: AtomicBool,
     state: SourceCell<QuicState<H>>,
 }
@@ -528,6 +529,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
                 wake,
                 timer_armed: AtomicBool::new(false),
                 barrier,
+                intake_notified: AtomicBool::new(false),
                 barrier_notified: AtomicBool::new(false),
                 state: SourceCell::new(QuicState {
                     config,
@@ -572,7 +574,15 @@ impl<H: HttpService> QuicEndpointSource<H> {
     }
 
     #[inline]
+    fn notify_intake_done(&self) {
+        if !self.intake_notified.swap(true, Ordering::AcqRel) {
+            self.barrier.intake_done();
+        }
+    }
+
+    #[inline]
     fn notify_barrier_done(&self) {
+        self.notify_intake_done();
         if !self.barrier_notified.swap(true, Ordering::AcqRel) {
             self.barrier.component_done();
         }
@@ -723,6 +733,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
     }
 
     fn on_udp_recv_done(self: &Arc<Self>, state: &mut QuicState<H>, done: UdpRecvDone) {
+        if state.closing_udp || state.escalated {
+            return;
+        }
         match done.result {
             Ok(meta) => {
                 let total = meta.bytes_received.min(done.buf.bytes.len());
@@ -1908,6 +1921,9 @@ impl<H: HttpService> QuicEndpointSource<H> {
         } else if state.core.active_connections() > 0 {
             let at = now + policy.goaway_rtt_grace;
             state.goaway_grace = Some(state.timeouts.arm(at, QuicTimer::GoAwayGrace).generation);
+        } else {
+            state.goaway_phase2_sent = true;
+            self.notify_intake_done();
         }
 
         if let Some(limit) = policy.drain_limit {
@@ -1933,6 +1949,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
         self.flush_transmits(state, &mut transmits);
         self.process_endpoint_events(state, &mut events);
+        self.notify_intake_done();
     }
 
     fn on_escalate_now(self: &Arc<Self>, state: &mut QuicState<H>) {
@@ -1942,6 +1959,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         state.escalated = true;
         state.drain_limit = None;
         state.goaway_grace = None;
+        state.core.stop_accepting();
         for stream in state.streams.values_mut() {
             stream.close_tx_budget();
             stream.cancel_handle.cancel();
@@ -1971,6 +1989,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         self.process_endpoint_events(state, &mut events);
 
         self.begin_udp_close(state, true);
+        self.notify_intake_done();
     }
 
     /// Closes the QUIC connection `handle` with `H3_NO_ERROR` and ends its streams.
@@ -2011,6 +2030,11 @@ impl<H: HttpService> QuicEndpointSource<H> {
     fn maybe_finish_stop(self: &Arc<Self>, state: &mut QuicState<H>) {
         if state.completed || state.stop_policy.is_none() {
             return;
+        }
+        if state.core.active_connections() == 0 {
+            state.goaway_grace = None;
+            state.goaway_phase2_sent = true;
+            self.notify_intake_done();
         }
         // Once Phase 2 GOAWAY has been sent and all active HTTP/3 streams have completed,
         // gracefully close any idle QUIC connections with H3_NO_ERROR so shutdown does not wait
@@ -2053,6 +2077,7 @@ impl<H: HttpService> QuicEndpointSource<H> {
         }
 
         state.completed = true;
+        self.notify_intake_done();
         if let Some(sock) = state.udp_sock.take() {
             if let Some(io) = state.io.upgrade() {
                 io.forget_socket(raw_sock(&sock));

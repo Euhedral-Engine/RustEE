@@ -2496,6 +2496,12 @@ impl H3EndpointCore {
             .and_then(|slot| slot.h3.stream_outbound_consumed(stream_id))
     }
 
+    /// Stops accepting new incoming QUIC connections without modifying active connections.
+    #[inline]
+    pub fn stop_accepting(&mut self) {
+        self.draining = true;
+    }
+
     /// Starts endpoint-wide graceful shutdown (refusing new connections and emitting Phase 1
     /// `GOAWAY` on every active connection).
     pub fn start_graceful_shutdown(

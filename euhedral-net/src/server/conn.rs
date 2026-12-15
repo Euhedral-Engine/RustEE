@@ -353,7 +353,7 @@ pub(crate) struct TcpConnState<H: HttpService> {
     pub(crate) in_flight_ops: usize,
     ever_accepted: bool,
     pub(crate) stop_policy: Option<StopPolicy>,
-    goaway_grace: Option<u64>,
+    pub(crate) goaway_grace: Option<u64>,
     pub(crate) drain_limit: Option<u64>,
     pub(crate) escalated: bool,
     completed: bool,
@@ -430,6 +430,7 @@ pub(crate) struct TcpConnSource<H: HttpService> {
     info_link: Arc<ConnInfoLink>,
     /// Timeouts are armed only once a stop has started, so before it an idle visit reads only.
     stop: Arc<StopBarrier>,
+    intake_notified: AtomicBool,
     barrier_notified: AtomicBool,
     state: SourceCell<TcpConnState<H>>,
 }
@@ -478,6 +479,7 @@ impl<H: HttpService> TcpConnSource<H> {
                 info,
                 info_link,
                 stop: barrier,
+                intake_notified: AtomicBool::new(false),
                 barrier_notified: AtomicBool::new(false),
                 state: SourceCell::new(TcpConnState {
                     config,
@@ -534,7 +536,15 @@ impl<H: HttpService> TcpConnSource<H> {
     }
 
     #[inline]
+    pub(crate) fn notify_intake_done(&self) {
+        if !self.intake_notified.swap(true, Ordering::AcqRel) {
+            self.stop.intake_done();
+        }
+    }
+
+    #[inline]
     fn notify_barrier_done(&self) {
+        self.notify_intake_done();
         if !self.barrier_notified.swap(true, Ordering::AcqRel) {
             self.stop.component_done();
         }
@@ -749,7 +759,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     h2.start_graceful_shutdown();
                     if policy.goaway_rtt_grace.is_zero() {
                         h2.finalize_graceful_shutdown();
-                    } else {
+                    } else if !h2.is_goaway_finalized() {
                         h2_phase1 = true;
                     }
                 }
@@ -773,6 +783,8 @@ impl<H: HttpService> TcpConnSource<H> {
                 "a timeout was armed before a stop began"
             );
             state.goaway_grace = Some(state.timeouts.arm(at, ConnTimer::GoAwayGrace).generation);
+        } else {
+            self.notify_intake_done();
         }
 
         if let Some(limit) = policy.drain_limit {
@@ -814,6 +826,7 @@ impl<H: HttpService> TcpConnSource<H> {
         }
         #[cfg(not(feature = "http2"))]
         let _ = state;
+        self.notify_intake_done();
     }
 
     fn on_escalate_now(&self, state: &mut TcpConnState<H>) {
@@ -856,6 +869,7 @@ impl<H: HttpService> TcpConnSource<H> {
             conn.closing_after_tx = true;
             cancel_all_ops(conn, io.as_deref());
         }
+        self.notify_intake_done();
     }
 
     fn on_recv_done(&self, state: &mut TcpConnState<H>, done: IoDone) {
@@ -923,6 +937,10 @@ impl<H: HttpService> TcpConnSource<H> {
                         ConnProto::Http2(h2) => {
                             h2.start_graceful_shutdown();
                             h2.finalize_graceful_shutdown();
+                            if state.stop_policy.is_some() {
+                                state.goaway_grace = None;
+                                self.notify_intake_done();
+                            }
                         }
                         _ => conn.closing_after_tx = true,
                     }
@@ -986,6 +1004,10 @@ impl<H: HttpService> TcpConnSource<H> {
         conn.abort_now = true;
         conn.closing_after_tx = true;
         cancel_all_ops(conn, io.as_deref());
+        if state.stop_policy.is_some() {
+            state.goaway_grace = None;
+            self.notify_intake_done();
+        }
         self.end_streams(state, streams, reason);
     }
 
@@ -1014,6 +1036,10 @@ impl<H: HttpService> TcpConnSource<H> {
         }
         conn.closing_after_tx = !conn.close_when_flushed;
         let streams = conn.detach_streams();
+        if state.stop_policy.is_some() {
+            state.goaway_grace = None;
+            self.notify_intake_done();
+        }
         self.end_streams(state, streams, StreamAbortReason::LocalCancel);
     }
 
@@ -1063,7 +1089,12 @@ impl<H: HttpService> TcpConnSource<H> {
 
     #[cfg_attr(not(feature = "http2"), allow(unused_mut))]
     pub(crate) fn feed_plaintext(&self, state: &mut TcpConnState<H>, mut piece: Piece) {
-        if piece.is_empty() {
+        if piece.is_empty()
+            || state
+                .conn
+                .as_ref()
+                .is_none_or(|c| c.abort_now || c.closing_after_tx)
+        {
             return;
         }
         #[cfg(feature = "http2")]
@@ -1383,6 +1414,7 @@ impl<H: HttpService> TcpConnSource<H> {
         }
 
         state.completed = true;
+        self.notify_intake_done();
         // Release any unaccepted socket that raced completion.
         let io_ref = state.io.upgrade();
         while let Some(ev) = state.control_rx.poll() {
