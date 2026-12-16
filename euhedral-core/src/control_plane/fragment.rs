@@ -1,6 +1,6 @@
 use super::cache::{CacheDirectory, ControlPlaneCache};
 use super::decision_tree::{BodyCost, BodyCostView, DecisionTree, ExecutionPath};
-use crate::config::{CloneConfig, CloneLivenessRegistry, FragmentConfig};
+use crate::config::{CloneConfig, CloneLivenessRegistry, DeepIdlePolicy, FragmentConfig};
 use crate::flow_control::{
     LatticeEdge, LatticeHotSource, ThreadQueueHandle, UpstreamQueue, UpstreamRegistry, ViewHandle,
 };
@@ -88,6 +88,7 @@ pub struct ControlPlaneFragment {
     socket: usize,
     p_core: bool,
     config: FragmentConfig,
+    deep_idle: DeepIdlePolicy,
     liveness: Arc<CloneLivenessRegistry>,
     registry: Arc<UpstreamRegistry>,
     cache: Arc<ControlPlaneCache>,
@@ -168,6 +169,7 @@ impl ControlPlaneFragment {
         let metrics = ExecutionMetrics::new(config.metrics(), clone.core_id(), cpu);
         let output = Arc::new(LatticeHotSource::new());
         let initial_cap = initial_batch_cap(config, &cache);
+        let deep_idle = config.idle_policy().deep_idle();
         let fragment = Arc::new_cyclic(|this| Self {
             name,
             core: clone.core_id(),
@@ -175,6 +177,7 @@ impl ControlPlaneFragment {
             socket: info.socket,
             p_core,
             config: config.clone(),
+            deep_idle,
             liveness: clone.liveness_registry().clone(),
             registry: directory.registry().clone(),
             cache,
@@ -380,15 +383,40 @@ impl ControlPlaneFragment {
         // The executors this worker pushes to time each frame's execute into its summary.
         let _service_time = self.metrics.clone().map(ServiceTimeSink::install);
         self.initialized.store(true, Ordering::Release);
-        while self.running.load(Ordering::Acquire) && !affinity::is_interrupted() {
-            self.run_cycle(&mut policy, &mut cycle, &mut worker);
+        if self.deep_idle == DeepIdlePolicy::Disabled {
+            while self.running.load(Ordering::Acquire) && !affinity::is_interrupted() {
+                self.run_cycle_with::<false>(&mut policy, &mut cycle, &mut worker);
+            }
+        } else {
+            while self.running.load(Ordering::Acquire) && !affinity::is_interrupted() {
+                self.run_cycle_with::<true>(&mut policy, &mut cycle, &mut worker);
+            }
         }
     }
 
+    #[cfg(test)]
     fn run_cycle(&self, policy: &mut DecisionTree, cycle: &mut Cycle, worker: &mut WorkerContext) {
+        if self.deep_idle == DeepIdlePolicy::Disabled {
+            self.run_cycle_with::<false>(policy, cycle, worker);
+        } else {
+            self.run_cycle_with::<true>(policy, cycle, worker);
+        }
+    }
+
+    fn run_cycle_with<const DEEP_IDLE: bool>(
+        &self,
+        policy: &mut DecisionTree,
+        cycle: &mut Cycle,
+        worker: &mut WorkerContext,
+    ) {
         // A reset is lifecycle work; the cycle proper is the hot path.
         self.handle_reset_request(policy, cycle, worker);
         let _hot = HotScope::enter();
+        let wake_epoch = if DEEP_IDLE {
+            self.registry.wake_epoch()
+        } else {
+            0
+        };
         // The cycle's drain: what the lattice's cells changed to since the last cycle (a new routing generation, a
         // parent, a cache) reaches this worker's view now, and the values it replaced are let go of. One load when
         // nothing changed.
@@ -404,6 +432,18 @@ impl ControlPlaneFragment {
             })
             .unwrap_or_default();
         if upstreams == 0 && self.cache.is_drained() {
+            if DEEP_IDLE {
+                if self.try_deep_idle_park(cycle, wake_epoch) {
+                    return;
+                }
+                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+                thread::park_timeout(EMPTY_PARK);
+                cycle.now = Instant::now();
+                if self.registry.wake_epoch() != wake_epoch {
+                    cycle.note_active();
+                }
+                return;
+            }
             #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
             thread::park_timeout(EMPTY_PARK);
             return;
@@ -493,6 +533,9 @@ impl ControlPlaneFragment {
         }
 
         if run.processed == 0 {
+            if DEEP_IDLE && self.cache.is_drained() && self.try_deep_idle_park(cycle, wake_epoch) {
+                return;
+            }
             if path == ExecutionPath::Idle {
                 let park = worker
                     .with_queue(&self.registry, |queue| {
@@ -502,6 +545,9 @@ impl ControlPlaneFragment {
                 #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
                 thread::park_timeout(park);
                 cycle.now = Instant::now();
+                if DEEP_IDLE && self.registry.wake_epoch() != wake_epoch {
+                    cycle.note_active();
+                }
                 #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
                 thread::yield_now();
                 return;
@@ -518,9 +564,15 @@ impl ControlPlaneFragment {
                 #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
                 thread::yield_now();
             }
+            if DEEP_IDLE && self.registry.wake_epoch() != wake_epoch {
+                cycle.note_active();
+            }
             return;
         }
 
+        if DEEP_IDLE {
+            cycle.note_active();
+        }
         cycle.complete(
             &run,
             policy,
@@ -530,6 +582,54 @@ impl ControlPlaneFragment {
         );
         #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
         std::hint::spin_loop();
+    }
+
+    #[inline]
+    fn can_stay_parked(&self, wake_epoch: u64) -> bool {
+        self.registry.wake_epoch() == wake_epoch
+            && self.running.load(Ordering::Acquire)
+            && !self.close_requested.load(Ordering::Acquire)
+            && self.reset_requested.load(Ordering::Acquire)
+                <= self.reset_completed.load(Ordering::Relaxed)
+            && !affinity::is_interrupted()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_deep_idle_park(&self, cycle: &mut Cycle, wake_epoch: u64) -> bool {
+        if !self.can_stay_parked(wake_epoch) {
+            cycle.note_active();
+            cycle.now = Instant::now();
+            return true;
+        }
+        let (registered, rank) = match self.deep_idle {
+            DeepIdlePolicy::ExternalWake { .. } => (
+                self.registry.thread_count(),
+                self.registry.thread_rank(self.cpu),
+            ),
+            DeepIdlePolicy::Disabled | DeepIdlePolicy::Timed { .. } => (0, None),
+        };
+        match cycle.deep_idle_action(self.deep_idle, registered, rank) {
+            DeepIdleAction::Normal => false,
+            DeepIdleAction::TimedPark(park) => {
+                #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+                thread::park_timeout(park);
+                cycle.now = Instant::now();
+                if self.registry.wake_epoch() != wake_epoch {
+                    cycle.note_active();
+                }
+                true
+            }
+            DeepIdleAction::ExternalPark => {
+                while self.can_stay_parked(wake_epoch) {
+                    #[allow(clippy::disallowed_methods, reason = "JAVA-BACKOFF")]
+                    thread::park();
+                }
+                cycle.note_active();
+                cycle.now = Instant::now();
+                true
+            }
+        }
     }
 
     /// Runs `execute` with the worker's policy and output source, counted as in progress, and adds
@@ -835,6 +935,14 @@ fn initial_batch_cap(config: &FragmentConfig, cache: &ControlPlaneCache) -> u64 
         .max(2)
 }
 
+/// What an empty cycle should do under a [`DeepIdlePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeepIdleAction {
+    Normal,
+    TimedPark(Duration),
+    ExternalPark,
+}
+
 /// The worker's own state between cycles.
 struct Cycle {
     batch_size: u64,
@@ -843,6 +951,8 @@ struct Cycle {
     now: Instant,
     /// When the worker last chose a path that enters its handles (any but Idle).
     entered: Instant,
+    /// When the current uninterrupted run of empty cycles began.
+    idle_since: Option<Instant>,
     neighbor_cursor: usize,
     /// What the worker's meters report from, when metrics are on.
     flow: Option<ExecutionFlow>,
@@ -858,8 +968,48 @@ impl Cycle {
             registered_workers: 0,
             now,
             entered: now,
+            idle_since: None,
             neighbor_cursor,
             flow: metrics.map(ExecutionFlow::new),
+        }
+    }
+
+    /// Clears the deep-idle timer after processed work or a wake.
+    #[inline]
+    fn note_active(&mut self) {
+        self.idle_since = None;
+    }
+
+    /// Advances empty-cycle tracking and returns the deep-idle action for this cycle.
+    fn deep_idle_action(
+        &mut self,
+        policy: DeepIdlePolicy,
+        registered: usize,
+        rank: Option<usize>,
+    ) -> DeepIdleAction {
+        match policy {
+            DeepIdlePolicy::Disabled => DeepIdleAction::Normal,
+            DeepIdlePolicy::Timed { after, park } => {
+                let since = *self.idle_since.get_or_insert(self.now);
+                if self.now.saturating_duration_since(since) >= after {
+                    DeepIdleAction::TimedPark(park)
+                } else {
+                    DeepIdleAction::Normal
+                }
+            }
+            DeepIdlePolicy::ExternalWake { after } => {
+                let primary = registered <= 1 || rank.is_none_or(|r| r <= 1);
+                if primary {
+                    self.idle_since = None;
+                    return DeepIdleAction::Normal;
+                }
+                let since = *self.idle_since.get_or_insert(self.now);
+                if self.now.saturating_duration_since(since) >= after {
+                    DeepIdleAction::ExternalPark
+                } else {
+                    DeepIdleAction::Normal
+                }
+            }
         }
     }
 

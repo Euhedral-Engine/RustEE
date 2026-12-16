@@ -199,6 +199,16 @@ impl Views {
         }
     }
 
+    pub(super) fn cell<T: Send + Sync + 'static>(self: &Arc<Self>) -> Cell<T> {
+        let (id, epoch) = self.allocate();
+        Cell {
+            id,
+            epoch,
+            views: self.clone(),
+            _marker: PhantomData,
+        }
+    }
+
     /// An id for a new cell, and its globally unique nonzero epoch: a dropped cell's id or a new
     /// slot.
     fn allocate(&self) -> (usize, u64) {
@@ -462,13 +472,7 @@ impl ViewState {
 impl UpstreamRegistry {
     /// A cell for a value of type `T`, holding nothing.
     pub fn cell<T: Send + Sync + 'static>(&self) -> Cell<T> {
-        let (id, epoch) = self.views().allocate();
-        Cell {
-            id,
-            epoch,
-            views: self.views().clone(),
-            _marker: PhantomData,
-        }
+        self.views().cell()
     }
 
     /// Stores `value` in `cell` and sends it to every registered reader. Lifecycle work, off the frame path. A

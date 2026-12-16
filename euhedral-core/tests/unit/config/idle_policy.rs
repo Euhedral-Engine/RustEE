@@ -74,3 +74,40 @@ fn the_probe_interval_can_be_changed_and_leaves_the_rest() {
         .with_probe_interval(Duration::ZERO);
     assert_eq!(fixed.probe_interval(), Duration::ZERO);
 }
+
+#[test]
+fn deep_idle_defaults_to_disabled_and_round_trips() {
+    assert_eq!(DeepIdlePolicy::default(), DeepIdlePolicy::Disabled);
+    assert_eq!(IdlePolicy::default().deep_idle(), DeepIdlePolicy::Disabled);
+    assert_eq!(
+        IdlePolicy::fixed(Duration::from_micros(5), Duration::from_micros(50))
+            .unwrap()
+            .deep_idle(),
+        DeepIdlePolicy::Disabled
+    );
+
+    let timed = DeepIdlePolicy::Timed {
+        after: Duration::from_millis(10),
+        park: Duration::from_millis(5),
+    };
+    let with_timed = IdlePolicy::default().with_deep_idle(timed);
+    assert_eq!(with_timed.deep_idle(), timed);
+    assert_eq!(with_timed.idle_park(), IdlePolicy::DEFAULT_IDLE_PARK);
+    assert_eq!(
+        with_timed.unproductive_park(),
+        IdlePolicy::DEFAULT_UNPRODUCTIVE_PARK
+    );
+    assert_eq!(
+        with_timed.probe_interval(),
+        IdlePolicy::DEFAULT_PROBE_INTERVAL
+    );
+
+    let external = DeepIdlePolicy::ExternalWake {
+        after: Duration::from_millis(2),
+    };
+    let with_external = with_timed.with_deep_idle(external);
+    assert_eq!(with_external.deep_idle(), external);
+
+    let disabled_again = with_external.with_deep_idle(DeepIdlePolicy::Disabled);
+    assert_eq!(disabled_again.deep_idle(), DeepIdlePolicy::Disabled);
+}

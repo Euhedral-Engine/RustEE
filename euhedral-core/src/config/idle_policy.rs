@@ -4,6 +4,27 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Policy for workers that remain idle across consecutive empty cycles.
+///
+/// Trades wake latency for lower idle CPU and power usage: longer deep-idle parks (or indefinite
+/// parking under [`ExternalWake`](Self::ExternalWake)) reduce idle wakeups at the cost of extra
+/// latency when new work arrives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeepIdlePolicy {
+    /// No deep-idle tracking or parking; workers stay on the normal [`IdlePolicy`].
+    #[default]
+    Disabled,
+    /// After `after` of continuous empty cycles, every worker (including the primary worker)
+    /// parks for `park` on each empty cycle until it processes work or is woken.
+    Timed { after: Duration, park: Duration },
+    /// After `after` of continuous empty cycles, non-primary workers (`rank > 1`) park
+    /// indefinitely until woken via [`ControlPlaneLattice::wake`](crate::control_plane::ControlPlaneLattice::wake)
+    /// (or a topology update, reset, or close). The primary worker (`rank <= 1`, or when at most
+    /// one worker is registered) stays on the normal [`IdlePolicy`] so user work can still run
+    /// and decide when to wake the remaining workers.
+    ExternalWake { after: Duration },
+}
+
 /// Timing for workers that have no work.
 #[derive(Clone, Debug)]
 pub struct IdlePolicy {
@@ -12,6 +33,7 @@ pub struct IdlePolicy {
     function: Arc<dyn TimingProvider>,
     unproductive_park: Duration,
     probe_interval: Duration,
+    deep_idle: DeepIdlePolicy,
 }
 
 /// A contention half-life of zero.
@@ -52,6 +74,7 @@ impl IdlePolicy {
             function,
             unproductive_park: Self::DEFAULT_UNPRODUCTIVE_PARK,
             probe_interval: Self::DEFAULT_PROBE_INTERVAL,
+            deep_idle: DeepIdlePolicy::Disabled,
         })
     }
 
@@ -81,6 +104,11 @@ impl IdlePolicy {
             probe_interval,
             ..self
         }
+    }
+
+    /// This policy with a different [`deep_idle`](Self::deep_idle) policy.
+    pub fn with_deep_idle(self, deep_idle: DeepIdlePolicy) -> Self {
+        Self { deep_idle, ..self }
     }
 
     /// The park of an idle worker where the function has no answer.
@@ -113,6 +141,11 @@ impl IdlePolicy {
     /// a handle (the Idle path is never taken); [`Duration::MAX`] sits out for good.
     pub fn probe_interval(&self) -> Duration {
         self.probe_interval
+    }
+
+    /// How workers park after sustained empty cycles. Defaults to [`DeepIdlePolicy::Disabled`].
+    pub fn deep_idle(&self) -> DeepIdlePolicy {
+        self.deep_idle
     }
 }
 

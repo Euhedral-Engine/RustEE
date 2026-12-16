@@ -1668,3 +1668,139 @@ fn a_worker_over_idle_handles_reaches_the_unproductive_park_whatever_their_numbe
         registry.remove_thread();
     }
 }
+
+#[test]
+fn deep_idle_action_transitions_and_resets_deterministically() {
+    let base = Instant::now();
+
+    // Disabled never deep-idles or sets idle_since regardless of rank or elapsed time.
+    let mut cycle = Cycle::new(0, None);
+    cycle.now = base;
+    assert_eq!(
+        cycle.deep_idle_action(DeepIdlePolicy::Disabled, 4, Some(2)),
+        DeepIdleAction::Normal
+    );
+    cycle.now = base + Duration::from_secs(60);
+    assert_eq!(
+        cycle.deep_idle_action(DeepIdlePolicy::Disabled, 4, Some(2)),
+        DeepIdleAction::Normal
+    );
+    assert!(cycle.idle_since.is_none());
+
+    // Timed transitions after `after` for both primary and non-primary workers and resets on
+    // processed work or wake (`note_active`).
+    let timed = DeepIdlePolicy::Timed {
+        after: Duration::from_millis(10),
+        park: Duration::from_millis(25),
+    };
+    for (registered, rank) in [(1, Some(1)), (4, Some(1)), (4, Some(2)), (4, None)] {
+        let mut cycle = Cycle::new(0, None);
+        cycle.now = base;
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_millis(9);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_millis(10);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::TimedPark(Duration::from_millis(25))
+        );
+        cycle.note_active();
+        assert!(cycle.idle_since.is_none());
+        cycle.now = base + Duration::from_millis(15);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_millis(25);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::TimedPark(Duration::from_millis(25))
+        );
+    }
+
+    // Timed with zero `after` transitions immediately on the first empty cycle.
+    let immediate_timed = DeepIdlePolicy::Timed {
+        after: Duration::ZERO,
+        park: Duration::from_secs(1),
+    };
+    let mut cycle = Cycle::new(0, None);
+    cycle.now = base;
+    assert_eq!(
+        cycle.deep_idle_action(immediate_timed, 1, Some(1)),
+        DeepIdleAction::TimedPark(Duration::from_secs(1))
+    );
+
+    // ExternalWake keeps primary workers (rank <= 1, rank None, or registered <= 1) on normal idle
+    // and parks non-primary workers (rank > 1 with registered > 1) after `after`.
+    let external = DeepIdlePolicy::ExternalWake {
+        after: Duration::from_millis(5),
+    };
+    for (registered, rank) in [
+        (0, Some(2)),
+        (1, Some(2)),
+        (1, Some(1)),
+        (4, Some(1)),
+        (4, None),
+    ] {
+        let mut cycle = Cycle::new(0, None);
+        cycle.now = base;
+        assert_eq!(
+            cycle.deep_idle_action(external, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_secs(60);
+        assert_eq!(
+            cycle.deep_idle_action(external, registered, rank),
+            DeepIdleAction::Normal
+        );
+        assert!(cycle.idle_since.is_none());
+    }
+
+    let mut non_primary = Cycle::new(0, None);
+    non_primary.now = base;
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    non_primary.now = base + Duration::from_millis(4);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    non_primary.now = base + Duration::from_millis(5);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::ExternalPark
+    );
+    non_primary.note_active();
+    assert!(non_primary.idle_since.is_none());
+    non_primary.now = base + Duration::from_millis(6);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    // Becoming primary clears any in-progress idle timer.
+    non_primary.now = base + Duration::from_millis(9);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(1)),
+        DeepIdleAction::Normal
+    );
+    assert!(non_primary.idle_since.is_none());
+    // Returning to non-primary starts a fresh `after` interval.
+    non_primary.now = base + Duration::from_millis(10);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    non_primary.now = base + Duration::from_millis(15);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::ExternalPark
+    );
+}

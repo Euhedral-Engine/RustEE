@@ -7,7 +7,7 @@
 use euhedral_core::config::cache_config::CacheConfig;
 use euhedral_core::config::clone_config::CloneConfig;
 use euhedral_core::config::fragment_config::FragmentConfig;
-use euhedral_core::config::idle_policy::IdlePolicy;
+use euhedral_core::config::idle_policy::{DeepIdlePolicy, IdlePolicy};
 use euhedral_core::config::idle_timing::FixedTiming;
 use euhedral_core::config::lattice_config::LatticeConfig;
 use euhedral_core::config::liveness::CloneLivenessRegistry;
@@ -283,6 +283,11 @@ fn control_plane_countdown_decision_tree_participation_and_locality() {
 fn flow_control_router_edge_handles_and_claim_public_api() {
     let registry = UpstreamRegistry::with_topology(2, CpuSet::range(0, 2));
 
+    // Verify wake_epoch and wake_workers are public on UpstreamRegistry.
+    let epoch_before = registry.wake_epoch();
+    registry.wake_workers();
+    assert_eq!(registry.wake_epoch(), epoch_before + 1);
+
     // Register current thread as worker so view_handle and thread_queue_handle both resolve.
     registry.register();
     let view_handle: ViewHandle = registry.view_handle().expect("registered worker has view");
@@ -449,6 +454,21 @@ fn utils_random_task_pool_stop_watch_frame_factory_and_ingest_defaults() {
         topology.core_count(),
     );
     assert!(!shard.is_running());
+    let shard_epoch = dir.registry().wake_epoch();
+    shard.wake();
+    assert_eq!(dir.registry().wake_epoch(), shard_epoch + 1);
+
+    // Verify DeepIdlePolicy and ControlPlaneLattice::wake are public.
+    let policy = IdlePolicy::default().with_deep_idle(DeepIdlePolicy::ExternalWake {
+        after: Duration::from_millis(5),
+    });
+    assert_eq!(
+        policy.deep_idle(),
+        DeepIdlePolicy::ExternalWake {
+            after: Duration::from_millis(5),
+        }
+    );
+    let _: fn(&ControlPlaneLattice) = ControlPlaneLattice::wake;
 
     // Confirm remaining newly public module paths resolve cleanly.
     let _ = std::any::type_name::<(

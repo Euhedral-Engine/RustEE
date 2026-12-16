@@ -361,3 +361,98 @@ fn thread_queue_handle_reuses_queue_and_rejects_reentrant_borrow() {
         Some(via_handle)
     );
 }
+
+#[test]
+fn wake_workers_bumps_epoch_unparks_registered_worker_and_is_lock_free() {
+    use euhedral_data_structures::sync::HotScope;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    struct WakeOnDrop<'a>(&'a Arc<UpstreamRegistry>);
+    impl Drop for WakeOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.wake_workers();
+        }
+    }
+
+    let registry = registry();
+    registry.register();
+    let initial_epoch = registry.wake_epoch();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (woken_tx, woken_rx) = mpsc::channel();
+    let caller_id = thread::current().id();
+
+    thread::scope(|scope| {
+        let _wake_guard = WakeOnDrop(&registry);
+        let worker_registry = Arc::clone(&registry);
+        let worker = scope.spawn(move || {
+            worker_registry.register();
+            let before = worker_registry.wake_epoch();
+            let deadline = Instant::now() + HANG_GUARD;
+            ready_tx.send(thread::current().id()).unwrap();
+            while worker_registry.wake_epoch() == before {
+                assert!(
+                    Instant::now() < deadline,
+                    "registered worker was not unparked by UpstreamRegistry::wake_workers"
+                );
+                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            woken_tx.send(worker_registry.wake_epoch()).unwrap();
+            worker_registry.remove_thread();
+        });
+
+        let worker_id = ready_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("worker thread did not register");
+        assert_ne!(worker_id, caller_id);
+
+        // Both registered threads appear in the published worker_threads snapshot.
+        let snapshot_ids: Vec<_> = registry.with_view(|view| {
+            view.get(&registry.worker_threads)
+                .map(|threads| threads.iter().map(Thread::id).collect())
+                .unwrap_or_default()
+        });
+        assert_eq!(snapshot_ids.len(), 2);
+        assert!(snapshot_ids.contains(&caller_id));
+        assert!(snapshot_ids.contains(&worker_id));
+
+        // Calling wake_workers from a registered worker takes zero lifecycle locks inside HotScope.
+        #[cfg(debug_assertions)]
+        {
+            let locks = HotScope::count_lifecycle_locks(|| registry.wake_workers());
+            assert_eq!(locks, 0, "wake_workers must not take any lifecycle lock");
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _hot = HotScope::enter();
+            registry.wake_workers();
+        }
+
+        assert_eq!(registry.wake_epoch(), initial_epoch + 1);
+        let observed = woken_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("worker thread did not report wakeup");
+        assert_eq!(observed, initial_epoch + 1);
+        worker.join().unwrap();
+    });
+
+    // After the peer worker unregisters, only the caller remains in the snapshot and
+    // wake_workers still advances wake_epoch cleanly.
+    let remaining_ids: Vec<_> = registry.with_view(|view| {
+        view.get(&registry.worker_threads)
+            .map(|threads| threads.iter().map(Thread::id).collect())
+            .unwrap_or_default()
+    });
+    assert_eq!(remaining_ids, vec![caller_id]);
+
+    let before_solo = registry.wake_epoch();
+    registry.wake_workers();
+    assert_eq!(registry.wake_epoch(), before_solo + 1);
+    registry.remove_thread();
+
+    let empty = registry.with_view(|view| view.get(&registry.worker_threads).is_some());
+    assert!(!empty);
+}

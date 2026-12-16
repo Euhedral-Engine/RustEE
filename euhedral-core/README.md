@@ -19,7 +19,7 @@ their **lifecycle events**: a frame's `do_finally` can hand the next frame to a 
 | [`generics`](src/generics/mod.rs) | The interfaces frames flow through: `LatticeSource`, `LatticeReceiver` (with `serialize`), `LatticeTerminal`, `LatticeInterceptor`, `FrameSink`, `FramePusher`; `SourceCell` and `SourceGuard` (a source's plain state), `DownstreamSlot` (a source's receiver), `DrainCount` and `RetireOutcome` (live-unit admission and one-shot graceful drain); `CloneableObject` and `AbstractExecutor`. |
 | [`ingest`](src/ingest/mod.rs) | Ready-made `LatticeSource`s behind the `IngestSink` trait: `QueueIngestSink` (`DEFAULT_CHUNK`), `ArrayIngestSink`, `PipelineRunner` (with `PipelineControl`, `AdmissionClosed`); `SingleUseSource`; and `DeadLetterHandle` (with `DeadLetterReason`, `give_up`). |
 | [`control_plane`](src/control_plane/mod.rs) | `ControlPlaneLattice` (with `LatticeError`, `UtilizationSource`), `ControlPlaneShard`, `ControlPlaneFragment`, `ControlPlaneCache`, `CacheDirectory`, `PlacementPicker`, `Countdown`, `DecisionTree`, `BodyCost`, `BodyCostView`, `ExecutionPath`, `participation`, and `locality_allows`. |
-| [`config`](src/config/mod.rs) | `LatticeConfig`, `FragmentConfig`, `CacheConfig`, `IdlePolicy` with `FixedTiming` and `IdleTimingFunction` (`TimingProvider`, `TimingModel`), `CloneConfig`, `CloneLivenessRegistry`. |
+| [`config`](src/config/mod.rs) | `LatticeConfig`, `FragmentConfig`, `CacheConfig`, `IdlePolicy` with `DeepIdlePolicy`, `FixedTiming`, and `IdleTimingFunction` (`TimingProvider`, `TimingModel`), `CloneConfig`, `CloneLivenessRegistry`. |
 | [`flow_control`](src/flow_control/mod.rs) | `RoutingPolicy`; `LatticeEdge` (with `for_node`) and `LatticeNode`; `LatticeVertex` (with `Router`); `UpstreamRegistry`, `UpstreamHandle`, `UpstreamQueue`, `Claim`, `ClaimKey`, `ThreadQueueHandle`, `ViewHandle`; `LatticeHotSource`, `LatticeHotReceiver`. |
 | [`impls`](src/impls/mod.rs) | `BaseCloneableObject`, `DefaultExecutor`, and frame pooling: `FrameManager`, `FrameFactory` (including `with_origin`), `Recycler`. |
 | [`metrics`](src/metrics/mod.rs) | `time_execute` (times an executor's `execute` call); `MeterSource`, `MetricsConfig`, `ExecutionMetrics`, `CacheMetrics`, `PublishedFlow`, `ServiceTimeSink`; `MetricsRegistry` (`register`, `remove`, `snapshot`) and its `MetricsSnapshot` of `Meter`s (`MeterValue`: gauge, counter, summary, flow); `Histogram` and `HistogramSnapshot`; `FlowStats`; the metric names (`metric_name`, `DEFAULT_PREFIX`, the `*_SUFFIX` constants, `CORE_TAG`, `CPU_TAG`). |
@@ -268,7 +268,14 @@ In RustEE, **drain** means: stop accepting work and finish what is in flight (`s
 
 A process can run one lattice of each kind, each on its own CPUs. The idle and park timings are
 tunable. The default `IdlePolicy` is adaptive. `IdlePolicy::fixed` always
-parks for the same time; use it for loops that need predictable timing.
+parks for the same time; use it for loops that need predictable timing. `IdlePolicy::with_deep_idle`
+configures an optional `DeepIdlePolicy` to trade wake latency for lower idle CPU and power usage
+after sustained empty cycles: `DeepIdlePolicy::Disabled` (the default), `DeepIdlePolicy::Timed { after, park }`
+(every worker parks for `park` on each empty cycle after `after`), or `DeepIdlePolicy::ExternalWake { after }`
+(non-primary workers park indefinitely after `after` while the primary worker stays on the normal
+idle policy). Call `ControlPlaneLattice::wake`, `ControlPlaneShard::wake`, or
+`UpstreamRegistry::wake_workers` (all thread safe and lock-free) to wake parked workers from any
+thread, including from inside a running frame.
 
 ```rust
 use euhedral_core::config::{FragmentConfig, IdlePolicy, LatticeConfig};

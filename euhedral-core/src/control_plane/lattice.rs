@@ -462,6 +462,14 @@ impl ControlPlaneLattice {
         self.controller.edge().registry()
     }
 
+    /// Wakes all parked worker threads in this lattice.
+    ///
+    /// Thread safe and lock-free; safe to call from any thread, including from inside a running
+    /// frame on a lattice worker.
+    pub fn wake(&self) {
+        self.registry().wake_workers();
+    }
+
     /// Sets the placement policy: one callback that runs first on every frame the lattice routes, before the shard and
     /// the core are chosen. It sees the frame and the CPUs the lattice routes with now (a snapshot that is not cloned
     /// per frame), and says where the frame goes by setting its origin and a cache-local routing policy, which the
@@ -676,9 +684,12 @@ impl ControlPlaneLattice {
             self.reopen_ingest();
             self.primed.store(true, Ordering::Release);
             self.rebalancing.store(false, Ordering::Release);
+            drop(state);
+            self.registry().wake_workers();
             return Some(active_slice);
         }
         drop(state);
+        self.registry().wake_workers();
 
         log::info!(target: &self.name, "shutting down {} retired shards", retired.len());
         let this = self.this.clone();
@@ -785,6 +796,7 @@ impl ControlPlaneLattice {
         }
 
         self.controller.set_drain(true);
+        self.registry().wake_workers();
         let _reopen = Reopen(self);
         let mut cleared_frames = 0;
         for shard in &self.shards {
@@ -858,6 +870,7 @@ impl ControlPlaneLattice {
             return self.closing.clone();
         }
         self.controller.set_drain(true);
+        self.registry().wake_workers();
         if let Some(mut state) = self.update_state.try_claim() {
             state.cached_topology = None;
             state.active = Box::default();

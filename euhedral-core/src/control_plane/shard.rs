@@ -135,6 +135,13 @@ impl ControlPlaneShard {
         &self.name
     }
 
+    /// Wakes all parked worker threads in this shard's lattice registry.
+    ///
+    /// Thread safe and lock-free; safe to call from any thread, including from inside a frame.
+    pub fn wake(&self) {
+        self.directory.registry().wake_workers();
+    }
+
     fn arc(&self) -> Arc<Self> {
         self.this.upgrade().expect("a live shard is shared")
     }
@@ -409,6 +416,7 @@ impl ControlPlaneShard {
                 log::error!(target: &self.name, "the core distributor refused a prepared mapping");
             }
         }
+        self.directory.registry().wake_workers();
 
         if first {
             let (clones, idle) = {
@@ -518,6 +526,9 @@ impl ControlPlaneShard {
             }
             state.pool.clone()
         };
+        if tasks.is_empty() {
+            self.directory.registry().wake_workers();
+        }
         for task in &tasks {
             task.clone.set_drain_mode(true);
         }
@@ -567,11 +578,15 @@ impl ControlPlaneShard {
         state.cores_to_drain -= 1;
         self.cores_to_drain
             .store(state.cores_to_drain, Ordering::Release);
-        if state.cores_to_drain == 0 {
+        let restarted = state.cores_to_drain == 0;
+        if restarted {
             log::info!(target: &self.name, "drain complete");
             self.restart_ingest(&mut state);
         }
         drop(state);
+        if restarted {
+            self.directory.registry().wake_workers();
+        }
         if close {
             self.retire_clone(clone, retiring);
         }
@@ -637,6 +652,7 @@ impl ControlPlaneShard {
             return;
         };
         log::info!(target: &self.name, "shutting down");
+        self.directory.registry().wake_workers();
         let countdown = Countdown::new(stopped.clones.len(), done);
         let (deadline, timeout) = (self.deadline(), self.shutdown_timeout);
         for (core, clone) in stopped.clones {
@@ -671,6 +687,7 @@ impl ControlPlaneShard {
         if let Some(distributor) = stopped.distributor {
             distributor.close();
         }
+        self.directory.registry().wake_workers();
         let clones: Vec<_> = stopped.clones.into_iter().map(|(_, clone)| clone).collect();
         for clone in &clones {
             close_workers(&self.name, clone);
