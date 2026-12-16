@@ -151,6 +151,12 @@ fn api_helpers_and_custom_backend_constructors_work() {
     assert_eq!(raw.as_raw(), 0x1234usize);
 
     let queue = QueueId::next();
+    let mut book = euhedral_gpu::SpanBook::new(queue, 1);
+    let span = book.begin().unwrap();
+    assert_eq!(book.open(span).unwrap(), span.slot());
+    assert_eq!(book.end(span).unwrap(), span.slot());
+    assert!(matches!(book.open(span), Err(GpuError::Invalid(_))));
+    book.release(span).unwrap();
     let ok_ticket = RetireTicket::new(queue, LaneId(2), 9, 0);
     assert_eq!(ok_ticket.stream(), queue);
     assert_eq!(ok_ticket.lane(), LaneId(2));
@@ -324,6 +330,10 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
 
     let queue = RetireQueue::new();
     queue.drain_completed(0);
+
+    let _submit_gate: fn(&VulkanGpu, vk::Queue) -> Option<&Arc<euhedral_gpu::SubmitGate>> =
+        VulkanGpu::submit_gate;
+    let _is_device_lost: fn(&VulkanGpu) -> bool = VulkanGpu::is_device_lost;
 
     let names = [
         std::any::type_name::<VulkanGpu>(),

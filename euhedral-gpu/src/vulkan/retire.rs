@@ -238,8 +238,8 @@ impl RetireQueue {
         let _ = self.incoming_tx.offer(entry);
         // `SeqCst` pairs with `drain_ready`'s `release_seq_cst` + `incoming_epoch.load(SeqCst)`.
         self.incoming_epoch.fetch_add(1, Ordering::SeqCst);
-        if self.failed_status.load(Ordering::Acquire) != 0
-            || seq <= self.last_completed.load(Ordering::Acquire)
+        if self.failed_status.load(Ordering::SeqCst) != 0
+            || seq <= self.last_completed.load(Ordering::SeqCst)
         {
             self.drain_ready();
         }
@@ -293,10 +293,11 @@ impl RetireQueue {
                 }
             }
 
-            if more_ready {
-                continue;
-            }
-            if self.incoming_epoch.load(Ordering::SeqCst) != seen_epoch {
+            if more_ready
+                || self.incoming_epoch.load(Ordering::SeqCst) != seen_epoch
+                || self.last_completed.load(Ordering::SeqCst) > completed
+                || (failed == 0 && self.failed_status.load(Ordering::SeqCst) != 0)
+            {
                 continue;
             }
             break;

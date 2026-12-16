@@ -11,7 +11,7 @@ use euhedral_data_structures::queues::PlainQueue;
 use euhedral_graph::{
     ControlError, FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline,
 };
-use euhedral_memory::vulkan::{VulkanDevice, vk};
+use euhedral_memory::vulkan::{VulkanDevice, ash, vk};
 
 use crate::lanes::Kept;
 use crate::lanes::spans::{Span, SpanBook};
@@ -22,15 +22,15 @@ use crate::{
 };
 
 use super::barrier::{MemoryBarrier, record_barrier};
-use super::device::{RegisteredLane, VulkanGpu};
+use super::device::{DeferredDestroy, VulkanGpu};
 use super::error::{classify, control_error};
 use super::module::VulkanKernel;
 use super::retire::RetireQueue;
 
 /// Reference-counted Vulkan timeline semaphore and atomic sequence counters for one lane.
 ///
-/// Kept alive by its owning [`VulkanQueue`] and by any peer lane with an in-flight cross-lane
-/// submission waiting on this semaphore.
+/// Kept alive by its owning [`VulkanQueue`], by peer lanes in the same pool, and by any deferred
+/// teardown entry waiting for its submitted work to retire.
 pub(crate) struct TimelineState {
     device: Arc<VulkanDevice>,
     id: QueueId,
@@ -89,12 +89,16 @@ impl TimelineState {
         self.issued.store(seq, Ordering::Release);
     }
 
-    pub(crate) fn completed_cached(&self) -> u64 {
-        self.completed.load(Ordering::Acquire)
-    }
-
     pub(crate) fn advance_completed(&self, value: u64) -> u64 {
         self.completed.fetch_max(value, Ordering::AcqRel).max(value)
+    }
+
+    /// Queries the timeline semaphore counter non-blockingly and advances cached completion without
+    /// running retirement callbacks or poisoning the GPU.
+    pub(crate) fn poll_nonblocking_raw(&self, device: &ash::Device) -> Result<u64, vk::Result> {
+        // SAFETY: `self.semaphore` is a live timeline semaphore belonging to `device`.
+        let value = unsafe { device.get_semaphore_counter_value(self.semaphore) }?;
+        Ok(self.advance_completed(value))
     }
 }
 
@@ -106,6 +110,28 @@ impl Drop for TimelineState {
                 .raw_device()
                 .destroy_semaphore(self.semaphore, None)
         };
+    }
+}
+
+/// Drop guard that destroys a newly created `vk::QueryPool` if lane setup fails before ownership
+/// transfers to [`VulkanStream`].
+struct QueryPoolGuard {
+    device: Arc<VulkanDevice>,
+    pool: Option<vk::QueryPool>,
+}
+
+impl QueryPoolGuard {
+    fn take(mut self) -> Option<vk::QueryPool> {
+        self.pool.take()
+    }
+}
+
+impl Drop for QueryPoolGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            // SAFETY: `pool` was never submitted to a queue and belongs to `self.device`.
+            unsafe { self.device.raw_device().destroy_query_pool(pool, None) };
+        }
     }
 }
 
@@ -123,11 +149,24 @@ struct InFlightCmd {
         reason = "held to keep peer VkSemaphores alive until retirement"
     )]
     waits: Vec<Arc<TimelineState>>,
-    #[allow(
-        dead_code,
-        reason = "held to drop per-submission resources on retirement"
-    )]
-    kept: Kept,
+}
+
+/// Error produced inside `lane_gate` so Vulkan fault handling (`gpu.check` / `gpu.fail` and any
+/// retirement callbacks) runs strictly after all submission gates are released.
+enum LockedError {
+    Gpu(GpuError),
+    VkCall(&'static str, vk::Result),
+    VkFail(&'static str, vk::Result),
+}
+
+impl LockedError {
+    fn resolve(self, gpu: &VulkanGpu) -> GpuError {
+        match self {
+            Self::Gpu(err) => err,
+            Self::VkCall(call, code) => gpu.check(call, code).unwrap_err(),
+            Self::VkFail(call, code) => gpu.fail(call, code),
+        }
+    }
 }
 
 /// Command pool, free command buffer ring, in-flight tracker, and pending waits for one lane.
@@ -181,7 +220,8 @@ impl CommandPoolState {
         }
     }
 
-    fn recycle(&mut self, gpu: &VulkanGpu, completed: u64) {
+    fn recycle(&mut self, device: &ash::Device, completed: u64) -> Option<vk::Result> {
+        let mut first_err = None;
         while self
             .in_flight
             .peek()
@@ -191,31 +231,32 @@ impl CommandPoolState {
                 break;
             };
             drop(entry.waits);
-            drop(entry.kept);
             if let Some(cmd) = entry.cmd {
                 // SAFETY: `entry.seq <= completed` guarantees the GPU has finished executing `cmd`,
                 // and `lane_gate` guarantees exclusive host access to `cmd_pool`.
                 let reset = unsafe {
-                    gpu.raw_device()
-                        .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
                 };
                 match reset {
                     Ok(()) => {
                         let _ = self.free_cmds.offer(cmd);
                     }
                     Err(code) => {
-                        let _ = gpu.check("vkResetCommandBuffer", code);
+                        if first_err.is_none() {
+                            first_err = Some(code);
+                        }
                     }
                 }
             }
         }
+        first_err
     }
 
     fn acquire_cmd(
         &mut self,
-        gpu: &VulkanGpu,
+        device: &ash::Device,
         allocated_counter: &AtomicUsize,
-    ) -> Result<vk::CommandBuffer, GpuError> {
+    ) -> Result<vk::CommandBuffer, vk::Result> {
         if let Some(cmd) = self.free_cmds.poll() {
             return Ok(cmd);
         }
@@ -223,27 +264,30 @@ impl CommandPoolState {
             .command_pool(self.cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
             .command_buffer_count(1);
-        // SAFETY: `self.cmd_pool` belongs to `gpu.raw_device()` and `lane_gate` is held.
-        let cmds = unsafe { gpu.raw_device().allocate_command_buffers(&alloc_info) }
-            .map_err(|code| gpu.check("vkAllocateCommandBuffers", code).unwrap_err())?;
+        // SAFETY: `self.cmd_pool` belongs to `device` and `lane_gate` is held.
+        let cmds = unsafe { device.allocate_command_buffers(&alloc_info) }?;
         allocated_counter.fetch_add(cmds.len(), Ordering::Relaxed);
         Ok(cmds[0])
     }
 }
 
 /// Drop guard that resets and returns an unsubmitted command buffer to `free_cmds` on early error
-/// or unwind.
+/// or panic unwind without invoking GPU fault callbacks while holding `lane_gate`.
 struct ActiveCmd<'a> {
     state: &'a mut CommandPoolState,
-    gpu: &'a VulkanGpu,
+    device: &'a ash::Device,
     cmd: Option<vk::CommandBuffer>,
 }
 
 impl<'a> ActiveCmd<'a> {
-    fn new(state: &'a mut CommandPoolState, gpu: &'a VulkanGpu, cmd: vk::CommandBuffer) -> Self {
+    fn new(
+        state: &'a mut CommandPoolState,
+        device: &'a ash::Device,
+        cmd: vk::CommandBuffer,
+    ) -> Self {
         Self {
             state,
-            gpu,
+            device,
             cmd: Some(cmd),
         }
     }
@@ -263,7 +307,6 @@ impl<'a> ActiveCmd<'a> {
             seq,
             cmd: Some(cmd),
             waits,
-            kept: Kept::new(),
         });
     }
 }
@@ -273,18 +316,13 @@ impl Drop for ActiveCmd<'_> {
         if let Some(cmd) = self.cmd.take() {
             // SAFETY: `cmd` was never submitted to a queue, `cmd_pool` has `RESET_COMMAND_BUFFER`,
             // and `lane_gate` is exclusively held.
-            let reset = unsafe {
-                self.gpu
-                    .raw_device()
+            if unsafe {
+                self.device
                     .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-            };
-            match reset {
-                Ok(()) => {
-                    let _ = self.state.free_cmds.offer(cmd);
-                }
-                Err(code) => {
-                    let _ = self.gpu.check("vkResetCommandBuffer", code);
-                }
+            }
+            .is_ok()
+            {
+                let _ = self.state.free_cmds.offer(cmd);
             }
         }
     }
@@ -295,9 +333,16 @@ impl Drop for ActiveCmd<'_> {
 /// Implements [`Timeline`], [`LaneControl`], and [`Lane`]. Multiple lanes may share one physical
 /// `vk::Queue`; each submission acquires the physical queue's [`SubmitGate`] only across
 /// `vkQueueSubmit2`.
+///
+/// **Non-reentrant:** every [`Lane`] submission (`submit`, `submit_marked`, `submit_marked_after`,
+/// `submit_held`) holds exclusive access on this lane across recording and `vkQueueSubmit2` even
+/// when `waits` is empty. Do not re-enter the same lane from inside a submission closure.
 pub struct VulkanQueue {
     gpu: Arc<VulkanGpu>,
     timeline: Arc<TimelineState>,
+    /// Timelines of the lanes opened in the same `open_lanes` / `open_lanes_at` call, indexed by
+    /// `LaneId`. Cross-lane waits accept only markers from these lanes.
+    lanes: Arc<[Option<Arc<TimelineState>>]>,
     name: String,
     lane: LaneId,
     queue_family: u32,
@@ -307,7 +352,7 @@ pub struct VulkanQueue {
     lane_gate: SubmitGate,
     pool_state: UnsafeCell<CommandPoolState>,
     allocated_cmds: AtomicUsize,
-    retires: RetireQueue,
+    retires: Arc<RetireQueue>,
 }
 
 // SAFETY: `pool_state` is accessed only while holding `lane_gate.enter_exclusive()` or in `&mut self`
@@ -364,20 +409,14 @@ impl VulkanQueue {
     /// Queries the lane's timeline semaphore non-blockingly, advances cached completion, delivers
     /// any newly retired slots or notifications, and returns the completed sequence value.
     ///
-    /// Lock-free and safe inside a `HotScope`.
+    /// Lock-free, non-blocking, and safe inside a `HotScope`.
     pub fn poll_retirements(&self) -> u64 {
         if self.gpu.poison.get().is_some() {
             self.retires.fail_all(POISONED_STATUS);
             return self.timeline.issued();
         }
-        // SAFETY: `self.timeline` owns a live timeline `VkSemaphore` on `self.gpu.raw_device()`.
-        match unsafe {
-            self.gpu
-                .raw_device()
-                .get_semaphore_counter_value(self.timeline.raw())
-        } {
-            Ok(value) => {
-                let completed = self.timeline.advance_completed(value);
+        match self.timeline.poll_nonblocking_raw(self.gpu.raw_device()) {
+            Ok(completed) => {
                 self.retires.drain_completed(completed);
                 completed
             }
@@ -393,27 +432,29 @@ impl VulkanQueue {
         self.retires.fail_all(status);
     }
 
-    /// Validates that `marker` belongs to a live lane of the same [`VulkanGpu`] and has been
-    /// issued. Returns `Ok(None)` when no GPU wait is required (value 0, self-lane, or already
-    /// completed).
+    /// Validates that `marker` belongs to a lane opened in the same pool and has been issued.
+    /// Returns `Ok(None)` only for value `0` or a marker of this same lane; never elides waits for
+    /// non-zero peer markers so Vulkan device-to-device memory visibility always holds.
     fn validate_wait(&self, marker: Marker) -> Result<Option<ResolvedWait>, GpuError> {
-        let Some(target) = self.gpu.lookup_timeline(marker) else {
-            return Err(GpuError::Invalid(format!(
-                "{} lane {} is not a live lane of this VulkanGpu",
-                marker.queue, marker.lane.0
-            )));
-        };
+        let target = self
+            .lanes
+            .get(usize::from(marker.lane.0))
+            .and_then(Option::as_ref)
+            .filter(|timeline| timeline.id == marker.queue)
+            .ok_or_else(|| {
+                GpuError::Invalid(format!(
+                    "{} lane {} is not a lane of this stream's pool",
+                    marker.queue, marker.lane.0
+                ))
+            })?;
         if marker.value > target.issued() {
             return Err(GpuError::Invalid("a marker that was never made".into()));
         }
         if marker.value == 0 || target.id == self.timeline.id {
             return Ok(None);
         }
-        if marker.value <= target.completed_cached() {
-            return Ok(None);
-        }
         Ok(Some(ResolvedWait {
-            timeline: target,
+            timeline: target.clone(),
             value: marker.value,
         }))
     }
@@ -431,22 +472,30 @@ impl VulkanQueue {
         Ok(())
     }
 
-    /// Flushes `state.pending_waits` with a zero-command-buffer `vkQueueSubmit2` if any wait is
-    /// still uncompleted, advancing the timeline sequence so subsequent `mark()` or retirements
-    /// cover those waits.
-    fn flush_pending_waits_locked(&self, state: &mut CommandPoolState) -> Result<(), GpuError> {
-        if state.pending_waits.is_empty() {
-            return Ok(());
-        }
-        let completed = self.poll_retirements();
-        state.recycle(&self.gpu, completed);
+    /// Flushes `state.pending_waits` with a zero-command-buffer `vkQueueSubmit2` so subsequent
+    /// `mark()` or retirements cover those waits. Runs inside `lane_gate` without invoking
+    /// callbacks; returns `(completed_watermark, reset_err)` to settle after releasing `lane_gate`.
+    fn flush_pending_waits_locked(
+        &self,
+        state: &mut CommandPoolState,
+    ) -> Result<(u64, Option<vk::Result>), LockedError> {
+        let device = self.gpu.raw_device();
+        let completed = self
+            .timeline
+            .poll_nonblocking_raw(device)
+            .map_err(|code| LockedError::VkFail("vkGetSemaphoreCounterValue", code))?;
+        let reset_err = state.recycle(device, completed);
 
+        if state.pending_waits.is_empty() {
+            return Ok((completed, reset_err));
+        }
+
+        let prev_seq = self.timeline.issued();
         let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'static>> =
             Vec::with_capacity(state.pending_waits.len() + 1);
         let mut kept_waits: Vec<Arc<TimelineState>> = Vec::with_capacity(state.pending_waits.len());
 
-        let prev_seq = self.timeline.issued();
-        if prev_seq > completed {
+        if prev_seq > 0 {
             wait_infos.push(
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(self.timeline.raw())
@@ -455,19 +504,13 @@ impl VulkanQueue {
             );
         }
         for wait in &state.pending_waits {
-            if wait.value > wait.timeline.completed_cached() {
-                wait_infos.push(
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(wait.timeline.raw())
-                        .value(wait.value)
-                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-                );
-                kept_waits.push(wait.timeline.clone());
-            }
-        }
-        if kept_waits.is_empty() {
-            state.pending_waits.clear();
-            return Ok(());
+            wait_infos.push(
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(wait.timeline.raw())
+                    .value(wait.value)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+            );
+            kept_waits.push(wait.timeline.clone());
         }
 
         let seq = prev_seq + 1;
@@ -479,15 +522,16 @@ impl VulkanQueue {
             .wait_semaphore_infos(&wait_infos)
             .signal_semaphore_infos(&signal_infos);
 
-        {
+        let submit_res = {
             let _qguard = self.vk_queue_gate.enter_exclusive();
             // SAFETY: `vk_queue_gate` provides external synchronization on `self.raw_queue`;
             // all waited semaphores are kept alive by `kept_waits`, and `self.timeline` is live.
             unsafe {
                 self.gpu
-                    .queue_submit2(self.raw_queue, &[submit_info], vk::Fence::null())
-            }?;
-        }
+                    .queue_submit2_raw(self.raw_queue, &[submit_info], vk::Fence::null())
+            }
+        };
+        submit_res.map_err(|code| LockedError::VkCall("vkQueueSubmit2", code))?;
 
         state.pending_waits.clear();
         self.timeline.set_issued(seq);
@@ -495,13 +539,14 @@ impl VulkanQueue {
             seq,
             cmd: None,
             waits: kept_waits,
-            kept: Kept::new(),
         });
-        Ok(())
+        Ok((completed, reset_err))
     }
 
     /// Validates `waits`, records a primary command buffer via `record`, submits it via
     /// `vkQueueSubmit2` signaling the next timeline sequence, and returns `(result, Marker)`.
+    /// All retirement callbacks and device-fault sweeps run strictly after releasing both
+    /// `vk_queue_gate` and `lane_gate`.
     fn submit_recorded<R>(
         &self,
         waits: &[Marker],
@@ -515,105 +560,188 @@ impl VulkanQueue {
             }
         }
 
-        let _lane_guard = self.lane_gate.enter_exclusive();
-        // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
-        let state = unsafe { &mut *self.pool_state.get() };
+        let outcome: Result<(R, Marker, u64, Option<vk::Result>), LockedError> = {
+            let _lane_guard = self.lane_gate.enter_exclusive();
+            // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
+            let state = unsafe { &mut *self.pool_state.get() };
+            let device = self.gpu.raw_device();
 
-        let completed = self.poll_retirements();
-        self.gpu.poison.check()?;
-        state.recycle(&self.gpu, completed);
+            let completed = self
+                .timeline
+                .poll_nonblocking_raw(device)
+                .map_err(|code| LockedError::VkFail("vkGetSemaphoreCounterValue", code));
+            match completed {
+                Err(err) => Err(err),
+                Ok(completed) => {
+                    if let Err(err) = self.gpu.poison.check() {
+                        Err(LockedError::Gpu(err))
+                    } else {
+                        let reset_err = state.recycle(device, completed);
+                        match state.acquire_cmd(device, &self.allocated_cmds) {
+                            Err(code) => Err(LockedError::VkCall("vkAllocateCommandBuffers", code)),
+                            Ok(cmd) => {
+                                let active = ActiveCmd::new(state, device, cmd);
+                                let begin_info = vk::CommandBufferBeginInfo::default()
+                                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                                // SAFETY: `cmd` is in the initial state and exclusively owned under `lane_gate`.
+                                let began = unsafe {
+                                    device.begin_command_buffer(active.cmd(), &begin_info)
+                                };
+                                match began {
+                                    Err(code) => {
+                                        Err(LockedError::VkCall("vkBeginCommandBuffer", code))
+                                    }
+                                    Ok(()) => match record(active.cmd()) {
+                                        Err(err) => Err(LockedError::Gpu(err)),
+                                        Ok(result) => {
+                                            // SAFETY: `cmd` is recording; `record` returned `Ok`.
+                                            match unsafe { device.end_command_buffer(active.cmd()) }
+                                            {
+                                                Err(code) => Err(LockedError::VkCall(
+                                                    "vkEndCommandBuffer",
+                                                    code,
+                                                )),
+                                                Ok(()) => {
+                                                    let prev_seq = self.timeline.issued();
+                                                    let seq = prev_seq + 1;
+                                                    let pending = &active.state().pending_waits;
+                                                    let mut wait_infos: Vec<
+                                                        vk::SemaphoreSubmitInfo<'static>,
+                                                    > = Vec::with_capacity(
+                                                        1 + pending.len() + explicit_waits.len(),
+                                                    );
+                                                    let mut kept_waits: Vec<Arc<TimelineState>> =
+                                                        Vec::with_capacity(
+                                                            pending.len() + explicit_waits.len(),
+                                                        );
 
-        let cmd = state.acquire_cmd(&self.gpu, &self.allocated_cmds)?;
-        let active = ActiveCmd::new(state, &self.gpu, cmd);
+                                                    if prev_seq > 0 {
+                                                        wait_infos.push(
+                                                            vk::SemaphoreSubmitInfo::default()
+                                                                .semaphore(self.timeline.raw())
+                                                                .value(prev_seq)
+                                                                .stage_mask(
+                                                                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                                                                ),
+                                                        );
+                                                    }
+                                                    for wait in
+                                                        pending.iter().chain(explicit_waits.iter())
+                                                    {
+                                                        wait_infos.push(
+                                                            vk::SemaphoreSubmitInfo::default()
+                                                                .semaphore(wait.timeline.raw())
+                                                                .value(wait.value)
+                                                                .stage_mask(
+                                                                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                                                                ),
+                                                        );
+                                                        kept_waits.push(wait.timeline.clone());
+                                                    }
 
-        let begin_info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: `cmd` is in the initial state and exclusively owned under `lane_gate`.
-        unsafe {
-            self.gpu
-                .raw_device()
-                .begin_command_buffer(active.cmd(), &begin_info)
-        }
-        .map_err(|code| self.gpu.check("vkBeginCommandBuffer", code).unwrap_err())?;
+                                                    let cmd_infos =
+                                                        [vk::CommandBufferSubmitInfo::default()
+                                                            .command_buffer(active.cmd())];
+                                                    let signal_infos = [
+                                                        vk::SemaphoreSubmitInfo::default()
+                                                            .semaphore(self.timeline.raw())
+                                                            .value(seq)
+                                                            .stage_mask(
+                                                                vk::PipelineStageFlags2::ALL_COMMANDS,
+                                                            ),
+                                                    ];
+                                                    let submit_info = vk::SubmitInfo2::default()
+                                                        .wait_semaphore_infos(&wait_infos)
+                                                        .command_buffer_infos(&cmd_infos)
+                                                        .signal_semaphore_infos(&signal_infos);
 
-        let result = record(active.cmd())?;
-
-        // SAFETY: `cmd` is in the recording state; `record` returned `Ok`.
-        unsafe { self.gpu.raw_device().end_command_buffer(active.cmd()) }
-            .map_err(|code| self.gpu.check("vkEndCommandBuffer", code).unwrap_err())?;
-
-        let prev_seq = self.timeline.issued();
-        let seq = prev_seq + 1;
-
-        let pending = &active.state().pending_waits;
-        let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'static>> =
-            Vec::with_capacity(1 + pending.len() + explicit_waits.len());
-        let mut kept_waits: Vec<Arc<TimelineState>> =
-            Vec::with_capacity(pending.len() + explicit_waits.len());
-
-        if prev_seq > completed {
-            wait_infos.push(
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(self.timeline.raw())
-                    .value(prev_seq)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-            );
-        }
-        for wait in pending.iter().chain(explicit_waits.iter()) {
-            if wait.value > wait.timeline.completed_cached() {
-                wait_infos.push(
-                    vk::SemaphoreSubmitInfo::default()
-                        .semaphore(wait.timeline.raw())
-                        .value(wait.value)
-                        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-                );
-                kept_waits.push(wait.timeline.clone());
+                                                    let submit_res = {
+                                                        let _qguard =
+                                                            self.vk_queue_gate.enter_exclusive();
+                                                        // SAFETY: `vk_queue_gate` provides external
+                                                        // synchronization on `self.raw_queue`; `cmd`
+                                                        // is executable, all wait semaphores are
+                                                        // retained in `kept_waits`, and
+                                                        // `self.timeline` is live.
+                                                        unsafe {
+                                                            self.gpu.queue_submit2_raw(
+                                                                self.raw_queue,
+                                                                &[submit_info],
+                                                                vk::Fence::null(),
+                                                            )
+                                                        }
+                                                    };
+                                                    match submit_res {
+                                                        Err(code) => Err(LockedError::VkCall(
+                                                            "vkQueueSubmit2",
+                                                            code,
+                                                        )),
+                                                        Ok(()) => {
+                                                            self.timeline.set_issued(seq);
+                                                            active.commit(seq, kept_waits);
+                                                            Ok((
+                                                                result,
+                                                                Marker::new(
+                                                                    self.timeline.id,
+                                                                    self.lane,
+                                                                    seq,
+                                                                ),
+                                                                completed,
+                                                                reset_err,
+                                                            ))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        };
+
+        // All gates are now released: settle retirement callbacks and any deferred Vulkan errors.
+        match outcome {
+            Ok((result, marker, completed, reset_err)) => {
+                if let Some(code) = reset_err {
+                    let _ = self.gpu.check("vkResetCommandBuffer", code);
+                }
+                self.retires.drain_completed(completed);
+                Ok((result, marker))
+            }
+            Err(locked_err) => Err(locked_err.resolve(&self.gpu)),
         }
+    }
 
-        let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(active.cmd())];
-        let signal_infos = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.timeline.raw())
-            .value(seq)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let submit_info = vk::SubmitInfo2::default()
-            .wait_semaphore_infos(&wait_infos)
-            .command_buffer_infos(&cmd_infos)
-            .signal_semaphore_infos(&signal_infos);
-
-        {
-            let _qguard = self.vk_queue_gate.enter_exclusive();
-            // SAFETY: `vk_queue_gate` provides external synchronization on `self.raw_queue`;
-            // `cmd` is executable, all wait semaphores are retained in `kept_waits`, and
-            // `self.timeline` is live.
-            unsafe {
-                self.gpu
-                    .queue_submit2(self.raw_queue, &[submit_info], vk::Fence::null())
-            }?;
+    fn flush_pending_waits_and_seq(&self) -> Result<u64, GpuError> {
+        let locked: Result<(u64, u64, Option<vk::Result>), LockedError> = {
+            let _lane_guard = self.lane_gate.enter_exclusive();
+            // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
+            let state = unsafe { &mut *self.pool_state.get() };
+            self.flush_pending_waits_locked(state)
+                .map(|(completed, reset_err)| (self.timeline.issued(), completed, reset_err))
+        };
+        match locked {
+            Ok((seq, completed, reset_err)) => {
+                if let Some(code) = reset_err {
+                    let _ = self.gpu.check("vkResetCommandBuffer", code);
+                }
+                self.retires.drain_completed(completed);
+                Ok(seq)
+            }
+            Err(locked_err) => Err(locked_err.resolve(&self.gpu)),
         }
-
-        self.timeline.set_issued(seq);
-        active.commit(seq, kept_waits);
-
-        Ok((result, Marker::new(self.timeline.id, self.lane, seq)))
     }
 
     /// Arms `slot` against work submitted so far on this lane.
     pub(crate) fn arm_slot(&self, slot: &Arc<RetireSlot>) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        let seq = {
-            let _lane_guard = self.lane_gate.enter_exclusive();
-            // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
-            let state = unsafe { &mut *self.pool_state.get() };
-            self.flush_pending_waits_locked(state)?;
-            self.timeline.issued()
-        };
-        let completed = self.poll_retirements();
+        let seq = self.flush_pending_waits_and_seq()?;
+        let _ = self.poll_retirements();
         self.gpu.poison.check()?;
-        if completed >= seq {
-            slot.arrive(0);
-            return Ok(());
-        }
         self.retires.arm_slot(seq, slot.clone());
         Ok(())
     }
@@ -621,67 +749,69 @@ impl VulkanQueue {
     /// Arms `notify` against work submitted so far on this lane.
     pub(crate) fn arm_notify(&self, notify: Arc<dyn RetireNotify>) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        let seq = {
-            let _lane_guard = self.lane_gate.enter_exclusive();
-            // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
-            let state = unsafe { &mut *self.pool_state.get() };
-            self.flush_pending_waits_locked(state)?;
-            self.timeline.issued()
-        };
-        let completed = self.poll_retirements();
+        let seq = self.flush_pending_waits_and_seq()?;
+        let _ = self.poll_retirements();
         self.gpu.poison.check()?;
-        if completed >= seq {
-            notify.notify(0);
-            return Ok(());
-        }
         self.retires.arm_notify(seq, notify);
         Ok(())
-    }
-
-    /// Waits on the lane's timeline semaphore for submitted work to finish, drains retirements,
-    /// and recycles in-flight command buffers. Shutdown / drop path only.
-    pub(crate) fn quiesce_queue(&self) {
-        let completed = self.poll_retirements();
-        let target = self.timeline.issued();
-        if target > completed && self.gpu.poison.get().is_none() {
-            let semaphores = [self.timeline.raw()];
-            let values = [target];
-            let wait_info = vk::SemaphoreWaitInfo::default()
-                .semaphores(&semaphores)
-                .values(&values);
-            // SAFETY: `self.timeline` is a live timeline semaphore on `self.gpu.raw_device()`.
-            let wait_res = unsafe { self.gpu.raw_device().wait_semaphores(&wait_info, u64::MAX) };
-            match wait_res {
-                Ok(()) => {
-                    let _ = self.poll_retirements();
-                }
-                Err(code) => {
-                    let _ = self.gpu.check("vkWaitSemaphores", code);
-                    self.retires.fail_all(POISONED_STATUS);
-                }
-            }
-        }
-        let completed = self.timeline.completed_cached();
-        let _lane_guard = self.lane_gate.enter_exclusive();
-        // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
-        let state = unsafe { &mut *self.pool_state.get() };
-        state.recycle(&self.gpu, completed);
     }
 }
 
 impl Drop for VulkanQueue {
+    /// Non-blocking teardown: destroys the command pool immediately when all submitted work has
+    /// retired (or `VK_ERROR_DEVICE_LOST` was observed), or defers destruction onto [`VulkanGpu`]
+    /// to be reclaimed by [`VulkanGpu::poll_retirements`] without ever blocking on the device.
     fn drop(&mut self) {
-        self.quiesce_queue();
+        let target_seq = self.timeline.issued();
+        let completed = if self.gpu.is_device_lost() {
+            target_seq
+        } else {
+            match self.timeline.poll_nonblocking_raw(self.gpu.raw_device()) {
+                Ok(value) => value,
+                Err(code) => {
+                    let _ = self.gpu.fail("vkGetSemaphoreCounterValue", code);
+                    if self.gpu.is_device_lost() {
+                        target_seq
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+
         let state = self.pool_state.get_mut();
-        state.in_flight.clear();
+        let _ = state.recycle(self.gpu.raw_device(), completed);
         state.free_cmds.clear();
         state.pending_waits.clear();
-        // SAFETY: all submitted work on this lane has completed (or the device is lost) and no
-        // other handle to `VulkanQueue` exists.
-        unsafe {
-            self.gpu
-                .raw_device()
-                .destroy_command_pool(state.cmd_pool, None);
+
+        if completed >= target_seq || self.gpu.is_device_lost() {
+            state.in_flight.clear();
+            // SAFETY: all submitted work on this lane has completed (or the device is lost) and no
+            // other handle to `VulkanQueue` exists.
+            unsafe {
+                self.gpu
+                    .raw_device()
+                    .destroy_command_pool(state.cmd_pool, None);
+            }
+            if self.gpu.is_device_lost() {
+                self.retires.fail_all(POISONED_STATUS);
+            } else {
+                self.retires.drain_completed(completed);
+            }
+        } else {
+            let mut waits: Vec<Arc<TimelineState>> = Vec::new();
+            while let Some(entry) = state.in_flight.poll() {
+                waits.extend(entry.waits);
+            }
+            self.gpu.defer_destroy(DeferredDestroy {
+                timeline: self.timeline.clone(),
+                target_seq,
+                cmd_pool: Some(state.cmd_pool),
+                query_pool: None,
+                waits,
+                retires: Some(self.retires.clone()),
+            });
+            self.retires.drain_completed(completed);
         }
     }
 }
@@ -797,15 +927,8 @@ impl Lane for VulkanQueue {
 
     fn mark(&self) -> Result<Marker, GpuError> {
         self.gpu.poison.check()?;
-        let _lane_guard = self.lane_gate.enter_exclusive();
-        // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
-        let state = unsafe { &mut *self.pool_state.get() };
-        self.flush_pending_waits_locked(state)?;
-        Ok(Marker::new(
-            self.timeline.id,
-            self.lane,
-            self.timeline.issued(),
-        ))
+        let seq = self.flush_pending_waits_and_seq()?;
+        Ok(Marker::new(self.timeline.id, self.lane, seq))
     }
 }
 
@@ -1031,7 +1154,9 @@ impl LaneStream for VulkanLaneEnqueue<'_> {
 /// Single-owner Vulkan stream submitter (`Send`, `!Sync`).
 ///
 /// Wraps a [`VulkanQueue`], adds single-owner value retention ([`Kept`]), and owns an optional
-/// timestamp `VkQueryPool` for timed spans when `StreamOptions::spans > 0`.
+/// timestamp `VkQueryPool` for timed spans when `StreamOptions::spans > 0`. Dropping a stream never
+/// blocks on the device; any in-flight timestamp query pool is deferred for non-blocking cleanup on
+/// [`VulkanGpu::poll_retirements`].
 #[derive(Debug)]
 pub struct VulkanStream {
     gpu: Arc<VulkanGpu>,
@@ -1041,6 +1166,8 @@ pub struct VulkanStream {
     retire: Retirements,
     kept: Kept,
     spans: SpanBook,
+    span_end_seqs: Vec<u64>,
+    last_span_seq: u64,
     query_pool: Option<vk::QueryPool>,
     timestamp_valid_bits: u32,
     timestamp_period: f32,
@@ -1062,8 +1189,16 @@ impl VulkanStream {
         if options.len() != names.len() {
             return Err(GpuError::Invalid("one options entry per lane name".into()));
         }
-        if options.iter().any(|o| o.markers == 0) {
-            return Err(GpuError::Invalid("a lane needs at least one marker".into()));
+        for opt in options {
+            if opt.markers == 0 {
+                return Err(GpuError::Invalid("a lane needs at least one marker".into()));
+            }
+            if opt.spans.checked_mul(2).is_none() {
+                return Err(GpuError::Invalid(format!(
+                    "StreamOptions::spans {} overflows Vulkan timestamp query count",
+                    opt.spans
+                )));
+            }
         }
         gpu.poison.check()?;
 
@@ -1078,6 +1213,18 @@ impl VulkanStream {
         let timestamp_period = device.properties().timestamp_period;
         let initial_cmds = gpu.options().initial_command_buffers_per_lane;
 
+        // Pre-create all timeline semaphores so every lane in this pool shares the exact same
+        // pool-scoped `lanes` directory for O(1) cross-lane marker validation.
+        let mut timelines: Vec<Arc<TimelineState>> = Vec::with_capacity(names.len());
+        for i in 0..names.len() {
+            let id = QueueId::next();
+            let lane = LaneId(u16::try_from(first_idx + i).expect("at most 64 lanes"));
+            timelines.push(TimelineState::new(gpu, id, lane)?);
+        }
+        let mut lane_slots: Vec<Option<Arc<TimelineState>>> = vec![None; first_idx];
+        lane_slots.extend(timelines.iter().cloned().map(Some));
+        let lanes: Arc<[Option<Arc<TimelineState>>]> = lane_slots.into();
+
         let mut streams = Vec::with_capacity(names.len());
         let mut registrations = Vec::with_capacity(names.len());
 
@@ -1087,33 +1234,38 @@ impl VulkanStream {
                 .compute_queue(queue_index)
                 .expect("compute_queue_count >= 1");
             let vk_queue_gate = gpu.queue_gate(raw_queue);
-            let id = QueueId::next();
-            let lane = LaneId(u16::try_from(first_idx + i).expect("at most 64 lanes"));
+            let timeline = timelines[i].clone();
+            let id = timeline.id;
+            let lane = timeline.lane;
 
-            let timeline = TimelineState::new(gpu, id, lane)?;
-            let pool_state = CommandPoolState::new(gpu, compute_family, initial_cmds)?;
-
-            let query_pool = if options[i].spans > 0 && timestamp_valid_bits > 0 {
-                let query_count = options[i].spans.checked_mul(2).ok_or_else(|| {
-                    GpuError::Invalid(format!(
-                        "StreamOptions::spans {} overflows Vulkan timestamp query count",
-                        options[i].spans
-                    ))
-                })?;
+            // Create the optional query pool behind a drop guard before creating the command pool
+            // so a failure in either allocation never leaks a Vulkan handle.
+            let query_pool_guard = if options[i].spans > 0 && timestamp_valid_bits > 0 {
+                let query_count = options[i].spans.checked_mul(2).expect("validated above");
                 let qp_info = vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
                     .query_count(query_count);
                 // SAFETY: `gpu.raw_device()` is live and `query_count > 0`.
                 let pool = unsafe { gpu.raw_device().create_query_pool(&qp_info, None) }
                     .map_err(|code| gpu.check("vkCreateQueryPool", code).unwrap_err())?;
-                Some(pool)
+                QueryPoolGuard {
+                    device: device.clone(),
+                    pool: Some(pool),
+                }
             } else {
-                None
+                QueryPoolGuard {
+                    device: device.clone(),
+                    pool: None,
+                }
             };
+
+            let pool_state = CommandPoolState::new(gpu, compute_family, initial_cmds)?;
+            let query_pool = query_pool_guard.take();
 
             let queue = Arc::new(VulkanQueue {
                 gpu: gpu.clone(),
-                timeline: timeline.clone(),
+                timeline,
+                lanes: lanes.clone(),
                 name: (*name).to_owned(),
                 lane,
                 queue_family: compute_family,
@@ -1123,15 +1275,10 @@ impl VulkanStream {
                 lane_gate: SubmitGate::new(),
                 pool_state: UnsafeCell::new(pool_state),
                 allocated_cmds: AtomicUsize::new(initial_cmds),
-                retires: RetireQueue::new(),
+                retires: Arc::new(RetireQueue::new()),
             });
 
-            registrations.push(RegisteredLane {
-                queue_id: id,
-                lane,
-                timeline: Arc::downgrade(&timeline),
-                queue: Arc::downgrade(&queue),
-            });
+            registrations.push(Arc::downgrade(&queue));
 
             streams.push(VulkanStream {
                 gpu: gpu.clone(),
@@ -1141,6 +1288,8 @@ impl VulkanStream {
                 retire: Retirements::default(),
                 kept: Kept::default(),
                 spans: SpanBook::new(id, options[i].spans),
+                span_end_seqs: vec![0; options[i].spans as usize],
+                last_span_seq: 0,
                 query_pool,
                 timestamp_valid_bits,
                 timestamp_period,
@@ -1178,12 +1327,42 @@ impl VulkanStream {
 }
 
 impl Drop for VulkanStream {
+    /// Non-blocking teardown: clears retained values and destroys the timestamp query pool
+    /// immediately if unused or retired (or on `VK_ERROR_DEVICE_LOST`), otherwise defers cleanup
+    /// onto [`VulkanGpu::poll_retirements`].
     fn drop(&mut self) {
-        self.quiesce();
         self.kept.clear();
-        if let Some(pool) = self.query_pool.take() {
-            // SAFETY: `self.quiesce()` waited for any submitted timestamp queries on this stream.
+        let Some(pool) = self.query_pool.take() else {
+            return;
+        };
+        let target_seq = self.last_span_seq;
+        let ready = if target_seq == 0 || self.gpu.is_device_lost() {
+            true
+        } else {
+            match self
+                .queue
+                .timeline
+                .poll_nonblocking_raw(self.gpu.raw_device())
+            {
+                Ok(completed) => completed >= target_seq,
+                Err(code) => {
+                    let _ = self.gpu.fail("vkGetSemaphoreCounterValue", code);
+                    self.gpu.is_device_lost()
+                }
+            }
+        };
+        if ready {
+            // SAFETY: no timestamp query in `pool` is still in flight (or the device is lost).
             unsafe { self.gpu.raw_device().destroy_query_pool(pool, None) };
+        } else {
+            self.gpu.defer_destroy(DeferredDestroy {
+                timeline: self.queue.timeline.clone(),
+                target_seq,
+                cmd_pool: None,
+                query_pool: Some(pool),
+                waits: Vec::new(),
+                retires: None,
+            });
         }
     }
 }
@@ -1234,8 +1413,9 @@ impl Stream for VulkanStream {
         Ok(result)
     }
 
+    /// Performs a non-blocking retirement poll on this stream without waiting on the device.
     fn quiesce(&mut self) {
-        self.queue.quiesce_queue();
+        let _ = self.queue.poll_retirements();
     }
 
     fn mark(&mut self) -> Result<Marker, GpuError> {
@@ -1290,23 +1470,30 @@ impl Stream for VulkanStream {
             }
             Ok(())
         });
-        if let Err(err) = recorded {
-            let _ = self.spans.release(span);
-            return Err(err);
+        match recorded {
+            Ok(((), marker)) => {
+                self.last_span_seq = self.last_span_seq.max(marker.value);
+                Ok(span)
+            }
+            Err(err) => {
+                let _ = self.spans.release(span);
+                Err(err)
+            }
         }
-        Ok(span)
     }
 
     fn span_end(&mut self, span: Span) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        let slot = self.spans.end(span)?;
+        // Validate open span and query pool before submitting; only transition to Closed after
+        // submission succeeds (refusal contract).
+        let slot = self.spans.open(span)?;
         let Some(pool) = self.query_pool else {
             return Err(GpuError::Invalid(
                 "compute queue family does not support GPU timestamps".into(),
             ));
         };
         let end_query = (slot as u32) * 2 + 1;
-        let _ = self.queue.submit_recorded(&[], |cmd| {
+        let ((), marker) = self.queue.submit_recorded(&[], |cmd| {
             // SAFETY: `cmd` is recording on `self.gpu`; `end_query` was reset by `span_begin`.
             unsafe {
                 self.gpu.cmd_write_timestamp2(
@@ -1318,6 +1505,10 @@ impl Stream for VulkanStream {
             }
             Ok(())
         })?;
+        let closed_slot = self.spans.end(span)?;
+        debug_assert_eq!(closed_slot, slot);
+        self.span_end_seqs[slot] = marker.value;
+        self.last_span_seq = self.last_span_seq.max(marker.value);
         Ok(())
     }
 
@@ -1332,6 +1523,16 @@ impl Stream for VulkanStream {
                 "compute queue family does not support GPU timestamps".into(),
             ));
         };
+        // Gate `vkGetQueryPoolResults` behind the end-timestamp submission's timeline sequence so
+        // an unreset first-use slot or reused slot from an earlier span is never read prematurely.
+        let completed = self.queue.poll_retirements();
+        if let Some(cause) = self.gpu.poison.get() {
+            self.spans.release(span)?;
+            return Err(GpuError::Poisoned(Box::new(cause)));
+        }
+        if completed < self.span_end_seqs[slot] {
+            return Ok(None);
+        }
         let first_query = (slot as u32) * 2;
         let mut data = [[0u64; 2]; 2];
         let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
@@ -1403,15 +1604,18 @@ pub(crate) fn ticks_to_duration(
     valid_bits: u32,
     timestamp_period: f32,
 ) -> Duration {
+    if valid_bits == 0 {
+        return Duration::ZERO;
+    }
     let raw_delta = end.wrapping_sub(start);
-    let ticks = if valid_bits == 0 || valid_bits >= 64 {
+    let ticks = if valid_bits >= 64 {
         raw_delta
     } else {
         raw_delta & ((1u64 << valid_bits) - 1)
     };
     let ns = (ticks as f64) * f64::from(timestamp_period);
     if ns.is_finite() && ns >= 0.0 {
-        Duration::from_secs_f64(ns / 1_000_000_000.0)
+        Duration::try_from_secs_f64(ns / 1_000_000_000.0).unwrap_or(Duration::MAX)
     } else {
         Duration::ZERO
     }

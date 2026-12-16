@@ -112,10 +112,12 @@ fn open_lanes_exposes_handles_attributes_and_raw_stream_command_buffer() {
     };
 
     assert_eq!(gpu.poisoned(), None);
+    assert!(!gpu.is_device_lost());
     assert_eq!(gpu.options(), &options);
     assert_ne!(gpu.raw_instance().handle(), vk::Instance::null());
     assert_ne!(gpu.raw_physical_device(), vk::PhysicalDevice::null());
     assert_ne!(gpu.raw_device().handle(), vk::Device::null());
+    assert!(gpu.submit_gate(vk::Queue::null()).is_none());
     let _entry = gpu.raw_entry();
     let _dev = gpu.device();
 
@@ -134,6 +136,7 @@ fn open_lanes_exposes_handles_attributes_and_raw_stream_command_buffer() {
     for (idx, stream) in streams.iter().enumerate() {
         assert_eq!(stream.lane(), LaneId(idx as u16));
         assert_ne!(stream.raw_queue(), vk::Queue::null());
+        assert!(gpu.submit_gate(stream.raw_queue()).is_some());
         assert_eq!(
             stream.queue_family_index(),
             gpu.device().compute_queue_family()
@@ -442,6 +445,87 @@ fn retire_slot_notify_confirm_and_retire_pool_on_control_plane_lattice() {
 }
 
 #[test]
+fn reentrant_retire_notify_callback_and_deferred_queue_drop_do_not_deadlock() {
+    let Some(gpu) = open_gpu(&VulkanGpuOptions::default()) else {
+        return;
+    };
+
+    // 1. A RetireNotify callback invoked when `submit()` or `poll_retirements()` settles prior
+    // work must be able to re-enter `VulkanQueue` (`completed`, `notify_retired`, `submit`)
+    // without deadlocking on `lane_gate` or `vk_queue_gate`.
+    let (lanes, mut streams) = gpu
+        .open_lanes(&["reentrant"], StreamOptions::default())
+        .unwrap();
+    let queue = streams[0].shared();
+
+    let followup_slot = Arc::new(RetireSlot::new());
+    let callback_ran = Arc::new(AtomicBool::new(false));
+
+    #[derive(Debug)]
+    struct ReentrantNotify {
+        queue: Arc<euhedral_gpu::vulkan::VulkanQueue>,
+        followup_slot: Arc<RetireSlot>,
+        ran: Arc<AtomicBool>,
+    }
+
+    impl RetireNotify for ReentrantNotify {
+        fn notify(&self, status: i32) {
+            assert_eq!(status, 0);
+            let _ = self.queue.completed();
+            self.queue.submit(|q| q.barrier()).unwrap();
+            self.queue.notify_retired(&self.followup_slot).unwrap();
+            self.ran.store(true, Ordering::Release);
+        }
+    }
+
+    streams[0].submit(|q| q.barrier()).unwrap();
+    let first_mark = streams[0].mark().unwrap();
+    streams[0]
+        .arm_retirement_notify(Arc::new(ReentrantNotify {
+            queue: queue.clone(),
+            followup_slot: followup_slot.clone(),
+            ran: callback_ran.clone(),
+        }))
+        .unwrap();
+
+    // Drive settlement via both `submit` and `poll_retirements`.
+    wait_until(
+        "first submission retires and triggers re-entrant callback",
+        || {
+            let _ = queue.submit(|q| q.barrier());
+            gpu.poll_retirements();
+            lanes.reached(first_mark) && callback_ran.load(Ordering::Acquire)
+        },
+    );
+    wait_until("follow-up retirement armed from callback completes", || {
+        gpu.poll_retirements();
+        followup_slot.arrived()
+    });
+    assert_eq!(followup_slot.status(), Some(0));
+
+    // 2. Dropping stream + queue while work and armed retirements may still be in flight never
+    // blocks, and `gpu.poll_retirements()` reclaims deferred pools and delivers retirements.
+    let deferred_slot = Arc::new(RetireSlot::new());
+    {
+        let (_tmp_lanes, mut tmp_streams) = gpu
+            .open_lanes(&["deferred"], StreamOptions::default())
+            .unwrap();
+        for _ in 0..4 {
+            tmp_streams[0].submit(|q| q.barrier()).unwrap();
+        }
+        tmp_streams[0].arm_retirement_into(&deferred_slot).unwrap();
+    }
+    wait_until(
+        "deferred-drop lane retirement completes via gpu.poll_retirements",
+        || {
+            gpu.poll_retirements();
+            deferred_slot.arrived()
+        },
+    );
+    assert_eq!(deferred_slot.status(), Some(0));
+}
+
+#[test]
 fn timed_spans_measure_duration_and_cancel_releases_slot() {
     let Some(gpu) = open_gpu(&VulkanGpuOptions::default()) else {
         return;
@@ -455,7 +539,9 @@ fn timed_spans_measure_duration_and_cancel_releases_slot() {
         .find(|f| f.family_index == compute_family)
         .map_or(0, |f| f.timestamp_valid_bits);
     if valid_bits == 0 {
-        skip("compute queue family does not report GPU timestamp_valid_bits");
+        eprintln!(
+            "DEVICE-TEST-SKIPPED-HARDWARE: compute queue family does not report GPU timestamp_valid_bits"
+        );
         return;
     }
 
@@ -463,7 +549,7 @@ fn timed_spans_measure_duration_and_cancel_releases_slot() {
         spans: 1,
         ..StreamOptions::default()
     };
-    let (_lanes, mut streams) = gpu.open_lanes(&["timed"], opts).unwrap();
+    let (lanes, mut streams) = gpu.open_lanes(&["timed"], opts).unwrap();
 
     // Open a span, submit a barrier, close it, and poll until non-blocking results arrive.
     let span = streams[0].span_begin().unwrap();
@@ -488,8 +574,24 @@ fn timed_spans_measure_duration_and_cancel_releases_slot() {
     assert!(matches!(streams[0].span_begin(), Err(GpuError::Busy)));
     streams[0].span_cancel(cancelled).unwrap();
 
+    // Reusing the same slot for another full span cycle gates span_poll on the new end seq.
     let reused = streams[0].span_begin().unwrap();
-    streams[0].span_cancel(reused).unwrap();
+    streams[0].submit(|q| q.barrier()).unwrap();
+    streams[0].span_end(reused).unwrap();
+    let mut second_measured = None;
+    wait_until("reused Vulkan timestamp span_poll result", || {
+        if let Some(duration) = streams[0].span_poll(reused).unwrap() {
+            second_measured = Some(duration);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(second_measured.is_some());
+    let done = streams[0].mark().unwrap();
+    wait_until("timed span lane retired before teardown", || {
+        lanes.reached(done)
+    });
 }
 
 #[test]
@@ -503,7 +605,7 @@ fn error_refusal_foreign_markers_and_unsupported_stubs() {
     };
 
     let (lanes_a, mut streams_a) = gpu_a.open_lanes(&["a"], StreamOptions::default()).unwrap();
-    let (_lanes_b, mut streams_b) = gpu_b.open_lanes(&["b"], StreamOptions::default()).unwrap();
+    let (lanes_b, mut streams_b) = gpu_b.open_lanes(&["b"], StreamOptions::default()).unwrap();
     let queue_a = streams_a[0].shared();
 
     // Closure error inside submit submits nothing and does not leak command buffers.
@@ -534,6 +636,27 @@ fn error_refusal_foreign_markers_and_unsupported_stubs() {
         streams_a[0].await_marker(foreign_marker),
         Err(GpuError::Invalid(_))
     ));
+    wait_until("foreign gpu_b marker completes before teardown", || {
+        lanes_b.reached(foreign_marker)
+    });
+
+    // Marker from a second pool opened on the SAME VulkanGpu is also rejected (pool-scoped).
+    let (lanes_a2, mut streams_a2) = gpu_a
+        .open_lanes(&["a-other-pool"], StreamOptions::default())
+        .unwrap();
+    streams_a2[0].submit(|q| q.barrier()).unwrap();
+    let other_pool_marker = streams_a2[0].mark().unwrap();
+    assert!(matches!(
+        queue_a.submit_marked_after(&[other_pool_marker], |q| q.barrier()),
+        Err(GpuError::Invalid(_))
+    ));
+    assert!(matches!(
+        streams_a[0].await_marker(other_pool_marker),
+        Err(GpuError::Invalid(_))
+    ));
+    wait_until("second pool marker completes before teardown", || {
+        lanes_a2.reached(other_pool_marker)
+    });
 
     // Unissued future marker on the same lane is rejected.
     let future_marker = Marker::new(m_a.queue, m_a.lane, m_a.value + 100);
@@ -542,7 +665,7 @@ fn error_refusal_foreign_markers_and_unsupported_stubs() {
         Err(GpuError::Invalid(_))
     ));
 
-    // submit_held retains kept values in caller's GraphHold.
+    // submit_held retains kept values in caller's GraphHold until work retires.
     let drops = Arc::new(AtomicUsize::new(0));
     let mut hold = GraphHold::new();
     queue_a
@@ -553,7 +676,8 @@ fn error_refusal_foreign_markers_and_unsupported_stubs() {
         .unwrap();
     assert!(!hold.is_empty());
     assert_eq!(drops.load(Ordering::Acquire), 0);
-    streams_a[0].quiesce();
+    let held_done = queue_a.mark().unwrap();
+    wait_until("submit_held work retired", || lanes_a.reached(held_done));
     hold.release();
     assert_eq!(drops.load(Ordering::Acquire), 1);
 

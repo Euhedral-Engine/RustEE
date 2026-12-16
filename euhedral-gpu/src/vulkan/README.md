@@ -6,13 +6,17 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 ## Thread safety
 
 - `VulkanGpu` and `VulkanQueue` are `Send + Sync`. Multiple lanes may share one physical
-  `vk::Queue`; each physical queue serializes `vkQueueSubmit2` through its own `SubmitGate`.
-- `VulkanStream` is `Send` and `!Sync` (single-owner submitter taking `&mut self`). Dropping a
-  stream waits for its submitted work to retire and destroys its timestamp query pool; drop on a
-  shutdown path rather than inside a lattice frame.
-- `VulkanGpu::poll_retirements` and `VulkanQueue::poll_retirements` are lock-free and safe inside a
-  `HotScope`, suitable for `RetirePoolSpec::with_readiness`.
-- `RetireQueue` is `Send + Sync`, lock-free, and safe inside a `HotScope`.
+  `vk::Queue`; each physical queue serializes `vkQueueSubmit2` through its own `SubmitGate`
+  (exposed via `VulkanGpu::submit_gate`).
+- `VulkanQueue` submissions (`submit`, `submit_marked`, `submit_marked_after`, `submit_held`) are
+  non-reentrant on the same lane even when `waits` is empty; do not submit to the same lane from
+  inside its own submission closure.
+- `VulkanStream` is `Send` and `!Sync` (single-owner submitter taking `&mut self`).
+- Dropping `VulkanStream` or `VulkanQueue` never blocks on the device; pools with in-flight work
+  are reclaimed non-blockingly by `VulkanGpu::poll_retirements`. Callers must let submitted work
+  retire before dropping the last `Arc<VulkanGpu>` and `Arc<VulkanDevice>`.
+- `VulkanGpu::poll_retirements`, `VulkanQueue::poll_retirements`, and `RetireQueue` are lock-free,
+  non-blocking, and safe inside a `HotScope`, suitable for `RetirePoolSpec::with_readiness`.
 - `MemoryBarrier` is `Copy + Send + Sync`.
 - `VulkanKernel` and `VulkanModule` are `Send + Sync`; `VulkanGraph` is `Send` and `!Sync`.
 
@@ -20,7 +24,7 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 
 | Type | What it provides |
 |---|---|
-| [`VulkanGpu`](device.rs) / [`VulkanGpuOptions`](device.rs) | Opens or adopts a `VulkanDevice`, implements `Gpu`, exposes raw Vulkan handles, and polls live-lane retirements non-blockingly (`poll_retirements`). |
+| [`VulkanGpu`](device.rs) / [`VulkanGpuOptions`](device.rs) | Opens or adopts a `VulkanDevice`, implements `Gpu`, exposes raw Vulkan handles and `submit_gate`, and polls live-lane retirements non-blockingly (`poll_retirements`). |
 | [`VulkanQueue`](stream.rs) | Shared `Timeline` + `LaneControl` + `Lane` backed by a timeline `VkSemaphore`, reusable primary command buffers, and a `RetireQueue`. |
 | [`VulkanStream`](stream.rs) | Single-owner `Stream` adding `Kept` retention and optional timestamp `VkQueryPool` spans (`span_begin`, `span_end`, `span_poll`, `span_cancel`). |
 | [`VulkanEnqueue`](stream.rs) / [`VulkanLaneEnqueue`](stream.rs) | Submission handles lending the recording `vk::CommandBuffer` via `LaneStream::raw_stream` and emitting synchronization2 barriers via `barrier()` and `memory_barrier()`. |
@@ -44,8 +48,11 @@ streams[0].submit(|q| {
 let done = streams[0].mark()?;
 streams[1].await_marker(done)?;
 streams[1].submit(|q| q.barrier())?;
+let copy_done = streams[1].mark()?;
 
-streams[1].quiesce();
+while !lanes.reached(copy_done) {
+    gpu.poll_retirements();
+}
 assert!(lanes.reached(done));
 # Ok::<(), euhedral_gpu::GpuError>(())
 ```

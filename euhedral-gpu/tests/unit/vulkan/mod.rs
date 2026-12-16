@@ -80,6 +80,13 @@ fn vulkan_gpu_options_defaults_builders_and_validation() {
     let err = zero_cmds.validate().unwrap_err();
     assert!(matches!(err, GpuError::Invalid(ref msg) if msg.contains('0')));
 
+    #[cfg(target_pointer_width = "64")]
+    {
+        let huge_cmds = VulkanGpuOptions::default()
+            .with_initial_command_buffers_per_lane((u32::MAX as usize) + 1);
+        assert!(matches!(huge_cmds.validate(), Err(GpuError::Invalid(_))));
+    }
+
     let zero_compute = VulkanGpuOptions::default()
         .with_device_options(VulkanDeviceOptions::default().with_compute_queues(0));
     assert!(matches!(zero_compute.validate(), Err(GpuError::Invalid(_))));
@@ -468,7 +475,113 @@ fn retire_queue_concurrent_arm_and_drain_delivers_every_identity_once() {
 }
 
 #[test]
+fn retire_queue_rechecks_watermark_and_fail_all_racing_active_drainer() {
+    // 1. Advancing watermark from inside a callback (or concurrently while drain_ready is active)
+    // must deliver entries for the higher watermark before the active drainer returns.
+    let queue = Arc::new(RetireQueue::new());
+    let slot2 = Arc::new(RetireSlot::new());
+
+    #[derive(Debug)]
+    struct AdvanceWatermarkNotify {
+        queue: Arc<RetireQueue>,
+        next_seq: u64,
+    }
+
+    impl RetireNotify for AdvanceWatermarkNotify {
+        fn notify(&self, status: i32) {
+            assert_eq!(status, 0);
+            self.queue.drain_completed(self.next_seq);
+        }
+    }
+
+    queue.arm_notify(
+        1,
+        Arc::new(AdvanceWatermarkNotify {
+            queue: queue.clone(),
+            next_seq: 2,
+        }),
+    );
+    queue.arm_slot(2, slot2.clone());
+    queue.drain_completed(1);
+    assert!(slot2.arrived());
+    assert_eq!(slot2.status(), Some(0));
+
+    // 2. Concurrent `drain_completed` and `fail_all` racing an active drainer (and armers)
+    // leaves zero stranded entries.
+    let race_queue = Arc::new(RetireQueue::new());
+    let ready = Arc::new(AtomicUsize::new(0));
+    let go = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    struct ReleaseGo<'a>(&'a AtomicBool);
+    impl Drop for ReleaseGo<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const SLOTS: usize = 64;
+    let slots: Vec<Arc<RetireSlot>> = (0..SLOTS).map(|_| Arc::new(RetireSlot::new())).collect();
+    for (i, slot) in slots.iter().enumerate() {
+        race_queue.arm_slot((i + 1) as u64, slot.clone());
+    }
+
+    std::thread::scope(|scope| {
+        let _release = ReleaseGo(&go);
+        let q1 = race_queue.clone();
+        let r1 = ready.clone();
+        let g1 = go.clone();
+        scope.spawn(move || {
+            r1.fetch_add(1, Ordering::AcqRel);
+            while !g1.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "drainer timed out at start gate");
+                std::thread::yield_now();
+            }
+            for seq in 1..=(SLOTS as u64 / 2) {
+                q1.drain_completed(seq);
+            }
+        });
+
+        let q2 = race_queue.clone();
+        let r2 = ready.clone();
+        let g2 = go.clone();
+        scope.spawn(move || {
+            r2.fetch_add(1, Ordering::AcqRel);
+            while !g2.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "failer timed out at start gate");
+                std::thread::yield_now();
+            }
+            q2.fail_all(POISONED_STATUS);
+        });
+
+        while ready.load(Ordering::Acquire) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "main timed out waiting for threads"
+            );
+            std::thread::yield_now();
+        }
+        go.store(true, Ordering::Release);
+    });
+
+    // No extra drain call after threads join: every slot must already have arrived with 0 or
+    // POISONED_STATUS.
+    for (i, slot) in slots.iter().enumerate() {
+        assert!(
+            slot.arrived(),
+            "slot {i} was stranded after drain/fail race"
+        );
+        let status = slot.status().unwrap();
+        assert!(
+            status == 0 || status == POISONED_STATUS,
+            "unexpected status {status} on slot {i}"
+        );
+    }
+}
+
+#[test]
 fn ticks_to_duration_handles_wraparound_and_periods() {
+    assert_eq!(ticks_to_duration(100, 1100, 0, 1.0), Duration::ZERO);
     assert_eq!(
         ticks_to_duration(100, 1100, 64, 1.0),
         Duration::from_nanos(1000)
@@ -490,6 +603,8 @@ fn ticks_to_duration_handles_wraparound_and_periods() {
     );
     assert_eq!(ticks_to_duration(0, 100, 64, f32::NAN), Duration::ZERO);
     assert_eq!(ticks_to_duration(0, 100, 64, -1.0), Duration::ZERO);
+    // Huge finite nanosecond count saturates cleanly to Duration::MAX instead of panicking.
+    assert_eq!(ticks_to_duration(0, u64::MAX, 64, f32::MAX), Duration::MAX);
 }
 
 #[cfg(feature = "fake")]

@@ -81,6 +81,11 @@ impl SpanBook {
         }
     }
 
+    /// Validates an open span and returns its slot index without changing its state.
+    pub fn open(&self, span: Span) -> Result<usize, GpuError> {
+        self.check(span, State::Open)
+    }
+
     /// Transitions an open span to closed and returns its slot index.
     pub fn end(&mut self, span: Span) -> Result<usize, GpuError> {
         let at = self.check(span, State::Open)?;
