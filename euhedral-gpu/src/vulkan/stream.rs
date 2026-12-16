@@ -1292,32 +1292,16 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
             )));
         }
 
-        enum PushPayload<'a> {
-            Borrowed(&'a [u8]),
-            Inline { buf: [u8; 256], len: usize },
-            Heap(Vec<u8>),
-            Addr([u8; 8]),
-        }
-
-        impl PushPayload<'_> {
-            fn as_slice(&self) -> &[u8] {
-                match self {
-                    Self::Borrowed(slice) => slice,
-                    Self::Inline { buf, len } => &buf[..*len],
-                    Self::Heap(vec) => vec,
-                    Self::Addr(bytes) => bytes,
-                }
-            }
-        }
-
         let raw = args.bytes();
         let max_push = self.gpu.max_push_constants_size() as usize;
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf: Vec<u8> = Vec::new();
 
-        let payload = match kernel.args_mode() {
+        let push_bytes: &[u8] = match kernel.args_mode() {
             VulkanArgsMode::PushConstants => {
                 let padded_len = raw.len().next_multiple_of(4);
                 if padded_len == 0 {
-                    PushPayload::Borrowed(&[])
+                    &[]
                 } else if padded_len > max_push {
                     return Err(GpuError::Args(format!(
                         "{}: packed arguments ({} bytes, padded {padded_len}) exceed device \
@@ -1327,23 +1311,20 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
                         raw.len()
                     )));
                 } else if (raw.len() & 3) == 0 {
-                    PushPayload::Borrowed(raw)
-                } else if padded_len <= 256 {
-                    let mut buf = [0u8; 256];
-                    buf[..raw.len()].copy_from_slice(raw);
-                    PushPayload::Inline {
-                        buf,
-                        len: padded_len,
-                    }
+                    raw
+                } else if padded_len <= stack_buf.len() {
+                    stack_buf[..raw.len()].copy_from_slice(raw);
+                    &stack_buf[..padded_len]
                 } else {
-                    let mut vec = vec![0u8; padded_len];
-                    vec[..raw.len()].copy_from_slice(raw);
-                    PushPayload::Heap(vec)
+                    heap_buf.resize(padded_len, 0);
+                    heap_buf[..raw.len()].copy_from_slice(raw);
+                    &heap_buf
                 }
             }
             VulkanArgsMode::IndirectBuffer => {
                 if raw.is_empty() {
-                    PushPayload::Addr(0u64.to_ne_bytes())
+                    stack_buf[..8].copy_from_slice(&0u64.to_ne_bytes());
+                    &stack_buf[..8]
                 } else {
                     let staging_options = self.gpu.options().default_staging_options;
                     if !staging_options.with_device_address {
@@ -1411,7 +1392,8 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
                     }
                     chunk.as_mut_slice()[..raw.len()].copy_from_slice(raw);
                     self.scratch.htod_chunks.push(chunk);
-                    PushPayload::Addr(addr.to_ne_bytes())
+                    stack_buf[..8].copy_from_slice(&addr.to_ne_bytes());
+                    &stack_buf[..8]
                 }
             }
         };
@@ -1436,7 +1418,6 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
             }
         }
 
-        let push_bytes = payload.as_slice();
         if !push_bytes.is_empty() {
             // SAFETY: `self.cmd` is recording on `self.gpu`; `raw_pipeline_layout()` covers
             // `0..max_push_constants_size` for `COMPUTE`, and `push_bytes.len()` is a non-zero
