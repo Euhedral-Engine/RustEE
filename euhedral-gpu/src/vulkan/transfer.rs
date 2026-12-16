@@ -23,6 +23,7 @@ use crate::GpuError;
 use crate::api::check_pitched;
 
 use super::error::{from_vulkan, is_fault};
+use super::module::PipelineHandle;
 
 /// Stack-allocated batch size for `vkCmdCopyBuffer` regions (zero heap allocation).
 pub const COPY_REGION_BATCH: usize = 64;
@@ -707,12 +708,13 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
     }
 }
 
-/// Per-submission staging buffers held until `vkQueueSubmit2` commits, rolled back automatically
-/// on recording error, submission error, or panic unwind.
+/// Per-submission staging buffers and bound pipelines held until `vkQueueSubmit2` commits, rolled
+/// back automatically on recording error, submission error, or panic unwind.
 #[derive(Debug, Default)]
 pub(crate) struct TransferScratch {
     pub(crate) htod_chunks: Vec<StagingChunk>,
     pub(crate) dtoh_chunks: Vec<CopyBackChunk<StagingChunk>>,
+    pub(crate) used_pipelines: Vec<Arc<PipelineHandle>>,
     pub(crate) vk_fail: Option<(&'static str, vk::Result)>,
 }
 

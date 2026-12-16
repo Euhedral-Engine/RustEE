@@ -32,8 +32,10 @@ impl Drop for DropCounter {
 fn core_submodules_and_tensor_map_codes_are_public() {
     let mut args = Args::new().arg(42u32).device(0x1000);
     assert_eq!(args.len(), 2);
+    assert_eq!(args.bytes().len(), 16);
     assert_eq!(args.read::<u32>(0), Some(42));
     assert!(args.set(0, 99u32).is_ok());
+    assert_eq!(&args.bytes()[..4], &99u32.to_ne_bytes());
 
     let launch = Launch::linear(256, 64);
     assert_eq!(launch.grid, Dim3::x(4));
@@ -294,7 +296,10 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
     };
     use euhedral_gpu::vulkan::error::{FAULT_CALL, classify, from_vulkan, is_fault};
     use euhedral_gpu::vulkan::graph::{VulkanGraph, VulkanSequence};
-    use euhedral_gpu::vulkan::module::{VulkanKernel, VulkanModule};
+    use euhedral_gpu::vulkan::module::{
+        SPIRV_MAGIC, VulkanArgsMode, VulkanKernel, VulkanKernelOptions, VulkanModule,
+        VulkanSpecializationEntry, validate_spirv,
+    };
     use euhedral_gpu::vulkan::retire::{PendingRetire, RetireQueue, RetireTarget};
     use euhedral_gpu::vulkan::stream::{
         VulkanEnqueue, VulkanLaneEnqueue, VulkanQueue, VulkanStream,
@@ -350,6 +355,35 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
         VulkanGpu::submit_gate;
     let _is_device_lost: fn(&VulkanGpu) -> bool = VulkanGpu::is_device_lost;
     let _fill_lut: fn(&VulkanGpu) -> vk::Buffer = VulkanGpu::fill_lut_buffer;
+    let _pipeline_cache: fn(&VulkanGpu) -> vk::PipelineCache = VulkanGpu::raw_pipeline_cache;
+    let _pipeline_layout: fn(&VulkanGpu) -> vk::PipelineLayout = VulkanGpu::raw_pipeline_layout;
+    let _max_push: fn(&VulkanGpu) -> u32 = VulkanGpu::max_push_constants_size;
+
+    assert_eq!(SPIRV_MAGIC, 0x0723_0203);
+    assert!(matches!(validate_spirv(&[]), Err(GpuError::Invalid(_))));
+    assert_eq!(VulkanArgsMode::PushConstants.code(), 0);
+    assert_eq!(VulkanArgsMode::PushConstantsOrSpill.code(), 1);
+    assert_eq!(
+        VulkanArgsMode::from_code(1),
+        Some(VulkanArgsMode::PushConstantsOrSpill)
+    );
+    let k_opts = VulkanKernelOptions::default()
+        .with_args_mode(VulkanArgsMode::PushConstantsOrSpill)
+        .with_local_size(Dim3::x(64))
+        .with_local_size_spec_ids(0, 1, 2)
+        .with_specialization(VulkanSpecializationEntry::from_u32(3, 7));
+    assert!(k_opts.validate().is_ok());
+    let _raw_shader: fn(&VulkanModule) -> vk::ShaderModule = VulkanModule::raw_shader_module;
+    let _kernel_vulkan: fn(
+        &VulkanModule,
+        &str,
+        &VulkanKernelOptions,
+    ) -> Result<VulkanKernel, GpuError> = VulkanModule::kernel_vulkan;
+    let _raw_pipeline: fn(&VulkanKernel) -> vk::Pipeline = VulkanKernel::raw_pipeline;
+    let _raw_kernel_layout: fn(&VulkanKernel) -> vk::PipelineLayout =
+        VulkanKernel::raw_pipeline_layout;
+    let _args_mode: fn(&VulkanKernel) -> VulkanArgsMode = VulkanKernel::args_mode;
+    let _local_size: fn(&VulkanKernel) -> Option<Dim3> = VulkanKernel::local_size;
 
     struct DummyChunk;
     impl CopyBackSource for DummyChunk {

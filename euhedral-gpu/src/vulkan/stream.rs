@@ -1,7 +1,7 @@
 //! Vulkan command queues, streams, timeline-semaphore markers, spans, and submission handles.
 
 use std::any::Any;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -17,18 +17,19 @@ use crate::lanes::Kept;
 use crate::lanes::spans::{Span, SpanBook};
 use crate::retire::Retirements;
 use crate::{
-    Args, Enqueue, GpuError, GraphHold, Lane, LaneEnqueue, LaneStream, Launch, POISONED_STATUS,
-    RawStream, RetireNotify, RetireTicket, Stream, StreamOptions, SubmitGate,
+    Args, Enqueue, GpuError, GraphHold, Kernel, Lane, LaneEnqueue, LaneStream, Launch,
+    POISONED_STATUS, RawStream, RetireNotify, RetireTicket, Stream, StreamOptions, SubmitGate,
 };
 
 use super::barrier::{MemoryBarrier, record_barrier};
 use super::device::{DeferredDestroy, VulkanGpu};
 use super::error::{classify, control_error};
-use super::module::VulkanKernel;
+use super::module::{PipelineHandle, VulkanArgsMode, VulkanKernel};
 use super::retire::RetireQueue;
 use super::transfer::{
-    CopyBackProducer, CopyBackQueue, PendingCopyBack, TransferScratch, record_copy_on_device,
-    record_copy_pitched_on_device, record_copy_to_device, record_copy_to_host, record_memset,
+    CopyBackProducer, CopyBackQueue, PendingCopyBack, TransferScratch, acquire_staging_chunks,
+    ensure_staging, record_copy_on_device, record_copy_pitched_on_device, record_copy_to_device,
+    record_copy_to_host, record_memset,
 };
 
 /// Reference-counted Vulkan timeline semaphore and atomic sequence counters for one lane.
@@ -153,6 +154,12 @@ struct InFlightCmd {
         reason = "held to keep peer VkSemaphores alive until retirement"
     )]
     waits: Vec<Arc<TimelineState>>,
+    /// Keeps bound compute pipelines alive until this submission retires on the GPU.
+    #[allow(
+        dead_code,
+        reason = "held to keep in-flight VkPipelines alive until retirement"
+    )]
+    pipelines: Vec<Arc<PipelineHandle>>,
 }
 
 /// Error produced inside `lane_gate` so Vulkan fault handling (`gpu.check` / `gpu.fail` and any
@@ -264,6 +271,7 @@ impl CommandPoolState {
             let Some(entry) = self.in_flight.poll() else {
                 break;
             };
+            drop(entry.pipelines);
             drop(entry.waits);
             if let Some(cmd) = entry.cmd {
                 // SAFETY: `entry.seq <= completed` guarantees the GPU has finished executing `cmd`,
@@ -372,11 +380,13 @@ impl<'a> ActiveCmd<'a> {
                     .expect("staging chunk belongs to this lane ring and seq is monotonic");
             }
         }
+        let pipelines = std::mem::take(&mut self.scratch.used_pipelines);
         self.state.pending_waits.clear();
         let _ = self.state.in_flight.offer(InFlightCmd {
             seq,
             cmd: Some(cmd),
             waits,
+            pipelines,
         });
     }
 }
@@ -633,6 +643,7 @@ impl VulkanQueue {
             seq,
             cmd: None,
             waits: kept_waits,
+            pipelines: Vec::new(),
         });
         Ok((completed, reset_err))
     }
@@ -967,8 +978,10 @@ impl Drop for VulkanQueue {
             }
         } else {
             let mut waits: Vec<Arc<TimelineState>> = Vec::new();
+            let mut pipelines: Vec<Arc<PipelineHandle>> = Vec::new();
             while let Some(entry) = state.in_flight.poll() {
                 waits.extend(entry.waits);
+                pipelines.extend(entry.pipelines);
             }
             let copy_backs = if self.copy_backs.has_pending() {
                 Some(self.copy_backs.clone())
@@ -981,6 +994,7 @@ impl Drop for VulkanQueue {
                 cmd_pool: Some(state.cmd_pool),
                 query_pool: None,
                 waits,
+                pipelines,
                 staging: state.staging.take(),
                 copy_backs,
                 returned_rx: state.returned_rx.take(),
@@ -1086,6 +1100,7 @@ impl Lane for VulkanQueue {
                     cmd,
                     pool,
                     scratch,
+                    bound_pipeline: Cell::new(None),
                     keep: KeepDest::Discard,
                 },
             };
@@ -1107,6 +1122,7 @@ impl Lane for VulkanQueue {
                 cmd,
                 pool,
                 scratch,
+                bound_pipeline: Cell::new(None),
                 keep: KeepDest::Hold(hold),
             };
             f(&mut enqueue)
@@ -1139,9 +1155,10 @@ impl fmt::Debug for KeepDest<'_> {
 
 /// Submission handle for an owned [`VulkanStream`] or [`Lane::submit_held`] on a [`VulkanQueue`].
 ///
-/// Records non-serializing device/host transfers and `memset`, lends the recording
-/// `vk::CommandBuffer` through [`LaneStream::raw_stream`], and records explicit synchronization2
-/// memory barriers via [`LaneEnqueue::barrier`] or [`VulkanEnqueue::memory_barrier`].
+/// Records non-serializing compute launches, device/host transfers, and `memset`, lends the
+/// recording `vk::CommandBuffer` through [`LaneStream::raw_stream`], and records explicit
+/// synchronization2 memory barriers via [`LaneEnqueue::barrier`] or
+/// [`VulkanEnqueue::memory_barrier`].
 pub struct VulkanEnqueue<'a> {
     gpu: &'a VulkanGpu,
     timeline: &'a TimelineState,
@@ -1150,6 +1167,7 @@ pub struct VulkanEnqueue<'a> {
     cmd: vk::CommandBuffer,
     pool: &'a mut CommandPoolState,
     scratch: &'a mut TransferScratch,
+    bound_pipeline: Cell<Option<vk::Pipeline>>,
     keep: KeepDest<'a>,
 }
 
@@ -1203,14 +1221,228 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
 
     unsafe fn launch(
         &mut self,
-        _kernel: &VulkanKernel,
-        _launch: Launch,
-        _args: &Args,
+        kernel: &VulkanKernel,
+        launch: Launch,
+        args: &Args,
     ) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        Err(GpuError::Invalid(
-            "Vulkan kernel launches are not implemented yet".into(),
-        ))
+        if !std::ptr::eq(Arc::as_ptr(kernel.gpu()), self.gpu) {
+            return Err(GpuError::Invalid(format!(
+                "{}: kernel belongs to a different VulkanGpu device",
+                kernel.name()
+            )));
+        }
+        if launch.grid.x == 0 || launch.grid.y == 0 || launch.grid.z == 0 {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch grid dimensions must all be > 0, got ({}, {}, {})",
+                kernel.name(),
+                launch.grid.x,
+                launch.grid.y,
+                launch.grid.z
+            )));
+        }
+        if launch.block.x == 0 || launch.block.y == 0 || launch.block.z == 0 {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch block dimensions must all be > 0, got ({}, {}, {})",
+                kernel.name(),
+                launch.block.x,
+                launch.block.y,
+                launch.block.z
+            )));
+        }
+        let max_grid = self.gpu.device().properties().max_compute_work_group_count;
+        if launch.grid.x > max_grid[0] || launch.grid.y > max_grid[1] || launch.grid.z > max_grid[2]
+        {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch grid ({}, {}, {}) exceeds device maxComputeWorkGroupCount ({}, {}, {})",
+                kernel.name(),
+                launch.grid.x,
+                launch.grid.y,
+                launch.grid.z,
+                max_grid[0],
+                max_grid[1],
+                max_grid[2]
+            )));
+        }
+        if launch.shared_bytes > 0 {
+            return Err(GpuError::Invalid(format!(
+                "{}: Vulkan compute shaders declare shared memory statically; dynamic Launch::shared_bytes ({}) is not supported",
+                kernel.name(),
+                launch.shared_bytes
+            )));
+        }
+        if let Some(expected) = kernel.local_size()
+            && launch.block != expected
+        {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch block ({}, {}, {}) does not match kernel local_size ({}, {}, {})",
+                kernel.name(),
+                launch.block.x,
+                launch.block.y,
+                launch.block.z,
+                expected.x,
+                expected.y,
+                expected.z
+            )));
+        }
+
+        enum PushPayload<'a> {
+            Borrowed(&'a [u8]),
+            Inline { buf: [u8; 256], len: usize },
+            Heap(Vec<u8>),
+            Addr([u8; 8]),
+        }
+
+        impl PushPayload<'_> {
+            fn as_slice(&self) -> &[u8] {
+                match self {
+                    Self::Borrowed(slice) => slice,
+                    Self::Inline { buf, len } => &buf[..*len],
+                    Self::Heap(vec) => vec,
+                    Self::Addr(bytes) => bytes,
+                }
+            }
+        }
+
+        let raw = args.bytes();
+        let padded_len = raw.len().next_multiple_of(4);
+        let max_push = self.gpu.max_push_constants_size() as usize;
+
+        let payload = if padded_len == 0 {
+            PushPayload::Borrowed(&[])
+        } else if padded_len <= max_push {
+            if (raw.len() & 3) == 0 {
+                PushPayload::Borrowed(raw)
+            } else if padded_len <= 256 {
+                let mut buf = [0u8; 256];
+                buf[..raw.len()].copy_from_slice(raw);
+                PushPayload::Inline {
+                    buf,
+                    len: padded_len,
+                }
+            } else {
+                let mut vec = vec![0u8; padded_len];
+                vec[..raw.len()].copy_from_slice(raw);
+                PushPayload::Heap(vec)
+            }
+        } else {
+            match kernel.args_mode() {
+                VulkanArgsMode::PushConstants => {
+                    return Err(GpuError::Invalid(format!(
+                        "{}: packed arguments ({} bytes, padded {padded_len}) exceed device \
+                         max_push_constants_size ({max_push} bytes); create the kernel with \
+                         VulkanArgsMode::PushConstantsOrSpill to spill oversized arguments",
+                        kernel.name(),
+                        raw.len()
+                    )));
+                }
+                VulkanArgsMode::PushConstantsOrSpill => {
+                    let staging_options = self.gpu.options().default_staging_options;
+                    if !staging_options.with_device_address {
+                        return Err(GpuError::Invalid(format!(
+                            "{}: oversized argument spill requires StagingRingOptions::with_device_address = true",
+                            kernel.name()
+                        )));
+                    }
+                    if (raw.len() as u64) > staging_options.chunk_bytes {
+                        return Err(GpuError::Invalid(format!(
+                            "{}: packed arguments ({} bytes) exceed StagingRing chunk_bytes ({} bytes)",
+                            kernel.name(),
+                            raw.len(),
+                            staging_options.chunk_bytes
+                        )));
+                    }
+                    let gpu = self.gpu;
+                    let timeline = self.timeline;
+                    let copy_backs = self.copy_backs;
+                    let prev_seq = self.prev_seq;
+                    let returned_rx = &mut self.pool.returned_rx;
+                    let ring = ensure_staging(
+                        &mut self.pool.staging,
+                        gpu.device(),
+                        staging_options,
+                        &mut self.scratch.vk_fail,
+                    )?;
+                    if (raw.len() as u64) > ring.chunk_bytes() {
+                        return Err(GpuError::Invalid(format!(
+                            "{}: packed arguments ({} bytes) exceed StagingRing chunk_bytes ({} bytes)",
+                            kernel.name(),
+                            raw.len(),
+                            ring.chunk_bytes()
+                        )));
+                    }
+                    let mut chunks = acquire_staging_chunks(
+                        ring,
+                        1,
+                        |ring| {
+                            poll_and_reclaim_staging(
+                                gpu,
+                                timeline,
+                                copy_backs,
+                                prev_seq,
+                                returned_rx,
+                                ring,
+                            )
+                        },
+                        &mut self.scratch.vk_fail,
+                    )?;
+                    let mut chunk = chunks.pop().expect("acquired one staging chunk");
+                    let Some(addr) = chunk.device_addr() else {
+                        let _ = ring.release_now(chunk);
+                        return Err(GpuError::Invalid(format!(
+                            "{}: StagingRing chunk has no GPU device address for argument spill",
+                            kernel.name()
+                        )));
+                    };
+                    chunk.as_mut_slice()[..raw.len()].copy_from_slice(raw);
+                    self.scratch.htod_chunks.push(chunk);
+                    PushPayload::Addr(addr.to_ne_bytes())
+                }
+            }
+        };
+
+        let raw_dev = self.gpu.raw_device();
+        let pipeline = kernel.raw_pipeline();
+        if self.bound_pipeline.get() != Some(pipeline) {
+            // SAFETY: `self.cmd` is recording on `self.gpu`; `pipeline` belongs to `self.gpu` and
+            // is retained in `self.scratch.used_pipelines` until the submission retires.
+            unsafe {
+                raw_dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            }
+            self.bound_pipeline.set(Some(pipeline));
+            let handle = kernel.pipeline_handle();
+            if !self
+                .scratch
+                .used_pipelines
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, handle))
+            {
+                self.scratch.used_pipelines.push(Arc::clone(handle));
+            }
+        }
+
+        let push_bytes = payload.as_slice();
+        if !push_bytes.is_empty() {
+            // SAFETY: `self.cmd` is recording on `self.gpu`; `raw_pipeline_layout()` covers
+            // `0..max_push_constants_size` for `COMPUTE`, and `push_bytes.len()` is a non-zero
+            // multiple of 4 within `max_push_constants_size`.
+            unsafe {
+                raw_dev.cmd_push_constants(
+                    self.cmd,
+                    kernel.raw_pipeline_layout(),
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_bytes,
+                );
+            }
+        }
+
+        // SAFETY: `self.cmd` is recording on `self.gpu`; the compute pipeline is bound, push
+        // constants are populated, and `launch.grid` was validated positive and within device limits.
+        unsafe {
+            raw_dev.cmd_dispatch(self.cmd, launch.grid.x, launch.grid.y, launch.grid.z);
+        }
+        Ok(())
     }
 
     unsafe fn copy_to_device(
@@ -1328,6 +1560,8 @@ impl LaneStream for VulkanEnqueue<'_> {
     type Raw = vk::CommandBuffer;
 
     fn raw_stream(&self) -> Option<RawStream<'_, vk::CommandBuffer>> {
+        // External callers using the lent command buffer may bind another pipeline.
+        self.bound_pipeline.set(None);
         Some(RawStream::new(self.cmd))
     }
 }
@@ -1645,6 +1879,7 @@ impl Drop for VulkanStream {
                 cmd_pool: None,
                 query_pool: Some(pool),
                 waits: Vec::new(),
+                pipelines: Vec::new(),
                 staging: None,
                 copy_backs: None,
                 returned_rx: None,
@@ -1699,6 +1934,7 @@ impl Stream for VulkanStream {
                     cmd,
                     pool,
                     scratch,
+                    bound_pipeline: Cell::new(None),
                     keep: KeepDest::Stream {
                         seq: retire_seq,
                         kept,

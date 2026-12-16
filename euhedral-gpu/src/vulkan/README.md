@@ -18,9 +18,29 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 - `VulkanGpu::poll_retirements`, `VulkanQueue::poll_retirements`, `RetireQueue`, and
   `CopyBackQueue` are lock-free, non-blocking, and safe inside a `HotScope`, suitable for
   `RetirePoolSpec::with_readiness`. `CopyBackProducer` is `Send` and `!Sync` (single-owner submitter).
-- `MemoryBarrier`, `MemsetSpan`, and `MemsetPlan` are `Copy + Send + Sync`.
-- `FillPatternLut`, `VulkanKernel`, and `VulkanModule` are `Send + Sync`; `VulkanGraph` is `Send`
-  and `!Sync`.
+- `MemoryBarrier`, `MemsetSpan`, `MemsetPlan`, and `VulkanArgsMode` are `Copy + Send + Sync`.
+- `FillPatternLut`, `VulkanKernel`, `VulkanModule`, `VulkanSpecializationEntry`, and
+  `VulkanKernelOptions` are `Send + Sync`; `VulkanGraph` is `Send` and `!Sync`.
+- Dropping a `VulkanModule` or `VulkanKernel` while dispatches referencing it are still in flight
+  is safe; active submissions retain the underlying compute pipeline until their timeline sequence
+  retires.
+
+## Modules, compute pipelines, and launches
+
+- `VulkanModule::from_image(gpu, spirv)` loads precompiled SPIR-V binaries (no runtime shader
+  compiler is bundled; `from_source` returns `Err(GpuError::Invalid)`). Use `validate_spirv` to
+  check alignment, header length, and `SPIRV_MAGIC` (`0x07230203`).
+- `VulkanModule::kernel(name)` creates a compute pipeline with default `VulkanKernelOptions`
+  (`VulkanArgsMode::PushConstants`). Use `VulkanModule::kernel_vulkan(name, &options)` to select
+  `VulkanArgsMode::PushConstantsOrSpill`, validate `Launch::block` against `local_size`, or bind
+  SPIR-V specialization constants (including `with_local_size_spec_ids`). `kernel_with` accepts
+  only `KernelOptions::default()` and refuses CUDA-specific dynamic shared memory options.
+- `LaneEnqueue::launch` validates geometry and arguments before recording, binds the pipeline only
+  when changed (re-binding after `raw_stream()` lends the command buffer), pushes `Args::bytes()`
+  (zero-padded to a 4-byte multiple) via `vkCmdPushConstants`, and emits `vkCmdDispatch` with zero
+  automatic barriers. Under `VulkanArgsMode::PushConstantsOrSpill`, arguments exceeding
+  `VulkanGpu::max_push_constants_size()` copy into a lane `StagingRing` chunk and push its 64-bit
+  device address instead.
 
 ## Transfers and barriers
 
@@ -40,10 +60,11 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 
 | Type | What it provides |
 |---|---|
-| [`VulkanGpu`](device.rs) / [`VulkanGpuOptions`](device.rs) | Opens or adopts a `VulkanDevice`, implements `Gpu`, exposes raw Vulkan handles, `submit_gate`, and `fill_lut_buffer`, and polls live-lane retirements non-blockingly (`poll_retirements`). |
+| [`VulkanGpu`](device.rs) / [`VulkanGpuOptions`](device.rs) | Opens or adopts a `VulkanDevice`, implements `Gpu`, exposes raw Vulkan handles (`raw_pipeline_cache`, `raw_pipeline_layout`, `max_push_constants_size`), `submit_gate`, and `fill_lut_buffer`, and polls live-lane retirements non-blockingly (`poll_retirements`). |
+| [`VulkanModule`](module.rs) / [`VulkanKernel`](module.rs) | Precompiled SPIR-V shader module (`validate_spirv`, `SPIRV_MAGIC`), compute pipeline options (`VulkanKernelOptions`, `VulkanArgsMode`, `VulkanSpecializationEntry`), and `VulkanKernel` (`raw_pipeline`, `raw_pipeline_layout`, `args_mode`, `local_size`). |
 | [`VulkanQueue`](stream.rs) | Shared `Timeline` + `LaneControl` + `Lane` backed by a timeline `VkSemaphore`, reusable primary command buffers, a `CopyBackQueue`, and a `RetireQueue`. |
 | [`VulkanStream`](stream.rs) | Single-owner `Stream` adding `Kept` retention and optional timestamp `VkQueryPool` spans (`span_begin`, `span_end`, `span_poll`, `span_cancel`). |
-| [`VulkanEnqueue`](stream.rs) / [`VulkanLaneEnqueue`](stream.rs) | Submission handles implementing `copy_to_device`, `copy_to_host`, `copy_on_device`, `copy_pitched_on_device`, `memset`, `raw_stream` lending `vk::CommandBuffer`, and explicit synchronization2 barriers (`barrier`, `memory_barrier`). |
+| [`VulkanEnqueue`](stream.rs) / [`VulkanLaneEnqueue`](stream.rs) | Submission handles implementing `launch`, `copy_to_device`, `copy_to_host`, `copy_on_device`, `copy_pitched_on_device`, `memset`, `raw_stream` lending `vk::CommandBuffer`, and explicit synchronization2 barriers (`barrier`, `memory_barrier`). |
 | [`CopyBackQueue`](transfer.rs) / [`FillPatternLut`](transfer.rs) / [`plan_memset`](transfer.rs) | Lock-free retirement-coupled host copy-back queue, immutable fill-pattern LUT buffer, and `memset` alignment split planner (`MemsetPlan`, `MemsetSpan`). |
 | [`MemoryBarrier`](barrier.rs) / [`record_barrier`](barrier.rs) | Synchronization2 global memory barrier presets (`full`, `compute_to_compute`, `transfer_to_compute`, `compute_to_transfer`, `transfer_to_transfer`, `custom`) and `vkCmdPipelineBarrier2` dispatch. |
 | [`RetireQueue`](retire.rs) / [`PendingRetire`](retire.rs) / [`RetireTarget`](retire.rs) | Lock-free timeline-indexed retirement queue with `drain_completed` and `fail_all`. |
