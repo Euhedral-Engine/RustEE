@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,18 @@ use super::error::{note_fault, note_unrecoverable};
 use super::stream::ticks_to_duration;
 use super::*;
 use crate::{GpuError, POISONED_STATUS, Poison, RetireNotify};
+
+#[derive(Debug)]
+struct TestChunk {
+    id: usize,
+    data: Vec<u8>,
+}
+
+impl CopyBackSource for TestChunk {
+    fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+}
 
 #[derive(Debug)]
 struct RecordNotify {
@@ -44,6 +56,10 @@ fn vulkan_types_have_expected_thread_safety_bounds() {
     assert_send_sync::<MemoryBarrier>();
     assert_send_sync::<VulkanKernel>();
     assert_send_sync::<VulkanModule>();
+    assert_send_sync::<FillPatternLut>();
+    assert_send_sync::<CopyBackQueue<TestChunk>>();
+    assert_send::<CopyBackChunk<TestChunk>>();
+    assert_send::<PendingCopyBack<TestChunk>>();
     assert_send::<VulkanStream>();
     assert_send::<VulkanGraph>();
 }
@@ -623,4 +639,445 @@ fn lane_enqueue_barrier_is_default_noop_on_fake_backend() {
     lane.submit(|q| q.barrier()).unwrap();
     let ((), _marker) = lane.submit_marked(|q| q.barrier()).unwrap();
     gpu.run_until_idle();
+}
+
+#[test]
+fn plan_memset_splits_aligned_unaligned_edges_and_rejects_overflow() {
+    // Zero-length spans produce empty plans at any offset, including u64::MAX.
+    for offset in [0u64, 1, 2, 3, 4, u64::MAX] {
+        assert_eq!(
+            plan_memset(offset, 0).unwrap(),
+            MemsetPlan {
+                head: None,
+                body: None,
+                tail: None,
+            }
+        );
+    }
+
+    // Overflowing offset + bytes is rejected with GpuError::Invalid.
+    assert!(matches!(
+        plan_memset(u64::MAX, 1),
+        Err(GpuError::Invalid(_))
+    ));
+    assert!(matches!(
+        plan_memset(u64::MAX - 3, 4),
+        Err(GpuError::Invalid(_))
+    ));
+    // Exact fit at u64::MAX succeeds and covers every byte without wrap.
+    let top = plan_memset(u64::MAX - 9, 9).unwrap();
+    assert_eq!(
+        top.head.map_or(0, |s| s.size)
+            + top.body.map_or(0, |s| s.size)
+            + top.tail.map_or(0, |s| s.size),
+        9
+    );
+
+    // Exhaustive matrix over all alignment residues (0..8) and sizes (1..24) plus large sizes.
+    for offset in 0u64..8 {
+        for bytes in (1u64..24).chain([64, 4095, 4096, 4097, 4099]) {
+            let plan = plan_memset(offset, bytes).unwrap();
+            let mut cursor = offset;
+            let mut covered = 0u64;
+
+            if let Some(head) = plan.head {
+                assert_ne!(head.offset & 3, 0, "head must start unaligned");
+                assert!((1..=3).contains(&head.size));
+                assert_eq!(head.offset, cursor);
+                cursor += head.size;
+                covered += head.size;
+                if plan.body.is_some() || plan.tail.is_some() {
+                    assert_eq!(cursor & 3, 0, "head must align cursor for body/tail");
+                }
+            }
+            if let Some(body) = plan.body {
+                assert_eq!(body.offset & 3, 0, "body offset must be 4-byte aligned");
+                assert_eq!(body.size & 3, 0, "body size must be a multiple of 4");
+                assert!(body.size >= 4);
+                assert_eq!(body.offset, cursor);
+                cursor += body.size;
+                covered += body.size;
+            }
+            if let Some(tail) = plan.tail {
+                assert_eq!(tail.offset & 3, 0, "tail must start on a 4-byte boundary");
+                assert!((1..=3).contains(&tail.size));
+                assert_eq!(tail.offset, cursor);
+                cursor += tail.size;
+                covered += tail.size;
+            }
+
+            assert_eq!(covered, bytes, "plan must cover exact byte count");
+            assert_eq!(cursor, offset + bytes);
+        }
+    }
+
+    // Spot-check key boundary shapes explicitly.
+    assert_eq!(
+        plan_memset(0, 4).unwrap(),
+        MemsetPlan {
+            head: None,
+            body: Some(MemsetSpan { offset: 0, size: 4 }),
+            tail: None,
+        }
+    );
+    assert_eq!(
+        plan_memset(1, 3).unwrap(),
+        MemsetPlan {
+            head: Some(MemsetSpan { offset: 1, size: 3 }),
+            body: None,
+            tail: None,
+        }
+    );
+    assert_eq!(
+        plan_memset(1, 4).unwrap(),
+        MemsetPlan {
+            head: Some(MemsetSpan { offset: 1, size: 3 }),
+            body: None,
+            tail: Some(MemsetSpan { offset: 4, size: 1 }),
+        }
+    );
+    assert_eq!(
+        plan_memset(1, 8).unwrap(),
+        MemsetPlan {
+            head: Some(MemsetSpan { offset: 1, size: 3 }),
+            body: Some(MemsetSpan { offset: 4, size: 4 }),
+            tail: Some(MemsetSpan { offset: 8, size: 1 }),
+        }
+    );
+}
+
+#[test]
+fn copy_back_queue_ordered_and_out_of_order_completion_and_chunk_return() {
+    let (queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
+    assert_eq!(queue.visible_completed(), 0);
+    assert!(!queue.has_pending());
+    assert!(!queue.is_failed());
+
+    // Fast path when empty advances visible_completed directly.
+    assert_eq!(queue.drain_through(2), 2);
+    assert_eq!(queue.visible_completed(), 2);
+
+    // Multi-chunk ordered entries at seq 3 and seq 4.
+    let mut dst3 = [0u8; 6];
+    let mut dst4 = [0u8; 4];
+    queue.push(PendingCopyBack {
+        seq: 3,
+        chunks: vec![
+            CopyBackChunk {
+                chunk: TestChunk {
+                    id: 10,
+                    data: vec![1, 2, 3, 99],
+                },
+                dst: dst3.as_mut_ptr(),
+                len: 3,
+            },
+            CopyBackChunk {
+                chunk: TestChunk {
+                    id: 11,
+                    data: vec![4, 5, 6],
+                },
+                // SAFETY: `dst3` has length 6.
+                dst: unsafe { dst3.as_mut_ptr().add(3) },
+                len: 3,
+            },
+        ],
+    });
+    queue.push(PendingCopyBack {
+        seq: 4,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 12,
+                data: vec![7, 8, 9, 10],
+            },
+            dst: dst4.as_mut_ptr(),
+            len: 4,
+        }],
+    });
+    assert!(queue.has_pending());
+
+    // Partial drain through seq 3 copies only seq 3 and returns only chunks 10 and 11.
+    assert_eq!(queue.drain_through(3), 3);
+    assert_eq!(dst3, [1, 2, 3, 4, 5, 6]);
+    assert_eq!(dst4, [0, 0, 0, 0]);
+    let mut returned_ids = Vec::new();
+    returned_rx.drain(|c| returned_ids.push(c.id), u64::MAX);
+    assert_eq!(returned_ids, vec![10, 11]);
+    assert!(queue.has_pending());
+
+    // Drain through seq 4 completes the remaining entry.
+    assert_eq!(queue.drain_through(4), 4);
+    assert_eq!(dst4, [7, 8, 9, 10]);
+    returned_rx.drain(|c| returned_ids.push(c.id), u64::MAX);
+    assert_eq!(returned_ids, vec![10, 11, 12]);
+    assert!(!queue.has_pending());
+
+    // Out-of-order push: seq 8, then 6, then 7; seq 6 must not be blocked behind 8.
+    let mut dst6 = [0u8; 2];
+    let mut dst7 = [0u8; 2];
+    let mut dst8 = [0u8; 2];
+    queue.push(PendingCopyBack {
+        seq: 8,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 28,
+                data: vec![0x81, 0x82],
+            },
+            dst: dst8.as_mut_ptr(),
+            len: 2,
+        }],
+    });
+    queue.push(PendingCopyBack {
+        seq: 6,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 26,
+                data: vec![0x61, 0x62],
+            },
+            dst: dst6.as_mut_ptr(),
+            len: 2,
+        }],
+    });
+    queue.push(PendingCopyBack {
+        seq: 7,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 27,
+                data: vec![0x71, 0x72],
+            },
+            dst: dst7.as_mut_ptr(),
+            len: 2,
+        }],
+    });
+
+    assert_eq!(queue.drain_through(6), 6);
+    assert_eq!(dst6, [0x61, 0x62]);
+    assert_eq!(dst7, [0, 0]);
+    assert_eq!(dst8, [0, 0]);
+
+    assert_eq!(queue.drain_through(8), 8);
+    assert_eq!(dst7, [0x71, 0x72]);
+    assert_eq!(dst8, [0x81, 0x82]);
+    assert!(!queue.has_pending());
+
+    let mut ooo_ids = HashSet::new();
+    returned_rx.drain(
+        |c| {
+            assert!(ooo_ids.insert(c.id));
+        },
+        u64::MAX,
+    );
+    assert_eq!(ooo_ids, HashSet::from([26, 27, 28]));
+}
+
+#[test]
+fn copy_back_queue_fault_discard_never_overwrites_dst_and_returns_chunks() {
+    let (queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
+    let mut dst1 = [0xEEu8; 4];
+    let mut dst2 = [0xEEu8; 4];
+    let mut dst3 = [0xEEu8; 4];
+    let mut dst4 = [0xEEu8; 4];
+
+    queue.push(PendingCopyBack {
+        seq: 1,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 1,
+                data: vec![0xAA; 4],
+            },
+            dst: dst1.as_mut_ptr(),
+            len: 4,
+        }],
+    });
+    queue.push(PendingCopyBack {
+        seq: 2,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 2,
+                data: vec![0xBB; 4],
+            },
+            dst: dst2.as_mut_ptr(),
+            len: 4,
+        }],
+    });
+    queue.push(PendingCopyBack {
+        seq: 3,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 3,
+                data: vec![0xCC; 4],
+            },
+            dst: dst3.as_mut_ptr(),
+            len: 4,
+        }],
+    });
+
+    // Complete seq 1 normally before the fault.
+    assert_eq!(queue.drain_through(1), 1);
+    assert_eq!(dst1, [0xAA; 4]);
+    assert_eq!(dst2, [0xEE; 4]);
+    assert_eq!(dst3, [0xEE; 4]);
+
+    // Device fault discards seq 2 and seq 3 without touching dst2 or dst3.
+    queue.discard_all();
+    assert!(queue.is_failed());
+    assert!(!queue.has_pending());
+    assert_eq!(dst2, [0xEE; 4]);
+    assert_eq!(dst3, [0xEE; 4]);
+
+    // Late push after discard also returns its chunk without touching dst4.
+    queue.push(PendingCopyBack {
+        seq: 4,
+        chunks: vec![CopyBackChunk {
+            chunk: TestChunk {
+                id: 4,
+                data: vec![0xDD; 4],
+            },
+            dst: dst4.as_mut_ptr(),
+            len: 4,
+        }],
+    });
+    assert_eq!(dst4, [0xEE; 4]);
+
+    // Subsequent drain_through does not advance visible_completed past 1 or touch dst.
+    assert_eq!(queue.drain_through(100), 1);
+    assert_eq!(dst2, [0xEE; 4]);
+    assert_eq!(dst3, [0xEE; 4]);
+    assert_eq!(dst4, [0xEE; 4]);
+
+    let mut returned = HashSet::new();
+    returned_rx.drain(
+        |c| {
+            assert!(returned.insert(c.id));
+        },
+        u64::MAX,
+    );
+    assert_eq!(returned, HashSet::from([1, 2, 3, 4]));
+}
+
+#[test]
+fn copy_back_queue_concurrent_drain_publishes_bytes_before_visible_completed() {
+    const ENTRIES: usize = 128;
+    const BYTES: usize = 64;
+    const POLLERS: usize = 4;
+
+    let (queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
+    let queue = Arc::new(queue);
+    let issued = Arc::new(AtomicU64::new(0));
+    let ready = Arc::new(AtomicUsize::new(0));
+    let go = Arc::new(AtomicBool::new(false));
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    // Distinct destination buffers owned for the entire scope; each buffer is written once by
+    // CopyBackQueue before `visible_completed` reaches its sequence, then read by all pollers.
+    let mut bufs: Vec<Box<[u8; BYTES]>> = (0..ENTRIES).map(|_| Box::new([0u8; BYTES])).collect();
+    let ptrs: Vec<usize> = bufs.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+    let ptrs = Arc::new(ptrs);
+
+    struct ReleaseGo<'a>(&'a AtomicBool);
+    impl Drop for ReleaseGo<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    std::thread::scope(|scope| {
+        let _release = ReleaseGo(&go);
+
+        // Producer mimics VulkanQueue: push CopyBack BEFORE publishing `issued` with Release.
+        let pq = queue.clone();
+        let pi = issued.clone();
+        let pr = ready.clone();
+        let pg = go.clone();
+        let pp = ptrs.clone();
+        scope.spawn(move || {
+            pr.fetch_add(1, Ordering::AcqRel);
+            while !pg.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "producer timed out at start gate"
+                );
+                std::thread::yield_now();
+            }
+            for i in 0..ENTRIES {
+                let seq = (i + 1) as u64;
+                let fill = ((i as u8).wrapping_mul(37)).wrapping_add(1);
+                pq.push(PendingCopyBack {
+                    seq,
+                    chunks: vec![CopyBackChunk {
+                        chunk: TestChunk {
+                            id: i,
+                            data: vec![fill; BYTES],
+                        },
+                        dst: pp[i] as *mut u8,
+                        len: BYTES,
+                    }],
+                });
+                pi.store(seq, Ordering::Release);
+            }
+        });
+
+        // Concurrent pollers drain and immediately verify every byte <= visible_completed.
+        for _ in 0..POLLERS {
+            let q = queue.clone();
+            let iss = issued.clone();
+            let r = ready.clone();
+            let g = go.clone();
+            let p = ptrs.clone();
+            scope.spawn(move || {
+                r.fetch_add(1, Ordering::AcqRel);
+                while !g.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "poller timed out at start gate");
+                    std::thread::yield_now();
+                }
+                let mut verified = 0u64;
+                while verified < ENTRIES as u64 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "poller timed out waiting for visible_completed to reach {ENTRIES}"
+                    );
+                    let hw = iss.load(Ordering::Acquire);
+                    let vis = q.drain_through(hw);
+                    while verified < vis {
+                        let idx = verified as usize;
+                        let expected = ((idx as u8).wrapping_mul(37)).wrapping_add(1);
+                        // SAFETY: `vis > idx` synchronizes-with `visible_completed.fetch_max(..., Release)`
+                        // which happened after `copy_nonoverlapping` finished writing `bufs[idx]`.
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(p[idx] as *const u8, BYTES) };
+                        assert!(
+                            slice.iter().all(|&b| b == expected),
+                            "visibility violation at seq {}: expected 0x{:02x}, got {:?}",
+                            idx + 1,
+                            expected,
+                            &slice[..4]
+                        );
+                        verified += 1;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+        }
+
+        while ready.load(Ordering::Acquire) < POLLERS + 1 {
+            assert!(
+                Instant::now() < deadline,
+                "main thread timed out waiting for worker threads"
+            );
+            std::thread::yield_now();
+        }
+        go.store(true, Ordering::Release);
+    });
+
+    assert_eq!(queue.visible_completed(), ENTRIES as u64);
+    assert!(!queue.has_pending());
+    let mut returned = HashSet::new();
+    returned_rx.drain(
+        |c| {
+            assert!(returned.insert(c.id), "duplicate chunk {}", c.id);
+        },
+        u64::MAX,
+    );
+    assert_eq!(returned.len(), ENTRIES);
+    // Keep `bufs` alive until after scope exits.
+    assert_eq!(bufs.len(), ENTRIES);
 }

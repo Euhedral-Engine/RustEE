@@ -299,10 +299,24 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
     use euhedral_gpu::vulkan::stream::{
         VulkanEnqueue, VulkanLaneEnqueue, VulkanQueue, VulkanStream,
     };
+    use euhedral_gpu::vulkan::transfer::{
+        COPY_REGION_BATCH, CopyBackChunk, CopyBackQueue, CopyBackSource, FILL_PATTERN_LUT_BYTES,
+        FillPatternLut, MemsetPlan, MemsetSpan, PendingCopyBack, plan_memset,
+    };
     use euhedral_gpu::vulkan::vk;
     use euhedral_memory::vulkan::VulkanError;
 
     assert_eq!(DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE, 8);
+    assert_eq!(COPY_REGION_BATCH, 64);
+    assert_eq!(FILL_PATTERN_LUT_BYTES, 1024);
+    assert_eq!(
+        plan_memset(0, 4).unwrap(),
+        MemsetPlan {
+            head: None,
+            body: Some(MemsetSpan { offset: 0, size: 4 }),
+            tail: None,
+        }
+    );
     let opts = VulkanGpuOptions::default();
     assert!(opts.validate().is_ok());
     assert!(
@@ -334,6 +348,16 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
     let _submit_gate: fn(&VulkanGpu, vk::Queue) -> Option<&Arc<euhedral_gpu::SubmitGate>> =
         VulkanGpu::submit_gate;
     let _is_device_lost: fn(&VulkanGpu) -> bool = VulkanGpu::is_device_lost;
+    let _fill_lut: fn(&VulkanGpu) -> vk::Buffer = VulkanGpu::fill_lut_buffer;
+
+    struct DummyChunk;
+    impl CopyBackSource for DummyChunk {
+        fn as_bytes(&self) -> &[u8] {
+            &[]
+        }
+    }
+    let (copy_backs, _rx) = CopyBackQueue::<DummyChunk>::new();
+    assert_eq!(copy_backs.visible_completed(), 0);
 
     let names = [
         std::any::type_name::<VulkanGpu>(),
@@ -347,6 +371,9 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
         std::any::type_name::<VulkanSequence<'_>>(),
         std::any::type_name::<PendingRetire>(),
         std::any::type_name::<RetireTarget>(),
+        std::any::type_name::<FillPatternLut>(),
+        std::any::type_name::<CopyBackChunk<DummyChunk>>(),
+        std::any::type_name::<PendingCopyBack<DummyChunk>>(),
     ];
     assert!(names.iter().all(|name| !name.is_empty()));
 }

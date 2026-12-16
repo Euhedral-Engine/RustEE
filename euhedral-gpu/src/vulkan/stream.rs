@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use euhedral_data_structures::queues::PlainQueue;
+use euhedral_data_structures::queues::{Consumer, PlainQueue, Single};
 use euhedral_graph::{
     ControlError, FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline,
 };
-use euhedral_memory::vulkan::{VulkanDevice, ash, vk};
+use euhedral_memory::vulkan::{StagingChunk, StagingRing, VulkanDevice, ash, vk};
 
 use crate::lanes::Kept;
 use crate::lanes::spans::{Span, SpanBook};
@@ -26,6 +26,10 @@ use super::device::{DeferredDestroy, VulkanGpu};
 use super::error::{classify, control_error};
 use super::module::VulkanKernel;
 use super::retire::RetireQueue;
+use super::transfer::{
+    CopyBackQueue, PendingCopyBack, TransferScratch, record_copy_on_device,
+    record_copy_pitched_on_device, record_copy_to_device, record_copy_to_host, record_memset,
+};
 
 /// Reference-counted Vulkan timeline semaphore and atomic sequence counters for one lane.
 ///
@@ -169,7 +173,8 @@ impl LockedError {
     }
 }
 
-/// Command pool, free command buffer ring, in-flight tracker, and pending waits for one lane.
+/// Command pool, free command buffer ring, in-flight tracker, pending waits, and lazy host
+/// staging ring for one lane.
 ///
 /// Accessed exclusively while holding [`VulkanQueue::lane_gate`] (or `&mut self` in `Drop`).
 struct CommandPoolState {
@@ -177,15 +182,22 @@ struct CommandPoolState {
     free_cmds: PlainQueue<vk::CommandBuffer>,
     in_flight: PlainQueue<InFlightCmd>,
     pending_waits: Vec<ResolvedWait>,
+    staging: Option<StagingRing>,
+    returned_rx: Option<Consumer<StagingChunk, Single>>,
 }
 
 // SAFETY: `CommandPoolState` is only accessed under `VulkanQueue::lane_gate.enter_exclusive()` or
-// during `&mut self` drop, satisfying Vulkan's host synchronization rules for `VkCommandPool` and
-// its `VkCommandBuffer`s.
+// during `&mut self` drop, satisfying Vulkan's host synchronization rules for `VkCommandPool`,
+// its `VkCommandBuffer`s, and the lane-owned `StagingRing`.
 unsafe impl Send for CommandPoolState {}
 
 impl CommandPoolState {
-    fn new(gpu: &VulkanGpu, queue_family: u32, initial_cmds: usize) -> Result<Self, GpuError> {
+    fn new(
+        gpu: &VulkanGpu,
+        queue_family: u32,
+        initial_cmds: usize,
+        returned_rx: Consumer<StagingChunk, Single>,
+    ) -> Result<Self, GpuError> {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -198,6 +210,8 @@ impl CommandPoolState {
             free_cmds: PlainQueue::new(initial_cmds.max(8)),
             in_flight: PlainQueue::new(initial_cmds.max(8)),
             pending_waits: Vec::new(),
+            staging: None,
+            returned_rx: Some(returned_rx),
         };
 
         let alloc_info = vk::CommandBufferAllocateInfo::default()
@@ -220,7 +234,24 @@ impl CommandPoolState {
         }
     }
 
+    fn reclaim_staging(&mut self, completed: u64) {
+        if let Some(ring) = &mut self.staging {
+            if let Some(rx) = &mut self.returned_rx {
+                rx.drain(
+                    |chunk| {
+                        let _ = ring.release_now(chunk);
+                    },
+                    u64::MAX,
+                );
+            }
+            ring.reclaim(completed);
+        } else if let Some(rx) = &mut self.returned_rx {
+            rx.drain(|_chunk| {}, u64::MAX);
+        }
+    }
+
     fn recycle(&mut self, device: &ash::Device, completed: u64) -> Option<vk::Result> {
+        self.reclaim_staging(completed);
         let mut first_err = None;
         while self
             .in_flight
@@ -271,12 +302,14 @@ impl CommandPoolState {
     }
 }
 
-/// Drop guard that resets and returns an unsubmitted command buffer to `free_cmds` on early error
-/// or panic unwind without invoking GPU fault callbacks while holding `lane_gate`.
+/// Drop guard that rolls back acquired staging chunks and resets an unsubmitted command buffer
+/// back to `free_cmds` on early error or panic unwind without invoking GPU fault callbacks while
+/// holding `lane_gate`.
 struct ActiveCmd<'a> {
     state: &'a mut CommandPoolState,
     device: &'a ash::Device,
     cmd: Option<vk::CommandBuffer>,
+    scratch: TransferScratch,
 }
 
 impl<'a> ActiveCmd<'a> {
@@ -289,6 +322,7 @@ impl<'a> ActiveCmd<'a> {
             state,
             device,
             cmd: Some(cmd),
+            scratch: TransferScratch::default(),
         }
     }
 
@@ -300,8 +334,39 @@ impl<'a> ActiveCmd<'a> {
         self.state
     }
 
-    fn commit(mut self, seq: u64, waits: Vec<Arc<TimelineState>>) {
+    fn parts_mut(
+        &mut self,
+    ) -> (
+        vk::CommandBuffer,
+        &mut CommandPoolState,
+        &mut TransferScratch,
+    ) {
+        let cmd = self.cmd.expect("ActiveCmd accessed after take");
+        (cmd, self.state, &mut self.scratch)
+    }
+
+    fn commit(
+        mut self,
+        seq: u64,
+        waits: Vec<Arc<TimelineState>>,
+        copy_backs: &CopyBackQueue<StagingChunk>,
+    ) {
         let cmd = self.cmd.take().expect("ActiveCmd committed twice");
+        if !self.scratch.dtoh_chunks.is_empty() {
+            let chunks = std::mem::take(&mut self.scratch.dtoh_chunks);
+            copy_backs.push(PendingCopyBack { seq, chunks });
+        }
+        if !self.scratch.htod_chunks.is_empty() {
+            let ring = self
+                .state
+                .staging
+                .as_mut()
+                .expect("htod staging chunks require an initialized StagingRing");
+            for chunk in self.scratch.htod_chunks.drain(..) {
+                ring.release_on_retire(seq, chunk)
+                    .expect("staging chunk belongs to this lane ring and seq is monotonic");
+            }
+        }
         self.state.pending_waits.clear();
         let _ = self.state.in_flight.offer(InFlightCmd {
             seq,
@@ -313,6 +378,14 @@ impl<'a> ActiveCmd<'a> {
 
 impl Drop for ActiveCmd<'_> {
     fn drop(&mut self) {
+        if let Some(ring) = &mut self.state.staging {
+            for chunk in self.scratch.htod_chunks.drain(..) {
+                let _ = ring.release_now(chunk);
+            }
+            for seg in self.scratch.dtoh_chunks.drain(..) {
+                let _ = ring.release_now(seg.chunk);
+            }
+        }
         if let Some(cmd) = self.cmd.take() {
             // SAFETY: `cmd` was never submitted to a queue, `cmd_pool` has `RESET_COMMAND_BUFFER`,
             // and `lane_gate` is exclusively held.
@@ -352,6 +425,7 @@ pub struct VulkanQueue {
     lane_gate: SubmitGate,
     pool_state: UnsafeCell<CommandPoolState>,
     allocated_cmds: AtomicUsize,
+    copy_backs: Arc<CopyBackQueue<StagingChunk>>,
     retires: Arc<RetireQueue>,
 }
 
@@ -406,22 +480,34 @@ impl VulkanQueue {
         self.allocated_cmds.load(Ordering::Relaxed)
     }
 
-    /// Queries the lane's timeline semaphore non-blockingly, advances cached completion, delivers
-    /// any newly retired slots or notifications, and returns the completed sequence value.
+    /// Queries the lane's timeline semaphore non-blockingly, drains any finished unpinned
+    /// device-to-host staging copies into their destination buffers, advances visible completion,
+    /// delivers any newly retired slots or notifications, and returns the visible completed
+    /// sequence value.
     ///
     /// Lock-free, non-blocking, and safe inside a `HotScope`.
     pub fn poll_retirements(&self) -> u64 {
         if self.gpu.poison.get().is_some() {
+            self.copy_backs.discard_all();
             self.retires.fail_all(POISONED_STATUS);
             return self.timeline.issued();
         }
+        let issued = self.timeline.issued();
         match self.timeline.poll_nonblocking_raw(self.gpu.raw_device()) {
-            Ok(completed) => {
-                self.retires.drain_completed(completed);
-                completed
+            Ok(hw_raw) => {
+                let hw = hw_raw.min(issued);
+                let visible = self.copy_backs.drain_through(hw);
+                if self.gpu.poison.get().is_some() {
+                    self.copy_backs.discard_all();
+                    self.retires.fail_all(POISONED_STATUS);
+                    return self.timeline.issued();
+                }
+                self.retires.drain_completed(visible);
+                visible
             }
             Err(code) => {
                 let _ = self.gpu.fail("vkGetSemaphoreCounterValue", code);
+                self.copy_backs.discard_all();
                 self.retires.fail_all(POISONED_STATUS);
                 self.timeline.issued()
             }
@@ -429,6 +515,7 @@ impl VulkanQueue {
     }
 
     pub(crate) fn fail_retirements(&self, status: i32) {
+        self.copy_backs.discard_all();
         self.retires.fail_all(status);
     }
 
@@ -480,17 +567,19 @@ impl VulkanQueue {
         state: &mut CommandPoolState,
     ) -> Result<(u64, Option<vk::Result>), LockedError> {
         let device = self.gpu.raw_device();
-        let completed = self
+        let prev_seq = self.timeline.issued();
+        let hw_raw = self
             .timeline
             .poll_nonblocking_raw(device)
             .map_err(|code| LockedError::VkFail("vkGetSemaphoreCounterValue", code))?;
+        let completed = hw_raw.min(prev_seq);
+        let _ = self.copy_backs.drain_through(completed);
         let reset_err = state.recycle(device, completed);
 
         if state.pending_waits.is_empty() {
             return Ok((completed, reset_err));
         }
 
-        let prev_seq = self.timeline.issued();
         let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'static>> =
             Vec::with_capacity(state.pending_waits.len() + 1);
         let mut kept_waits: Vec<Arc<TimelineState>> = Vec::with_capacity(state.pending_waits.len());
@@ -550,7 +639,12 @@ impl VulkanQueue {
     fn submit_recorded<R>(
         &self,
         waits: &[Marker],
-        record: impl FnOnce(vk::CommandBuffer) -> Result<R, GpuError>,
+        record: impl FnOnce(
+            vk::CommandBuffer,
+            &mut CommandPoolState,
+            &mut TransferScratch,
+            u64,
+        ) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError> {
         self.gpu.poison.check()?;
         let mut explicit_waits: Vec<ResolvedWait> = Vec::with_capacity(waits.len());
@@ -565,10 +659,12 @@ impl VulkanQueue {
             // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
             let state = unsafe { &mut *self.pool_state.get() };
             let device = self.gpu.raw_device();
+            let prev_seq = self.timeline.issued();
 
             let completed = self
                 .timeline
                 .poll_nonblocking_raw(device)
+                .map(|raw| raw.min(prev_seq))
                 .map_err(|code| LockedError::VkFail("vkGetSemaphoreCounterValue", code));
             match completed {
                 Err(err) => Err(err),
@@ -576,11 +672,12 @@ impl VulkanQueue {
                     if let Err(err) = self.gpu.poison.check() {
                         Err(LockedError::Gpu(err))
                     } else {
+                        let _ = self.copy_backs.drain_through(completed);
                         let reset_err = state.recycle(device, completed);
                         match state.acquire_cmd(device, &self.allocated_cmds) {
                             Err(code) => Err(LockedError::VkCall("vkAllocateCommandBuffers", code)),
                             Ok(cmd) => {
-                                let active = ActiveCmd::new(state, device, cmd);
+                                let mut active = ActiveCmd::new(state, device, cmd);
                                 let begin_info = vk::CommandBufferBeginInfo::default()
                                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                                 // SAFETY: `cmd` is in the initial state and exclusively owned under `lane_gate`.
@@ -591,110 +688,158 @@ impl VulkanQueue {
                                     Err(code) => {
                                         Err(LockedError::VkCall("vkBeginCommandBuffer", code))
                                     }
-                                    Ok(()) => match record(active.cmd()) {
-                                        Err(err) => Err(LockedError::Gpu(err)),
-                                        Ok(result) => {
-                                            // SAFETY: `cmd` is recording; `record` returned `Ok`.
-                                            match unsafe { device.end_command_buffer(active.cmd()) }
-                                            {
-                                                Err(code) => Err(LockedError::VkCall(
-                                                    "vkEndCommandBuffer",
-                                                    code,
-                                                )),
-                                                Ok(()) => {
-                                                    let prev_seq = self.timeline.issued();
-                                                    let seq = prev_seq + 1;
-                                                    let pending = &active.state().pending_waits;
-                                                    let mut wait_infos: Vec<
-                                                        vk::SemaphoreSubmitInfo<'static>,
-                                                    > = Vec::with_capacity(
-                                                        1 + pending.len() + explicit_waits.len(),
-                                                    );
-                                                    let mut kept_waits: Vec<Arc<TimelineState>> =
-                                                        Vec::with_capacity(
-                                                            pending.len() + explicit_waits.len(),
-                                                        );
-
-                                                    if prev_seq > 0 {
-                                                        wait_infos.push(
-                                                            vk::SemaphoreSubmitInfo::default()
-                                                                .semaphore(self.timeline.raw())
-                                                                .value(prev_seq)
-                                                                .stage_mask(
-                                                                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                                                                ),
-                                                        );
-                                                    }
-                                                    for wait in
-                                                        pending.iter().chain(explicit_waits.iter())
-                                                    {
-                                                        wait_infos.push(
-                                                            vk::SemaphoreSubmitInfo::default()
-                                                                .semaphore(wait.timeline.raw())
-                                                                .value(wait.value)
-                                                                .stage_mask(
-                                                                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                                                                ),
-                                                        );
-                                                        kept_waits.push(wait.timeline.clone());
-                                                    }
-
-                                                    let cmd_infos =
-                                                        [vk::CommandBufferSubmitInfo::default()
-                                                            .command_buffer(active.cmd())];
-                                                    let signal_infos = [
-                                                        vk::SemaphoreSubmitInfo::default()
-                                                            .semaphore(self.timeline.raw())
-                                                            .value(seq)
-                                                            .stage_mask(
-                                                                vk::PipelineStageFlags2::ALL_COMMANDS,
-                                                            ),
-                                                    ];
-                                                    let submit_info = vk::SubmitInfo2::default()
-                                                        .wait_semaphore_infos(&wait_infos)
-                                                        .command_buffer_infos(&cmd_infos)
-                                                        .signal_semaphore_infos(&signal_infos);
-
-                                                    let submit_res = {
-                                                        let _qguard =
-                                                            self.vk_queue_gate.enter_exclusive();
-                                                        // SAFETY: `vk_queue_gate` provides external
-                                                        // synchronization on `self.raw_queue`; `cmd`
-                                                        // is executable, all wait semaphores are
-                                                        // retained in `kept_waits`, and
-                                                        // `self.timeline` is live.
-                                                        unsafe {
-                                                            self.gpu.queue_submit2_raw(
-                                                                self.raw_queue,
-                                                                &[submit_info],
-                                                                vk::Fence::null(),
-                                                            )
-                                                        }
-                                                    };
-                                                    match submit_res {
+                                    Ok(()) => {
+                                        let recorded = {
+                                            let (cmd, pool, scratch) = active.parts_mut();
+                                            record(cmd, pool, scratch, prev_seq)
+                                        };
+                                        match recorded {
+                                            Err(err) => {
+                                                if let Some((call, code)) =
+                                                    active.scratch.vk_fail.take()
+                                                {
+                                                    Err(LockedError::VkFail(call, code))
+                                                } else {
+                                                    Err(LockedError::Gpu(err))
+                                                }
+                                            }
+                                            Ok(result) => {
+                                                if let Some((call, code)) =
+                                                    active.scratch.vk_fail.take()
+                                                {
+                                                    Err(LockedError::VkFail(call, code))
+                                                } else {
+                                                    // SAFETY: `cmd` is recording; `record` returned `Ok`.
+                                                    match unsafe {
+                                                        device.end_command_buffer(active.cmd())
+                                                    } {
                                                         Err(code) => Err(LockedError::VkCall(
-                                                            "vkQueueSubmit2",
+                                                            "vkEndCommandBuffer",
                                                             code,
                                                         )),
                                                         Ok(()) => {
-                                                            self.timeline.set_issued(seq);
-                                                            active.commit(seq, kept_waits);
-                                                            Ok((
-                                                                result,
-                                                                Marker::new(
-                                                                    self.timeline.id,
-                                                                    self.lane,
-                                                                    seq,
-                                                                ),
-                                                                completed,
-                                                                reset_err,
-                                                            ))
+                                                            let seq = prev_seq + 1;
+                                                            let pending =
+                                                                &active.state().pending_waits;
+                                                            let mut wait_infos: Vec<
+                                                                vk::SemaphoreSubmitInfo<'static>,
+                                                            > = Vec::with_capacity(
+                                                                1 + pending.len()
+                                                                    + explicit_waits.len(),
+                                                            );
+                                                            let mut kept_waits: Vec<
+                                                                Arc<TimelineState>,
+                                                            > = Vec::with_capacity(
+                                                                pending.len()
+                                                                    + explicit_waits.len(),
+                                                            );
+
+                                                            if prev_seq > 0 {
+                                                                wait_infos.push(
+                                                                    vk::SemaphoreSubmitInfo::default()
+                                                                        .semaphore(
+                                                                            self.timeline.raw(),
+                                                                        )
+                                                                        .value(prev_seq)
+                                                                        .stage_mask(
+                                                                            vk::PipelineStageFlags2::ALL_COMMANDS,
+                                                                        ),
+                                                                );
+                                                            }
+                                                            for wait in pending
+                                                                .iter()
+                                                                .chain(explicit_waits.iter())
+                                                            {
+                                                                wait_infos.push(
+                                                                    vk::SemaphoreSubmitInfo::default()
+                                                                        .semaphore(
+                                                                            wait.timeline.raw(),
+                                                                        )
+                                                                        .value(wait.value)
+                                                                        .stage_mask(
+                                                                            vk::PipelineStageFlags2::ALL_COMMANDS,
+                                                                        ),
+                                                                );
+                                                                kept_waits
+                                                                    .push(wait.timeline.clone());
+                                                            }
+
+                                                            let cmd_infos =
+                                                                [vk::CommandBufferSubmitInfo::default()
+                                                                    .command_buffer(active.cmd())];
+                                                            let signal_infos = [
+                                                                vk::SemaphoreSubmitInfo::default()
+                                                                    .semaphore(self.timeline.raw())
+                                                                    .value(seq)
+                                                                    .stage_mask(
+                                                                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                                                                    ),
+                                                            ];
+                                                            let submit_info =
+                                                                vk::SubmitInfo2::default()
+                                                                    .wait_semaphore_infos(
+                                                                        &wait_infos,
+                                                                    )
+                                                                    .command_buffer_infos(
+                                                                        &cmd_infos,
+                                                                    )
+                                                                    .signal_semaphore_infos(
+                                                                        &signal_infos,
+                                                                    );
+
+                                                            let submit_res = {
+                                                                let _qguard = self
+                                                                    .vk_queue_gate
+                                                                    .enter_exclusive();
+                                                                // SAFETY: `vk_queue_gate` provides external
+                                                                // synchronization on `self.raw_queue`; `cmd`
+                                                                // is executable, all wait semaphores are
+                                                                // retained in `kept_waits`, and
+                                                                // `self.timeline` is live.
+                                                                unsafe {
+                                                                    self.gpu.queue_submit2_raw(
+                                                                        self.raw_queue,
+                                                                        &[submit_info],
+                                                                        vk::Fence::null(),
+                                                                    )
+                                                                }
+                                                            };
+                                                            match submit_res {
+                                                                Err(code) => {
+                                                                    Err(LockedError::VkCall(
+                                                                        "vkQueueSubmit2",
+                                                                        code,
+                                                                    ))
+                                                                }
+                                                                Ok(()) => {
+                                                                    // Commit copy-backs BEFORE publishing
+                                                                    // `issued(seq)` so concurrent pollers
+                                                                    // clamping `hw` to `issued` always see
+                                                                    // pending copy-backs for `seq`.
+                                                                    active.commit(
+                                                                        seq,
+                                                                        kept_waits,
+                                                                        &self.copy_backs,
+                                                                    );
+                                                                    self.timeline.set_issued(seq);
+                                                                    Ok((
+                                                                        result,
+                                                                        Marker::new(
+                                                                            self.timeline.id,
+                                                                            self.lane,
+                                                                            seq,
+                                                                        ),
+                                                                        completed,
+                                                                        reset_err,
+                                                                    ))
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                         }
-                                    },
+                                    }
                                 }
                             }
                         }
@@ -709,7 +854,13 @@ impl VulkanQueue {
                 if let Some(code) = reset_err {
                     let _ = self.gpu.check("vkResetCommandBuffer", code);
                 }
-                self.retires.drain_completed(completed);
+                let visible = self.copy_backs.drain_through(completed);
+                if self.gpu.poison.get().is_some() {
+                    self.copy_backs.discard_all();
+                    self.retires.fail_all(POISONED_STATUS);
+                } else {
+                    self.retires.drain_completed(visible);
+                }
                 Ok((result, marker))
             }
             Err(locked_err) => Err(locked_err.resolve(&self.gpu)),
@@ -729,7 +880,13 @@ impl VulkanQueue {
                 if let Some(code) = reset_err {
                     let _ = self.gpu.check("vkResetCommandBuffer", code);
                 }
-                self.retires.drain_completed(completed);
+                let visible = self.copy_backs.drain_through(completed);
+                if self.gpu.poison.get().is_some() {
+                    self.copy_backs.discard_all();
+                    self.retires.fail_all(POISONED_STATUS);
+                } else {
+                    self.retires.drain_completed(visible);
+                }
                 Ok(seq)
             }
             Err(locked_err) => Err(locked_err.resolve(&self.gpu)),
@@ -759,11 +916,12 @@ impl VulkanQueue {
 
 impl Drop for VulkanQueue {
     /// Non-blocking teardown: destroys the command pool immediately when all submitted work has
-    /// retired (or `VK_ERROR_DEVICE_LOST` was observed), or defers destruction onto [`VulkanGpu`]
-    /// to be reclaimed by [`VulkanGpu::poll_retirements`] without ever blocking on the device.
+    /// retired (or `VK_ERROR_DEVICE_LOST` was observed), or defers destruction (including any
+    /// in-flight staging ring and pending host copy-backs) onto [`VulkanGpu`] to be reclaimed by
+    /// [`VulkanGpu::poll_retirements`] without ever blocking on the device.
     fn drop(&mut self) {
         let target_seq = self.timeline.issued();
-        let completed = if self.gpu.is_device_lost() {
+        let hw_raw = if self.gpu.is_device_lost() {
             target_seq
         } else {
             match self.timeline.poll_nonblocking_raw(self.gpu.raw_device()) {
@@ -778,8 +936,16 @@ impl Drop for VulkanQueue {
                 }
             }
         };
+        let completed = hw_raw.min(target_seq);
+        let lost = self.gpu.is_device_lost() || self.gpu.poison.get().is_some();
 
         let state = self.pool_state.get_mut();
+        let visible = if lost {
+            self.copy_backs.discard_all();
+            0
+        } else {
+            self.copy_backs.drain_through(completed)
+        };
         let _ = state.recycle(self.gpu.raw_device(), completed);
         state.free_cmds.clear();
         state.pending_waits.clear();
@@ -793,25 +959,37 @@ impl Drop for VulkanQueue {
                     .raw_device()
                     .destroy_command_pool(state.cmd_pool, None);
             }
-            if self.gpu.is_device_lost() {
+            if lost {
                 self.retires.fail_all(POISONED_STATUS);
             } else {
-                self.retires.drain_completed(completed);
+                self.retires.drain_completed(visible);
             }
         } else {
             let mut waits: Vec<Arc<TimelineState>> = Vec::new();
             while let Some(entry) = state.in_flight.poll() {
                 waits.extend(entry.waits);
             }
+            let copy_backs = if self.copy_backs.has_pending() {
+                Some(self.copy_backs.clone())
+            } else {
+                None
+            };
             self.gpu.defer_destroy(DeferredDestroy {
                 timeline: self.timeline.clone(),
                 target_seq,
                 cmd_pool: Some(state.cmd_pool),
                 query_pool: None,
                 waits,
+                staging: state.staging.take(),
+                copy_backs,
+                returned_rx: state.returned_rx.take(),
                 retires: Some(self.retires.clone()),
             });
-            self.retires.drain_completed(completed);
+            if lost {
+                self.retires.fail_all(POISONED_STATUS);
+            } else {
+                self.retires.drain_completed(visible);
+            }
         }
     }
 }
@@ -897,11 +1075,16 @@ impl Lane for VulkanQueue {
         waits: &[Marker],
         f: impl FnOnce(&mut VulkanLaneEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<(R, Marker), GpuError> {
-        self.submit_recorded(waits, |cmd| {
+        self.submit_recorded(waits, |cmd, pool, scratch, prev_seq| {
             let mut enqueue = VulkanLaneEnqueue {
                 inner: VulkanEnqueue {
                     gpu: &self.gpu,
+                    timeline: &self.timeline,
+                    copy_backs: &self.copy_backs,
+                    prev_seq,
                     cmd,
+                    pool,
+                    scratch,
                     keep: KeepDest::Discard,
                 },
             };
@@ -914,10 +1097,15 @@ impl Lane for VulkanQueue {
         hold: &mut GraphHold,
         f: impl FnOnce(&mut VulkanEnqueue<'_>) -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
-        let (result, _) = self.submit_recorded(&[], |cmd| {
+        let (result, _) = self.submit_recorded(&[], |cmd, pool, scratch, prev_seq| {
             let mut enqueue = VulkanEnqueue {
                 gpu: &self.gpu,
+                timeline: &self.timeline,
+                copy_backs: &self.copy_backs,
+                prev_seq,
                 cmd,
+                pool,
+                scratch,
                 keep: KeepDest::Hold(hold),
             };
             f(&mut enqueue)
@@ -950,14 +1138,28 @@ impl fmt::Debug for KeepDest<'_> {
 
 /// Submission handle for an owned [`VulkanStream`] or [`Lane::submit_held`] on a [`VulkanQueue`].
 ///
-/// Lends the recording `vk::CommandBuffer` through [`LaneStream::raw_stream`] and records explicit
-/// synchronization2 memory barriers via [`LaneEnqueue::barrier`] or
-/// [`VulkanEnqueue::memory_barrier`].
-#[derive(Debug)]
+/// Records non-serializing device/host transfers and `memset`, lends the recording
+/// `vk::CommandBuffer` through [`LaneStream::raw_stream`], and records explicit synchronization2
+/// memory barriers via [`LaneEnqueue::barrier`] or [`VulkanEnqueue::memory_barrier`].
 pub struct VulkanEnqueue<'a> {
     gpu: &'a VulkanGpu,
+    timeline: &'a TimelineState,
+    copy_backs: &'a CopyBackQueue<StagingChunk>,
+    prev_seq: u64,
     cmd: vk::CommandBuffer,
+    pool: &'a mut CommandPoolState,
+    scratch: &'a mut TransferScratch,
     keep: KeepDest<'a>,
+}
+
+impl fmt::Debug for VulkanEnqueue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanEnqueue")
+            .field("cmd", &self.cmd)
+            .field("prev_seq", &self.prev_seq)
+            .field("keep", &self.keep)
+            .finish()
+    }
 }
 
 impl VulkanEnqueue<'_> {
@@ -968,6 +1170,31 @@ impl VulkanEnqueue<'_> {
         unsafe { record_barrier(self.gpu, self.cmd, barrier) };
         Ok(())
     }
+}
+
+fn poll_and_reclaim_staging(
+    gpu: &VulkanGpu,
+    timeline: &TimelineState,
+    copy_backs: &CopyBackQueue<StagingChunk>,
+    prev_seq: u64,
+    returned_rx: &mut Option<Consumer<StagingChunk, Single>>,
+    ring: &mut StagingRing,
+) -> Result<(), (&'static str, vk::Result)> {
+    let hw_raw = timeline
+        .poll_nonblocking_raw(gpu.raw_device())
+        .map_err(|code| ("vkGetSemaphoreCounterValue", code))?;
+    let hw = hw_raw.min(prev_seq);
+    let _ = copy_backs.drain_through(hw);
+    if let Some(rx) = returned_rx {
+        rx.drain(
+            |chunk| {
+                let _ = ring.release_now(chunk);
+            },
+            u64::MAX,
+        );
+    }
+    ring.reclaim(hw);
+    Ok(())
 }
 
 impl LaneEnqueue for VulkanEnqueue<'_> {
@@ -987,60 +1214,108 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
 
     unsafe fn copy_to_device(
         &mut self,
-        _dst: u64,
-        _src: *const u8,
-        _bytes: usize,
+        dst: u64,
+        src: *const u8,
+        bytes: usize,
     ) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        Err(GpuError::Invalid(
-            "Vulkan host-to-device copies are not implemented yet".into(),
-        ))
+        let gpu = self.gpu;
+        let timeline = self.timeline;
+        let copy_backs = self.copy_backs;
+        let prev_seq = self.prev_seq;
+        let returned_rx = &mut self.pool.returned_rx;
+        // SAFETY: caller upholds `LaneEnqueue::copy_to_device`; `self.cmd` is recording on `gpu`.
+        unsafe {
+            record_copy_to_device(
+                gpu.device(),
+                gpu.options().default_staging_options,
+                self.cmd,
+                dst,
+                src,
+                bytes,
+                &mut self.pool.staging,
+                self.scratch,
+                |ring| {
+                    poll_and_reclaim_staging(gpu, timeline, copy_backs, prev_seq, returned_rx, ring)
+                },
+            )
+        }
     }
 
     unsafe fn copy_to_host(
         &mut self,
-        _dst: *mut u8,
-        _src: u64,
-        _bytes: usize,
+        dst: *mut u8,
+        src: u64,
+        bytes: usize,
     ) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        Err(GpuError::Invalid(
-            "Vulkan device-to-host copies are not implemented yet".into(),
-        ))
+        let gpu = self.gpu;
+        let timeline = self.timeline;
+        let copy_backs = self.copy_backs;
+        let prev_seq = self.prev_seq;
+        let returned_rx = &mut self.pool.returned_rx;
+        // SAFETY: caller upholds `LaneEnqueue::copy_to_host`; `self.cmd` is recording on `gpu`.
+        unsafe {
+            record_copy_to_host(
+                gpu.device(),
+                gpu.options().default_staging_options,
+                self.cmd,
+                dst,
+                src,
+                bytes,
+                &mut self.pool.staging,
+                self.scratch,
+                |ring| {
+                    poll_and_reclaim_staging(gpu, timeline, copy_backs, prev_seq, returned_rx, ring)
+                },
+            )
+        }
     }
 
-    unsafe fn copy_on_device(
-        &mut self,
-        _dst: u64,
-        _src: u64,
-        _bytes: usize,
-    ) -> Result<(), GpuError> {
+    unsafe fn copy_on_device(&mut self, dst: u64, src: u64, bytes: usize) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        Err(GpuError::Invalid(
-            "Vulkan device-to-device copies are not implemented yet".into(),
-        ))
+        // SAFETY: caller upholds `LaneEnqueue::copy_on_device`; `self.cmd` is recording on `gpu`.
+        unsafe { record_copy_on_device(self.gpu.device(), self.cmd, dst, src, bytes) }
     }
 
     unsafe fn copy_pitched_on_device(
         &mut self,
-        _dst: u64,
-        _dst_pitch: usize,
-        _src: u64,
-        _src_pitch: usize,
-        _row_bytes: usize,
-        _rows: usize,
+        dst: u64,
+        dst_pitch: usize,
+        src: u64,
+        src_pitch: usize,
+        row_bytes: usize,
+        rows: usize,
     ) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        Err(GpuError::Invalid(
-            "Vulkan pitched copies are not implemented yet".into(),
-        ))
+        // SAFETY: caller upholds `LaneEnqueue::copy_pitched_on_device`; `self.cmd` is recording.
+        unsafe {
+            record_copy_pitched_on_device(
+                self.gpu.device(),
+                self.cmd,
+                dst,
+                dst_pitch,
+                src,
+                src_pitch,
+                row_bytes,
+                rows,
+            )
+        }
     }
 
-    unsafe fn memset(&mut self, _dst: u64, _value: u8, _bytes: usize) -> Result<(), GpuError> {
+    unsafe fn memset(&mut self, dst: u64, value: u8, bytes: usize) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        Err(GpuError::Invalid(
-            "Vulkan memset is not implemented yet".into(),
-        ))
+        // SAFETY: caller upholds `LaneEnqueue::memset`; `self.cmd` is recording and `fill_lut` is live.
+        unsafe {
+            record_memset(
+                self.gpu.device(),
+                self.gpu.fill_lut_buffer(),
+                self.cmd,
+                dst,
+                value,
+                bytes,
+            )
+        }
     }
 
     fn barrier(&mut self) -> Result<(), GpuError> {
@@ -1259,7 +1534,8 @@ impl VulkanStream {
                 }
             };
 
-            let pool_state = CommandPoolState::new(gpu, compute_family, initial_cmds)?;
+            let (copy_backs, returned_rx) = CopyBackQueue::new();
+            let pool_state = CommandPoolState::new(gpu, compute_family, initial_cmds, returned_rx)?;
             let query_pool = query_pool_guard.take();
 
             let queue = Arc::new(VulkanQueue {
@@ -1275,6 +1551,7 @@ impl VulkanStream {
                 lane_gate: SubmitGate::new(),
                 pool_state: UnsafeCell::new(pool_state),
                 allocated_cmds: AtomicUsize::new(initial_cmds),
+                copy_backs: Arc::new(copy_backs),
                 retires: Arc::new(RetireQueue::new()),
             });
 
@@ -1361,6 +1638,9 @@ impl Drop for VulkanStream {
                 cmd_pool: None,
                 query_pool: Some(pool),
                 waits: Vec::new(),
+                staging: None,
+                copy_backs: None,
+                returned_rx: None,
                 retires: None,
             });
         }
@@ -1399,17 +1679,26 @@ impl Stream for VulkanStream {
         let retire_seq = self.retire.next_seq();
         let kept = &mut self.kept;
         let gpu = &self.gpu;
-        let (result, _) = self.queue.submit_recorded(&[], |cmd| {
-            let mut enqueue = VulkanEnqueue {
-                gpu,
-                cmd,
-                keep: KeepDest::Stream {
-                    seq: retire_seq,
-                    kept,
-                },
-            };
-            f(&mut enqueue)
-        })?;
+        let timeline = &self.queue.timeline;
+        let copy_backs = &self.queue.copy_backs;
+        let (result, _) = self
+            .queue
+            .submit_recorded(&[], |cmd, pool, scratch, prev_seq| {
+                let mut enqueue = VulkanEnqueue {
+                    gpu,
+                    timeline,
+                    copy_backs,
+                    prev_seq,
+                    cmd,
+                    pool,
+                    scratch,
+                    keep: KeepDest::Stream {
+                        seq: retire_seq,
+                        kept,
+                    },
+                };
+                f(&mut enqueue)
+            })?;
         Ok(result)
     }
 
@@ -1454,7 +1743,7 @@ impl Stream for VulkanStream {
             ));
         };
         let first_query = (span.slot() as u32) * 2;
-        let recorded = self.queue.submit_recorded(&[], |cmd| {
+        let recorded = self.queue.submit_recorded(&[], |cmd, _, _, _| {
             // SAFETY: `cmd` is recording on `self.gpu`; `pool` has `2 * spans` slots and
             // `first_query..first_query + 2` is exclusively owned by `span`.
             unsafe {
@@ -1493,7 +1782,7 @@ impl Stream for VulkanStream {
             ));
         };
         let end_query = (slot as u32) * 2 + 1;
-        let ((), marker) = self.queue.submit_recorded(&[], |cmd| {
+        let ((), marker) = self.queue.submit_recorded(&[], |cmd, _, _, _| {
             // SAFETY: `cmd` is recording on `self.gpu`; `end_query` was reset by `span_begin`.
             unsafe {
                 self.gpu.cmd_write_timestamp2(

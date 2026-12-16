@@ -8,7 +8,9 @@ use euhedral_core::utils::spin_wait::await_while;
 use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{FailureDomain, LaneId};
-use euhedral_memory::vulkan::{StagingRingOptions, VulkanDevice, VulkanDeviceOptions, ash, vk};
+use euhedral_memory::vulkan::{
+    StagingChunk, StagingRing, StagingRingOptions, VulkanDevice, VulkanDeviceOptions, ash, vk,
+};
 
 use crate::{
     DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, POISONED_STATUS, Poison, Rerecorded,
@@ -20,6 +22,7 @@ use super::graph::{VulkanGraph, VulkanSequence};
 use super::module::{VulkanKernel, VulkanModule};
 use super::retire::RetireQueue;
 use super::stream::{TimelineState, VulkanQueue, VulkanStream};
+use super::transfer::{CopyBackQueue, FillPatternLut};
 
 /// Default number of primary command buffers preallocated per opened lane.
 pub const DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE: usize = 8;
@@ -213,8 +216,9 @@ impl LaneRegistry {
     }
 }
 
-/// Vulkan pool handles and peer timeline references deferred for non-blocking destruction once
-/// `timeline` reaches `target_seq` (or on `VK_ERROR_DEVICE_LOST`).
+/// Vulkan pool handles, staging rings, pending host copy-backs, and peer timeline references
+/// deferred for non-blocking destruction once `timeline` reaches `target_seq` (or on
+/// `VK_ERROR_DEVICE_LOST`).
 pub(crate) struct DeferredDestroy {
     pub(crate) timeline: Arc<TimelineState>,
     pub(crate) target_seq: u64,
@@ -225,6 +229,13 @@ pub(crate) struct DeferredDestroy {
         reason = "held to keep peer VkSemaphores alive until target_seq retires"
     )]
     pub(crate) waits: Vec<Arc<TimelineState>>,
+    #[allow(
+        dead_code,
+        reason = "held to keep in-flight StagingRing VkBuffer/VkDeviceMemory alive until target_seq retires"
+    )]
+    pub(crate) staging: Option<StagingRing>,
+    pub(crate) copy_backs: Option<Arc<CopyBackQueue<StagingChunk>>>,
+    pub(crate) returned_rx: Option<Consumer<StagingChunk, Single>>,
     pub(crate) retires: Option<Arc<RetireQueue>>,
 }
 
@@ -285,7 +296,7 @@ impl DeferredDestroyQueue {
         if let Some(code) = first_err {
             let _ = gpu.fail("vkGetSemaphoreCounterValue", code);
         }
-        let lost = observed_device_lost || gpu.is_device_lost();
+        let lost = observed_device_lost || gpu.is_device_lost() || gpu.poison.get().is_some();
         for (retires, completed) in finished_retires {
             if lost {
                 retires.fail_all(POISONED_STATUS);
@@ -312,12 +323,20 @@ impl DeferredDestroyQueue {
             state
                 .incoming_rx
                 .drain(|entry| state.pending.push(entry), u64::MAX);
+            let copy_backs: Vec<Arc<CopyBackQueue<StagingChunk>>> = state
+                .pending
+                .iter()
+                .filter_map(|entry| entry.copy_backs.clone())
+                .collect();
             let retires: Vec<Arc<RetireQueue>> = state
                 .pending
                 .iter()
                 .filter_map(|entry| entry.retires.clone())
                 .collect();
             guard.release_seq_cst();
+            for cb in copy_backs {
+                cb.discard_all();
+            }
             for q in retires {
                 q.fail_all(code);
             }
@@ -338,9 +357,13 @@ impl DeferredDestroyQueue {
                 retires.drain_completed(completed);
             }
         }
-        // Any remaining entries still had in-flight GPU work when `VulkanGpu` dropped; fail their
-        // pending retirement notifications without destroying in-flight pools.
+        // Any remaining entries still had in-flight GPU work when `VulkanGpu` dropped; discard
+        // pending host copy-backs without touching user memory and fail pending retirement
+        // notifications without destroying in-flight pools.
         for entry in state.pending.drain(..) {
+            if let Some(cb) = entry.copy_backs {
+                cb.discard_all();
+            }
             if let Some(retires) = entry.retires {
                 retires.fail_all(POISONED_STATUS);
             }
@@ -365,8 +388,27 @@ fn sweep_deferred_entries(
             Some(state.pending[idx].target_seq)
         } else {
             match state.pending[idx].timeline.poll_nonblocking_raw(device) {
-                Ok(completed) if completed >= state.pending[idx].target_seq => Some(completed),
-                Ok(_) => None,
+                Ok(hw_raw) => {
+                    let target_seq = state.pending[idx].target_seq;
+                    let completed = hw_raw.min(target_seq);
+                    let (visible, cb_failed) = match &state.pending[idx].copy_backs {
+                        Some(cb) => (cb.drain_through(completed), cb.is_failed()),
+                        None => (completed, false),
+                    };
+                    if let Some(rx) = &mut state.pending[idx].returned_rx {
+                        rx.drain(|_chunk| {}, u64::MAX);
+                    }
+                    if completed >= target_seq && (visible >= target_seq || cb_failed) {
+                        Some(visible)
+                    } else {
+                        if visible > 0
+                            && let Some(retires) = &state.pending[idx].retires
+                        {
+                            finished_retires.push((retires.clone(), visible));
+                        }
+                        None
+                    }
+                }
                 Err(code) => {
                     if first_err.is_none() || (is_fault(code) && !first_err.is_some_and(is_fault)) {
                         first_err = Some(code);
@@ -382,7 +424,13 @@ fn sweep_deferred_entries(
         };
 
         if let Some(completed) = ready_completed {
-            let entry = state.pending.swap_remove(idx);
+            let mut entry = state.pending.swap_remove(idx);
+            if device_lost && let Some(cb) = &entry.copy_backs {
+                cb.discard_all();
+            }
+            if let Some(rx) = &mut entry.returned_rx {
+                rx.drain(|_chunk| {}, u64::MAX);
+            }
             if let Some(cmd_pool) = entry.cmd_pool {
                 // SAFETY: `completed >= entry.target_seq` or `VK_ERROR_DEVICE_LOST`; all submitted
                 // command buffers from `cmd_pool` have completed on the GPU.
@@ -396,6 +444,9 @@ fn sweep_deferred_entries(
             if let Some(retires) = entry.retires {
                 finished_retires.push((retires, completed));
             }
+            drop(entry.staging);
+            drop(entry.copy_backs);
+            drop(entry.returned_rx);
             drop(entry.waits);
             drop(entry.timeline);
         } else {
@@ -425,6 +476,7 @@ pub struct VulkanGpu {
     attributes: DeviceAttributes,
     /// Per-physical-`vk::Queue` submission gate deduplicated by raw queue handle.
     queue_gates: Vec<(vk::Queue, Arc<SubmitGate>)>,
+    fill_lut: FillPatternLut,
     registry: LaneRegistry,
     deferred: DeferredDestroyQueue,
 }
@@ -506,6 +558,8 @@ impl VulkanGpu {
             max_threads_per_multiprocessor: props.max_compute_work_group_invocations.max(1),
         };
 
+        let fill_lut = FillPatternLut::new(device.clone())?;
+
         Ok(Arc::new(Self {
             device,
             options: options.clone(),
@@ -515,6 +569,7 @@ impl VulkanGpu {
             failure_domain: FailureDomain::new(),
             attributes,
             queue_gates,
+            fill_lut,
             registry: LaneRegistry::new(),
             deferred: DeferredDestroyQueue::new(),
         }))
@@ -548,6 +603,11 @@ impl VulkanGpu {
     /// Returns the underlying `ash::Device`.
     pub fn raw_device(&self) -> &ash::Device {
         self.device.raw_device()
+    }
+
+    /// Returns the 1024-byte `TRANSFER_SRC` fill-pattern lookup buffer used for unaligned `memset`.
+    pub fn fill_lut_buffer(&self) -> vk::Buffer {
+        self.fill_lut.raw_buffer()
     }
 
     /// Returns the shared [`FailureDomain`] for all lanes opened on this device.
