@@ -840,12 +840,12 @@ impl<T: Transport> StageEngineShared<T> {
             return;
         }
         if self.forced_closed.load(Ordering::Acquire) {
+            self.finish_pending(1);
             give_up(
                 frame,
                 self.dead_letters.as_ref(),
                 DeadLetterReason::SourceDropped,
             );
-            self.finish_pending(1);
             return;
         }
         let _ = self.completed_producer.offer(frame);
@@ -2962,9 +2962,9 @@ fn retire_quantum<T: Transport>(
 
     if matches!(outcome, QuantumOutcome::Killed) || shared.forced_closed.load(Ordering::Acquire) {
         drop(cancel);
-        drop(then);
         drop(workflow);
         shared.finish_pending(1);
+        drop(then);
         return;
     }
 

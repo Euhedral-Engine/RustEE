@@ -833,6 +833,122 @@ fn request_complete_gracefully_from_downstream_push_completes_cleanly() {
     assert_eq!(fired.load(Ordering::SeqCst), 1);
 }
 
+struct DropPendingCheckFrame {
+    io: Arc<AsyncIo>,
+    pending_on_drop: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Frame for DropPendingCheckFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        Ok(())
+    }
+}
+
+impl Drop for DropPendingCheckFrame {
+    fn drop(&mut self) {
+        self.pending_on_drop
+            .store(self.io.pending(), Ordering::SeqCst);
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn forced_complete_decrements_pending_before_giving_up_frames() {
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+
+    // 1. push_completed forced_closed fast path: io.complete() runs before ReapSink::emit calls
+    //    push_completed, which immediately gives up the frame.
+    let io = AsyncIo::unattached(options.clone()).expect("open unattached");
+    let pending_on_drop = Arc::new(AtomicUsize::new(usize::MAX));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"xy").expect("write xy");
+    let (io_cb, pending_cb, dropped_cb) = (io.clone(), pending_on_drop.clone(), dropped.clone());
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(move |done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            io_cb.complete();
+            FrameBox::new(
+                FrameHeader::new(815),
+                DropPendingCheckFrame {
+                    io: io_cb,
+                    pending_on_drop: pending_cb,
+                    dropped: dropped_cb,
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        pending_on_drop.load(Ordering::SeqCst),
+        0,
+        "push_completed must decrement pending before giving up frame on forced close"
+    );
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+
+    // 2. drain_completed_give_up path: frame is reaped into completed_consumer, then io.complete()
+    //    gives it up.
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    let pending_on_drop = Arc::new(AtomicUsize::new(usize::MAX));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"zw").expect("write zw");
+    let (io_cb, pending_cb, dropped_cb) = (io.clone(), pending_on_drop.clone(), dropped.clone());
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(move |done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(816),
+                DropPendingCheckFrame {
+                    io: io_cb,
+                    pending_on_drop: pending_cb,
+                    dropped: dropped_cb,
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(io.pending(), 1);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    io.complete();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        pending_on_drop.load(Ordering::SeqCst),
+        0,
+        "drain_completed_give_up must decrement pending before giving up frame"
+    );
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+}
+
 /// A callback that counts its runs, after checking that no operation of `io` is still pending.
 fn counting(io: &Arc<AsyncIo>, count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
     let (io, count) = (Arc::downgrade(io), count.clone());
