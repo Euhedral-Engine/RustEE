@@ -12,6 +12,7 @@ use euhedral_memory::vulkan::{
     StagingRing, StagingRingOptions, VulkanDevice, VulkanDeviceOptions, ash, vk,
 };
 
+use crate::lanes::hold::Frozen;
 use crate::{
     Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Kernel, Launch, POISONED_STATUS,
     Poison, Rerecorded, Stream, StreamOptions, SubmitGate,
@@ -246,6 +247,11 @@ pub(crate) struct DeferredDestroy {
         reason = "held to keep in-flight graph staging buffer alive until target_seq retires"
     )]
     pub(crate) graph_staging: Option<Arc<GraphStagingBacking>>,
+    #[allow(
+        dead_code,
+        reason = "held to keep recorded host buffers alive until target_seq retires"
+    )]
+    pub(crate) kept: Frozen,
     pub(crate) copy_backs: Option<Arc<CopyBackQueue<VulkanCopyBackSource>>>,
     pub(crate) returned_rx: Option<Consumer<VulkanCopyBackSource, Single>>,
     pub(crate) retires: Option<Arc<RetireQueue>>,
@@ -480,6 +486,7 @@ fn sweep_deferred_entries(
             }
             drop(entry.staging);
             drop(entry.graph_staging);
+            drop(entry.kept);
             drop(entry.copy_backs);
             drop(entry.returned_rx);
             drop(entry.pipelines);

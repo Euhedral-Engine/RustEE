@@ -22,6 +22,7 @@ use euhedral_memory::vulkan::{
 use crate::GpuError;
 use crate::api::check_pitched;
 
+use super::device::VulkanGpu;
 use super::error::{from_vulkan, is_fault};
 use super::module::PipelineHandle;
 
@@ -314,7 +315,7 @@ impl Drop for GraphStagingBacking {
 
 impl GraphStagingBacking {
     pub(crate) fn new(
-        device: Arc<VulkanDevice>,
+        gpu: &VulkanGpu,
         size: usize,
         with_device_address: bool,
     ) -> Result<Arc<Self>, GpuError> {
@@ -324,7 +325,8 @@ impl GraphStagingBacking {
                 isize::MAX
             )));
         }
-        let raw_dev = device.raw_device();
+        let device = gpu.device().clone();
+        let raw_dev = gpu.raw_device();
         let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         if with_device_address {
             usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -335,7 +337,7 @@ impl GraphStagingBacking {
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: `raw_dev` is live and `buf_info` has positive size.
         let buffer = unsafe { raw_dev.create_buffer(&buf_info, None) }
-            .map_err(|code| from_vulkan(VulkanError::classify("vkCreateBuffer", code)))?;
+            .map_err(|code| gpu.check("vkCreateBuffer", code).unwrap_err())?;
 
         // SAFETY: `buffer` belongs to `raw_dev`.
         let req = unsafe { raw_dev.get_buffer_memory_requirements(buffer) };
@@ -371,7 +373,7 @@ impl GraphStagingBacking {
         .map_err(|code| {
             // SAFETY: `buffer` is unbound and unused.
             unsafe { raw_dev.destroy_buffer(buffer, None) };
-            from_vulkan(VulkanError::classify("vkAllocateMemory", code))
+            gpu.check("vkAllocateMemory", code).unwrap_err()
         })?;
 
         // SAFETY: `buffer` and `memory` were freshly created with matching requirements.
@@ -381,10 +383,7 @@ impl GraphStagingBacking {
                 raw_dev.destroy_buffer(buffer, None);
                 raw_dev.free_memory(memory, None);
             }
-            return Err(from_vulkan(VulkanError::classify(
-                "vkBindBufferMemory",
-                code,
-            )));
+            return Err(gpu.check("vkBindBufferMemory", code).unwrap_err());
         }
 
         let device_addr = if with_device_address {
@@ -428,7 +427,7 @@ impl GraphStagingBacking {
                     raw_dev.destroy_buffer(buffer, None);
                     raw_dev.free_memory(memory, None);
                 }
-                return Err(from_vulkan(VulkanError::classify("vkMapMemory", code)));
+                return Err(gpu.check("vkMapMemory", code).unwrap_err());
             }
         };
 

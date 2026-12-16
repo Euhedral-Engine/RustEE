@@ -161,6 +161,19 @@ pub(crate) enum GraphSubmitOutcome {
     },
 }
 
+/// Failure classification returned by [`VulkanQueue::submit_graph_replay`] so callers know whether
+/// the submitted instance reached a device queue and whether `timeline` was signaled.
+pub(crate) enum GraphSubmitFailure {
+    /// No `vkQueueSubmit2` reached a device queue; the instance may be recycled or destroyed now.
+    BeforeSubmit,
+    /// At least one `vkQueueSubmit2` ran and a best-effort join signaled the lane's timeline at
+    /// `seq`; the instance must stay alive until `seq` retires.
+    PartialSignaled(u64),
+    /// At least one `vkQueueSubmit2` ran without signaling the lane's timeline; the instance and
+    /// `kept_waits` must never be recycled or destroyed unless the device is lost.
+    PartialUnsignaled { kept_waits: Vec<Arc<TimelineState>> },
+}
+
 struct InFlightCmd {
     seq: u64,
     cmd: Option<vk::CommandBuffer>,
@@ -992,8 +1005,8 @@ impl VulkanQueue {
             vk::Semaphore,
             u64,
         ) -> GraphSubmitOutcome,
-    ) -> Result<u64, (GpuError, Option<u64>)> {
-        let locked: Result<(u64, u64, Option<vk::Result>), (LockedError, Option<u64>)> = {
+    ) -> Result<u64, (GpuError, GraphSubmitFailure)> {
+        let locked: Result<(u64, u64, Option<vk::Result>), (LockedError, GraphSubmitFailure)> = {
             let _lane_guard = self.lane_gate.enter_exclusive();
             // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
             let state = unsafe { &mut *self.pool_state.get() };
@@ -1006,10 +1019,10 @@ impl VulkanQueue {
                 .map(|raw| raw.min(prev_seq))
                 .map_err(|code| LockedError::VkFail("vkGetSemaphoreCounterValue", code))
             {
-                Err(err) => Err((err, None)),
+                Err(err) => Err((err, GraphSubmitFailure::BeforeSubmit)),
                 Ok(completed) => {
                     if let Err(err) = self.gpu.poison.check() {
-                        Err((LockedError::Gpu(err), None))
+                        Err((LockedError::Gpu(err), GraphSubmitFailure::BeforeSubmit))
                     } else {
                         let _ = self.copy_backs.drain_through(completed);
                         let reset_err = state.recycle(device, completed);
@@ -1076,9 +1089,10 @@ impl VulkanQueue {
                                 self.timeline.set_issued(seq);
                                 Ok((seq, completed, reset_err))
                             }
-                            GraphSubmitOutcome::FailedBeforeSubmit(call, code) => {
-                                Err((LockedError::VkCall(call, code), None))
-                            }
+                            GraphSubmitOutcome::FailedBeforeSubmit(call, code) => Err((
+                                LockedError::VkCall(call, code),
+                                GraphSubmitFailure::BeforeSubmit,
+                            )),
                             GraphSubmitOutcome::FailedPartial {
                                 call,
                                 code,
@@ -1095,9 +1109,15 @@ impl VulkanQueue {
                                         });
                                     }
                                     self.timeline.set_issued(seq);
-                                    Err((LockedError::VkCall(call, code), Some(seq)))
+                                    Err((
+                                        LockedError::VkCall(call, code),
+                                        GraphSubmitFailure::PartialSignaled(seq),
+                                    ))
                                 } else {
-                                    Err((LockedError::VkFail(call, code), None))
+                                    Err((
+                                        LockedError::VkFail(call, code),
+                                        GraphSubmitFailure::PartialUnsignaled { kept_waits },
+                                    ))
                                 }
                             }
                         }
@@ -1120,7 +1140,7 @@ impl VulkanQueue {
                 }
                 Ok(seq)
             }
-            Err((locked_err, partial_seq)) => Err((locked_err.resolve(&self.gpu), partial_seq)),
+            Err((locked_err, failure)) => Err((locked_err.resolve(&self.gpu), failure)),
         }
     }
 
@@ -1218,6 +1238,7 @@ impl Drop for VulkanQueue {
                 pipelines,
                 staging: state.staging.take(),
                 graph_staging: None,
+                kept: None,
                 copy_backs,
                 returned_rx: state.returned_rx.take(),
                 retires: Some(self.retires.clone()),
@@ -2021,6 +2042,7 @@ impl Drop for VulkanStream {
                 pipelines: Vec::new(),
                 staging: None,
                 graph_staging: None,
+                kept: None,
                 copy_backs: None,
                 returned_rx: None,
                 retires: None,

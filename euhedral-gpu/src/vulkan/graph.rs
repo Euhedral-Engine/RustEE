@@ -27,7 +27,9 @@ use crate::{
 use super::barrier::{MemoryBarrier, record_barrier};
 use super::device::{DeferredDestroy, VulkanGpu};
 use super::module::{PipelineHandle, VulkanArgsMode, VulkanKernel};
-use super::stream::{GraphSubmitOutcome, ResolvedWait, TimelineState, VulkanQueue, VulkanStream};
+use super::stream::{
+    GraphSubmitFailure, GraphSubmitOutcome, ResolvedWait, TimelineState, VulkanQueue, VulkanStream,
+};
 use super::transfer::{
     CopyBackChunk, CopyBackQueue, GraphStagingBacking, GraphStagingSlice, VulkanCopyBackSource,
     plan_memset, record_copy_on_device, record_copy_pitched_on_device, record_memset,
@@ -956,7 +958,7 @@ impl RecordedInstance {
             });
             if !reusable {
                 self.staging = Some(GraphStagingBacking::new(
-                    device.clone(),
+                    gpu,
                     staging_bytes,
                     need_device_addr,
                 )?);
@@ -1282,12 +1284,14 @@ impl RecordedInstance {
     }
 
     /// Moves all Vulkan handles into a [`DeferredDestroy`] entry to be freed non-blockingly once
-    /// `timeline` reaches `target_seq`.
+    /// `timeline` reaches `target_seq` (or on `VK_ERROR_DEVICE_LOST`).
     fn into_deferred(
         self,
         timeline: Arc<TimelineState>,
         target_seq: u64,
         copy_backs: Option<Arc<CopyBackQueue<VulkanCopyBackSource>>>,
+        waits: Vec<Arc<TimelineState>>,
+        kept: Frozen,
     ) -> DeferredDestroy {
         let mut pools_iter = self.cmd_pools.into_iter().map(|(_, pool)| pool);
         let cmd_pool = pools_iter.next();
@@ -1305,10 +1309,11 @@ impl RecordedInstance {
             extra_cmd_pools,
             semaphores,
             query_pool: None,
-            waits: Vec::new(),
+            waits,
             pipelines: self.pipelines,
             staging: None,
             graph_staging: self.staging,
+            kept,
             copy_backs,
             returned_rx: None,
             retires: None,
@@ -1412,6 +1417,7 @@ struct InFlightInstance {
     copy_backs: Arc<CopyBackQueue<VulkanCopyBackSource>>,
     seq: u64,
     has_dtoh: bool,
+    kept: Frozen,
     instance: RecordedInstance,
 }
 
@@ -1450,43 +1456,7 @@ impl fmt::Debug for VulkanGraph {
 
 impl Drop for VulkanGraph {
     fn drop(&mut self) {
-        let raw_dev = self.gpu.raw_device();
-        let device_lost = self.gpu.is_device_lost();
-        while let Some(inst) = self.free_instances.poll() {
-            inst.destroy_now(raw_dev);
-        }
-        while let Some(entry) = self.in_flight.poll() {
-            let ready = if device_lost {
-                true
-            } else {
-                match entry.timeline.poll_nonblocking_raw(raw_dev) {
-                    Ok(hw_raw) => {
-                        let completed = hw_raw.min(entry.timeline.issued());
-                        if entry.has_dtoh {
-                            let visible = entry.copy_backs.drain_through(completed);
-                            completed >= entry.seq
-                                && (visible >= entry.seq || entry.copy_backs.is_failed())
-                        } else {
-                            completed >= entry.seq
-                        }
-                    }
-                    Err(code) => {
-                        let _ = self.gpu.fail("vkGetSemaphoreCounterValue", code);
-                        self.gpu.is_device_lost()
-                    }
-                }
-            };
-            if ready {
-                entry.instance.destroy_now(raw_dev);
-            } else {
-                let copy_backs = entry.has_dtoh.then_some(entry.copy_backs);
-                self.gpu.defer_destroy(entry.instance.into_deferred(
-                    entry.timeline,
-                    entry.seq,
-                    copy_backs,
-                ));
-            }
-        }
+        self.retire_all_instances_nonblocking();
     }
 }
 
@@ -1520,10 +1490,18 @@ impl VulkanGraph {
             let Some(entry) = self.in_flight.poll() else {
                 break;
             };
-            let hw_raw = entry
-                .timeline
-                .poll_nonblocking_raw(raw_dev)
-                .map_err(|code| self.gpu.fail("vkGetSemaphoreCounterValue", code))?;
+            let hw_raw = match entry.timeline.poll_nonblocking_raw(raw_dev) {
+                Ok(hw_raw) => hw_raw,
+                Err(code) => {
+                    let err = self.gpu.fail("vkGetSemaphoreCounterValue", code);
+                    if self.gpu.is_device_lost() {
+                        entry.instance.destroy_now(raw_dev);
+                    } else {
+                        let _ = self.in_flight.offer(entry);
+                    }
+                    return Err(err);
+                }
+            };
             let completed = hw_raw.min(entry.timeline.issued());
             let ready = if entry.has_dtoh {
                 let visible = entry.copy_backs.drain_through(completed);
@@ -1532,6 +1510,7 @@ impl VulkanGraph {
                 completed >= entry.seq
             };
             if ready {
+                drop(entry.kept);
                 let _ = self.free_instances.offer(entry.instance);
             } else {
                 let _ = self.in_flight.offer(entry);
@@ -1585,8 +1564,8 @@ impl VulkanGraph {
     }
 
     /// Submits `inst` on `lane` after `explicit_waits` and `extra_waits`, returning the issued
-    /// timeline sequence on `lane`. On error, returns `(err, partial_seq)` where `partial_seq`
-    /// indicates a partial submission that already reached the GPU and must not be destroyed early.
+    /// timeline sequence on `lane`. On error, returns `(err, failure)` classifying whether any
+    /// queue submission reached the device and whether the lane's timeline was signaled.
     fn submit_instance(
         gpu: &VulkanGpu,
         aux_queues: &[AuxQueue],
@@ -1595,9 +1574,11 @@ impl VulkanGraph {
         explicit_waits: Vec<ResolvedWait>,
         extra_waits: Vec<ResolvedWait>,
         inst: &mut RecordedInstance,
-    ) -> Result<u64, (GpuError, Option<u64>)> {
+    ) -> Result<u64, (GpuError, GraphSubmitFailure)> {
         inst.refresh_htod_staging();
-        let dtoh_chunks = inst.build_dtoh_chunks().map_err(|e| (e, None))?;
+        let dtoh_chunks = inst
+            .build_dtoh_chunks()
+            .map_err(|e| (e, GraphSubmitFailure::BeforeSubmit))?;
         let has_aux = plan.has_aux_segments();
 
         lane.submit_graph_replay(
@@ -1677,22 +1658,35 @@ impl VulkanGraph {
                     copy_backs: lane.copy_backs().clone(),
                     seq,
                     has_dtoh,
+                    kept: self.kept.clone(),
                     instance: inst,
                 });
                 Ok(seq)
             }
-            Err((err, Some(partial_seq))) => {
-                // Partial submit already signaled `partial_seq`; keep instance alive until retired.
+            Err((err, GraphSubmitFailure::PartialSignaled(partial_seq))) => {
+                // Partial submit already signaled `partial_seq`; keep instance and recorded
+                // buffers alive until retired.
                 let _ = self.in_flight.offer(InFlightInstance {
                     timeline: lane.timeline().clone(),
                     copy_backs: lane.copy_backs().clone(),
                     seq: partial_seq,
                     has_dtoh: false,
+                    kept: self.kept.clone(),
                     instance: inst,
                 });
                 Err(err)
             }
-            Err((err, None)) => {
+            Err((err, GraphSubmitFailure::PartialUnsignaled { kept_waits })) => {
+                defer_partial_unsignaled(
+                    &self.gpu,
+                    lane.timeline().clone(),
+                    inst,
+                    kept_waits,
+                    self.kept.clone(),
+                );
+                Err(err)
+            }
+            Err((err, GraphSubmitFailure::BeforeSubmit)) => {
                 if self.gpu.is_device_lost() {
                     inst.destroy_now(self.gpu.raw_device());
                 } else {
@@ -1783,15 +1777,21 @@ impl VulkanGraph {
             &mut inst,
         ) {
             Ok(seq) => seq,
-            Err((err, Some(partial_seq))) => {
+            Err((err, GraphSubmitFailure::PartialSignaled(partial_seq))) => {
                 gpu.defer_destroy(inst.into_deferred(
                     primary.timeline().clone(),
                     partial_seq,
                     None,
+                    Vec::new(),
+                    kept,
                 ));
                 return Err(err);
             }
-            Err((err, None)) => {
+            Err((err, GraphSubmitFailure::PartialUnsignaled { kept_waits })) => {
+                defer_partial_unsignaled(gpu, primary.timeline().clone(), inst, kept_waits, kept);
+                return Err(err);
+            }
+            Err((err, GraphSubmitFailure::BeforeSubmit)) => {
                 inst.destroy_now(gpu.raw_device());
                 return Err(err);
             }
@@ -1803,6 +1803,7 @@ impl VulkanGraph {
             copy_backs: primary.copy_backs().clone(),
             seq,
             has_dtoh,
+            kept: kept.clone(),
             instance: inst,
         });
 
@@ -1909,19 +1910,34 @@ impl VulkanGraph {
                 &mut inst,
             ) {
                 Ok(seq) => seq,
-                Err((err, Some(partial_seq))) => {
+                Err((err, GraphSubmitFailure::PartialSignaled(partial_seq))) => {
                     let _ = self.in_flight.offer(InFlightInstance {
                         timeline: primary.timeline().clone(),
                         copy_backs: primary.copy_backs().clone(),
                         seq: partial_seq,
                         has_dtoh: false,
+                        kept: new_frozen,
                         instance: inst,
                     });
                     return Err(err);
                 }
-                Err((err, None)) => {
-                    inst.plan_gen = 0;
-                    let _ = self.free_instances.offer(inst);
+                Err((err, GraphSubmitFailure::PartialUnsignaled { kept_waits })) => {
+                    defer_partial_unsignaled(
+                        &self.gpu,
+                        primary.timeline().clone(),
+                        inst,
+                        kept_waits,
+                        new_frozen,
+                    );
+                    return Err(err);
+                }
+                Err((err, GraphSubmitFailure::BeforeSubmit)) => {
+                    if self.gpu.is_device_lost() {
+                        inst.destroy_now(self.gpu.raw_device());
+                    } else {
+                        inst.plan_gen = 0;
+                        let _ = self.free_instances.offer(inst);
+                    }
                     return Err(err);
                 }
             };
@@ -1934,6 +1950,7 @@ impl VulkanGraph {
                 copy_backs: primary.copy_backs().clone(),
                 seq,
                 has_dtoh,
+                kept: self.kept.clone(),
                 instance: inst,
             });
             sync_aux_lanes_after_record(lanes, &self.plan, seq)?;
@@ -1960,15 +1977,27 @@ impl VulkanGraph {
             &mut fresh,
         ) {
             Ok(seq) => seq,
-            Err((err, Some(partial_seq))) => {
+            Err((err, GraphSubmitFailure::PartialSignaled(partial_seq))) => {
                 self.gpu.defer_destroy(fresh.into_deferred(
                     primary.timeline().clone(),
                     partial_seq,
                     None,
+                    Vec::new(),
+                    new_frozen,
                 ));
                 return Err(err);
             }
-            Err((err, None)) => {
+            Err((err, GraphSubmitFailure::PartialUnsignaled { kept_waits })) => {
+                defer_partial_unsignaled(
+                    &self.gpu,
+                    primary.timeline().clone(),
+                    fresh,
+                    kept_waits,
+                    new_frozen,
+                );
+                return Err(err);
+            }
+            Err((err, GraphSubmitFailure::BeforeSubmit)) => {
                 fresh.destroy_now(self.gpu.raw_device());
                 return Err(err);
             }
@@ -1985,6 +2014,7 @@ impl VulkanGraph {
             copy_backs: primary.copy_backs().clone(),
             seq,
             has_dtoh,
+            kept: self.kept.clone(),
             instance: fresh,
         });
         sync_aux_lanes_after_record(lanes, &self.plan, seq)?;
@@ -1993,7 +2023,7 @@ impl VulkanGraph {
 
     fn retire_all_instances_nonblocking(&mut self) {
         let raw_dev = self.gpu.raw_device();
-        let device_lost = self.gpu.is_device_lost();
+        let mut device_lost = self.gpu.is_device_lost();
         while let Some(inst) = self.free_instances.poll() {
             inst.destroy_now(raw_dev);
         }
@@ -2014,18 +2044,22 @@ impl VulkanGraph {
                     }
                     Err(code) => {
                         let _ = self.gpu.fail("vkGetSemaphoreCounterValue", code);
-                        self.gpu.is_device_lost()
+                        device_lost = self.gpu.is_device_lost();
+                        device_lost
                     }
                 }
             };
             if ready {
                 entry.instance.destroy_now(raw_dev);
+                drop(entry.kept);
             } else {
                 let copy_backs = entry.has_dtoh.then_some(entry.copy_backs);
                 self.gpu.defer_destroy(entry.instance.into_deferred(
                     entry.timeline,
                     entry.seq,
                     copy_backs,
+                    Vec::new(),
+                    entry.kept,
                 ));
             }
         }
@@ -2138,6 +2172,26 @@ impl Graph for VulkanGraph {
 fn next_plan_gen(current: u64) -> u64 {
     let next = current.wrapping_add(1);
     if next == 0 { 1 } else { next }
+}
+
+/// Retains an instance whose partial submission reached a device queue without signaling the
+/// primary timeline: destroys handles immediately only when `VK_ERROR_DEVICE_LOST` was observed,
+/// otherwise defers with `target_seq = u64::MAX` so in-flight handles, waited peer timelines, and
+/// kept host buffers are never freed prematurely.
+fn defer_partial_unsignaled(
+    gpu: &VulkanGpu,
+    timeline: Arc<TimelineState>,
+    inst: RecordedInstance,
+    kept_waits: Vec<Arc<TimelineState>>,
+    kept: Frozen,
+) {
+    if gpu.is_device_lost() {
+        inst.destroy_now(gpu.raw_device());
+        drop(kept_waits);
+        drop(kept);
+    } else {
+        gpu.defer_destroy(inst.into_deferred(timeline, u64::MAX, None, kept_waits, kept));
+    }
 }
 
 fn collect_aux_queues(lanes: &[&VulkanQueue]) -> Vec<AuxQueue> {

@@ -10,7 +10,7 @@
     reason = "integration test fixtures use bounded hang guards and drop-tracking counters"
 )]
 
-use std::cell::Cell;
+use std::cell::{Cell, UnsafeCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -501,11 +501,6 @@ fn build_spilled_add_spirv(entry_name: &str, weight_count: u32) -> Vec<u8> {
     b.finish()
 }
 
-fn u32_as_bytes(slice: &[u32]) -> &[u8] {
-    // SAFETY: `u32` has no padding or uninitialized bytes and alignment 1 is always valid.
-    unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice)) }
-}
-
 fn u32_as_bytes_mut(slice: &mut [u32]) -> &mut [u8] {
     // SAFETY: `u32` is plain data and every byte pattern is valid.
     unsafe {
@@ -589,8 +584,10 @@ fn single_stream_record_replay_and_back_to_back_pooled_replays() {
         }
     }
 
-    // Unpinned host input (16 bytes -> 4 u32s) and unpinned host output (64 u32s).
-    let unpinned_in: Box<[u32; 4]> = Box::new([100, 200, 300, 400]);
+    // Unpinned host input (16 bytes -> 4 u32s, mutated in place across replays to verify
+    // `refresh_htod_staging`) and unpinned host output (64 u32s).
+    let unpinned_in: Box<UnsafeCell<[u32; 4]>> = Box::new(UnsafeCell::new([100, 200, 300, 400]));
+    let unpinned_in_ptr = unpinned_in.get().cast::<u8>() as *const u8;
     let mut unpinned_out: Box<[u32; N]> = Box::new([0u32; N]);
     let unpinned_out_ptr = u32_as_bytes_mut(&mut *unpinned_out).as_mut_ptr();
 
@@ -602,7 +599,8 @@ fn single_stream_record_replay_and_back_to_back_pooled_replays() {
     let geom = Launch::linear(N as u32, 64);
 
     // Record once (which also runs once for real):
-    // 1. memset dev_scratch to 0x00, copy pinned_in -> dev_buf, unpinned_in -> dev_scratch[0..16]
+    // 1. memset dev_scratch to 0x00, transfer-to-transfer barrier, copy pinned_in -> dev_buf and
+    //    unpinned_in -> dev_scratch[0..16]
     // 2. barrier
     // 3. add_k(+5) on dev_buf
     // 4. barrier
@@ -615,8 +613,9 @@ fn single_stream_record_replay_and_back_to_back_pooled_replays() {
                 // SAFETY: all device, pinned, and boxed host buffers outlive the graph and settle below.
                 unsafe {
                     e.memset(dev_scratch.addr, 0x00, BYTES)?;
+                    e.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
                     e.copy_to_device(dev_buf.addr, pinned_in.addr as *const u8, BYTES)?;
-                    e.copy_to_device(dev_scratch.addr, u32_as_bytes(&*unpinned_in).as_ptr(), 16)?;
+                    e.copy_to_device(dev_scratch.addr, unpinned_in_ptr, 16)?;
                     e.barrier()?;
                     e.launch(&add_k, geom, &add_args)?;
                     e.memory_barrier(MemoryBarrier::compute_to_compute())?;
@@ -649,8 +648,33 @@ fn single_stream_record_replay_and_back_to_back_pooled_replays() {
         "record ran once for real (unpinned copy_to_host)"
     );
 
-    // Clear outputs and issue 4 back-to-back replays WITHOUT waiting in between; verify pooled
-    // instances handle concurrent replays and reuse without unbounded growth.
+    // Verify initial unpinned copy_to_device landed in `dev_scratch[0..16]`.
+    let mut scratch_got = [0u32; 4];
+    streams[0]
+        .submit(|e| {
+            // SAFETY: `scratch_got` outlives the submission settled below.
+            unsafe {
+                e.copy_to_host(
+                    u32_as_bytes_mut(&mut scratch_got).as_mut_ptr(),
+                    dev_scratch.addr,
+                    16,
+                )
+            }
+        })
+        .unwrap();
+    settle_stream(&gpu, &pool, &mut streams[0]);
+    assert_eq!(
+        scratch_got,
+        [100, 200, 300, 400],
+        "record ran unpinned copy_to_device with initial host bytes"
+    );
+
+    // Mutate `unpinned_in` in place between settled runs and issue 4 back-to-back replays WITHOUT
+    // waiting in between; verify pooled instances refresh unpinned htod bytes and reuse cleanly.
+    // SAFETY: stream is settled; mutating `unpinned_in` in place preserves provenance for `unpinned_in_ptr`.
+    unsafe {
+        *unpinned_in.get() = [111, 222, 333, 444];
+    }
     // SAFETY: stream is settled; zeroing pinned_out before replays.
     unsafe {
         std::slice::from_raw_parts_mut(pinned_out.addr as *mut u32, N).fill(0);
@@ -669,14 +693,57 @@ fn single_stream_record_replay_and_back_to_back_pooled_replays() {
     assert_eq!(pinned_got, expected.as_slice());
     assert_eq!(&*unpinned_out, expected.as_slice());
 
-    // After retirement, another single replay reuses an idle pooled instance without growing pool.
+    scratch_got = [0u32; 4];
+    streams[0]
+        .submit(|e| {
+            // SAFETY: `scratch_got` outlives the submission settled below.
+            unsafe {
+                e.copy_to_host(
+                    u32_as_bytes_mut(&mut scratch_got).as_mut_ptr(),
+                    dev_scratch.addr,
+                    16,
+                )
+            }
+        })
+        .unwrap();
+    settle_stream(&gpu, &pool, &mut streams[0]);
+    assert_eq!(
+        scratch_got,
+        [111, 222, 333, 444],
+        "back-to-back replays observed mutated unpinned copy_to_device host bytes"
+    );
+
+    // After retirement, mutate `unpinned_in` again and replay once more: must reuse an idle
+    // pooled instance without growing the pool AND observe the refreshed unpinned host bytes.
+    // SAFETY: stream is settled; mutating `unpinned_in` in place preserves provenance.
+    unsafe {
+        *unpinned_in.get() = [555, 666, 777, 888];
+    }
     graph.replay(&mut streams[0]).unwrap();
     assert_eq!(
         graph.pooled_instances(),
         peak_pool,
         "retired instance must be reused from the pool"
     );
+    scratch_got = [0u32; 4];
+    streams[0]
+        .submit(|e| {
+            // SAFETY: `scratch_got` outlives the submission settled below.
+            unsafe {
+                e.copy_to_host(
+                    u32_as_bytes_mut(&mut scratch_got).as_mut_ptr(),
+                    dev_scratch.addr,
+                    16,
+                )
+            }
+        })
+        .unwrap();
     settle_stream(&gpu, &pool, &mut streams[0]);
+    assert_eq!(
+        scratch_got,
+        [555, 666, 777, 888],
+        "reused pooled instance refreshed unpinned copy_to_device host bytes"
+    );
 
     // Cumulative check: record an in-place +3 graph and run 5 back-to-back replays -> +18 total
     // (1 from record + 5 from replays).
