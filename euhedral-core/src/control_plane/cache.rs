@@ -150,7 +150,7 @@ pub struct ControlPlaneCache {
     frame_quota: u64,
     pull_multiplier: u64,
     socket_count: u64,
-    /// Frames queued, including pushes about to offer and frames held by an active greedy take.
+    /// Frames queued, including pushes about to offer and frames held by an active take.
     count: AtomicI64,
     /// The partition the next poll starts its walk at.
     poll_cursor: AtomicU64,
@@ -511,7 +511,12 @@ impl ControlPlaneCache {
                 let Some(frame) = take_one(partition, &mut stop) else {
                     continue;
                 };
-                self.count.fetch_sub(1, Ordering::AcqRel);
+                // Hold the count across `consume` so a victim cache stays undrained while a polled
+                // stealer runs its frame.
+                let _taken = Taken {
+                    count: &self.count,
+                    frames: 1,
+                };
                 taken += 1;
                 consume(frame);
             }
@@ -592,11 +597,19 @@ impl ControlPlaneCache {
     /// Drops every queued frame and restores full capacity, for a new trial once ingest is frozen.
     /// Waits for a partition another consumer holds. Returns how many frames were dropped.
     pub fn reset_for_next_trial(&self) -> u64 {
-        let cleared = self.local_cache_count();
+        let mut cleared = 0;
         for partition in &self.partitions {
-            hold(partition).clear();
+            let mut partition = hold(partition);
+            loop {
+                let drained = partition.drain_all(drop);
+                if drained == 0 {
+                    break;
+                }
+                cleared += drained;
+            }
         }
-        self.count.store(0, Ordering::Release);
+        // Subtract the exact drained count rather than zeroing so active consumers keep theirs.
+        self.count.fetch_sub(cleared as i64, Ordering::AcqRel);
         self.cap_factor.store(1.0f64.to_bits(), Ordering::Release);
         cleared
     }
@@ -722,8 +735,8 @@ impl LatticeNode for ControlPlaneCache {
     }
 }
 
-/// Subtracts the frames a greedy take removed from the count when dropped, so a consumer that panics
-/// still leaves the count right.
+/// Subtracts the frames a greedy or polled take removed from the count when dropped, keeping the
+/// cache undrained while `consume` runs and leaving the count right if `consume` panics.
 struct Taken<'a> {
     count: &'a AtomicI64,
     frames: u64,

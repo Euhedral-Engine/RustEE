@@ -1519,16 +1519,14 @@ fn push_direct_count_and_is_drained_stay_consistent_across_smt_routing_and_consu
     assert_eq!(second.count.load(Ordering::Acquire), 2);
     assert_eq!(second.local_cache_count(), 2);
 
-    // Poll decrements before invoking consume, never dropping below zero.
+    // Poll holds each frame's count across consume via Taken, decrementing by 1 after each frame
+    // returns so is_drained stays false throughout consumption.
     let mut polled = Vec::new();
     let mut observed_poll_counts = Vec::new();
     let taken = first.poll(
         |frame| {
             let remaining = first.count.load(Ordering::Acquire);
-            assert!(
-                remaining >= 0,
-                "poll drove cache count negative: {remaining}"
-            );
+            assert!(!first.is_drained());
             observed_poll_counts.push(remaining);
             polled.push(frame.header().id_hash());
         },
@@ -1537,7 +1535,7 @@ fn push_direct_count_and_is_drained_stay_consistent_across_smt_routing_and_consu
     assert_eq!(taken, 2);
     polled.sort_unstable();
     assert_eq!(polled, [1, 3]);
-    assert_eq!(observed_poll_counts, [1, 0]);
+    assert_eq!(observed_poll_counts, [2, 1]);
     assert_eq!(first.count.load(Ordering::Acquire), 0);
     assert_eq!(first.local_cache_count(), 0);
     assert!(first.is_drained());
@@ -1749,4 +1747,190 @@ fn concurrent_push_and_poll_or_greedy_keep_count_non_negative_without_losing_fra
         assert!(first.is_drained());
         assert!(second.is_drained());
     }
+}
+
+#[test]
+fn work_steal_polled_keeps_victim_undrained_while_consume_runs() {
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let directory = directory();
+    let thief = cache_on(&directory, &config(1), 0);
+    let victim = cache_on(&directory, &config(1), 1);
+    victim.push(unordered(1, 5));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let victim_cpu = victim.cpu();
+    let taken = thread::scope(|scope| {
+        let mut release = ReleaseOnDrop(Some(release_tx));
+        let stealer = scope.spawn(move || {
+            thief.work_steal_polled(
+                |frame| {
+                    let _ = entered_tx.send(frame.header().id_hash());
+                    release_rx
+                        .recv_timeout(HANG_GUARD)
+                        .expect("test did not release stolen frame");
+                },
+                10,
+                victim_cpu,
+            )
+        });
+
+        let stolen_id = entered_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("polled thief did not steal frame");
+        assert_eq!(stolen_id, 1);
+        assert_eq!(victim.local_cache_count(), 1);
+        assert!(
+            !victim.is_drained(),
+            "victim must stay undrained while polled thief runs stolen frame"
+        );
+        // Polled steal still frees the victim's partition while consume runs.
+        assert!(victim.partitions[0].try_claim().is_some());
+
+        release.0.take().unwrap().send(()).unwrap();
+        stealer.join().unwrap()
+    });
+
+    assert_eq!(taken, 1);
+    assert_eq!(victim.local_cache_count(), 0);
+    assert!(victim.is_drained());
+}
+
+#[test]
+fn poll_and_work_steal_polled_decrement_count_when_consume_panics() {
+    let cache = cache(1);
+    for id in 0..3 {
+        cache.push(ordered(id));
+    }
+    let failed = panic::catch_unwind(AssertUnwindSafe(|| {
+        cache.poll(
+            |frame| {
+                if frame.header().id_hash() == 1 {
+                    panic!("poll consumer failed");
+                }
+            },
+            3,
+        )
+    }));
+    assert!(failed.is_err());
+    assert_eq!(cache.local_cache_count(), 1);
+    assert!(!cache.is_drained());
+
+    let mut remaining = Vec::new();
+    assert_eq!(cache.poll(|frame| remaining.push(frame), 3), 1);
+    assert_eq!(ids(&remaining), [2]);
+    assert_eq!(cache.local_cache_count(), 0);
+    assert!(cache.is_drained());
+
+    // A panic on the final frame still decrements count to zero.
+    cache.push(ordered(10));
+    let failed = panic::catch_unwind(AssertUnwindSafe(|| {
+        cache.poll(|_| panic!("final poll consumer failed"), 1)
+    }));
+    assert!(failed.is_err());
+    assert_eq!(cache.local_cache_count(), 0);
+    assert!(cache.is_drained());
+
+    // A panic inside work_steal_polled still decrements the victim's count to zero.
+    let directory = directory();
+    let thief = cache_on(&directory, &config(1), 0);
+    let victim = cache_on(&directory, &config(1), 1);
+    victim.push(unordered(20, 5));
+    let failed = panic::catch_unwind(AssertUnwindSafe(|| {
+        thief.work_steal_polled(|_| panic!("polled steal consumer failed"), 10, victim.cpu())
+    }));
+    assert!(failed.is_err());
+    assert_eq!(victim.local_cache_count(), 0);
+    assert!(victim.is_drained());
+
+    victim.push(unordered(21, 5));
+    let mut stolen = Vec::new();
+    assert_eq!(
+        thief.work_steal_polled(|frame| stolen.push(frame), 10, victim.cpu()),
+        1
+    );
+    assert_eq!(ids(&stolen), [21]);
+    assert!(victim.is_drained());
+}
+
+#[test]
+fn reset_for_next_trial_while_polled_steal_is_in_flight_preserves_count_for_next_trial() {
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let directory = directory();
+    let thief = cache_on(&directory, &config(1), 0);
+    let victim = cache_on(&directory, &config(1), 1);
+    victim.push(unordered(1, 5));
+    victim.push(unordered(2, 5));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let victim_cpu = victim.cpu();
+    let taken = thread::scope(|scope| {
+        let mut release = ReleaseOnDrop(Some(release_tx));
+        let stealer = scope.spawn(move || {
+            thief.work_steal_polled(
+                |frame| {
+                    let _ = entered_tx.send(frame.header().id_hash());
+                    release_rx
+                        .recv_timeout(HANG_GUARD)
+                        .expect("test did not release stolen frame");
+                },
+                1,
+                victim_cpu,
+            )
+        });
+
+        let stolen_id = entered_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("polled thief did not steal frame");
+        assert_eq!(stolen_id, 1);
+
+        // Reset drops only the single remaining queued frame and preserves the thief's in-flight
+        // count.
+        assert_eq!(victim.reset_for_next_trial(), 1);
+        assert_eq!(victim.count.load(Ordering::Acquire), 1);
+        assert_eq!(victim.local_cache_count(), 1);
+        assert!(!victim.is_drained());
+
+        release.0.take().unwrap().send(()).unwrap();
+        stealer.join().unwrap()
+    });
+
+    assert_eq!(taken, 1);
+    assert_eq!(victim.count.load(Ordering::Acquire), 0);
+    assert_eq!(victim.local_cache_count(), 0);
+    assert!(victim.is_drained());
+
+    // Next trial's first pushed frame is counted and polled rather than stranded.
+    victim.push(unordered(3, 5));
+    assert_eq!(victim.count.load(Ordering::Acquire), 1);
+    assert_eq!(victim.local_cache_count(), 1);
+    assert!(!victim.is_drained());
+    let mut next = Vec::new();
+    assert_eq!(victim.poll(|frame| next.push(frame), 10), 1);
+    assert_eq!(ids(&next), [3]);
+    assert_eq!(victim.count.load(Ordering::Acquire), 0);
+    assert!(victim.is_drained());
 }
