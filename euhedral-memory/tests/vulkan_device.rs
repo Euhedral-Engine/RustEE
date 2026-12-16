@@ -173,6 +173,7 @@ fn from_raw_adopts_handles_without_destroying_owned_device() {
         transfer_family: None,
         transfer_queues: Vec::new(),
         features: owned.properties().features,
+        buffer_table_capacity: None,
     };
     // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` immediately.
     let bad_result = unsafe { VulkanDevice::from_raw(bad_raw) };
@@ -189,6 +190,7 @@ fn from_raw_adopts_handles_without_destroying_owned_device() {
         transfer_family: None,
         transfer_queues: Vec::new(),
         features: owned.properties().features,
+        buffer_table_capacity: None,
     };
     // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` on validation.
     let bad_family_result = unsafe { VulkanDevice::from_raw(bad_family) };
@@ -211,6 +213,7 @@ fn from_raw_adopts_handles_without_destroying_owned_device() {
         transfer_family: None,
         transfer_queues: Vec::new(),
         features: owned.properties().features,
+        buffer_table_capacity: None,
     };
     // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` on validation.
     let too_many_result = unsafe { VulkanDevice::from_raw(too_many_queues) };
@@ -232,6 +235,7 @@ fn from_raw_adopts_handles_without_destroying_owned_device() {
             transfer_family: None,
             transfer_queues: Vec::new(),
             features: owned.properties().features,
+            buffer_table_capacity: None,
         };
         // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` on validation.
         let wrong_flags_result = unsafe { VulkanDevice::from_raw(wrong_flags) };
@@ -248,11 +252,14 @@ fn from_raw_adopts_handles_without_destroying_owned_device() {
         transfer_family: owned.transfer_queue_family(),
         transfer_queues: transfer_queues.clone(),
         features: owned.properties().features,
+        buffer_table_capacity: Some(64),
     };
 
     // SAFETY: `owned` holds valid handles with baseline features enabled and outlives `adopted`.
     let adopted = unsafe { VulkanDevice::from_raw(raw) }.unwrap();
     assert!(!adopted.is_owned());
+    assert_eq!(adopted.device_buffers().capacity(), 64);
+    assert_eq!(adopted.host_buffers().capacity(), 64);
     assert_eq!(adopted.properties(), owned.properties());
     assert_eq!(adopted.compute_queue_family(), owned.compute_queue_family());
     assert_eq!(adopted.compute_queue(0), owned.compute_queue(0));
