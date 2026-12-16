@@ -1595,3 +1595,308 @@ fn timed_deep_idle_wakes_and_closes_without_waiting_out_long_park() {
     let lattice = guard.0.take().unwrap();
     close_within_hang_guard(&lattice, HANG_GUARD, "timed deep-idle lattice close");
 }
+
+fn await_close_handle_within_hang_guard(handle: CloseHandle, guard: Duration, what: &str) {
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            handle.wait();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(guard)
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    });
+}
+
+#[test]
+fn close_gracefully_waits_for_directly_pulled_frame_in_progress() {
+    use crate::config::FragmentConfig;
+    use crate::control_plane::testing::{SINGLE_CORE, pinned_turn};
+    use crate::frames::{Frame, FrameError, FrameHeader};
+    use crate::impls::{BaseCloneableObject, DefaultExecutor};
+    use crate::ingest::{IngestSink, QueueIngestSink};
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let Some((_, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        FragmentConfig::default(),
+        DefaultExecutor::new(),
+    )));
+    config.name = "graceful-direct-pull".into();
+    config.allowed_cpus = [cpu].into_iter().collect();
+    config.startup_timeout = HANG_GUARD;
+    config.shutdown_timeout = HANG_GUARD;
+
+    let lattice = ControlPlaneLattice::new(config).unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    let completed = Arc::new(AtomicBool::new(false));
+
+    struct Cleanup {
+        lattice: Option<Arc<ControlPlaneLattice>>,
+        release: mpsc::Sender<()>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.release.send(());
+            if let Some(lattice) = self.lattice.take() {
+                lattice.close().wait();
+            }
+        }
+    }
+    let mut cleanup = Cleanup {
+        lattice: Some(Arc::clone(&lattice)),
+        release: release_tx.clone(),
+    };
+
+    lattice.start().unwrap();
+    if lattice.active_workers() == 0 {
+        let lattice = cleanup.lattice.take().unwrap();
+        close_within_hang_guard(&lattice, HANG_GUARD, "direct-pull lattice close");
+        return;
+    }
+
+    struct GatedPullFrame {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+        completed: Arc<AtomicBool>,
+        done: mpsc::Sender<()>,
+    }
+    impl Frame for GatedPullFrame {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv_timeout(HANG_GUARD);
+            self.completed.store(true, Ordering::Release);
+            let _ = self.done.send(());
+            Ok(())
+        }
+    }
+
+    let sink = QueueIngestSink::new();
+    let mut header = FrameHeader::new(11);
+    header.randomize_hash(77);
+    assert!(
+        sink.offer(FrameBox::new(
+            header,
+            GatedPullFrame {
+                entered: entered_tx,
+                release: release_rx,
+                completed: Arc::clone(&completed),
+                done: done_tx,
+            },
+        ))
+        .is_ok()
+    );
+    lattice.add_upstream(sink.delegate()).unwrap();
+
+    entered_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("worker did not pull and enter unordered frame");
+    assert!(
+        !lattice.is_drained(),
+        "lattice must report undrained while a directly pulled frame executes"
+    );
+
+    let closing = lattice.close_gracefully(HANG_GUARD);
+    assert!(
+        !closing.is_finished(),
+        "close_gracefully finished before the in-progress pulled frame completed"
+    );
+    assert!(!completed.load(Ordering::Acquire));
+
+    release_tx.send(()).unwrap();
+    done_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("directly pulled frame did not finish after release");
+    await_close_handle_within_hang_guard(
+        closing.clone(),
+        HANG_GUARD,
+        "graceful close after directly pulled frame",
+    );
+    cleanup.lattice.take();
+    assert!(completed.load(Ordering::Acquire));
+    assert!(closing.is_finished());
+    assert!(lattice.is_drained());
+    sink.complete_gracefully();
+}
+
+#[test]
+fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
+    use crate::config::FragmentConfig;
+    use crate::control_plane::testing::{SINGLE_CORE, pinned_turn};
+    use crate::frames::{Frame, FrameError, FrameHeader};
+    use crate::impls::{BaseCloneableObject, DefaultExecutor};
+    use crate::ingest::{IngestSink, QueueIngestSink};
+    use std::num::NonZeroU64;
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let Some((_, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    // Poll mode runs at most POLL_MODE_MAX_BATCH (2) cached frames per cycle, so staging 3 ordered
+    // frames in one request_on batch leaves the 3rd frame cached across an in_progress == 0 cycle
+    // boundary while close_gracefully is waiting.
+    let fragment = FragmentConfig::default()
+        .with_max_batch_size(NonZeroU64::new(FragmentConfig::POLL_MODE_MAX_BATCH).unwrap());
+    let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    config.name = "graceful-ordered-cache".into();
+    config.allowed_cpus = [cpu].into_iter().collect();
+    config.startup_timeout = HANG_GUARD;
+    config.shutdown_timeout = HANG_GUARD;
+
+    let lattice = ControlPlaneLattice::new(config).unwrap();
+    let (first_entered_tx, first_entered_rx) = mpsc::channel();
+    let (first_release_tx, first_release_rx) = mpsc::channel::<()>();
+    let (third_entered_tx, third_entered_rx) = mpsc::channel();
+    let (third_release_tx, third_release_rx) = mpsc::channel::<()>();
+    let (third_done_tx, third_done_rx) = mpsc::channel();
+    let order = Arc::new(Mutex::new(Vec::new()));
+
+    struct Cleanup {
+        lattice: Option<Arc<ControlPlaneLattice>>,
+        releases: Vec<mpsc::Sender<()>>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for tx in &self.releases {
+                let _ = tx.send(());
+            }
+            if let Some(lattice) = self.lattice.take() {
+                lattice.close().wait();
+            }
+        }
+    }
+    let mut cleanup = Cleanup {
+        lattice: Some(Arc::clone(&lattice)),
+        releases: vec![first_release_tx.clone(), third_release_tx.clone()],
+    };
+
+    lattice.start().unwrap();
+    if lattice.active_workers() == 0 {
+        let lattice = cleanup.lattice.take().unwrap();
+        close_within_hang_guard(&lattice, HANG_GUARD, "ordered-cache lattice close");
+        return;
+    }
+
+    struct OrderedStepFrame {
+        step: u64,
+        order: Arc<Mutex<Vec<u64>>>,
+        entered: Option<mpsc::Sender<()>>,
+        release: Option<mpsc::Receiver<()>>,
+        done: Option<mpsc::Sender<()>>,
+    }
+    impl Frame for OrderedStepFrame {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            if let Some(entered) = &self.entered {
+                let _ = entered.send(());
+            }
+            if let Some(release) = &self.release {
+                let _ = release.recv_timeout(HANG_GUARD);
+            }
+            self.order.lock().unwrap().push(self.step);
+            if let Some(done) = &self.done {
+                let _ = done.send(());
+            }
+            Ok(())
+        }
+    }
+
+    // Offer all 3 ordered frames (same id_hash, no randomize_hash) before attaching the sink so
+    // the worker's first request_on batch stages all 3 into the cache via push_direct.
+    let sink = QueueIngestSink::new();
+    let stream_id = 505;
+    assert!(
+        sink.offer(FrameBox::new(
+            FrameHeader::new(stream_id),
+            OrderedStepFrame {
+                step: 1,
+                order: Arc::clone(&order),
+                entered: Some(first_entered_tx),
+                release: Some(first_release_rx),
+                done: None,
+            },
+        ))
+        .is_ok()
+    );
+    assert!(
+        sink.offer(FrameBox::new(
+            FrameHeader::new(stream_id),
+            OrderedStepFrame {
+                step: 2,
+                order: Arc::clone(&order),
+                entered: None,
+                release: None,
+                done: None,
+            },
+        ))
+        .is_ok()
+    );
+    assert!(
+        sink.offer(FrameBox::new(
+            FrameHeader::new(stream_id),
+            OrderedStepFrame {
+                step: 3,
+                order: Arc::clone(&order),
+                entered: Some(third_entered_tx),
+                release: Some(third_release_rx),
+                done: Some(third_done_tx),
+            },
+        ))
+        .is_ok()
+    );
+    lattice.add_upstream(sink.delegate()).unwrap();
+
+    first_entered_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("worker did not stage and start first ordered frame");
+    assert!(!lattice.is_drained());
+
+    let closing = lattice.close_gracefully(HANG_GUARD);
+    assert!(
+        !closing.is_finished(),
+        "close_gracefully finished while ordered frames were still cached and running"
+    );
+
+    // Release frame 1; frame 2 finishes the poll-mode batch (in_progress drops to 0), while frame 3
+    // remains cached and must keep close_gracefully waiting until frame 3 enters and finishes.
+    first_release_tx.send(()).unwrap();
+    third_entered_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("close_gracefully closed early before cached third ordered frame ran");
+    assert!(
+        !lattice.is_drained(),
+        "lattice must report undrained while the third cached ordered frame executes"
+    );
+    assert!(
+        !closing.is_finished(),
+        "close_gracefully finished before the third ordered frame completed"
+    );
+
+    third_release_tx.send(()).unwrap();
+    third_done_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("third ordered frame did not finish after release");
+    await_close_handle_within_hang_guard(
+        closing.clone(),
+        HANG_GUARD,
+        "graceful close after cached ordered frames",
+    );
+    cleanup.lattice.take();
+    assert_eq!(*order.lock().unwrap(), [1, 2, 3]);
+    assert!(closing.is_finished());
+    assert!(lattice.is_drained());
+    sink.complete_gracefully();
+}

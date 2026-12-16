@@ -1473,3 +1473,280 @@ fn smt_buddy_can_still_steal_cache_local_frame_from_origin_cpu() {
     assert_eq!(ids(&stolen), [1]);
     assert!(first.is_drained());
 }
+
+#[test]
+fn push_direct_count_and_is_drained_stay_consistent_across_smt_routing_and_consumers() {
+    let directory = directory();
+    let (first, second) = smt_pair(&directory);
+    let cpu0 = CpuInfo {
+        cpu: first.cpu(),
+        core: 0,
+        socket: 0,
+    };
+    let cpu1 = CpuInfo {
+        cpu: second.cpu(),
+        core: 0,
+        socket: 0,
+    };
+
+    assert!(first.is_drained());
+    assert!(second.is_drained());
+    assert_eq!(first.count.load(Ordering::Acquire), 0);
+    assert_eq!(second.count.load(Ordering::Acquire), 0);
+
+    // Even hash routes to `first`; odd hash routes to `second`.
+    first.push(unordered(1, 2));
+    assert_eq!(first.count.load(Ordering::Acquire), 1);
+    assert_eq!(first.local_cache_count(), 1);
+    assert!(!first.is_drained());
+    assert_eq!(second.count.load(Ordering::Acquire), 0);
+    assert!(second.is_drained());
+
+    first.push(unordered(2, 3));
+    assert_eq!(first.count.load(Ordering::Acquire), 1);
+    assert_eq!(second.count.load(Ordering::Acquire), 1);
+    assert_eq!(second.local_cache_count(), 1);
+    assert!(!second.is_drained());
+
+    // CacheLocal honors origin.cpu even when the hash parity points to the other sibling.
+    first.push(routed(3, 5, RoutingPolicy::CacheLocal, Some(cpu0)));
+    assert_eq!(first.count.load(Ordering::Acquire), 2);
+    assert_eq!(first.local_cache_count(), 2);
+    assert_eq!(second.count.load(Ordering::Acquire), 1);
+
+    first.push(routed(4, 6, RoutingPolicy::CacheLocal, Some(cpu1)));
+    assert_eq!(first.count.load(Ordering::Acquire), 2);
+    assert_eq!(second.count.load(Ordering::Acquire), 2);
+    assert_eq!(second.local_cache_count(), 2);
+
+    // Poll decrements before invoking consume, never dropping below zero.
+    let mut polled = Vec::new();
+    let mut observed_poll_counts = Vec::new();
+    let taken = first.poll(
+        |frame| {
+            let remaining = first.count.load(Ordering::Acquire);
+            assert!(
+                remaining >= 0,
+                "poll drove cache count negative: {remaining}"
+            );
+            observed_poll_counts.push(remaining);
+            polled.push(frame.header().id_hash());
+        },
+        10,
+    );
+    assert_eq!(taken, 2);
+    polled.sort_unstable();
+    assert_eq!(polled, [1, 3]);
+    assert_eq!(observed_poll_counts, [1, 0]);
+    assert_eq!(first.count.load(Ordering::Acquire), 0);
+    assert_eq!(first.local_cache_count(), 0);
+    assert!(first.is_drained());
+
+    // Greedy holds its count until Taken drops after consume returns, so is_drained stays false
+    // throughout consumption.
+    let mut greedy_ids = Vec::new();
+    let taken = second.greedy(
+        |frame| {
+            assert_eq!(second.count.load(Ordering::Acquire), 2);
+            assert!(!second.is_drained());
+            greedy_ids.push(frame.header().id_hash());
+        },
+        10,
+    );
+    assert_eq!(taken, 2);
+    greedy_ids.sort_unstable();
+    assert_eq!(greedy_ids, [2, 4]);
+    assert_eq!(second.count.load(Ordering::Acquire), 0);
+    assert_eq!(second.local_cache_count(), 0);
+    assert!(second.is_drained());
+}
+
+#[test]
+fn concurrent_push_and_poll_or_greedy_keep_count_non_negative_without_losing_frames() {
+    use std::collections::HashSet;
+    use std::time::Instant;
+
+    const FRAMES_PER_PHASE: u64 = 10_000;
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let directory = directory();
+    let (first, second) = smt_pair(&directory);
+    let cpu0 = CpuInfo {
+        cpu: first.cpu(),
+        core: 0,
+        socket: 0,
+    };
+    let cpu1 = CpuInfo {
+        cpu: second.cpu(),
+        core: 0,
+        socket: 0,
+    };
+
+    for first_uses_poll in [true, false] {
+        let deadline = Instant::now() + HANG_GUARD;
+        let stop = AtomicBool::new(false);
+        struct StopOnPanic<'a>(&'a AtomicBool);
+        impl Drop for StopOnPanic<'_> {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let producer_done = AtomicBool::new(false);
+        let (first_ready_tx, first_ready_rx) = mpsc::channel();
+        let (second_ready_tx, second_ready_rx) = mpsc::channel();
+        let (start_first_tx, start_first_rx) = mpsc::channel();
+        let (start_second_tx, start_second_rx) = mpsc::channel();
+
+        let first_ref = &first;
+        let second_ref = &second;
+        let producer_done_ref = &producer_done;
+        let stop_ref = &stop;
+
+        let (first_ids, second_ids) = thread::scope(|scope| {
+            let first_consumer = scope.spawn(move || {
+                let _stop_guard = StopOnPanic(stop_ref);
+                let mut seen = HashSet::new();
+                first_ready_tx.send(()).unwrap();
+                start_first_rx.recv_timeout(HANG_GUARD).unwrap();
+                loop {
+                    let count = first_ref.count.load(Ordering::Acquire);
+                    assert!(
+                        count >= 0,
+                        "first cache count dipped below zero: {count} (first_uses_poll={first_uses_poll})"
+                    );
+                    let mut record = |frame: FrameBox| {
+                        let c = first_ref.count.load(Ordering::Acquire);
+                        assert!(
+                            c >= 0,
+                            "first cache count dipped below zero during consume: {c} (first_uses_poll={first_uses_poll})"
+                        );
+                        assert!(
+                            seen.insert(frame.header().id_hash()),
+                            "duplicate frame on first cache"
+                        );
+                    };
+                    let taken = if first_uses_poll {
+                        first_ref.poll(&mut record, 4)
+                    } else {
+                        first_ref.greedy(&mut record, 4)
+                    };
+                    if taken == 0 {
+                        if producer_done_ref.load(Ordering::Acquire) && first_ref.is_drained() {
+                            break;
+                        }
+                        if stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out draining first cache (seen={})",
+                            seen.len()
+                        );
+                        thread::yield_now();
+                    }
+                }
+                seen
+            });
+
+            let second_consumer = scope.spawn(move || {
+                let _stop_guard = StopOnPanic(stop_ref);
+                let mut seen = HashSet::new();
+                second_ready_tx.send(()).unwrap();
+                start_second_rx.recv_timeout(HANG_GUARD).unwrap();
+                loop {
+                    let count = second_ref.count.load(Ordering::Acquire);
+                    assert!(
+                        count >= 0,
+                        "second cache count dipped below zero: {count} (first_uses_poll={first_uses_poll})"
+                    );
+                    let mut record = |frame: FrameBox| {
+                        let c = second_ref.count.load(Ordering::Acquire);
+                        assert!(
+                            c >= 0,
+                            "second cache count dipped below zero during consume: {c} (first_uses_poll={first_uses_poll})"
+                        );
+                        assert!(
+                            seen.insert(frame.header().id_hash()),
+                            "duplicate frame on second cache"
+                        );
+                    };
+                    let taken = if first_uses_poll {
+                        second_ref.greedy(&mut record, 4)
+                    } else {
+                        second_ref.poll(&mut record, 4)
+                    };
+                    if taken == 0 {
+                        if producer_done_ref.load(Ordering::Acquire) && second_ref.is_drained() {
+                            break;
+                        }
+                        if stop_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out draining second cache (seen={})",
+                            seen.len()
+                        );
+                        thread::yield_now();
+                    }
+                }
+                seen
+            });
+
+            let _stop_guard = StopOnPanic(&stop);
+            first_ready_rx.recv_timeout(HANG_GUARD).unwrap();
+            second_ready_rx.recv_timeout(HANG_GUARD).unwrap();
+            start_first_tx.send(()).unwrap();
+            start_second_tx.send(()).unwrap();
+
+            for id in 0..FRAMES_PER_PHASE {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let even_hash = (id + 1).wrapping_mul(2);
+                let odd_hash = even_hash | 1;
+                let frame = match id & 3 {
+                    0 => unordered(id, even_hash),
+                    1 => unordered(id, odd_hash),
+                    2 => routed(id, odd_hash, RoutingPolicy::CacheLocal, Some(cpu0)),
+                    _ => routed(id, even_hash, RoutingPolicy::CacheLocal, Some(cpu1)),
+                };
+                first.push(frame);
+                assert!(
+                    first.count.load(Ordering::Acquire) >= 0,
+                    "first cache count negative after push"
+                );
+                assert!(
+                    second.count.load(Ordering::Acquire) >= 0,
+                    "second cache count negative after push"
+                );
+            }
+            producer_done.store(true, Ordering::Release);
+
+            (
+                first_consumer.join().unwrap(),
+                second_consumer.join().unwrap(),
+            )
+        });
+
+        assert_eq!(
+            first_ids.len() + second_ids.len(),
+            FRAMES_PER_PHASE as usize
+        );
+        let mut combined = first_ids;
+        for id in second_ids {
+            assert!(combined.insert(id), "frame {id} delivered to both siblings");
+        }
+        let expected: HashSet<u64> = (0..FRAMES_PER_PHASE).collect();
+        assert_eq!(combined, expected);
+        assert_eq!(first.count.load(Ordering::Acquire), 0);
+        assert_eq!(second.count.load(Ordering::Acquire), 0);
+        assert_eq!(first.local_cache_count(), 0);
+        assert_eq!(second.local_cache_count(), 0);
+        assert!(first.is_drained());
+        assert!(second.is_drained());
+    }
+}

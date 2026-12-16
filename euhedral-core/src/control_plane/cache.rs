@@ -150,7 +150,7 @@ pub struct ControlPlaneCache {
     frame_quota: u64,
     pull_multiplier: u64,
     socket_count: u64,
-    /// Frames queued, give or take those in flight; may dip below zero for a moment.
+    /// Frames queued, including pushes about to offer and frames held by an active greedy take.
     count: AtomicI64,
     /// The partition the next poll starts its walk at.
     poll_cursor: AtomicU64,
@@ -634,8 +634,7 @@ impl ControlPlaneCache {
     #[inline]
     pub(crate) fn push_direct(&self, frame: FrameBox) {
         let _hot = HotScope::enter();
-        let lane = self.offer(frame);
-        lane.count.fetch_add(1, Ordering::AcqRel);
+        self.offer(frame);
         FlowContext::with(|context| {
             if let Some(context) = context {
                 context.add_satisfied_request(1);
@@ -643,15 +642,14 @@ impl ControlPlaneCache {
         });
     }
 
-    /// Queues `frame` in its partition of this cache or its SMT sibling, and returns the cache
-    /// that took it.
+    /// Queues `frame` in its partition of this cache or its SMT sibling.
     ///
     /// When paired with a sibling cache, a [`RoutingPolicy::CacheLocal`] frame with an origin
     /// prefers the cache whose owning CPU matches `origin.cpu` (leaving the SMT buddy on the same
     /// physical core free to work-steal it). Frames with a looser policy, no origin, or an origin
     /// CPU matching neither sibling split by `routing_hash & 1 == 1`.
     #[inline]
-    fn offer(&self, frame: FrameBox) -> &ControlPlaneCache {
+    fn offer(&self, frame: FrameBox) {
         let header = frame.header();
         let hash = header.routing_hash();
         let lane = match self.sibling.get() {
@@ -675,10 +673,13 @@ impl ControlPlaneCache {
             None => self,
         };
         let partition = unsigned_multiply_high(hash, lane.partitions.len() as u64) as usize;
+        // Count before offering so `is_drained` never sees 0 while a pushed frame is already
+        // queued, and a concurrent consumer cannot take the frame and drive `count` below zero
+        // before this increment runs.
+        lane.count.fetch_add(1, Ordering::AcqRel);
         if lane.producer.offer_to(partition, frame).is_err() {
             unreachable!("an unbounded partition takes every frame");
         }
-        lane
     }
 }
 
