@@ -6,26 +6,37 @@ This page describes the architecture and lifecycles of `euhedral-memory`'s `vulk
 
 `VulkanDevice` loads the platform Vulkan loader dynamically through `ash::Entry::load`, so building needs no Vulkan SDK link dependency. A missing loader fails cleanly with `VulkanError::Load`.
 
+Process-wide cold lifecycle state in `device.rs` prevents dynamic loader unload races and overlapping driver teardown:
+
+- **`SHARED_ENTRY` (`OnceLock<ash::Entry>`):** Caches the dynamically loaded Vulkan loader once loaded so `dlclose` never races live users. Failed loads are not cached, allowing later retries.
+- **`SHARED_INSTANCE` (`OnceLock<(ash::Entry, ash::Instance, u32)>`):** Caches the default process-wide `VkInstance` (and its negotiated API version `1.2` or `1.3`) reused by `VulkanDevice::device_count()` and default `VulkanDevice::open()` calls where `options.extra_instance_extensions` is empty. `options.application_name` applies only on first initialization of `SHARED_INSTANCE` and is ignored once initialized (including when `device_count()` ran first).
+- **Dedicated `VkInstance` (`owns_instance = true`):** When `options.extra_instance_extensions` is non-empty, `VulkanDevice::open()` creates a dedicated `VkInstance` using `options.application_name` behind an error-safe `InstanceGuard` (which destroys the temporary instance on early error returns). Once device creation succeeds, the owned `VulkanDevice` destroys that dedicated `VkInstance` on drop.
+- **`VULKAN_LIFECYCLE` (`LifecycleMutex<LifecycleToken>`):** Cold-path lock serializing `VulkanDevice::device_count`, `VulkanDevice::open`, and owned `VulkanDevice::drop` (with `LifecycleToken` witnessing lock ownership for `shared_entry`, `shared_default_instance`, `load_and_create_instance`, and `InstanceGuard::drop`). `VulkanDevice::from_raw`, adopted `Drop`, and all handle, queue, property, and buffer-table accessors remain lock-free.
+
 Two construction paths produce an `Arc<VulkanDevice>`:
 
-1. **`VulkanDevice::open(ordinal, options)` (`owned = true`):** Validates `VulkanDeviceOptions` (`compute_queues >= 1`, `buffer_table_capacity >= 1`), creates a Vulkan 1.2 or 1.3 `VkInstance` behind an error-safe `InstanceGuard`, selects physical device `ordinal`, verifies required baseline features (`bufferDeviceAddress`, `timelineSemaphore`, `scalarBlockLayout`, and `synchronization2` from Vulkan 1.3 core or `VK_KHR_synchronization2`), auto-enables platform external memory (`VK_KHR_external_memory_fd` on Unix, `VK_KHR_external_memory_win32` on Windows) and `maintenance4` when available, runs `select_queue_families`, allocates two fixed-capacity `BufferTable`s (`device_buffers` and `host_buffers`), creates the logical `VkDevice`, and fetches the compute and optional transfer `vk::Queue` handles.
-2. **`unsafe fn VulkanDevice::from_raw(raw: VulkanRawDevice)` (`owned = false`):** Adopts caller-owned `ash::Entry`, `ash::Instance`, `vk::PhysicalDevice`, `ash::Device`, and queue handles after validating non-null handles, API version `>= 1.2`, non-empty `compute_queues`, queue-family flags/counts, and `buffer_table_capacity`. Queries physical device properties and creates fresh `device_buffers` and `host_buffers` tables.
+1. **`VulkanDevice::open(ordinal, options)` (`owned = true`):** Validates `VulkanDeviceOptions` (`compute_queues >= 1`, `buffer_table_capacity >= 1`), acquires `VULKAN_LIFECYCLE`, obtains either `SHARED_INSTANCE` (`owns_instance = false`) or a dedicated `VkInstance` behind `InstanceGuard` (`owns_instance = true`), selects physical device `ordinal`, verifies required baseline features (`bufferDeviceAddress`, `timelineSemaphore`, `scalarBlockLayout`, and `synchronization2` from Vulkan 1.3 core or `VK_KHR_synchronization2`), auto-enables platform external memory (`VK_KHR_external_memory_fd` on Unix, `VK_KHR_external_memory_win32` on Windows) and `maintenance4` when available, runs `select_queue_families`, allocates two fixed-capacity `BufferTable`s (`device_buffers` and `host_buffers`), creates the logical `VkDevice`, and fetches the compute and optional transfer `vk::Queue` handles.
+2. **`unsafe fn VulkanDevice::from_raw(raw: VulkanRawDevice)` (`owned = false`, `owns_instance = false`):** Lock-free adoption of caller-owned `ash::Entry`, `ash::Instance`, `vk::PhysicalDevice`, `ash::Device`, and queue handles after validating non-null handles, API version `>= 1.2`, non-empty `compute_queues`, queue-family flags/counts, and `buffer_table_capacity`. Queries physical device properties and creates fresh `device_buffers` and `host_buffers` tables.
 
 Arrows in this state diagram show lifecycle transitions from construction to `Drop`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> OwnedDevice: "VulkanDevice::open(ordinal, options)"
-    [*] --> AdoptedDevice: "VulkanDevice::from_raw(raw)"
+    [*] --> OwnedSharedInst: "VulkanDevice::open (empty extra_instance_extensions; reuses SHARED_INSTANCE)"
+    [*] --> OwnedDedicatedInst: "VulkanDevice::open (non-empty extra_instance_extensions; owns_instance == true)"
+    [*] --> AdoptedDevice: "VulkanDevice::from_raw (lock-free; owned == false)"
 
-    OwnedDevice --> DestroyHandles: "last Arc dropped (owned == true)"
-    DestroyHandles --> [*]: "vkDestroyDevice then vkDestroyInstance (no blocking wait)"
+    OwnedSharedInst --> DestroyDeviceOnly: "last Arc dropped (locks VULKAN_LIFECYCLE)"
+    DestroyDeviceOnly --> [*]: "vkDestroyDevice only; SHARED_ENTRY and SHARED_INSTANCE stay resident"
 
-    AdoptedDevice --> LeaveHandlesUntouched: "last Arc dropped (owned == false)"
+    OwnedDedicatedInst --> DestroyDeviceAndInst: "last Arc dropped (locks VULKAN_LIFECYCLE)"
+    DestroyDeviceAndInst --> [*]: "vkDestroyDevice then vkDestroyInstance; SHARED_ENTRY stays resident"
+
+    AdoptedDevice --> LeaveHandlesUntouched: "last Arc dropped (lock-free; owned == false)"
     LeaveHandlesUntouched --> [*]: "caller retains VkDevice and VkInstance ownership"
 ```
 
-**Drop ownership invariant:** `VulkanDevice::drop` issues zero blocking device waits. Callers must retire submitted GPU work before dropping the last `Arc<VulkanDevice>`. Owned devices (`is_owned() == true`) destroy their `VkDevice` and `VkInstance`; adopted devices (`is_owned() == false`) never destroy caller-owned handles.
+**Ownership and sharing invariants:** Callers should open one `Arc<VulkanDevice>` per physical GPU and share it across threads, retiring all submitted device work before dropping the last handle. `VulkanDevice::drop` issues zero blocking device-idle waits. Owned devices (`is_owned() == true`) lock `VULKAN_LIFECYCLE` and destroy their `VkDevice` (plus their dedicated `VkInstance` when `owns_instance == true`), while `SHARED_ENTRY` and `SHARED_INSTANCE` stay resident for the process. Adopted devices (`is_owned() == false`) drop lock-free and never destroy caller-owned handles.
 
 ### Queue selection and raw handle accessors
 
@@ -176,7 +187,7 @@ sequenceDiagram
 ## Implementation anchors
 
 - [src/vulkan/mod.rs](../../euhedral-memory/src/vulkan/mod.rs): module layout and public re-exports.
-- [src/vulkan/device.rs](../../euhedral-memory/src/vulkan/device.rs): `VulkanDevice::open`, `VulkanDevice::from_raw`, feature probing, queue fetching, and non-blocking `Drop`.
+- [src/vulkan/device.rs](../../euhedral-memory/src/vulkan/device.rs): `SHARED_ENTRY`, `SHARED_INSTANCE`, `VULKAN_LIFECYCLE`, `VulkanDevice::open`, `VulkanDevice::from_raw`, feature probing, queue fetching, and non-blocking `Drop`.
 - [src/vulkan/options.rs](../../euhedral-memory/src/vulkan/options.rs): `VulkanDeviceOptions`, `VulkanDeviceProperties::find_memory_type`, `VulkanRawDevice`, `select_queue_families`, and raw queue validation.
 - [src/vulkan/alloc.rs](../../euhedral-memory/src/vulkan/alloc.rs): `VulkanDeviceMemory`, `VulkanPinnedHost`, `VulkanMemoryOptions`, and `VulkanSlabPool` (`SizeClassPool` + `MpscQueue` + `trim`).
 - [src/vulkan/table.rs](../../euhedral-memory/src/vulkan/table.rs): `BufferTable` seqlock reader/writer and `BufferRegion`.

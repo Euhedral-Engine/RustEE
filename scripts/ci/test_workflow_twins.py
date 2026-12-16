@@ -1069,6 +1069,7 @@ class Gitea(unittest.TestCase):
         self.assertIn("test:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1", bazelrc)
         self.assertIn("test:gpu --test_env=VK_ICD_FILENAMES", bazelrc)
         self.assertIn("test:gpu --test_env=VK_DRIVER_FILES", bazelrc)
+        self.assertIn("test:gpu --test_arg=--test-threads=1", bazelrc)
 
     def test_no_device_crate_no_device_job(self):
         condition = GITEA["jobs"]["device-bazel"]["if"]
