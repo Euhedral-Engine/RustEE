@@ -6,7 +6,7 @@ A memory and residency planner for the RustEE control plane, with CUDA and Vulka
 - spills to pinned host memory by plan, not by failure;
 - keeps released pinned buffers in a capacity cache.
 
-**Documentation.** See [`../wiki/using/memory-and-gpu/memory-planning.md`](../wiki/using/memory-and-gpu/memory-planning.md) for application usage and contracts, and [`../wiki/internals/crates/euhedral-memory/INDEX.md`](../wiki/internals/crates/euhedral-memory/INDEX.md) for this crate's implementation internals.
+**Documentation.** See [`../wiki/using/memory-and-gpu/memory-planning.md`](../wiki/using/memory-and-gpu/memory-planning.md) for application usage and contracts, [`../docs/euhedral-memory/README.md`](../docs/euhedral-memory/README.md) for architecture and Vulkan memory/staging guides, and [`../wiki/internals/crates/euhedral-memory/INDEX.md`](../wiki/internals/crates/euhedral-memory/INDEX.md) for contributor reference.
 
 **Where it sits.** It builds on [`euhedral-core`](../euhedral-core), [`euhedral-data-structures`](../euhedral-data-structures),
 [`euhedral-hardware-utils`](../euhedral-hardware-utils), [`euhedral-hashing`](../euhedral-hashing) and
@@ -93,5 +93,5 @@ mise exec -- cargo test -p euhedral-memory --features vulkan     # + the Vulkan 
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example alloc_sweep   # CUDA against Vulkan
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device copy example
 ```
-The device tests are in `tests/cuda.rs`, the `cuda::backends` unit tests, `tests/vulkan_device.rs`, and `tests/vulkan_memory.rs`. A test that finds no driver, loader, or card prints `DEVICE-TEST-SKIPPED` through its `skip` function and returns, never silently. The `device-bazel` job of the pipeline (`.gitea/workflows/ci.yml`) runs CUDA device tests on the card with `bazel test --config=ci --config=gpu`, which sets `EUHEDRAL_DEVICE_REQUIRED=1` so any CUDA skip fails the test. Setting `EUHEDRAL_VULKAN_REQUIRED=1` similarly turns any Vulkan skip in `tests/vulkan_device.rs` and `tests/vulkan_memory.rs` into a test failure.
+The device tests are in `tests/cuda.rs`, the `cuda::backends` unit tests, `tests/vulkan_device.rs`, and `tests/vulkan_memory.rs`. A test that finds no driver, loader, or card prints `DEVICE-TEST-SKIPPED` through its `skip` function and returns, never silently. The `device-bazel` job of the pipeline (`.gitea/workflows/ci.yml`) runs CUDA, Vulkan, and CUDA-to-Vulkan external-memory tests on the card with `bazel test --config=ci --config=gpu`, which sets both `EUHEDRAL_DEVICE_REQUIRED=1` and `EUHEDRAL_VULKAN_REQUIRED=1` (and forwards `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`) so any CUDA or Vulkan skip fails the test.
 

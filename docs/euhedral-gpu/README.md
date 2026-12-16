@@ -6,11 +6,12 @@ Start with the system architecture overview, then open the page for the subsyste
 
 | Order | Document | Main question |
 |---|---|---|
-| 1 | [System architecture](01-system-architecture.md) | How do crate layers, subsystem folders, modular public building blocks, and backend traits (`CudaGpu` and `FakeGpu`) fit together? |
+| 1 | [System architecture](01-system-architecture.md) | How do crate layers, subsystem folders, modular public building blocks, and backend traits (`CudaGpu`, `VulkanGpu`, and `FakeGpu`) fit together? |
 | 2 | [Lanes and events](02-lanes-and-events.md) | How do owned `Stream` submitters, shared `Lane` handles, `SubmitGate`, and lock-free `EventPool` coordinate work and cross-lane markers? |
 | 3 | [Graph capture and cache](03-graph-capture-and-cache.md) | How do shadow-stream `Sequence` capture, `GraphCache`, `SharedGraphCache`, `CacheCore`, `KeyStates`, and pluggable `EvictionPolicy` work? |
 | 4 | [Retirement and faults](04-retirement-and-faults.md) | How do callback-fed `RetirePool`, `RetireNotify`, graceful and forced shutdown, sticky `Poison`, `declare_dead`, and context reopen work? |
 | 5 | [Concurrency and ownership](05-concurrency-and-ownership.md) | Which threads touch each piece of state, what atomics and orderings guard every boundary, and what structural checks enforce safety? |
+| 6 | [Vulkan backend](06-vulkan-backend.md) | How do `VulkanGpu`, timeline semaphores, `RetireQueue`, explicit synchronization2 barriers, staging/copy-back transfers, SPIR-V kernels, pooled `VulkanGraph` replay, and deferred teardown work? |
 
 ## Subsystem map
 
@@ -23,15 +24,15 @@ flowchart TB
     Events["event_pool/ (EventPool, SlotReservation, EventPin)"]
     Cache["graph_cache/ (GraphCache, SharedGraphCache, CacheCore, EvictionPolicy)"]
     Retire["retire/ (RetirePool, RetireNotify, Continuation)"]
-    Backends["cuda/ and fake/ (CudaGpu, FakeGpu)"]
+    Backends["cuda/, vulkan/, and fake/ (CudaGpu, VulkanGpu, FakeGpu)"]
     Lattice["ControlPlaneLattice workers"]
 
     Api -->|"implemented by"| Backends
-    Backends -->|"marker slots"| Events
+    Backends -->|"marker slots (cuda/fake)"| Events
     Backends -->|"shared-lane gate and fault state"| Lanes
     Cache -->|"record, update, replay"| Api
     Cache -.->|"kept buffers on shared lanes"| Lanes
-    Backends -->|"driver callback via RetireNotify"| Retire
+    Backends -->|"callback or timeline poll via RetireNotify"| Retire
     Retire <-->|"pull / request"| Lattice
 ```
 
@@ -45,6 +46,7 @@ flowchart TB
 | How to plug a custom `EvictionPolicy` or `LfuEviction` into `GraphCache` / `SharedGraphCache` | [Graph capture and cache](03-graph-capture-and-cache.md) |
 | Why `cuStreamAddCallback` is required and how `complete_gracefully` drains in-flight frames | [Retirement and faults](04-retirement-and-faults.md) |
 | Every atomic ordering, Dekker fence, cold-path lock, and refusal contract in the crate | [Concurrency and ownership](05-concurrency-and-ownership.md) |
+| How `VulkanGpu` handles timeline semaphores, explicit barriers, unpinned copy-backs, SPIR-V pipelines, pooled `VulkanGraph` replays, and deferred teardown | [Vulkan backend](06-vulkan-backend.md) |
 
 Every page defines its own boundary and links to its implementation anchors in `euhedral-gpu/src/`. Mermaid source stays inline in Markdown so compatible viewers render each diagram directly.
 

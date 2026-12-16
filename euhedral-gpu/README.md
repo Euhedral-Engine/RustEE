@@ -49,8 +49,8 @@ Configurable settings have documented defaults that callers can override at cons
 - **Owned `Stream` (`gpu.open_lanes` / `gpu.open_lanes_at`):** Returns a shared `LanePool` (read-only `Timeline` query side) and one single-owner `Stream` per lane (`Send + !Sync`). All enqueuing, marking, span, and retirement calls take `&mut self`, so re-entering a stream from inside `submit` does not compile.
   - Enqueue operations (`launch`, copies, `memset`) are `unsafe fn`s because the device reads and writes raw addresses until the work retires. `LaneEnqueue::barrier()` inserts an explicit memory barrier between operations in one submission (no-op on CUDA and `FakeGpu`; `vkCmdPipelineBarrier2` on Vulkan).
   - `Enqueue::keep` retains host values on an owned stream until the next retirement armed after the submission is confirmed via `confirm_retired`.
-  - An owned `Stream` cannot be reopened on an existing lane once opened or dropped. Whenever multiple workers, sessions, or overlapping runtimes need to submit to the same lane, use a shared `Lane` (`open_shared_lanes` or `Stream::shared()`, yielding `Arc<CudaQueue>` / `Arc<FakeQueue>`) instead.
-  - Dropping an owned `Stream` waits for its device work and armed callbacks; drop it on a shutdown path, never inside a lattice frame.
+  - An owned `Stream` cannot be reopened on an existing lane once opened or dropped. Whenever multiple workers, sessions, or overlapping runtimes need to submit to the same lane, use a shared `Lane` (`open_shared_lanes` or `Stream::shared()`, yielding `Arc<CudaQueue>` / `Arc<VulkanQueue>` / `Arc<FakeQueue>`) instead.
+  - Dropping an owned CUDA `Stream` waits for its device work and armed callbacks; drop it on a shutdown path, never inside a lattice frame. Dropping a `VulkanStream` or `VulkanQueue` does not block on the device; callers retire submitted work before dropping the last `Arc<VulkanGpu>` and `Arc<VulkanDevice>`.
 - **Shared `Lane` (`open_shared_lanes` or `Stream::shared()`):** Returns a `Send + Sync` handle (`SharedLanes { pool, queues }` or `Arc<Lane>`) that any worker submits to through `&self` (`submit`, `submit_marked`, `submit_marked_after`, `submit_held`, `mark`, and `LaneControl`).
   - `submit_marked` and `submit_marked_after(waits, f)` validate all `waits` and reserve a marker before enqueuing any waits or calling `f`. Returning `Err(GpuError::Invalid)` or `Err(GpuError::Busy)` leaves the lane untouched.
   - `LaneStream::raw_stream()` lends a `!Send` `RawStream<'_, R>` for external GPU library calls inside a submission closure.
@@ -326,6 +326,15 @@ A process can release a CUDA device completely (`Driver::primary_context_active(
 
 `Block`, `Marker`, `TensorMap`, `Driver::shared()`, and `Nvrtc::shared()` do not hold the context. The one case that retains the context for the process lifetime is an unrun `Continuation` whose stream was intentionally leaked because `RetirePool::complete()` stranded it before retirement arrived without a dead-letter handle (or its dead-letter channel refused the letter).
 
+## Vulkan backend
+
+Under feature `vulkan`, `euhedral_gpu::vulkan` provides a dynamically loaded Vulkan 1.2+ compute and transfer backend (`VulkanGpu`, `VulkanStream`, `VulkanQueue`, `VulkanModule`, `VulkanKernel`, `VulkanGraph`) with no build-time Vulkan SDK link dependency. See [`../docs/euhedral-gpu/06-vulkan-backend.md`](../docs/euhedral-gpu/06-vulkan-backend.md) for architecture and lifecycle diagrams.
+
+- **Non-serializing submissions and explicit barriers:** Consecutive launches, transfers, and fills within one submission can overlap on the device with no automatic barriers. Call `q.barrier()` (or `q.memory_barrier(MemoryBarrier::...)` for stage/access-scoped synchronization2 barriers) wherever a later operation depends on a prior write.
+- **Non-blocking retirement polling:** `VulkanGpu` issues no blocking waits on the device. Poll completions via `VulkanGpu::poll_retirements()` (thread safe and non-blocking, intended for `RetirePoolSpec::with_readiness`) to advance `Timeline::completed()`, complete unpinned device-to-host copies before retirement visibility, deliver `RetireSlot` / `RetireNotify` continuations, and reclaim deferred resources.
+- **SPIR-V modules and kernel arguments:** Load precompiled SPIR-V via `VulkanModule::from_image` (`from_source` returns `Err(GpuError::Invalid)`) and build compute pipelines via `kernel` or `kernel_vulkan` (`VulkanKernelOptions` for `VulkanArgsMode::{PushConstants, IndirectBuffer}`, `local_size` validation, and specialization constants).
+- **Thread safety and teardown:** `VulkanGpu`, `VulkanQueue`, `VulkanModule`, `VulkanKernel`, `RetireQueue`, `CopyBackQueue`, `FillPatternLut`, and `MemoryBarrier` are `Send + Sync`; `VulkanStream`, `VulkanGraph`, `VulkanSequence`, and `VulkanSeqEnqueue` are `Send + !Sync`. `VulkanQueue` submissions are non-reentrant on the same lane. Dropping `VulkanStream`, `VulkanQueue`, `VulkanGraph`, `VulkanModule`, or `VulkanKernel` while work is in flight never blocks on the device; retire submitted work before dropping the last `Arc<VulkanGpu>` and `Arc<VulkanDevice>`.
+
 ## Fake device for deterministic tests
 
 Under feature `fake`, `FakeGpu` and `FakeContext` provide a wall-clock-free stepped device (`step`, `run_until_idle`) with residency tracking (`bytes_held`, `peak_bytes`, `free_bytes`, `free_sized`, `set_capacity`), failure injection (`fail_allocs`, `fail_module_loads`), kernel attributes (`define_with_local_bytes`, `set_kernel_occupancy`, `set_attributes`), context hold simulation (`FakeContext::hold`), and submission-time call logs (`FakeGpu::label_caller`, `calls`, `memory_log`).
@@ -347,3 +356,5 @@ mise exec -- cargo test -p euhedral-gpu --features cuda
 CUDA_HOME=/path/to/toolkit mise exec -- cargo test -p euhedral-gpu --features cuda
 mise exec -- cargo run -p euhedral-gpu --features cuda --example graph_replay
 ```
+
+Live CUDA, Vulkan, and CUDA-to-Vulkan interop tests run under Bazel with `bazel test //euhedral-gpu/... --config=ci --config=gpu` (used by the `device-bazel` job in `.gitea/workflows/ci.yml`), which sets both `EUHEDRAL_DEVICE_REQUIRED=1` and `EUHEDRAL_VULKAN_REQUIRED=1` (and forwards `VK_ICD_FILENAMES` and `VK_DRIVER_FILES`) so any missing driver, Vulkan loader/ICD, card, or NVRTC fails the test instead of skipping.

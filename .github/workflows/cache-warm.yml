@@ -4,7 +4,7 @@
 # use, and tests nothing. The cache keys are shared with ci.yml (`shared-key`): keep the two in step.
 #
 #   cargo-checks-linux  the loom build (`--cfg loom`), the Android target check (`aarch64-linux-android`), and rustdoc
-#                       dependencies (including the CUDA feature builds), with the toolchain pinned in mise.toml;
+#                       dependencies (including the CUDA and Vulkan feature builds), with the toolchain pinned in mise.toml;
 #   miri                Miri's sysroot and the dependencies of every Miri test selection, with the dated nightly in
 #                       scripts/ci/miri-toolchain.
 #
@@ -68,7 +68,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cargo doc --no-deps --workspace
-          cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda
+          cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda,vulkan
 
       - name: Dependencies for the loom models
         if: steps.cache.outputs.cache-hit != 'true'
