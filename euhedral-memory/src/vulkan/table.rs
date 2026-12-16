@@ -151,12 +151,12 @@ impl BufferTable {
 
         let slot = &self.slots[target];
         let s = slot.seq.load(Ordering::Relaxed);
-        slot.seq.store(s.wrapping_add(1), Ordering::Release);
+        slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
         // Order the odd-sequence store before payload stores for concurrent readers' Acquire fence.
         fence(Ordering::Release);
-        slot.base.store(base, Ordering::Release);
-        slot.size.store(size, Ordering::Release);
-        slot.buffer.store(buffer.as_raw(), Ordering::Release);
+        slot.base.store(base, Ordering::Relaxed);
+        slot.size.store(size, Ordering::Relaxed);
+        slot.buffer.store(buffer.as_raw(), Ordering::Relaxed);
         slot.seq.store(s.wrapping_add(2), Ordering::Release);
 
         if target >= hw {
@@ -178,11 +178,11 @@ impl BufferTable {
                 continue;
             }
             let s = slot.seq.load(Ordering::Relaxed);
-            slot.seq.store(s.wrapping_add(1), Ordering::Release);
+            slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
             fence(Ordering::Release);
-            slot.size.store(0, Ordering::Release);
-            slot.base.store(0, Ordering::Release);
-            slot.buffer.store(0, Ordering::Release);
+            slot.size.store(0, Ordering::Relaxed);
+            slot.base.store(0, Ordering::Relaxed);
+            slot.buffer.store(0, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
             self.len.fetch_sub(1, Ordering::Release);
             return true;
@@ -203,12 +203,12 @@ impl BufferTable {
                 if (s1 & 1) != 0 {
                     continue;
                 }
-                let base = slot.base.load(Ordering::Acquire);
-                let size = slot.size.load(Ordering::Acquire);
-                let raw_buf = slot.buffer.load(Ordering::Acquire);
+                let base = slot.base.load(Ordering::Relaxed);
+                let size = slot.size.load(Ordering::Relaxed);
+                let raw_buf = slot.buffer.load(Ordering::Relaxed);
                 // Order payload loads before verifying the sequence number has not changed.
                 fence(Ordering::Acquire);
-                let s2 = slot.seq.load(Ordering::Acquire);
+                let s2 = slot.seq.load(Ordering::Relaxed);
                 if s1 == s2 {
                     break (base, size, raw_buf);
                 }

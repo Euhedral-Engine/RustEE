@@ -1,7 +1,9 @@
 //! Single-owner Vulkan host-visible staging ring backed by [`PlainQueue`].
 //!
-//! Thread safety: [`StagingRing`] and [`StagingChunk`] are `Send` and `!Sync` (owned by one stream
-//! or recording thread with zero atomics and zero locks on the hot path).
+//! Thread safety: [`StagingRing`] is `Send + Sync` (all mutating operations require `&mut self`,
+//! with zero atomics and zero locks on the hot path); [`StagingChunk`] is `Send` and `!Sync`.
+//! Each chunk holds a pre-cloned reference to the ring's backing mapping so dropping the ring
+//! while a chunk is still held remains memory-safe.
 
 use std::fmt;
 use std::slice;
@@ -96,12 +98,46 @@ impl StagingRingOptions {
     }
 }
 
+/// Shared backing buffer and persistent mapping kept alive by both [`StagingRing`] and any
+/// currently acquired [`StagingChunk`].
+#[derive(Debug)]
+struct StagingBacking {
+    device: Arc<VulkanDevice>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped_ptr: *mut u8,
+    device_addr: Option<u64>,
+}
+
+// SAFETY: `StagingBacking` owns the persistently mapped host-coherent buffer and memory. Each
+// `StagingChunk` accesses a disjoint byte sub-range, and teardown runs only after the ring and
+// every held chunk have been dropped.
+unsafe impl Send for StagingBacking {}
+
+// SAFETY: `StagingBacking` fields are immutable after construction; disjoint slice mutations are
+// mediated exclusively through owned `StagingChunk` handles.
+unsafe impl Sync for StagingBacking {}
+
+impl Drop for StagingBacking {
+    fn drop(&mut self) {
+        let raw_dev = self.device.raw_device();
+        // SAFETY: callers retire all submitted GPU transfers before dropping the ring and chunks.
+        unsafe {
+            raw_dev.unmap_memory(self.memory);
+            raw_dev.destroy_buffer(self.buffer, None);
+            raw_dev.free_memory(self.memory, None);
+        }
+    }
+}
+
 /// One exclusively acquired host-mapped chunk from a [`StagingRing`].
 ///
-/// The chunk must be returned to the ring via [`StagingRing::release_on_retire`] (after submission)
-/// or [`StagingRing::release_now`] (if unused) before the ring drops.
+/// Holds a pre-cloned reference to the backing mapping so dropping the [`StagingRing`] while a
+/// chunk is still held never invalidates the chunk's slice. Return the chunk via
+/// [`StagingRing::release_on_retire`] (after submission) or [`StagingRing::release_now`] (if
+/// unused) to reuse its slot.
 pub struct StagingChunk {
-    buffer: vk::Buffer,
+    backing: Arc<StagingBacking>,
     offset: u64,
     ptr: *mut u8,
     len: usize,
@@ -110,13 +146,14 @@ pub struct StagingChunk {
 }
 
 // SAFETY: a `StagingChunk` exclusively owns its disjoint `[offset, offset + len)` sub-range of the
-// persistently mapped host-coherent staging buffer until returned to its owning `StagingRing`.
+// persistently mapped host-coherent staging buffer and holds an `Arc<StagingBacking>` keeping that
+// mapping alive until dropped or returned to its owning `StagingRing`.
 unsafe impl Send for StagingChunk {}
 
 impl fmt::Debug for StagingChunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StagingChunk")
-            .field("buffer", &self.buffer)
+            .field("buffer", &self.backing.buffer)
             .field("offset", &self.offset)
             .field("len", &self.len)
             .field("device_addr", &self.device_addr)
@@ -129,14 +166,16 @@ impl StagingChunk {
     /// Borrows the chunk's mapped host bytes as an immutable slice.
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: `StagingRing::new` validated `len <= isize::MAX` and persistently mapped the
-        // backing host-coherent memory; this chunk exclusively owns `[ptr, ptr + len)`.
+        // backing host-coherent memory; `self.backing` keeps the mapping live and this chunk
+        // exclusively owns `[ptr, ptr + len)`.
         unsafe { slice::from_raw_parts(self.ptr, self.len) }
     }
 
     /// Borrows the chunk's mapped host bytes as a mutable slice.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `StagingRing::new` validated `len <= isize::MAX` and persistently mapped the
-        // backing host-coherent memory; `&mut self` guarantees exclusive access to `[ptr, ptr + len)`.
+        // backing host-coherent memory; `self.backing` keeps the mapping live and `&mut self`
+        // guarantees exclusive access to `[ptr, ptr + len)`.
         unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
@@ -152,7 +191,7 @@ impl StagingChunk {
 
     /// Returns the backing `vk::Buffer` handle.
     pub fn raw_buffer(&self) -> vk::Buffer {
-        self.buffer
+        self.backing.buffer
     }
 
     /// Returns the byte offset of this chunk within [`raw_buffer`](Self::raw_buffer).
@@ -183,35 +222,27 @@ impl StagingChunk {
 
 /// Persistently mapped host-visible staging ring partitioned into fixed-size [`StagingChunk`]s.
 ///
-/// Uses single-owner [`PlainQueue`]s for free and in-flight chunk tracking with zero atomics and
-/// zero locks on the hot path. Exhaustion returns `None` from [`try_acquire`](Self::try_acquire)
-/// without blocking.
+/// Pre-clones one backing reference per chunk at construction and moves it between single-owner
+/// [`PlainQueue`]s and [`StagingChunk`] handles with zero atomics and zero locks on the hot path.
+/// Exhaustion returns `None` from [`try_acquire`](Self::try_acquire) without blocking.
 ///
-/// Thread safety: `Send`, `!Sync` (owned by one stream or recording thread). Callers retire all
-/// submitted GPU transfers referencing the ring before dropping it.
+/// Thread safety: `Send + Sync` (all mutating operations take `&mut self`). Callers retire all
+/// submitted GPU transfers referencing the ring before dropping it and any held chunks.
 pub struct StagingRing {
-    device: Arc<VulkanDevice>,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    mapped_ptr: *mut u8,
-    device_addr: Option<u64>,
+    backing: Arc<StagingBacking>,
     chunk_bytes: u64,
     chunk_count: usize,
-    free: PlainQueue<usize>,
-    in_flight: PlainQueue<(u64, usize)>,
+    free: PlainQueue<(usize, Arc<StagingBacking>)>,
+    in_flight: PlainQueue<(u64, usize, Arc<StagingBacking>)>,
     in_use: Vec<bool>,
     last_retire_seq: Option<u64>,
 }
 
-// SAFETY: `StagingRing` has sole ownership of its mapped host-coherent buffer and all single-owner
-// queue state; moving it between threads transfers exclusive ownership cleanly.
-unsafe impl Send for StagingRing {}
-
 impl fmt::Debug for StagingRing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StagingRing")
-            .field("buffer", &self.buffer)
-            .field("device_addr", &self.device_addr)
+            .field("buffer", &self.backing.buffer)
+            .field("device_addr", &self.backing.device_addr)
             .field("chunk_bytes", &self.chunk_bytes)
             .field("chunk_count", &self.chunk_count)
             .field("free_chunks", &self.free_chunks())
@@ -336,18 +367,23 @@ impl StagingRing {
             ));
         }
 
-        let mut free = PlainQueue::bounded(options.chunk_count);
-        for idx in 0..options.chunk_count {
-            free.offer(idx).expect("free queue matches chunk_count");
-        }
-        let in_flight = PlainQueue::bounded(options.chunk_count);
-
-        Ok(Self {
+        let backing = Arc::new(StagingBacking {
             device,
             buffer,
             memory,
             mapped_ptr: mapped.cast::<u8>(),
             device_addr,
+        });
+
+        let mut free = PlainQueue::bounded(options.chunk_count);
+        for idx in 0..options.chunk_count {
+            free.offer((idx, Arc::clone(&backing)))
+                .expect("free queue matches chunk_count");
+        }
+        let in_flight = PlainQueue::bounded(options.chunk_count);
+
+        Ok(Self {
+            backing,
             chunk_bytes: options.chunk_bytes,
             chunk_count: options.chunk_count,
             free,
@@ -360,14 +396,14 @@ impl StagingRing {
     /// Acquires one free chunk without blocking, or returns `None` if all chunks are checked out
     /// or in flight.
     pub fn try_acquire(&mut self) -> Option<StagingChunk> {
-        let chunk_index = self.free.poll()?;
+        let (chunk_index, backing) = self.free.poll()?;
         self.in_use[chunk_index] = true;
         let offset = (chunk_index as u64) * self.chunk_bytes;
         // SAFETY: `offset + chunk_bytes <= total_bytes <= isize::MAX` within the mapped slab.
-        let ptr = unsafe { self.mapped_ptr.add(offset as usize) };
-        let device_addr = self.device_addr.map(|base| base + offset);
+        let ptr = unsafe { backing.mapped_ptr.add(offset as usize) };
+        let device_addr = backing.device_addr.map(|base| base + offset);
         Some(StagingChunk {
-            buffer: self.buffer,
+            backing,
             offset,
             ptr,
             len: self.chunk_bytes as usize,
@@ -378,82 +414,125 @@ impl StagingRing {
 
     /// Marks `chunk` as in flight until retirement sequence `seq` is reached.
     ///
-    /// # Panics
-    /// Panics if `chunk` does not belong to this ring, is not currently acquired, or if `seq` is
-    /// smaller than a previously recorded retirement sequence.
-    pub fn release_on_retire(&mut self, seq: u64, chunk: StagingChunk) {
-        assert_eq!(
-            chunk.buffer, self.buffer,
-            "StagingChunk does not belong to this StagingRing"
-        );
-        assert!(
-            chunk.chunk_index < self.chunk_count,
-            "StagingChunk index {} out of range (chunk_count {})",
-            chunk.chunk_index,
-            self.chunk_count
-        );
-        assert!(
-            self.in_use[chunk.chunk_index],
-            "StagingChunk index {} is not currently acquired",
-            chunk.chunk_index
-        );
-        if let Some(prev) = self.last_retire_seq {
-            assert!(
-                seq >= prev,
-                "retirement seq {seq} must be monotonically non-decreasing (previous {prev})"
-            );
+    /// Refuses `chunk` untouched in `Err((chunk, VulkanError::Invalid(_)))` without mutating ring
+    /// state if `chunk` belongs to another ring, has an invalid or unacquired index, or if `seq`
+    /// is smaller than the most recently recorded retirement sequence while work is in flight.
+    pub fn release_on_retire(
+        &mut self,
+        seq: u64,
+        chunk: StagingChunk,
+    ) -> Result<(), (StagingChunk, VulkanError)> {
+        if !Arc::ptr_eq(&chunk.backing, &self.backing) {
+            return Err((
+                chunk,
+                VulkanError::Invalid("StagingChunk does not belong to this StagingRing".into()),
+            ));
         }
-        self.in_use[chunk.chunk_index] = false;
+        if chunk.chunk_index >= self.chunk_count {
+            let idx = chunk.chunk_index;
+            return Err((
+                chunk,
+                VulkanError::Invalid(format!(
+                    "StagingChunk index {idx} out of range (chunk_count {})",
+                    self.chunk_count
+                )),
+            ));
+        }
+        if !self.in_use[chunk.chunk_index] {
+            let idx = chunk.chunk_index;
+            return Err((
+                chunk,
+                VulkanError::Invalid(format!(
+                    "StagingChunk index {idx} is not currently acquired"
+                )),
+            ));
+        }
+        if let Some(prev) = self.last_retire_seq
+            && seq < prev
+        {
+            return Err((
+                chunk,
+                VulkanError::Invalid(format!(
+                    "retirement seq {seq} must be monotonically non-decreasing (previous {prev})"
+                )),
+            ));
+        }
+
+        let idx = chunk.chunk_index;
+        self.in_use[idx] = false;
         self.last_retire_seq = Some(seq);
         self.in_flight
-            .offer((seq, chunk.chunk_index))
+            .offer((seq, idx, chunk.backing))
             .expect("in_flight capacity matches chunk_count");
+        Ok(())
     }
 
     /// Returns an unused `chunk` directly to the free queue (for example, on recording error
     /// before submission).
     ///
-    /// # Panics
-    /// Panics if `chunk` does not belong to this ring or is not currently acquired.
-    pub fn release_now(&mut self, chunk: StagingChunk) {
-        assert_eq!(
-            chunk.buffer, self.buffer,
-            "StagingChunk does not belong to this StagingRing"
-        );
-        assert!(
-            chunk.chunk_index < self.chunk_count,
-            "StagingChunk index {} out of range (chunk_count {})",
-            chunk.chunk_index,
-            self.chunk_count
-        );
-        assert!(
-            self.in_use[chunk.chunk_index],
-            "StagingChunk index {} is not currently acquired",
-            chunk.chunk_index
-        );
-        self.in_use[chunk.chunk_index] = false;
+    /// Refuses `chunk` untouched in `Err((chunk, VulkanError::Invalid(_)))` without mutating ring
+    /// state if `chunk` belongs to another ring or is not currently acquired.
+    pub fn release_now(&mut self, chunk: StagingChunk) -> Result<(), (StagingChunk, VulkanError)> {
+        if !Arc::ptr_eq(&chunk.backing, &self.backing) {
+            return Err((
+                chunk,
+                VulkanError::Invalid("StagingChunk does not belong to this StagingRing".into()),
+            ));
+        }
+        if chunk.chunk_index >= self.chunk_count {
+            let idx = chunk.chunk_index;
+            return Err((
+                chunk,
+                VulkanError::Invalid(format!(
+                    "StagingChunk index {idx} out of range (chunk_count {})",
+                    self.chunk_count
+                )),
+            ));
+        }
+        if !self.in_use[chunk.chunk_index] {
+            let idx = chunk.chunk_index;
+            return Err((
+                chunk,
+                VulkanError::Invalid(format!(
+                    "StagingChunk index {idx} is not currently acquired"
+                )),
+            ));
+        }
+
+        let idx = chunk.chunk_index;
+        self.in_use[idx] = false;
         self.free
-            .offer(chunk.chunk_index)
+            .offer((idx, chunk.backing))
             .expect("free capacity matches chunk_count");
+        Ok(())
     }
 
     /// Reclaims all head in-flight chunks whose retirement sequence is `<= completed_seq`,
-    /// returning how many chunks became free.
+    /// returning how many chunks became free. Clears the monotonic sequence watermark when the
+    /// in-flight queue drains completely.
     pub fn reclaim(&mut self, completed_seq: u64) -> usize {
         let free = &mut self.free;
         let reclaimed = self.in_flight.drain_while(
-            |(_seq, idx)| {
-                free.offer(idx).expect("free capacity matches chunk_count");
+            |(_seq, idx, backing)| {
+                free.offer((idx, backing))
+                    .expect("free capacity matches chunk_count");
             },
-            |&(seq, _)| seq > completed_seq,
+            |&(seq, _, _)| seq > completed_seq,
             u64::MAX,
         );
+        if self.in_flight.is_empty() {
+            self.last_retire_seq = None;
+        }
         reclaimed as usize
     }
 
     /// Queries timeline `semaphore` non-blockingly via `vkGetSemaphoreCounterValue` and reclaims
     /// all in-flight chunks retired at or before the returned counter value.
-    pub fn reclaim_from_semaphore(
+    ///
+    /// # Safety
+    /// When `semaphore` is non-null, it must be a valid, live timeline `VkSemaphore` created on
+    /// [`device`](Self::device) and remain valid for the duration of this call.
+    pub unsafe fn reclaim_from_semaphore(
         &mut self,
         semaphore: vk::Semaphore,
     ) -> Result<usize, VulkanError> {
@@ -462,9 +541,10 @@ impl StagingRing {
                 "timeline semaphore handle must not be null".into(),
             ));
         }
-        // SAFETY: `semaphore` is a valid timeline `VkSemaphore` belonging to `self.device`.
+        // SAFETY: caller guarantees `semaphore` is a valid, live timeline `VkSemaphore` on `self.backing.device`.
         let completed = unsafe {
-            self.device
+            self.backing
+                .device
                 .raw_device()
                 .get_semaphore_counter_value(semaphore)
         }
@@ -494,28 +574,16 @@ impl StagingRing {
 
     /// Returns the backing `vk::Buffer` handle.
     pub fn raw_buffer(&self) -> vk::Buffer {
-        self.buffer
+        self.backing.buffer
     }
 
     /// Returns the base 64-bit GPU virtual address when `with_device_address` was enabled.
     pub fn device_addr(&self) -> Option<u64> {
-        self.device_addr
+        self.backing.device_addr
     }
 
     /// Returns the owning [`VulkanDevice`].
     pub fn device(&self) -> &Arc<VulkanDevice> {
-        &self.device
-    }
-}
-
-impl Drop for StagingRing {
-    fn drop(&mut self) {
-        let raw_dev = self.device.raw_device();
-        // SAFETY: callers retire all submitted GPU transfers before dropping `StagingRing`.
-        unsafe {
-            raw_dev.unmap_memory(self.memory);
-            raw_dev.destroy_buffer(self.buffer, None);
-            raw_dev.free_memory(self.memory, None);
-        }
+        &self.backing.device
     }
 }

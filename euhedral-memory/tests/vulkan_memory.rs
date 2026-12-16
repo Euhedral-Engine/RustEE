@@ -3,6 +3,7 @@
 //! unless `EUHEDRAL_VULKAN_REQUIRED` is set).
 #![cfg(feature = "vulkan")]
 
+use std::env;
 use std::sync::Arc;
 
 use euhedral_memory::vulkan::{
@@ -10,14 +11,14 @@ use euhedral_memory::vulkan::{
     VulkanError, VulkanMemoryOptions, VulkanPinnedHost, vk,
 };
 use euhedral_memory::{
-    Allocation, Backend, HostAllocation, IoMemory, LocationKind, LocationSpec, OwnerSpec, Planner,
-    Priority, Scope,
+    Allocation, Backend, HostAllocation, IoMemory, LocationId, LocationKind, LocationSpec,
+    OwnerSpec, Planner, Priority, Scope,
 };
 
 fn skip_vulkan(reason: &str) {
     eprintln!("DEVICE-TEST-SKIPPED: {reason}");
     assert!(
-        std::env::var_os("EUHEDRAL_VULKAN_REQUIRED").is_none(),
+        env::var_os("EUHEDRAL_VULKAN_REQUIRED").is_none(),
         "EUHEDRAL_VULKAN_REQUIRED is set and the test would have skipped: {reason}"
     );
 }
@@ -159,6 +160,85 @@ fn device_memory_planner_buffer_table_reuse_dedicated_trim_and_drop() {
 }
 
 #[test]
+fn device_memory_trim_preserves_live_slab_and_zero_cache_reuses_overflow() {
+    let Some(dev) = open_vulkan_device() else {
+        return;
+    };
+
+    // Two slabs: one stays partially live, the other becomes completely idle.
+    let opts = VulkanMemoryOptions::default()
+        .with_slab_bytes(1 << 20)
+        .with_alignment(256)
+        .with_max_cached_bytes(4 << 20);
+    let backend = VulkanDeviceMemory::new(Arc::clone(&dev), LocationId(0), opts).unwrap();
+
+    let live_a = backend.alloc(512 << 10).unwrap();
+    let freed_a = backend.alloc(512 << 10).unwrap();
+    assert_eq!(backend.slab_count(), 1);
+
+    // Third 512 KiB allocation forces a second 1 MiB slab.
+    let freed_b = backend.alloc(512 << 10).unwrap();
+    assert_eq!(backend.slab_count(), 2);
+
+    // Free one block on slab 0 and the only block on slab 1.
+    // SAFETY: unused blocks.
+    unsafe {
+        backend.free(freed_a);
+        backend.free(freed_b);
+    }
+
+    // trim() must destroy idle slab 1 while keeping live slab 0 and its BufferTable entry intact.
+    backend.trim();
+    assert_eq!(backend.slab_count(), 1);
+    assert!(
+        dev.device_buffers()
+            .lookup(live_a.addr, live_a.bytes)
+            .is_some()
+    );
+    assert_eq!(dev.device_buffers().lookup(freed_b.addr, 256), None);
+    // Freed block on the preserved slab remains reusable.
+    let reused_a = backend.alloc(512 << 10).unwrap();
+    assert_eq!(reused_a.addr, freed_a.addr);
+    assert_eq!(backend.slab_count(), 1);
+    // SAFETY: unused blocks.
+    unsafe {
+        backend.free(live_a);
+        backend.free(reused_a);
+    }
+    backend.trim();
+    assert_eq!(backend.slab_count(), 0);
+    drop(backend);
+
+    // max_cached_bytes == 0 routes freed blocks through cold overflow reuse without slab growth.
+    let zero_cache_opts = VulkanMemoryOptions::default()
+        .with_slab_bytes(1 << 20)
+        .with_alignment(256)
+        .with_max_cached_bytes(0);
+    let zero_cache =
+        VulkanDeviceMemory::new(Arc::clone(&dev), LocationId(0), zero_cache_opts).unwrap();
+
+    let first = zero_cache.alloc(512 << 10).unwrap();
+    let first_addr = first.addr;
+    assert_eq!(zero_cache.slab_count(), 1);
+    // SAFETY: unused block.
+    unsafe { zero_cache.free(first) };
+    assert_eq!(zero_cache.cached_bytes(), 0);
+
+    for _ in 0..8 {
+        let next = zero_cache.alloc(512 << 10).unwrap();
+        assert_eq!(next.addr, first_addr);
+        assert_eq!(zero_cache.slab_count(), 1);
+        // SAFETY: unused block.
+        unsafe { zero_cache.free(next) };
+        assert_eq!(zero_cache.cached_bytes(), 0);
+    }
+
+    zero_cache.trim();
+    assert_eq!(zero_cache.slab_count(), 0);
+    assert!(dev.device_buffers().is_empty());
+}
+
+#[test]
 fn pinned_host_host_allocation_cpu_rw_buffer_table_reuse_and_drop() {
     let Some(dev) = open_vulkan_device() else {
         return;
@@ -280,7 +360,7 @@ fn staging_ring_acquire_exhaustion_release_now_retire_and_timeline_semaphore_rec
     assert!(c2.as_slice().iter().all(|&b| b == 0x33));
 
     // release_now immediately returns an unused chunk to the free queue.
-    ring.release_now(c2);
+    ring.release_now(c2).unwrap();
     assert_eq!(ring.free_chunks(), 1);
     assert_eq!(ring.in_flight_chunks(), 0);
     let c2_again = ring.try_acquire().expect("re-acquired chunk");
@@ -288,9 +368,15 @@ fn staging_ring_acquire_exhaustion_release_now_retire_and_timeline_semaphore_rec
     assert_eq!(ring.free_chunks(), 0);
 
     // Retire chunks at monotonically non-decreasing sequences.
-    ring.release_on_retire(10, c0);
-    ring.release_on_retire(20, c1);
-    ring.release_on_retire(20, c2_again);
+    ring.release_on_retire(10, c0).unwrap();
+    // Non-monotonic sequence is refused untouched without mutating ring state.
+    let (c1, err) = ring.release_on_retire(5, c1).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains('5') && m.contains("10")));
+    assert_eq!(ring.in_flight_chunks(), 1);
+    assert_eq!(ring.free_chunks(), 0);
+
+    ring.release_on_retire(20, c1).unwrap();
+    ring.release_on_retire(20, c2_again).unwrap();
     assert_eq!(ring.free_chunks(), 0);
     assert_eq!(ring.in_flight_chunks(), 3);
     assert!(ring.try_acquire().is_none());
@@ -302,10 +388,9 @@ fn staging_ring_acquire_exhaustion_release_now_retire_and_timeline_semaphore_rec
     assert_eq!(ring.in_flight_chunks(), 2);
 
     // Null semaphore rejected cleanly.
-    assert!(matches!(
-        ring.reclaim_from_semaphore(vk::Semaphore::null()),
-        Err(VulkanError::Invalid(_))
-    ));
+    // SAFETY: null semaphore is explicitly validated and refused before calling Vulkan.
+    let null_res = unsafe { ring.reclaim_from_semaphore(vk::Semaphore::null()) };
+    assert!(matches!(null_res, Err(VulkanError::Invalid(_))));
 
     // Real Vulkan timeline semaphore reclamation driven deterministically via vkSignalSemaphore.
     struct SemGuard {
@@ -331,7 +416,8 @@ fn staging_ring_acquire_exhaustion_release_now_retire_and_timeline_semaphore_rec
     };
 
     // Counter is 15 < 20, so nothing is reclaimed yet.
-    assert_eq!(ring.reclaim_from_semaphore(sem).unwrap(), 0);
+    // SAFETY: `sem` is a live timeline semaphore belonging to `dev`.
+    assert_eq!(unsafe { ring.reclaim_from_semaphore(sem) }.unwrap(), 0);
     assert_eq!(ring.in_flight_chunks(), 2);
 
     // Advance the timeline semaphore deterministically from the host to 20.
@@ -339,22 +425,62 @@ fn staging_ring_acquire_exhaustion_release_now_retire_and_timeline_semaphore_rec
     // SAFETY: `sem` is a live timeline semaphore and 20 > 15.
     unsafe { dev.raw_device().signal_semaphore(&signal_info) }.unwrap();
 
-    assert_eq!(ring.reclaim_from_semaphore(sem).unwrap(), 2);
+    // SAFETY: `sem` is a live timeline semaphore belonging to `dev`.
+    assert_eq!(unsafe { ring.reclaim_from_semaphore(sem) }.unwrap(), 2);
     assert_eq!(ring.free_chunks(), 3);
     assert_eq!(ring.in_flight_chunks(), 0);
+
+    // Once in_flight drains, last_retire_seq resets so a lower timeline sequence is accepted.
+    let c_fresh = ring.try_acquire().expect("chunk after drain");
+    ring.release_on_retire(1, c_fresh).unwrap();
+    assert_eq!(ring.reclaim(1), 1);
+}
+
+#[test]
+fn staging_ring_refuses_foreign_chunks_and_survives_drop_while_chunk_is_held() {
+    let Some(dev) = open_vulkan_device() else {
+        return;
+    };
+
+    let opts = StagingRingOptions::default()
+        .with_chunk_bytes(4096)
+        .with_chunk_count(2)
+        .with_device_address(false);
+    let mut ring_a = StagingRing::new(Arc::clone(&dev), opts).unwrap();
+    let mut ring_b = StagingRing::new(Arc::clone(&dev), opts).unwrap();
+
+    let mut chunk_a = ring_a.try_acquire().expect("chunk from ring_a");
+    chunk_a.as_mut_slice().fill(0x5A);
+
+    // ring_b refuses chunk_a on both release_now and release_on_retire, returning it untouched.
+    let (chunk_a, err) = ring_b.release_now(chunk_a).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(_)));
+    assert_eq!(ring_b.free_chunks(), 2);
+    assert_eq!(ring_a.free_chunks(), 1);
+
+    let (mut chunk_a, err) = ring_b.release_on_retire(1, chunk_a).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(_)));
+    assert_eq!(ring_b.in_flight_chunks(), 0);
+    assert_eq!(ring_b.free_chunks(), 2);
+
+    // Dropping ring_a while chunk_a is still held keeps the mapping alive for safe CPU R/W.
+    drop(ring_a);
+    assert!(chunk_a.as_slice().iter().all(|&b| b == 0x5A));
+    chunk_a.as_mut_slice().fill(0xA5);
+    assert!(chunk_a.as_slice().iter().all(|&b| b == 0xA5));
+    drop(chunk_a);
 }
 
 #[cfg(all(feature = "cuda", feature = "vulkan"))]
 #[test]
 fn cuda_vmm_exports_into_vulkan_external_memory() {
-    use euhedral_memory::LocationId;
     use euhedral_memory::cuda::{Device as CudaDevice, Driver as CudaDriver, Vmm};
     use euhedral_memory::vulkan::{BufferRegion, import_external_memory};
 
     fn skip_cuda(reason: &str) {
         eprintln!("DEVICE-TEST-SKIPPED: {reason}");
         assert!(
-            std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
+            env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
             "EUHEDRAL_DEVICE_REQUIRED is set and the test would have skipped: {reason}"
         );
     }

@@ -152,6 +152,7 @@ pub struct VulkanDeviceProperties {
     pub max_compute_work_group_size: [u32; 3],
     pub max_compute_work_group_count: [u32; 3],
     pub subgroup_size: u32,
+    pub min_memory_map_alignment: u64,
     pub memory_types: Vec<VulkanMemoryType>,
     pub memory_heaps: Vec<VulkanMemoryHeap>,
     pub features: VulkanFeatureSupport,
@@ -207,6 +208,10 @@ pub struct VulkanRawDevice {
     pub transfer_family: Option<u32>,
     pub transfer_queues: Vec<vk::Queue>,
     pub features: VulkanFeatureSupport,
+    /// Optional fixed slot capacity for each device and host [`BufferTable`](super::BufferTable).
+    /// `None` uses [`DEFAULT_BUFFER_TABLE_CAPACITY`]; `Some(0)` is rejected with
+    /// [`VulkanError::Invalid`].
+    pub buffer_table_capacity: Option<usize>,
 }
 
 impl fmt::Debug for VulkanRawDevice {
@@ -220,6 +225,7 @@ impl fmt::Debug for VulkanRawDevice {
             .field("transfer_family", &self.transfer_family)
             .field("transfer_queues", &self.transfer_queues)
             .field("features", &self.features)
+            .field("buffer_table_capacity", &self.buffer_table_capacity)
             .finish()
     }
 }

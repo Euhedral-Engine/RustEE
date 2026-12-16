@@ -263,6 +263,14 @@ impl VulkanDevice {
                 "transfer_queues[{idx}] is a null VkQueue handle"
             )));
         }
+        let table_capacity = raw
+            .buffer_table_capacity
+            .unwrap_or(DEFAULT_BUFFER_TABLE_CAPACITY);
+        if table_capacity == 0 {
+            return Err(VulkanError::Invalid(
+                "buffer_table_capacity must be >= 1, got 0".into(),
+            ));
+        }
 
         // Check Vulkan 1.0 properties first so Vulkan 1.1+ `get_physical_device_properties2` is
         // never called on a sub-1.2 device.
@@ -293,8 +301,8 @@ impl VulkanDevice {
         // SAFETY: `raw.physical_device` belongs to `raw.instance` and supports Vulkan 1.2+.
         let properties =
             unsafe { query_device_properties(&raw.instance, raw.physical_device, raw.features) };
-        let device_buffers = BufferTable::new(DEFAULT_BUFFER_TABLE_CAPACITY)?;
-        let host_buffers = BufferTable::new(DEFAULT_BUFFER_TABLE_CAPACITY)?;
+        let device_buffers = BufferTable::new(table_capacity)?;
+        let host_buffers = BufferTable::new(table_capacity)?;
 
         Ok(Arc::new(Self {
             entry: raw.entry,
@@ -808,6 +816,7 @@ unsafe fn query_device_properties(
         max_compute_work_group_size: limits.max_compute_work_group_size,
         max_compute_work_group_count: limits.max_compute_work_group_count,
         subgroup_size: subgroup.subgroup_size,
+        min_memory_map_alignment: (limits.min_memory_map_alignment as u64).max(1),
         memory_types,
         memory_heaps,
         features,

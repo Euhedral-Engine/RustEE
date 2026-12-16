@@ -6,9 +6,11 @@
 //! [`VulkanDevice::device_buffers`] or [`VulkanDevice::host_buffers`].
 //!
 //! Thread safety: both backends are `Send + Sync`. Steady-state pooled `alloc` hits and pooled
-//! `free` calls are lock-free; cold slab allocation, oversized dedicated allocation/free,
-//! [`trim`](VulkanDeviceMemory::trim), and `Drop` serialize behind a [`LifecycleMutex`].
+//! `free` calls are lock-free; cold slab allocation, overflow reuse, oversized dedicated
+//! allocation/free, [`trim`](VulkanDeviceMemory::trim), and `Drop` serialize behind a
+//! [`LifecycleMutex`].
 
+use std::array;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -99,6 +101,18 @@ impl VulkanMemoryOptions {
     }
 }
 
+/// Computes the granted byte size for `bytes` under validated `options`.
+pub(crate) fn granted_bytes(options: &VulkanMemoryOptions, bytes: u64) -> u64 {
+    let min = bytes.max(options.alignment);
+    if let Some(class) = min.checked_next_power_of_two()
+        && class <= options.slab_bytes
+    {
+        return class;
+    }
+    min.checked_next_multiple_of(options.alignment)
+        .unwrap_or(u64::MAX)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MemoryDomain {
     Device,
@@ -132,6 +146,16 @@ struct SlabState {
     slabs: Vec<Slab>,
     dedicated: Vec<Slab>,
     overflow_cons: Consumer<(usize, u64, u64), Single>,
+    cold_free: [Vec<u64>; MAX_CLASSES],
+}
+
+impl SlabState {
+    fn drain_overflow(&mut self) {
+        let cold_free = &mut self.cold_free;
+        self.overflow_cons.drain_all(|(class_idx, addr, _bytes)| {
+            cold_free[class_idx].push(addr);
+        });
+    }
 }
 
 struct VulkanSlabPool {
@@ -178,6 +202,7 @@ impl VulkanSlabPool {
                 slabs: Vec::new(),
                 dedicated: Vec::new(),
                 overflow_cons,
+                cold_free: array::from_fn(|_| Vec::new()),
             }),
         })
     }
@@ -198,14 +223,7 @@ impl VulkanSlabPool {
     }
 
     fn granted(&self, bytes: u64) -> u64 {
-        let min = bytes.max(self.options.alignment);
-        if let Some(class) = min.checked_next_power_of_two()
-            && class <= self.options.slab_bytes
-        {
-            return class;
-        }
-        min.checked_next_multiple_of(self.options.alignment)
-            .unwrap_or(u64::MAX)
+        granted_bytes(&self.options, bytes)
     }
 
     fn alloc(&self, bytes: u64) -> Result<Block, AllocError> {
@@ -222,7 +240,7 @@ impl VulkanSlabPool {
                     handle: POOLED_HANDLE,
                 });
             }
-            return self.alloc_pooled_cold(class);
+            return self.alloc_pooled_cold(class_idx, class);
         }
 
         let size = min
@@ -234,8 +252,17 @@ impl VulkanSlabPool {
     }
 
     #[cold]
-    fn alloc_pooled_cold(&self, class: u64) -> Result<Block, AllocError> {
+    fn alloc_pooled_cold(&self, class_idx: usize, class: u64) -> Result<Block, AllocError> {
         let mut state = self.state.lock();
+        state.drain_overflow();
+        if let Some(addr) = state.cold_free[class_idx].pop() {
+            return Ok(Block {
+                addr,
+                bytes: class,
+                handle: POOLED_HANDLE,
+            });
+        }
+
         if let Some(slab) = state
             .slabs
             .iter_mut()
@@ -251,21 +278,9 @@ impl VulkanSlabPool {
             });
         }
 
-        let alloc_size = if self.options.alignment > 4096 {
-            self.options
-                .slab_bytes
-                .checked_add(self.options.alignment)
-                .ok_or_else(|| AllocError {
-                    what: format!(
-                        "slab_bytes {} + alignment {} overflows u64",
-                        self.options.slab_bytes, self.options.alignment
-                    ),
-                })?
-        } else {
-            self.options.slab_bytes
-        };
-
-        let mut slab = self.create_slab(alloc_size).map_err(alloc_err)?;
+        let mut slab = self
+            .create_slab(self.options.slab_bytes)
+            .map_err(alloc_err)?;
         let align_mask = self.options.alignment - 1;
         let rem = slab.base & align_mask;
         let pad = if rem == 0 {
@@ -297,19 +312,7 @@ impl VulkanSlabPool {
 
     #[cold]
     fn alloc_dedicated(&self, size: u64) -> Result<Block, AllocError> {
-        let alloc_size = if self.options.alignment > 4096 {
-            size.checked_add(self.options.alignment)
-                .ok_or_else(|| AllocError {
-                    what: format!(
-                        "dedicated size {size} + alignment {} overflows u64",
-                        self.options.alignment
-                    ),
-                })?
-        } else {
-            size
-        };
-
-        let mut slab = self.create_slab(alloc_size).map_err(alloc_err)?;
+        let mut slab = self.create_slab(size).map_err(alloc_err)?;
         let align_mask = self.options.alignment - 1;
         let rem = slab.base & align_mask;
         let pad = if rem == 0 {
@@ -385,7 +388,10 @@ impl VulkanSlabPool {
         let mut held: Vec<(usize, u64, u64)> = Vec::new();
 
         for class_idx in 0..MAX_CLASSES {
-            let Some(class_bytes) = self.options.alignment.checked_shl(class_idx as u32) else {
+            let Some(shift) = self.align_shift.checked_add(class_idx as u32) else {
+                break;
+            };
+            let Some(class_bytes) = 1u64.checked_shl(shift) else {
                 break;
             };
             if class_bytes > self.options.slab_bytes {
@@ -395,6 +401,9 @@ impl VulkanSlabPool {
                 self.cached.fetch_sub(class_bytes, Ordering::AcqRel);
                 held.push((class_idx, addr, class_bytes));
             });
+            for addr in state.cold_free[class_idx].drain(..) {
+                held.push((class_idx, addr, class_bytes));
+            }
         }
         state.overflow_cons.drain_all(|entry| held.push(entry));
 
@@ -432,7 +441,7 @@ impl VulkanSlabPool {
                 }
                 self.cached.fetch_sub(bytes, Ordering::AcqRel);
             }
-            let _ = self.overflow_prod.offer((class_idx, addr, bytes));
+            state.cold_free[class_idx].push(addr);
         }
 
         let mut idx = 0;
@@ -453,7 +462,7 @@ impl VulkanSlabPool {
         }
     }
 
-    fn create_slab(&self, size: u64) -> Result<Slab, VulkanError> {
+    fn create_slab(&self, needed: u64) -> Result<Slab, VulkanError> {
         let raw_dev = self.device.raw_device();
         let usage = match self.domain {
             MemoryDomain::Device => {
@@ -466,17 +475,59 @@ impl VulkanSlabPool {
                 vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
             }
         };
-        let buf_info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
 
-        // SAFETY: `raw_dev` is live and `buf_info` is valid.
-        let buffer = unsafe { raw_dev.create_buffer(&buf_info, None) }
-            .map_err(|code| VulkanError::classify("vkCreateBuffer", code))?;
+        let make_buffer = |size: u64| -> Result<(vk::Buffer, vk::MemoryRequirements), VulkanError> {
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(usage)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            // SAFETY: `raw_dev` is live and `buf_info` is valid.
+            let buffer = unsafe { raw_dev.create_buffer(&buf_info, None) }
+                .map_err(|code| VulkanError::classify("vkCreateBuffer", code))?;
+            // SAFETY: `buffer` was just created on `raw_dev`.
+            let req = unsafe { raw_dev.get_buffer_memory_requirements(buffer) };
+            Ok((buffer, req))
+        };
 
-        // SAFETY: `buffer` was just created on `raw_dev`.
-        let req = unsafe { raw_dev.get_buffer_memory_requirements(buffer) };
+        let (size, buffer, req) = match self.domain {
+            MemoryDomain::Host => {
+                let min_map_align = self.device.properties().min_memory_map_alignment;
+                let alloc_size = if self.options.alignment > min_map_align {
+                    needed
+                        .checked_add(self.options.alignment - 1)
+                        .ok_or_else(|| {
+                            VulkanError::Invalid(format!(
+                                "host slab size {needed} + alignment slack {} overflows u64",
+                                self.options.alignment - 1
+                            ))
+                        })?
+                } else {
+                    needed
+                };
+                let (buffer, req) = make_buffer(alloc_size)?;
+                (alloc_size, buffer, req)
+            }
+            MemoryDomain::Device => {
+                let (buffer, req) = make_buffer(needed)?;
+                if self.options.alignment > req.alignment {
+                    // SAFETY: `buffer` is unbound and unused.
+                    unsafe { raw_dev.destroy_buffer(buffer, None) };
+                    let alloc_size =
+                        needed
+                            .checked_add(self.options.alignment - 1)
+                            .ok_or_else(|| {
+                                VulkanError::Invalid(format!(
+                                    "device slab size {needed} + alignment slack {} overflows u64",
+                                    self.options.alignment - 1
+                                ))
+                            })?;
+                    let (buffer, req) = make_buffer(alloc_size)?;
+                    (alloc_size, buffer, req)
+                } else {
+                    (needed, buffer, req)
+                }
+            }
+        };
 
         let (required, preferred) = match self.domain {
             MemoryDomain::Device => (

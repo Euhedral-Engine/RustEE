@@ -5,6 +5,10 @@
 //! Callers retire all device work referencing the buffer before dropping it.
 
 use std::fmt;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::Arc;
 
 use ash::vk;
@@ -14,11 +18,11 @@ use super::error::VulkanError;
 
 /// Platform-owned shareable external memory handle (`OwnedFd` on Unix, `OwnedHandle` on Windows).
 #[cfg(unix)]
-pub type ShareableHandle = std::os::fd::OwnedFd;
+pub type ShareableHandle = OwnedFd;
 
 /// Platform-owned shareable external memory handle (`OwnedFd` on Unix, `OwnedHandle` on Windows).
 #[cfg(windows)]
-pub type ShareableHandle = std::os::windows::io::OwnedHandle;
+pub type ShareableHandle = OwnedHandle;
 
 /// A Vulkan device-local buffer backed by imported external memory.
 ///
@@ -118,8 +122,6 @@ fn import_external_memory_unix(
     handle: ShareableHandle,
     bytes: u64,
 ) -> Result<ExternalVulkanBuffer, VulkanError> {
-    use std::os::fd::{AsRawFd, IntoRawFd};
-
     if !device.properties().features.external_memory_fd {
         return Err(VulkanError::Unsupported(
             "device does not have VK_KHR_external_memory_fd enabled".into(),
@@ -168,8 +170,6 @@ fn import_external_memory_windows(
     handle: ShareableHandle,
     bytes: u64,
 ) -> Result<ExternalVulkanBuffer, VulkanError> {
-    use std::os::windows::io::AsRawHandle;
-
     if !device.properties().features.external_memory_win32 {
         return Err(VulkanError::Unsupported(
             "device does not have VK_KHR_external_memory_win32 enabled".into(),

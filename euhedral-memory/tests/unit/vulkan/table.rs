@@ -1,3 +1,4 @@
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -10,7 +11,7 @@ use super::*;
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    fn assert_copy_eq<T: Copy + Clone + std::fmt::Debug + PartialEq + Eq>() {}
+    fn assert_copy_eq<T: Copy + Clone + Debug + PartialEq + Eq>() {}
     assert_send_sync::<BufferTable>();
     assert_copy_eq::<BufferRegion>();
 };

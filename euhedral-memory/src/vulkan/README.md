@@ -17,8 +17,9 @@ build time.
   frees are lock-free; cold slab allocation, dedicated oversized allocation/free, `trim`, and
   `Drop` serialize on cold locks.
 - `ExternalVulkanBuffer` is `Send + Sync`; callers retire GPU work before dropping it.
-- `StagingRing` and `StagingChunk` are `Send` and `!Sync` (owned by one stream or recording
-  thread); callers retire GPU transfers before dropping the ring.
+- `StagingRing` is `Send + Sync` (all mutating operations require `&mut self`) and `StagingChunk`
+  is `Send` and `!Sync`. Dropping a ring while a chunk is still held keeps the mapping alive until
+  the chunk drops; callers retire GPU transfers before dropping the ring and held chunks.
 
 ## Types
 
@@ -62,7 +63,7 @@ unsafe { mem.free(block) };
 let mut ring = StagingRing::new(Arc::clone(&device), StagingRingOptions::default())?;
 if let Some(mut chunk) = ring.try_acquire() {
     chunk.as_mut_slice()[0] = 42;
-    ring.release_now(chunk);
+    let _ = ring.release_now(chunk);
 }
 # Ok::<(), euhedral_memory::vulkan::VulkanError>(())
 ```
