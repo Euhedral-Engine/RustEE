@@ -188,10 +188,6 @@ impl LaneRegistry {
         live.for_each(|queue| {
             let _ = queue.poll_retirements();
         });
-        let status = self.poison_status.load(Ordering::SeqCst);
-        if status != 0 {
-            self.fail_all(status);
-        }
     }
 
     fn fail_all(&self, status: i32) {
@@ -245,6 +241,8 @@ struct DeferredDestroyState {
 /// Lock-free deferred-destruction queue drained non-blockingly by [`VulkanGpu::poll_retirements`].
 struct DeferredDestroyQueue {
     incoming_tx: Producer<DeferredDestroy, Multi>,
+    push_epoch: AtomicU64,
+    poison_status: AtomicI32,
     state: ClaimCell<DeferredDestroyState>,
 }
 
@@ -255,6 +253,8 @@ impl DeferredDestroyQueue {
         let incoming_rx = queue.consumer();
         Self {
             incoming_tx,
+            push_epoch: AtomicU64::new(0),
+            poison_status: AtomicI32::new(0),
             state: ClaimCell::new(DeferredDestroyState {
                 incoming_rx,
                 pending: Vec::new(),
@@ -264,20 +264,28 @@ impl DeferredDestroyQueue {
 
     fn push(&self, entry: DeferredDestroy) {
         let _ = self.incoming_tx.offer(entry);
+        self.push_epoch.fetch_add(1, Ordering::SeqCst);
+        let status = self.poison_status.load(Ordering::SeqCst);
+        if status != 0 {
+            self.fail_pending_retires(status);
+        }
     }
 
     fn sweep(&self, gpu: &VulkanGpu) {
         let Some(mut guard) = self.state.try_claim() else {
             return;
         };
-        let (finished_retires, first_err) =
+        let (finished_retires, first_err, observed_device_lost) =
             sweep_deferred_entries(&mut guard, gpu.raw_device(), gpu.is_device_lost());
         guard.release_seq_cst();
 
+        if observed_device_lost {
+            gpu.device_lost.store(true, Ordering::Release);
+        }
         if let Some(code) = first_err {
             let _ = gpu.fail("vkGetSemaphoreCounterValue", code);
         }
-        let lost = gpu.is_device_lost();
+        let lost = observed_device_lost || gpu.is_device_lost();
         for (retires, completed) in finished_retires {
             if lost {
                 retires.fail_all(POISONED_STATUS);
@@ -288,32 +296,43 @@ impl DeferredDestroyQueue {
     }
 
     fn fail_pending_retires(&self, status: i32) {
-        let mut guard = loop {
-            if let Some(guard) = self.state.try_claim() {
-                break guard;
+        let code = if status == 0 { POISONED_STATUS } else { status };
+        let _ = self
+            .poison_status
+            .compare_exchange(0, code, Ordering::SeqCst, Ordering::SeqCst);
+        loop {
+            let mut guard = loop {
+                if let Some(guard) = self.state.try_claim() {
+                    break guard;
+                }
+                await_while(|| self.state.is_claimed());
+            };
+            let seen_epoch = self.push_epoch.load(Ordering::Acquire);
+            let state = &mut *guard;
+            state
+                .incoming_rx
+                .drain(|entry| state.pending.push(entry), u64::MAX);
+            let retires: Vec<Arc<RetireQueue>> = state
+                .pending
+                .iter()
+                .filter_map(|entry| entry.retires.clone())
+                .collect();
+            guard.release_seq_cst();
+            for q in retires {
+                q.fail_all(code);
             }
-            await_while(|| self.state.is_claimed());
-        };
-        let state = &mut *guard;
-        state
-            .incoming_rx
-            .drain(|entry| state.pending.push(entry), u64::MAX);
-        let retires: Vec<Arc<RetireQueue>> = state
-            .pending
-            .iter()
-            .filter_map(|entry| entry.retires.clone())
-            .collect();
-        guard.release_seq_cst();
-        for q in retires {
-            q.fail_all(status);
+            if self.push_epoch.load(Ordering::SeqCst) == seen_epoch {
+                break;
+            }
         }
     }
 
     fn sweep_on_drop(&mut self, device: &ash::Device, device_lost: bool) {
         let state = self.state.get_mut();
-        let (finished_retires, _) = sweep_deferred_entries(state, device, device_lost);
+        let (finished_retires, _, observed_device_lost) =
+            sweep_deferred_entries(state, device, device_lost);
         for (retires, completed) in finished_retires {
-            if device_lost {
+            if observed_device_lost {
                 retires.fail_all(POISONED_STATUS);
             } else {
                 retires.drain_completed(completed);
@@ -333,7 +352,7 @@ fn sweep_deferred_entries(
     state: &mut DeferredDestroyState,
     device: &ash::Device,
     mut device_lost: bool,
-) -> (Vec<(Arc<RetireQueue>, u64)>, Option<vk::Result>) {
+) -> (Vec<(Arc<RetireQueue>, u64)>, Option<vk::Result>, bool) {
     state
         .incoming_rx
         .drain(|entry| state.pending.push(entry), u64::MAX);
@@ -349,7 +368,7 @@ fn sweep_deferred_entries(
                 Ok(completed) if completed >= state.pending[idx].target_seq => Some(completed),
                 Ok(_) => None,
                 Err(code) => {
-                    if first_err.is_none() {
+                    if first_err.is_none() || (is_fault(code) && !first_err.is_some_and(is_fault)) {
                         first_err = Some(code);
                     }
                     if is_fault(code) {
@@ -384,7 +403,7 @@ fn sweep_deferred_entries(
         }
     }
 
-    (finished_retires, first_err)
+    (finished_retires, first_err, device_lost)
 }
 
 /// Vulkan 1.2+ [`Gpu`] backend wrapping `euhedral-memory`'s [`VulkanDevice`].
