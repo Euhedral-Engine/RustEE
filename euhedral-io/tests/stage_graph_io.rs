@@ -514,6 +514,441 @@ fn pull_decrements_pending_before_invoking_consumer() {
     );
 }
 
+struct PendingCheckReceiver {
+    io: Arc<AsyncIo>,
+    pushed: AtomicUsize,
+    complete_gracefully_on_push: bool,
+}
+
+impl LatticeTerminal for PendingCheckReceiver {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for PendingCheckReceiver {
+    fn push(&self, _frame: FrameBox) {
+        assert_eq!(
+            self.io.pending(),
+            0,
+            "pending must be decremented before pushing completion downstream"
+        );
+        self.pushed.fetch_add(1, Ordering::SeqCst);
+        if self.complete_gracefully_on_push {
+            self.io.complete_gracefully();
+        }
+    }
+
+    fn on_complete(&self) {}
+
+    fn on_error(&self, _error: Failure) {}
+}
+
+#[test]
+fn request_direct_readiness_decrements_pending_before_pushing_to_downstream() {
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    let receiver = Arc::new(PendingCheckReceiver {
+        io: io.clone(),
+        pushed: AtomicUsize::new(0),
+        complete_gracefully_on_push: false,
+    });
+    io.clone().add_downstream(receiver.clone());
+
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"xy").expect("write xy");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(809),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while receiver.pushed.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "direct recv did not deliver");
+        io.request(1);
+    }
+    assert_eq!(receiver.pushed.load(Ordering::SeqCst), 1);
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn request_completed_queue_decrements_pending_before_pushing_to_downstream() {
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"xy").expect("write xy");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(810),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(io.pending(), 1);
+
+    let receiver = Arc::new(PendingCheckReceiver {
+        io: io.clone(),
+        pushed: AtomicUsize::new(0),
+        complete_gracefully_on_push: false,
+    });
+    io.clone().add_downstream(receiver.clone());
+
+    io.request(1);
+    assert_eq!(receiver.pushed.load(Ordering::SeqCst), 1);
+    assert_eq!(io.pending(), 0);
+}
+
+#[test]
+fn request_complete_gracefully_from_downstream_push_completes_cleanly() {
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+
+    // 1. Direct readiness path: trigger complete_gracefully() from inside LatticeReceiver::push.
+    let io = AsyncIo::unattached(options.clone()).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+    let receiver = Arc::new(PendingCheckReceiver {
+        io: io.clone(),
+        pushed: AtomicUsize::new(0),
+        complete_gracefully_on_push: true,
+    });
+    io.clone().add_downstream(receiver.clone());
+
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"ab").expect("write ab");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(811),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fired.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "direct graceful close from push did not complete"
+        );
+        io.request(1);
+    }
+    assert_eq!(receiver.pushed.load(Ordering::SeqCst), 1);
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    // 2. Direct readiness path: arm complete_gracefully() before request() polls the op.
+    let io = AsyncIo::unattached(options.clone()).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+    let receiver = Arc::new(PendingCheckReceiver {
+        io: io.clone(),
+        pushed: AtomicUsize::new(0),
+        complete_gracefully_on_push: false,
+    });
+    io.clone().add_downstream(receiver.clone());
+
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"ef").expect("write ef");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(813),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+    io.complete_gracefully();
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fired.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "direct pre-armed graceful close did not complete"
+        );
+        io.request(1);
+    }
+    assert_eq!(receiver.pushed.load(Ordering::SeqCst), 1);
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    // 3. Completed-queue path: trigger complete_gracefully() from inside LatticeReceiver::push.
+    let io = AsyncIo::unattached(options.clone()).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"gh").expect("write gh");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(814),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(io.pending(), 1);
+
+    let receiver = Arc::new(PendingCheckReceiver {
+        io: io.clone(),
+        pushed: AtomicUsize::new(0),
+        complete_gracefully_on_push: true,
+    });
+    io.clone().add_downstream(receiver.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fired.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "completed-queue graceful close from push did not complete"
+        );
+        io.request(1);
+    }
+    assert_eq!(receiver.pushed.load(Ordering::SeqCst), 1);
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+    // 4. Completed-queue path: arm complete_gracefully() before request() drains the queue.
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    let fired = Arc::new(AtomicUsize::new(0));
+    assert!(io.on_complete(counting(&io, &fired)).is_ok());
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"cd").expect("write cd");
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(|done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(812),
+                SignalFrame {
+                    done: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(io.pending(), 1);
+    io.complete_gracefully();
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+
+    let receiver = Arc::new(PendingCheckReceiver {
+        io: io.clone(),
+        pushed: AtomicUsize::new(0),
+        complete_gracefully_on_push: false,
+    });
+    io.clone().add_downstream(receiver.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fired.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "completed-queue pre-armed graceful close did not complete"
+        );
+        io.request(1);
+    }
+    assert_eq!(receiver.pushed.load(Ordering::SeqCst), 1);
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
+struct DropPendingCheckFrame {
+    io: Arc<AsyncIo>,
+    pending_on_drop: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Frame for DropPendingCheckFrame {
+    fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+        Ok(())
+    }
+}
+
+impl Drop for DropPendingCheckFrame {
+    fn drop(&mut self) {
+        self.pending_on_drop
+            .store(self.io.pending(), Ordering::SeqCst);
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn forced_complete_decrements_pending_before_giving_up_frames() {
+    let options = AsyncIoOptions {
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+
+    // 1. push_completed forced_closed fast path: io.complete() runs before ReapSink::emit calls
+    //    push_completed, which immediately gives up the frame.
+    let io = AsyncIo::unattached(options.clone()).expect("open unattached");
+    let pending_on_drop = Arc::new(AtomicUsize::new(usize::MAX));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"xy").expect("write xy");
+    let (io_cb, pending_cb, dropped_cb) = (io.clone(), pending_on_drop.clone(), dropped.clone());
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(move |done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            io_cb.complete();
+            FrameBox::new(
+                FrameHeader::new(815),
+                DropPendingCheckFrame {
+                    io: io_cb,
+                    pending_on_drop: pending_cb,
+                    dropped: dropped_cb,
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        pending_on_drop.load(Ordering::SeqCst),
+        0,
+        "push_completed must decrement pending before giving up frame on forced close"
+    );
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+
+    // 2. drain_completed_give_up path: frame is reaped into completed_consumer, then io.complete()
+    //    gives it up.
+    let io = AsyncIo::unattached(options).expect("open unattached");
+    let pending_on_drop = Arc::new(AtomicUsize::new(usize::MAX));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (ours, mut theirs) = UnixStream::pair().expect("socket pair");
+    theirs.write_all(b"zw").expect("write zw");
+    let (io_cb, pending_cb, dropped_cb) = (io.clone(), pending_on_drop.clone(), dropped.clone());
+    io.recv(
+        ours.as_raw_fd(),
+        IoBuf {
+            bytes: vec![0; 8],
+            filled: 0,
+        },
+        Box::new(move |done| {
+            assert_eq!(done.result.expect("recv ok"), 2);
+            FrameBox::new(
+                FrameHeader::new(816),
+                DropPendingCheckFrame {
+                    io: io_cb,
+                    pending_on_drop: pending_cb,
+                    dropped: dropped_cb,
+                },
+            )
+        }),
+    )
+    .expect("submit recv");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while io.reap() == 0 {
+        assert!(Instant::now() < deadline, "recv did not reap");
+    }
+    assert_eq!(io.pending(), 1);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    io.complete();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        pending_on_drop.load(Ordering::SeqCst),
+        0,
+        "drain_completed_give_up must decrement pending before giving up frame"
+    );
+    assert_eq!(io.pending(), 0);
+    assert!(io.is_complete());
+}
+
 /// A callback that counts its runs, after checking that no operation of `io` is still pending.
 fn counting(io: &Arc<AsyncIo>, count: &Arc<AtomicUsize>) -> Box<dyn FnOnce() + Send> {
     let (io, count) = (Arc::downgrade(io), count.clone());
