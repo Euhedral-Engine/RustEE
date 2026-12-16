@@ -710,9 +710,11 @@ impl ControlPlaneLattice {
 
     /// Reopens ingest once the retired shards are shut down.
     fn finish_rebalance(&self) {
-        let _state = self.lifecycle.lock();
+        let state = self.lifecycle.lock();
         self.reopen_ingest();
         self.rebalancing.store(false, Ordering::Release);
+        drop(state);
+        self.registry().wake_workers();
         log::info!(target: &self.name, "rebalance complete");
     }
 

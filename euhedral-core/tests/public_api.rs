@@ -283,7 +283,9 @@ fn control_plane_countdown_decision_tree_participation_and_locality() {
 fn flow_control_router_edge_handles_and_claim_public_api() {
     let registry = UpstreamRegistry::with_topology(2, CpuSet::range(0, 2));
 
-    // Verify wake_epoch and wake_workers are public on UpstreamRegistry.
+    // Verify wake_epoch and wake_workers are public on UpstreamRegistry (taking &self).
+    let _: fn(&UpstreamRegistry) -> u64 = UpstreamRegistry::wake_epoch;
+    let _: fn(&UpstreamRegistry) = UpstreamRegistry::wake_workers;
     let epoch_before = registry.wake_epoch();
     registry.wake_workers();
     assert_eq!(registry.wake_epoch(), epoch_before + 1);

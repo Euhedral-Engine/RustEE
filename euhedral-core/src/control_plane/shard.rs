@@ -526,12 +526,10 @@ impl ControlPlaneShard {
             }
             state.pool.clone()
         };
-        if tasks.is_empty() {
-            self.directory.registry().wake_workers();
-        }
         for task in &tasks {
             task.clone.set_drain_mode(true);
         }
+        self.directory.registry().wake_workers();
         for task in tasks {
             let this = self.arc();
             run_on(pool.as_deref(), move || this.finish_drain(task));
@@ -652,12 +650,17 @@ impl ControlPlaneShard {
             return;
         };
         log::info!(target: &self.name, "shutting down");
+        if let Some(distributor) = stopped.distributor {
+            distributor.close();
+        }
+        for (_, clone) in &stopped.clones {
+            clone.set_drain_mode(true);
+        }
         self.directory.registry().wake_workers();
         let countdown = Countdown::new(stopped.clones.len(), done);
         let (deadline, timeout) = (self.deadline(), self.shutdown_timeout);
         for (core, clone) in stopped.clones {
             log::trace!(target: &self.name, "shutting down the clone on core {core}");
-            clone.set_drain_mode(true);
             let (name, tick) = (self.name.clone(), Tick(countdown.clone()));
             run_on(stopped.pool.as_deref(), move || {
                 let _tick = tick;
@@ -667,9 +670,6 @@ impl ControlPlaneShard {
                 }
                 close_clone(&name, &clone, spin_wait::deadline_after(timeout));
             });
-        }
-        if let Some(distributor) = stopped.distributor {
-            distributor.close();
         }
         if let Some(pool) = stopped.pool {
             pool.shutdown();

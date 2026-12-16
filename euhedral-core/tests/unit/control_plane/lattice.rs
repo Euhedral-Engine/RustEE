@@ -1320,13 +1320,17 @@ fn close_within_hang_guard(lattice: &Arc<ControlPlaneLattice>, guard: Duration, 
 }
 
 fn two_allowed_cpus() -> Option<Vec<usize>> {
-    if let Some((_, cpus)) = crate::control_plane::testing::SMT_CORE.as_ref()
+    use crate::control_plane::testing::SMT_CORE;
+    use euhedral_hardware_utils::affinity::base_mask;
+    use euhedral_hardware_utils::topology::Topology;
+
+    if let Some((_, cpus)) = SMT_CORE.as_ref()
         && cpus.len() >= 2
     {
         return Some(cpus[..2].to_vec());
     }
-    let allowed = euhedral_hardware_utils::affinity::base_mask();
-    let cpus: Vec<usize> = euhedral_hardware_utils::topology::Topology::system()
+    let allowed = base_mask();
+    let cpus: Vec<usize> = Topology::system()
         .core_infos()
         .iter()
         .rev()
@@ -1344,6 +1348,7 @@ fn external_wake_keeps_primary_active_and_wakes_workers_from_hot_scope() {
     use crate::frames::{Frame, FrameError, FrameHeader, RunnableFrame};
     use crate::impls::{BaseCloneableObject, DefaultExecutor};
     use crate::ingest::{IngestSink, QueueIngestSink};
+    use euhedral_hardware_utils::topology::Topology;
     use std::collections::BTreeSet;
 
     const HANG_GUARD: Duration = Duration::from_secs(15);
@@ -1398,9 +1403,7 @@ fn external_wake_keeps_primary_active_and_wakes_workers_from_hot_scope() {
         .find(|&cpu| lattice.registry().thread_rank(cpu).is_some_and(|r| r > 1));
     let (targeted_tx, targeted_rx) = mpsc::channel();
     if let Some(target_cpu) = non_primary_cpu
-        && let Some(origin) = euhedral_hardware_utils::topology::Topology::system()
-            .cpu_info(target_cpu)
-            .copied()
+        && let Some(origin) = Topology::system().cpu_info(target_cpu).copied()
     {
         let mut frame = RunnableFrame::new(
             1000,

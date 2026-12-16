@@ -1,8 +1,8 @@
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
-use super::views::{Cell as ViewCell, Views};
-use euhedral_data_structures::atomics::PaddedAtomicLong;
+use super::views::Views;
+use euhedral_data_structures::atomics::{CachePadded, PaddedAtomicLong};
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
-use euhedral_data_structures::sync::LifecycleMutex;
+use euhedral_data_structures::sync::{ClaimCell, LifecycleMutex, Mailbox};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
 use euhedral_hardware_utils::util::CpuSet;
@@ -115,8 +115,9 @@ pub struct UpstreamRegistry {
     views: Arc<Views>,
     upstream_count: Arc<PaddedAtomicLong>,
     thread_count: AtomicUsize,
-    wake_epoch: AtomicU64,
-    worker_threads: ViewCell<Box<[Thread]>>,
+    wake_epoch: CachePadded<AtomicU64>,
+    wake_threads: ClaimCell<Box<[Thread]>>,
+    pending_wake_threads: Mailbox<Box<[Thread]>>,
     /// One past each CPU's rank among the workers' CPUs, or zero for a CPU without workers.
     ranks: Box<[AtomicUsize]>,
     p_cpus: CpuSet,
@@ -133,15 +134,14 @@ impl UpstreamRegistry {
 
     /// A registry for CPU ids below `cpu_span`, ranking the CPUs in `p_cpus` first.
     pub fn with_topology(cpu_span: usize, p_cpus: CpuSet) -> Arc<Self> {
-        let views = Arc::new(Views::new());
-        let worker_threads = views.cell();
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            views,
+            views: Arc::new(Views::new()),
             upstream_count: Arc::new(PaddedAtomicLong::new(0)),
             thread_count: AtomicUsize::new(0),
-            wake_epoch: AtomicU64::new(0),
-            worker_threads,
+            wake_epoch: CachePadded::new(AtomicU64::new(0)),
+            wake_threads: ClaimCell::new(Box::default()),
+            pending_wake_threads: Mailbox::new(),
             ranks: (0..cpu_span).map(|_| AtomicUsize::new(0)).collect(),
             p_cpus,
             shuffle_window: cpu_span.max(1),
@@ -274,26 +274,41 @@ impl UpstreamRegistry {
     ///
     /// Thread safe and lock-free.
     pub fn wake_epoch(&self) -> u64 {
-        self.wake_epoch.load(Ordering::Acquire)
+        self.wake_epoch.load(Ordering::SeqCst)
     }
 
     /// Increments [`wake_epoch`](Self::wake_epoch) and unparks every registered worker thread
     /// other than the calling thread.
     ///
-    /// Thread safe and lock-free for registered readers; safe to call from a lattice worker inside
-    /// a hot scope or from an external thread.
-    pub fn wake_workers(self: &Arc<Self>) {
+    /// Thread safe and lock-free on every thread, including unregistered external threads and
+    /// lattice workers inside a hot scope or nested view read.
+    pub fn wake_workers(&self) {
         self.wake_epoch.fetch_add(1, Ordering::SeqCst);
         let current = thread::current().id();
-        self.with_view(|view| {
-            if let Some(threads) = view.get(&self.worker_threads) {
-                for worker in threads.iter() {
-                    if worker.id() != current {
-                        worker.unpark();
-                    }
+        let Some(mut threads) = self.wake_threads.try_claim() else {
+            return;
+        };
+        loop {
+            if let Some(latest) = self.pending_wake_threads.take() {
+                *threads = latest;
+            }
+            let served_epoch = self.wake_epoch.load(Ordering::SeqCst);
+            for worker in threads.iter() {
+                if worker.id() != current {
+                    worker.unpark();
                 }
             }
-        });
+            threads.release_seq_cst();
+            if self.wake_epoch.load(Ordering::SeqCst) == served_epoch
+                && self.pending_wake_threads.is_empty_seq_cst()
+            {
+                return;
+            }
+            let Some(next) = self.wake_threads.try_claim() else {
+                return;
+            };
+            threads = next;
+        }
     }
 
     /// Adds `handle`: every worker's queue receives it, and it counts as live until
@@ -359,33 +374,41 @@ impl UpstreamRegistry {
     }
 
     fn unregister(&self, queue_id: u64) {
-        let mut state = self.state.lock();
-        let Some(index) = state
-            .workers
-            .iter()
-            .position(|worker| worker.queue_id == queue_id)
-        else {
-            return;
-        };
-        state.workers.swap_remove(index);
-        self.thread_count.fetch_sub(1, Ordering::Relaxed);
-        self.rank_cpus(&state);
-        self.publish_worker_threads(&state);
-        log::trace!("removed a worker thread");
-    }
-
-    /// Publishes the registered worker thread handles to `self.worker_threads`.
-    /// Called while holding `self.state` so snapshots cannot publish out of order.
-    fn publish_worker_threads(&self, state: &State) {
-        let value = (!state.workers.is_empty()).then(|| {
-            let threads: Box<[Thread]> = state
+        let has_remaining = {
+            let mut state = self.state.lock();
+            let Some(index) = state
                 .workers
                 .iter()
-                .map(|worker| worker.thread.clone())
-                .collect();
-            Arc::new(threads)
-        });
-        self.set_cell(&self.worker_threads, value);
+                .position(|worker| worker.queue_id == queue_id)
+            else {
+                return;
+            };
+            state.workers.swap_remove(index);
+            self.thread_count.fetch_sub(1, Ordering::Relaxed);
+            self.rank_cpus(&state);
+            self.publish_worker_threads(&state);
+            log::trace!("removed a worker thread");
+            !state.workers.is_empty()
+        };
+        if has_remaining {
+            // Wake remaining workers so a newly promoted rank-1 primary worker exits ExternalWake.
+            self.wake_workers();
+        } else if let Some(mut threads) = self.wake_threads.try_claim()
+            && let Some(latest) = self.pending_wake_threads.take()
+        {
+            *threads = latest;
+        }
+    }
+
+    /// Publishes the registered worker thread handles to `self.pending_wake_threads`.
+    /// Called while holding `self.state` so snapshots cannot publish out of order.
+    fn publish_worker_threads(&self, state: &State) {
+        let threads: Box<[Thread]> = state
+            .workers
+            .iter()
+            .map(|worker| worker.thread.clone())
+            .collect();
+        self.pending_wake_threads.replace_seq_cst(threads);
     }
 
     fn rank_cpus(&self, state: &State) {
