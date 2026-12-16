@@ -3,11 +3,23 @@ use std::ffi::CString;
 use ash::vk;
 
 use super::*;
-use crate::vulkan::{VulkanDevice, VulkanError, classify};
+use crate::vulkan::{
+    BufferTable, DEFAULT_ALIGNMENT, DEFAULT_BUFFER_TABLE_CAPACITY, DEFAULT_MAX_CACHED_BYTES,
+    DEFAULT_SLAB_BYTES, DEFAULT_STAGING_CHUNK_BYTES, DEFAULT_STAGING_CHUNK_COUNT,
+    ExternalVulkanBuffer, StagingChunk, StagingRing, StagingRingOptions, VulkanDevice,
+    VulkanDeviceMemory, VulkanError, VulkanMemoryOptions, VulkanPinnedHost, classify,
+};
 
 const _: fn() = || {
+    fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<VulkanDevice>();
+    assert_send_sync::<BufferTable>();
+    assert_send_sync::<VulkanDeviceMemory>();
+    assert_send_sync::<VulkanPinnedHost>();
+    assert_send_sync::<ExternalVulkanBuffer>();
+    assert_send::<StagingRing>();
+    assert_send::<StagingChunk>();
 };
 
 fn sample_properties(memory_types: Vec<VulkanMemoryType>) -> VulkanDeviceProperties {
@@ -56,6 +68,7 @@ fn options_default_and_builders_populate_expected_fields() {
     let default = VulkanDeviceOptions::default();
     assert_eq!(default.compute_queues, 1);
     assert_eq!(default.transfer_queues, 0);
+    assert_eq!(default.buffer_table_capacity, DEFAULT_BUFFER_TABLE_CAPACITY);
     assert!(default.extra_instance_extensions.is_empty());
     assert!(default.extra_device_extensions.is_empty());
     assert!(default.application_name.is_none());
@@ -64,12 +77,14 @@ fn options_default_and_builders_populate_expected_fields() {
     let built = VulkanDeviceOptions::default()
         .with_compute_queues(3)
         .with_transfer_queues(2)
+        .with_buffer_table_capacity(128)
         .with_instance_extension(CString::new("VK_EXT_debug_utils").unwrap())
         .with_device_extension(CString::new("VK_KHR_push_descriptor").unwrap())
         .with_application_name(CString::new("euhedral-test").unwrap());
 
     assert_eq!(built.compute_queues, 3);
     assert_eq!(built.transfer_queues, 2);
+    assert_eq!(built.buffer_table_capacity, 128);
     assert_eq!(
         built.extra_instance_extensions,
         vec![CString::new("VK_EXT_debug_utils").unwrap()]
@@ -97,6 +112,126 @@ fn options_reject_zero_compute_queues_with_rejected_value() {
         }
         other => panic!("expected Invalid, got {other:?}"),
     }
+}
+
+#[test]
+fn options_reject_zero_buffer_table_capacity_with_rejected_value() {
+    let err = VulkanDeviceOptions::default()
+        .with_buffer_table_capacity(0)
+        .validate()
+        .unwrap_err();
+    match err {
+        VulkanError::Invalid(msg) => {
+            assert!(
+                msg.contains("buffer_table_capacity") && msg.contains('0'),
+                "message names rejected value: {msg}"
+            )
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+#[test]
+fn memory_options_defaults_builders_and_validation() {
+    let default = VulkanMemoryOptions::default();
+    assert_eq!(default.slab_bytes, DEFAULT_SLAB_BYTES);
+    assert_eq!(default.alignment, DEFAULT_ALIGNMENT);
+    assert_eq!(default.max_cached_bytes, DEFAULT_MAX_CACHED_BYTES);
+    assert!(default.validate().is_ok());
+
+    let built = VulkanMemoryOptions::default()
+        .with_slab_bytes(4 << 20)
+        .with_alignment(512)
+        .with_max_cached_bytes(16 << 20);
+    assert_eq!(built.slab_bytes, 4 << 20);
+    assert_eq!(built.alignment, 512);
+    assert_eq!(built.max_cached_bytes, 16 << 20);
+    assert!(built.validate().is_ok());
+
+    // Zero cache cap is allowed (disables retention in pool).
+    assert!(
+        VulkanMemoryOptions::default()
+            .with_max_cached_bytes(0)
+            .validate()
+            .is_ok()
+    );
+
+    // Zero slab_bytes rejected.
+    let err = VulkanMemoryOptions::default()
+        .with_slab_bytes(0)
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(err, VulkanError::Invalid(ref m) if m.contains("slab_bytes") && m.contains('0'))
+    );
+
+    // Zero or non-power-of-two alignment rejected.
+    for bad_align in [0u64, 3, 255, 300] {
+        let err = VulkanMemoryOptions::default()
+            .with_alignment(bad_align)
+            .validate()
+            .unwrap_err();
+        assert!(
+            matches!(err, VulkanError::Invalid(ref m) if m.contains("alignment") && m.contains(&bad_align.to_string())),
+            "expected Invalid for alignment {bad_align}, got {err:?}"
+        );
+    }
+
+    // slab_bytes < alignment rejected.
+    let err = VulkanMemoryOptions::default()
+        .with_slab_bytes(128)
+        .with_alignment(256)
+        .validate()
+        .unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains("128") && m.contains("256")));
+}
+
+#[test]
+fn staging_ring_options_defaults_builders_and_validation() {
+    let default = StagingRingOptions::default();
+    assert_eq!(default.chunk_bytes, DEFAULT_STAGING_CHUNK_BYTES);
+    assert_eq!(default.chunk_count, DEFAULT_STAGING_CHUNK_COUNT);
+    assert!(default.with_device_address);
+    assert!(default.validate().is_ok());
+
+    let built = StagingRingOptions::default()
+        .with_chunk_bytes(4096)
+        .with_chunk_count(8)
+        .with_device_address(false);
+    assert_eq!(built.chunk_bytes, 4096);
+    assert_eq!(built.chunk_count, 8);
+    assert!(!built.with_device_address);
+    assert!(built.validate().is_ok());
+
+    let err = StagingRingOptions::default()
+        .with_chunk_bytes(0)
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(err, VulkanError::Invalid(ref m) if m.contains("chunk_bytes") && m.contains('0'))
+    );
+
+    let err = StagingRingOptions::default()
+        .with_chunk_count(0)
+        .validate()
+        .unwrap_err();
+    assert!(
+        matches!(err, VulkanError::Invalid(ref m) if m.contains("chunk_count") && m.contains('0'))
+    );
+
+    let err = StagingRingOptions::default()
+        .with_chunk_bytes(u64::MAX / 2)
+        .with_chunk_count(4)
+        .validate()
+        .unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(_)));
+
+    let err = StagingRingOptions::default()
+        .with_chunk_bytes(u64::MAX)
+        .with_chunk_count(1)
+        .validate()
+        .unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(_)));
 }
 
 #[test]

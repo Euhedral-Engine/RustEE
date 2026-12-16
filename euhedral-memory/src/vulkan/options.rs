@@ -8,17 +8,22 @@ use ash::vk;
 
 use super::error::VulkanError;
 
+/// Default capacity for each [`BufferTable`](super::BufferTable) owned by [`VulkanDevice`](super::VulkanDevice).
+pub const DEFAULT_BUFFER_TABLE_CAPACITY: usize = 4096;
+
 /// Options for opening a [`VulkanDevice`](super::VulkanDevice).
 ///
-/// Defaults request one compute queue, zero dedicated transfer queues, no extra extensions, and
-/// no custom application name. Callers validate at entry via [`VulkanDeviceOptions::validate`] or
-/// [`VulkanDevice::open`](super::VulkanDevice::open).
+/// Defaults request one compute queue, zero dedicated transfer queues, a 4096-entry buffer table
+/// capacity, no extra extensions, and no custom application name. Callers validate at entry via
+/// [`VulkanDeviceOptions::validate`] or [`VulkanDevice::open`](super::VulkanDevice::open).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VulkanDeviceOptions {
     /// Number of compute queues to request (clamped to the selected family's `queue_count`; must be `>= 1`).
     pub compute_queues: u32,
     /// Number of transfer queues to request (`0` skips transfer queue creation; clamped to available count).
     pub transfer_queues: u32,
+    /// Fixed slot capacity for each device and host [`BufferTable`](super::BufferTable) (`>= 1`).
+    pub buffer_table_capacity: usize,
     /// Additional instance extensions required by the caller.
     pub extra_instance_extensions: Vec<CString>,
     /// Additional device extensions required by the caller.
@@ -32,6 +37,7 @@ impl Default for VulkanDeviceOptions {
         Self {
             compute_queues: 1,
             transfer_queues: 0,
+            buffer_table_capacity: DEFAULT_BUFFER_TABLE_CAPACITY,
             extra_instance_extensions: Vec::new(),
             extra_device_extensions: Vec::new(),
             application_name: None,
@@ -49,6 +55,12 @@ impl VulkanDeviceOptions {
     /// Sets the requested transfer queue count (`0` disables transfer queue creation).
     pub fn with_transfer_queues(mut self, count: u32) -> Self {
         self.transfer_queues = count;
+        self
+    }
+
+    /// Sets the fixed slot capacity for each [`BufferTable`](super::BufferTable) on the device (`>= 1`).
+    pub fn with_buffer_table_capacity(mut self, capacity: usize) -> Self {
+        self.buffer_table_capacity = capacity;
         self
     }
 
@@ -76,6 +88,12 @@ impl VulkanDeviceOptions {
             return Err(VulkanError::Invalid(format!(
                 "compute_queues must be >= 1, got {}",
                 self.compute_queues
+            )));
+        }
+        if self.buffer_table_capacity == 0 {
+            return Err(VulkanError::Invalid(format!(
+                "buffer_table_capacity must be >= 1, got {}",
+                self.buffer_table_capacity
             )));
         }
         Ok(())

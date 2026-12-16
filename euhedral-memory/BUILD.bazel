@@ -61,6 +61,7 @@ rust_library(
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
+            "tests/unit/vulkan/table.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -97,6 +98,7 @@ rust_library(
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
+            "tests/unit/vulkan/table.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -138,6 +140,7 @@ rust_library(
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
+            "tests/unit/vulkan/table.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -185,6 +188,7 @@ rust_library(
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
+            "tests/unit/vulkan/table.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -658,6 +662,52 @@ rust_test(
     srcs = glob(
         [
             "tests/vulkan_device.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "vulkan_memory_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+        "vulkan",
+    ],
+    crate_name = "vulkan_memory",
+    crate_root = "tests/vulkan_memory.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_memory_testing",
+        "@crates//:ash",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/vulkan_memory.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -1148,6 +1198,57 @@ rust_test(
     srcs = glob(
         [
             "tests/vulkan_device.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "vulkan_memory_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "cuda",
+        "default",
+        "fake",
+        "vulkan",
+    ],
+    crate_name = "vulkan_memory",
+    crate_root = "tests/vulkan_memory.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_memory_cuda_testing",
+        "@crates//:ash",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/vulkan_memory.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

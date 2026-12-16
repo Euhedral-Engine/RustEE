@@ -1,41 +1,68 @@
 # vulkan
 
-Dynamically loaded Vulkan 1.2+ device lifecycle, feature and queue discovery, memory-type selection,
-and raw-handle adoption (feature `vulkan`). No Vulkan SDK is required at build time.
+Dynamically loaded Vulkan 1.2+ device lifecycle, buffer lookup tables, slab allocation backends,
+external memory import, and host staging rings (feature `vulkan`). No Vulkan SDK is required at
+build time.
 
-Thread safety: `VulkanDevice` is `Send + Sync` for reading immutable device properties and accessing
-handles. Individual `vk::Queue` submissions require external synchronization per the Vulkan
-specification. Owned devices destroy their `VkDevice` and `VkInstance` directly on drop without
-blocking waits; callers retire submitted work before dropping the last `Arc<VulkanDevice>`. Adopted
-devices created with `VulkanDevice::from_raw` never destroy caller-owned handles.
+## Thread safety
+
+- `VulkanDevice` is `Send + Sync` for immutable device properties, raw handles, and buffer table
+  access. Individual `vk::Queue` submissions require external synchronization per the Vulkan
+  specification. Owned devices destroy their `VkDevice` and `VkInstance` directly on drop without
+  blocking waits; callers retire submitted work before dropping the last `Arc<VulkanDevice>`.
+  Adopted devices created with `VulkanDevice::from_raw` never destroy caller-owned handles.
+- `BufferTable` is `Send + Sync`: `lookup` is lock-free and safe inside a `HotScope`, while
+  `insert` and `remove` are cold-path operations.
+- `VulkanDeviceMemory` and `VulkanPinnedHost` are `Send + Sync`: steady-state pooled reuse and
+  frees are lock-free; cold slab allocation, dedicated oversized allocation/free, `trim`, and
+  `Drop` serialize on cold locks.
+- `ExternalVulkanBuffer` is `Send + Sync`; callers retire GPU work before dropping it.
+- `StagingRing` and `StagingChunk` are `Send` and `!Sync` (owned by one stream or recording
+  thread); callers retire GPU transfers before dropping the ring.
 
 ## Types
 
 | Type | What it provides |
 |---|---|
-| [`VulkanDevice`](device.rs) | Opens a Vulkan 1.2+ device (`open`, `device_count`), adopts caller-owned handles (`from_raw`), and exposes raw handles, queues, properties, and `find_memory_type`. |
-| [`VulkanDeviceOptions`](options.rs) | Configurable queue counts, optional application name, and extra instance/device extensions. |
+| [`VulkanDevice`](device.rs) | Opens a Vulkan 1.2+ device (`open`, `device_count`), adopts caller-owned handles (`from_raw`), and exposes raw handles, queues, properties, `find_memory_type`, `device_buffers`, and `host_buffers`. |
+| [`VulkanDeviceOptions`](options.rs) | Configurable queue counts, buffer table capacity, optional application name, and extra instance/device extensions. |
 | [`VulkanDeviceProperties`](options.rs) | Immutable queried device limits, subgroup size, memory types/heaps, feature flags, and `find_memory_type`. |
 | [`VulkanFeatureSupport`](options.rs) | Reports enabled `external_memory_fd`, `external_memory_win32`, `maintenance4`, and `synchronization2_core`. |
 | [`VulkanQueueFamily`](options.rs) / [`VulkanQueueSelection`](options.rs) | Queue family descriptor and compute/transfer queue selection (`select_queue_families`). |
 | [`VulkanMemoryType`](options.rs) / [`VulkanMemoryHeap`](options.rs) | Memory type and heap descriptors from `VkPhysicalDeviceMemoryProperties`. |
 | [`VulkanRawDevice`](options.rs) | Caller-owned handles passed to `VulkanDevice::from_raw`. |
+| [`BufferTable`](table.rs) / [`BufferRegion`](table.rs) | Fixed-capacity address-to-`VkBuffer` region table with lock-free `lookup` and cold `insert`/`remove`. |
+| [`VulkanDeviceMemory`](alloc.rs) / [`VulkanPinnedHost`](alloc.rs) / [`VulkanMemoryOptions`](alloc.rs) | `Backend` implementations for device-local and persistently mapped pinned-host memory, registered in `VulkanDevice` buffer tables. |
+| [`ExternalVulkanBuffer`](external.rs) / [`ShareableHandle`](external.rs) / [`import_external_memory`](external.rs) | Cross-API opaque handle import (`VK_KHR_external_memory_fd` on Unix, `VK_KHR_external_memory_win32` on Windows), registered in `device_buffers`. |
+| [`StagingRing`](staging.rs) / [`StagingRingOptions`](staging.rs) / [`StagingChunk`](staging.rs) | Single-owner host-visible staging ring with non-blocking `try_acquire`, `release_now`, `release_on_retire`, `reclaim`, and `reclaim_from_semaphore`. |
 | [`VulkanError`](error.rs) | Load, Vulkan API call, missing device, unsupported capability, and invalid argument errors, plus `classify` and `is_device_lost`. |
 
 ## Example
 
 ```rust,no_run
-use euhedral_memory::vulkan::{vk, VulkanDevice, VulkanDeviceOptions};
+use std::sync::Arc;
 
-let options = VulkanDeviceOptions::default()
-    .with_compute_queues(1)
-    .with_transfer_queues(1);
-let device = VulkanDevice::open(0, &options)?;
-let _queue = device.compute_queue(0).expect("at least one compute queue");
-let _device_local = device.find_memory_type(
-    u32::MAX,
-    vk::MemoryPropertyFlags::DEVICE_LOCAL,
-    vk::MemoryPropertyFlags::empty(),
-);
+use euhedral_memory::{Backend, LocationId};
+use euhedral_memory::vulkan::{
+    StagingRing, StagingRingOptions, VulkanDevice, VulkanDeviceMemory, VulkanDeviceOptions,
+    VulkanMemoryOptions,
+};
+
+let device = VulkanDevice::open(0, &VulkanDeviceOptions::default())?;
+let mem = VulkanDeviceMemory::new(
+    Arc::clone(&device),
+    LocationId(0),
+    VulkanMemoryOptions::default(),
+)?;
+let block = mem.alloc(4096).expect("allocate device block");
+let _region = device.device_buffers().lookup(block.addr, block.bytes);
+// SAFETY: block came from `mem` and was not submitted to the device.
+unsafe { mem.free(block) };
+
+let mut ring = StagingRing::new(Arc::clone(&device), StagingRingOptions::default())?;
+if let Some(mut chunk) = ring.try_acquire() {
+    chunk.as_mut_slice()[0] = 42;
+    ring.release_now(chunk);
+}
 # Ok::<(), euhedral_memory::vulkan::VulkanError>(())
 ```

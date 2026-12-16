@@ -8,10 +8,11 @@ use ash::vk;
 
 use super::error::VulkanError;
 use super::options::{
-    VulkanDeviceOptions, VulkanDeviceProperties, VulkanFeatureSupport, VulkanMemoryHeap,
-    VulkanMemoryType, VulkanQueueFamily, VulkanQueueSelection, VulkanRawDevice,
-    select_queue_families, validate_raw_queue_families,
+    DEFAULT_BUFFER_TABLE_CAPACITY, VulkanDeviceOptions, VulkanDeviceProperties,
+    VulkanFeatureSupport, VulkanMemoryHeap, VulkanMemoryType, VulkanQueueFamily,
+    VulkanQueueSelection, VulkanRawDevice, select_queue_families, validate_raw_queue_families,
 };
+use super::table::BufferTable;
 
 /// Drop guard that destroys a temporary `ash::Instance` on early error returns.
 struct InstanceGuard(Option<ash::Instance>);
@@ -60,6 +61,8 @@ pub struct VulkanDevice {
     transfer_queues: Vec<vk::Queue>,
     queue_families: Vec<VulkanQueueFamily>,
     properties: VulkanDeviceProperties,
+    device_buffers: BufferTable,
+    host_buffers: BufferTable,
 }
 
 impl fmt::Debug for VulkanDevice {
@@ -155,10 +158,12 @@ impl VulkanDevice {
         let queue_families = unsafe { query_queue_families(instance, physical_device) };
         let selection = select_queue_families(&queue_families, options)?;
 
-        // Query properties before creating the logical device so no panic can unwind `InstanceGuard`
-        // while a live `VkDevice` exists.
+        // Query properties and build buffer tables before creating the logical device so no error
+        // or unwind can leave a live `VkDevice` behind while `InstanceGuard` drops.
         // SAFETY: `physical_device` belongs to `instance` and supports Vulkan 1.2+.
         let properties = unsafe { query_device_properties(instance, physical_device, features) };
+        let device_buffers = BufferTable::new(options.buffer_table_capacity)?;
+        let host_buffers = BufferTable::new(options.buffer_table_capacity)?;
 
         // SAFETY: `physical_device` belongs to `instance`; `selection`, `features`, and extensions were validated above.
         let device = unsafe {
@@ -187,6 +192,8 @@ impl VulkanDevice {
             transfer_queues,
             queue_families,
             properties,
+            device_buffers,
+            host_buffers,
         }))
     }
 
@@ -286,6 +293,8 @@ impl VulkanDevice {
         // SAFETY: `raw.physical_device` belongs to `raw.instance` and supports Vulkan 1.2+.
         let properties =
             unsafe { query_device_properties(&raw.instance, raw.physical_device, raw.features) };
+        let device_buffers = BufferTable::new(DEFAULT_BUFFER_TABLE_CAPACITY)?;
+        let host_buffers = BufferTable::new(DEFAULT_BUFFER_TABLE_CAPACITY)?;
 
         Ok(Arc::new(Self {
             entry: raw.entry,
@@ -299,6 +308,8 @@ impl VulkanDevice {
             transfer_queues: raw.transfer_queues,
             queue_families,
             properties,
+            device_buffers,
+            host_buffers,
         }))
     }
 
@@ -397,6 +408,16 @@ impl VulkanDevice {
     ) -> Option<u32> {
         self.properties
             .find_memory_type(type_bits, required, preferred)
+    }
+
+    /// Returns the lock-free lookup table mapping device virtual addresses to `VkBuffer` slabs.
+    pub fn device_buffers(&self) -> &BufferTable {
+        &self.device_buffers
+    }
+
+    /// Returns the lock-free lookup table mapping persistently mapped host addresses to `VkBuffer` slabs.
+    pub fn host_buffers(&self) -> &BufferTable {
+        &self.host_buffers
     }
 }
 
