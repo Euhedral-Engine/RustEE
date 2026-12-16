@@ -287,10 +287,8 @@ impl RetireQueue {
             let status = if failed != 0 { failed } else { 0 };
             guard.release_seq_cst();
 
-            for item in batch.into_iter().take(count) {
-                if let Some(entry) = item {
-                    entry.target.deliver(status);
-                }
+            for entry in batch.into_iter().take(count).flatten() {
+                entry.target.deliver(status);
             }
 
             if more_ready

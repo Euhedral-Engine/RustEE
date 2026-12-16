@@ -11,6 +11,7 @@ pub mod graph;
 pub mod module;
 pub mod retire;
 pub mod stream;
+pub mod transfer;
 
 pub use barrier::{MemoryBarrier, record_barrier};
 pub use device::{DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE, VulkanGpu, VulkanGpuOptions};
@@ -20,6 +21,10 @@ pub use graph::{VulkanGraph, VulkanSequence};
 pub use module::{VulkanKernel, VulkanModule};
 pub use retire::{PendingRetire, RetireQueue, RetireTarget};
 pub use stream::{VulkanEnqueue, VulkanLaneEnqueue, VulkanQueue, VulkanStream};
+pub use transfer::{
+    COPY_REGION_BATCH, CopyBackChunk, CopyBackProducer, CopyBackQueue, CopyBackSource,
+    FILL_PATTERN_LUT_BYTES, FillPatternLut, MemsetPlan, MemsetSpan, PendingCopyBack, plan_memset,
+};
 
 /// Compiles the examples in the module README as doctests.
 #[cfg(doctest)]
