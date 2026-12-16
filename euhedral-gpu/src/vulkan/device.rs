@@ -286,22 +286,21 @@ impl DeferredDestroyQueue {
         let Some(mut guard) = self.state.try_claim() else {
             return;
         };
-        let (finished_retires, first_err, observed_device_lost) =
-            sweep_deferred_entries(&mut guard, gpu.raw_device(), gpu.is_device_lost());
+        let sweep = sweep_deferred_entries(&mut guard, gpu.raw_device(), gpu.is_device_lost());
         guard.release_seq_cst();
 
-        if observed_device_lost {
+        if sweep.observed_device_lost {
             gpu.device_lost.store(true, Ordering::Release);
         }
-        if let Some(code) = first_err {
+        if let Some(code) = sweep.first_err {
             let _ = gpu.fail("vkGetSemaphoreCounterValue", code);
         }
-        let lost = observed_device_lost || gpu.is_device_lost() || gpu.poison.get().is_some();
-        for (retires, completed) in finished_retires {
+        let lost = sweep.observed_device_lost || gpu.is_device_lost() || gpu.poison.get().is_some();
+        for item in sweep.finished_retires {
             if lost {
-                retires.fail_all(POISONED_STATUS);
+                item.retires.fail_all(POISONED_STATUS);
             } else {
-                retires.drain_completed(completed);
+                item.retires.drain_completed(item.completed);
             }
         }
     }
@@ -348,13 +347,12 @@ impl DeferredDestroyQueue {
 
     fn sweep_on_drop(&mut self, device: &ash::Device, device_lost: bool) {
         let state = self.state.get_mut();
-        let (finished_retires, _, observed_device_lost) =
-            sweep_deferred_entries(state, device, device_lost);
-        for (retires, completed) in finished_retires {
-            if observed_device_lost {
-                retires.fail_all(POISONED_STATUS);
+        let sweep = sweep_deferred_entries(state, device, device_lost);
+        for item in sweep.finished_retires {
+            if sweep.observed_device_lost {
+                item.retires.fail_all(POISONED_STATUS);
             } else {
-                retires.drain_completed(completed);
+                item.retires.drain_completed(item.completed);
             }
         }
         // Any remaining entries still had in-flight GPU work when `VulkanGpu` dropped; discard
@@ -371,15 +369,26 @@ impl DeferredDestroyQueue {
     }
 }
 
+struct DeferredRetire {
+    retires: Arc<RetireQueue>,
+    completed: u64,
+}
+
+struct DeferredSweepResult {
+    finished_retires: Vec<DeferredRetire>,
+    first_err: Option<vk::Result>,
+    observed_device_lost: bool,
+}
+
 fn sweep_deferred_entries(
     state: &mut DeferredDestroyState,
     device: &ash::Device,
     mut device_lost: bool,
-) -> (Vec<(Arc<RetireQueue>, u64)>, Option<vk::Result>, bool) {
+) -> DeferredSweepResult {
     state
         .incoming_rx
         .drain(|entry| state.pending.push(entry), u64::MAX);
-    let mut finished_retires: Vec<(Arc<RetireQueue>, u64)> = Vec::new();
+    let mut finished_retires: Vec<DeferredRetire> = Vec::new();
     let mut first_err: Option<vk::Result> = None;
 
     let mut idx = 0usize;
@@ -404,7 +413,10 @@ fn sweep_deferred_entries(
                         if visible > 0
                             && let Some(retires) = &state.pending[idx].retires
                         {
-                            finished_retires.push((retires.clone(), visible));
+                            finished_retires.push(DeferredRetire {
+                                retires: retires.clone(),
+                                completed: visible,
+                            });
                         }
                         None
                     }
@@ -442,7 +454,7 @@ fn sweep_deferred_entries(
                 unsafe { device.destroy_query_pool(query_pool, None) };
             }
             if let Some(retires) = entry.retires {
-                finished_retires.push((retires, completed));
+                finished_retires.push(DeferredRetire { retires, completed });
             }
             drop(entry.staging);
             drop(entry.copy_backs);
@@ -454,7 +466,11 @@ fn sweep_deferred_entries(
         }
     }
 
-    (finished_retires, first_err, device_lost)
+    DeferredSweepResult {
+        finished_retires,
+        first_err,
+        observed_device_lost: device_lost,
+    }
 }
 
 /// Vulkan 1.2+ [`Gpu`] backend wrapping `euhedral-memory`'s [`VulkanDevice`].

@@ -273,30 +273,45 @@ fn unpinned_copy_single_multi_chunk_visibility_exhaustion_and_rollback() {
     let huge = vec![0u8; 1025];
     let mut huge_out = vec![0u8; 1025];
     assert!(matches!(
-        streams[0]
-            .submit(|q| unsafe { q.copy_to_device(dev_block.addr, huge.as_ptr(), huge.len()) }),
-        Err(GpuError::Invalid(_))
-    ));
-    assert!(matches!(
-        streams[0].submit(|q| unsafe {
-            q.copy_to_host(huge_out.as_mut_ptr(), dev_block.addr, huge_out.len())
+        streams[0].submit(|q| {
+            // SAFETY: oversized copy is validated and refused before accessing device memory.
+            unsafe { q.copy_to_device(dev_block.addr, huge.as_ptr(), huge.len()) }
         }),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        streams[0].submit(|q| unsafe { q.copy_to_device(dev_block.addr, std::ptr::null(), 16) }),
+        streams[0].submit(|q| {
+            // SAFETY: oversized copy is validated and refused before accessing device memory.
+            unsafe { q.copy_to_host(huge_out.as_mut_ptr(), dev_block.addr, huge_out.len()) }
+        }),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        streams[0].submit(|q| unsafe { q.copy_to_host(std::ptr::null_mut(), dev_block.addr, 16) }),
+        streams[0].submit(|q| {
+            // SAFETY: null source pointer is validated and refused before dereferencing.
+            unsafe { q.copy_to_device(dev_block.addr, std::ptr::null(), 16) }
+        }),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        streams[0].submit(|q| unsafe { q.copy_to_device(0xDEAD_BEEF, src_small.as_ptr(), 16) }),
+        streams[0].submit(|q| {
+            // SAFETY: null destination pointer is validated and refused before dereferencing.
+            unsafe { q.copy_to_host(std::ptr::null_mut(), dev_block.addr, 16) }
+        }),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        streams[0].submit(|q| unsafe { q.copy_to_host(dst_small.as_mut_ptr(), 0xDEAD_BEEF, 16) }),
+        streams[0].submit(|q| {
+            // SAFETY: unregistered device address is rejected by `BufferTable::lookup`.
+            unsafe { q.copy_to_device(0xDEAD_BEEF, src_small.as_ptr(), 16) }
+        }),
+        Err(GpuError::Invalid(_))
+    ));
+    assert!(matches!(
+        streams[0].submit(|q| {
+            // SAFETY: unregistered device address is rejected by `BufferTable::lookup`.
+            unsafe { q.copy_to_host(dst_small.as_mut_ptr(), 0xDEAD_BEEF, 16) }
+        }),
         Err(GpuError::Invalid(_))
     ));
 
@@ -337,20 +352,24 @@ fn unpinned_copy_single_multi_chunk_visibility_exhaustion_and_rollback() {
     let full_ring_in = pattern_bytes(1024, 42);
     let mut full_ring_out = vec![0u8; 1024];
     streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_device(dev_block.addr, full_ring_in.as_ptr(), full_ring_in.len())
+        .submit(|q| {
+            // SAFETY: `full_ring_in` and `dev_block` stay live until `m_rec_in` retires.
+            unsafe { q.copy_to_device(dev_block.addr, full_ring_in.as_ptr(), full_ring_in.len()) }
         })
         .unwrap();
     let m_rec_in = streams[0].mark().unwrap();
     wait_until("post-rollback full-ring htod", || lanes.reached(m_rec_in));
 
     streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_host(
-                full_ring_out.as_mut_ptr(),
-                dev_block.addr,
-                full_ring_out.len(),
-            )
+        .submit(|q| {
+            // SAFETY: `full_ring_out` and `dev_block` stay live until `m_rec_out` retires.
+            unsafe {
+                q.copy_to_host(
+                    full_ring_out.as_mut_ptr(),
+                    dev_block.addr,
+                    full_ring_out.len(),
+                )
+            }
         })
         .unwrap();
     let m_rec_out = streams[0].mark().unwrap();
@@ -382,12 +401,15 @@ fn copy_on_device_and_pitched_copies_handle_contiguous_strided_batched_and_refus
     let input = pattern_bytes(2048, 11);
     let mut output = vec![0u8; input.len()];
     streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_device(src_block.addr + 19, input.as_ptr(), input.len())?;
-            q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
-            q.copy_on_device(dst_block.addr + 53, src_block.addr + 19, input.len())?;
-            q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
-            q.copy_to_host(output.as_mut_ptr(), dst_block.addr + 53, output.len())
+        .submit(|q| {
+            // SAFETY: host and device buffers are valid, disjoint, and live until `m_d2d` retires.
+            unsafe {
+                q.copy_to_device(src_block.addr + 19, input.as_ptr(), input.len())?;
+                q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
+                q.copy_on_device(dst_block.addr + 53, src_block.addr + 19, input.len())?;
+                q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
+                q.copy_to_host(output.as_mut_ptr(), dst_block.addr + 53, output.len())
+            }
         })
         .unwrap();
     let m_d2d = streams[0].mark().unwrap();
@@ -398,12 +420,15 @@ fn copy_on_device_and_pitched_copies_handle_contiguous_strided_batched_and_refus
     let contig_in = pattern_bytes(16 * 32, 23);
     let mut contig_out = vec![0u8; contig_in.len()];
     streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_device(src_block.addr, contig_in.as_ptr(), contig_in.len())?;
-            q.barrier()?;
-            q.copy_pitched_on_device(dst_block.addr, 32, src_block.addr, 32, 32, 16)?;
-            q.barrier()?;
-            q.copy_to_host(contig_out.as_mut_ptr(), dst_block.addr, contig_out.len())
+        .submit(|q| {
+            // SAFETY: host and device buffers are valid, disjoint, and live until `m_contig` retires.
+            unsafe {
+                q.copy_to_device(src_block.addr, contig_in.as_ptr(), contig_in.len())?;
+                q.barrier()?;
+                q.copy_pitched_on_device(dst_block.addr, 32, src_block.addr, 32, 32, 16)?;
+                q.barrier()?;
+                q.copy_to_host(contig_out.as_mut_ptr(), dst_block.addr, contig_out.len())
+            }
         })
         .unwrap();
     let m_contig = streams[0].mark().unwrap();
@@ -426,37 +451,40 @@ fn copy_on_device_and_pitched_copies_handle_contiguous_strided_batched_and_refus
     let mut dst_2d = vec![0u8; ROWS * DST_PITCH];
     let dst_span = (ROWS - 1) * DST_PITCH + ROW_BYTES;
     streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_device(src_block.addr, src_2d.as_ptr(), src_2d.len())?;
-            q.memset(dst_block.addr, 0xCC, ROWS * DST_PITCH)?;
-            q.barrier()?;
-            q.copy_pitched_on_device(
-                dst_block.addr,
-                DST_PITCH,
-                src_block.addr,
-                SRC_PITCH,
-                ROW_BYTES,
-                ROWS,
-            )?;
-            // Zero rows / zero row_bytes are valid no-ops.
-            q.copy_pitched_on_device(
-                dst_block.addr,
-                DST_PITCH,
-                src_block.addr,
-                SRC_PITCH,
-                0,
-                ROWS,
-            )?;
-            q.copy_pitched_on_device(
-                dst_block.addr,
-                DST_PITCH,
-                src_block.addr,
-                SRC_PITCH,
-                ROW_BYTES,
-                0,
-            )?;
-            q.barrier()?;
-            q.copy_to_host(dst_2d.as_mut_ptr(), dst_block.addr, dst_2d.len())
+        .submit(|q| {
+            // SAFETY: host and device buffers are valid, disjoint, and live until `m_2d` retires.
+            unsafe {
+                q.copy_to_device(src_block.addr, src_2d.as_ptr(), src_2d.len())?;
+                q.memset(dst_block.addr, 0xCC, ROWS * DST_PITCH)?;
+                q.barrier()?;
+                q.copy_pitched_on_device(
+                    dst_block.addr,
+                    DST_PITCH,
+                    src_block.addr,
+                    SRC_PITCH,
+                    ROW_BYTES,
+                    ROWS,
+                )?;
+                // Zero rows / zero row_bytes are valid no-ops.
+                q.copy_pitched_on_device(
+                    dst_block.addr,
+                    DST_PITCH,
+                    src_block.addr,
+                    SRC_PITCH,
+                    0,
+                    ROWS,
+                )?;
+                q.copy_pitched_on_device(
+                    dst_block.addr,
+                    DST_PITCH,
+                    src_block.addr,
+                    SRC_PITCH,
+                    ROW_BYTES,
+                    0,
+                )?;
+                q.barrier()?;
+                q.copy_to_host(dst_2d.as_mut_ptr(), dst_block.addr, dst_2d.len())
+            }
         })
         .unwrap();
     let m_2d = streams[0].mark().unwrap();
@@ -477,25 +505,33 @@ fn copy_on_device_and_pitched_copies_handle_contiguous_strided_batched_and_refus
 
     // 4. Refusals: short pitch, overflow, OOB device range, unregistered address.
     assert!(matches!(
-        streams[0].submit(|q| unsafe {
-            q.copy_pitched_on_device(dst_block.addr, 16, src_block.addr, 32, 32, 4)
+        streams[0].submit(|q| {
+            // SAFETY: short destination pitch is rejected by `check_pitched`.
+            unsafe { q.copy_pitched_on_device(dst_block.addr, 16, src_block.addr, 32, 32, 4) }
         }),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        streams[0].submit(|q| unsafe {
-            q.copy_pitched_on_device(dst_block.addr, 32, src_block.addr, 16, 32, 4)
+        streams[0].submit(|q| {
+            // SAFETY: short source pitch is rejected by `check_pitched`.
+            unsafe { q.copy_pitched_on_device(dst_block.addr, 32, src_block.addr, 16, 32, 4) }
         }),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        streams[0].submit(|q| unsafe {
-            q.copy_pitched_on_device(dst_block.addr, usize::MAX, src_block.addr, 32, 32, 4)
+        streams[0].submit(|q| {
+            // SAFETY: overflowing pitch span is rejected by `check_pitched`.
+            unsafe {
+                q.copy_pitched_on_device(dst_block.addr, usize::MAX, src_block.addr, 32, 32, 4)
+            }
         }),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        streams[0].submit(|q| unsafe { q.copy_on_device(0x1234, src_block.addr, 16) }),
+        streams[0].submit(|q| {
+            // SAFETY: unregistered destination address is rejected by `BufferTable::lookup`.
+            unsafe { q.copy_on_device(0x1234, src_block.addr, 16) }
+        }),
         Err(GpuError::Invalid(_))
     ));
 
@@ -545,12 +581,15 @@ fn memset_handles_aligned_unaligned_head_tail_tiny_and_multikib_spans() {
         let canary = value ^ 0x5A;
         let region_end = (offset + len + 16).min(BUF_LEN);
         streams[0]
-            .submit(|q| unsafe {
-                q.memset(dev_block.addr, canary, region_end)?;
-                q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
-                q.memset(dev_block.addr + offset as u64, value, len)?;
-                q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
-                q.copy_to_host(readback.as_mut_ptr(), dev_block.addr, region_end)
+            .submit(|q| {
+                // SAFETY: `dev_block` and `readback` stay live until `done` retires.
+                unsafe {
+                    q.memset(dev_block.addr, canary, region_end)?;
+                    q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
+                    q.memset(dev_block.addr + offset as u64, value, len)?;
+                    q.memory_barrier(MemoryBarrier::transfer_to_transfer())?;
+                    q.copy_to_host(readback.as_mut_ptr(), dev_block.addr, region_end)
+                }
             })
             .unwrap();
         let done = streams[0].mark().unwrap();
@@ -573,7 +612,10 @@ fn memset_handles_aligned_unaligned_head_tail_tiny_and_multikib_spans() {
     }
 
     assert!(matches!(
-        streams[0].submit(|q| unsafe { q.memset(0xBAD0, 0x42, 8) }),
+        streams[0].submit(|q| {
+            // SAFETY: unregistered device address is rejected by `BufferTable::lookup`.
+            unsafe { q.memset(0xBAD0, 0x42, 8) }
+        }),
         Err(GpuError::Invalid(_))
     ));
 
@@ -609,16 +651,20 @@ fn cross_lane_submit_marked_after_and_raw_stream_lending_transfers() {
     let src = pattern_bytes(1500, 61);
     let mut dst = vec![0u8; src.len()];
     let ((), m0) = lane0
-        .submit_marked(|q| unsafe {
-            q.copy_to_device(buf_a.addr, src.as_ptr(), src.len())?;
-            q.barrier()?;
-            q.copy_on_device(buf_b.addr, buf_a.addr, src.len())
+        .submit_marked(|q| {
+            // SAFETY: `src`, `buf_a`, and `buf_b` stay live until `m1` retires.
+            unsafe {
+                q.copy_to_device(buf_a.addr, src.as_ptr(), src.len())?;
+                q.barrier()?;
+                q.copy_on_device(buf_b.addr, buf_a.addr, src.len())
+            }
         })
         .unwrap();
 
     let ((), m1) = lane1
-        .submit_marked_after(&[m0], |q| unsafe {
-            q.copy_to_host(dst.as_mut_ptr(), buf_b.addr, dst.len())
+        .submit_marked_after(&[m0], |q| {
+            // SAFETY: `dst` and `buf_b` stay live until `m1` retires.
+            unsafe { q.copy_to_host(dst.as_mut_ptr(), buf_b.addr, dst.len()) }
         })
         .unwrap();
 
@@ -657,8 +703,8 @@ fn cross_lane_submit_marked_after_and_raw_stream_lending_transfers() {
         shared.queues.reached(m_raw)
     });
     let expected_word_bytes = fill_word.to_ne_bytes();
-    for chunk in raw_out.chunks_exact(4) {
-        assert_eq!(chunk, expected_word_bytes);
+    for chunk in raw_out.as_chunks::<4>().0 {
+        assert_eq!(chunk, &expected_word_bytes);
     }
 
     // SAFETY: GPU work has retired.
@@ -696,10 +742,13 @@ fn deferred_drop_with_in_flight_unpinned_transfers_completes_cleanly() {
             .open_lanes(&["deferred-xfer"], StreamOptions::default())
             .unwrap();
         streams[0]
-            .submit(|q| unsafe {
-                q.copy_to_device(dev_block.addr, src.as_ptr(), src.len())?;
-                q.barrier()?;
-                q.copy_to_host(dst.as_mut_ptr(), dev_block.addr, dst.len())
+            .submit(|q| {
+                // SAFETY: `src`, `dst`, and `dev_block` stay live until `slot` arrives.
+                unsafe {
+                    q.copy_to_device(dev_block.addr, src.as_ptr(), src.len())?;
+                    q.barrier()?;
+                    q.copy_to_host(dst.as_mut_ptr(), dev_block.addr, dst.len())
+                }
             })
             .unwrap();
         streams[0].arm_retirement_into(&slot).unwrap();
@@ -772,12 +821,15 @@ fn cuda_vmm_imported_into_vulkan_supports_memset_and_transfers() {
     let payload = pattern_bytes(1024, 123);
     let mut vk_readback = vec![0u8; 2048];
     vk_streams[0]
-        .submit(|q| unsafe {
-            q.memset(imported.addr(), 0x5A, 2048)?;
-            q.barrier()?;
-            q.copy_to_device(imported.addr() + 512, payload.as_ptr(), payload.len())?;
-            q.barrier()?;
-            q.copy_to_host(vk_readback.as_mut_ptr(), imported.addr(), vk_readback.len())
+        .submit(|q| {
+            // SAFETY: `imported`, `payload`, and `vk_readback` stay live until `m_vk` retires.
+            unsafe {
+                q.memset(imported.addr(), 0x5A, 2048)?;
+                q.barrier()?;
+                q.copy_to_device(imported.addr() + 512, payload.as_ptr(), payload.len())?;
+                q.barrier()?;
+                q.copy_to_host(vk_readback.as_mut_ptr(), imported.addr(), vk_readback.len())
+            }
         })
         .unwrap();
     let m_vk = vk_streams[0].mark().unwrap();
@@ -791,8 +843,9 @@ fn cuda_vmm_imported_into_vulkan_supports_memset_and_transfers() {
 
     let mut cu_readback = vec![0u8; 2048];
     cu_streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_host(cu_readback.as_mut_ptr(), vmm_block.ptr, cu_readback.len())
+        .submit(|q| {
+            // SAFETY: `cu_readback` and `vmm_block` stay live until `m_cu` retires.
+            unsafe { q.copy_to_host(cu_readback.as_mut_ptr(), vmm_block.ptr, cu_readback.len()) }
         })
         .unwrap();
     let m_cu = cu_streams[0].mark().unwrap();
@@ -804,8 +857,9 @@ fn cuda_vmm_imported_into_vulkan_supports_memset_and_transfers() {
     // 2. CUDA writes a fresh pattern into the VMM buffer; Vulkan reads it back cleanly.
     let cuda_payload = pattern_bytes(2048, 201);
     cu_streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_device(vmm_block.ptr, cuda_payload.as_ptr(), cuda_payload.len())
+        .submit(|q| {
+            // SAFETY: `cuda_payload` and `vmm_block` stay live until `m_cu_write` retires.
+            unsafe { q.copy_to_device(vmm_block.ptr, cuda_payload.as_ptr(), cuda_payload.len()) }
         })
         .unwrap();
     let m_cu_write = cu_streams[0].mark().unwrap();
@@ -813,12 +867,15 @@ fn cuda_vmm_imported_into_vulkan_supports_memset_and_transfers() {
 
     let mut vk_from_cuda = vec![0u8; 2048];
     vk_streams[0]
-        .submit(|q| unsafe {
-            q.copy_to_host(
-                vk_from_cuda.as_mut_ptr(),
-                imported.addr(),
-                vk_from_cuda.len(),
-            )
+        .submit(|q| {
+            // SAFETY: `vk_from_cuda` and `imported` stay live until `m_vk_read` retires.
+            unsafe {
+                q.copy_to_host(
+                    vk_from_cuda.as_mut_ptr(),
+                    imported.addr(),
+                    vk_from_cuda.len(),
+                )
+            }
         })
         .unwrap();
     let m_vk_read = vk_streams[0].mark().unwrap();

@@ -1240,7 +1240,7 @@ fn copy_back_queue_discard_all_prevents_fast_path_and_concurrent_drain_from_adva
     let mut dst1 = [0xEEu8; 4];
     let mut dst2 = [0xEEu8; 4];
 
-    // SAFETY: `dst1` and `dst2` stay live across the scope until drained/discarded.
+    // SAFETY: `dst1` stays live across the scope until drained/discarded.
     let seg1 = unsafe {
         CopyBackChunk::new(
             ArmedGatedChunk {
@@ -1256,6 +1256,7 @@ fn copy_back_queue_discard_all_prevents_fast_path_and_concurrent_drain_from_adva
         )
     }
     .unwrap();
+    // SAFETY: `dst2` stays live across the scope until drained/discarded.
     let seg2 = unsafe {
         CopyBackChunk::new(
             ArmedGatedChunk {

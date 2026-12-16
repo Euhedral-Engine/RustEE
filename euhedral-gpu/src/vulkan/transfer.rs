@@ -964,9 +964,9 @@ pub(crate) unsafe fn record_copy_to_host(
             unsafe { raw_dev.cmd_copy_buffer(cmd, src_region.buffer, staging_buf, &regions) };
             batch_len = 0;
         }
-        // SAFETY: caller guarantees `[dst, dst + bytes)` is a single live writable non-aliasing
-        // allocation valid until retirement; `n <= chunk.len()` and `!dst.is_null()` were validated.
+        // SAFETY: caller guarantees `[dst, dst + bytes)` is a single live writable allocation.
         let dst_ptr = unsafe { dst.add(host_off) };
+        // SAFETY: `[dst_ptr, dst_ptr + n)` is valid, writable, non-aliasing, and live until retirement.
         let seg = unsafe { CopyBackChunk::new(chunk, dst_ptr, n) }
             .expect("validated non-null dst and n <= chunk.len()");
         scratch.dtoh_chunks.push(seg);
