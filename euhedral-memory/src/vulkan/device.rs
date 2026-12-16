@@ -2,9 +2,10 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ash::vk;
+use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 
 use super::error::VulkanError;
 use super::options::{
@@ -14,27 +15,50 @@ use super::options::{
 };
 use super::table::BufferTable;
 
-/// Drop guard that destroys a temporary `ash::Instance` on early error returns.
-struct InstanceGuard(Option<ash::Instance>);
+/// Zero-sized witness that `VULKAN_LIFECYCLE` is held by the current thread.
+struct LifecycleToken;
 
-impl InstanceGuard {
-    fn new(instance: ash::Instance) -> Self {
-        Self(Some(instance))
+/// Process-wide Vulkan loader kept resident once loaded so `dlclose` never races live users.
+static SHARED_ENTRY: OnceLock<ash::Entry> = OnceLock::new();
+
+/// Process-wide default Vulkan instance kept resident for opens without extra instance extensions.
+static SHARED_INSTANCE: OnceLock<(ash::Entry, ash::Instance, u32)> = OnceLock::new();
+
+/// Serializes cold Vulkan loader, instance, and logical-device lifecycle transitions.
+static VULKAN_LIFECYCLE: LifecycleMutex<LifecycleToken> = LifecycleMutex::new(LifecycleToken);
+
+/// Drop guard that destroys a temporary `ash::Instance` on early error returns while holding `VULKAN_LIFECYCLE`.
+struct InstanceGuard<'a> {
+    instance: Option<ash::Instance>,
+    _token: &'a LifecycleToken,
+}
+
+impl<'a> InstanceGuard<'a> {
+    fn new(instance: ash::Instance, token: &'a LifecycleToken) -> Self {
+        Self {
+            instance: Some(instance),
+            _token: token,
+        }
     }
 
     fn get(&self) -> &ash::Instance {
-        self.0.as_ref().expect("InstanceGuard accessed before take")
+        self.instance
+            .as_ref()
+            .expect("InstanceGuard accessed before take")
     }
 
     fn take(mut self) -> ash::Instance {
-        self.0.take().expect("InstanceGuard taken at most once")
+        self.instance
+            .take()
+            .expect("InstanceGuard taken at most once")
     }
 }
 
-impl Drop for InstanceGuard {
+impl Drop for InstanceGuard<'_> {
     fn drop(&mut self) {
-        if let Some(instance) = self.0.take() {
-            // SAFETY: this guard owns `instance`, and no live `VkDevice` remains on error paths.
+        if let Some(instance) = self.instance.take() {
+            // SAFETY: this guard owns `instance`, `VULKAN_LIFECYCLE` is held via `_token`, and no
+            // live `VkDevice` remains on error paths.
             unsafe { instance.destroy_instance(None) };
         }
     }
@@ -42,19 +66,23 @@ impl Drop for InstanceGuard {
 
 /// A Vulkan 1.2+ logical device with discovered compute and optional transfer queues.
 ///
-/// Thread safety: `VulkanDevice` is `Send + Sync` for immutable metadata queries and handle access.
-/// Individual `vk::Queue` submissions still require external synchronization per the Vulkan
-/// specification.
+/// Thread safety: `VulkanDevice` is `Send + Sync`. Handle, queue, property, and buffer-table
+/// accessors are lock-free; cold lifecycle calls (`device_count`, `open`, and owned `Drop`)
+/// serialize process-wide. Individual `vk::Queue` submissions still require external
+/// synchronization per the Vulkan specification.
 ///
-/// Lifecycle: callers retire all submitted device work before dropping the last `Arc<VulkanDevice>`.
-/// Owned devices destroy their `VkDevice` and `VkInstance` directly on drop without issuing blocking
-/// wait calls. Devices adopted via [`VulkanDevice::from_raw`] never destroy caller-owned handles.
+/// Lifecycle: callers should open one `Arc<VulkanDevice>` per physical device, share it across
+/// threads, and retire all submitted device work before dropping the last handle. Owned devices
+/// destroy their `VkDevice` (and any dedicated `VkInstance`) directly on drop without issuing
+/// device-idle waits; the process-wide Vulkan loader and default instance stay resident for the
+/// process. Devices adopted via [`VulkanDevice::from_raw`] never destroy caller-owned handles.
 pub struct VulkanDevice {
     entry: ash::Entry,
     instance: ash::Instance,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     owned: bool,
+    owns_instance: bool,
     compute_family: u32,
     compute_queues: Vec<vk::Queue>,
     transfer_family: Option<u32>,
@@ -84,9 +112,11 @@ impl fmt::Debug for VulkanDevice {
 impl VulkanDevice {
     /// Returns the number of Vulkan physical devices visible to the dynamic loader.
     pub fn device_count() -> Result<usize, VulkanError> {
-        let (_entry, instance, _api_version) = load_and_create_instance(None, &[])?;
+        let _cold = HotScope::leave();
+        let lifecycle = VULKAN_LIFECYCLE.lock();
+        let (_entry, instance, _api_version) = shared_default_instance(&lifecycle, None)?;
         // SAFETY: `instance` is a valid live `VkInstance`.
-        let devices = unsafe { instance.get().enumerate_physical_devices() }
+        let devices = unsafe { instance.enumerate_physical_devices() }
             .map_err(|code| VulkanError::classify("vkEnumeratePhysicalDevices", code))?;
         Ok(devices.len())
     }
@@ -97,14 +127,34 @@ impl VulkanDevice {
     /// `synchronization2` (core on Vulkan 1.3 or via `VK_KHR_synchronization2` on Vulkan 1.2).
     /// Enables platform external memory and `maintenance4` automatically when supported, plus any
     /// caller-requested extensions in `options`.
+    ///
+    /// Default opens (empty `extra_instance_extensions`) reuse the process-wide Vulkan instance;
+    /// non-empty `extra_instance_extensions` creates a dedicated `VkInstance` that is destroyed when
+    /// the owned device drops. Callers should open one `Arc<VulkanDevice>` per physical device and
+    /// share it across threads.
     pub fn open(ordinal: usize, options: &VulkanDeviceOptions) -> Result<Arc<Self>, VulkanError> {
         options.validate()?;
 
-        let (entry, instance_guard, instance_api_version) = load_and_create_instance(
-            options.application_name.as_deref(),
-            &options.extra_instance_extensions,
-        )?;
-        let instance = instance_guard.get();
+        let _cold = HotScope::leave();
+        let lifecycle = VULKAN_LIFECYCLE.lock();
+        let use_shared = options.extra_instance_extensions.is_empty();
+        let (entry, shared_inst, dedicated_guard, instance_api_version) = if use_shared {
+            let (entry, inst, ver) =
+                shared_default_instance(&lifecycle, options.application_name.as_deref())?;
+            (entry, Some(inst), None, ver)
+        } else {
+            let (entry, guard, ver) = load_and_create_instance(
+                &lifecycle,
+                options.application_name.as_deref(),
+                &options.extra_instance_extensions,
+            )?;
+            (entry, None, Some(guard), ver)
+        };
+        let instance = match (&shared_inst, &dedicated_guard) {
+            (Some(inst), None) => inst,
+            (None, Some(guard)) => guard.get(),
+            _ => unreachable!(),
+        };
 
         // SAFETY: `instance` is a valid live `VkInstance`.
         let physical_devices = unsafe { instance.enumerate_physical_devices() }
@@ -178,7 +228,11 @@ impl VulkanDevice {
 
         // SAFETY: `device` was created with the queues described by `selection`.
         let (compute_queues, transfer_queues) = unsafe { fetch_queues(&device, selection) };
-        let instance = instance_guard.take();
+        let (instance, owns_instance) = match (shared_inst, dedicated_guard) {
+            (Some(inst), None) => (inst, false),
+            (None, Some(guard)) => (guard.take(), true),
+            _ => unreachable!(),
+        };
 
         Ok(Arc::new(Self {
             entry,
@@ -186,6 +240,7 @@ impl VulkanDevice {
             physical_device,
             device,
             owned: true,
+            owns_instance,
             compute_family: selection.compute_family,
             compute_queues,
             transfer_family: selection.transfer_family,
@@ -199,7 +254,7 @@ impl VulkanDevice {
 
     /// Adopts caller-owned Vulkan handles without taking ownership of `VkDevice` or `VkInstance`.
     ///
-    /// Dropping the returned `VulkanDevice` leaves the caller's handles untouched.
+    /// Lock-free; dropping the returned `VulkanDevice` leaves the caller's handles untouched.
     ///
     /// # Safety
     /// - `raw.entry`, `raw.instance`, `raw.physical_device`, `raw.device`, and every queue in
@@ -310,6 +365,7 @@ impl VulkanDevice {
             physical_device: raw.physical_device,
             device: raw.device,
             owned: false,
+            owns_instance: false,
             compute_family: raw.compute_family,
             compute_queues: raw.compute_queues,
             transfer_family: raw.transfer_family,
@@ -432,22 +488,55 @@ impl VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         if self.owned {
-            // SAFETY: this device owns both handles created in `open`, and callers retire device
-            // work before dropping the last `Arc<VulkanDevice>`.
+            let _cold = HotScope::leave();
+            let _lifecycle = VULKAN_LIFECYCLE.lock();
+            // SAFETY: this device owns `self.device` created in `open` (and `self.instance` when
+            // `self.owns_instance` is true), and callers retire device work before dropping the
+            // last `Arc<VulkanDevice>`.
             unsafe {
                 self.device.destroy_device(None);
-                self.instance.destroy_instance(None);
+                if self.owns_instance {
+                    self.instance.destroy_instance(None);
+                }
             }
         }
     }
 }
 
-fn load_and_create_instance(
+fn shared_default_instance(
+    token: &LifecycleToken,
+    application_name: Option<&CStr>,
+) -> Result<(ash::Entry, ash::Instance, u32), VulkanError> {
+    if let Some((entry, instance, version)) = SHARED_INSTANCE.get() {
+        return Ok((entry.clone(), instance.clone(), *version));
+    }
+    let (entry, guard, version) = load_and_create_instance(token, application_name, &[])?;
+    let instance = guard.take();
+    // Under `VULKAN_LIFECYCLE` nobody else initializes `SHARED_INSTANCE`, so `set` succeeds.
+    let _ = SHARED_INSTANCE.set((entry.clone(), instance.clone(), version));
+    Ok((entry, instance, version))
+}
+
+/// Returns the process-wide Vulkan loader entry, loading it once under `VULKAN_LIFECYCLE`.
+///
+/// Failed loads are not cached so a later call can retry.
+fn shared_entry(_token: &LifecycleToken) -> Result<ash::Entry, VulkanError> {
+    if let Some(entry) = SHARED_ENTRY.get() {
+        return Ok(entry.clone());
+    }
+    // SAFETY: loads the platform Vulkan loader library dynamically at run time under `VULKAN_LIFECYCLE`.
+    let entry = unsafe { ash::Entry::load() }.map_err(|e| VulkanError::Load(e.to_string()))?;
+    // Under `VULKAN_LIFECYCLE` nobody else sets the cell, so `set` succeeds.
+    let _ = SHARED_ENTRY.set(entry.clone());
+    Ok(entry)
+}
+
+fn load_and_create_instance<'a>(
+    token: &'a LifecycleToken,
     application_name: Option<&CStr>,
     extra_extensions: &[CString],
-) -> Result<(ash::Entry, InstanceGuard, u32), VulkanError> {
-    // SAFETY: loads the platform Vulkan loader library dynamically at run time.
-    let entry = unsafe { ash::Entry::load() }.map_err(|e| VulkanError::Load(e.to_string()))?;
+) -> Result<(ash::Entry, InstanceGuard<'a>, u32), VulkanError> {
+    let entry = shared_entry(token)?;
 
     // SAFETY: `entry` holds the loaded Vulkan entry points.
     let loader_version = unsafe { entry.try_enumerate_instance_version() }
@@ -502,7 +591,11 @@ fn load_and_create_instance(
     let instance = unsafe { entry.create_instance(&create_info, None) }
         .map_err(|code| VulkanError::classify("vkCreateInstance", code))?;
 
-    Ok((entry, InstanceGuard::new(instance), instance_api_version))
+    Ok((
+        entry,
+        InstanceGuard::new(instance, token),
+        instance_api_version,
+    ))
 }
 
 fn has_extension(available: &[vk::ExtensionProperties], target: &CStr) -> bool {
