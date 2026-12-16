@@ -27,6 +27,8 @@
 //! - `cuda` (feature `cuda`): the CUDA driver backends: device memory (`cuMemAlloc`), the stream-ordered pool
 //!   (`cuMemAllocAsync`), VMM allocations exportable as POSIX file descriptors (`cuMemCreate`, imported by Vulkan as
 //!   external memory) and pinned host memory with a capacity cache.
+//! - `vulkan` (feature `vulkan`): dynamically loaded Vulkan 1.2+ device lifecycle, feature and queue discovery,
+//!   memory-type selection, and raw-handle adoption (`VulkanDevice`, `VulkanDeviceOptions`, `VulkanError`).
 //!
 //! Nothing here owns a thread or takes a lock, and the planner waits for nothing: budgets and owner totals are
 //! atomics, and owner slots, give-back orders, the reaper and the pinned cache go through RustEE's lock-free queues.
@@ -58,6 +60,8 @@ pub mod host;
 pub mod io;
 pub mod planner;
 pub mod tiers;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 pub use admission::{Admission, Placed, PlanItem, PlanRequest, Reservation, Tiers};
 pub use arena::{BackendCalls, SCRATCH_MIN, ScratchArena, ScratchLease, SlotArena, SlotLease};

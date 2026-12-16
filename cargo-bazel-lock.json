@@ -1,5 +1,5 @@
 {
-  "checksum": "6788344876cb9d7af0e09f031d18830f81588aa8b3cfe3bb05bad5c80a2d3b73",
+  "checksum": "28f85d0d2cbf9afa15e2ab0b6990a60b657eb5a5c1959d6fa059bc0bd5ad7df4",
   "conditions": {
     "aarch64-linux-android": [
       "aarch64-linux-android"
@@ -930,15 +930,17 @@
       "common_attrs": {
         "crate_features": [
           "default",
-          "fake"
+          "fake",
+          "vulkan"
+        ],
+        "deps": [
+          {
+            "id": "ash 0.38.0+1.3.281",
+            "target": "ash"
+          }
         ],
         "deps_dev": {
-          "common": [
-            {
-              "id": "ash 0.38.0+1.3.281",
-              "target": "ash"
-            }
-          ],
+          "common": [],
           "selects": {
             "cfg(unix)": [
               {
@@ -4223,6 +4225,7 @@
     }
   },
   "direct_deps": [
+    "ash 0.38.0+1.3.281",
     "aws-lc-rs 1.19.0",
     "bytes 1.12.2",
     "io-uring 0.7.15",
@@ -4235,9 +4238,7 @@
     "rustls-webpki 0.103.17",
     "windows-sys 0.61.2"
   ],
-  "direct_dev_deps": [
-    "ash 0.38.0+1.3.281"
-  ],
+  "direct_dev_deps": [],
   "workspace_members": {
     "euhedral-benchmarks 0.1.0": "euhedral-benchmarks",
     "euhedral-core 0.1.0": "euhedral-core",
