@@ -597,11 +597,19 @@ impl ControlPlaneCache {
     /// Drops every queued frame and restores full capacity, for a new trial once ingest is frozen.
     /// Waits for a partition another consumer holds. Returns how many frames were dropped.
     pub fn reset_for_next_trial(&self) -> u64 {
-        let cleared = self.local_cache_count();
+        let mut cleared = 0;
         for partition in &self.partitions {
-            hold(partition).clear();
+            let mut partition = hold(partition);
+            loop {
+                let drained = partition.drain_all(drop);
+                if drained == 0 {
+                    break;
+                }
+                cleared += drained;
+            }
         }
-        self.count.store(0, Ordering::Release);
+        // Subtract the exact drained count rather than zeroing so active consumers keep theirs.
+        self.count.fetch_sub(cleared as i64, Ordering::AcqRel);
         self.cap_factor.store(1.0f64.to_bits(), Ordering::Release);
         cleared
     }

@@ -1863,3 +1863,74 @@ fn poll_and_work_steal_polled_decrement_count_when_consume_panics() {
     assert_eq!(ids(&stolen), [21]);
     assert!(victim.is_drained());
 }
+
+#[test]
+fn reset_for_next_trial_while_polled_steal_is_in_flight_preserves_count_for_next_trial() {
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let directory = directory();
+    let thief = cache_on(&directory, &config(1), 0);
+    let victim = cache_on(&directory, &config(1), 1);
+    victim.push(unordered(1, 5));
+    victim.push(unordered(2, 5));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+
+    struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let victim_cpu = victim.cpu();
+    let taken = thread::scope(|scope| {
+        let mut release = ReleaseOnDrop(Some(release_tx));
+        let stealer = scope.spawn(move || {
+            thief.work_steal_polled(
+                |frame| {
+                    let _ = entered_tx.send(frame.header().id_hash());
+                    release_rx
+                        .recv_timeout(HANG_GUARD)
+                        .expect("test did not release stolen frame");
+                },
+                1,
+                victim_cpu,
+            )
+        });
+
+        let stolen_id = entered_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("polled thief did not steal frame");
+        assert_eq!(stolen_id, 1);
+
+        // Reset drops only the single remaining queued frame and preserves the thief's in-flight
+        // count.
+        assert_eq!(victim.reset_for_next_trial(), 1);
+        assert_eq!(victim.count.load(Ordering::Acquire), 1);
+        assert_eq!(victim.local_cache_count(), 1);
+        assert!(!victim.is_drained());
+
+        release.0.take().unwrap().send(()).unwrap();
+        stealer.join().unwrap()
+    });
+
+    assert_eq!(taken, 1);
+    assert_eq!(victim.count.load(Ordering::Acquire), 0);
+    assert_eq!(victim.local_cache_count(), 0);
+    assert!(victim.is_drained());
+
+    // Next trial's first pushed frame is counted and polled rather than stranded.
+    victim.push(unordered(3, 5));
+    assert_eq!(victim.count.load(Ordering::Acquire), 1);
+    assert_eq!(victim.local_cache_count(), 1);
+    assert!(!victim.is_drained());
+    let mut next = Vec::new();
+    assert_eq!(victim.poll(|frame| next.push(frame), 10), 1);
+    assert_eq!(ids(&next), [3]);
+    assert_eq!(victim.count.load(Ordering::Acquire), 0);
+    assert!(victim.is_drained());
+}
