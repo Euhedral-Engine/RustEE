@@ -152,7 +152,7 @@ sequenceDiagram
     participant VkDev as "VulkanDevice (device_buffers)"
 
     Caller->>CudaVmm: "alloc_vmm(bytes) [exportable = true]"
-    CudaVmm-->>Caller: "VmmBlock(addr, size)"
+    CudaVmm-->>Caller: "VmmBlock(ptr, size, handle)"
     Caller->>CudaVmm: "export_fd(&block)"
     CudaVmm-->>Caller: "ShareableHandle (OwnedFd / OwnedHandle)"
 

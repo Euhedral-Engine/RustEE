@@ -83,10 +83,10 @@ Arrows in this flowchart show how host-to-device and device-to-host copies selec
 flowchart LR
     Copy["copy_to_device / copy_to_host (bytes > 0)"] --> Lookup{"device.host_buffers().lookup(ptr, bytes)?"}
     Lookup -->|"Some(host_region) [VulkanPinnedHost]"| Direct["Direct vkCmdCopyBuffer (zero StagingRing allocation)"]
-    Lookup -->|"None [unpinned host memory]"| LazyRing["Ensure lazy per-lane StagingRing"]
-    LazyRing --> CapCheck{"bytes <= chunk_bytes * chunk_count?"}
-    CapCheck -->|"no"| ErrInv["Err(GpuError::Invalid)"]
-    CapCheck -->|"yes"| Acquire["Acquire chunks (retry once after non-blocking reclaim)"]
+    Lookup -->|"None [unpinned host memory]"| CapCheck{"bytes <= chunk_bytes * chunk_count?"}
+    CapCheck -->|"no"| ErrInv["Err(GpuError::Invalid) (zero staging allocation)"]
+    CapCheck -->|"yes"| LazyRing["Ensure lazy per-lane StagingRing"]
+    LazyRing --> Acquire["Acquire chunks (retry once after non-blocking reclaim)"]
     Acquire -->|"exhausted"| ErrBusy["Roll back chunks via ActiveCmd -> Err(GpuError::Busy)"]
     Acquire -->|"HtoD chunks"| Htod["memcpy host -> chunk -> vkCmdCopyBuffer -> release_on_retire(seq)"]
     Acquire -->|"DtoH chunks"| Dtoh["vkCmdCopyBuffer -> push PendingCopyBack(seq) to CopyBackProducer"]
@@ -116,7 +116,7 @@ flowchart LR
 
 ## Pre-recorded `VulkanGraph` and `VulkanSequence`
 
-`VulkanGraph` (`Send + !Sync`, `&mut self`) implements `Gpu::{record, record_on, rerecord, rerecord_on, fingerprint, update, unchanged}` and `Graph::{fingerprint, launches, replay, replay_on}` with zero locks and zero atomics on the graph itself, integrating directly with `GraphCache` and `SharedGraphCache` (under `LruEviction`, `LfuEviction`, or any custom `EvictionPolicy`).
+`VulkanGpu` implements `Gpu::{record, record_on, rerecord, rerecord_on, fingerprint, update, unchanged}`, and `VulkanGraph` (`Send + !Sync`, `&mut self`) implements `Graph::{fingerprint, launches, replay, replay_on}` with zero locks and zero atomics on the graph itself, integrating directly with `GraphCache` and `SharedGraphCache` (under `LruEviction`, `LfuEviction`, or any custom `EvictionPolicy`).
 
 Arrows in this flowchart show how a `Sequence` closure compiles through `SegmentBuilder` into topologically ordered `RecordedInstance` command buffers and cycles through `PlainQueue`-backed replay pools.
 
@@ -125,7 +125,7 @@ flowchart TB
     Seq["VulkanSequence closure (Record / Probe / Update pass)"]
     Hasher["ShapeHasher (streams, launches, copies, memset, barriers, order)"]
     SegBuilder["SegmentBuilder (splits cross-stream order; inline barrier on same-stream order)"]
-    Plan["GraphPlan (segments, launches, fingerprint, plan_gen)"]
+    Plan["GraphPlan (segments, launches, fingerprint)"]
     FreePool["free_instances (PlainQueue of RecordedInstance)"]
     InFlightPool["in_flight (PlainQueue of InFlightInstance)"]
     Submit["VulkanQueue::submit_graph_replay (single-stream or multi-stream fork-join)"]
@@ -142,15 +142,15 @@ flowchart TB
 - **Segment splitting (`SegmentBuilder`):** Same-stream `Sequence::order(s, s)` appends `MemoryBarrier::full()` inline without splitting. Cross-stream `Sequence::order(after, before)` flushes the current segment on `after`, flushes `before` if non-empty, and attaches transitive `SegmentEdge { src_stream, src_signal_ordinal }` wait dependencies to `before`'s next segment. Calling `raw_stream()` inside `VulkanSeqEnqueue` returns `None` and sets `library_stream_requested()`, causing `record` / `record_on` to return `Err(GpuError::Invalid)` with zero work submitted and `GraphHold` untouched.
 - **Multi-stream fork-join replay:** When only stream `0` has segments, replay submits directly on the primary lane. When auxiliary streams (`1..N`) have segments, each `RecordedInstance` owns one internal `fork_sem` and one internal timeline semaphore per stream (`stream_sems`):
   1. A primary-lane fork submit waits on explicit/extra lane waits and signals `fork_sem`.
-  2. Each topologically ordered segment submits to its recorded physical queue (guarded by that queue's `SubmitGate`), waiting on `fork_sem` (for first segments on auxiliary streams) plus its `SegmentEdge` timeline values, and signaling its stream's `stream_sems[s]`.
+  2. Each topologically ordered segment submits to its recorded physical queue (guarded by that queue's `SubmitGate`), waiting on `fork_sem` (when `stream_seg_idx == 0`, including stream `0`) or its own stream's prior `stream_sems[s]` value (when `stream_seg_idx > 0`) plus its `SegmentEdge` timeline values, and signaling its stream's `stream_sems[s]`.
   3. A primary-lane join submit waits on every stream's final `stream_sems[s]` and signals the primary lane's `TimelineState` at `seq`, so `LanePool::reached` and `RetireSlot` / `RetireNotify` cover every stream in the graph.
 - **Pooled concurrent replays without `SIMULTANEOUS_USE_BIT`:** Primary command buffers are recorded with empty usage flags (`0`). Before each replay, `poll_in_flight()` non-blockingly checks retired instances and returns them to `free_instances`. If prior replays are still in flight, `acquire_recorded_instance()` allocates and records an additional `RecordedInstance`, enabling back-to-back concurrent replays without waiting on the device.
 - **`update`, `unchanged`, and `rerecord`:**
   - `fingerprint` runs `PassMode::Probe` without touching the device.
-  - `unchanged` runs `PassMode::Update` against a reusable `ScratchPass`, returning `Ok(None)` on shape mismatch, `Ok(Some(true))` if all launch `Args` match, or `Ok(Some(false))` if launch `Args` changed.
-  - `update` validates the fingerprint (returning `Err(GpuError::ShapeChanged)` unchanged on mismatch), replaces `plan.launches[i].args`, and increments `plan_gen`. Idle instances with an older `plan_gen` reset their command pools and re-record lazily on next replay; in-flight instances finish untouched.
+  - `unchanged` runs `PassMode::Update` against a reusable `ScratchPass`, returning `Err(GpuError::ShapeChanged { recorded, now })` on shape mismatch, `Ok(Some(true))` if all launch `Args` match, or `Ok(Some(false))` if launch `Args` changed.
+  - `update` validates the fingerprint (returning `Err(GpuError::ShapeChanged)` unchanged on mismatch), replaces changed `plan.launches[i].args`, and increments `VulkanGraph::plan_gen` only when at least one launch's `Args` actually changed. Idle instances with an older `plan_gen` reset their command pools and re-record lazily on next replay; in-flight instances finish untouched.
   - `rerecord` / `rerecord_on` updates in place (`Rerecorded::Updated`) when shape and auxiliary queues match, or builds a new plan (`Rerecorded::Instantiated`), retiring old instances non-blockingly and executing the new sequence once for real.
-- **Unpinned graph transfers:** Recorded unpinned HtoD copies and `IndirectBuffer` launch arguments pack into each instance's `GraphStagingBacking`. Before each replay submission, `refresh_htod_staging()` copies current host bytes from each `HtodPatch` into the free instance's staging buffer. Recorded unpinned DtoH copies build `CopyBackChunk<VulkanCopyBackSource::Graph(GraphStagingSlice)>` entries queued into the primary lane's `CopyBackQueue` so host writes complete before `visible_completed` advances.
+- **Unpinned graph transfers:** Recorded unpinned HtoD copies and `IndirectBuffer` launch arguments pack into each instance's `GraphStagingBacking`. Before each replay submission, `refresh_htod_staging()` copies current host bytes from each `HtodPatch` into the free instance's staging buffer. Recorded unpinned DtoH copies build `CopyBackChunk<VulkanCopyBackSource>` entries carrying `VulkanCopyBackSource::Graph(GraphStagingSlice)` queued into the primary lane's `CopyBackQueue` so host writes complete before `visible_completed` advances.
 
 ## Non-blocking `DeferredDestroyQueue` and sticky `Poison`
 
