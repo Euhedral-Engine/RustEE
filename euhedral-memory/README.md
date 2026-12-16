@@ -1,6 +1,6 @@
 # euhedral-memory
 
-A memory and residency planner for the RustEE control plane, and CUDA allocation backends. It:
+A memory and residency planner for the RustEE control plane, with CUDA and Vulkan backends. It:
 - reserves every consumer's room up front;
 - fits the plan or refuses it;
 - spills to pinned host memory by plan, not by failure;
@@ -10,7 +10,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 
 **Where it sits.** It builds on [`euhedral-core`](../euhedral-core), [`euhedral-data-structures`](../euhedral-data-structures),
 [`euhedral-hardware-utils`](../euhedral-hardware-utils), [`euhedral-hashing`](../euhedral-hashing) and
-[`euhedral-graph`](../euhedral-graph). Crates above it build on it and share its `cuda::Driver` and `Device`. Feature `cuda` adds the CUDA backends; the driver is loaded at run time, so no toolkit is needed to build.
+[`euhedral-graph`](../euhedral-graph). Crates above it build on it and share its `cuda::Driver`, `cuda::Device`, and `vulkan::VulkanDevice`. Feature `cuda` adds the CUDA backends and feature `vulkan` adds the Vulkan device module; both load their platform driver or Vulkan loader at run time, so no toolkit or SDK is needed to build.
 
 ## Modules
 
@@ -26,6 +26,7 @@ A memory and residency planner for the RustEE control plane, and CUDA allocation
 | [`fake`](src/fake.rs) (feature `fake`) | `FakePinnedHost` and `PINNED_MIN_CLASS`: a pinned-host `Backend` backed by real host memory, with allocation counts, held and peak bytes, optional capacity limits and failure injection. |
 | [`io`](src/io.rs) | `IoMemory`, `HostSlotLease`, `HostAllocation`, and `IoLoanError`: the caller-owned host memory contract (stable pointer and length, safe to leak on fault) and host-backed wrappers over `SlotLease` and `Allocation` for direct DMA and I/O without an intermediate copy. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `Driver` (`Driver::shared()`, `Driver::symbol`, `Driver::primary_context_active`: false once every `Device` is released), `Device` (`import_fd` imports memory another API exported, `reclaim_deferred`), `cuda::backends` (`DeviceMemory`, `StreamPool`, `Vmm`, `VmmBlock`, `PinnedHost`, `PINNED_MIN_CLASS`), `cuda::copier` (`StreamCopier`), `cuda::loader::Library`. |
+| [`vulkan`](src/vulkan/README.md) (feature `vulkan`) | `VulkanDevice` (`open`, `from_raw`, `device_count`, `find_memory_type`, queue and raw-handle accessors), `VulkanDeviceOptions`, `VulkanDeviceProperties`, `VulkanFeatureSupport`, `VulkanQueueFamily`, `VulkanRawDevice`, `VulkanError`. |
 
 ## Key concepts
 
@@ -88,6 +89,7 @@ assert!(planner.end_owner(plan).is_clean());
 mise exec -- cargo test -p euhedral-memory                       # no device needed
 mise exec -- cargo test -p euhedral-memory --features fake       # explicit fake feature build
 mise exec -- cargo test -p euhedral-memory --features cuda       # + the CUDA backends and stream-copy moves (skipped without a device)
+mise exec -- cargo test -p euhedral-memory --features vulkan     # + the Vulkan device backend (live test skipped without a Vulkan 1.2+ device)
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example alloc_sweep   # CUDA against Vulkan
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device copy example
 ```
