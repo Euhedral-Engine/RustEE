@@ -1892,3 +1892,273 @@ fn external_wake_fragment_resumes_as_primary_when_rank_one_unregisters() {
     sink.complete_gracefully();
     vertex.close();
 }
+
+#[test]
+fn upstream_pull_keeps_fragment_undrained_while_executing() {
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let Some((core, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    let directory = directory();
+    let registry = directory.registry().clone();
+    let config = FragmentConfig::default();
+    let clone = CloneConfig::new("pull-drain", core, [cpu].into_iter().collect())
+        .with_cache_directory(directory);
+    let fragment = ControlPlaneFragment::new(&config, &clone).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    struct GatedReceiver {
+        entered: mpsc::Sender<u64>,
+        release: Mutex<mpsc::Receiver<()>>,
+        done: mpsc::Sender<u64>,
+    }
+    impl LatticeTerminal for GatedReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+    impl LatticeReceiver for GatedReceiver {
+        fn push(&self, frame: FrameBox) {
+            let id = frame.header().id_hash();
+            let _ = self.entered.send(id);
+            let _ = lock(&self.release).recv_timeout(HANG_GUARD);
+            let _ = self.done.send(id);
+        }
+        fn on_complete(&self) {}
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    struct Cleanup {
+        fragment: Arc<ControlPlaneFragment>,
+        release: mpsc::Sender<()>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.release.send(());
+            self.fragment.close();
+            self.fragment.await_executors(HANG_GUARD);
+        }
+    }
+
+    fragment
+        .output()
+        .unwrap()
+        .add_downstream(Arc::new(GatedReceiver {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            done: done_tx,
+        }));
+    let _cleanup = Cleanup {
+        fragment: Arc::clone(&fragment),
+        release: release_tx.clone(),
+    };
+
+    fragment.start();
+    let ready_deadline = Instant::now() + HANG_GUARD;
+    while !fragment.ready() {
+        assert!(
+            Instant::now() < ready_deadline,
+            "timed out waiting for fragment worker to become ready"
+        );
+        thread::yield_now();
+    }
+
+    let source = Source::with([unordered(7, 100)]);
+    registry.add_handle(source);
+
+    let entered = entered_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("worker did not pull unordered frame directly");
+    assert_eq!(entered, 7);
+    assert!(
+        fragment.cache().is_drained(),
+        "direct upstream pull must bypass the cache"
+    );
+    assert_eq!(fragment.in_progress.load(Ordering::Acquire), 1);
+    assert!(
+        !fragment.is_drained(),
+        "fragment must report undrained while executing a directly pulled frame"
+    );
+
+    release_tx.send(()).unwrap();
+    let finished = done_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("directly pulled frame did not finish after release");
+    assert_eq!(finished, 7);
+
+    let drain_deadline = Instant::now() + HANG_GUARD;
+    while !fragment.is_drained() {
+        assert!(
+            Instant::now() < drain_deadline,
+            "timed out waiting for fragment to drain after pulled frame finished"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(fragment.in_progress.load(Ordering::Acquire), 0);
+    assert!(fragment.cache().is_drained());
+}
+
+#[test]
+fn request_on_ordered_frame_keeps_fragment_undrained_before_and_during_execution() {
+    use std::num::NonZeroU64;
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let Some((core, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    struct OrderedRequestSource {
+        frames: Mutex<VecDeque<FrameBox>>,
+        edge: Arc<LatticeEdge>,
+    }
+    impl UpstreamHandle for OrderedRequestSource {
+        fn sequence(&self) -> u64 {
+            0
+        }
+        fn pull(
+            &self,
+            _claim: &mut Claim,
+            consumer: &mut dyn FnMut(FrameBox),
+            stop: &mut dyn FnMut(&FrameBox) -> bool,
+            demand: u64,
+        ) -> Option<u64> {
+            let mut pulled = 0;
+            while pulled < demand {
+                let next = {
+                    let mut frames = lock(&self.frames);
+                    match frames.front() {
+                        Some(frame) if !stop(frame) => frames.pop_front(),
+                        _ => None,
+                    }
+                };
+                let Some(frame) = next else {
+                    break;
+                };
+                consumer(frame);
+                pulled += 1;
+            }
+            Some(pulled)
+        }
+        fn request(&self, _claim: &mut Claim, demand: u64) {
+            let mut batch = Vec::new();
+            {
+                let mut frames = lock(&self.frames);
+                while (batch.len() as u64) < demand {
+                    let Some(frame) = frames.pop_front() else {
+                        break;
+                    };
+                    batch.push(frame);
+                }
+            }
+            for frame in batch {
+                self.edge.push(frame);
+            }
+        }
+        fn is_complete(&self) -> bool {
+            false
+        }
+    }
+
+    struct ObserveReceiver {
+        fragment: Arc<ControlPlaneFragment>,
+        observations: Mutex<Vec<(u64, bool, u64, u64)>>,
+    }
+    impl LatticeTerminal for ObserveReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+    impl LatticeReceiver for ObserveReceiver {
+        fn push(&self, frame: FrameBox) {
+            lock(&self.observations).push((
+                frame.header().id_hash(),
+                self.fragment.is_drained(),
+                self.fragment.in_progress.load(Ordering::Acquire),
+                self.fragment.cache().local_cache_count(),
+            ));
+        }
+        fn on_complete(&self) {}
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    for poll_mode in [false, true] {
+        let directory = directory();
+        let registry = directory.registry().clone();
+        let mut config = FragmentConfig::default();
+        if poll_mode {
+            config = config
+                .with_max_batch_size(NonZeroU64::new(FragmentConfig::POLL_MODE_MAX_BATCH).unwrap());
+        }
+        let clone = CloneConfig::new("request-drain", core, [cpu].into_iter().collect())
+            .with_cache_directory(directory);
+        let fragment = ControlPlaneFragment::new(&config, &clone).unwrap();
+        let edge = LatticeEdge::new(&registry, Default::default());
+        fragment.clone().input_edge(Arc::clone(&edge));
+
+        let observer = Arc::new(ObserveReceiver {
+            fragment: Arc::clone(&fragment),
+            observations: Mutex::new(Vec::new()),
+        });
+        fragment.output().unwrap().add_downstream(observer.clone());
+
+        struct ThreadCleanup {
+            registry: Arc<UpstreamRegistry>,
+            fragment: Arc<ControlPlaneFragment>,
+        }
+        impl Drop for ThreadCleanup {
+            fn drop(&mut self) {
+                self.registry.remove_thread();
+                self.fragment.close();
+                self.fragment.await_executors(HANG_GUARD);
+            }
+        }
+        registry.register_with(|| Some(fragment.cpu));
+        let _cleanup = ThreadCleanup {
+            registry: Arc::clone(&registry),
+            fragment: Arc::clone(&fragment),
+        };
+
+        let source = Arc::new(OrderedRequestSource {
+            frames: Mutex::new(VecDeque::from([frame(42)])),
+            edge,
+        });
+        registry.add_handle(source);
+
+        let mut policy = DecisionTree::with_thresholds(
+            quick_idle(),
+            BodyCost::new(),
+            Duration::from_micros(1),
+            Duration::from_micros(1),
+        );
+        let mut cycle = Cycle::new(0, None);
+        cycle.registered_workers = 1;
+        let mut context = WorkerContext::new(&registry);
+
+        // Cycle 1: upstream_pull_on stops on the ordered frame, then request_on pushes it into
+        // the cache while in_progress == 0. The fragment must already report undrained.
+        fragment.run_cycle(&mut policy, &mut cycle, &mut context);
+        assert_eq!(fragment.in_progress.load(Ordering::Acquire), 0);
+        assert_eq!(fragment.cache().local_cache_count(), 1);
+        assert!(!fragment.cache().is_drained());
+        assert!(
+            !fragment.is_drained(),
+            "fragment must report undrained after request_on stages an ordered frame (poll_mode={poll_mode})"
+        );
+        assert!(lock(&observer.observations).is_empty());
+
+        // Cycle 2: the cached ordered frame executes inside timed(); is_drained must stay false
+        // while executing and return to true once execution finishes.
+        fragment.run_cycle(&mut policy, &mut cycle, &mut context);
+        let observed = lock(&observer.observations).clone();
+        let expected_cache_during_exec = if poll_mode { 0 } else { 1 };
+        assert_eq!(observed, [(42, false, 1, expected_cache_during_exec)]);
+        assert_eq!(fragment.in_progress.load(Ordering::Acquire), 0);
+        assert_eq!(fragment.cache().local_cache_count(), 0);
+        assert!(fragment.cache().is_drained());
+        assert!(fragment.is_drained());
+    }
+}
