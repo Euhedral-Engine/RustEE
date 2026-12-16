@@ -1380,29 +1380,29 @@ fn compute_staging_layout(
                         need_device_addr = true;
                     }
                 }
-                GraphOp::CopyToDevice { src, bytes, .. } if bytes > 0 => {
-                    if device
-                        .host_buffers()
-                        .lookup(src.0.addr() as u64, bytes as u64)
-                        .is_none()
-                    {
-                        cursor = align_up_8(cursor)?;
-                        cursor = cursor.checked_add(bytes).ok_or_else(|| {
-                            GpuError::Invalid("graph staging buffer size overflow".into())
-                        })?;
-                    }
+                GraphOp::CopyToDevice { src, bytes, .. }
+                    if bytes > 0
+                        && device
+                            .host_buffers()
+                            .lookup(src.0.addr() as u64, bytes as u64)
+                            .is_none() =>
+                {
+                    cursor = align_up_8(cursor)?;
+                    cursor = cursor.checked_add(bytes).ok_or_else(|| {
+                        GpuError::Invalid("graph staging buffer size overflow".into())
+                    })?;
                 }
-                GraphOp::CopyToHost { dst, bytes, .. } if bytes > 0 => {
-                    if device
-                        .host_buffers()
-                        .lookup(dst.0.addr() as u64, bytes as u64)
-                        .is_none()
-                    {
-                        cursor = align_up_8(cursor)?;
-                        cursor = cursor.checked_add(bytes).ok_or_else(|| {
-                            GpuError::Invalid("graph staging buffer size overflow".into())
-                        })?;
-                    }
+                GraphOp::CopyToHost { dst, bytes, .. }
+                    if bytes > 0
+                        && device
+                            .host_buffers()
+                            .lookup(dst.0.addr() as u64, bytes as u64)
+                            .is_none() =>
+                {
+                    cursor = align_up_8(cursor)?;
+                    cursor = cursor.checked_add(bytes).ok_or_else(|| {
+                        GpuError::Invalid("graph staging buffer size overflow".into())
+                    })?;
                 }
                 _ => {}
             }
