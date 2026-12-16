@@ -272,3 +272,32 @@ fn linear_launch_rounds_up() {
     assert_eq!(Launch::linear(1024, 256).grid, Dim3::x(4));
     assert_eq!(Launch::linear(0, 256).grid, Dim3::x(1));
 }
+
+#[test]
+fn bytes_exposes_packed_zero_padded_arguments_and_clean_reuse() {
+    let empty = Args::new();
+    assert!(empty.bytes().is_empty());
+
+    // Mixed alignments: u8 at 0, 7 zero-padding bytes, u64 at 8..16, u8 at 16 (total 17 bytes).
+    let mixed = Args::new()
+        .arg(0xABu8)
+        .device(0x0102_0304_0506_0708)
+        .arg(0xCDu8);
+    let raw = mixed.bytes();
+    assert_eq!(raw.len(), 17);
+    assert_eq!(raw[0], 0xAB);
+    assert_eq!(&raw[1..8], &[0u8; 7]);
+    assert_eq!(&raw[8..16], &0x0102_0304_0506_0708u64.to_ne_bytes());
+    assert_eq!(raw[16], 0xCD);
+
+    // Dirty storage cleared and refilled exposes only the new packed bytes with zeroed padding.
+    let mut reused = Args::new().arg([u64::MAX; 4]);
+    assert_eq!(reused.bytes().len(), 32);
+    reused.clear();
+    assert!(reused.bytes().is_empty());
+    reused
+        .push(0xABu8)
+        .push_device(0x0102_0304_0506_0708)
+        .push(0xCDu8);
+    assert_eq!(reused.bytes(), mixed.bytes());
+}

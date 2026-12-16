@@ -7,9 +7,10 @@ use euhedral_graph::RetireSlot;
 use euhedral_memory::vulkan::{StagingRingOptions, VulkanDeviceOptions, VulkanError, vk};
 
 use super::error::{note_fault, note_unrecoverable};
+use super::module::parse_compute_entry_points;
 use super::stream::ticks_to_duration;
 use super::*;
-use crate::{GpuError, POISONED_STATUS, Poison, RetireNotify};
+use crate::{Dim3, GpuError, POISONED_STATUS, Poison, RetireNotify};
 
 #[derive(Debug)]
 struct TestChunk {
@@ -56,6 +57,9 @@ fn vulkan_types_have_expected_thread_safety_bounds() {
     assert_send_sync::<MemoryBarrier>();
     assert_send_sync::<VulkanKernel>();
     assert_send_sync::<VulkanModule>();
+    assert_send_sync::<VulkanArgsMode>();
+    assert_send_sync::<VulkanSpecializationEntry>();
+    assert_send_sync::<VulkanKernelOptions>();
     assert_send_sync::<FillPatternLut>();
     assert_send_sync::<CopyBackQueue<TestChunk>>();
     assert_send::<CopyBackProducer<TestChunk>>();
@@ -1533,4 +1537,266 @@ fn copy_back_queue_concurrent_drain_publishes_bytes_before_visible_completed() {
     assert_eq!(returned.len(), ENTRIES);
     // Keep `bufs` alive until after scope exits.
     assert_eq!(bufs.len(), ENTRIES);
+}
+
+#[test]
+fn validate_spirv_accepts_valid_headers_and_rejects_malformed_images() {
+    assert_eq!(SPIRV_MAGIC, 0x0723_0203);
+
+    // Empty and truncated (< 20 bytes) images are refused.
+    assert!(matches!(validate_spirv(&[]), Err(GpuError::Invalid(_))));
+    assert!(matches!(
+        validate_spirv(&SPIRV_MAGIC.to_le_bytes()),
+        Err(GpuError::Invalid(_))
+    ));
+    let mut short_16 = Vec::new();
+    for word in [SPIRV_MAGIC, 0x0001_0500, 0, 1] {
+        short_16.extend_from_slice(&word.to_le_bytes());
+    }
+    assert!(matches!(
+        validate_spirv(&short_16),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Valid minimal 5-word (20-byte) SPIR-V header succeeds.
+    let header_words = [SPIRV_MAGIC, 0x0001_0500, 0, 8, 0];
+    let mut header_bytes = Vec::new();
+    for word in header_words {
+        header_bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(validate_spirv(&header_bytes).unwrap(), header_words);
+
+    // Non-4-byte-multiple lengths (21, 22, 23 bytes) are refused.
+    for extra in 1..4 {
+        let mut unaligned = header_bytes.clone();
+        unaligned.resize(header_bytes.len() + extra, 0);
+        assert!(matches!(
+            validate_spirv(&unaligned),
+            Err(GpuError::Invalid(_))
+        ));
+    }
+
+    // Wrong magic (zero and byte-swapped big-endian magic) is refused.
+    for bad_magic in [0u32, SPIRV_MAGIC.swap_bytes()] {
+        let mut bad = Vec::new();
+        for word in [bad_magic, 0x0001_0500, 0, 1, 0] {
+            bad.extend_from_slice(&word.to_le_bytes());
+        }
+        assert!(matches!(validate_spirv(&bad), Err(GpuError::Invalid(_))));
+    }
+
+    // Multi-word binary unpacks all little-endian words cleanly.
+    let multi = [SPIRV_MAGIC, 0x0001_0500, 0, 4, 0, (2 << 16) | 17, 1];
+    let mut multi_bytes = Vec::new();
+    for word in multi {
+        multi_bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    assert_eq!(validate_spirv(&multi_bytes).unwrap(), multi);
+}
+
+#[test]
+fn parse_compute_entry_points_handles_names_non_compute_models_and_malformed_streams() {
+    fn encode_entry_point(exec_model: u32, id: u32, name: &[u8], interface: &[u32]) -> Vec<u32> {
+        let name_words = name.len().div_ceil(4);
+        let word_count = 3 + name_words + interface.len();
+        let mut out = vec![((word_count as u32) << 16) | 15, exec_model, id];
+        let mut padded = name.to_vec();
+        padded.resize(name_words * 4, 0);
+        for chunk in padded.as_chunks::<4>().0 {
+            out.push(u32::from_le_bytes(*chunk));
+        }
+        out.extend_from_slice(interface);
+        out
+    }
+
+    let mut words = vec![SPIRV_MAGIC, 0x0001_0500, 0, 16, 0];
+    // Vertex shader entry point (exec_model = 0) should be ignored.
+    words.extend(encode_entry_point(0, 1, b"vs_main\0", &[]));
+    // Two GLCompute entry points (exec_model = 5).
+    words.extend(encode_entry_point(5, 2, b"add_const\0", &[10, 11]));
+    words.extend(encode_entry_point(5, 3, b"main\0", &[10]));
+    assert_eq!(
+        parse_compute_entry_points(&words).unwrap(),
+        vec!["add_const".to_owned(), "main".to_owned()]
+    );
+
+    // Header-only stream has zero compute entry points; < 5 words is refused.
+    assert!(
+        parse_compute_entry_points(&[SPIRV_MAGIC, 0x0001_0500, 0, 1, 0])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        parse_compute_entry_points(&[SPIRV_MAGIC, 0x0001_0500]),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Duplicate GLCompute entry point names are refused.
+    let mut dup = vec![SPIRV_MAGIC, 0x0001_0500, 0, 8, 0];
+    dup.extend(encode_entry_point(5, 2, b"main\0", &[]));
+    dup.extend(encode_entry_point(5, 3, b"main\0", &[]));
+    assert!(matches!(
+        parse_compute_entry_points(&dup),
+        Err(GpuError::Invalid(ref msg)) if msg.contains("duplicate")
+    ));
+
+    // Zero word_count instruction is refused.
+    assert!(matches!(
+        parse_compute_entry_points(&[SPIRV_MAGIC, 0x0001_0500, 0, 1, 0, 0]),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Truncated instruction past end of stream is refused.
+    assert!(matches!(
+        parse_compute_entry_points(&[SPIRV_MAGIC, 0x0001_0500, 0, 1, 0, (4 << 16) | 17, 1]),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Unterminated OpEntryPoint string is refused.
+    let mut unterminated = vec![SPIRV_MAGIC, 0x0001_0500, 0, 4, 0];
+    unterminated.extend(encode_entry_point(5, 2, b"abcd", &[]));
+    assert!(matches!(
+        parse_compute_entry_points(&unterminated),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Invalid UTF-8 in OpEntryPoint name is refused.
+    let mut bad_utf8 = vec![SPIRV_MAGIC, 0x0001_0500, 0, 4, 0];
+    bad_utf8.extend(encode_entry_point(5, 2, &[0xFF, 0xFE, 0], &[]));
+    assert!(matches!(
+        parse_compute_entry_points(&bad_utf8),
+        Err(GpuError::Invalid(_))
+    ));
+}
+
+#[test]
+fn vulkan_args_mode_discriminants_and_kernel_options_validation() {
+    // Explicit discriminant round-trip.
+    assert_eq!(VulkanArgsMode::default(), VulkanArgsMode::PushConstants);
+    assert_eq!(VulkanArgsMode::PushConstants as u8, 0);
+    assert_eq!(VulkanArgsMode::IndirectBuffer as u8, 1);
+    assert_eq!(VulkanArgsMode::PushConstants.code(), 0);
+    assert_eq!(VulkanArgsMode::IndirectBuffer.code(), 1);
+    assert_eq!(
+        VulkanArgsMode::from_code(0),
+        Some(VulkanArgsMode::PushConstants)
+    );
+    assert_eq!(
+        VulkanArgsMode::from_code(1),
+        Some(VulkanArgsMode::IndirectBuffer)
+    );
+    assert_eq!(VulkanArgsMode::from_code(2), None);
+    assert_eq!(VulkanArgsMode::from_code(u8::MAX), None);
+
+    // Defaults validate cleanly with empty specialization map.
+    let defaults = VulkanKernelOptions::default();
+    assert_eq!(defaults.args_mode, VulkanArgsMode::PushConstants);
+    assert_eq!(defaults.local_size, None);
+    assert_eq!(defaults.local_size_spec_ids, None);
+    assert!(defaults.specializations.is_empty());
+    defaults.validate().unwrap();
+    let (entries, data) = defaults.build_specialization_data().unwrap();
+    assert!(entries.is_empty());
+    assert!(data.is_empty());
+
+    // Builders pack explicit specialization constants and LocalSizeId entries accurately.
+    let opts = VulkanKernelOptions::default()
+        .with_args_mode(VulkanArgsMode::IndirectBuffer)
+        .with_local_size(Dim3::new(64, 2, 1))
+        .with_local_size_spec_ids(0, 1, 2)
+        .with_specialization(VulkanSpecializationEntry::from_u32(10, 42))
+        .with_specialization(VulkanSpecializationEntry::from_i32(11, -7))
+        .with_specialization(VulkanSpecializationEntry::from_f32(12, 1.5))
+        .with_specialization(VulkanSpecializationEntry::from_bytes(13, vec![1, 2]));
+    opts.validate().unwrap();
+    let (entries, data) = opts.build_specialization_data().unwrap();
+    assert_eq!(entries.len(), 7);
+    assert_eq!(entries[0].constant_id, 10);
+    assert_eq!(entries[0].offset, 0);
+    assert_eq!(entries[0].size, 4);
+    assert_eq!(&data[0..4], &42u32.to_ne_bytes());
+
+    assert_eq!(entries[1].constant_id, 11);
+    assert_eq!(entries[1].offset, 4);
+    assert_eq!(entries[1].size, 4);
+    assert_eq!(&data[4..8], &(-7i32).to_ne_bytes());
+
+    assert_eq!(entries[2].constant_id, 12);
+    assert_eq!(entries[2].offset, 8);
+    assert_eq!(entries[2].size, 4);
+    assert_eq!(&data[8..12], &1.5f32.to_ne_bytes());
+
+    assert_eq!(entries[3].constant_id, 13);
+    assert_eq!(entries[3].offset, 12);
+    assert_eq!(entries[3].size, 2);
+    assert_eq!(&data[12..14], &[1, 2]);
+
+    assert_eq!(entries[4].constant_id, 0);
+    assert_eq!(entries[4].offset, 14);
+    assert_eq!(entries[4].size, 4);
+    assert_eq!(&data[14..18], &64u32.to_ne_bytes());
+
+    assert_eq!(entries[5].constant_id, 1);
+    assert_eq!(entries[5].offset, 18);
+    assert_eq!(entries[5].size, 4);
+    assert_eq!(&data[18..22], &2u32.to_ne_bytes());
+
+    assert_eq!(entries[6].constant_id, 2);
+    assert_eq!(entries[6].offset, 22);
+    assert_eq!(entries[6].size, 4);
+    assert_eq!(&data[22..26], &1u32.to_ne_bytes());
+
+    // Zero local_size dimensions are rejected.
+    for bad_dim in [Dim3::new(0, 1, 1), Dim3::new(1, 0, 1), Dim3::new(1, 1, 0)] {
+        assert!(matches!(
+            VulkanKernelOptions::default()
+                .with_local_size(bad_dim)
+                .validate(),
+            Err(GpuError::Invalid(_))
+        ));
+    }
+
+    // local_size_spec_ids without local_size is rejected.
+    assert!(matches!(
+        VulkanKernelOptions::default()
+            .with_local_size_spec_ids(0, 1, 2)
+            .validate(),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Duplicate constant_id inside local_size_spec_ids is rejected.
+    assert!(matches!(
+        VulkanKernelOptions::default()
+            .with_local_size(Dim3::x(32))
+            .with_local_size_spec_ids(0, 0, 2)
+            .validate(),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Duplicate constant_id between explicit specializations is rejected.
+    assert!(matches!(
+        VulkanKernelOptions::default()
+            .with_specialization(VulkanSpecializationEntry::from_u32(5, 1))
+            .with_specialization(VulkanSpecializationEntry::from_u32(5, 2))
+            .validate(),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Duplicate constant_id colliding between explicit and local_size_spec_ids is rejected.
+    assert!(matches!(
+        VulkanKernelOptions::default()
+            .with_local_size(Dim3::x(32))
+            .with_local_size_spec_ids(0, 1, 2)
+            .with_specialization(VulkanSpecializationEntry::from_u32(1, 99))
+            .validate(),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Empty specialization payload is rejected.
+    assert!(matches!(
+        VulkanKernelOptions::default()
+            .with_specialization(VulkanSpecializationEntry::from_bytes(7, Vec::new()))
+            .validate(),
+        Err(GpuError::Invalid(_))
+    ));
 }

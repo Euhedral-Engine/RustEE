@@ -19,7 +19,7 @@ use crate::{
 
 use super::error::{classify, from_vulkan, is_fault, note_fault, note_unrecoverable};
 use super::graph::{VulkanGraph, VulkanSequence};
-use super::module::{VulkanKernel, VulkanModule};
+use super::module::{PipelineHandle, VulkanKernel, VulkanModule};
 use super::retire::RetireQueue;
 use super::stream::{TimelineState, VulkanQueue, VulkanStream};
 use super::transfer::{CopyBackQueue, FillPatternLut};
@@ -229,6 +229,11 @@ pub(crate) struct DeferredDestroy {
         reason = "held to keep peer VkSemaphores alive until target_seq retires"
     )]
     pub(crate) waits: Vec<Arc<TimelineState>>,
+    #[allow(
+        dead_code,
+        reason = "held to keep in-flight VkPipelines alive until target_seq retires"
+    )]
+    pub(crate) pipelines: Vec<Arc<PipelineHandle>>,
     #[allow(
         dead_code,
         reason = "held to keep in-flight StagingRing VkBuffer/VkDeviceMemory alive until target_seq retires"
@@ -459,6 +464,7 @@ fn sweep_deferred_entries(
             drop(entry.staging);
             drop(entry.copy_backs);
             drop(entry.returned_rx);
+            drop(entry.pipelines);
             drop(entry.waits);
             drop(entry.timeline);
         } else {
@@ -493,6 +499,9 @@ pub struct VulkanGpu {
     /// Per-physical-`vk::Queue` submission gate deduplicated by raw queue handle.
     queue_gates: Vec<(vk::Queue, Arc<SubmitGate>)>,
     fill_lut: FillPatternLut,
+    pipeline_cache: vk::PipelineCache,
+    pipeline_layout: vk::PipelineLayout,
+    max_push_constants_size: u32,
     registry: LaneRegistry,
     deferred: DeferredDestroyQueue,
 }
@@ -513,6 +522,7 @@ impl fmt::Debug for VulkanGpu {
             .field("poison", &self.poison)
             .field("device_lost", &self.is_device_lost())
             .field("attributes", &self.attributes)
+            .field("max_push_constants_size", &self.max_push_constants_size)
             .field("physical_queues", &self.queue_gates.len())
             .finish()
     }
@@ -522,6 +532,14 @@ impl Drop for VulkanGpu {
     fn drop(&mut self) {
         self.deferred
             .sweep_on_drop(self.device.raw_device(), self.is_device_lost());
+        let raw_dev = self.device.raw_device();
+        // SAFETY: `VulkanGpu` contract requires callers to retire submitted GPU work before
+        // dropping `VulkanGpu`; `pipeline_layout` and `pipeline_cache` belong to `raw_dev` and are
+        // destroyed once here.
+        unsafe {
+            raw_dev.destroy_pipeline_layout(self.pipeline_layout, None);
+            raw_dev.destroy_pipeline_cache(self.pipeline_cache, None);
+        }
     }
 }
 
@@ -574,7 +592,36 @@ impl VulkanGpu {
             max_threads_per_multiprocessor: props.max_compute_work_group_invocations.max(1),
         };
 
+        let max_push_constants_size = props.max_push_constants_size & !3;
+        if max_push_constants_size < 8 {
+            return Err(GpuError::Load(format!(
+                "physical device max_push_constants_size ({}) is below minimum 8 bytes",
+                props.max_push_constants_size
+            )));
+        }
+
         let fill_lut = FillPatternLut::new(device.clone())?;
+        let raw_dev = device.raw_device();
+        let cache_info = vk::PipelineCacheCreateInfo::default();
+        // SAFETY: `raw_dev` is live and `cache_info` is empty initial cache data.
+        let pipeline_cache = unsafe { raw_dev.create_pipeline_cache(&cache_info, None) }
+            .map_err(|code| classify("vkCreatePipelineCache", code))?;
+
+        let push_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(max_push_constants_size)];
+        let layout_info =
+            vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_ranges);
+        // SAFETY: `raw_dev` is live and `push_ranges` is a valid non-zero 4-byte-aligned range.
+        let pipeline_layout = match unsafe { raw_dev.create_pipeline_layout(&layout_info, None) } {
+            Ok(layout) => layout,
+            Err(code) => {
+                // SAFETY: `pipeline_cache` was just created and is unused.
+                unsafe { raw_dev.destroy_pipeline_cache(pipeline_cache, None) };
+                return Err(classify("vkCreatePipelineLayout", code));
+            }
+        };
 
         Ok(Arc::new(Self {
             device,
@@ -586,6 +633,9 @@ impl VulkanGpu {
             attributes,
             queue_gates,
             fill_lut,
+            pipeline_cache,
+            pipeline_layout,
+            max_push_constants_size,
             registry: LaneRegistry::new(),
             deferred: DeferredDestroyQueue::new(),
         }))
@@ -624,6 +674,21 @@ impl VulkanGpu {
     /// Returns the 1024-byte `TRANSFER_SRC` fill-pattern lookup buffer used for unaligned `memset`.
     pub fn fill_lut_buffer(&self) -> vk::Buffer {
         self.fill_lut.raw_buffer()
+    }
+
+    /// Returns the shared `vk::PipelineCache` used for compute pipeline creation on this device.
+    pub fn raw_pipeline_cache(&self) -> vk::PipelineCache {
+        self.pipeline_cache
+    }
+
+    /// Returns the shared push-constant compute `vk::PipelineLayout` for this device.
+    pub fn raw_pipeline_layout(&self) -> vk::PipelineLayout {
+        self.pipeline_layout
+    }
+
+    /// Returns the usable 4-byte-aligned push-constant budget in bytes (`<= maxPushConstantsSize`).
+    pub fn max_push_constants_size(&self) -> u32 {
+        self.max_push_constants_size
     }
 
     /// Returns the shared [`FailureDomain`] for all lanes opened on this device.

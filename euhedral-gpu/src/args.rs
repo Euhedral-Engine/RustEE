@@ -183,6 +183,18 @@ impl Args {
         hash_bytes_with_seed(&bytes[..used], tail)
     }
 
+    /// Packed argument bytes in layout order (`0..used`), with alignment padding zeroed.
+    ///
+    /// Returns an empty slice when no arguments have been pushed.
+    pub fn bytes(&self) -> &[u8] {
+        if self.used == 0 {
+            return &[];
+        }
+        // SAFETY: `storage` holds at least `self.used` initialized bytes (padding gaps are zeroed
+        // and each argument slot holds initialized `KernelArg` bytes); `storage.as_ptr()` is non-null.
+        unsafe { std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), self.used) }
+    }
+
     /// Argument `index` as a `T`; `None` when it is absent or its size is not `T`'s.
     pub fn read<T: KernelArg>(&self, index: usize) -> Option<T> {
         let &(offset, size, _) = self.slots.get(index)?;
@@ -225,14 +237,7 @@ impl PartialEq for Args {
     /// Alignment padding between arguments is always zeroed and stale storage past the arguments does not count, so a
     /// reused value compares equal to a freshly built one with the same arguments.
     fn eq(&self, other: &Self) -> bool {
-        if self.slots != other.slots || self.used != other.used {
-            return false;
-        }
-        let bytes = |a: &Args| -> &[u8] {
-            // SAFETY: `storage` holds at least `used` initialized bytes.
-            unsafe { std::slice::from_raw_parts(a.storage.as_ptr().cast::<u8>(), a.used) }
-        };
-        bytes(self) == bytes(other)
+        self.slots == other.slots && self.bytes() == other.bytes()
     }
 }
 
