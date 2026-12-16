@@ -758,15 +758,11 @@ impl<T: Transport> StageEngineShared<T> {
             // every frame offered before it.
             let forced = self.forced_closed.load(Ordering::SeqCst);
             let dead_letters = self.dead_letters.as_ref();
-            let mut drained = 0usize;
             ready.drain_all(|frame| {
-                drained += 1;
+                self.pending.fetch_sub(1, Ordering::SeqCst);
                 give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
             });
             ready.release_seq_cst();
-            if drained > 0 {
-                self.pending.fetch_sub(drained, Ordering::SeqCst);
-            }
             if !self.give_up_needed.load(Ordering::SeqCst) {
                 if forced {
                     self.given_up.store(true, Ordering::SeqCst);
@@ -865,33 +861,33 @@ impl<T: Transport> StageEngineShared<T> {
         }
         let mut emitted = 0u64;
         // Always drain completed frames produced by StageGraph::retire before checking pacing.
-        if let Some(mut ready) = self.completed_consumer.try_enter() {
-            let mut finished = 0usize;
-            emitted = ready.drain(
-                |frame| {
-                    finished += 1;
-                    emit(frame);
-                },
-                limit,
-            );
-            let forced = self.forced_closed.load(Ordering::SeqCst);
-            if forced {
-                let dead_letters = self.dead_letters.as_ref();
-                ready.drain_all(|frame| {
-                    finished += 1;
-                    give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
-                });
-            }
-            ready.release_seq_cst();
-            if finished > 0 {
-                self.finish_pending(finished);
-            }
-            if forced || self.forced_closed.load(Ordering::SeqCst) {
-                self.drain_completed_give_up();
-                return;
-            }
-            if self.give_up_needed.load(Ordering::SeqCst) {
-                self.drain_completed_give_up();
+        {
+            let mut graceful_guard = PendingGracefulGuard::new(self);
+            if let Some(mut ready) = self.completed_consumer.try_enter() {
+                emitted = ready.drain(
+                    |frame| {
+                        graceful_guard.finish_one();
+                        emit(frame);
+                    },
+                    limit,
+                );
+                let forced = self.forced_closed.load(Ordering::SeqCst);
+                if forced {
+                    let dead_letters = self.dead_letters.as_ref();
+                    ready.drain_all(|frame| {
+                        graceful_guard.finish_one();
+                        give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
+                    });
+                }
+                ready.release_seq_cst();
+                graceful_guard.finish_now();
+                if forced || self.forced_closed.load(Ordering::SeqCst) {
+                    self.drain_completed_give_up();
+                    return;
+                }
+                if self.give_up_needed.load(Ordering::SeqCst) {
+                    self.drain_completed_give_up();
+                }
             }
         }
         let remaining = limit - emitted;
@@ -917,17 +913,17 @@ impl<T: Transport> StageEngineShared<T> {
         take_lost();
         #[cfg(debug_assertions)]
         let enclosing = take_stray();
+        let mut graceful_guard = PendingGracefulGuard::new(self);
         let mut sink = DirectReadinessSink {
             shared: self,
             emit,
+            graceful_guard: &mut graceful_guard,
             emitted: 0,
-            finished_pending: 0,
             lost: 0,
         };
         let reaped = self
             .transport
             .poll_partition(partition, remaining, &mut sink);
-        let finished_pending = sink.finished_pending;
         let lost = sink.lost.max(take_lost());
         if lost > 0 {
             self.panicked.fetch_add(lost, Ordering::Relaxed);
@@ -935,9 +931,7 @@ impl<T: Transport> StageEngineShared<T> {
         if reaped > 0 {
             self.unreaped.fetch_sub(reaped, Ordering::AcqRel);
         }
-        if finished_pending > 0 {
-            self.finish_pending(finished_pending);
-        }
+        graceful_guard.finish_now();
         if let Some(pacing) = pacing {
             if reaped > 0 {
                 pacing.found();
@@ -1043,17 +1037,55 @@ impl<T: Transport> PollEmit for ReapSink<'_, T> {
     }
 }
 
-struct DirectReadinessSink<'a, T: Transport> {
+/// Decrements `pending` before a frame is handed out and defers `try_finish_graceful` until
+/// the caller releases its consumer guard or poll sink (including on unwind).
+struct PendingGracefulGuard<'a, T: Transport> {
     shared: &'a StageEngineShared<T>,
-    emit: &'a mut dyn FnMut(FrameBox),
+    armed: bool,
+}
+
+impl<'a, T: Transport> PendingGracefulGuard<'a, T> {
+    fn new(shared: &'a StageEngineShared<T>) -> Self {
+        Self {
+            shared,
+            armed: false,
+        }
+    }
+
+    fn finish_one(&mut self) {
+        let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
+            self.armed = true;
+        }
+    }
+
+    fn finish_now(mut self) {
+        if self.armed {
+            self.armed = false;
+            self.shared.try_finish_graceful();
+        }
+    }
+}
+
+impl<T: Transport> Drop for PendingGracefulGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.try_finish_graceful();
+        }
+    }
+}
+
+struct DirectReadinessSink<'a, 'b, T: Transport> {
+    shared: &'a StageEngineShared<T>,
+    emit: &'b mut dyn FnMut(FrameBox),
+    graceful_guard: &'b mut PendingGracefulGuard<'a, T>,
     emitted: u64,
-    finished_pending: usize,
     lost: usize,
 }
 
-impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
+impl<T: Transport> PollEmit for DirectReadinessSink<'_, '_, T> {
     fn emit(&mut self, frame: FrameBox) {
-        self.finished_pending += 1;
+        self.graceful_guard.finish_one();
         if self.shared.forced_closed.load(Ordering::Acquire) {
             give_up(
                 frame,
@@ -1089,13 +1121,13 @@ impl<T: Transport> PollEmit for DirectReadinessSink<'_, T> {
             .is_some_and(|graph| graph.start(quantum, [], hash).is_ok());
         if !started {
             // Graph was forced-closed before promotion; drop this operation's pending count.
-            self.finished_pending += 1;
+            self.graceful_guard.finish_one();
         }
     }
 
     fn note_lost(&mut self) {
         self.lost += 1;
-        self.finished_pending += 1;
+        self.graceful_guard.finish_one();
     }
 }
 
@@ -3691,68 +3723,41 @@ impl<T: Transport> IoStageEngine<T> {
         }
         let mut handed = 0u64;
         let mut stopped = false;
-        if let Some(mut ready) = self.shared.completed_consumer.try_enter() {
-            struct PullGracefulGuard<'a, T: Transport> {
-                shared: &'a StageEngineShared<T>,
-                armed: bool,
-            }
-            impl<T: Transport> Drop for PullGracefulGuard<'_, T> {
-                fn drop(&mut self) {
-                    if self.armed {
-                        self.shared.try_finish_graceful();
-                    }
+        {
+            let mut graceful_guard = PendingGracefulGuard::new(&self.shared);
+            if let Some(mut ready) = self.shared.completed_consumer.try_enter() {
+                handed = ready.drain_while(
+                    |frame| {
+                        graceful_guard.finish_one();
+                        consumer(frame);
+                    },
+                    |frame| {
+                        if stop(frame) {
+                            stopped = true;
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    demand,
+                );
+                let forced = self.shared.forced_closed.load(Ordering::SeqCst);
+                if forced {
+                    let dead_letters = self.shared.dead_letters.as_ref();
+                    ready.drain_all(|frame| {
+                        graceful_guard.finish_one();
+                        give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
+                    });
                 }
-            }
-            let mut need_graceful = false;
-            let mut graceful_guard = PullGracefulGuard {
-                shared: &self.shared,
-                armed: false,
-            };
-            handed = ready.drain_while(
-                |frame| {
-                    let prev = self.shared.pending.fetch_sub(1, Ordering::SeqCst);
-                    if prev == 1 && self.shared.closing.load(Ordering::SeqCst) {
-                        need_graceful = true;
-                        graceful_guard.armed = true;
-                    }
-                    consumer(frame);
-                },
-                |frame| {
-                    if stop(frame) {
-                        stopped = true;
-                        true
-                    } else {
-                        false
-                    }
-                },
-                demand,
-            );
-            let forced = self.shared.forced_closed.load(Ordering::SeqCst);
-            let mut given_up = 0usize;
-            if forced {
-                let dead_letters = self.shared.dead_letters.as_ref();
-                ready.drain_all(|frame| {
-                    given_up += 1;
-                    give_up(frame, dead_letters, DeadLetterReason::SourceDropped);
-                });
-            }
-            ready.release_seq_cst();
-            if given_up > 0 {
-                let prev = self.shared.pending.fetch_sub(given_up, Ordering::SeqCst);
-                if prev == given_up && self.shared.closing.load(Ordering::SeqCst) {
-                    need_graceful = true;
+                ready.release_seq_cst();
+                graceful_guard.finish_now();
+                if forced
+                    || self.shared.forced_closed.load(Ordering::SeqCst)
+                    || self.shared.give_up_needed.load(Ordering::SeqCst)
+                {
+                    self.shared.drain_completed_give_up();
+                    return handed;
                 }
-            }
-            graceful_guard.armed = false;
-            if need_graceful {
-                self.shared.try_finish_graceful();
-            }
-            if forced
-                || self.shared.forced_closed.load(Ordering::SeqCst)
-                || self.shared.give_up_needed.load(Ordering::SeqCst)
-            {
-                self.shared.drain_completed_give_up();
-                return handed;
             }
         }
         if !stopped
