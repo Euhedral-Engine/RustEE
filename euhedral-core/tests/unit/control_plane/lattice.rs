@@ -1596,17 +1596,12 @@ fn timed_deep_idle_wakes_and_closes_without_waiting_out_long_park() {
     close_within_hang_guard(&lattice, HANG_GUARD, "timed deep-idle lattice close");
 }
 
-fn await_close_handle_within_hang_guard(handle: CloseHandle, guard: Duration, what: &str) {
-    let (done_tx, done_rx) = mpsc::channel();
-    thread::scope(|scope| {
-        scope.spawn(move || {
-            handle.wait();
-            let _ = done_tx.send(());
-        });
-        done_rx
-            .recv_timeout(guard)
-            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-    });
+fn await_close_handle_within_hang_guard(handle: &CloseHandle, guard: Duration, what: &str) {
+    let deadline = Instant::now() + guard;
+    while !handle.is_finished() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::yield_now();
+    }
 }
 
 #[test]
@@ -1716,7 +1711,7 @@ fn close_gracefully_waits_for_directly_pulled_frame_in_progress() {
         .recv_timeout(HANG_GUARD)
         .expect("directly pulled frame did not finish after release");
     await_close_handle_within_hang_guard(
-        closing.clone(),
+        &closing,
         HANG_GUARD,
         "graceful close after directly pulled frame",
     );
@@ -1890,7 +1885,7 @@ fn close_gracefully_waits_for_cached_ordered_frames_before_closing() {
         .recv_timeout(HANG_GUARD)
         .expect("third ordered frame did not finish after release");
     await_close_handle_within_hang_guard(
-        closing.clone(),
+        &closing,
         HANG_GUARD,
         "graceful close after cached ordered frames",
     );
