@@ -298,7 +298,7 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
     use euhedral_gpu::vulkan::graph::{VulkanGraph, VulkanSequence};
     use euhedral_gpu::vulkan::module::{
         SPIRV_MAGIC, VulkanArgsMode, VulkanKernel, VulkanKernelOptions, VulkanModule,
-        VulkanSpecializationEntry, validate_spirv,
+        VulkanSpecializationEntry, parse_compute_entry_points, validate_spirv,
     };
     use euhedral_gpu::vulkan::retire::{PendingRetire, RetireQueue, RetireTarget};
     use euhedral_gpu::vulkan::stream::{
@@ -361,19 +361,26 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
 
     assert_eq!(SPIRV_MAGIC, 0x0723_0203);
     assert!(matches!(validate_spirv(&[]), Err(GpuError::Invalid(_))));
+    assert!(
+        parse_compute_entry_points(&[SPIRV_MAGIC, 0x0001_0500, 0, 1, 0])
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(VulkanArgsMode::PushConstants.code(), 0);
-    assert_eq!(VulkanArgsMode::PushConstantsOrSpill.code(), 1);
+    assert_eq!(VulkanArgsMode::IndirectBuffer.code(), 1);
     assert_eq!(
         VulkanArgsMode::from_code(1),
-        Some(VulkanArgsMode::PushConstantsOrSpill)
+        Some(VulkanArgsMode::IndirectBuffer)
     );
     let k_opts = VulkanKernelOptions::default()
-        .with_args_mode(VulkanArgsMode::PushConstantsOrSpill)
+        .with_args_mode(VulkanArgsMode::IndirectBuffer)
         .with_local_size(Dim3::x(64))
         .with_local_size_spec_ids(0, 1, 2)
         .with_specialization(VulkanSpecializationEntry::from_u32(3, 7));
     assert!(k_opts.validate().is_ok());
     let _raw_shader: fn(&VulkanModule) -> vk::ShaderModule = VulkanModule::raw_shader_module;
+    let _mod_gpu: fn(&VulkanModule) -> &Arc<VulkanGpu> = VulkanModule::gpu;
+    let _mod_entries: fn(&VulkanModule) -> &[String] = VulkanModule::entry_points;
     let _kernel_vulkan: fn(
         &VulkanModule,
         &str,
@@ -384,6 +391,7 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
         VulkanKernel::raw_pipeline_layout;
     let _args_mode: fn(&VulkanKernel) -> VulkanArgsMode = VulkanKernel::args_mode;
     let _local_size: fn(&VulkanKernel) -> Option<Dim3> = VulkanKernel::local_size;
+    let _kernel_gpu: fn(&VulkanKernel) -> &Arc<VulkanGpu> = VulkanKernel::gpu;
 
     struct DummyChunk;
     impl CopyBackSource for DummyChunk {

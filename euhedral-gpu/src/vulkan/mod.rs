@@ -20,7 +20,7 @@ pub use euhedral_memory::vulkan::vk;
 pub use graph::{VulkanGraph, VulkanSequence};
 pub use module::{
     SPIRV_MAGIC, VulkanArgsMode, VulkanKernel, VulkanKernelOptions, VulkanModule,
-    VulkanSpecializationEntry, validate_spirv,
+    VulkanSpecializationEntry, parse_compute_entry_points, validate_spirv,
 };
 pub use retire::{PendingRetire, RetireQueue, RetireTarget};
 pub use stream::{VulkanEnqueue, VulkanLaneEnqueue, VulkanQueue, VulkanStream};

@@ -1620,12 +1620,25 @@ fn parse_compute_entry_points_handles_names_non_compute_models_and_malformed_str
         vec!["add_const".to_owned(), "main".to_owned()]
     );
 
-    // Header-only stream has zero compute entry points.
+    // Header-only stream has zero compute entry points; < 5 words is refused.
     assert!(
         parse_compute_entry_points(&[SPIRV_MAGIC, 0x0001_0500, 0, 1, 0])
             .unwrap()
             .is_empty()
     );
+    assert!(matches!(
+        parse_compute_entry_points(&[SPIRV_MAGIC, 0x0001_0500]),
+        Err(GpuError::Invalid(_))
+    ));
+
+    // Duplicate GLCompute entry point names are refused.
+    let mut dup = vec![SPIRV_MAGIC, 0x0001_0500, 0, 8, 0];
+    dup.extend(encode_entry_point(5, 2, b"main\0", &[]));
+    dup.extend(encode_entry_point(5, 3, b"main\0", &[]));
+    assert!(matches!(
+        parse_compute_entry_points(&dup),
+        Err(GpuError::Invalid(ref msg)) if msg.contains("duplicate")
+    ));
 
     // Zero word_count instruction is refused.
     assert!(matches!(
@@ -1661,16 +1674,16 @@ fn vulkan_args_mode_discriminants_and_kernel_options_validation() {
     // Explicit discriminant round-trip.
     assert_eq!(VulkanArgsMode::default(), VulkanArgsMode::PushConstants);
     assert_eq!(VulkanArgsMode::PushConstants as u8, 0);
-    assert_eq!(VulkanArgsMode::PushConstantsOrSpill as u8, 1);
+    assert_eq!(VulkanArgsMode::IndirectBuffer as u8, 1);
     assert_eq!(VulkanArgsMode::PushConstants.code(), 0);
-    assert_eq!(VulkanArgsMode::PushConstantsOrSpill.code(), 1);
+    assert_eq!(VulkanArgsMode::IndirectBuffer.code(), 1);
     assert_eq!(
         VulkanArgsMode::from_code(0),
         Some(VulkanArgsMode::PushConstants)
     );
     assert_eq!(
         VulkanArgsMode::from_code(1),
-        Some(VulkanArgsMode::PushConstantsOrSpill)
+        Some(VulkanArgsMode::IndirectBuffer)
     );
     assert_eq!(VulkanArgsMode::from_code(2), None);
     assert_eq!(VulkanArgsMode::from_code(u8::MAX), None);
@@ -1688,7 +1701,7 @@ fn vulkan_args_mode_discriminants_and_kernel_options_validation() {
 
     // Builders pack explicit specialization constants and LocalSizeId entries accurately.
     let opts = VulkanKernelOptions::default()
-        .with_args_mode(VulkanArgsMode::PushConstantsOrSpill)
+        .with_args_mode(VulkanArgsMode::IndirectBuffer)
         .with_local_size(Dim3::new(64, 2, 1))
         .with_local_size_spec_ids(0, 1, 2)
         .with_specialization(VulkanSpecializationEntry::from_u32(10, 42))

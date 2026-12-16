@@ -28,19 +28,24 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 ## Modules, compute pipelines, and launches
 
 - `VulkanModule::from_image(gpu, spirv)` loads precompiled SPIR-V binaries (no runtime shader
-  compiler is bundled; `from_source` returns `Err(GpuError::Invalid)`). Use `validate_spirv` to
-  check alignment, header length, and `SPIRV_MAGIC` (`0x07230203`).
+  compiler is bundled; `from_source` returns `Err(GpuError::Invalid)`). Use `validate_spirv` and
+  `parse_compute_entry_points` to validate header/alignment/`SPIRV_MAGIC` (`0x07230203`) and
+  extract unique `GLCompute` entry-point names.
 - `VulkanModule::kernel(name)` creates a compute pipeline with default `VulkanKernelOptions`
   (`VulkanArgsMode::PushConstants`). Use `VulkanModule::kernel_vulkan(name, &options)` to select
-  `VulkanArgsMode::PushConstantsOrSpill`, validate `Launch::block` against `local_size`, or bind
+  `VulkanArgsMode::IndirectBuffer`, validate `Launch::block` against `local_size`, or bind
   SPIR-V specialization constants (including `with_local_size_spec_ids`). `kernel_with` accepts
   only `KernelOptions::default()` and refuses CUDA-specific dynamic shared memory options.
-- `LaneEnqueue::launch` validates geometry and arguments before recording, binds the pipeline only
-  when changed (re-binding after `raw_stream()` lends the command buffer), pushes `Args::bytes()`
-  (zero-padded to a 4-byte multiple) via `vkCmdPushConstants`, and emits `vkCmdDispatch` with zero
-  automatic barriers. Under `VulkanArgsMode::PushConstantsOrSpill`, arguments exceeding
-  `VulkanGpu::max_push_constants_size()` copy into a lane `StagingRing` chunk and push its 64-bit
-  device address instead.
+- `LaneEnqueue::launch` validates geometry (`Launch::shared_bytes == 0`, `!Launch::programmatic`,
+  positive grid/block within device limits, optional `local_size`) and arguments before recording,
+  binds the pipeline only when changed (re-binding after `raw_stream()` lends the command buffer),
+  and emits `vkCmdDispatch` with zero automatic barriers. Under `VulkanArgsMode::PushConstants`,
+  `Args::bytes()` is zero-padded to a 4-byte multiple and pushed via `vkCmdPushConstants` (refusing
+  sizes past `VulkanGpu::max_push_constants_size()` with `Err(GpuError::Args)`). Under
+  `VulkanArgsMode::IndirectBuffer`, non-empty `Args::bytes()` is always copied into a lane
+  `StagingRing` chunk and its 8-byte GPU virtual address is pushed via `vkCmdPushConstants`
+  regardless of `max_push_constants_size` (refusing sizes past `StagingRingOptions::chunk_bytes`
+  with `Err(GpuError::Args)`).
 
 ## Transfers and barriers
 
@@ -61,7 +66,7 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 | Type | What it provides |
 |---|---|
 | [`VulkanGpu`](device.rs) / [`VulkanGpuOptions`](device.rs) | Opens or adopts a `VulkanDevice`, implements `Gpu`, exposes raw Vulkan handles (`raw_pipeline_cache`, `raw_pipeline_layout`, `max_push_constants_size`), `submit_gate`, and `fill_lut_buffer`, and polls live-lane retirements non-blockingly (`poll_retirements`). |
-| [`VulkanModule`](module.rs) / [`VulkanKernel`](module.rs) | Precompiled SPIR-V shader module (`validate_spirv`, `SPIRV_MAGIC`), compute pipeline options (`VulkanKernelOptions`, `VulkanArgsMode`, `VulkanSpecializationEntry`), and `VulkanKernel` (`raw_pipeline`, `raw_pipeline_layout`, `args_mode`, `local_size`). |
+| [`VulkanModule`](module.rs) / [`VulkanKernel`](module.rs) | Precompiled SPIR-V shader module (`validate_spirv`, `parse_compute_entry_points`, `SPIRV_MAGIC`), compute pipeline options (`VulkanKernelOptions`, `VulkanArgsMode`, `VulkanSpecializationEntry`), and `VulkanKernel` (`raw_pipeline`, `raw_pipeline_layout`, `args_mode`, `local_size`). |
 | [`VulkanQueue`](stream.rs) | Shared `Timeline` + `LaneControl` + `Lane` backed by a timeline `VkSemaphore`, reusable primary command buffers, a `CopyBackQueue`, and a `RetireQueue`. |
 | [`VulkanStream`](stream.rs) | Single-owner `Stream` adding `Kept` retention and optional timestamp `VkQueryPool` spans (`span_begin`, `span_end`, `span_poll`, `span_cancel`). |
 | [`VulkanEnqueue`](stream.rs) / [`VulkanLaneEnqueue`](stream.rs) | Submission handles implementing `launch`, `copy_to_device`, `copy_to_host`, `copy_on_device`, `copy_pitched_on_device`, `memset`, `raw_stream` lending `vk::CommandBuffer`, and explicit synchronization2 barriers (`barrier`, `memory_barrier`). |

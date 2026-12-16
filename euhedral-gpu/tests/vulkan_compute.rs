@@ -20,7 +20,7 @@ use euhedral_gpu::{
     Args, CompileOptions, Dim3, Gpu, GpuError, Kernel, KernelOptions, Lane, LaneEnqueue,
     LaneStream, Launch, Module, Stream, StreamOptions, open_shared_lanes,
 };
-use euhedral_graph::{LaneId, Timeline};
+use euhedral_graph::{LaneId, RetireSlot, Timeline};
 use euhedral_memory::vulkan::{
     StagingRingOptions, VulkanDevice, VulkanDeviceMemory, VulkanDeviceOptions, VulkanError,
     VulkanMemoryOptions,
@@ -735,6 +735,12 @@ fn spirv_validation_from_source_refusal_and_invalid_entry_points() {
             shared_bytes: 256,
             programmatic: false,
         },
+        Launch {
+            grid: Dim3::x(1),
+            block: Dim3::x(64),
+            shared_bytes: 0,
+            programmatic: true,
+        },
     ];
     for bad in invalid_launches {
         assert!(matches!(
@@ -1115,13 +1121,10 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
     let spill_kernel = module
         .kernel_vulkan(
             "spilled_add",
-            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::PushConstantsOrSpill),
+            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::IndirectBuffer),
         )
         .unwrap();
-    assert_eq!(
-        spill_kernel.args_mode(),
-        VulkanArgsMode::PushConstantsOrSpill
-    );
+    assert_eq!(spill_kernel.args_mode(), VulkanArgsMode::IndirectBuffer);
 
     let weights: Vec<u32> = (0..weight_count).map(|i| i * 7 + 3).collect();
     let mut oversized_args = Args::new().device(block.addr).arg(weight_count);
@@ -1134,7 +1137,7 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
         .open_lanes(&["compute"], StreamOptions::default())
         .unwrap();
 
-    // 1. Default PushConstants mode refuses oversized Args with GpuError::Invalid.
+    // 1. Default PushConstants mode refuses oversized Args with GpuError::Args.
     let err = streams[0]
         .submit(|q| {
             // SAFETY: rejected before recording any device command.
@@ -1147,14 +1150,74 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
             }
         })
         .unwrap_err();
-    assert!(matches!(err, GpuError::Invalid(_)));
+    assert!(
+        matches!(err, GpuError::Args(_)),
+        "expected GpuError::Args, got {err:?}"
+    );
 
-    // 2. PushConstantsOrSpill succeeds and computes exact GPU output from the spilled StagingRing buffer.
-    //    Upload first so the 2-chunk ring holds exact 2 chunks during the dispatch + readback submit
-    //    (1 chunk for spilled args + 1 chunk for unpinned copy_to_host).
+    // 2. IndirectBuffer ALWAYS passes arguments through a StagingRing device-address chunk
+    //    regardless of `max_push_constants_size`, working identically for BOTH small (<= max_push)
+    //    and large (> max_push) arguments with a fixed indirect-pointer SPIR-V shader.
+    let small_spirv = build_spilled_add_spirv("small_indirect", 4);
+    let small_mod = VulkanModule::from_image(&gpu, &small_spirv).unwrap();
+    let small_indirect_k = small_mod
+        .kernel_vulkan(
+            "small_indirect",
+            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::IndirectBuffer),
+        )
+        .unwrap();
+    let small_weights = [10u32, 20, 30, 40];
+    let mut small_args = Args::new().device(block.addr).arg(4u32);
+    for &w in &small_weights {
+        small_args.push(w);
+    }
+    assert!(small_args.bytes().len() <= max_push as usize);
+
     let input: Vec<u32> = (0..weight_count).map(|i| i * 11 + 5).collect();
-    let mut output = vec![0u32; weight_count as usize];
+    let mut small_out = vec![0u32; 4];
+    streams[0]
+        .submit(|q| {
+            // SAFETY: `input` and `block` stay live until `m_up0` is reached.
+            unsafe {
+                q.copy_to_device(block.addr, u32_slice_as_bytes(&input).as_ptr(), byte_len)?;
+                q.memory_barrier(MemoryBarrier::transfer_to_compute())
+            }
+        })
+        .unwrap();
+    let m_up0 = streams[0].mark().unwrap();
+    wait_until("upload before small indirect dispatch", || {
+        lanes.reached(m_up0)
+    });
 
+    streams[0]
+        .submit(|q| {
+            // SAFETY: `small_out` and `block` stay live until `m_small` is reached.
+            unsafe {
+                q.launch(&small_indirect_k, Launch::linear(4, 64), &small_args)?;
+                q.memory_barrier(MemoryBarrier::compute_to_transfer())?;
+                q.copy_to_host(
+                    u32_slice_as_bytes_mut(&mut small_out).as_mut_ptr(),
+                    block.addr,
+                    4 * size_of::<u32>(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let m_small = streams[0].mark().unwrap();
+    wait_until("small IndirectBuffer dispatch round trip", || {
+        lanes.reached(m_small)
+    });
+    for i in 0..4 {
+        assert_eq!(
+            small_out[i],
+            input[i] + small_weights[i],
+            "small IndirectBuffer mismatch at {i}"
+        );
+    }
+
+    // Re-upload `input` and run oversized (> max_push_constants_size) IndirectBuffer dispatch.
+    let mut output = vec![0u32; weight_count as usize];
     streams[0]
         .submit(|q| {
             // SAFETY: `input` and `block` stay live until `m_up` is reached.
@@ -1250,7 +1313,8 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
         );
     }
 
-    // 4. Staging ring without device address or with chunk_bytes < args refuses spill with Invalid.
+    // 4. Staging ring without device address or misaligned chunk_bytes refuses with Invalid;
+    //    args larger than chunk_bytes refuses with GpuError::Args.
     let no_addr_gpu = open_gpu(
         &VulkanGpuOptions::default().with_default_staging_options(
             StagingRingOptions::default()
@@ -1264,7 +1328,7 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
     let no_addr_k = no_addr_mod
         .kernel_vulkan(
             "spilled_add",
-            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::PushConstantsOrSpill),
+            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::IndirectBuffer),
         )
         .unwrap();
     let (_no_addr_lanes, mut no_addr_streams) = no_addr_gpu
@@ -1276,6 +1340,39 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
             unsafe {
                 q.launch(
                     &no_addr_k,
+                    Launch::linear(weight_count, 64),
+                    &oversized_args,
+                )
+            }
+        }),
+        Err(GpuError::Invalid(_))
+    ));
+
+    let unaligned_chunk_gpu = open_gpu(
+        &VulkanGpuOptions::default().with_default_staging_options(
+            StagingRingOptions::default()
+                .with_chunk_bytes(4092)
+                .with_chunk_count(2)
+                .with_device_address(true),
+        ),
+    )
+    .unwrap();
+    let unaligned_mod = VulkanModule::from_image(&unaligned_chunk_gpu, &spirv).unwrap();
+    let unaligned_k = unaligned_mod
+        .kernel_vulkan(
+            "spilled_add",
+            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::IndirectBuffer),
+        )
+        .unwrap();
+    let (_unaligned_lanes, mut unaligned_streams) = unaligned_chunk_gpu
+        .open_lanes(&["c"], StreamOptions::default())
+        .unwrap();
+    assert!(matches!(
+        unaligned_streams[0].submit(|q| {
+            // SAFETY: rejected before recording any device command.
+            unsafe {
+                q.launch(
+                    &unaligned_k,
                     Launch::linear(weight_count, 64),
                     &oversized_args,
                 )
@@ -1297,7 +1394,7 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
     let tiny_chunk_k = tiny_chunk_mod
         .kernel_vulkan(
             "spilled_add",
-            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::PushConstantsOrSpill),
+            &VulkanKernelOptions::default().with_args_mode(VulkanArgsMode::IndirectBuffer),
         )
         .unwrap();
     let (_tiny_lanes, mut tiny_streams) = tiny_chunk_gpu
@@ -1314,7 +1411,7 @@ fn oversized_args_refusal_and_staging_ring_spill_dispatch() {
                 )
             }
         }),
-        Err(GpuError::Invalid(_))
+        Err(GpuError::Args(_))
     ));
 
     // SAFETY: all GPU work referencing `block` has retired.
@@ -1386,31 +1483,56 @@ fn kernel_and_module_drop_while_dispatch_in_flight_is_safe() {
         assert_eq!(got, orig.wrapping_add(40), "mismatch at index {i}");
     }
 
-    // Also test dropping the lane itself (moving retained pipelines into `DeferredDestroy`)
-    // immediately after submitting and dropping module + kernel.
+    // Also test dropping the last `Arc<VulkanQueue>` itself (by dropping both `streams2` and
+    // `lanes2` immediately after arming a `RetireSlot`) so `VulkanQueue::drop` runs while the
+    // dispatch is still in flight and moves the retained `PipelineHandle` into `DeferredDestroy`.
     let module2 = VulkanModule::from_image(&gpu, &spirv).unwrap();
     let kernel2 = module2.kernel("add_const").unwrap();
     let (lanes2, mut streams2) = gpu
         .open_lanes(&["ephemeral"], StreamOptions::default())
         .unwrap();
+    let mut output2 = vec![0u32; N];
     streams2[0]
         .submit(|q| {
-            // SAFETY: `block` stays live until `done2` retires via `gpu.poll_retirements()`.
-            unsafe { q.launch(&kernel2, Launch::linear(N as u32, 64), &args) }
+            // SAFETY: `block` and `output2` stay live until `slot2` arrives via `poll_retirements`.
+            unsafe {
+                for _ in 0..8 {
+                    q.launch(&kernel2, Launch::linear(N as u32, 64), &args)?;
+                    q.memory_barrier(MemoryBarrier::compute_to_compute())?;
+                }
+                q.memory_barrier(MemoryBarrier::compute_to_transfer())?;
+                q.copy_to_host(
+                    u32_slice_as_bytes_mut(&mut output2).as_mut_ptr(),
+                    block.addr,
+                    byte_len,
+                )?;
+            }
+            Ok(())
         })
         .unwrap();
-    let done2 = streams2[0].mark().unwrap();
+    let slot2 = Arc::new(RetireSlot::new());
+    let _ = streams2[0].arm_retirement_into(&slot2).unwrap();
+    // Drop every handle to the kernel, module, stream, AND lane pool before polling so
+    // `VulkanQueue::drop` executes immediately and defers command-pool + pipeline destruction.
     drop(kernel2);
     drop(module2);
     drop(streams2);
+    drop(lanes2);
     wait_until(
-        "deferred-destroy lane retires after kernel/module/stream drop",
+        "deferred-destroy lane retires after kernel/module/stream/pool drop",
         || {
             gpu.poll_retirements();
-            lanes2.reached(done2)
+            slot2.arrived()
         },
     );
-    drop(lanes2);
+    assert_eq!(slot2.status(), Some(0));
+    for (i, (&got, &orig)) in output2.iter().zip(&input).enumerate() {
+        assert_eq!(
+            got,
+            orig.wrapping_add(80),
+            "deferred-drop mismatch at index {i}"
+        );
+    }
     // Final sweep guarantees deferred entries are drained before `VulkanGpu` drops.
     gpu.poll_retirements();
 

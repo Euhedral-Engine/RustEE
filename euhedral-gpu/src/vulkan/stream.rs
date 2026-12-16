@@ -1271,6 +1271,12 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
                 launch.shared_bytes
             )));
         }
+        if launch.programmatic {
+            return Err(GpuError::Invalid(format!(
+                "{}: Launch::programmatic is not supported on Vulkan",
+                kernel.name()
+            )));
+        }
         if let Some(expected) = kernel.local_size()
             && launch.block != expected
         {
@@ -1305,47 +1311,56 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
         }
 
         let raw = args.bytes();
-        let padded_len = raw.len().next_multiple_of(4);
         let max_push = self.gpu.max_push_constants_size() as usize;
 
-        let payload = if padded_len == 0 {
-            PushPayload::Borrowed(&[])
-        } else if padded_len <= max_push {
-            if (raw.len() & 3) == 0 {
-                PushPayload::Borrowed(raw)
-            } else if padded_len <= 256 {
-                let mut buf = [0u8; 256];
-                buf[..raw.len()].copy_from_slice(raw);
-                PushPayload::Inline {
-                    buf,
-                    len: padded_len,
-                }
-            } else {
-                let mut vec = vec![0u8; padded_len];
-                vec[..raw.len()].copy_from_slice(raw);
-                PushPayload::Heap(vec)
-            }
-        } else {
-            match kernel.args_mode() {
-                VulkanArgsMode::PushConstants => {
-                    return Err(GpuError::Invalid(format!(
+        let payload = match kernel.args_mode() {
+            VulkanArgsMode::PushConstants => {
+                let padded_len = raw.len().next_multiple_of(4);
+                if padded_len == 0 {
+                    PushPayload::Borrowed(&[])
+                } else if padded_len > max_push {
+                    return Err(GpuError::Args(format!(
                         "{}: packed arguments ({} bytes, padded {padded_len}) exceed device \
-                         max_push_constants_size ({max_push} bytes); create the kernel with \
-                         VulkanArgsMode::PushConstantsOrSpill to spill oversized arguments",
+                         max_push_constants_size ({max_push} bytes); use VulkanArgsMode::IndirectBuffer \
+                         with a shader accepting a PhysicalStorageBuffer arguments pointer",
                         kernel.name(),
                         raw.len()
                     )));
+                } else if (raw.len() & 3) == 0 {
+                    PushPayload::Borrowed(raw)
+                } else if padded_len <= 256 {
+                    let mut buf = [0u8; 256];
+                    buf[..raw.len()].copy_from_slice(raw);
+                    PushPayload::Inline {
+                        buf,
+                        len: padded_len,
+                    }
+                } else {
+                    let mut vec = vec![0u8; padded_len];
+                    vec[..raw.len()].copy_from_slice(raw);
+                    PushPayload::Heap(vec)
                 }
-                VulkanArgsMode::PushConstantsOrSpill => {
+            }
+            VulkanArgsMode::IndirectBuffer => {
+                if raw.is_empty() {
+                    PushPayload::Addr(0u64.to_ne_bytes())
+                } else {
                     let staging_options = self.gpu.options().default_staging_options;
                     if !staging_options.with_device_address {
                         return Err(GpuError::Invalid(format!(
-                            "{}: oversized argument spill requires StagingRingOptions::with_device_address = true",
+                            "{}: VulkanArgsMode::IndirectBuffer requires StagingRingOptions::with_device_address = true",
                             kernel.name()
                         )));
                     }
-                    if (raw.len() as u64) > staging_options.chunk_bytes {
+                    if (staging_options.chunk_bytes & 7) != 0 {
                         return Err(GpuError::Invalid(format!(
+                            "{}: VulkanArgsMode::IndirectBuffer requires 8-byte-aligned StagingRingOptions::chunk_bytes, got {}",
+                            kernel.name(),
+                            staging_options.chunk_bytes
+                        )));
+                    }
+                    if (raw.len() as u64) > staging_options.chunk_bytes {
+                        return Err(GpuError::Args(format!(
                             "{}: packed arguments ({} bytes) exceed StagingRing chunk_bytes ({} bytes)",
                             kernel.name(),
                             raw.len(),
@@ -1363,14 +1378,7 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
                         staging_options,
                         &mut self.scratch.vk_fail,
                     )?;
-                    if (raw.len() as u64) > ring.chunk_bytes() {
-                        return Err(GpuError::Invalid(format!(
-                            "{}: packed arguments ({} bytes) exceed StagingRing chunk_bytes ({} bytes)",
-                            kernel.name(),
-                            raw.len(),
-                            ring.chunk_bytes()
-                        )));
-                    }
+                    debug_assert!((raw.len() as u64) <= ring.chunk_bytes());
                     let mut chunks = acquire_staging_chunks(
                         ring,
                         1,
@@ -1390,10 +1398,17 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
                     let Some(addr) = chunk.device_addr() else {
                         let _ = ring.release_now(chunk);
                         return Err(GpuError::Invalid(format!(
-                            "{}: StagingRing chunk has no GPU device address for argument spill",
+                            "{}: StagingRing chunk has no GPU device address for IndirectBuffer arguments",
                             kernel.name()
                         )));
                     };
+                    if (addr & 7) != 0 {
+                        let _ = ring.release_now(chunk);
+                        return Err(GpuError::Invalid(format!(
+                            "{}: StagingRing chunk device address {addr:#x} is not 8-byte aligned",
+                            kernel.name()
+                        )));
+                    }
                     chunk.as_mut_slice()[..raw.len()].copy_from_slice(raw);
                     self.scratch.htod_chunks.push(chunk);
                     PushPayload::Addr(addr.to_ne_bytes())

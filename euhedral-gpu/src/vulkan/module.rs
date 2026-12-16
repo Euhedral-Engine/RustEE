@@ -58,10 +58,20 @@ pub fn validate_spirv(image: &[u8]) -> Result<Vec<u32>, GpuError> {
         .collect())
 }
 
-/// Extracts all `GLCompute` `OpEntryPoint` names from a validated SPIR-V word stream while
-/// checking instruction word framing.
-pub(crate) fn parse_compute_entry_points(words: &[u32]) -> Result<Vec<String>, GpuError> {
-    let mut entry_points = Vec::new();
+/// Extracts all `GLCompute` `OpEntryPoint` names from a SPIR-V word stream while checking header
+/// length, instruction word framing, and entry-point name uniqueness.
+///
+/// Returns `Err(GpuError::Invalid)` if `words` has fewer than 5 words, contains malformed or
+/// truncated instructions, has an unterminated or non-UTF-8 entry-point name, or declares
+/// duplicate `GLCompute` entry-point names.
+pub fn parse_compute_entry_points(words: &[u32]) -> Result<Vec<String>, GpuError> {
+    if words.len() < 5 {
+        return Err(GpuError::Invalid(format!(
+            "SPIR-V word stream must contain at least the 5-word header, got {} words",
+            words.len()
+        )));
+    }
+    let mut entry_points: Vec<String> = Vec::new();
     let mut cursor = 5usize;
     while cursor < words.len() {
         let head = words[cursor];
@@ -102,6 +112,11 @@ pub(crate) fn parse_compute_entry_points(words: &[u32]) -> Result<Vec<String>, G
                         "SPIR-V OpEntryPoint name at word {cursor} is not valid UTF-8"
                     ))
                 })?;
+                if entry_points.iter().any(|existing| existing == &name) {
+                    return Err(GpuError::Invalid(format!(
+                        "duplicate GLCompute OpEntryPoint name {name:?} at word {cursor}"
+                    )));
+                }
                 entry_points.push(name);
             }
         }
@@ -111,19 +126,24 @@ pub(crate) fn parse_compute_entry_points(words: &[u32]) -> Result<Vec<String>, G
 }
 
 /// How packed [`Args`](crate::Args) bytes are passed to a [`VulkanKernel`] on launch.
+///
+/// Precompiled SPIR-V shaders declare one fixed `PushConstant` block layout, so callers pick the
+/// mode matching their shader rather than switching dynamically on hardware push-constant limits.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum VulkanArgsMode {
     /// Pass packed argument bytes directly via `vkCmdPushConstants`; refuse arguments whose
     /// 4-byte-padded size exceeds
     /// [`VulkanGpu::max_push_constants_size`](super::VulkanGpu::max_push_constants_size) with
-    /// [`GpuError::Invalid`].
+    /// [`GpuError::Args`].
     #[default]
     PushConstants = 0,
-    /// Pass packed argument bytes via `vkCmdPushConstants` when they fit; otherwise copy them into
-    /// a lane [`StagingRing`](euhedral_memory::vulkan::StagingRing) chunk and push that chunk's
-    /// 64-bit GPU virtual address as an 8-byte push constant.
-    PushConstantsOrSpill = 1,
+    /// Always copy non-empty packed argument bytes into a lane
+    /// [`StagingRing`](euhedral_memory::vulkan::StagingRing) chunk and push its 8-byte 64-bit GPU
+    /// virtual address via `vkCmdPushConstants` regardless of `max_push_constants_size` (pushing
+    /// `0u64` without allocating a chunk when `Args` is empty); refuse arguments larger than
+    /// `StagingRingOptions::chunk_bytes` with [`GpuError::Args`].
+    IndirectBuffer = 1,
 }
 
 impl VulkanArgsMode {
@@ -136,7 +156,7 @@ impl VulkanArgsMode {
     pub const fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::PushConstants),
-            1 => Some(Self::PushConstantsOrSpill),
+            1 => Some(Self::IndirectBuffer),
             _ => None,
         }
     }
@@ -197,7 +217,7 @@ pub struct VulkanKernelOptions {
 }
 
 impl VulkanKernelOptions {
-    /// Sets the argument passing mode (`PushConstants` or `PushConstantsOrSpill`).
+    /// Sets the argument passing mode (`PushConstants` or `IndirectBuffer`).
     pub fn with_args_mode(mut self, mode: VulkanArgsMode) -> Self {
         self.args_mode = mode;
         self
