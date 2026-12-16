@@ -13,7 +13,7 @@ Asynchronous, backend-neutral GPU access for the RustEE control plane. A lattice
 
 ## Modules and thread safety
 
-Public types from the backend-neutral subsystem modules (`api`, `lanes`, `event_pool`, `graph_cache`, `retire`) and the crate-root support items are re-exported at the crate root (`euhedral_gpu::*`). Feature-gated backend types live under `euhedral_gpu::cuda` (feature `cuda`) and `euhedral_gpu::fake` (feature `fake`) rather than at the crate root.
+Public types from the backend-neutral subsystem modules (`api`, `lanes`, `event_pool`, `graph_cache`, `retire`) and the crate-root support items are re-exported at the crate root (`euhedral_gpu::*`). Feature-gated backend types live under `euhedral_gpu::cuda` (feature `cuda`), `euhedral_gpu::vulkan` (feature `vulkan`), and `euhedral_gpu::fake` (feature `fake`) rather than at the crate root.
 
 | Module or export group | Main types | Thread safety |
 |---|---|---|
@@ -26,6 +26,7 @@ Public types from the backend-neutral subsystem modules (`api`, `lanes`, `event_
 | [`cuda::texture`](src/cuda/texture.rs) (feature `cuda`) | `TexObject`, `View`, `Address`, `Filter`, `Format`. | `TexObject`: `Send + Sync`. |
 | [`fake`](src/fake/mod.rs) (feature `fake`) | `FakeGpu`, `FakeContext`, `FakeStream`, `FakeQueue`, `FakeModule`, `FakeKernel`, `FakeGraph`, `FakeCaller`, plus submodules `enqueue`, `graph`, `lane`, `module`, `stream`. | `FakeGpu`, `FakeContext`, `FakeQueue`, `FakeModule`, `FakeKernel`: `Send + Sync`. `FakeStream`: `Send + !Sync`. `FakeGraph`: single-owner (`&mut self`, not thread safe). |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `CudaGpu`, `CudaStream`, `CudaQueue`, `CudaModule`, `CudaKernel`, `CudaGraph`, `Nvrtc` (`nvrtc::{pick_target, pick_arch_specific_target, Candidate, candidates}`), `is_fault`, `FAULT_CALL`, `classify`, `from_cuda`, plus submodules `enqueue`, `fns`, `graph`, `lane`, `launch`, `module`, `nvrtc`, `retire`, `stream`, `tensor_map`, `texture`. | `CudaGpu`, `CudaQueue`, `CudaModule`, `CudaKernel`, `Nvrtc`: `Send + Sync`. `CudaStream`, `CudaGraph`: `Send + !Sync`. |
+| [`vulkan`](src/vulkan/mod.rs) (feature `vulkan`) | `VulkanGpu`, `VulkanGpuOptions`, `VulkanStream`, `VulkanQueue`, `VulkanEnqueue`, `VulkanLaneEnqueue`, `VulkanModule`, `VulkanKernel`, `VulkanGraph`, `VulkanSequence`, `MemoryBarrier`, `record_barrier`, `RetireQueue`, `PendingRetire`, `RetireTarget`, `is_fault`, `FAULT_CALL`, `classify`, `from_vulkan`, `vk`, plus submodules `barrier`, `device`, `error`, `graph`, `module`, `retire`, `stream`. | `VulkanGpu`, `VulkanQueue`, `RetireQueue`, `MemoryBarrier`, `VulkanModule`, `VulkanKernel`: `Send + Sync`. `VulkanStream`, `VulkanGraph`: `Send + !Sync`. |
 
 ## Configurable defaults and thresholds
 
@@ -41,11 +42,12 @@ Configurable settings have documented defaults that callers can override at cons
 | `DEFAULT_FAILED_AGE_OUT_USES` | `1024` | Configurable: completed uses in `SharedGraphCache` before failed-recording or unrecordable marks age out (`>= 1`, `0` refused with `Err(GpuError::Invalid(_))`). |
 | `MAX_FAILED_RECORDINGS` | `3` | Fixed constant threshold: consecutive capture failures before `SharedGraphCache` marks a key unrecordable. |
 | `DEFAULT_RETIRE_CHUNK_SIZE` | `256` (`64` under Miri) | Configurable: frame chunk size in `RetirePoolSpec::with_chunk_size` (`>= 1`, rounded up to a power of two). |
+| `DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE` | `8` | Configurable (feature `vulkan`): primary command buffers preallocated per opened lane in `VulkanGpuOptions::initial_command_buffers_per_lane` (`>= 1`). |
 
 ## Streams, shared lanes, and markers
 
 - **Owned `Stream` (`gpu.open_lanes` / `gpu.open_lanes_at`):** Returns a shared `LanePool` (read-only `Timeline` query side) and one single-owner `Stream` per lane (`Send + !Sync`). All enqueuing, marking, span, and retirement calls take `&mut self`, so re-entering a stream from inside `submit` does not compile.
-  - Enqueue operations (`launch`, copies, `memset`) are `unsafe fn`s because the device reads and writes raw addresses until the work retires.
+  - Enqueue operations (`launch`, copies, `memset`) are `unsafe fn`s because the device reads and writes raw addresses until the work retires. `LaneEnqueue::barrier()` inserts an explicit memory barrier between operations in one submission (no-op on CUDA and `FakeGpu`; `vkCmdPipelineBarrier2` on Vulkan).
   - `Enqueue::keep` retains host values on an owned stream until the next retirement armed after the submission is confirmed via `confirm_retired`.
   - An owned `Stream` cannot be reopened on an existing lane once opened or dropped. Whenever multiple workers, sessions, or overlapping runtimes need to submit to the same lane, use a shared `Lane` (`open_shared_lanes` or `Stream::shared()`, yielding `Arc<CudaQueue>` / `Arc<FakeQueue>`) instead.
   - Dropping an owned `Stream` waits for its device work and armed callbacks; drop it on a shutdown path, never inside a lattice frame.
@@ -334,11 +336,13 @@ Under feature `fake`, `FakeGpu` and `FakeContext` provide a wall-clock-free step
 |---|---|
 | `fake` | `FakeGpu` and `FakeContext`: deterministic stepped GPU backend for tests without GPU hardware. |
 | `cuda` | `CudaGpu` backend sharing `euhedral-memory`'s `Driver::shared` and primary-context `Device` (Linux and Windows). |
+| `vulkan` | `VulkanGpu` backend on `euhedral-memory`'s dynamically loaded Vulkan 1.2+ `VulkanDevice` (no build-time Vulkan SDK link dependency). |
 
 ## Build and test
 
 ```sh
 mise exec -- cargo test -p euhedral-gpu --features fake
+mise exec -- cargo test -p euhedral-gpu --features fake,vulkan
 mise exec -- cargo test -p euhedral-gpu --features cuda
 CUDA_HOME=/path/to/toolkit mise exec -- cargo test -p euhedral-gpu --features cuda
 mise exec -- cargo run -p euhedral-gpu --features cuda --example graph_replay

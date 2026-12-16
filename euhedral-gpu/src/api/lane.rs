@@ -164,6 +164,14 @@ pub trait LaneEnqueue {
     /// # Safety
     /// As [`copy_to_device`](Self::copy_to_device).
     unsafe fn memset(&mut self, dst: u64, value: u8, bytes: usize) -> Result<(), GpuError>;
+
+    /// Inserts an explicit memory barrier between preceding and subsequent operations in this
+    /// submission. Backends with implicit stream ordering (such as CUDA) treat this as a no-op;
+    /// backends that allow independent dispatches to overlap (such as Vulkan) emit a pipeline
+    /// barrier so subsequent operations observe prior writes.
+    fn barrier(&mut self) -> Result<(), GpuError> {
+        Ok(())
+    }
 }
 
 /// Access to the underlying driver stream for external library calls during a submission.

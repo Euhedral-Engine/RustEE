@@ -15,6 +15,8 @@ test-hooks = []
 # `cuda`: the CUDA backend, on the driver `euhedral-memory` loads (one library, one primary context); the run-time
 # compiler (NVRTC) is loaded at run time through the same loader.
 cuda = ["euhedral-memory/cuda"]
+# `vulkan`: the Vulkan 1.2+ backend, on `euhedral-memory`'s dynamically loaded `VulkanDevice`.
+vulkan = ["euhedral-memory/vulkan"]
 
 [dependencies]
 euhedral-core = { path = "../euhedral-core" }
@@ -30,8 +32,8 @@ euhedral-hardware-utils = { path = "../euhedral-hardware-utils", optional = true
 euhedral-hashing = { path = "../euhedral-hashing" }
 
 [dev-dependencies]
-# The crate's own tests use the fake backend.
-euhedral-gpu = { path = ".", default-features = false, features = ["fake", "test-hooks"] }
+# The crate's own tests use the fake and offline Vulkan backends.
+euhedral-gpu = { path = ".", default-features = false, features = ["fake", "test-hooks", "vulkan"] }
 # The lane-source tests use the stepped fake lane beside the device's.
 euhedral-graph = { path = "../euhedral-graph", features = ["testing"] }
 # The acceptance example picks a CPU for its lattice.
