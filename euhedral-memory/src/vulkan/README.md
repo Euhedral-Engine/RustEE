@@ -6,11 +6,13 @@ build time.
 
 ## Thread safety
 
-- `VulkanDevice` is `Send + Sync` for immutable device properties, raw handles, and buffer table
-  access. Individual `vk::Queue` submissions require external synchronization per the Vulkan
-  specification. Owned devices destroy their `VkDevice` and `VkInstance` directly on drop without
-  blocking waits; callers retire submitted work before dropping the last `Arc<VulkanDevice>`.
-  Adopted devices created with `VulkanDevice::from_raw` never destroy caller-owned handles.
+- `VulkanDevice` is `Send + Sync`. Handle, queue, property, and buffer-table accessors are
+  lock-free; cold lifecycle calls (`device_count`, `open`, and owned `Drop`) serialize
+  process-wide. Individual `vk::Queue` submissions require external synchronization per the Vulkan
+  specification. Open one `Arc<VulkanDevice>` per physical device and share it across threads,
+  retiring submitted work before dropping the last handle. Owned devices destroy their `VkDevice`
+  (and any dedicated `VkInstance`) directly on drop without device-idle waits; adopted devices
+  created with `VulkanDevice::from_raw` never destroy caller-owned handles.
 - `BufferTable` is `Send + Sync`: `lookup` is lock-free and safe inside a `HotScope`, while
   `insert` and `remove` are cold-path operations.
 - `VulkanDeviceMemory` and `VulkanPinnedHost` are `Send + Sync`: steady-state pooled reuse and
