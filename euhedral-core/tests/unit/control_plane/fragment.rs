@@ -2154,11 +2154,312 @@ fn request_on_ordered_frame_keeps_fragment_undrained_before_and_during_execution
         // while executing and return to true once execution finishes.
         fragment.run_cycle(&mut policy, &mut cycle, &mut context);
         let observed = lock(&observer.observations).clone();
-        let expected_cache_during_exec = if poll_mode { 0 } else { 1 };
-        assert_eq!(observed, [(42, false, 1, expected_cache_during_exec)]);
+        assert_eq!(observed, [(42, false, 1, 1)]);
         assert_eq!(fragment.in_progress.load(Ordering::Acquire), 0);
         assert_eq!(fragment.cache().local_cache_count(), 0);
         assert!(fragment.cache().is_drained());
         assert!(fragment.is_drained());
     }
+}
+
+#[test]
+fn work_steal_polled_keeps_victim_and_shard_undrained_during_sequential_scan() {
+    use crate::control_plane::ControlPlaneShard;
+    use euhedral_hardware_utils::topology::EffectiveSocketTopology;
+    use std::num::NonZeroU64;
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let two_cpus = if let Some((_, cpus)) = SMT_CORE.as_ref() {
+        Some([cpus[0], cpus[1]])
+    } else {
+        let allowed = affinity::base_mask();
+        let mut found = Vec::new();
+        for core in Topology::system().core_infos().iter().rev() {
+            for cpu in core.cpus.iter() {
+                if allowed.contains(cpu) {
+                    found.push(cpu);
+                    if found.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if found.len() == 2 {
+                break;
+            }
+        }
+        (found.len() == 2).then(|| [found[0], found[1]])
+    };
+    let Some([cpu_thief, cpu_victim]) = two_cpus else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    type DrainHook = Box<dyn FnOnce() + Send>;
+
+    struct PolledShardClone {
+        inner: Arc<ControlPlaneFragment>,
+        after_drained: Mutex<Option<DrainHook>>,
+    }
+
+    impl CloneableObject for PolledShardClone {
+        fn clone_object(&self, config: &CloneConfig) -> Arc<dyn CloneableObject> {
+            self.inner.clone_object(config)
+        }
+        fn start(&self) {}
+        fn is_started(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn input_edge(self: Arc<Self>, edge: Arc<LatticeEdge>) {
+            self.inner.clone().input_edge(edge);
+        }
+        fn is_drained(&self) -> bool {
+            let drained = self.inner.is_drained();
+            if drained && let Some(hook) = lock(&self.after_drained).take() {
+                hook();
+            }
+            drained
+        }
+        fn set_drain_mode(&self, drain: bool) {
+            self.inner.set_drain_mode(drain);
+        }
+        fn reset(&self, deadline: Instant) -> u64 {
+            self.inner.reset(deadline)
+        }
+        fn core(&self) -> Option<usize> {
+            self.inner.core()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+    }
+
+    struct PolledTemplate {
+        config: FragmentConfig,
+        clones: Mutex<Vec<(usize, Arc<PolledShardClone>)>>,
+    }
+
+    impl CloneableObject for PolledTemplate {
+        fn clone_object(&self, config: &CloneConfig) -> Arc<dyn CloneableObject> {
+            let inner = ControlPlaneFragment::new(&self.config, config).unwrap();
+            let wrapped = Arc::new(PolledShardClone {
+                inner,
+                after_drained: Mutex::new(None),
+            });
+            lock(&self.clones).push((config.core_id(), Arc::clone(&wrapped)));
+            wrapped
+        }
+        fn start(&self) {}
+        fn is_started(&self) -> bool {
+            true
+        }
+        fn ready(&self) -> bool {
+            true
+        }
+        fn is_drained(&self) -> bool {
+            true
+        }
+        fn close(&self) {}
+    }
+
+    struct GatedReceiver {
+        entered: mpsc::Sender<u64>,
+        release: Mutex<mpsc::Receiver<()>>,
+        done: mpsc::Sender<u64>,
+    }
+    impl LatticeTerminal for GatedReceiver {
+        fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+    }
+    impl LatticeReceiver for GatedReceiver {
+        fn push(&self, frame: FrameBox) {
+            let id = frame.header().id_hash();
+            let _ = self.entered.send(id);
+            let _ = lock(&self.release).recv_timeout(HANG_GUARD);
+            let _ = self.done.send(id);
+        }
+        fn on_complete(&self) {}
+        fn on_error(&self, _error: Failure) {}
+    }
+
+    let directory = directory();
+    let registry = directory.registry().clone();
+    let fragment_config = FragmentConfig::default()
+        .with_max_batch_size(NonZeroU64::new(FragmentConfig::POLL_MODE_MAX_BATCH).unwrap())
+        .with_smt_enabled(false);
+    assert!(fragment_config.polls());
+
+    let template = Arc::new(PolledTemplate {
+        config: fragment_config,
+        clones: Mutex::new(Vec::new()),
+    });
+    let shard = ControlPlaneShard::new(
+        &directory,
+        0,
+        "poll-drain-shard",
+        template.clone(),
+        HANG_GUARD,
+        2,
+    );
+    let upstream = LatticeEdge::new(&registry, Default::default());
+    let topo = EffectiveSocketTopology {
+        version: 1,
+        socket_id: 0,
+        effective_cores: [0, 1].into_iter().collect(),
+        effective_cpus: [cpu_thief, cpu_victim].into_iter().collect(),
+        effective_core_to_cpu: vec![
+            Some([cpu_thief].into_iter().collect()),
+            Some([cpu_victim].into_iter().collect()),
+        ],
+    };
+    shard.start(None, &topo, upstream);
+    assert!(!shard.is_rebalancing());
+    assert_eq!(shard.active_cores(), 2);
+
+    let clones = lock(&template.clones).clone();
+    let thief_clone = clones
+        .iter()
+        .find(|(core, _)| *core == 0)
+        .map(|(_, clone)| Arc::clone(clone))
+        .expect("thief clone on core 0");
+    let victim_clone = clones
+        .iter()
+        .find(|(core, _)| *core == 1)
+        .map(|(_, clone)| Arc::clone(clone))
+        .expect("victim clone on core 1");
+    let thief = Arc::clone(&thief_clone.inner);
+    let victim = Arc::clone(&victim_clone.inner);
+
+    struct ShardCleanup {
+        shard: Arc<ControlPlaneShard>,
+        thief: Arc<ControlPlaneFragment>,
+        victim: Arc<ControlPlaneFragment>,
+    }
+    impl Drop for ShardCleanup {
+        fn drop(&mut self) {
+            self.shard.close();
+            self.thief.await_executors(HANG_GUARD);
+            self.victim.await_executors(HANG_GUARD);
+        }
+    }
+    let _shard_cleanup = ShardCleanup {
+        shard: Arc::clone(&shard),
+        thief: Arc::clone(&thief),
+        victim: Arc::clone(&victim),
+    };
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    thief
+        .output()
+        .unwrap()
+        .add_downstream(Arc::new(GatedReceiver {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+            done: done_tx,
+        }));
+
+    victim.cache().push(unordered(77, 100));
+    assert!(thief.is_drained());
+    assert_eq!(victim.cache().local_cache_count(), 1);
+    assert!(!victim.is_drained());
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (steal_go_tx, steal_go_rx) = mpsc::channel::<bool>();
+
+    let hook_go = steal_go_tx.clone();
+    *lock(&thief_clone.after_drained) = Some(Box::new(move || {
+        hook_go.send(true).unwrap();
+        let stolen_id = entered_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("polled thief did not steal victim frame and enter consume");
+        assert_eq!(stolen_id, 77);
+    }));
+
+    struct GateGuard {
+        steal_go: mpsc::Sender<bool>,
+        release: mpsc::Sender<()>,
+    }
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            let _ = self.steal_go.send(false);
+            let _ = self.release.send(());
+        }
+    }
+
+    thread::scope(|scope| {
+        let _gate_guard = GateGuard {
+            steal_go: steal_go_tx,
+            release: release_tx.clone(),
+        };
+        let registry_ref = &registry;
+        let thief_ref = &thief;
+        let victim_cpu = victim.cpu();
+
+        let stealer = scope.spawn(move || {
+            struct ThreadUnregister<'a>(&'a UpstreamRegistry);
+            impl Drop for ThreadUnregister<'_> {
+                fn drop(&mut self) {
+                    self.0.remove_thread();
+                }
+            }
+
+            registry_ref.register_with(|| Some(thief_ref.cpu()));
+            let _unregister = ThreadUnregister(registry_ref);
+            registry_ref.add_handle(Arc::new(Empty::default()));
+
+            let mut policy = DecisionTree::with_thresholds(
+                quick_idle(),
+                BodyCost::new(),
+                Duration::from_micros(1),
+                Duration::from_micros(1),
+            );
+            let mut cycle = Cycle::new(victim_cpu, None);
+            cycle.registered_workers = 1;
+            let mut context = WorkerContext::new(registry_ref);
+
+            ready_tx.send(()).unwrap();
+            if steal_go_rx.recv_timeout(HANG_GUARD) != Ok(true) {
+                return;
+            }
+            thief_ref.run_cycle(&mut policy, &mut cycle, &mut context);
+        });
+
+        ready_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("thief worker thread did not register");
+
+        // shard.is_drained() checks core 0 (thief) first, sees true, then the hook triggers the
+        // thief's polled work-steal cycle so core 0 steals frame 77 from core 1 (victim) and blocks
+        // inside consume before shard.is_drained() checks core 1.
+        let drained_during_steal = shard.is_drained();
+        assert!(
+            !drained_during_steal,
+            "shard must stay undrained when a polled stealer takes a victim's frame mid-scan"
+        );
+        assert!(
+            !victim.is_drained(),
+            "victim must stay undrained while polled thief executes stolen frame"
+        );
+        assert_eq!(victim.cache().local_cache_count(), 1);
+        assert!(
+            !thief.is_drained(),
+            "thief must report undrained while executing stolen frame"
+        );
+
+        release_tx.send(()).unwrap();
+        let finished = done_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("stolen frame did not finish after release");
+        assert_eq!(finished, 77);
+        stealer.join().unwrap();
+    });
+
+    assert!(victim.is_drained());
+    assert_eq!(victim.cache().local_cache_count(), 0);
+    assert!(thief.is_drained());
+    assert!(shard.is_drained());
 }

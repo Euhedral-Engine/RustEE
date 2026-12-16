@@ -150,7 +150,7 @@ pub struct ControlPlaneCache {
     frame_quota: u64,
     pull_multiplier: u64,
     socket_count: u64,
-    /// Frames queued, including pushes about to offer and frames held by an active greedy take.
+    /// Frames queued, including pushes about to offer and frames held by an active take.
     count: AtomicI64,
     /// The partition the next poll starts its walk at.
     poll_cursor: AtomicU64,
@@ -511,7 +511,12 @@ impl ControlPlaneCache {
                 let Some(frame) = take_one(partition, &mut stop) else {
                     continue;
                 };
-                self.count.fetch_sub(1, Ordering::AcqRel);
+                // Hold the count across `consume` so a victim cache stays undrained while a polled
+                // stealer runs its frame.
+                let _taken = Taken {
+                    count: &self.count,
+                    frames: 1,
+                };
                 taken += 1;
                 consume(frame);
             }
@@ -722,8 +727,8 @@ impl LatticeNode for ControlPlaneCache {
     }
 }
 
-/// Subtracts the frames a greedy take removed from the count when dropped, so a consumer that panics
-/// still leaves the count right.
+/// Subtracts the frames a greedy or polled take removed from the count when dropped, keeping the
+/// cache undrained while `consume` runs and leaving the count right if `consume` panics.
 struct Taken<'a> {
     count: &'a AtomicI64,
     frames: u64,
