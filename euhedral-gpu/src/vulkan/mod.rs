@@ -17,7 +17,7 @@ pub use barrier::{MemoryBarrier, record_barrier};
 pub use device::{DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE, VulkanGpu, VulkanGpuOptions};
 pub use error::{FAULT_CALL, classify, from_vulkan, is_fault};
 pub use euhedral_memory::vulkan::vk;
-pub use graph::{VulkanGraph, VulkanSequence};
+pub use graph::{VulkanGraph, VulkanSeqEnqueue, VulkanSequence};
 pub use module::{
     SPIRV_MAGIC, VulkanArgsMode, VulkanKernel, VulkanKernelOptions, VulkanModule,
     VulkanSpecializationEntry, parse_compute_entry_points, validate_spirv,

@@ -20,7 +20,7 @@ impl std::fmt::Debug for Held {
 pub(crate) type Frozen = Option<Arc<[Held]>>;
 
 /// Freezes collected recording values into a shared slice (`None` when empty, allocating nothing).
-#[cfg(any(test, feature = "fake", feature = "cuda"))]
+#[cfg(any(test, feature = "fake", feature = "cuda", feature = "vulkan"))]
 pub(crate) fn freeze(values: Vec<Box<dyn Any + Send>>) -> Frozen {
     if values.is_empty() {
         return None;
@@ -51,7 +51,7 @@ impl GraphHold {
     }
 
     /// Adds a handle to a recording's frozen values.
-    #[cfg(any(test, feature = "fake", feature = "cuda"))]
+    #[cfg(any(test, feature = "fake", feature = "cuda", feature = "vulkan"))]
     pub(crate) fn add_frozen(&mut self, frozen: &Frozen) {
         let Some(frozen) = frozen else { return };
         if self.first.is_none() {

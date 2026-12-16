@@ -28,6 +28,8 @@ const TAG_COPY: u8 = 2;
 const TAG_MEMSET: u8 = 3;
 const TAG_ORDER: u8 = 4;
 const TAG_COPY_PITCHED: u8 = 5;
+const TAG_BARRIER: u8 = 6;
+const TAG_STREAMS: u8 = 7;
 
 impl ShapeHasher {
     fn put(&mut self, tag: u8, fields: &[u64]) {
@@ -91,6 +93,26 @@ impl ShapeHasher {
     /// Later work on `before` waits for the work submitted so far on `after`.
     pub fn order(&mut self, after: usize, before: usize) {
         self.put(TAG_ORDER, &[after as u64, before as u64]);
+    }
+
+    /// Explicit memory barrier on `stream` with stage and access masks.
+    pub fn barrier(
+        &mut self,
+        stream: usize,
+        src_stage: u64,
+        src_access: u64,
+        dst_stage: u64,
+        dst_access: u64,
+    ) {
+        self.put(
+            TAG_BARRIER,
+            &[stream as u64, src_stage, src_access, dst_stage, dst_access],
+        );
+    }
+
+    /// Number of streams in the sequence.
+    pub fn streams(&mut self, count: usize) {
+        self.put(TAG_STREAMS, &[count as u64]);
     }
 
     /// Forgets the operations and keeps the storage: a hasher reused for each update allocates only once.

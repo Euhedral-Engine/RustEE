@@ -295,7 +295,7 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
         DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE, VulkanGpu, VulkanGpuOptions,
     };
     use euhedral_gpu::vulkan::error::{FAULT_CALL, classify, from_vulkan, is_fault};
-    use euhedral_gpu::vulkan::graph::{VulkanGraph, VulkanSequence};
+    use euhedral_gpu::vulkan::graph::{VulkanGraph, VulkanSeqEnqueue, VulkanSequence};
     use euhedral_gpu::vulkan::module::{
         SPIRV_MAGIC, VulkanArgsMode, VulkanKernel, VulkanKernelOptions, VulkanModule,
         VulkanSpecializationEntry, parse_compute_entry_points, validate_spirv,
@@ -393,6 +393,29 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
     let _local_size: fn(&VulkanKernel) -> Option<Dim3> = VulkanKernel::local_size;
     let _kernel_gpu: fn(&VulkanKernel) -> &Arc<VulkanGpu> = VulkanKernel::gpu;
 
+    let _graph_gpu: fn(&VulkanGraph) -> &Arc<VulkanGpu> = VulkanGraph::gpu;
+    let _graph_streams: fn(&VulkanGraph) -> usize = VulkanGraph::stream_count;
+    let _graph_pooled: fn(&VulkanGraph) -> usize = VulkanGraph::pooled_instances;
+    let _graph_in_flight: fn(&VulkanGraph) -> usize = VulkanGraph::in_flight_instances;
+    let _seq_barrier: fn(&mut VulkanSeqEnqueue<'static>, MemoryBarrier) -> Result<(), GpuError> =
+        VulkanSeqEnqueue::memory_barrier;
+
+    let vk_lru = euhedral_gpu::GraphCache::<VulkanGpu, u64>::with_capacity(4);
+    let vk_lfu = euhedral_gpu::GraphCache::<VulkanGpu, u64, _>::with_capacity_and_eviction(
+        4,
+        LfuEviction::with_capacity(4),
+    );
+    let vk_shared_lru = euhedral_gpu::SharedGraphCache::<VulkanGpu, u64>::with_capacity(4);
+    let vk_shared_lfu =
+        euhedral_gpu::SharedGraphCache::<VulkanGpu, u64, _>::with_capacity_and_eviction(
+            4,
+            LfuEviction::with_capacity(4),
+        );
+    assert_eq!(vk_lru.capacity(), 4);
+    assert_eq!(vk_lfu.capacity(), 4);
+    assert_eq!(vk_shared_lru.capacity(), 4);
+    assert_eq!(vk_shared_lfu.capacity(), 4);
+
     struct DummyChunk;
     impl CopyBackSource for DummyChunk {
         fn as_bytes(&self) -> &[u8] {
@@ -427,6 +450,7 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
         std::any::type_name::<VulkanKernel>(),
         std::any::type_name::<VulkanGraph>(),
         std::any::type_name::<VulkanSequence<'_>>(),
+        std::any::type_name::<VulkanSeqEnqueue<'_>>(),
         std::any::type_name::<PendingRetire>(),
         std::any::type_name::<RetireTarget>(),
         std::any::type_name::<FillPatternLut>(),

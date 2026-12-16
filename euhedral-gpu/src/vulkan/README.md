@@ -20,7 +20,10 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
   `RetirePoolSpec::with_readiness`. `CopyBackProducer` is `Send` and `!Sync` (single-owner submitter).
 - `MemoryBarrier`, `MemsetSpan`, `MemsetPlan`, and `VulkanArgsMode` are `Copy + Send + Sync`.
 - `FillPatternLut`, `VulkanKernel`, `VulkanModule`, `VulkanSpecializationEntry`, and
-  `VulkanKernelOptions` are `Send + Sync`; `VulkanGraph` is `Send` and `!Sync`.
+  `VulkanKernelOptions` are `Send + Sync`; `VulkanGraph`, `VulkanSequence`, and `VulkanSeqEnqueue`
+  are `Send` and `!Sync`.
+- Dropping a `VulkanGraph` while replays are still in flight never blocks on the device; in-flight
+  replay resources are reclaimed non-blockingly by `VulkanGpu::poll_retirements`.
 - Dropping a `VulkanModule` or `VulkanKernel` while dispatches referencing it are still in flight
   is safe; active submissions retain the underlying compute pipeline until their timeline sequence
   retires.
@@ -61,6 +64,25 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 - Independent transfers and fills never insert automatic barriers; callers place explicit
   `barrier()` or `memory_barrier(...)` calls where a data dependency exists.
 
+## Graphs and recurring sequences
+
+- `Gpu::record` / `Gpu::record_on` run the `Sequence` closure once for real on the given streams
+  or lanes and return a reusable `VulkanGraph` (`stream_count`, `pooled_instances`,
+  `in_flight_instances`).
+- Inside `Sequence::submit`, `VulkanSeqEnqueue` emits no automatic barriers between independent
+  operations; callers place explicit `barrier()` or `memory_barrier(MemoryBarrier::...)` calls
+  where needed. Same-stream `Sequence::order(s, s)` inserts a full memory barrier in place, while
+  cross-stream `Sequence::order(after, before)` splits command buffers across streams and links
+  them with timeline semaphores.
+- `Gpu::fingerprint` computes a sequence's shape hash without touching the device. `Gpu::update`
+  patches launch arguments in place (returning `Err(GpuError::ShapeChanged)` unchanged on any shape
+  difference), `Gpu::unchanged` compares shape and arguments without mutating the graph, and
+  `Gpu::rerecord` / `Gpu::rerecord_on` returns `Rerecorded::Updated` when the shape matches or
+  `Rerecorded::Instantiated` when it changes.
+- `Graph::replay` / `Graph::replay_on` supports back-to-back concurrent replays without waiting on
+  the device and works directly with `GraphCache` and `SharedGraphCache` (under `LruEviction`,
+  `LfuEviction`, or custom `EvictionPolicy`).
+
 ## Types
 
 | Type | What it provides |
@@ -70,6 +92,7 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
 | [`VulkanQueue`](stream.rs) | Shared `Timeline` + `LaneControl` + `Lane` backed by a timeline `VkSemaphore`, reusable primary command buffers, a `CopyBackQueue`, and a `RetireQueue`. |
 | [`VulkanStream`](stream.rs) | Single-owner `Stream` adding `Kept` retention and optional timestamp `VkQueryPool` spans (`span_begin`, `span_end`, `span_poll`, `span_cancel`). |
 | [`VulkanEnqueue`](stream.rs) / [`VulkanLaneEnqueue`](stream.rs) | Submission handles implementing `launch`, `copy_to_device`, `copy_to_host`, `copy_on_device`, `copy_pitched_on_device`, `memset`, `raw_stream` lending `vk::CommandBuffer`, and explicit synchronization2 barriers (`barrier`, `memory_barrier`). |
+| [`VulkanGraph`](graph.rs) / [`VulkanSequence`](graph.rs) / [`VulkanSeqEnqueue`](graph.rs) | Pre-recorded Vulkan graphs (`Graph`, `stream_count`, `pooled_instances`, `in_flight_instances`), multi-stream `Sequence` recording/probing/updating with `Sequence::order`, and `VulkanSeqEnqueue` (`memory_barrier`, `barrier`, launches, transfers, `memset`, `keep`). |
 | [`CopyBackQueue`](transfer.rs) / [`FillPatternLut`](transfer.rs) / [`plan_memset`](transfer.rs) | Lock-free retirement-coupled host copy-back queue, immutable fill-pattern LUT buffer, and `memset` alignment split planner (`MemsetPlan`, `MemsetSpan`). |
 | [`MemoryBarrier`](barrier.rs) / [`record_barrier`](barrier.rs) | Synchronization2 global memory barrier presets (`full`, `compute_to_compute`, `transfer_to_compute`, `compute_to_transfer`, `transfer_to_transfer`, `custom`) and `vkCmdPipelineBarrier2` dispatch. |
 | [`RetireQueue`](retire.rs) / [`PendingRetire`](retire.rs) / [`RetireTarget`](retire.rs) | Lock-free timeline-indexed retirement queue with `drain_completed` and `fail_all`. |
