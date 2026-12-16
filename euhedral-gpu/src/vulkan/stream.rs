@@ -27,7 +27,7 @@ use super::error::{classify, control_error};
 use super::module::VulkanKernel;
 use super::retire::RetireQueue;
 use super::transfer::{
-    CopyBackQueue, PendingCopyBack, TransferScratch, record_copy_on_device,
+    CopyBackProducer, CopyBackQueue, PendingCopyBack, TransferScratch, record_copy_on_device,
     record_copy_pitched_on_device, record_copy_to_device, record_copy_to_host, record_memset,
 };
 
@@ -183,6 +183,7 @@ struct CommandPoolState {
     in_flight: PlainQueue<InFlightCmd>,
     pending_waits: Vec<ResolvedWait>,
     staging: Option<StagingRing>,
+    copy_back_tx: CopyBackProducer<StagingChunk>,
     returned_rx: Option<Consumer<StagingChunk, Single>>,
 }
 
@@ -196,6 +197,7 @@ impl CommandPoolState {
         gpu: &VulkanGpu,
         queue_family: u32,
         initial_cmds: usize,
+        copy_back_tx: CopyBackProducer<StagingChunk>,
         returned_rx: Consumer<StagingChunk, Single>,
     ) -> Result<Self, GpuError> {
         let pool_info = vk::CommandPoolCreateInfo::default()
@@ -211,6 +213,7 @@ impl CommandPoolState {
             in_flight: PlainQueue::new(initial_cmds.max(8)),
             pending_waits: Vec::new(),
             staging: None,
+            copy_back_tx,
             returned_rx: Some(returned_rx),
         };
 
@@ -345,16 +348,18 @@ impl<'a> ActiveCmd<'a> {
         (cmd, self.state, &mut self.scratch)
     }
 
-    fn commit(
-        mut self,
-        seq: u64,
-        waits: Vec<Arc<TimelineState>>,
-        copy_backs: &CopyBackQueue<StagingChunk>,
-    ) {
+    fn commit(mut self, seq: u64, waits: Vec<Arc<TimelineState>>) {
         let cmd = self.cmd.take().expect("ActiveCmd committed twice");
         if !self.scratch.dtoh_chunks.is_empty() {
             let chunks = std::mem::take(&mut self.scratch.dtoh_chunks);
-            copy_backs.push(PendingCopyBack { seq, chunks });
+            // SAFETY: callers of `LaneEnqueue::copy_to_host` guarantee every destination range
+            // stays live and unaliased until retirement; `push` runs strictly before
+            // `TimelineState::set_issued(seq)` publishes `seq` to any poller.
+            unsafe {
+                self.state
+                    .copy_back_tx
+                    .push(PendingCopyBack { seq, chunks });
+            }
         }
         if !self.scratch.htod_chunks.is_empty() {
             let ring = self
@@ -383,7 +388,7 @@ impl Drop for ActiveCmd<'_> {
                 let _ = ring.release_now(chunk);
             }
             for seg in self.scratch.dtoh_chunks.drain(..) {
-                let _ = ring.release_now(seg.chunk);
+                let _ = ring.release_now(seg.into_chunk());
             }
         }
         if let Some(cmd) = self.cmd.take() {
@@ -816,11 +821,7 @@ impl VulkanQueue {
                                                                     // `issued(seq)` so concurrent pollers
                                                                     // clamping `hw` to `issued` always see
                                                                     // pending copy-backs for `seq`.
-                                                                    active.commit(
-                                                                        seq,
-                                                                        kept_waits,
-                                                                        &self.copy_backs,
-                                                                    );
+                                                                    active.commit(seq, kept_waits);
                                                                     self.timeline.set_issued(seq);
                                                                     Ok((
                                                                         result,
@@ -1534,8 +1535,14 @@ impl VulkanStream {
                 }
             };
 
-            let (copy_backs, returned_rx) = CopyBackQueue::new();
-            let pool_state = CommandPoolState::new(gpu, compute_family, initial_cmds, returned_rx)?;
+            let (copy_back_tx, copy_backs, returned_rx) = CopyBackQueue::new();
+            let pool_state = CommandPoolState::new(
+                gpu,
+                compute_family,
+                initial_cmds,
+                copy_back_tx,
+                returned_rx,
+            )?;
             let query_pool = query_pool_guard.take();
 
             let queue = Arc::new(VulkanQueue {
@@ -1551,7 +1558,7 @@ impl VulkanStream {
                 lane_gate: SubmitGate::new(),
                 pool_state: UnsafeCell::new(pool_state),
                 allocated_cmds: AtomicUsize::new(initial_cmds),
-                copy_backs: Arc::new(copy_backs),
+                copy_backs,
                 retires: Arc::new(RetireQueue::new()),
             });
 

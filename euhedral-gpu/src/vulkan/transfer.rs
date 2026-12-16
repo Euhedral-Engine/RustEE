@@ -2,15 +2,18 @@
 //! retirement-coupled host copy-back queue.
 //!
 //! Thread safety: [`FillPatternLut`] and [`CopyBackQueue`] are `Send + Sync` (lock-free on hot
-//! paths, safe inside a `HotScope`). [`CopyBackChunk`] and [`PendingCopyBack`] are `Send`.
+//! paths, safe inside a `HotScope`). [`CopyBackProducer`], [`CopyBackChunk`], and
+//! [`PendingCopyBack`] are `Send`.
 
 use std::fmt;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use euhedral_core::utils::spin_wait::await_while;
-use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, PlainQueue, Producer, Single};
+use euhedral_data_structures::queues::{
+    Consumer, MpscQueue, Multi, PlainQueue, Producer, Single, SpscQueue,
+};
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_memory::vulkan::{
     BufferRegion, StagingChunk, StagingRing, StagingRingOptions, VulkanDevice, VulkanError, vk,
@@ -266,13 +269,13 @@ impl CopyBackSource for StagingChunk {
 
 /// One staged host-copy segment queued for retirement-coupled copy into user memory `dst`.
 pub struct CopyBackChunk<C> {
-    pub chunk: C,
-    pub dst: *mut u8,
-    pub len: usize,
+    chunk: C,
+    dst: *mut u8,
+    len: usize,
 }
 
-// SAFETY: `LaneEnqueue::copy_to_host` requires `[dst, dst + len)` to be valid, writable,
-// unaliased, and live until retirement completes; `C` is `Send` and exclusively owned here.
+// SAFETY: `CopyBackChunk::new` requires `[dst, dst + len)` to be valid, writable, unaliased, and
+// live until retirement completes or `discard_all` returns; `C` is `Send` and exclusively owned.
 unsafe impl<C: Send> Send for CopyBackChunk<C> {}
 
 impl<C: fmt::Debug> fmt::Debug for CopyBackChunk<C> {
@@ -285,12 +288,71 @@ impl<C: fmt::Debug> fmt::Debug for CopyBackChunk<C> {
     }
 }
 
+impl<C: CopyBackSource> CopyBackChunk<C> {
+    /// Creates a copy-back segment targeting `[dst, dst + len)` from `chunk`.
+    ///
+    /// Returns `Err(GpuError::Invalid)` if `len > 0 && dst.is_null()` or if `len` exceeds
+    /// `chunk.as_bytes().len()`.
+    ///
+    /// # Safety
+    /// When `len > 0`, `[dst, dst + len)` must point to a valid, writable, non-aliasing host
+    /// allocation that remains live until the owning [`CopyBackQueue`] either advances
+    /// [`CopyBackQueue::visible_completed`] to or past this entry's sequence or completes
+    /// [`CopyBackQueue::discard_all`].
+    pub unsafe fn new(chunk: C, dst: *mut u8, len: usize) -> Result<Self, GpuError> {
+        if len > 0 && dst.is_null() {
+            return Err(GpuError::Invalid(
+                "copy-back destination host pointer must not be null for non-zero length".into(),
+            ));
+        }
+        let cap = chunk.as_bytes().len();
+        if len > cap {
+            return Err(GpuError::Invalid(format!(
+                "copy-back length {len} exceeds staging chunk length {cap}"
+            )));
+        }
+        Ok(Self { chunk, dst, len })
+    }
+}
+
+impl<C> CopyBackChunk<C> {
+    /// Borrows the underlying staging chunk.
+    pub fn chunk(&self) -> &C {
+        &self.chunk
+    }
+
+    /// Returns the destination host pointer.
+    pub fn dst(&self) -> *mut u8 {
+        self.dst
+    }
+
+    /// Returns the byte count copied into [`dst`](Self::dst).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when `len == 0`.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Consumes this segment and returns the underlying staging chunk.
+    pub fn into_chunk(self) -> C {
+        self.chunk
+    }
+}
+
 /// All staged host-copy segments belonging to one submission at timeline sequence `seq`.
 #[derive(Debug)]
 pub struct PendingCopyBack<C> {
     pub seq: u64,
     pub chunks: Vec<CopyBackChunk<C>>,
 }
+
+/// Sticky high bit folded into [`CopyBackQueue::pending_state`] once [`CopyBackQueue::discard_all`]
+/// marks the queue failed, ensuring `pending_state` is permanently non-zero after failure begins.
+const FAILED_BIT: usize = 1usize << (usize::BITS - 1);
+const PENDING_MASK: usize = !FAILED_BIT;
 
 struct CopyBackState<C> {
     incoming_rx: Consumer<PendingCopyBack<C>, Single>,
@@ -318,42 +380,103 @@ impl<C> CopyBackState<C> {
     }
 }
 
+/// Single-producer handle for enqueuing retirement-coupled host copy-backs into a
+/// [`CopyBackQueue`].
+///
+/// Thread safety: `Send` and `!Sync` (enforces single-producer submission at compile time).
+pub struct CopyBackProducer<C: CopyBackSource> {
+    incoming_tx: Producer<PendingCopyBack<C>, Single>,
+    queue: Arc<CopyBackQueue<C>>,
+}
+
+impl<C: CopyBackSource> fmt::Debug for CopyBackProducer<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CopyBackProducer")
+            .field("queue", &self.queue)
+            .finish()
+    }
+}
+
+impl<C: CopyBackSource> CopyBackProducer<C> {
+    /// Enqueues a pending copy-back for submission sequence `entry.seq`.
+    ///
+    /// If [`CopyBackQueue::discard_all`] has already marked the queue failed, returns all chunks
+    /// to the return channel immediately without writing to any destination pointer.
+    ///
+    /// # Safety
+    /// - Every [`CopyBackChunk`] in `entry.chunks` must hold a valid, writable, non-aliasing host
+    ///   destination range `[dst, dst + len)` that remains live until either
+    ///   [`CopyBackQueue::visible_completed`] reaches `entry.seq` or
+    ///   [`CopyBackQueue::discard_all`] returns.
+    /// - `push` for `entry.seq` must happen-before any thread calls
+    ///   [`CopyBackQueue::drain_through`] with `hw_completed >= entry.seq`.
+    pub unsafe fn push(&mut self, entry: PendingCopyBack<C>) {
+        // Atomically increment pending count only while `FAILED_BIT` is clear, guarding against
+        // overflowing into `FAILED_BIT`. Incrementing before offering ensures `drain_through`'s
+        // fast path cannot observe `pending_state == 0` once `entry.seq` becomes visible.
+        let reserved =
+            self.queue
+                .pending_state
+                .try_update(Ordering::SeqCst, Ordering::Acquire, |cur| {
+                    if (cur & FAILED_BIT) != 0 {
+                        return None;
+                    }
+                    let count = cur & PENDING_MASK;
+                    assert!(count < PENDING_MASK, "CopyBackQueue pending count overflow");
+                    Some(cur + 1)
+                });
+        if reserved.is_err() {
+            for seg in entry.chunks {
+                let _ = self.queue.returned_tx.offer(seg.into_chunk());
+            }
+            return;
+        }
+
+        let seq = entry.seq;
+        // Unbounded SPSC queue never refuses and has zero multi-producer slot holes.
+        let _ = self.incoming_tx.offer(entry);
+        self.queue.incoming_epoch.fetch_add(1, Ordering::SeqCst);
+        if self.queue.is_failed_seq_cst() || seq <= self.queue.max_hw.load(Ordering::SeqCst) {
+            self.queue.drain_loop();
+        }
+    }
+}
+
 /// Lock-free retirement-coupled queue copying finished device-to-host staging chunks into caller
 /// destination buffers before advancing [`visible_completed`](Self::visible_completed).
 ///
 /// Thread safety: `Send + Sync`, lock-free on hot paths, and safe inside a `HotScope`.
-/// Callers must call [`push`](Self::push) for sequence `seq` before any thread calls
-/// [`drain_through`](Self::drain_through) with `hw_completed >= seq`.
+/// Submissions enter through the single-owner [`CopyBackProducer`] returned by [`new`](Self::new).
 pub struct CopyBackQueue<C: CopyBackSource> {
-    incoming_tx: Producer<PendingCopyBack<C>, Multi>,
     returned_tx: Producer<C, Multi>,
     incoming_epoch: AtomicU64,
     max_hw: AtomicU64,
     visible_completed: AtomicU64,
-    pending_count: AtomicUsize,
-    failed: AtomicBool,
+    /// Low bits hold the pending entry count; `FAILED_BIT` is permanently set on `discard_all`.
+    pending_state: AtomicUsize,
     state: ClaimCell<CopyBackState<C>>,
 }
 
 impl<C: CopyBackSource> fmt::Debug for CopyBackQueue<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = self.pending_state.load(Ordering::Relaxed);
         f.debug_struct("CopyBackQueue")
             .field(
                 "visible_completed",
                 &self.visible_completed.load(Ordering::Relaxed),
             )
             .field("max_hw", &self.max_hw.load(Ordering::Relaxed))
-            .field("pending_count", &self.pending_count.load(Ordering::Relaxed))
-            .field("failed", &self.failed.load(Ordering::Relaxed))
+            .field("pending_count", &(state & PENDING_MASK))
+            .field("failed", &((state & FAILED_BIT) != 0))
             .finish()
     }
 }
 
 impl<C: CopyBackSource> CopyBackQueue<C> {
-    /// Creates an empty queue paired with the single-consumer channel receiving spent chunks after
-    /// copy-back (or fault discard).
-    pub fn new() -> (Self, Consumer<C, Single>) {
-        let incoming = MpscQueue::new(32);
+    /// Creates an empty queue paired with its single-owner [`CopyBackProducer`] and the
+    /// single-consumer channel receiving spent chunks after copy-back (or fault discard).
+    pub fn new() -> (CopyBackProducer<C>, Arc<Self>, Consumer<C, Single>) {
+        let incoming = SpscQueue::new(32);
         let incoming_tx = incoming.producer();
         let incoming_rx = incoming.consumer();
 
@@ -361,22 +484,24 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
         let returned_tx = returned.producer();
         let returned_rx = returned.consumer();
 
-        let queue = Self {
-            incoming_tx,
+        let queue = Arc::new(Self {
             returned_tx,
             incoming_epoch: AtomicU64::new(0),
             max_hw: AtomicU64::new(0),
             visible_completed: AtomicU64::new(0),
-            pending_count: AtomicUsize::new(0),
-            failed: AtomicBool::new(false),
+            pending_state: AtomicUsize::new(0),
             state: ClaimCell::new(CopyBackState {
                 incoming_rx,
                 pending: PlainQueue::new(16),
                 max_seq: 0,
                 ordered: true,
             }),
+        });
+        let producer = CopyBackProducer {
+            incoming_tx,
+            queue: queue.clone(),
         };
-        (queue, returned_rx)
+        (producer, queue, returned_rx)
     }
 
     /// Returns the highest timeline sequence for which all queued copy-backs have already been
@@ -387,34 +512,16 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
 
     /// Returns `true` when at least one copy-back entry is still pending.
     pub fn has_pending(&self) -> bool {
-        self.pending_count.load(Ordering::Acquire) != 0
+        (self.pending_state.load(Ordering::Acquire) & PENDING_MASK) != 0
     }
 
     /// Returns `true` once [`discard_all`](Self::discard_all) has marked the queue failed.
     pub fn is_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        (self.pending_state.load(Ordering::Acquire) & FAILED_BIT) != 0
     }
 
-    /// Enqueues a pending copy-back for submission sequence `entry.seq`.
-    ///
-    /// If [`discard_all`](Self::discard_all) has already marked the queue failed, returns all
-    /// chunks to the return channel immediately without writing to any destination pointer.
-    pub fn push(&self, entry: PendingCopyBack<C>) {
-        if self.failed.load(Ordering::Acquire) {
-            for seg in entry.chunks {
-                let _ = self.returned_tx.offer(seg.chunk);
-            }
-            return;
-        }
-        let seq = entry.seq;
-        // Increment before offering so `drain_through`'s fast path cannot observe `pending_count == 0`
-        // once `entry.seq` becomes visible through `TimelineState::issued`.
-        self.pending_count.fetch_add(1, Ordering::SeqCst);
-        let _ = self.incoming_tx.offer(entry);
-        self.incoming_epoch.fetch_add(1, Ordering::SeqCst);
-        if self.failed.load(Ordering::SeqCst) || seq <= self.max_hw.load(Ordering::SeqCst) {
-            self.drain_loop();
-        }
+    fn is_failed_seq_cst(&self) -> bool {
+        (self.pending_state.load(Ordering::SeqCst) & FAILED_BIT) != 0
     }
 
     /// Completes all pending copy-backs with `seq <= hw_completed`, advances
@@ -424,7 +531,8 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
     /// Lock-free and non-blocking: if another thread is actively copying, returns the already
     /// published `visible_completed` watermark rather than blocking.
     pub fn drain_through(&self, hw_completed: u64) -> u64 {
-        if self.failed.load(Ordering::Acquire) {
+        let state = self.pending_state.load(Ordering::Acquire);
+        if (state & FAILED_BIT) != 0 {
             self.drain_loop();
             return self.visible_completed.load(Ordering::Acquire);
         }
@@ -432,7 +540,8 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
         if hw_completed <= vis {
             return vis;
         }
-        if self.pending_count.load(Ordering::Acquire) == 0 {
+        // Single atomic load proves both `!failed` (`FAILED_BIT == 0`) and zero pending entries.
+        if state == 0 {
             let prev = self
                 .visible_completed
                 .fetch_max(hw_completed, Ordering::Release);
@@ -446,7 +555,9 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
     /// Marks the queue failed on device loss or poison, waits for any active copy turn to exit,
     /// and discards all pending entries without writing to any destination pointer.
     pub fn discard_all(&self) {
-        self.failed.store(true, Ordering::SeqCst);
+        // Set `FAILED_BIT` strictly before discarding any entry so `pending_state` is permanently
+        // non-zero and `drain_through`'s fast path can never observe `state == 0` after failure.
+        self.pending_state.fetch_or(FAILED_BIT, Ordering::SeqCst);
         loop {
             let mut guard = loop {
                 if let Some(guard) = self.state.try_claim() {
@@ -473,10 +584,13 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
             let Some(mut guard) = self.state.try_claim() else {
                 return;
             };
+            // Load `target_hw` strictly BEFORE `seen_epoch` and `guard.ingest()` so every entry
+            // whose push happened-before `max_hw` reached `target_hw` is guaranteed to be ingested
+            // before `visible_completed` can advance to `target_hw`.
+            let target_hw = self.max_hw.load(Ordering::Acquire);
             let seen_epoch = self.incoming_epoch.load(Ordering::Acquire);
             guard.ingest();
-            let mut failed = self.failed.load(Ordering::Acquire);
-            let target_hw = self.max_hw.load(Ordering::Acquire);
+            let mut failed = self.is_failed();
 
             if failed {
                 while let Some(entry) = guard.pending.poll() {
@@ -486,7 +600,7 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
                 guard.max_seq = 0;
             } else {
                 failed = self.copy_ready(&mut guard, target_hw);
-                if !failed {
+                if !failed && !self.is_failed() {
                     self.visible_completed
                         .fetch_max(target_hw, Ordering::Release);
                 }
@@ -495,7 +609,7 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
 
             if self.incoming_epoch.load(Ordering::SeqCst) != seen_epoch
                 || (!failed && self.max_hw.load(Ordering::SeqCst) > target_hw)
-                || (!failed && self.failed.load(Ordering::SeqCst))
+                || (!failed && self.is_failed_seq_cst())
             {
                 continue;
             }
@@ -504,11 +618,11 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
     }
 
     /// Copies every pending entry with `seq <= target_hw` into its host destination, switching to
-    /// discard mode if `failed` is set concurrently. Returns `true` if failure was observed.
+    /// discard mode if `FAILED_BIT` is set concurrently. Returns `true` if failure was observed.
     fn copy_ready(&self, state: &mut CopyBackState<C>, target_hw: u64) -> bool {
         if state.ordered {
             while let Some(front) = state.pending.peek() {
-                if self.failed.load(Ordering::Acquire) {
+                if self.is_failed() {
                     while let Some(entry) = state.pending.poll() {
                         self.discard_entry(entry);
                     }
@@ -536,7 +650,7 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
         let mut prev_kept = 0u64;
         let mut has_kept = false;
         for _ in 0..total {
-            if self.failed.load(Ordering::Acquire) {
+            if self.is_failed() {
                 while let Some(entry) = state.pending.poll() {
                     self.discard_entry(entry);
                 }
@@ -565,31 +679,31 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
 
     fn copy_entry(&self, entry: PendingCopyBack<C>) {
         for seg in entry.chunks {
-            if seg.len > 0 {
-                let src = seg.chunk.as_bytes();
-                assert!(
-                    seg.len <= src.len(),
-                    "CopyBackChunk len {} exceeds staging slice len {}",
-                    seg.len,
-                    src.len()
-                );
-                // SAFETY: `LaneEnqueue::copy_to_host` guarantees `seg.dst` is valid for `seg.len`
-                // writable unaliased bytes and live until retirement; `entry.seq <= target_hw`
-                // guarantees the GPU write to `seg.chunk` has retired.
+            let len = seg.len;
+            let dst = seg.dst;
+            let chunk = seg.chunk;
+            if len > 0 {
+                let src = chunk.as_bytes();
+                debug_assert!(len <= src.len());
+                // SAFETY: `CopyBackChunk::new` and `CopyBackProducer::push` guarantee `[dst, dst + len)`
+                // is valid, writable, non-aliasing, and live until `visible_completed` reaches `seq`;
+                // `entry.seq <= target_hw` guarantees the GPU write to `chunk` has retired.
                 unsafe {
-                    ptr::copy_nonoverlapping(src.as_ptr(), seg.dst, seg.len);
+                    ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
                 }
             }
-            let _ = self.returned_tx.offer(seg.chunk);
+            let _ = self.returned_tx.offer(chunk);
         }
-        self.pending_count.fetch_sub(1, Ordering::Release);
+        let prev = self.pending_state.fetch_sub(1, Ordering::Release);
+        debug_assert!((prev & PENDING_MASK) > 0);
     }
 
     fn discard_entry(&self, entry: PendingCopyBack<C>) {
         for seg in entry.chunks {
             let _ = self.returned_tx.offer(seg.chunk);
         }
-        self.pending_count.fetch_sub(1, Ordering::Release);
+        let prev = self.pending_state.fetch_sub(1, Ordering::Release);
+        debug_assert!((prev & PENDING_MASK) > 0);
     }
 }
 
@@ -850,13 +964,12 @@ pub(crate) unsafe fn record_copy_to_host(
             unsafe { raw_dev.cmd_copy_buffer(cmd, src_region.buffer, staging_buf, &regions) };
             batch_len = 0;
         }
-        // SAFETY: caller guarantees `[dst, dst + bytes)` is a single live writable allocation.
+        // SAFETY: caller guarantees `[dst, dst + bytes)` is a single live writable non-aliasing
+        // allocation valid until retirement; `n <= chunk.len()` and `!dst.is_null()` were validated.
         let dst_ptr = unsafe { dst.add(host_off) };
-        scratch.dtoh_chunks.push(CopyBackChunk {
-            chunk,
-            dst: dst_ptr,
-            len: n,
-        });
+        let seg = unsafe { CopyBackChunk::new(chunk, dst_ptr, n) }
+            .expect("validated non-null dst and n <= chunk.len()");
+        scratch.dtoh_chunks.push(seg);
         host_off += n;
         dev_off += n as u64;
     }

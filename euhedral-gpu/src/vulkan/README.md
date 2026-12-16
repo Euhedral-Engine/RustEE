@@ -17,7 +17,7 @@ Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamica
   retire before dropping the last `Arc<VulkanGpu>` and `Arc<VulkanDevice>`.
 - `VulkanGpu::poll_retirements`, `VulkanQueue::poll_retirements`, `RetireQueue`, and
   `CopyBackQueue` are lock-free, non-blocking, and safe inside a `HotScope`, suitable for
-  `RetirePoolSpec::with_readiness`.
+  `RetirePoolSpec::with_readiness`. `CopyBackProducer` is `Send` and `!Sync` (single-owner submitter).
 - `MemoryBarrier`, `MemsetSpan`, and `MemsetPlan` are `Copy + Send + Sync`.
 - `FillPatternLut`, `VulkanKernel`, and `VulkanModule` are `Send + Sync`; `VulkanGraph` is `Send`
   and `!Sync`.

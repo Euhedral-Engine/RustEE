@@ -22,8 +22,8 @@ pub use module::{VulkanKernel, VulkanModule};
 pub use retire::{PendingRetire, RetireQueue, RetireTarget};
 pub use stream::{VulkanEnqueue, VulkanLaneEnqueue, VulkanQueue, VulkanStream};
 pub use transfer::{
-    COPY_REGION_BATCH, CopyBackChunk, CopyBackQueue, CopyBackSource, FILL_PATTERN_LUT_BYTES,
-    FillPatternLut, MemsetPlan, MemsetSpan, PendingCopyBack, plan_memset,
+    COPY_REGION_BATCH, CopyBackChunk, CopyBackProducer, CopyBackQueue, CopyBackSource,
+    FILL_PATTERN_LUT_BYTES, FillPatternLut, MemsetPlan, MemsetSpan, PendingCopyBack, plan_memset,
 };
 
 /// Compiles the examples in the module README as doctests.

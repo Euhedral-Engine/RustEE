@@ -300,8 +300,9 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
         VulkanEnqueue, VulkanLaneEnqueue, VulkanQueue, VulkanStream,
     };
     use euhedral_gpu::vulkan::transfer::{
-        COPY_REGION_BATCH, CopyBackChunk, CopyBackQueue, CopyBackSource, FILL_PATTERN_LUT_BYTES,
-        FillPatternLut, MemsetPlan, MemsetSpan, PendingCopyBack, plan_memset,
+        COPY_REGION_BATCH, CopyBackChunk, CopyBackProducer, CopyBackQueue, CopyBackSource,
+        FILL_PATTERN_LUT_BYTES, FillPatternLut, MemsetPlan, MemsetSpan, PendingCopyBack,
+        plan_memset,
     };
     use euhedral_gpu::vulkan::vk;
     use euhedral_memory::vulkan::VulkanError;
@@ -356,8 +357,23 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
             &[]
         }
     }
-    let (copy_backs, _rx) = CopyBackQueue::<DummyChunk>::new();
+    let (mut producer, copy_backs, _rx) = CopyBackQueue::<DummyChunk>::new();
     assert_eq!(copy_backs.visible_completed(), 0);
+    // SAFETY: zero-length chunk accesses no destination bytes.
+    let seg = unsafe { CopyBackChunk::new(DummyChunk, std::ptr::null_mut(), 0) }.unwrap();
+    assert_eq!(seg.len(), 0);
+    assert!(seg.is_empty());
+    assert!(seg.dst().is_null());
+    let _ = seg.chunk();
+    let _ = seg.into_chunk();
+    // SAFETY: empty chunks list accesses no destination memory.
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 1,
+            chunks: Vec::new(),
+        });
+    }
+    assert_eq!(copy_backs.drain_through(1), 1);
 
     let names = [
         std::any::type_name::<VulkanGpu>(),
@@ -372,6 +388,7 @@ fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
         std::any::type_name::<PendingRetire>(),
         std::any::type_name::<RetireTarget>(),
         std::any::type_name::<FillPatternLut>(),
+        std::any::type_name::<CopyBackProducer<DummyChunk>>(),
         std::any::type_name::<CopyBackChunk<DummyChunk>>(),
         std::any::type_name::<PendingCopyBack<DummyChunk>>(),
     ];

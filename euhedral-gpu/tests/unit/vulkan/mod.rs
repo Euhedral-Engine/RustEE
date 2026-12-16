@@ -58,6 +58,7 @@ fn vulkan_types_have_expected_thread_safety_bounds() {
     assert_send_sync::<VulkanModule>();
     assert_send_sync::<FillPatternLut>();
     assert_send_sync::<CopyBackQueue<TestChunk>>();
+    assert_send::<CopyBackProducer<TestChunk>>();
     assert_send::<CopyBackChunk<TestChunk>>();
     assert_send::<PendingCopyBack<TestChunk>>();
     assert_send::<VulkanStream>();
@@ -746,9 +747,110 @@ fn plan_memset_splits_aligned_unaligned_edges_and_rejects_overflow() {
     );
 }
 
+#[derive(Debug)]
+struct ArmedGatedChunk {
+    id: usize,
+    data: Vec<u8>,
+    armed: Arc<AtomicBool>,
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl CopyBackSource for ArmedGatedChunk {
+    fn as_bytes(&self) -> &[u8] {
+        if self.armed.load(Ordering::Acquire) {
+            self.entered.store(true, Ordering::Release);
+            while !self.release.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < self.deadline,
+                    "armed gated chunk {} timed out waiting for release",
+                    self.id
+                );
+                std::thread::yield_now();
+            }
+        }
+        &self.data
+    }
+}
+
+#[test]
+fn copy_back_chunk_new_validates_null_and_length_bounds() {
+    // Zero-length chunk allows null destination pointer.
+    // SAFETY: zero-length copy accesses no memory.
+    let empty = unsafe {
+        CopyBackChunk::new(
+            TestChunk {
+                id: 1,
+                data: vec![1, 2, 3],
+            },
+            std::ptr::null_mut(),
+            0,
+        )
+    }
+    .unwrap();
+    assert_eq!(empty.len(), 0);
+    assert!(empty.is_empty());
+    assert!(empty.dst().is_null());
+    assert_eq!(empty.chunk().id, 1);
+    assert_eq!(empty.into_chunk().id, 1);
+
+    // Non-zero length with null pointer is refused.
+    // SAFETY: rejected before any dereference.
+    let null_err = unsafe {
+        CopyBackChunk::new(
+            TestChunk {
+                id: 2,
+                data: vec![1, 2, 3],
+            },
+            std::ptr::null_mut(),
+            2,
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(null_err, GpuError::Invalid(_)));
+
+    // Length exceeding staging chunk capacity is refused.
+    let mut dst = [0u8; 8];
+    // SAFETY: `dst` is valid for 8 bytes; rejected before any dereference.
+    let oob_err = unsafe {
+        CopyBackChunk::new(
+            TestChunk {
+                id: 3,
+                data: vec![1, 2, 3],
+            },
+            dst.as_mut_ptr(),
+            4,
+        )
+    }
+    .unwrap_err();
+    assert!(
+        matches!(oob_err, GpuError::Invalid(ref msg) if msg.contains('4') && msg.contains('3'))
+    );
+
+    // Valid non-zero chunk exposes exact getters.
+    // SAFETY: `dst` stays live for the test and is not aliased.
+    let valid = unsafe {
+        CopyBackChunk::new(
+            TestChunk {
+                id: 4,
+                data: vec![9, 8, 7],
+            },
+            dst.as_mut_ptr(),
+            3,
+        )
+    }
+    .unwrap();
+    assert_eq!(valid.len(), 3);
+    assert!(!valid.is_empty());
+    assert_eq!(valid.dst(), dst.as_mut_ptr());
+    assert_eq!(valid.chunk().id, 4);
+    assert_eq!(valid.into_chunk().id, 4);
+}
+
 #[test]
 fn copy_back_queue_ordered_and_out_of_order_completion_and_chunk_return() {
-    let (queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
+    let (mut producer, queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
     assert_eq!(queue.visible_completed(), 0);
     assert!(!queue.has_pending());
     assert!(!queue.is_failed());
@@ -760,39 +862,46 @@ fn copy_back_queue_ordered_and_out_of_order_completion_and_chunk_return() {
     // Multi-chunk ordered entries at seq 3 and seq 4.
     let mut dst3 = [0u8; 6];
     let mut dst4 = [0u8; 4];
-    queue.push(PendingCopyBack {
-        seq: 3,
-        chunks: vec![
-            CopyBackChunk {
-                chunk: TestChunk {
-                    id: 10,
-                    data: vec![1, 2, 3, 99],
-                },
-                dst: dst3.as_mut_ptr(),
-                len: 3,
-            },
-            CopyBackChunk {
-                chunk: TestChunk {
-                    id: 11,
-                    data: vec![4, 5, 6],
-                },
-                // SAFETY: `dst3` has length 6.
-                dst: unsafe { dst3.as_mut_ptr().add(3) },
-                len: 3,
-            },
-        ],
-    });
-    queue.push(PendingCopyBack {
-        seq: 4,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 12,
-                data: vec![7, 8, 9, 10],
-            },
-            dst: dst4.as_mut_ptr(),
-            len: 4,
-        }],
-    });
+    // SAFETY: `dst3` and `dst4` are live, disjoint, and remain valid until drained below.
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 3,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 10,
+                        data: vec![1, 2, 3, 99],
+                    },
+                    dst3.as_mut_ptr(),
+                    3,
+                )
+                .unwrap(),
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 11,
+                        data: vec![4, 5, 6],
+                    },
+                    dst3.as_mut_ptr().add(3),
+                    3,
+                )
+                .unwrap(),
+            ],
+        });
+        producer.push(PendingCopyBack {
+            seq: 4,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 12,
+                        data: vec![7, 8, 9, 10],
+                    },
+                    dst4.as_mut_ptr(),
+                    4,
+                )
+                .unwrap(),
+            ],
+        });
+    }
     assert!(queue.has_pending());
 
     // Partial drain through seq 3 copies only seq 3 and returns only chunks 10 and 11.
@@ -815,39 +924,51 @@ fn copy_back_queue_ordered_and_out_of_order_completion_and_chunk_return() {
     let mut dst6 = [0u8; 2];
     let mut dst7 = [0u8; 2];
     let mut dst8 = [0u8; 2];
-    queue.push(PendingCopyBack {
-        seq: 8,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 28,
-                data: vec![0x81, 0x82],
-            },
-            dst: dst8.as_mut_ptr(),
-            len: 2,
-        }],
-    });
-    queue.push(PendingCopyBack {
-        seq: 6,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 26,
-                data: vec![0x61, 0x62],
-            },
-            dst: dst6.as_mut_ptr(),
-            len: 2,
-        }],
-    });
-    queue.push(PendingCopyBack {
-        seq: 7,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 27,
-                data: vec![0x71, 0x72],
-            },
-            dst: dst7.as_mut_ptr(),
-            len: 2,
-        }],
-    });
+    // SAFETY: `dst6`, `dst7`, and `dst8` are live, disjoint, and drained before drop.
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 8,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 28,
+                        data: vec![0x81, 0x82],
+                    },
+                    dst8.as_mut_ptr(),
+                    2,
+                )
+                .unwrap(),
+            ],
+        });
+        producer.push(PendingCopyBack {
+            seq: 6,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 26,
+                        data: vec![0x61, 0x62],
+                    },
+                    dst6.as_mut_ptr(),
+                    2,
+                )
+                .unwrap(),
+            ],
+        });
+        producer.push(PendingCopyBack {
+            seq: 7,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 27,
+                        data: vec![0x71, 0x72],
+                    },
+                    dst7.as_mut_ptr(),
+                    2,
+                )
+                .unwrap(),
+            ],
+        });
+    }
 
     assert_eq!(queue.drain_through(6), 6);
     assert_eq!(dst6, [0x61, 0x62]);
@@ -871,45 +992,57 @@ fn copy_back_queue_ordered_and_out_of_order_completion_and_chunk_return() {
 
 #[test]
 fn copy_back_queue_fault_discard_never_overwrites_dst_and_returns_chunks() {
-    let (queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
+    let (mut producer, queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
     let mut dst1 = [0xEEu8; 4];
     let mut dst2 = [0xEEu8; 4];
     let mut dst3 = [0xEEu8; 4];
     let mut dst4 = [0xEEu8; 4];
 
-    queue.push(PendingCopyBack {
-        seq: 1,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 1,
-                data: vec![0xAA; 4],
-            },
-            dst: dst1.as_mut_ptr(),
-            len: 4,
-        }],
-    });
-    queue.push(PendingCopyBack {
-        seq: 2,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 2,
-                data: vec![0xBB; 4],
-            },
-            dst: dst2.as_mut_ptr(),
-            len: 4,
-        }],
-    });
-    queue.push(PendingCopyBack {
-        seq: 3,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 3,
-                data: vec![0xCC; 4],
-            },
-            dst: dst3.as_mut_ptr(),
-            len: 4,
-        }],
-    });
+    // SAFETY: `dst1..dst3` are live, disjoint, and settled before drop.
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 1,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 1,
+                        data: vec![0xAA; 4],
+                    },
+                    dst1.as_mut_ptr(),
+                    4,
+                )
+                .unwrap(),
+            ],
+        });
+        producer.push(PendingCopyBack {
+            seq: 2,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 2,
+                        data: vec![0xBB; 4],
+                    },
+                    dst2.as_mut_ptr(),
+                    4,
+                )
+                .unwrap(),
+            ],
+        });
+        producer.push(PendingCopyBack {
+            seq: 3,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 3,
+                        data: vec![0xCC; 4],
+                    },
+                    dst3.as_mut_ptr(),
+                    4,
+                )
+                .unwrap(),
+            ],
+        });
+    }
 
     // Complete seq 1 normally before the fault.
     assert_eq!(queue.drain_through(1), 1);
@@ -925,17 +1058,23 @@ fn copy_back_queue_fault_discard_never_overwrites_dst_and_returns_chunks() {
     assert_eq!(dst3, [0xEE; 4]);
 
     // Late push after discard also returns its chunk without touching dst4.
-    queue.push(PendingCopyBack {
-        seq: 4,
-        chunks: vec![CopyBackChunk {
-            chunk: TestChunk {
-                id: 4,
-                data: vec![0xDD; 4],
-            },
-            dst: dst4.as_mut_ptr(),
-            len: 4,
-        }],
-    });
+    // SAFETY: `dst4` is live for this call (and will not be touched after `discard_all`).
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 4,
+            chunks: vec![
+                CopyBackChunk::new(
+                    TestChunk {
+                        id: 4,
+                        data: vec![0xDD; 4],
+                    },
+                    dst4.as_mut_ptr(),
+                    4,
+                )
+                .unwrap(),
+            ],
+        });
+    }
     assert_eq!(dst4, [0xEE; 4]);
 
     // Subsequent drain_through does not advance visible_completed past 1 or touch dst.
@@ -955,13 +1094,321 @@ fn copy_back_queue_fault_discard_never_overwrites_dst_and_returns_chunks() {
 }
 
 #[test]
+fn copy_back_queue_drain_does_not_overtake_concurrent_push_and_hw_advance() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut producer, queue, mut returned_rx) = CopyBackQueue::<ArmedGatedChunk>::new();
+
+    let mut dst1 = [0xEEu8; 4];
+    let mut dst2 = [0xEEu8; 4];
+
+    let armed1 = Arc::new(AtomicBool::new(false));
+    let entered1 = Arc::new(AtomicBool::new(false));
+    let release1 = Arc::new(AtomicBool::new(false));
+    let armed2 = Arc::new(AtomicBool::new(false));
+    let entered2 = Arc::new(AtomicBool::new(false));
+    let release2 = Arc::new(AtomicBool::new(false));
+
+    struct ReleasePair<'a>(&'a AtomicBool, &'a AtomicBool);
+    impl Drop for ReleasePair<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            self.1.store(true, Ordering::Release);
+        }
+    }
+
+    // SAFETY: `dst1` stays live across the scope until drained.
+    let seg1 = unsafe {
+        CopyBackChunk::new(
+            ArmedGatedChunk {
+                id: 1,
+                data: vec![0x11; 4],
+                armed: armed1.clone(),
+                entered: entered1.clone(),
+                release: release1.clone(),
+                deadline,
+            },
+            dst1.as_mut_ptr(),
+            4,
+        )
+    }
+    .unwrap();
+    armed1.store(true, Ordering::Release);
+    // SAFETY: `dst1` is live and unaliased until `visible_completed` reaches 1.
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 1,
+            chunks: vec![seg1],
+        });
+    }
+
+    std::thread::scope(|scope| {
+        let _guard = ReleasePair(&release1, &release2);
+
+        // Thread 1 drains seq 1 and pauses inside `copy_entry` (after `guard.ingest`).
+        let q1 = queue.clone();
+        let drainer = scope.spawn(move || q1.drain_through(1));
+
+        while !entered1.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for drainer to enter seq 1 copy"
+            );
+            std::thread::yield_now();
+        }
+
+        // While Thread 1 is paused after `guard.ingest()`, push seq 2 and advance `max_hw` to 2.
+        // SAFETY: `dst2` stays live across the scope until drained.
+        let seg2 = unsafe {
+            CopyBackChunk::new(
+                ArmedGatedChunk {
+                    id: 2,
+                    data: vec![0x22; 4],
+                    armed: armed2.clone(),
+                    entered: entered2.clone(),
+                    release: release2.clone(),
+                    deadline,
+                },
+                dst2.as_mut_ptr(),
+                4,
+            )
+        }
+        .unwrap();
+        armed2.store(true, Ordering::Release);
+        // SAFETY: `dst2` is live and unaliased until `visible_completed` reaches 2.
+        unsafe {
+            producer.push(PendingCopyBack {
+                seq: 2,
+                chunks: vec![seg2],
+            });
+        }
+        // Contended poller sets `max_hw = 2` and must return `0` (not `2`).
+        assert_eq!(queue.drain_through(2), 0);
+        assert_eq!(queue.visible_completed(), 0);
+        assert_eq!(dst2, [0xEE; 4]);
+
+        // Release seq 1: Thread 1 finishes seq 1, publishes `visible_completed = 1` (never 2),
+        // then loops to ingest seq 2 and pauses inside seq 2's copy.
+        release1.store(true, Ordering::Release);
+        while !entered2.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for drainer to loop and enter seq 2 copy"
+            );
+            std::thread::yield_now();
+        }
+
+        // With `max_hw == 2` and seq 2 mid-copy, `visible_completed` MUST remain 1 until `dst2` is written.
+        assert_eq!(queue.visible_completed(), 1);
+        assert_eq!(dst1, [0x11; 4]);
+        assert_eq!(dst2, [0xEE; 4]);
+
+        release2.store(true, Ordering::Release);
+        assert_eq!(drainer.join().unwrap(), 2);
+    });
+
+    assert_eq!(queue.visible_completed(), 2);
+    assert_eq!(dst1, [0x11; 4]);
+    assert_eq!(dst2, [0x22; 4]);
+    let mut returned = HashSet::new();
+    returned_rx.drain(
+        |c| {
+            assert!(returned.insert(c.id));
+        },
+        u64::MAX,
+    );
+    assert_eq!(returned, HashSet::from([1, 2]));
+}
+
+#[test]
+fn copy_back_queue_discard_all_prevents_fast_path_and_concurrent_drain_from_advancing_visible() {
+    let deadline = Instant::now() + Duration::from_secs(10);
+
+    struct ReleaseFlag<'a>(&'a AtomicBool);
+    impl Drop for ReleaseFlag<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    // 1. Deterministic gated test: while Thread 1 is paused copying seq 1, Thread 2 calls
+    // `discard_all()` (setting FAILED_BIT and waiting for Thread 1 to exit). Concurrent and
+    // post-discard `drain_through` calls must NEVER advance `visible_completed` past discarded seq 2.
+    let (mut producer, queue, mut returned_rx) = CopyBackQueue::<ArmedGatedChunk>::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let mut dst1 = [0xEEu8; 4];
+    let mut dst2 = [0xEEu8; 4];
+
+    // SAFETY: `dst1` and `dst2` stay live across the scope until drained/discarded.
+    let seg1 = unsafe {
+        CopyBackChunk::new(
+            ArmedGatedChunk {
+                id: 1,
+                data: vec![0x11; 4],
+                armed: armed.clone(),
+                entered: entered.clone(),
+                release: release.clone(),
+                deadline,
+            },
+            dst1.as_mut_ptr(),
+            4,
+        )
+    }
+    .unwrap();
+    let seg2 = unsafe {
+        CopyBackChunk::new(
+            ArmedGatedChunk {
+                id: 2,
+                data: vec![0x22; 4],
+                armed: Arc::new(AtomicBool::new(false)),
+                entered: Arc::new(AtomicBool::new(false)),
+                release: Arc::new(AtomicBool::new(true)),
+                deadline,
+            },
+            dst2.as_mut_ptr(),
+            4,
+        )
+    }
+    .unwrap();
+    armed.store(true, Ordering::Release);
+    // SAFETY: `dst1` and `dst2` are live and unaliased until `discard_all` returns.
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 1,
+            chunks: vec![seg1],
+        });
+        producer.push(PendingCopyBack {
+            seq: 2,
+            chunks: vec![seg2],
+        });
+    }
+
+    std::thread::scope(|scope| {
+        let _guard = ReleaseFlag(&release);
+        let q_drain = queue.clone();
+        let t_drain = scope.spawn(move || q_drain.drain_through(2));
+
+        while !entered.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for drainer to enter seq 1"
+            );
+            std::thread::yield_now();
+        }
+
+        let q_fail = queue.clone();
+        let t_fail = scope.spawn(move || q_fail.discard_all());
+
+        while !queue.is_failed() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for discard_all to set FAILED_BIT"
+            );
+            std::thread::yield_now();
+        }
+
+        // Concurrent drain_through while FAILED_BIT is set must not advance visible_completed.
+        assert_eq!(queue.drain_through(10), 0);
+
+        release.store(true, Ordering::Release);
+        assert_eq!(t_drain.join().unwrap(), 0);
+        t_fail.join().unwrap();
+    });
+
+    assert!(queue.is_failed());
+    assert!(!queue.has_pending());
+    assert_eq!(dst2, [0xEE; 4], "discarded seq 2 must never touch dst2");
+    assert_eq!(queue.visible_completed(), 0);
+    // Even after pending count drops to 0, FAILED_BIT keeps the fast path permanently closed.
+    assert_eq!(queue.drain_through(100), 0);
+    assert_eq!(queue.visible_completed(), 0);
+
+    let mut returned = HashSet::new();
+    returned_rx.drain(
+        |c| {
+            assert!(returned.insert(c.id));
+        },
+        u64::MAX,
+    );
+    assert_eq!(returned, HashSet::from([1, 2]));
+
+    // 2. Repeated concurrent `discard_all` vs `drain_through` race: if `dst` was not written
+    // (entry was discarded), `visible_completed` must NEVER reach `seq`.
+    for round in 0..64usize {
+        let (mut prod, q, mut rx) = CopyBackQueue::<TestChunk>::new();
+        let mut dst = [0xEEu8; 16];
+        // SAFETY: `dst` stays live until threads join and is unaliased.
+        unsafe {
+            prod.push(PendingCopyBack {
+                seq: 1,
+                chunks: vec![
+                    CopyBackChunk::new(
+                        TestChunk {
+                            id: round,
+                            data: vec![0x77; 16],
+                        },
+                        dst.as_mut_ptr(),
+                        16,
+                    )
+                    .unwrap(),
+                ],
+            });
+        }
+
+        let start = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let _rel = ReleaseFlag(&start);
+            let q1 = q.clone();
+            let s1 = start.clone();
+            let r1 = ready.clone();
+            scope.spawn(move || {
+                r1.fetch_add(1, Ordering::AcqRel);
+                while !s1.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                q1.discard_all();
+            });
+
+            let q2 = q.clone();
+            let s2 = start.clone();
+            let r2 = ready.clone();
+            scope.spawn(move || {
+                r2.fetch_add(1, Ordering::AcqRel);
+                while !s2.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                let _ = q2.drain_through(1);
+            });
+
+            while ready.load(Ordering::Acquire) < 2 {
+                assert!(Instant::now() < deadline, "race round {round} timed out");
+                std::thread::yield_now();
+            }
+            start.store(true, Ordering::Release);
+        });
+
+        let vis = q.visible_completed();
+        if vis >= 1 {
+            assert_eq!(
+                dst, [0x77; 16],
+                "round {round}: visible_completed advanced to {vis} without copying dst!"
+            );
+        }
+        let mut count = 0usize;
+        rx.drain(|_| count += 1, u64::MAX);
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
 fn copy_back_queue_concurrent_drain_publishes_bytes_before_visible_completed() {
     const ENTRIES: usize = 128;
     const BYTES: usize = 64;
     const POLLERS: usize = 4;
 
-    let (queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
-    let queue = Arc::new(queue);
+    let (mut producer, queue, mut returned_rx) = CopyBackQueue::<TestChunk>::new();
     let issued = Arc::new(AtomicU64::new(0));
     let ready = Arc::new(AtomicUsize::new(0));
     let go = Arc::new(AtomicBool::new(false));
@@ -983,8 +1430,7 @@ fn copy_back_queue_concurrent_drain_publishes_bytes_before_visible_completed() {
     std::thread::scope(|scope| {
         let _release = ReleaseGo(&go);
 
-        // Producer mimics VulkanQueue: push CopyBack BEFORE publishing `issued` with Release.
-        let pq = queue.clone();
+        // Single producer mimics VulkanQueue: push CopyBack BEFORE publishing `issued` with Release.
         let pi = issued.clone();
         let pr = ready.clone();
         let pg = go.clone();
@@ -1001,17 +1447,23 @@ fn copy_back_queue_concurrent_drain_publishes_bytes_before_visible_completed() {
             for i in 0..ENTRIES {
                 let seq = (i + 1) as u64;
                 let fill = ((i as u8).wrapping_mul(37)).wrapping_add(1);
-                pq.push(PendingCopyBack {
-                    seq,
-                    chunks: vec![CopyBackChunk {
-                        chunk: TestChunk {
+                // SAFETY: `bufs[i]` is live across the scope, disjoint from all other buffers, and
+                // `pi.store(seq, Release)` happens strictly after `push`.
+                unsafe {
+                    let seg = CopyBackChunk::new(
+                        TestChunk {
                             id: i,
                             data: vec![fill; BYTES],
                         },
-                        dst: pp[i] as *mut u8,
-                        len: BYTES,
-                    }],
-                });
+                        pp[i] as *mut u8,
+                        BYTES,
+                    )
+                    .unwrap();
+                    producer.push(PendingCopyBack {
+                        seq,
+                        chunks: vec![seg],
+                    });
+                }
                 pi.store(seq, Ordering::Release);
             }
         });
