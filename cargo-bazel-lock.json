@@ -1,5 +1,5 @@
 {
-  "checksum": "28f85d0d2cbf9afa15e2ab0b6990a60b657eb5a5c1959d6fa059bc0bd5ad7df4",
+  "checksum": "064816d078a0b54cceb2b12c3c2f700a6e07cebc4195d35594598ec58ca13209",
   "conditions": {
     "aarch64-linux-android": [
       "aarch64-linux-android"
@@ -720,7 +720,8 @@
         "crate_features": [
           "default",
           "fake",
-          "test-hooks"
+          "test-hooks",
+          "vulkan"
         ],
         "deps": {
           "common": [],

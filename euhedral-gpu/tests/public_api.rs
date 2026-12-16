@@ -151,6 +151,12 @@ fn api_helpers_and_custom_backend_constructors_work() {
     assert_eq!(raw.as_raw(), 0x1234usize);
 
     let queue = QueueId::next();
+    let mut book = euhedral_gpu::SpanBook::new(queue, 1);
+    let span = book.begin().unwrap();
+    assert_eq!(book.open(span).unwrap(), span.slot());
+    assert_eq!(book.end(span).unwrap(), span.slot());
+    assert!(matches!(book.open(span), Err(GpuError::Invalid(_))));
+    book.release(span).unwrap();
     let ok_ticket = RetireTicket::new(queue, LaneId(2), 9, 0);
     assert_eq!(ok_ticket.stream(), queue);
     assert_eq!(ok_ticket.lane(), LaneId(2));
@@ -192,6 +198,20 @@ fn fake_and_graph_cache_submodules_are_public() {
         std::any::type_name::<FakeStream>(),
     ];
     assert!(names.iter().all(|name| !name.is_empty()));
+
+    // Pin `LaneEnqueue::barrier` default no-op on owned and shared fake lanes.
+    use euhedral_gpu::{Gpu, Lane, LaneEnqueue, Stream, StreamOptions, open_shared_lanes};
+    let _barrier_fn: fn(&mut FakeEnqueue<'static>) -> Result<(), GpuError> = LaneEnqueue::barrier;
+    let gpu = FakeGpu::new();
+    let (_pool, mut streams) = gpu.open_lanes(&["a"], StreamOptions::default()).unwrap();
+    streams[0].submit(|q| q.barrier()).unwrap();
+    let shared = open_shared_lanes(&gpu, &[("b", StreamOptions::default())]).unwrap();
+    shared
+        .pool
+        .lane(LaneId(0))
+        .unwrap()
+        .submit(|q| q.barrier())
+        .unwrap();
 }
 
 #[cfg(feature = "cuda")]
@@ -263,4 +283,114 @@ fn cuda_submodules_nvrtc_helpers_and_fault_classification_are_public() {
         &euhedral_gpu::cuda::CudaGpu,
         &TiledMap,
     ) -> Result<euhedral_gpu::TensorMap, GpuError> = euhedral_gpu::TensorMap::tiled;
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_submodules_barriers_options_and_fault_classification_are_public() {
+    use euhedral_gpu::vulkan::barrier::{MemoryBarrier, record_barrier};
+    use euhedral_gpu::vulkan::device::{
+        DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE, VulkanGpu, VulkanGpuOptions,
+    };
+    use euhedral_gpu::vulkan::error::{FAULT_CALL, classify, from_vulkan, is_fault};
+    use euhedral_gpu::vulkan::graph::{VulkanGraph, VulkanSequence};
+    use euhedral_gpu::vulkan::module::{VulkanKernel, VulkanModule};
+    use euhedral_gpu::vulkan::retire::{PendingRetire, RetireQueue, RetireTarget};
+    use euhedral_gpu::vulkan::stream::{
+        VulkanEnqueue, VulkanLaneEnqueue, VulkanQueue, VulkanStream,
+    };
+    use euhedral_gpu::vulkan::transfer::{
+        COPY_REGION_BATCH, CopyBackChunk, CopyBackProducer, CopyBackQueue, CopyBackSource,
+        FILL_PATTERN_LUT_BYTES, FillPatternLut, MemsetPlan, MemsetSpan, PendingCopyBack,
+        plan_memset,
+    };
+    use euhedral_gpu::vulkan::vk;
+    use euhedral_memory::vulkan::VulkanError;
+
+    assert_eq!(DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE, 8);
+    assert_eq!(COPY_REGION_BATCH, 64);
+    assert_eq!(FILL_PATTERN_LUT_BYTES, 1024);
+    assert_eq!(
+        plan_memset(0, 4).unwrap(),
+        MemsetPlan {
+            head: None,
+            body: Some(MemsetSpan { offset: 0, size: 4 }),
+            tail: None,
+        }
+    );
+    let opts = VulkanGpuOptions::default();
+    assert!(opts.validate().is_ok());
+    assert!(
+        VulkanGpuOptions::default()
+            .with_initial_command_buffers_per_lane(0)
+            .validate()
+            .is_err()
+    );
+
+    assert_eq!(FAULT_CALL, "device work");
+    assert!(is_fault(vk::Result::ERROR_DEVICE_LOST));
+    assert!(!is_fault(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY));
+    assert!(matches!(
+        classify("vkQueueSubmit2", vk::Result::ERROR_DEVICE_LOST),
+        GpuError::Fault { .. }
+    ));
+    assert!(matches!(
+        from_vulkan(VulkanError::Invalid("bad".into())),
+        GpuError::Invalid(_)
+    ));
+
+    let barrier = MemoryBarrier::compute_to_compute();
+    assert_eq!(barrier.src_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
+    let _record: unsafe fn(&VulkanGpu, vk::CommandBuffer, MemoryBarrier) = record_barrier;
+
+    let queue = RetireQueue::new();
+    queue.drain_completed(0);
+
+    let _submit_gate: fn(&VulkanGpu, vk::Queue) -> Option<&Arc<euhedral_gpu::SubmitGate>> =
+        VulkanGpu::submit_gate;
+    let _is_device_lost: fn(&VulkanGpu) -> bool = VulkanGpu::is_device_lost;
+    let _fill_lut: fn(&VulkanGpu) -> vk::Buffer = VulkanGpu::fill_lut_buffer;
+
+    struct DummyChunk;
+    impl CopyBackSource for DummyChunk {
+        fn as_bytes(&self) -> &[u8] {
+            &[]
+        }
+    }
+    let (mut producer, copy_backs, _rx) = CopyBackQueue::<DummyChunk>::new();
+    assert_eq!(copy_backs.visible_completed(), 0);
+    // SAFETY: zero-length chunk accesses no destination bytes.
+    let seg = unsafe { CopyBackChunk::new(DummyChunk, std::ptr::null_mut(), 0) }.unwrap();
+    assert_eq!(seg.len(), 0);
+    assert!(seg.is_empty());
+    assert!(seg.dst().is_null());
+    let _ = seg.chunk();
+    let _ = seg.into_chunk();
+    // SAFETY: empty chunks list accesses no destination memory.
+    unsafe {
+        producer.push(PendingCopyBack {
+            seq: 1,
+            chunks: Vec::new(),
+        });
+    }
+    assert_eq!(copy_backs.drain_through(1), 1);
+
+    let names = [
+        std::any::type_name::<VulkanGpu>(),
+        std::any::type_name::<VulkanStream>(),
+        std::any::type_name::<VulkanQueue>(),
+        std::any::type_name::<VulkanEnqueue<'_>>(),
+        std::any::type_name::<VulkanLaneEnqueue<'_>>(),
+        std::any::type_name::<VulkanModule>(),
+        std::any::type_name::<VulkanKernel>(),
+        std::any::type_name::<VulkanGraph>(),
+        std::any::type_name::<VulkanSequence<'_>>(),
+        std::any::type_name::<PendingRetire>(),
+        std::any::type_name::<RetireTarget>(),
+        std::any::type_name::<FillPatternLut>(),
+        std::any::type_name::<CopyBackProducer<DummyChunk>>(),
+        std::any::type_name::<CopyBackChunk<DummyChunk>>(),
+        std::any::type_name::<PendingCopyBack<DummyChunk>>(),
+    ];
+    assert!(names.iter().all(|name| !name.is_empty()));
 }

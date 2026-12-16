@@ -1,0 +1,75 @@
+# vulkan
+
+Vulkan 1.2+ GPU backend (feature `vulkan`) built on `euhedral-memory`'s dynamically loaded
+`VulkanDevice`. Requires no build-time Vulkan SDK link dependency.
+
+## Thread safety
+
+- `VulkanGpu` and `VulkanQueue` are `Send + Sync`. Multiple lanes may share one physical
+  `vk::Queue`; each physical queue serializes `vkQueueSubmit2` through its own `SubmitGate`
+  (exposed via `VulkanGpu::submit_gate`).
+- `VulkanQueue` submissions (`submit`, `submit_marked`, `submit_marked_after`, `submit_held`) are
+  non-reentrant on the same lane even when `waits` is empty; do not submit to the same lane from
+  inside its own submission closure.
+- `VulkanStream` is `Send` and `!Sync` (single-owner submitter taking `&mut self`).
+- Dropping `VulkanStream` or `VulkanQueue` never blocks on the device; pools with in-flight work
+  are reclaimed non-blockingly by `VulkanGpu::poll_retirements`. Callers must let submitted work
+  retire before dropping the last `Arc<VulkanGpu>` and `Arc<VulkanDevice>`.
+- `VulkanGpu::poll_retirements`, `VulkanQueue::poll_retirements`, `RetireQueue`, and
+  `CopyBackQueue` are lock-free, non-blocking, and safe inside a `HotScope`, suitable for
+  `RetirePoolSpec::with_readiness`. `CopyBackProducer` is `Send` and `!Sync` (single-owner submitter).
+- `MemoryBarrier`, `MemsetSpan`, and `MemsetPlan` are `Copy + Send + Sync`.
+- `FillPatternLut`, `VulkanKernel`, and `VulkanModule` are `Send + Sync`; `VulkanGraph` is `Send`
+  and `!Sync`.
+
+## Transfers and barriers
+
+- Device addresses passed to `copy_to_device`, `copy_to_host`, `copy_on_device`,
+  `copy_pitched_on_device`, and `memset` resolve against `VulkanDevice::device_buffers`; unknown or
+  out-of-bounds ranges return `Err(GpuError::Invalid)`.
+- Host pointers inside `VulkanPinnedHost` slabs transfer directly with zero staging allocation.
+  Unpinned host pointers use a lazily created per-lane `StagingRing` sized by
+  `VulkanGpuOptions::default_staging_options`: requests larger than the ring return
+  `Err(GpuError::Invalid)`, transient exhaustion returns `Err(GpuError::Busy)` without leaking
+  chunks, and `copy_to_host` completes its host-side copy before retirement or marker completion
+  becomes visible (and discards pending copies without writing to `dst` on device loss or poison).
+- Independent transfers and fills never insert automatic barriers; callers place explicit
+  `barrier()` or `memory_barrier(...)` calls where a data dependency exists.
+
+## Types
+
+| Type | What it provides |
+|---|---|
+| [`VulkanGpu`](device.rs) / [`VulkanGpuOptions`](device.rs) | Opens or adopts a `VulkanDevice`, implements `Gpu`, exposes raw Vulkan handles, `submit_gate`, and `fill_lut_buffer`, and polls live-lane retirements non-blockingly (`poll_retirements`). |
+| [`VulkanQueue`](stream.rs) | Shared `Timeline` + `LaneControl` + `Lane` backed by a timeline `VkSemaphore`, reusable primary command buffers, a `CopyBackQueue`, and a `RetireQueue`. |
+| [`VulkanStream`](stream.rs) | Single-owner `Stream` adding `Kept` retention and optional timestamp `VkQueryPool` spans (`span_begin`, `span_end`, `span_poll`, `span_cancel`). |
+| [`VulkanEnqueue`](stream.rs) / [`VulkanLaneEnqueue`](stream.rs) | Submission handles implementing `copy_to_device`, `copy_to_host`, `copy_on_device`, `copy_pitched_on_device`, `memset`, `raw_stream` lending `vk::CommandBuffer`, and explicit synchronization2 barriers (`barrier`, `memory_barrier`). |
+| [`CopyBackQueue`](transfer.rs) / [`FillPatternLut`](transfer.rs) / [`plan_memset`](transfer.rs) | Lock-free retirement-coupled host copy-back queue, immutable fill-pattern LUT buffer, and `memset` alignment split planner (`MemsetPlan`, `MemsetSpan`). |
+| [`MemoryBarrier`](barrier.rs) / [`record_barrier`](barrier.rs) | Synchronization2 global memory barrier presets (`full`, `compute_to_compute`, `transfer_to_compute`, `compute_to_transfer`, `transfer_to_transfer`, `custom`) and `vkCmdPipelineBarrier2` dispatch. |
+| [`RetireQueue`](retire.rs) / [`PendingRetire`](retire.rs) / [`RetireTarget`](retire.rs) | Lock-free timeline-indexed retirement queue with `drain_completed` and `fail_all`. |
+| [`from_vulkan`](error.rs) / [`classify`](error.rs) / [`is_fault`](error.rs) | Vulkan error conversion and `VK_ERROR_DEVICE_LOST` sticky fault classification. |
+
+## Example
+
+```rust,no_run
+use euhedral_gpu::vulkan::{MemoryBarrier, VulkanGpu, VulkanGpuOptions};
+use euhedral_gpu::{Gpu, LaneEnqueue, Stream, StreamOptions};
+
+let gpu = VulkanGpu::open(0, &VulkanGpuOptions::default())?;
+let (lanes, mut streams) = gpu.open_lanes(&["compute", "copy"], StreamOptions::default())?;
+
+streams[0].submit(|q| {
+    q.barrier()?;
+    q.memory_barrier(MemoryBarrier::compute_to_compute())
+})?;
+let done = streams[0].mark()?;
+streams[1].await_marker(done)?;
+streams[1].submit(|q| q.barrier())?;
+let copy_done = streams[1].mark()?;
+
+while !lanes.reached(copy_done) {
+    gpu.poll_retirements();
+}
+assert!(lanes.reached(done));
+# Ok::<(), euhedral_gpu::GpuError>(())
+```

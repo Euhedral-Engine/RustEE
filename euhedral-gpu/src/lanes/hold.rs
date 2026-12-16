@@ -62,7 +62,7 @@ impl GraphHold {
     }
 
     /// Adds a value kept by a direct shared-lane run.
-    #[cfg(any(test, feature = "fake", feature = "cuda"))]
+    #[cfg(any(test, feature = "fake", feature = "cuda", feature = "vulkan"))]
     pub(crate) fn add_value(&mut self, value: Box<dyn Any + Send>) {
         self.direct.push(Held(value));
     }

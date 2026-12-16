@@ -17,6 +17,7 @@
 //! | [`ModuleCache`] | `module_cache` | compiled modules keyed by a content hash |
 //! | `fake::FakeGpu` (feature `fake`) | `fake` | a stepped device for tests, with no wall clock |
 //! | `cuda::CudaGpu` (feature `cuda`) | `cuda` | the CUDA backend on `euhedral-memory`'s driver and context |
+//! | `vulkan::VulkanGpu` (feature `vulkan`) | `vulkan` | the Vulkan 1.2+ backend on `euhedral-memory`'s dynamically loaded `VulkanDevice` |
 //!
 //! Every public type is also re-exported at the crate root. The README has the key concepts and a
 //! runnable example.
@@ -48,6 +49,8 @@ pub mod tensor_map;
 #[cfg(test)]
 #[path = "../tests/common/scratch.rs"]
 mod test_scratch;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 pub use api::{
     CompileOptions, DeviceAttributes, Enqueue, Gpu, Graph, Kernel, KernelOptions, Lane,
