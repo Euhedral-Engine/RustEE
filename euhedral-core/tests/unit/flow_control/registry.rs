@@ -377,6 +377,20 @@ fn wake_workers_bumps_epoch_unparks_registered_worker_and_is_lock_free() {
         }
     }
 
+    struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+    impl ReleaseOnDrop {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
     let registry = registry();
     let initial_epoch = registry.wake_epoch();
 
@@ -437,9 +451,11 @@ fn wake_workers_bumps_epoch_unparks_registered_worker_and_is_lock_free() {
     let (nested_ready_tx, nested_ready_rx) = mpsc::channel();
     let (nested_woken_tx, nested_woken_rx) = mpsc::channel();
     let (join_tx, join_rx) = mpsc::channel();
+    let (unregister_tx, unregister_rx) = mpsc::channel();
 
     thread::scope(|scope| {
         let _wake_guard = WakeOnDrop(&registry);
+        let mut unregister_guard = ReleaseOnDrop(Some(unregister_tx));
         let worker_registry = Arc::clone(&registry);
         let worker = scope.spawn(move || {
             join_rx
@@ -457,6 +473,9 @@ fn wake_workers_bumps_epoch_unparks_registered_worker_and_is_lock_free() {
                 thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
             }
             nested_woken_tx.send(worker_registry.wake_epoch()).unwrap();
+            unregister_rx
+                .recv_timeout(HANG_GUARD)
+                .expect("main thread did not release peer unregister gate");
             worker_registry.remove_thread();
         });
 
@@ -486,7 +505,10 @@ fn wake_workers_bumps_epoch_unparks_registered_worker_and_is_lock_free() {
             .recv_timeout(HANG_GUARD)
             .expect("peer worker did not report nested wakeup");
         assert_eq!(observed, epoch_before_nested + 1);
+        unregister_guard.release();
         worker.join().unwrap();
+        // Peer unregister bumps wake_epoch because the main thread is still registered.
+        assert_eq!(registry.wake_epoch(), epoch_before_nested + 2);
     });
 
     registry.remove_thread();
