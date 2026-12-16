@@ -33,6 +33,24 @@ fn sample_properties(memory_types: Vec<VulkanMemoryType>) -> VulkanDevicePropert
     }
 }
 
+fn dummy_entry() -> ash::Entry {
+    ash::Entry::from_parts_1_1(
+        ash::StaticFn::load(|_| std::ptr::null()),
+        ash::EntryFnV1_0::load(|_| std::ptr::null()),
+        ash::EntryFnV1_1::load(|_| std::ptr::null()),
+    )
+}
+
+fn dummy_instance(handle: vk::Instance) -> ash::Instance {
+    // SAFETY: dummy function pointers are never invoked when `from_raw` rejects invalid handles at entry.
+    unsafe { ash::Instance::load_with(|_| std::ptr::null(), handle) }
+}
+
+fn dummy_device(handle: vk::Device) -> ash::Device {
+    // SAFETY: dummy function pointers are never invoked when `from_raw` rejects invalid handles at entry.
+    unsafe { ash::Device::load_with(|_| std::ptr::null(), handle) }
+}
+
 #[test]
 fn options_default_and_builders_populate_expected_fields() {
     let default = VulkanDeviceOptions::default();
@@ -161,6 +179,53 @@ fn find_memory_type_prefers_preferred_flags_and_falls_back_to_required() {
 }
 
 #[test]
+fn find_memory_type_breaks_ties_by_lowest_index_even_when_unsorted() {
+    let unsorted = sample_properties(vec![
+        VulkanMemoryType {
+            index: 5,
+            heap_index: 0,
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT,
+        },
+        VulkanMemoryType {
+            index: 2,
+            heap_index: 0,
+            property_flags: vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT,
+        },
+        VulkanMemoryType {
+            index: 4,
+            heap_index: 0,
+            property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        },
+        VulkanMemoryType {
+            index: 1,
+            heap_index: 0,
+            property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        },
+    ]);
+
+    // Full match tie: index 2 beats index 5 even though index 5 appears first.
+    assert_eq!(
+        unsorted.find_memory_type(
+            u32::MAX,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+            vk::MemoryPropertyFlags::HOST_COHERENT,
+        ),
+        Some(2)
+    );
+    // Partial/required-only tie: index 1 beats index 4 even though index 4 appears first.
+    assert_eq!(
+        unsorted.find_memory_type(
+            u32::MAX,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::HOST_VISIBLE,
+        ),
+        Some(1)
+    );
+}
+
+#[test]
 fn find_memory_type_ignores_indices_above_31_without_overflow() {
     let props = sample_properties(vec![VulkanMemoryType {
         index: 32,
@@ -203,7 +268,7 @@ fn select_queue_families_prefers_dedicated_compute_and_dedicated_transfer() {
     let default_sel = select_queue_families(&families, &VulkanDeviceOptions::default()).unwrap();
     assert_eq!(
         default_sel,
-        QueueSelection {
+        VulkanQueueSelection {
             compute_family: 2,
             compute_count: 1,
             transfer_family: None,
@@ -220,7 +285,7 @@ fn select_queue_families_prefers_dedicated_compute_and_dedicated_transfer() {
     .unwrap();
     assert_eq!(
         both,
-        QueueSelection {
+        VulkanQueueSelection {
             compute_family: 2,
             compute_count: 8,
             transfer_family: Some(1),
@@ -246,7 +311,7 @@ fn select_queue_families_handles_single_family_and_missing_compute() {
     .unwrap();
     assert_eq!(
         sel,
-        QueueSelection {
+        VulkanQueueSelection {
             compute_family: 0,
             compute_count: 2,
             transfer_family: Some(0),
@@ -270,7 +335,7 @@ fn select_queue_families_handles_single_family_and_missing_compute() {
     .unwrap();
     assert_eq!(
         sel_one,
-        QueueSelection {
+        VulkanQueueSelection {
             compute_family: 0,
             compute_count: 1,
             transfer_family: None,
@@ -289,6 +354,139 @@ fn select_queue_families_handles_single_family_and_missing_compute() {
         select_queue_families(&no_compute, &VulkanDeviceOptions::default()),
         Err(VulkanError::Unsupported(_))
     ));
+}
+
+#[test]
+fn validate_raw_queue_families_rejects_out_of_range_wrong_flags_and_overflow() {
+    let families = vec![
+        VulkanQueueFamily {
+            family_index: 0,
+            queue_count: 4,
+            flags: vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+            timestamp_valid_bits: 64,
+        },
+        VulkanQueueFamily {
+            family_index: 1,
+            queue_count: 2,
+            flags: vk::QueueFlags::TRANSFER,
+            timestamp_valid_bits: 64,
+        },
+        VulkanQueueFamily {
+            family_index: 2,
+            queue_count: 1,
+            flags: vk::QueueFlags::SPARSE_BINDING,
+            timestamp_valid_bits: 0,
+        },
+    ];
+
+    // Valid separate and valid shared families succeed.
+    assert!(validate_raw_queue_families(&families, 0, 2, Some(1), 2).is_ok());
+    assert!(validate_raw_queue_families(&families, 0, 2, Some(0), 2).is_ok());
+    assert!(validate_raw_queue_families(&families, 0, 4, None, 0).is_ok());
+
+    // Out-of-range compute family.
+    let err = validate_raw_queue_families(&families, 9, 1, None, 0).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains('9')));
+
+    // Compute family without COMPUTE flag.
+    let err = validate_raw_queue_families(&families, 1, 1, None, 0).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains("COMPUTE")));
+
+    // Compute queue count exceeds family queue_count.
+    let err = validate_raw_queue_families(&families, 0, 5, None, 0).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains('5') && m.contains('4')));
+
+    // Out-of-range transfer family.
+    let err = validate_raw_queue_families(&families, 0, 1, Some(7), 1).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains('7')));
+
+    // Transfer family without TRANSFER/COMPUTE/GRAPHICS flag.
+    let err = validate_raw_queue_families(&families, 0, 1, Some(2), 1).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains("TRANSFER")));
+
+    // Transfer queue count exceeds family queue_count.
+    let err = validate_raw_queue_families(&families, 0, 1, Some(1), 3).unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains('3') && m.contains('2')));
+
+    // Combined shared compute + transfer queues exceed shared family queue_count.
+    let err = validate_raw_queue_families(&families, 0, 3, Some(0), 2).unwrap_err();
+    assert!(
+        matches!(err, VulkanError::Invalid(ref m) if m.contains('3') && m.contains('2') && m.contains('4'))
+    );
+}
+
+#[test]
+fn from_raw_rejects_null_handles_before_calling_vulkan() {
+    use vk::Handle;
+
+    let fake_instance = vk::Instance::from_raw(1);
+    let fake_device = vk::Device::from_raw(1);
+    let fake_pdev = vk::PhysicalDevice::from_raw(1);
+    let fake_queue = vk::Queue::from_raw(1);
+
+    // Null VkInstance rejected before any Vulkan API call.
+    let raw_null_inst = VulkanRawDevice {
+        entry: dummy_entry(),
+        instance: dummy_instance(vk::Instance::null()),
+        physical_device: fake_pdev,
+        device: dummy_device(fake_device),
+        compute_family: 0,
+        compute_queues: vec![fake_queue],
+        transfer_family: None,
+        transfer_queues: Vec::new(),
+        features: VulkanFeatureSupport::default(),
+    };
+    // SAFETY: `from_raw` checks null handles before invoking any Vulkan function.
+    let err = unsafe { VulkanDevice::from_raw(raw_null_inst) }.unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains("instance")));
+
+    // Null VkDevice rejected before any Vulkan API call.
+    let raw_null_dev = VulkanRawDevice {
+        entry: dummy_entry(),
+        instance: dummy_instance(fake_instance),
+        physical_device: fake_pdev,
+        device: dummy_device(vk::Device::null()),
+        compute_family: 0,
+        compute_queues: vec![fake_queue],
+        transfer_family: None,
+        transfer_queues: Vec::new(),
+        features: VulkanFeatureSupport::default(),
+    };
+    // SAFETY: `from_raw` checks null handles before invoking any Vulkan function.
+    let err = unsafe { VulkanDevice::from_raw(raw_null_dev) }.unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains("device")));
+
+    // Null VkPhysicalDevice rejected before any Vulkan API call.
+    let raw_null_pdev = VulkanRawDevice {
+        entry: dummy_entry(),
+        instance: dummy_instance(fake_instance),
+        physical_device: vk::PhysicalDevice::null(),
+        device: dummy_device(fake_device),
+        compute_family: 0,
+        compute_queues: vec![fake_queue],
+        transfer_family: None,
+        transfer_queues: Vec::new(),
+        features: VulkanFeatureSupport::default(),
+    };
+    // SAFETY: `from_raw` checks null handles before invoking any Vulkan function.
+    let err = unsafe { VulkanDevice::from_raw(raw_null_pdev) }.unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains("physical_device")));
+
+    // Null VkQueue inside compute_queues rejected before any Vulkan API call.
+    let raw_null_queue = VulkanRawDevice {
+        entry: dummy_entry(),
+        instance: dummy_instance(fake_instance),
+        physical_device: fake_pdev,
+        device: dummy_device(fake_device),
+        compute_family: 0,
+        compute_queues: vec![vk::Queue::null()],
+        transfer_family: None,
+        transfer_queues: Vec::new(),
+        features: VulkanFeatureSupport::default(),
+    };
+    // SAFETY: `from_raw` checks null handles before invoking any Vulkan function.
+    let err = unsafe { VulkanDevice::from_raw(raw_null_queue) }.unwrap_err();
+    assert!(matches!(err, VulkanError::Invalid(ref m) if m.contains("compute_queues[0]")));
 }
 
 #[test]

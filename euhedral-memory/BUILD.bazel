@@ -104,6 +104,7 @@ rust_library(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "euhedral_memory",
     crate_root = "src/lib.rs",
@@ -113,6 +114,7 @@ rust_library(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "@crates//:ash",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -144,6 +146,7 @@ rust_library(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "euhedral_memory",
     crate_root = "src/lib.rs",
@@ -153,6 +156,7 @@ rust_library(
         "//euhedral-graph:euhedral_graph_testing",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
+        "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": ["@crates//:windows-sys"],
@@ -217,8 +221,9 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
-    deps = ["@crates//:ash"] + select({
+    deps = select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
         "@platforms//os:android": ["@crates//:libc"],
@@ -236,8 +241,9 @@ rust_doc_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
-    deps = ["@crates//:ash"] + select({
+    deps = select({
         "@platforms//os:linux": ["@crates//:libc"],
         "@platforms//os:windows": [],
         "@platforms//os:android": ["@crates//:libc"],
@@ -258,6 +264,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "cuda",
     crate_root = "tests/cuda.rs",
@@ -303,6 +310,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "fake_pinned",
     crate_root = "tests/fake_pinned.rs",
@@ -348,6 +356,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "on_complete",
     crate_root = "tests/on_complete.rs",
@@ -393,6 +402,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "pinned_io",
     crate_root = "tests/pinned_io.rs",
@@ -438,6 +448,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "planner",
     crate_root = "tests/planner.rs",
@@ -483,6 +494,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "public_api",
     crate_root = "tests/public_api.rs",
@@ -528,6 +540,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "reaper",
     crate_root = "tests/reaper.rs",
@@ -573,6 +586,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "tiers",
     crate_root = "tests/tiers.rs",
@@ -618,6 +632,7 @@ rust_test(
     crate_features = [
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "vulkan_device",
     crate_root = "tests/vulkan_device.rs",
@@ -658,8 +673,8 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
-    deps = ["@crates//:ash"],
     edition = "2024",
     lint_config = ":lints",
     tags = [
@@ -677,8 +692,8 @@ rust_doc_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
-    deps = ["@crates//:ash"],
     tags = [
         "external",
         "gpu",
@@ -699,6 +714,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "cuda",
     crate_root = "tests/cuda.rs",
@@ -749,6 +765,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "fake_pinned",
     crate_root = "tests/fake_pinned.rs",
@@ -799,6 +816,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "on_complete",
     crate_root = "tests/on_complete.rs",
@@ -849,6 +867,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "pinned_io",
     crate_root = "tests/pinned_io.rs",
@@ -899,6 +918,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "planner",
     crate_root = "tests/planner.rs",
@@ -949,6 +969,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "public_api",
     crate_root = "tests/public_api.rs",
@@ -999,6 +1020,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "reaper",
     crate_root = "tests/reaper.rs",
@@ -1049,6 +1071,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "tiers",
     crate_root = "tests/tiers.rs",
@@ -1099,6 +1122,7 @@ rust_test(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "vulkan_device",
     crate_root = "tests/vulkan_device.rs",
@@ -1150,6 +1174,7 @@ rust_binary(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "alloc_sweep",
     crate_root = "examples/alloc_sweep.rs",
@@ -1194,6 +1219,7 @@ rust_binary(
         "cuda",
         "default",
         "fake",
+        "vulkan",
     ],
     crate_name = "copy_rate",
     crate_root = "examples/copy_rate.rs",

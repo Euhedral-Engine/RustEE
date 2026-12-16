@@ -1,5 +1,6 @@
 //! Configuration, queried device metadata, and raw-handle adoption inputs for [`VulkanDevice`](super::VulkanDevice).
 
+use std::cmp::Reverse;
 use std::ffi::CString;
 use std::fmt;
 
@@ -142,8 +143,8 @@ impl VulkanDeviceProperties {
     /// Selects a memory type index whose bit is set in `type_bits` and whose flags contain `required`.
     ///
     /// Among matching types, prefers one containing all of `required | preferred` (falling back to the
-    /// highest number of matching `preferred` flags, breaking ties by lowest index). Returns `None` if
-    /// no memory type satisfies `type_bits` and `required`.
+    /// highest number of matching `preferred` flags, breaking ties by lowest `index` regardless of slice
+    /// order). Returns `None` if no memory type satisfies `type_bits` and `required`.
     pub fn find_memory_type(
         &self,
         type_bits: u32,
@@ -151,29 +152,33 @@ impl VulkanDeviceProperties {
         preferred: vk::MemoryPropertyFlags,
     ) -> Option<u32> {
         let target = required | preferred;
-        let mut best: Option<(u32, u32)> = None;
-        for mt in &self.memory_types {
-            if mt.index >= 32 || (type_bits & (1u32 << mt.index)) == 0 {
-                continue;
-            }
-            if !mt.property_flags.contains(required) {
-                continue;
-            }
-            if mt.property_flags.contains(target) {
-                return Some(mt.index);
-            }
-            let score = (mt.property_flags & preferred).as_raw().count_ones();
-            if best.is_none_or(|(_, best_score)| score > best_score) {
-                best = Some((mt.index, score));
-            }
-        }
-        best.map(|(index, _)| index)
+        self.memory_types
+            .iter()
+            .filter(|mt| {
+                mt.index < 32
+                    && (type_bits & (1u32 << mt.index)) != 0
+                    && mt.property_flags.contains(required)
+            })
+            .max_by_key(|mt| {
+                let full = mt.property_flags.contains(target);
+                let score = (mt.property_flags & preferred).as_raw().count_ones();
+                (full, score, Reverse(mt.index))
+            })
+            .map(|mt| mt.index)
     }
 }
 
 /// Caller-owned Vulkan handles adopted by [`VulkanDevice::from_raw`](super::VulkanDevice::from_raw).
 ///
 /// Adopted handles are never destroyed when the resulting `VulkanDevice` drops.
+///
+/// Queue indexing contract: `compute_queues` holds queues `0..compute_queues.len()` of
+/// `compute_family`. When `transfer_family` is `Some(tf)` with `tf != compute_family`,
+/// `transfer_queues` holds queues `0..transfer_queues.len()` of `tf`. When
+/// `transfer_family == Some(compute_family)`, `transfer_queues` must hold consecutive distinct
+/// queues immediately following `compute_queues` (indices
+/// `compute_queues.len()..compute_queues.len() + transfer_queues.len()`) so
+/// [`VulkanDevice::raw_queue`](super::VulkanDevice::raw_queue) resolves each queue index cleanly.
 pub struct VulkanRawDevice {
     pub entry: ash::Entry,
     pub instance: ash::Instance,
@@ -203,7 +208,7 @@ impl fmt::Debug for VulkanRawDevice {
 
 /// Queue family and queue count selection derived from physical device families and options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct QueueSelection {
+pub struct VulkanQueueSelection {
     pub compute_family: u32,
     pub compute_count: u32,
     pub transfer_family: Option<u32>,
@@ -211,10 +216,16 @@ pub(crate) struct QueueSelection {
 }
 
 /// Chooses the compute family (and optional transfer family) from `families` for `options`.
-pub(crate) fn select_queue_families(
+///
+/// Prefers a dedicated compute family (no `GRAPHICS` flag) over a graphics+compute fallback, and
+/// when `options.transfer_queues > 0` prefers a dedicated transfer-only family over another
+/// transfer-capable family or spare distinct queues on the compute family. Returns
+/// [`VulkanError::Invalid`] if `options` is invalid or [`VulkanError::Unsupported`] if no
+/// compute-capable queue family exists.
+pub fn select_queue_families(
     families: &[VulkanQueueFamily],
     options: &VulkanDeviceOptions,
-) -> Result<QueueSelection, VulkanError> {
+) -> Result<VulkanQueueSelection, VulkanError> {
     options.validate()?;
 
     // Prefer dedicated compute (no GRAPHICS), then meeting requested count, then largest count, then lowest index.
@@ -224,12 +235,7 @@ pub(crate) fn select_queue_families(
         .max_by_key(|f| {
             let dedicated = !f.flags.contains(vk::QueueFlags::GRAPHICS);
             let enough = f.queue_count >= options.compute_queues;
-            (
-                dedicated,
-                enough,
-                f.queue_count,
-                std::cmp::Reverse(f.family_index),
-            )
+            (dedicated, enough, f.queue_count, Reverse(f.family_index))
         })
         .ok_or_else(|| VulkanError::Unsupported("no compute-capable queue family found".into()))?;
 
@@ -237,7 +243,7 @@ pub(crate) fn select_queue_families(
     let compute_count = options.compute_queues.min(compute.queue_count);
 
     if options.transfer_queues == 0 {
-        return Ok(QueueSelection {
+        return Ok(VulkanQueueSelection {
             compute_family,
             compute_count,
             transfer_family: None,
@@ -260,16 +266,11 @@ pub(crate) fn select_queue_families(
                 && !f.flags.contains(vk::QueueFlags::GRAPHICS)
                 && !f.flags.contains(vk::QueueFlags::COMPUTE);
             let enough = f.queue_count >= options.transfer_queues;
-            (
-                dedicated,
-                enough,
-                f.queue_count,
-                std::cmp::Reverse(f.family_index),
-            )
+            (dedicated, enough, f.queue_count, Reverse(f.family_index))
         });
 
     if let Some(tf) = other_transfer {
-        return Ok(QueueSelection {
+        return Ok(VulkanQueueSelection {
             compute_family,
             compute_count,
             transfer_family: Some(tf.family_index),
@@ -280,20 +281,88 @@ pub(crate) fn select_queue_families(
     // Fall back to spare distinct queues on the compute family if no second family exists.
     let spare = compute.queue_count.saturating_sub(compute_count);
     if spare > 0 {
-        Ok(QueueSelection {
+        Ok(VulkanQueueSelection {
             compute_family,
             compute_count,
             transfer_family: Some(compute_family),
             transfer_count: options.transfer_queues.min(spare),
         })
     } else {
-        Ok(QueueSelection {
+        Ok(VulkanQueueSelection {
             compute_family,
             compute_count,
             transfer_family: None,
             transfer_count: 0,
         })
     }
+}
+
+/// Validates caller-supplied compute and transfer queue families and counts against `families`.
+pub(crate) fn validate_raw_queue_families(
+    families: &[VulkanQueueFamily],
+    compute_family: u32,
+    compute_queue_count: usize,
+    transfer_family: Option<u32>,
+    transfer_queue_count: usize,
+) -> Result<(), VulkanError> {
+    let compute = families
+        .iter()
+        .find(|f| f.family_index == compute_family)
+        .ok_or_else(|| {
+            VulkanError::Invalid(format!(
+                "compute_family {compute_family} out of range (device has {} queue families)",
+                families.len()
+            ))
+        })?;
+    if !compute.flags.contains(vk::QueueFlags::COMPUTE) {
+        return Err(VulkanError::Invalid(format!(
+            "compute_family {compute_family} lacks COMPUTE flag (flags: {:?})",
+            compute.flags
+        )));
+    }
+    if compute_queue_count > compute.queue_count as usize {
+        return Err(VulkanError::Invalid(format!(
+            "compute_queues length {compute_queue_count} exceeds compute_family {compute_family} queue_count {}",
+            compute.queue_count
+        )));
+    }
+
+    if let Some(tf) = transfer_family {
+        let transfer = families
+            .iter()
+            .find(|f| f.family_index == tf)
+            .ok_or_else(|| {
+                VulkanError::Invalid(format!(
+                    "transfer_family {tf} out of range (device has {} queue families)",
+                    families.len()
+                ))
+            })?;
+        let transfer_capable =
+            vk::QueueFlags::TRANSFER | vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS;
+        if !transfer.flags.intersects(transfer_capable) {
+            return Err(VulkanError::Invalid(format!(
+                "transfer_family {tf} lacks TRANSFER/COMPUTE/GRAPHICS flag (flags: {:?})",
+                transfer.flags
+            )));
+        }
+        if transfer_queue_count > transfer.queue_count as usize {
+            return Err(VulkanError::Invalid(format!(
+                "transfer_queues length {transfer_queue_count} exceeds transfer_family {tf} queue_count {}",
+                transfer.queue_count
+            )));
+        }
+        if tf == compute_family {
+            let combined = compute_queue_count.saturating_add(transfer_queue_count);
+            if combined > transfer.queue_count as usize {
+                return Err(VulkanError::Invalid(format!(
+                    "combined compute ({compute_queue_count}) + transfer ({transfer_queue_count}) queues exceed shared family {tf} queue_count {}",
+                    transfer.queue_count
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

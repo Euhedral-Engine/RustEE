@@ -9,7 +9,8 @@ use ash::vk;
 use super::error::VulkanError;
 use super::options::{
     VulkanDeviceOptions, VulkanDeviceProperties, VulkanFeatureSupport, VulkanMemoryHeap,
-    VulkanMemoryType, VulkanQueueFamily, VulkanRawDevice, select_queue_families,
+    VulkanMemoryType, VulkanQueueFamily, VulkanQueueSelection, VulkanRawDevice,
+    select_queue_families, validate_raw_queue_families,
 };
 
 /// Drop guard that destroys a temporary `ash::Instance` on early error returns.
@@ -138,28 +139,40 @@ impl VulkanDevice {
             }
         }
 
-        let (features, enabled_ext_names) = probe_and_collect_features(
-            instance,
-            physical_device,
-            &device_name,
-            device_is_1_3,
-            &available_exts,
-            &options.extra_device_extensions,
-        )?;
+        // SAFETY: `physical_device` belongs to `instance` and supports Vulkan 1.2+.
+        let (features, enabled_ext_names) = unsafe {
+            probe_and_collect_features(
+                instance,
+                physical_device,
+                &device_name,
+                device_is_1_3,
+                &available_exts,
+                &options.extra_device_extensions,
+            )
+        }?;
 
-        let queue_families = query_queue_families(instance, physical_device);
+        // SAFETY: `physical_device` belongs to `instance`.
+        let queue_families = unsafe { query_queue_families(instance, physical_device) };
         let selection = select_queue_families(&queue_families, options)?;
 
-        let device = create_logical_device(
-            instance,
-            physical_device,
-            selection,
-            features,
-            &enabled_ext_names,
-        )?;
+        // Query properties before creating the logical device so no panic can unwind `InstanceGuard`
+        // while a live `VkDevice` exists.
+        // SAFETY: `physical_device` belongs to `instance` and supports Vulkan 1.2+.
+        let properties = unsafe { query_device_properties(instance, physical_device, features) };
 
-        let (compute_queues, transfer_queues) = fetch_queues(&device, selection);
-        let properties = query_device_properties(instance, physical_device, features);
+        // SAFETY: `physical_device` belongs to `instance`; `selection`, `features`, and extensions were validated above.
+        let device = unsafe {
+            create_logical_device(
+                instance,
+                physical_device,
+                selection,
+                features,
+                &enabled_ext_names,
+            )
+        }?;
+
+        // SAFETY: `device` was created with the queues described by `selection`.
+        let (compute_queues, transfer_queues) = unsafe { fetch_queues(&device, selection) };
         let instance = instance_guard.take();
 
         Ok(Arc::new(Self {
@@ -191,6 +204,16 @@ impl VulkanDevice {
     /// - The caller must keep `raw.instance` and `raw.device` alive for at least as long as the
     ///   returned `Arc<VulkanDevice>` (and any clone of it) remains live.
     pub unsafe fn from_raw(raw: VulkanRawDevice) -> Result<Arc<Self>, VulkanError> {
+        if raw.instance.handle() == vk::Instance::null() {
+            return Err(VulkanError::Invalid(
+                "instance handle must not be null".into(),
+            ));
+        }
+        if raw.device.handle() == vk::Device::null() {
+            return Err(VulkanError::Invalid(
+                "device handle must not be null".into(),
+            ));
+        }
         if raw.physical_device == vk::PhysicalDevice::null() {
             return Err(VulkanError::Invalid(
                 "physical_device must not be null".into(),
@@ -198,35 +221,71 @@ impl VulkanDevice {
         }
         if raw.compute_queues.is_empty() {
             return Err(VulkanError::Invalid(
-                "compute_queues must not be empty".into(),
+                "compute_queues must not be empty (got 0)".into(),
             ));
         }
-        if raw.compute_queues.contains(&vk::Queue::null()) {
-            return Err(VulkanError::Invalid(
-                "compute_queues contains a null VkQueue handle".into(),
-            ));
+        if let Some(idx) = raw
+            .compute_queues
+            .iter()
+            .position(|&q| q == vk::Queue::null())
+        {
+            return Err(VulkanError::Invalid(format!(
+                "compute_queues[{idx}] is a null VkQueue handle"
+            )));
         }
         match (raw.transfer_family, raw.transfer_queues.is_empty()) {
-            (Some(_), true) => {
-                return Err(VulkanError::Invalid(
-                    "transfer_family provided with empty transfer_queues".into(),
-                ));
+            (Some(tf), true) => {
+                return Err(VulkanError::Invalid(format!(
+                    "transfer_family {tf} provided with empty transfer_queues"
+                )));
             }
             (None, false) => {
-                return Err(VulkanError::Invalid(
-                    "transfer_queues provided without transfer_family".into(),
-                ));
+                return Err(VulkanError::Invalid(format!(
+                    "{} transfer_queues provided without transfer_family",
+                    raw.transfer_queues.len()
+                )));
             }
             _ => {}
         }
-        if raw.transfer_queues.contains(&vk::Queue::null()) {
-            return Err(VulkanError::Invalid(
-                "transfer_queues contains a null VkQueue handle".into(),
-            ));
+        if let Some(idx) = raw
+            .transfer_queues
+            .iter()
+            .position(|&q| q == vk::Queue::null())
+        {
+            return Err(VulkanError::Invalid(format!(
+                "transfer_queues[{idx}] is a null VkQueue handle"
+            )));
         }
 
-        let queue_families = query_queue_families(&raw.instance, raw.physical_device);
-        let properties = query_device_properties(&raw.instance, raw.physical_device, raw.features);
+        // Check Vulkan 1.0 properties first so Vulkan 1.1+ `get_physical_device_properties2` is
+        // never called on a sub-1.2 device.
+        // SAFETY: caller guarantees `raw.instance` and `raw.physical_device` are valid live handles.
+        let raw_props = unsafe {
+            raw.instance
+                .get_physical_device_properties(raw.physical_device)
+        };
+        if raw_props.api_version < vk::API_VERSION_1_2 {
+            let device_name = device_name_string(&raw_props);
+            return Err(VulkanError::Unsupported(format!(
+                "physical device '{device_name}' supports Vulkan {}.{}, below required 1.2",
+                vk::api_version_major(raw_props.api_version),
+                vk::api_version_minor(raw_props.api_version),
+            )));
+        }
+
+        // SAFETY: caller guarantees `raw.instance` and `raw.physical_device` are valid live handles.
+        let queue_families = unsafe { query_queue_families(&raw.instance, raw.physical_device) };
+        validate_raw_queue_families(
+            &queue_families,
+            raw.compute_family,
+            raw.compute_queues.len(),
+            raw.transfer_family,
+            raw.transfer_queues.len(),
+        )?;
+
+        // SAFETY: `raw.physical_device` belongs to `raw.instance` and supports Vulkan 1.2+.
+        let properties =
+            unsafe { query_device_properties(&raw.instance, raw.physical_device, raw.features) };
 
         Ok(Arc::new(Self {
             entry: raw.entry,
@@ -436,7 +495,9 @@ fn push_unique_ext<'a>(list: &mut Vec<&'a CStr>, name: &'a CStr) {
     }
 }
 
-fn probe_and_collect_features<'a>(
+/// # Safety
+/// `physical_device` must be a valid Vulkan 1.2+ physical device belonging to `instance`.
+unsafe fn probe_and_collect_features<'a>(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     device_name: &str,
@@ -553,10 +614,13 @@ fn require_baseline_v12(
     Ok(())
 }
 
-fn create_logical_device(
+/// # Safety
+/// `physical_device` must belong to `instance`, and `selection`, `features`, and `enabled_exts`
+/// must be valid for `physical_device`.
+unsafe fn create_logical_device(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
-    selection: super::options::QueueSelection,
+    selection: VulkanQueueSelection,
     features: VulkanFeatureSupport,
     enabled_exts: &[&CStr],
 ) -> Result<ash::Device, VulkanError> {
@@ -626,9 +690,11 @@ fn create_logical_device(
     }
 }
 
-fn fetch_queues(
+/// # Safety
+/// `device` must be a valid `VkDevice` created with every queue family and queue count in `selection`.
+unsafe fn fetch_queues(
     device: &ash::Device,
-    selection: super::options::QueueSelection,
+    selection: VulkanQueueSelection,
 ) -> (Vec<vk::Queue>, Vec<vk::Queue>) {
     let mut compute_queues = Vec::with_capacity(selection.compute_count as usize);
     for index in 0..selection.compute_count {
@@ -652,7 +718,9 @@ fn fetch_queues(
     (compute_queues, transfer_queues)
 }
 
-fn query_queue_families(
+/// # Safety
+/// `physical_device` must be a valid physical device belonging to `instance`.
+unsafe fn query_queue_families(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
 ) -> Vec<VulkanQueueFamily> {
@@ -669,7 +737,9 @@ fn query_queue_families(
         .collect()
 }
 
-fn query_device_properties(
+/// # Safety
+/// `physical_device` must be a valid Vulkan 1.2+ physical device belonging to `instance`.
+unsafe fn query_device_properties(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     features: VulkanFeatureSupport,
@@ -684,24 +754,24 @@ fn query_device_properties(
 
     // SAFETY: `physical_device` belongs to `instance`.
     let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
-    let memory_types = (0..mem_props.memory_type_count)
-        .map(|index| {
-            let mt = mem_props.memory_types[index as usize];
-            VulkanMemoryType {
-                index,
-                heap_index: mt.heap_index,
-                property_flags: mt.property_flags,
-            }
+    let memory_types = mem_props
+        .memory_types_as_slice()
+        .iter()
+        .enumerate()
+        .map(|(index, mt)| VulkanMemoryType {
+            index: index as u32,
+            heap_index: mt.heap_index,
+            property_flags: mt.property_flags,
         })
         .collect();
-    let memory_heaps = (0..mem_props.memory_heap_count)
-        .map(|index| {
-            let heap = mem_props.memory_heaps[index as usize];
-            VulkanMemoryHeap {
-                index,
-                size: heap.size,
-                flags: heap.flags,
-            }
+    let memory_heaps = mem_props
+        .memory_heaps_as_slice()
+        .iter()
+        .enumerate()
+        .map(|(index, heap)| VulkanMemoryHeap {
+            index: index as u32,
+            size: heap.size,
+            flags: heap.flags,
         })
         .collect();
 

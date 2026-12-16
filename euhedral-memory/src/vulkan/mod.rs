@@ -9,8 +9,9 @@
 //!   discovers compute and optional transfer queues, or adopts caller-owned handles via
 //!   [`VulkanDevice::from_raw`].
 //! - [`VulkanDeviceOptions`], [`VulkanDeviceProperties`], [`VulkanFeatureSupport`],
-//!   [`VulkanQueueFamily`], [`VulkanMemoryType`], [`VulkanMemoryHeap`], [`VulkanRawDevice`]:
-//!   configuration, immutable queried device metadata, and raw-handle adoption inputs.
+//!   [`VulkanQueueFamily`], [`VulkanQueueSelection`], [`select_queue_families`],
+//!   [`VulkanMemoryType`], [`VulkanMemoryHeap`], [`VulkanRawDevice`]: configuration, immutable
+//!   queried device metadata, queue selection, and raw-handle adoption inputs.
 //! - [`VulkanError`]: error classification for dynamic load, API calls, device lookup, unsupported
 //!   capabilities, and invalid caller inputs.
 
@@ -24,7 +25,8 @@ pub use device::VulkanDevice;
 pub use error::{VulkanError, classify};
 pub use options::{
     VulkanDeviceOptions, VulkanDeviceProperties, VulkanFeatureSupport, VulkanMemoryHeap,
-    VulkanMemoryType, VulkanQueueFamily, VulkanRawDevice,
+    VulkanMemoryType, VulkanQueueFamily, VulkanQueueSelection, VulkanRawDevice,
+    select_queue_families,
 };
 
 /// Compiles the examples in the module README as doctests.

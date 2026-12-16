@@ -1,5 +1,5 @@
 //! Live-device integration tests for the Vulkan 1.2+ device backend (skipped, passing, when no
-//! Vulkan loader or device is present unless `EUHEDRAL_DEVICE_REQUIRED` is set).
+//! Vulkan loader, ICD, or Vulkan 1.2+ device is present unless `EUHEDRAL_VULKAN_REQUIRED` is set).
 #![cfg(feature = "vulkan")]
 
 use std::ffi::CString;
@@ -12,8 +12,8 @@ use euhedral_memory::vulkan::{
 fn skip(reason: &str) {
     eprintln!("DEVICE-TEST-SKIPPED: {reason}");
     assert!(
-        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
-        "EUHEDRAL_DEVICE_REQUIRED is set and the test would have skipped: {reason}"
+        std::env::var_os("EUHEDRAL_VULKAN_REQUIRED").is_none(),
+        "EUHEDRAL_VULKAN_REQUIRED is set and the test would have skipped: {reason}"
     );
 }
 
@@ -26,6 +26,24 @@ fn open_device(options: &VulkanDeviceOptions) -> Option<Arc<VulkanDevice>> {
         }
         Err(VulkanError::NoDevice { count: 0, .. }) => {
             skip("no Vulkan physical devices found");
+            None
+        }
+        Err(VulkanError::Call {
+            call: "vkCreateInstance",
+            code: vk::Result::ERROR_INCOMPATIBLE_DRIVER,
+        }) => {
+            skip("Vulkan loader has no compatible ICD (VK_ERROR_INCOMPATIBLE_DRIVER)");
+            None
+        }
+        Err(VulkanError::Call {
+            call: "vkEnumeratePhysicalDevices",
+            code: vk::Result::ERROR_INITIALIZATION_FAILED,
+        }) => {
+            skip("Vulkan physical device enumeration failed (no ICD)");
+            None
+        }
+        Err(VulkanError::Unsupported(reason)) => {
+            skip(&format!("Vulkan 1.2+ baseline unsupported ({reason})"));
             None
         }
         Err(err) => panic!("unexpected VulkanDevice::open failure: {err}"),
@@ -159,6 +177,66 @@ fn from_raw_adopts_handles_without_destroying_owned_device() {
     // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` immediately.
     let bad_result = unsafe { VulkanDevice::from_raw(bad_raw) };
     assert!(matches!(bad_result, Err(VulkanError::Invalid(_))));
+
+    // Out-of-range compute_family is rejected against queried queue families.
+    let bad_family = VulkanRawDevice {
+        entry: owned.raw_entry().clone(),
+        instance: owned.raw_instance().clone(),
+        physical_device: owned.raw_physical_device(),
+        device: owned.raw_device().clone(),
+        compute_family: owned.queue_families().len() as u32 + 4,
+        compute_queues: compute_queues.clone(),
+        transfer_family: None,
+        transfer_queues: Vec::new(),
+        features: owned.properties().features,
+    };
+    // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` on validation.
+    let bad_family_result = unsafe { VulkanDevice::from_raw(bad_family) };
+    assert!(matches!(bad_family_result, Err(VulkanError::Invalid(_))));
+
+    // Excessive compute_queues count is rejected against queried family queue_count.
+    let compute_fam_count = owned
+        .queue_families()
+        .iter()
+        .find(|f| f.family_index == owned.compute_queue_family())
+        .unwrap()
+        .queue_count as usize;
+    let too_many_queues = VulkanRawDevice {
+        entry: owned.raw_entry().clone(),
+        instance: owned.raw_instance().clone(),
+        physical_device: owned.raw_physical_device(),
+        device: owned.raw_device().clone(),
+        compute_family: owned.compute_queue_family(),
+        compute_queues: vec![compute_queues[0]; compute_fam_count + 1],
+        transfer_family: None,
+        transfer_queues: Vec::new(),
+        features: owned.properties().features,
+    };
+    // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` on validation.
+    let too_many_result = unsafe { VulkanDevice::from_raw(too_many_queues) };
+    assert!(matches!(too_many_result, Err(VulkanError::Invalid(_))));
+
+    // Non-compute family passed as compute_family is rejected when such a family exists on the device.
+    if let Some(non_compute) = owned
+        .queue_families()
+        .iter()
+        .find(|f| !f.flags.contains(vk::QueueFlags::COMPUTE))
+    {
+        let wrong_flags = VulkanRawDevice {
+            entry: owned.raw_entry().clone(),
+            instance: owned.raw_instance().clone(),
+            physical_device: owned.raw_physical_device(),
+            device: owned.raw_device().clone(),
+            compute_family: non_compute.family_index,
+            compute_queues: compute_queues.clone(),
+            transfer_family: None,
+            transfer_queues: Vec::new(),
+            features: owned.properties().features,
+        };
+        // SAFETY: handles are valid and `owned` outlives this call, which returns `Err` on validation.
+        let wrong_flags_result = unsafe { VulkanDevice::from_raw(wrong_flags) };
+        assert!(matches!(wrong_flags_result, Err(VulkanError::Invalid(_))));
+    }
 
     let raw = VulkanRawDevice {
         entry: owned.raw_entry().clone(),

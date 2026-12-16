@@ -30,8 +30,8 @@ euhedral-graph = { path = "../euhedral-graph", default-features = false }
 ash = { version = "0.38.0", optional = true }
 
 [dev-dependencies]
-# The crate's own integration tests use the fake pinned-host backend.
-euhedral-memory = { path = ".", default-features = false, features = ["fake"] }
+# The crate's own tests use the fake pinned-host backend and exercise the dynamically loaded Vulkan module.
+euhedral-memory = { path = ".", default-features = false, features = ["fake", "vulkan"] }
 euhedral-core = { path = "../euhedral-core" }
 # The allocation sweep (examples/alloc_sweep.rs) compares CUDA with Vulkan even without feature `vulkan`.
 ash = "0.38.0"

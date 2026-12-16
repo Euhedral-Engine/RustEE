@@ -26,7 +26,7 @@ A memory and residency planner for the RustEE control plane, with CUDA and Vulka
 | [`fake`](src/fake.rs) (feature `fake`) | `FakePinnedHost` and `PINNED_MIN_CLASS`: a pinned-host `Backend` backed by real host memory, with allocation counts, held and peak bytes, optional capacity limits and failure injection. |
 | [`io`](src/io.rs) | `IoMemory`, `HostSlotLease`, `HostAllocation`, and `IoLoanError`: the caller-owned host memory contract (stable pointer and length, safe to leak on fault) and host-backed wrappers over `SlotLease` and `Allocation` for direct DMA and I/O without an intermediate copy. |
 | [`cuda`](src/cuda/mod.rs) (feature `cuda`) | `Driver` (`Driver::shared()`, `Driver::symbol`, `Driver::primary_context_active`: false once every `Device` is released), `Device` (`import_fd` imports memory another API exported, `reclaim_deferred`), `cuda::backends` (`DeviceMemory`, `StreamPool`, `Vmm`, `VmmBlock`, `PinnedHost`, `PINNED_MIN_CLASS`), `cuda::copier` (`StreamCopier`), `cuda::loader::Library`. |
-| [`vulkan`](src/vulkan/README.md) (feature `vulkan`) | `VulkanDevice` (`open`, `from_raw`, `device_count`, `find_memory_type`, queue and raw-handle accessors), `VulkanDeviceOptions`, `VulkanDeviceProperties`, `VulkanFeatureSupport`, `VulkanQueueFamily`, `VulkanRawDevice`, `VulkanError`. |
+| [`vulkan`](src/vulkan/README.md) (feature `vulkan`) | `VulkanDevice` (`open`, `from_raw`, `device_count`, `find_memory_type`, queue and raw-handle accessors), `VulkanDeviceOptions`, `VulkanDeviceProperties`, `VulkanFeatureSupport`, `VulkanQueueFamily`, `VulkanQueueSelection`, `select_queue_families`, `VulkanRawDevice`, `VulkanError`. |
 
 ## Key concepts
 
@@ -93,5 +93,5 @@ mise exec -- cargo test -p euhedral-memory --features vulkan     # + the Vulkan 
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example alloc_sweep   # CUDA against Vulkan
 mise exec -- cargo run --release -p euhedral-memory --features cuda --example copy_rate     # pinned host <-> device copy example
 ```
-The device tests are in `tests/cuda.rs` and the `cuda::backends` unit tests. A test that finds no driver or card prints `DEVICE-TEST-SKIPPED` through its `skip` function and returns, never silently. The `device-bazel` job of the pipeline (`.gitea/workflows/ci.yml`) runs them on the card with `bazel test --config=ci --config=gpu`, which sets `EUHEDRAL_DEVICE_REQUIRED=1` so any skip fails the test.
+The device tests are in `tests/cuda.rs`, the `cuda::backends` unit tests, and `tests/vulkan_device.rs`. A test that finds no driver, loader, or card prints `DEVICE-TEST-SKIPPED` through its `skip` function and returns, never silently. The `device-bazel` job of the pipeline (`.gitea/workflows/ci.yml`) runs CUDA device tests on the card with `bazel test --config=ci --config=gpu`, which sets `EUHEDRAL_DEVICE_REQUIRED=1` so any CUDA skip fails the test. Setting `EUHEDRAL_VULKAN_REQUIRED=1` similarly turns any Vulkan skip in `tests/vulkan_device.rs` into a test failure.
 

@@ -17,7 +17,7 @@ devices created with `VulkanDevice::from_raw` never destroy caller-owned handles
 | [`VulkanDeviceOptions`](options.rs) | Configurable queue counts, optional application name, and extra instance/device extensions. |
 | [`VulkanDeviceProperties`](options.rs) | Immutable queried device limits, subgroup size, memory types/heaps, feature flags, and `find_memory_type`. |
 | [`VulkanFeatureSupport`](options.rs) | Reports enabled `external_memory_fd`, `external_memory_win32`, `maintenance4`, and `synchronization2_core`. |
-| [`VulkanQueueFamily`](options.rs) | Queue family index, queue count, capability flags, and timestamp valid bits. |
+| [`VulkanQueueFamily`](options.rs) / [`VulkanQueueSelection`](options.rs) | Queue family descriptor and compute/transfer queue selection (`select_queue_families`). |
 | [`VulkanMemoryType`](options.rs) / [`VulkanMemoryHeap`](options.rs) | Memory type and heap descriptors from `VkPhysicalDeviceMemoryProperties`. |
 | [`VulkanRawDevice`](options.rs) | Caller-owned handles passed to `VulkanDevice::from_raw`. |
 | [`VulkanError`](error.rs) | Load, Vulkan API call, missing device, unsupported capability, and invalid argument errors, plus `classify` and `is_device_lost`. |
