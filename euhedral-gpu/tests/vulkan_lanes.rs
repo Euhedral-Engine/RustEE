@@ -681,13 +681,14 @@ fn error_refusal_foreign_markers_and_unsupported_stubs() {
     hold.release();
     assert_eq!(drops.load(Ordering::Acquire), 1);
 
-    // Placeholder module and graph stubs return clean GpuError::Invalid.
+    // Invalid empty SPIR-V image and zero-stream graph probe return clean GpuError::Invalid.
     assert!(matches!(
         VulkanModule::from_image(&gpu_a, &[]),
         Err(GpuError::Invalid(_))
     ));
     assert!(matches!(
-        gpu_a.fingerprint(1, |_| Ok(())),
+        gpu_a.fingerprint(0, |_| Ok(())),
         Err(GpuError::Invalid(_))
     ));
+    assert!(gpu_a.fingerprint(1, |_| Ok(())).is_ok());
 }

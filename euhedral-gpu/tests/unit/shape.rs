@@ -86,3 +86,25 @@ fn fingerprints_differ_by_any_shape_field_and_not_by_nothing() {
         assert_ne!(v.finish(), reference, "variant {i}");
     }
 }
+
+#[test]
+fn streams_and_barriers_differentiate_fingerprints() {
+    let mut h1 = ShapeHasher::default();
+    h1.streams(1);
+    h1.barrier(0, 1, 2, 3, 4);
+
+    let mut h2 = ShapeHasher::default();
+    h2.streams(2);
+    h2.barrier(0, 1, 2, 3, 4);
+
+    let mut h3 = ShapeHasher::default();
+    h3.streams(1);
+    h3.barrier(0, 1, 2, 3, 5);
+
+    let mut h4 = ShapeHasher::default();
+    h4.streams(1);
+
+    assert_ne!(h1.finish(), h2.finish());
+    assert_ne!(h1.finish(), h3.finish());
+    assert_ne!(h1.finish(), h4.finish());
+}

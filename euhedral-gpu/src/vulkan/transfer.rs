@@ -268,6 +268,247 @@ impl CopyBackSource for StagingChunk {
     }
 }
 
+/// Persistently mapped host-visible staging buffer owned by a recorded Vulkan graph instance.
+///
+/// Holds `Arc<VulkanDevice>` rather than `Arc<VulkanGpu>` so deferred destruction entries never
+/// form a reference cycle.
+pub(crate) struct GraphStagingBacking {
+    device: Arc<VulkanDevice>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped_ptr: *mut u8,
+    size: usize,
+    device_addr: Option<u64>,
+}
+
+// SAFETY: `GraphStagingBacking` owns a persistently mapped host-coherent buffer; disjoint regions
+// are accessed exclusively by the owning `RecordedInstance` (or read by `CopyBackQueue` after the
+// GPU write retires) and freed only when the last `Arc` drops.
+unsafe impl Send for GraphStagingBacking {}
+// SAFETY: as above; all metadata fields are immutable after construction.
+unsafe impl Sync for GraphStagingBacking {}
+
+impl fmt::Debug for GraphStagingBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphStagingBacking")
+            .field("buffer", &self.buffer)
+            .field("size", &self.size)
+            .field("device_addr", &self.device_addr)
+            .finish()
+    }
+}
+
+impl Drop for GraphStagingBacking {
+    fn drop(&mut self) {
+        let raw_dev = self.device.raw_device();
+        // SAFETY: last reference across the owning `RecordedInstance`, deferred destruction queue,
+        // and any `CopyBackQueue` segments; GPU work referencing `buffer` has retired or the device
+        // is lost.
+        unsafe {
+            raw_dev.unmap_memory(self.memory);
+            raw_dev.destroy_buffer(self.buffer, None);
+            raw_dev.free_memory(self.memory, None);
+        }
+    }
+}
+
+impl GraphStagingBacking {
+    pub(crate) fn new(
+        device: Arc<VulkanDevice>,
+        size: usize,
+        with_device_address: bool,
+    ) -> Result<Arc<Self>, GpuError> {
+        if size == 0 || size > isize::MAX as usize {
+            return Err(GpuError::Invalid(format!(
+                "graph staging buffer size must be in 1..={}, got {size}",
+                isize::MAX
+            )));
+        }
+        let raw_dev = device.raw_device();
+        let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+        if with_device_address {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        let buf_info = vk::BufferCreateInfo::default()
+            .size(size as u64)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `raw_dev` is live and `buf_info` has positive size.
+        let buffer = unsafe { raw_dev.create_buffer(&buf_info, None) }
+            .map_err(|code| from_vulkan(VulkanError::classify("vkCreateBuffer", code)))?;
+
+        // SAFETY: `buffer` belongs to `raw_dev`.
+        let req = unsafe { raw_dev.get_buffer_memory_requirements(buffer) };
+        let Some(mem_type) = device.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_CACHED,
+        ) else {
+            // SAFETY: `buffer` is unbound and unused.
+            unsafe { raw_dev.destroy_buffer(buffer, None) };
+            return Err(GpuError::Load(format!(
+                "no HOST_VISIBLE | HOST_COHERENT memory type for graph staging buffer (type_bits={:#x})",
+                req.memory_type_bits
+            )));
+        };
+
+        let memory = if with_device_address {
+            let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
+                .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type)
+                .push_next(&mut flags_info);
+            // SAFETY: `alloc_info` and `flags_info` stay live across the call on `raw_dev`.
+            unsafe { raw_dev.allocate_memory(&alloc_info, None) }
+        } else {
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            // SAFETY: `alloc_info` is valid on `raw_dev`.
+            unsafe { raw_dev.allocate_memory(&alloc_info, None) }
+        }
+        .map_err(|code| {
+            // SAFETY: `buffer` is unbound and unused.
+            unsafe { raw_dev.destroy_buffer(buffer, None) };
+            from_vulkan(VulkanError::classify("vkAllocateMemory", code))
+        })?;
+
+        // SAFETY: `buffer` and `memory` were freshly created with matching requirements.
+        if let Err(code) = unsafe { raw_dev.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: `buffer` and `memory` are unused.
+            unsafe {
+                raw_dev.destroy_buffer(buffer, None);
+                raw_dev.free_memory(memory, None);
+            }
+            return Err(from_vulkan(VulkanError::classify(
+                "vkBindBufferMemory",
+                code,
+            )));
+        }
+
+        let device_addr = if with_device_address {
+            let addr_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+            // SAFETY: `buffer` has `SHADER_DEVICE_ADDRESS` and is bound to `DEVICE_ADDRESS` memory.
+            let addr = unsafe { raw_dev.get_buffer_device_address(&addr_info) };
+            if addr == 0 || (addr & 7) != 0 {
+                // SAFETY: `buffer` and `memory` are unused.
+                unsafe {
+                    raw_dev.destroy_buffer(buffer, None);
+                    raw_dev.free_memory(memory, None);
+                }
+                return Err(GpuError::Invalid(format!(
+                    "graph staging buffer device address {addr:#x} is null or not 8-byte aligned"
+                )));
+            }
+            Some(addr)
+        } else {
+            None
+        };
+
+        // SAFETY: `memory` is `HOST_VISIBLE | HOST_COHERENT` and unmapped.
+        let mapped = match unsafe {
+            raw_dev.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+        } {
+            Ok(ptr) if !ptr.is_null() => ptr.cast::<u8>(),
+            Ok(_) => {
+                // SAFETY: `buffer` and `memory` are unused.
+                unsafe {
+                    raw_dev.unmap_memory(memory);
+                    raw_dev.destroy_buffer(buffer, None);
+                    raw_dev.free_memory(memory, None);
+                }
+                return Err(GpuError::Invalid(
+                    "vkMapMemory returned null for graph staging buffer".into(),
+                ));
+            }
+            Err(code) => {
+                // SAFETY: `buffer` and `memory` are unused and unmapped.
+                unsafe {
+                    raw_dev.destroy_buffer(buffer, None);
+                    raw_dev.free_memory(memory, None);
+                }
+                return Err(from_vulkan(VulkanError::classify("vkMapMemory", code)));
+            }
+        };
+
+        Ok(Arc::new(Self {
+            device,
+            buffer,
+            memory,
+            mapped_ptr: mapped,
+            size,
+            device_addr,
+        }))
+    }
+
+    pub(crate) fn raw_buffer(&self) -> vk::Buffer {
+        self.buffer
+    }
+
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    pub(crate) fn device_addr(&self) -> Option<u64> {
+        self.device_addr
+    }
+
+    pub(crate) fn mapped_ptr(&self) -> *mut u8 {
+        self.mapped_ptr
+    }
+}
+
+/// Host-readable slice within a [`GraphStagingBacking`] queued for retirement-coupled copy-back.
+#[derive(Debug)]
+pub(crate) struct GraphStagingSlice {
+    backing: Arc<GraphStagingBacking>,
+    offset: usize,
+    len: usize,
+}
+
+// SAFETY: `backing` keeps the persistently mapped buffer alive; `[offset, offset + len)` lies
+// within `backing.size` and is read only after the GPU write retires.
+unsafe impl Send for GraphStagingSlice {}
+
+impl GraphStagingSlice {
+    pub(crate) fn new(backing: Arc<GraphStagingBacking>, offset: usize, len: usize) -> Self {
+        debug_assert!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end <= backing.size)
+        );
+        Self {
+            backing,
+            offset,
+            len,
+        }
+    }
+}
+
+impl CopyBackSource for GraphStagingSlice {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `offset + len <= backing.size <= isize::MAX`; `backing` keeps the mapping live.
+        unsafe { std::slice::from_raw_parts(self.backing.mapped_ptr.add(self.offset), self.len) }
+    }
+}
+
+/// Internal copy-back source unifying direct lane staging chunks and graph staging slices.
+#[derive(Debug)]
+pub(crate) enum VulkanCopyBackSource {
+    Lane(StagingChunk),
+    Graph(GraphStagingSlice),
+}
+
+impl CopyBackSource for VulkanCopyBackSource {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Lane(chunk) => chunk.as_bytes(),
+            Self::Graph(slice) => slice.as_bytes(),
+        }
+    }
+}
+
 /// One staged host-copy segment queued for retirement-coupled copy into user memory `dst`.
 pub struct CopyBackChunk<C> {
     chunk: C,
@@ -713,7 +954,7 @@ impl<C: CopyBackSource> CopyBackQueue<C> {
 #[derive(Debug, Default)]
 pub(crate) struct TransferScratch {
     pub(crate) htod_chunks: Vec<StagingChunk>,
-    pub(crate) dtoh_chunks: Vec<CopyBackChunk<StagingChunk>>,
+    pub(crate) dtoh_chunks: Vec<CopyBackChunk<VulkanCopyBackSource>>,
     pub(crate) used_pipelines: Vec<Arc<PipelineHandle>>,
     pub(crate) vk_fail: Option<(&'static str, vk::Result)>,
 }
@@ -969,7 +1210,7 @@ pub(crate) unsafe fn record_copy_to_host(
         // SAFETY: caller guarantees `[dst, dst + bytes)` is a single live writable allocation.
         let dst_ptr = unsafe { dst.add(host_off) };
         // SAFETY: `[dst_ptr, dst_ptr + n)` is valid, writable, non-aliasing, and live until retirement.
-        let seg = unsafe { CopyBackChunk::new(chunk, dst_ptr, n) }
+        let seg = unsafe { CopyBackChunk::new(VulkanCopyBackSource::Lane(chunk), dst_ptr, n) }
             .expect("validated non-null dst and n <= chunk.len()");
         scratch.dtoh_chunks.push(seg);
         host_off += n;

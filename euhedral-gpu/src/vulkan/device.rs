@@ -9,20 +9,20 @@ use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Sin
 use euhedral_data_structures::sync::ClaimCell;
 use euhedral_graph::{FailureDomain, LaneId};
 use euhedral_memory::vulkan::{
-    StagingChunk, StagingRing, StagingRingOptions, VulkanDevice, VulkanDeviceOptions, ash, vk,
+    StagingRing, StagingRingOptions, VulkanDevice, VulkanDeviceOptions, ash, vk,
 };
 
 use crate::{
-    DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, POISONED_STATUS, Poison, Rerecorded,
-    StreamOptions, SubmitGate,
+    Args, DeviceAttributes, Fingerprint, Gpu, GpuError, GraphHold, Kernel, Launch, POISONED_STATUS,
+    Poison, Rerecorded, Stream, StreamOptions, SubmitGate,
 };
 
 use super::error::{classify, from_vulkan, is_fault, note_fault, note_unrecoverable};
 use super::graph::{VulkanGraph, VulkanSequence};
-use super::module::{PipelineHandle, VulkanKernel, VulkanModule};
+use super::module::{PipelineHandle, VulkanArgsMode, VulkanKernel, VulkanModule};
 use super::retire::RetireQueue;
 use super::stream::{TimelineState, VulkanQueue, VulkanStream};
-use super::transfer::{CopyBackQueue, FillPatternLut};
+use super::transfer::{CopyBackQueue, FillPatternLut, GraphStagingBacking, VulkanCopyBackSource};
 
 /// Default number of primary command buffers preallocated per opened lane.
 pub const DEFAULT_INITIAL_COMMAND_BUFFERS_PER_LANE: usize = 8;
@@ -223,6 +223,8 @@ pub(crate) struct DeferredDestroy {
     pub(crate) timeline: Arc<TimelineState>,
     pub(crate) target_seq: u64,
     pub(crate) cmd_pool: Option<vk::CommandPool>,
+    pub(crate) extra_cmd_pools: Vec<vk::CommandPool>,
+    pub(crate) semaphores: Vec<vk::Semaphore>,
     pub(crate) query_pool: Option<vk::QueryPool>,
     #[allow(
         dead_code,
@@ -239,8 +241,13 @@ pub(crate) struct DeferredDestroy {
         reason = "held to keep in-flight StagingRing VkBuffer/VkDeviceMemory alive until target_seq retires"
     )]
     pub(crate) staging: Option<StagingRing>,
-    pub(crate) copy_backs: Option<Arc<CopyBackQueue<StagingChunk>>>,
-    pub(crate) returned_rx: Option<Consumer<StagingChunk, Single>>,
+    #[allow(
+        dead_code,
+        reason = "held to keep in-flight graph staging buffer alive until target_seq retires"
+    )]
+    pub(crate) graph_staging: Option<Arc<GraphStagingBacking>>,
+    pub(crate) copy_backs: Option<Arc<CopyBackQueue<VulkanCopyBackSource>>>,
+    pub(crate) returned_rx: Option<Consumer<VulkanCopyBackSource, Single>>,
     pub(crate) retires: Option<Arc<RetireQueue>>,
 }
 
@@ -327,7 +334,7 @@ impl DeferredDestroyQueue {
             state
                 .incoming_rx
                 .drain(|entry| state.pending.push(entry), u64::MAX);
-            let copy_backs: Vec<Arc<CopyBackQueue<StagingChunk>>> = state
+            let copy_backs: Vec<Arc<CopyBackQueue<VulkanCopyBackSource>>> = state
                 .pending
                 .iter()
                 .filter_map(|entry| entry.copy_backs.clone())
@@ -453,6 +460,16 @@ fn sweep_deferred_entries(
                 // command buffers from `cmd_pool` have completed on the GPU.
                 unsafe { device.destroy_command_pool(cmd_pool, None) };
             }
+            for cmd_pool in entry.extra_cmd_pools {
+                // SAFETY: `completed >= entry.target_seq` or `VK_ERROR_DEVICE_LOST`; all submitted
+                // command buffers from `cmd_pool` have completed on the GPU.
+                unsafe { device.destroy_command_pool(cmd_pool, None) };
+            }
+            for semaphore in entry.semaphores {
+                // SAFETY: `completed >= entry.target_seq` or `VK_ERROR_DEVICE_LOST`; no in-flight
+                // signal or wait references `semaphore`.
+                unsafe { device.destroy_semaphore(semaphore, None) };
+            }
             if let Some(query_pool) = entry.query_pool {
                 // SAFETY: `completed >= entry.target_seq` or `VK_ERROR_DEVICE_LOST`; all submitted
                 // timestamp writes to `query_pool` have completed on the GPU.
@@ -462,6 +479,7 @@ fn sweep_deferred_entries(
                 finished_retires.push(DeferredRetire { retires, completed });
             }
             drop(entry.staging);
+            drop(entry.graph_staging);
             drop(entry.copy_backs);
             drop(entry.returned_rx);
             drop(entry.pipelines);
@@ -734,6 +752,124 @@ impl VulkanGpu {
         self.deferred.push(entry);
     }
 
+    /// Validates kernel device ownership, launch geometry, and argument size constraints shared by
+    /// direct stream submissions and graph sequences.
+    pub(crate) fn validate_launch(
+        &self,
+        kernel: &VulkanKernel,
+        launch: Launch,
+        args: &Args,
+    ) -> Result<(), GpuError> {
+        if !std::ptr::eq(Arc::as_ptr(kernel.gpu()), self) {
+            return Err(GpuError::Invalid(format!(
+                "{}: kernel belongs to a different VulkanGpu device",
+                kernel.name()
+            )));
+        }
+        if launch.grid.x == 0 || launch.grid.y == 0 || launch.grid.z == 0 {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch grid dimensions must all be > 0, got ({}, {}, {})",
+                kernel.name(),
+                launch.grid.x,
+                launch.grid.y,
+                launch.grid.z
+            )));
+        }
+        if launch.block.x == 0 || launch.block.y == 0 || launch.block.z == 0 {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch block dimensions must all be > 0, got ({}, {}, {})",
+                kernel.name(),
+                launch.block.x,
+                launch.block.y,
+                launch.block.z
+            )));
+        }
+        let max_grid = self.device.properties().max_compute_work_group_count;
+        if launch.grid.x > max_grid[0] || launch.grid.y > max_grid[1] || launch.grid.z > max_grid[2]
+        {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch grid ({}, {}, {}) exceeds device maxComputeWorkGroupCount ({}, {}, {})",
+                kernel.name(),
+                launch.grid.x,
+                launch.grid.y,
+                launch.grid.z,
+                max_grid[0],
+                max_grid[1],
+                max_grid[2]
+            )));
+        }
+        if launch.shared_bytes > 0 {
+            return Err(GpuError::Invalid(format!(
+                "{}: Vulkan compute shaders declare shared memory statically; dynamic Launch::shared_bytes ({}) is not supported",
+                kernel.name(),
+                launch.shared_bytes
+            )));
+        }
+        if launch.programmatic {
+            return Err(GpuError::Invalid(format!(
+                "{}: Launch::programmatic is not supported on Vulkan",
+                kernel.name()
+            )));
+        }
+        if let Some(expected) = kernel.local_size()
+            && launch.block != expected
+        {
+            return Err(GpuError::Invalid(format!(
+                "{}: launch block ({}, {}, {}) does not match kernel local_size ({}, {}, {})",
+                kernel.name(),
+                launch.block.x,
+                launch.block.y,
+                launch.block.z,
+                expected.x,
+                expected.y,
+                expected.z
+            )));
+        }
+        let raw = args.bytes();
+        let max_push = self.max_push_constants_size as usize;
+        match kernel.args_mode() {
+            VulkanArgsMode::PushConstants => {
+                let padded_len = raw.len().next_multiple_of(4);
+                if padded_len > max_push {
+                    return Err(GpuError::Args(format!(
+                        "{}: packed arguments ({} bytes, padded {padded_len}) exceed device \
+                         max_push_constants_size ({max_push} bytes); use VulkanArgsMode::IndirectBuffer \
+                         with a shader accepting a PhysicalStorageBuffer arguments pointer",
+                        kernel.name(),
+                        raw.len()
+                    )));
+                }
+            }
+            VulkanArgsMode::IndirectBuffer => {
+                if !raw.is_empty() {
+                    let staging_options = self.options.default_staging_options;
+                    if !staging_options.with_device_address {
+                        return Err(GpuError::Invalid(format!(
+                            "{}: VulkanArgsMode::IndirectBuffer requires StagingRingOptions::with_device_address = true",
+                            kernel.name()
+                        )));
+                    }
+                    if (staging_options.chunk_bytes & 7) != 0 {
+                        return Err(GpuError::Invalid(format!(
+                            "{}: VulkanArgsMode::IndirectBuffer requires 8-byte-aligned StagingRingOptions::chunk_bytes, got {}",
+                            kernel.name(),
+                            staging_options.chunk_bytes
+                        )));
+                    }
+                    if (raw.len() as u64) > staging_options.chunk_bytes {
+                        return Err(GpuError::Args(format!(
+                            "{}: packed arguments ({} bytes) exceed StagingRing chunk_bytes ({} bytes)",
+                            kernel.name(),
+                            raw.len(),
+                            staging_options.chunk_bytes
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Converts a Vulkan call error into [`GpuError`], poisoning the device and failing all pending
     /// retirements on `VK_ERROR_DEVICE_LOST`. Must not be called while holding a lane or queue
     /// gate.
@@ -861,73 +997,151 @@ impl Gpu for VulkanGpu {
         self.poison.get()
     }
 
-    fn record<F>(&self, _streams: &mut [&mut VulkanStream], _f: F) -> Result<VulkanGraph, GpuError>
+    fn record<F>(&self, streams: &mut [&mut VulkanStream], f: F) -> Result<VulkanGraph, GpuError>
     where
         F: FnOnce(&mut VulkanSequence<'_>) -> Result<(), GpuError>,
     {
-        Err(GpuError::Invalid(
-            "Vulkan graphs are not implemented yet".into(),
-        ))
+        self.poison.check()?;
+        let gpu = streams
+            .first()
+            .ok_or_else(|| GpuError::Invalid("a recording needs a stream".into()))?
+            .gpu()
+            .clone();
+        for stream in streams.iter() {
+            if !std::ptr::eq(Arc::as_ptr(stream.gpu()), self) {
+                return Err(GpuError::Invalid(
+                    "recording stream belongs to a different VulkanGpu device".into(),
+                ));
+            }
+        }
+        VulkanGraph::record_streams(&gpu, streams, f)
     }
 
     fn rerecord<F>(
         &self,
-        _graph: &mut VulkanGraph,
-        _streams: &mut [&mut VulkanStream],
-        _f: F,
+        graph: &mut VulkanGraph,
+        streams: &mut [&mut VulkanStream],
+        f: F,
     ) -> Result<Rerecorded, GpuError>
     where
         F: FnOnce(&mut VulkanSequence<'_>) -> Result<(), GpuError>,
     {
-        Err(GpuError::Invalid(
-            "Vulkan graphs are not implemented yet".into(),
-        ))
+        self.poison.check()?;
+        if !std::ptr::eq(Arc::as_ptr(graph.gpu()), self) {
+            return Err(GpuError::Invalid(
+                "graph belongs to a different VulkanGpu device".into(),
+            ));
+        }
+        if streams.is_empty() {
+            return Err(GpuError::Invalid("a recording needs a stream".into()));
+        }
+        for stream in streams.iter() {
+            if !std::ptr::eq(Arc::as_ptr(stream.gpu()), self) {
+                return Err(GpuError::Invalid(
+                    "recording stream belongs to a different VulkanGpu device".into(),
+                ));
+            }
+        }
+        graph.rerecord_streams(streams, f)
     }
 
     fn record_on<F>(
         &self,
-        _lanes: &[&VulkanQueue],
-        _hold: &mut GraphHold,
-        _f: F,
+        lanes: &[&VulkanQueue],
+        hold: &mut GraphHold,
+        f: F,
     ) -> Result<VulkanGraph, GpuError>
     where
         F: FnOnce(&mut VulkanSequence<'_>) -> Result<(), GpuError>,
     {
-        Err(GpuError::Invalid(
-            "Vulkan graphs are not implemented yet".into(),
-        ))
+        self.poison.check()?;
+        let gpu = lanes
+            .first()
+            .ok_or_else(|| GpuError::Invalid("a recording needs a lane".into()))?
+            .gpu()
+            .clone();
+        for (i, lane) in lanes.iter().enumerate() {
+            if !std::ptr::eq(Arc::as_ptr(lane.gpu()), self) {
+                return Err(GpuError::Invalid(
+                    "recording lane belongs to a different VulkanGpu device".into(),
+                ));
+            }
+            if lanes[i + 1..]
+                .iter()
+                .any(|other| std::ptr::eq(*lane, *other))
+            {
+                return Err(GpuError::Invalid("recording lanes must be distinct".into()));
+            }
+        }
+        VulkanGraph::record_lanes(&gpu, lanes, hold, f)
     }
 
     fn rerecord_on<F>(
         &self,
-        _graph: &mut VulkanGraph,
-        _lanes: &[&VulkanQueue],
-        _hold: &mut GraphHold,
-        _f: F,
+        graph: &mut VulkanGraph,
+        lanes: &[&VulkanQueue],
+        hold: &mut GraphHold,
+        f: F,
     ) -> Result<Rerecorded, GpuError>
     where
         F: FnOnce(&mut VulkanSequence<'_>) -> Result<(), GpuError>,
     {
-        Err(GpuError::Invalid(
-            "Vulkan graphs are not implemented yet".into(),
-        ))
+        self.poison.check()?;
+        if !std::ptr::eq(Arc::as_ptr(graph.gpu()), self) {
+            return Err(GpuError::Invalid(
+                "graph belongs to a different VulkanGpu device".into(),
+            ));
+        }
+        if lanes.is_empty() {
+            return Err(GpuError::Invalid("a recording needs a lane".into()));
+        }
+        for (i, lane) in lanes.iter().enumerate() {
+            if !std::ptr::eq(Arc::as_ptr(lane.gpu()), self) {
+                return Err(GpuError::Invalid(
+                    "recording lane belongs to a different VulkanGpu device".into(),
+                ));
+            }
+            if lanes[i + 1..]
+                .iter()
+                .any(|other| std::ptr::eq(*lane, *other))
+            {
+                return Err(GpuError::Invalid("recording lanes must be distinct".into()));
+            }
+        }
+        graph.rerecord_lanes(lanes, hold, f)
     }
 
-    fn fingerprint<F>(&self, _streams: usize, _f: F) -> Result<Fingerprint, GpuError>
+    fn fingerprint<F>(&self, streams: usize, f: F) -> Result<Fingerprint, GpuError>
     where
         F: FnOnce(&mut VulkanSequence<'_>) -> Result<(), GpuError>,
     {
-        Err(GpuError::Invalid(
-            "Vulkan graphs are not implemented yet".into(),
-        ))
+        self.poison.check()?;
+        VulkanGraph::fingerprint_pass(self, streams, f)
     }
 
-    fn update<F>(&self, _graph: &mut VulkanGraph, _f: F) -> Result<(), GpuError>
+    fn update<F>(&self, graph: &mut VulkanGraph, f: F) -> Result<(), GpuError>
     where
         F: FnOnce(&mut VulkanSequence<'_>) -> Result<(), GpuError>,
     {
-        Err(GpuError::Invalid(
-            "Vulkan graphs are not implemented yet".into(),
-        ))
+        self.poison.check()?;
+        if !std::ptr::eq(Arc::as_ptr(graph.gpu()), self) {
+            return Err(GpuError::Invalid(
+                "graph belongs to a different VulkanGpu device".into(),
+            ));
+        }
+        graph.update_pass(f)
+    }
+
+    fn unchanged<F>(&self, graph: &mut VulkanGraph, f: F) -> Result<Option<bool>, GpuError>
+    where
+        F: FnOnce(&mut VulkanSequence<'_>) -> Result<(), GpuError>,
+    {
+        self.poison.check()?;
+        if !std::ptr::eq(Arc::as_ptr(graph.gpu()), self) {
+            return Err(GpuError::Invalid(
+                "graph belongs to a different VulkanGpu device".into(),
+            ));
+        }
+        graph.unchanged_pass(f)
     }
 }

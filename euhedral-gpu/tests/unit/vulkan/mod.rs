@@ -67,6 +67,8 @@ fn vulkan_types_have_expected_thread_safety_bounds() {
     assert_send::<PendingCopyBack<TestChunk>>();
     assert_send::<VulkanStream>();
     assert_send::<VulkanGraph>();
+    assert_send::<VulkanSequence<'_>>();
+    assert_send::<VulkanSeqEnqueue<'_>>();
 }
 
 #[test]
@@ -1799,4 +1801,175 @@ fn vulkan_args_mode_discriminants_and_kernel_options_validation() {
             .validate(),
         Err(GpuError::Invalid(_))
     ));
+}
+
+#[test]
+fn segment_builder_same_stream_order_emits_inline_barrier_without_splitting() {
+    use super::graph::{GraphOp, SegmentBuilder};
+
+    let mut b = SegmentBuilder::new(2).unwrap();
+    b.push_op(0, GraphOp::Launch { launch_idx: 0 }).unwrap();
+    b.order(0, 0).unwrap();
+    b.push_op(0, GraphOp::Launch { launch_idx: 1 }).unwrap();
+
+    let (segments, counts) = b.finalize();
+    assert_eq!(counts, vec![1, 0]);
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].stream, 0);
+    assert_eq!(segments[0].stream_seg_idx, 0);
+    assert!(segments[0].wait_edges.is_empty());
+    assert_eq!(segments[0].ops.len(), 3);
+    assert!(matches!(
+        segments[0].ops[0],
+        GraphOp::Launch { launch_idx: 0 }
+    ));
+    assert!(matches!(
+        segments[0].ops[1],
+        GraphOp::Barrier(b) if b == MemoryBarrier::full()
+    ));
+    assert!(matches!(
+        segments[0].ops[2],
+        GraphOp::Launch { launch_idx: 1 }
+    ));
+}
+
+#[test]
+fn segment_builder_cross_stream_order_splits_in_topological_order_and_propagates_transitively() {
+    use super::graph::{GraphOp, SegmentBuilder, SegmentEdge};
+
+    // Ping-pong 0 -> 1 -> 0: three segments in topological order.
+    let mut ping = SegmentBuilder::new(2).unwrap();
+    ping.push_op(0, GraphOp::Launch { launch_idx: 0 }).unwrap();
+    ping.order(0, 1).unwrap();
+    ping.push_op(1, GraphOp::Launch { launch_idx: 1 }).unwrap();
+    ping.order(1, 0).unwrap();
+    ping.push_op(0, GraphOp::Launch { launch_idx: 2 }).unwrap();
+    let (segs, counts) = ping.finalize();
+    assert_eq!(counts, vec![2, 1]);
+    assert_eq!(segs.len(), 3);
+    assert_eq!((segs[0].stream, segs[0].stream_seg_idx), (0, 0));
+    assert!(segs[0].wait_edges.is_empty());
+    assert_eq!((segs[1].stream, segs[1].stream_seg_idx), (1, 0));
+    assert_eq!(
+        segs[1].wait_edges,
+        vec![SegmentEdge {
+            src_stream: 0,
+            src_signal_ordinal: 1,
+        }]
+    );
+    assert_eq!((segs[2].stream, segs[2].stream_seg_idx), (0, 1));
+    assert_eq!(
+        segs[2].wait_edges,
+        vec![SegmentEdge {
+            src_stream: 1,
+            src_signal_ordinal: 1,
+        }]
+    );
+
+    // Transitive ordering through an empty middle stream: 0 -> 1 (empty) -> 2.
+    let mut trans = SegmentBuilder::new(3).unwrap();
+    trans.push_op(0, GraphOp::Launch { launch_idx: 0 }).unwrap();
+    trans.order(0, 1).unwrap();
+    trans.order(1, 2).unwrap();
+    trans.push_op(2, GraphOp::Launch { launch_idx: 1 }).unwrap();
+    let (segs, counts) = trans.finalize();
+    assert_eq!(counts, vec![1, 0, 1]);
+    assert_eq!(segs.len(), 2);
+    assert_eq!((segs[0].stream, segs[0].stream_seg_idx), (0, 0));
+    assert_eq!((segs[1].stream, segs[1].stream_seg_idx), (2, 0));
+    assert_eq!(
+        segs[1].wait_edges,
+        vec![SegmentEdge {
+            src_stream: 0,
+            src_signal_ordinal: 1,
+        }]
+    );
+
+    // Target stream with prior independent work flushes before attaching wait edges.
+    let mut split_target = SegmentBuilder::new(2).unwrap();
+    split_target
+        .push_op(0, GraphOp::Launch { launch_idx: 0 })
+        .unwrap();
+    split_target
+        .push_op(1, GraphOp::Launch { launch_idx: 1 })
+        .unwrap();
+    split_target.order(0, 1).unwrap();
+    split_target
+        .push_op(1, GraphOp::Launch { launch_idx: 2 })
+        .unwrap();
+    let (segs, counts) = split_target.finalize();
+    assert_eq!(counts, vec![1, 2]);
+    assert_eq!(segs.len(), 3);
+    assert!(segs[0].wait_edges.is_empty());
+    assert!(segs[1].wait_edges.is_empty());
+    assert_eq!((segs[2].stream, segs[2].stream_seg_idx), (1, 1));
+    assert_eq!(
+        segs[2].wait_edges,
+        vec![SegmentEdge {
+            src_stream: 0,
+            src_signal_ordinal: 1,
+        }]
+    );
+}
+
+#[test]
+fn segment_builder_rejects_zero_streams_and_out_of_range_indices() {
+    use super::graph::{GraphOp, SegmentBuilder};
+
+    assert!(matches!(SegmentBuilder::new(0), Err(GpuError::Invalid(_))));
+    let mut b = SegmentBuilder::new(2).unwrap();
+    assert!(matches!(
+        b.push_op(2, GraphOp::Launch { launch_idx: 0 }),
+        Err(GpuError::Invalid(_))
+    ));
+    assert!(matches!(b.order(0, 2), Err(GpuError::Invalid(_))));
+    assert!(matches!(b.order(2, 0), Err(GpuError::Invalid(_))));
+    assert!(matches!(b.order(2, 2), Err(GpuError::Invalid(_))));
+}
+
+#[test]
+fn shape_hasher_vulkan_barriers_orders_and_args_stability() {
+    use crate::args::{Args, Launch};
+    use crate::shape::{CopyKind, ShapeHasher};
+
+    let build = |barrier: Option<MemoryBarrier>, order_self: bool, arg_val: u32| {
+        let mut h = ShapeHasher::default();
+        h.streams(2);
+        let args = Args::new().device(0x1000).arg(arg_val);
+        h.launch(0, 7, &Launch::linear(64, 64), args.layout());
+        if let Some(b) = barrier {
+            h.barrier(
+                0,
+                b.src_stage.as_raw(),
+                b.src_access.as_raw(),
+                b.dst_stage.as_raw(),
+                b.dst_access.as_raw(),
+            );
+        }
+        if order_self {
+            h.order(0, 0);
+        }
+        h.order(0, 1);
+        h.copy(1, CopyKind::OnDevice, 0x2000, 0x1000, 64);
+        h.finish()
+    };
+
+    // Different argument values with identical layout keep the exact same shape fingerprint.
+    assert_eq!(
+        build(Some(MemoryBarrier::compute_to_compute()), false, 1),
+        build(Some(MemoryBarrier::compute_to_compute()), false, 999)
+    );
+    // Changing barrier presence, barrier masks, or same-stream order changes the fingerprint.
+    assert_ne!(
+        build(Some(MemoryBarrier::compute_to_compute()), false, 1),
+        build(None, false, 1)
+    );
+    assert_ne!(
+        build(Some(MemoryBarrier::compute_to_compute()), false, 1),
+        build(Some(MemoryBarrier::full()), false, 1)
+    );
+    assert_ne!(
+        build(Some(MemoryBarrier::compute_to_compute()), false, 1),
+        build(Some(MemoryBarrier::compute_to_compute()), true, 1)
+    );
 }

@@ -11,9 +11,10 @@ use euhedral_data_structures::queues::{Consumer, PlainQueue, Single};
 use euhedral_graph::{
     ControlError, FailureDomain, LaneControl, LaneId, Marker, QueueId, RetireSlot, Timeline,
 };
-use euhedral_memory::vulkan::{StagingChunk, StagingRing, VulkanDevice, ash, vk};
+use euhedral_memory::vulkan::{StagingRing, VulkanDevice, ash, vk};
 
 use crate::lanes::Kept;
+use crate::lanes::hold::Frozen;
 use crate::lanes::spans::{Span, SpanBook};
 use crate::retire::Retirements;
 use crate::{
@@ -27,9 +28,9 @@ use super::error::{classify, control_error};
 use super::module::{PipelineHandle, VulkanArgsMode, VulkanKernel};
 use super::retire::RetireQueue;
 use super::transfer::{
-    CopyBackProducer, CopyBackQueue, PendingCopyBack, TransferScratch, acquire_staging_chunks,
-    ensure_staging, record_copy_on_device, record_copy_pitched_on_device, record_copy_to_device,
-    record_copy_to_host, record_memset,
+    CopyBackChunk, CopyBackProducer, CopyBackQueue, PendingCopyBack, TransferScratch,
+    VulkanCopyBackSource, acquire_staging_chunks, ensure_staging, record_copy_on_device,
+    record_copy_pitched_on_device, record_copy_to_device, record_copy_to_host, record_memset,
 };
 
 /// Reference-counted Vulkan timeline semaphore and atomic sequence counters for one lane.
@@ -140,9 +141,24 @@ impl Drop for QueryPoolGuard {
     }
 }
 
-struct ResolvedWait {
-    timeline: Arc<TimelineState>,
-    value: u64,
+pub(crate) struct ResolvedWait {
+    pub(crate) timeline: Arc<TimelineState>,
+    pub(crate) value: u64,
+}
+
+/// Outcome of a pre-recorded graph submission closure invoked under `VulkanQueue::lane_gate`.
+pub(crate) enum GraphSubmitOutcome {
+    /// Every segment and the final timeline signal succeeded.
+    Submitted,
+    /// Failed before any `vkQueueSubmit2` reached a device queue; lane state is untouched.
+    FailedBeforeSubmit(&'static str, vk::Result),
+    /// Failed after at least one `vkQueueSubmit2` succeeded. `signaled_seq` is `true` if a
+    /// best-effort join signaled the lane's timeline at `seq`.
+    FailedPartial {
+        call: &'static str,
+        code: vk::Result,
+        signaled_seq: bool,
+    },
 }
 
 struct InFlightCmd {
@@ -190,8 +206,8 @@ struct CommandPoolState {
     in_flight: PlainQueue<InFlightCmd>,
     pending_waits: Vec<ResolvedWait>,
     staging: Option<StagingRing>,
-    copy_back_tx: CopyBackProducer<StagingChunk>,
-    returned_rx: Option<Consumer<StagingChunk, Single>>,
+    copy_back_tx: CopyBackProducer<VulkanCopyBackSource>,
+    returned_rx: Option<Consumer<VulkanCopyBackSource, Single>>,
 }
 
 // SAFETY: `CommandPoolState` is only accessed under `VulkanQueue::lane_gate.enter_exclusive()` or
@@ -204,8 +220,8 @@ impl CommandPoolState {
         gpu: &VulkanGpu,
         queue_family: u32,
         initial_cmds: usize,
-        copy_back_tx: CopyBackProducer<StagingChunk>,
-        returned_rx: Consumer<StagingChunk, Single>,
+        copy_back_tx: CopyBackProducer<VulkanCopyBackSource>,
+        returned_rx: Consumer<VulkanCopyBackSource, Single>,
     ) -> Result<Self, GpuError> {
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
@@ -248,15 +264,17 @@ impl CommandPoolState {
         if let Some(ring) = &mut self.staging {
             if let Some(rx) = &mut self.returned_rx {
                 rx.drain(
-                    |chunk| {
-                        let _ = ring.release_now(chunk);
+                    |source| {
+                        if let VulkanCopyBackSource::Lane(chunk) = source {
+                            let _ = ring.release_now(chunk);
+                        }
                     },
                     u64::MAX,
                 );
             }
             ring.reclaim(completed);
         } else if let Some(rx) = &mut self.returned_rx {
-            rx.drain(|_chunk| {}, u64::MAX);
+            rx.drain(|_source| {}, u64::MAX);
         }
     }
 
@@ -398,7 +416,9 @@ impl Drop for ActiveCmd<'_> {
                 let _ = ring.release_now(chunk);
             }
             for seg in self.scratch.dtoh_chunks.drain(..) {
-                let _ = ring.release_now(seg.into_chunk());
+                if let VulkanCopyBackSource::Lane(chunk) = seg.into_chunk() {
+                    let _ = ring.release_now(chunk);
+                }
             }
         }
         if let Some(cmd) = self.cmd.take() {
@@ -440,7 +460,7 @@ pub struct VulkanQueue {
     lane_gate: SubmitGate,
     pool_state: UnsafeCell<CommandPoolState>,
     allocated_cmds: AtomicUsize,
-    copy_backs: Arc<CopyBackQueue<StagingChunk>>,
+    copy_backs: Arc<CopyBackQueue<VulkanCopyBackSource>>,
     retires: Arc<RetireQueue>,
 }
 
@@ -534,10 +554,26 @@ impl VulkanQueue {
         self.retires.fail_all(status);
     }
 
+    pub(crate) fn gpu(&self) -> &Arc<VulkanGpu> {
+        &self.gpu
+    }
+
+    pub(crate) fn timeline(&self) -> &Arc<TimelineState> {
+        &self.timeline
+    }
+
+    pub(crate) fn copy_backs(&self) -> &Arc<CopyBackQueue<VulkanCopyBackSource>> {
+        &self.copy_backs
+    }
+
+    pub(crate) fn vk_queue_gate(&self) -> &Arc<SubmitGate> {
+        &self.vk_queue_gate
+    }
+
     /// Validates that `marker` belongs to a lane opened in the same pool and has been issued.
     /// Returns `Ok(None)` only for value `0` or a marker of this same lane; never elides waits for
     /// non-zero peer markers so Vulkan device-to-device memory visibility always holds.
-    fn validate_wait(&self, marker: Marker) -> Result<Option<ResolvedWait>, GpuError> {
+    pub(crate) fn validate_wait(&self, marker: Marker) -> Result<Option<ResolvedWait>, GpuError> {
         let target = self
             .lanes
             .get(usize::from(marker.lane.0))
@@ -879,7 +915,7 @@ impl VulkanQueue {
         }
     }
 
-    fn flush_pending_waits_and_seq(&self) -> Result<u64, GpuError> {
+    pub(crate) fn flush_pending_waits_and_seq(&self) -> Result<u64, GpuError> {
         let locked: Result<(u64, u64, Option<vk::Result>), LockedError> = {
             let _lane_guard = self.lane_gate.enter_exclusive();
             // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
@@ -902,6 +938,189 @@ impl VulkanQueue {
                 Ok(seq)
             }
             Err(locked_err) => Err(locked_err.resolve(&self.gpu)),
+        }
+    }
+
+    /// Orders subsequent work on this lane behind `timeline >= value` and advances this lane's
+    /// timeline sequence so `mark()` / retirements cover it.
+    pub(crate) fn await_timeline_and_advance(
+        &self,
+        timeline: Arc<TimelineState>,
+        value: u64,
+    ) -> Result<u64, GpuError> {
+        if value == 0 {
+            return self.flush_pending_waits_and_seq();
+        }
+        let locked: Result<(u64, u64, Option<vk::Result>), LockedError> = {
+            let _lane_guard = self.lane_gate.enter_exclusive();
+            // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
+            let state = unsafe { &mut *self.pool_state.get() };
+            state.pending_waits.push(ResolvedWait { timeline, value });
+            self.flush_pending_waits_locked(state)
+                .map(|(completed, reset_err)| (self.timeline.issued(), completed, reset_err))
+        };
+        match locked {
+            Ok((seq, completed, reset_err)) => {
+                if let Some(code) = reset_err {
+                    let _ = self.gpu.check("vkResetCommandBuffer", code);
+                }
+                let visible = self.copy_backs.drain_through(completed);
+                if self.gpu.poison.get().is_some() {
+                    self.copy_backs.discard_all();
+                    self.retires.fail_all(POISONED_STATUS);
+                } else {
+                    self.retires.drain_completed(visible);
+                }
+                Ok(seq)
+            }
+            Err(locked_err) => Err(locked_err.resolve(&self.gpu)),
+        }
+    }
+
+    /// Executes a pre-recorded graph replay under this lane's exclusive `lane_gate`, advancing
+    /// this lane's timeline and queuing any unpinned host copy-backs strictly before publishing
+    /// `issued`. Releases all gates before settling Vulkan errors or retirement callbacks.
+    pub(crate) fn submit_graph_replay(
+        &self,
+        explicit_waits: Vec<ResolvedWait>,
+        extra_waits: Vec<ResolvedWait>,
+        dtoh_chunks: Vec<CopyBackChunk<VulkanCopyBackSource>>,
+        submit_fn: impl FnOnce(
+            vk::Queue,
+            &SubmitGate,
+            &[vk::SemaphoreSubmitInfo<'_>],
+            vk::Semaphore,
+            u64,
+        ) -> GraphSubmitOutcome,
+    ) -> Result<u64, (GpuError, Option<u64>)> {
+        let locked: Result<(u64, u64, Option<vk::Result>), (LockedError, Option<u64>)> = {
+            let _lane_guard = self.lane_gate.enter_exclusive();
+            // SAFETY: `lane_gate` grants exclusive access to `self.pool_state`.
+            let state = unsafe { &mut *self.pool_state.get() };
+            let device = self.gpu.raw_device();
+            let prev_seq = self.timeline.issued();
+
+            match self
+                .timeline
+                .poll_nonblocking_raw(device)
+                .map(|raw| raw.min(prev_seq))
+                .map_err(|code| LockedError::VkFail("vkGetSemaphoreCounterValue", code))
+            {
+                Err(err) => Err((err, None)),
+                Ok(completed) => {
+                    if let Err(err) = self.gpu.poison.check() {
+                        Err((LockedError::Gpu(err), None))
+                    } else {
+                        let _ = self.copy_backs.drain_through(completed);
+                        let reset_err = state.recycle(device, completed);
+                        let seq = prev_seq + 1;
+                        let pending = &state.pending_waits;
+                        let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'static>> =
+                            Vec::with_capacity(
+                                1 + pending.len() + explicit_waits.len() + extra_waits.len(),
+                            );
+                        let mut kept_waits: Vec<Arc<TimelineState>> = Vec::with_capacity(
+                            pending.len() + explicit_waits.len() + extra_waits.len(),
+                        );
+
+                        if prev_seq > 0 {
+                            wait_infos.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(self.timeline.raw())
+                                    .value(prev_seq)
+                                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                            );
+                        }
+                        for wait in pending
+                            .iter()
+                            .chain(explicit_waits.iter())
+                            .chain(extra_waits.iter())
+                        {
+                            wait_infos.push(
+                                vk::SemaphoreSubmitInfo::default()
+                                    .semaphore(wait.timeline.raw())
+                                    .value(wait.value)
+                                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+                            );
+                            kept_waits.push(wait.timeline.clone());
+                        }
+
+                        match submit_fn(
+                            self.raw_queue,
+                            &self.vk_queue_gate,
+                            &wait_infos,
+                            self.timeline.raw(),
+                            seq,
+                        ) {
+                            GraphSubmitOutcome::Submitted => {
+                                state.pending_waits.clear();
+                                if !dtoh_chunks.is_empty() {
+                                    // SAFETY: callers of `LaneEnqueue::copy_to_host` guarantee
+                                    // destination ranges remain live until retirement; `push`
+                                    // runs strictly before `timeline.set_issued(seq)`.
+                                    unsafe {
+                                        state.copy_back_tx.push(PendingCopyBack {
+                                            seq,
+                                            chunks: dtoh_chunks,
+                                        });
+                                    }
+                                }
+                                if !kept_waits.is_empty() {
+                                    let _ = state.in_flight.offer(InFlightCmd {
+                                        seq,
+                                        cmd: None,
+                                        waits: kept_waits,
+                                        pipelines: Vec::new(),
+                                    });
+                                }
+                                self.timeline.set_issued(seq);
+                                Ok((seq, completed, reset_err))
+                            }
+                            GraphSubmitOutcome::FailedBeforeSubmit(call, code) => {
+                                Err((LockedError::VkCall(call, code), None))
+                            }
+                            GraphSubmitOutcome::FailedPartial {
+                                call,
+                                code,
+                                signaled_seq,
+                            } => {
+                                if signaled_seq {
+                                    state.pending_waits.clear();
+                                    if !kept_waits.is_empty() {
+                                        let _ = state.in_flight.offer(InFlightCmd {
+                                            seq,
+                                            cmd: None,
+                                            waits: kept_waits,
+                                            pipelines: Vec::new(),
+                                        });
+                                    }
+                                    self.timeline.set_issued(seq);
+                                    Err((LockedError::VkCall(call, code), Some(seq)))
+                                } else {
+                                    Err((LockedError::VkFail(call, code), None))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        match locked {
+            Ok((seq, completed, reset_err)) => {
+                if let Some(code) = reset_err {
+                    let _ = self.gpu.check("vkResetCommandBuffer", code);
+                }
+                let visible = self.copy_backs.drain_through(completed);
+                if self.gpu.poison.get().is_some() {
+                    self.copy_backs.discard_all();
+                    self.retires.fail_all(POISONED_STATUS);
+                } else {
+                    self.retires.drain_completed(visible);
+                }
+                Ok(seq)
+            }
+            Err((locked_err, partial_seq)) => Err((locked_err.resolve(&self.gpu), partial_seq)),
         }
     }
 
@@ -992,10 +1211,13 @@ impl Drop for VulkanQueue {
                 timeline: self.timeline.clone(),
                 target_seq,
                 cmd_pool: Some(state.cmd_pool),
+                extra_cmd_pools: Vec::new(),
+                semaphores: Vec::new(),
                 query_pool: None,
                 waits,
                 pipelines,
                 staging: state.staging.take(),
+                graph_staging: None,
                 copy_backs,
                 returned_rx: state.returned_rx.take(),
                 retires: Some(self.retires.clone()),
@@ -1162,7 +1384,7 @@ impl fmt::Debug for KeepDest<'_> {
 pub struct VulkanEnqueue<'a> {
     gpu: &'a VulkanGpu,
     timeline: &'a TimelineState,
-    copy_backs: &'a CopyBackQueue<StagingChunk>,
+    copy_backs: &'a CopyBackQueue<VulkanCopyBackSource>,
     prev_seq: u64,
     cmd: vk::CommandBuffer,
     pool: &'a mut CommandPoolState,
@@ -1194,9 +1416,9 @@ impl VulkanEnqueue<'_> {
 fn poll_and_reclaim_staging(
     gpu: &VulkanGpu,
     timeline: &TimelineState,
-    copy_backs: &CopyBackQueue<StagingChunk>,
+    copy_backs: &CopyBackQueue<VulkanCopyBackSource>,
     prev_seq: u64,
-    returned_rx: &mut Option<Consumer<StagingChunk, Single>>,
+    returned_rx: &mut Option<Consumer<VulkanCopyBackSource, Single>>,
     ring: &mut StagingRing,
 ) -> Result<(), (&'static str, vk::Result)> {
     let hw_raw = timeline
@@ -1206,8 +1428,10 @@ fn poll_and_reclaim_staging(
     let _ = copy_backs.drain_through(hw);
     if let Some(rx) = returned_rx {
         rx.drain(
-            |chunk| {
-                let _ = ring.release_now(chunk);
+            |source| {
+                if let VulkanCopyBackSource::Lane(chunk) = source {
+                    let _ = ring.release_now(chunk);
+                }
             },
             u64::MAX,
         );
@@ -1226,74 +1450,9 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
         args: &Args,
     ) -> Result<(), GpuError> {
         self.gpu.poison.check()?;
-        if !std::ptr::eq(Arc::as_ptr(kernel.gpu()), self.gpu) {
-            return Err(GpuError::Invalid(format!(
-                "{}: kernel belongs to a different VulkanGpu device",
-                kernel.name()
-            )));
-        }
-        if launch.grid.x == 0 || launch.grid.y == 0 || launch.grid.z == 0 {
-            return Err(GpuError::Invalid(format!(
-                "{}: launch grid dimensions must all be > 0, got ({}, {}, {})",
-                kernel.name(),
-                launch.grid.x,
-                launch.grid.y,
-                launch.grid.z
-            )));
-        }
-        if launch.block.x == 0 || launch.block.y == 0 || launch.block.z == 0 {
-            return Err(GpuError::Invalid(format!(
-                "{}: launch block dimensions must all be > 0, got ({}, {}, {})",
-                kernel.name(),
-                launch.block.x,
-                launch.block.y,
-                launch.block.z
-            )));
-        }
-        let max_grid = self.gpu.device().properties().max_compute_work_group_count;
-        if launch.grid.x > max_grid[0] || launch.grid.y > max_grid[1] || launch.grid.z > max_grid[2]
-        {
-            return Err(GpuError::Invalid(format!(
-                "{}: launch grid ({}, {}, {}) exceeds device maxComputeWorkGroupCount ({}, {}, {})",
-                kernel.name(),
-                launch.grid.x,
-                launch.grid.y,
-                launch.grid.z,
-                max_grid[0],
-                max_grid[1],
-                max_grid[2]
-            )));
-        }
-        if launch.shared_bytes > 0 {
-            return Err(GpuError::Invalid(format!(
-                "{}: Vulkan compute shaders declare shared memory statically; dynamic Launch::shared_bytes ({}) is not supported",
-                kernel.name(),
-                launch.shared_bytes
-            )));
-        }
-        if launch.programmatic {
-            return Err(GpuError::Invalid(format!(
-                "{}: Launch::programmatic is not supported on Vulkan",
-                kernel.name()
-            )));
-        }
-        if let Some(expected) = kernel.local_size()
-            && launch.block != expected
-        {
-            return Err(GpuError::Invalid(format!(
-                "{}: launch block ({}, {}, {}) does not match kernel local_size ({}, {}, {})",
-                kernel.name(),
-                launch.block.x,
-                launch.block.y,
-                launch.block.z,
-                expected.x,
-                expected.y,
-                expected.z
-            )));
-        }
+        self.gpu.validate_launch(kernel, launch, args)?;
 
         let raw = args.bytes();
-        let max_push = self.gpu.max_push_constants_size() as usize;
         let mut stack_buf = [0u8; 256];
         let mut heap_buf: Vec<u8> = Vec::new();
 
@@ -1302,14 +1461,6 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
                 let padded_len = raw.len().next_multiple_of(4);
                 if padded_len == 0 {
                     &[]
-                } else if padded_len > max_push {
-                    return Err(GpuError::Args(format!(
-                        "{}: packed arguments ({} bytes, padded {padded_len}) exceed device \
-                         max_push_constants_size ({max_push} bytes); use VulkanArgsMode::IndirectBuffer \
-                         with a shader accepting a PhysicalStorageBuffer arguments pointer",
-                        kernel.name(),
-                        raw.len()
-                    )));
                 } else if (raw.len() & 3) == 0 {
                     raw
                 } else if padded_len <= stack_buf.len() {
@@ -1327,27 +1478,6 @@ impl LaneEnqueue for VulkanEnqueue<'_> {
                     &stack_buf[..8]
                 } else {
                     let staging_options = self.gpu.options().default_staging_options;
-                    if !staging_options.with_device_address {
-                        return Err(GpuError::Invalid(format!(
-                            "{}: VulkanArgsMode::IndirectBuffer requires StagingRingOptions::with_device_address = true",
-                            kernel.name()
-                        )));
-                    }
-                    if (staging_options.chunk_bytes & 7) != 0 {
-                        return Err(GpuError::Invalid(format!(
-                            "{}: VulkanArgsMode::IndirectBuffer requires 8-byte-aligned StagingRingOptions::chunk_bytes, got {}",
-                            kernel.name(),
-                            staging_options.chunk_bytes
-                        )));
-                    }
-                    if (raw.len() as u64) > staging_options.chunk_bytes {
-                        return Err(GpuError::Args(format!(
-                            "{}: packed arguments ({} bytes) exceed StagingRing chunk_bytes ({} bytes)",
-                            kernel.name(),
-                            raw.len(),
-                            staging_options.chunk_bytes
-                        )));
-                    }
                     let gpu = self.gpu;
                     let timeline = self.timeline;
                     let copy_backs = self.copy_backs;
@@ -1838,6 +1968,17 @@ impl VulkanStream {
     pub fn poll_retirements(&self) -> u64 {
         self.queue.poll_retirements()
     }
+
+    pub(crate) fn queue_ref(&self) -> &Arc<VulkanQueue> {
+        &self.queue
+    }
+
+    pub(crate) fn push_kept_frozen(&mut self, frozen: &Frozen) {
+        if let Some(kept) = frozen {
+            let seq = self.retire.next_seq();
+            self.kept.push(seq, Box::new(kept.clone()));
+        }
+    }
 }
 
 impl Drop for VulkanStream {
@@ -1873,10 +2014,13 @@ impl Drop for VulkanStream {
                 timeline: self.queue.timeline.clone(),
                 target_seq,
                 cmd_pool: None,
+                extra_cmd_pools: Vec::new(),
+                semaphores: Vec::new(),
                 query_pool: Some(pool),
                 waits: Vec::new(),
                 pipelines: Vec::new(),
                 staging: None,
+                graph_staging: None,
                 copy_backs: None,
                 returned_rx: None,
                 retires: None,
