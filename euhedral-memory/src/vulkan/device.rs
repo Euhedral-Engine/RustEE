@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use ash::vk;
-use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
+use euhedral_data_structures::sync::LifecycleMutex;
 
 use super::error::VulkanError;
 use super::options::{
@@ -64,6 +64,28 @@ impl Drop for InstanceGuard<'_> {
     }
 }
 
+/// Shared or dedicated Vulkan instance held during [`VulkanDevice::open`].
+enum OpenInstance<'a> {
+    Shared(ash::Instance),
+    Dedicated(InstanceGuard<'a>),
+}
+
+impl OpenInstance<'_> {
+    fn as_instance(&self) -> &ash::Instance {
+        match self {
+            Self::Shared(instance) => instance,
+            Self::Dedicated(guard) => guard.get(),
+        }
+    }
+
+    fn into_parts(self) -> (ash::Instance, bool) {
+        match self {
+            Self::Shared(instance) => (instance, false),
+            Self::Dedicated(guard) => (guard.take(), true),
+        }
+    }
+}
+
 /// A Vulkan 1.2+ logical device with discovered compute and optional transfer queues.
 ///
 /// Thread safety: `VulkanDevice` is `Send + Sync`. Handle, queue, property, and buffer-table
@@ -111,8 +133,10 @@ impl fmt::Debug for VulkanDevice {
 
 impl VulkanDevice {
     /// Returns the number of Vulkan physical devices visible to the dynamic loader.
+    ///
+    /// Uses the shared process-wide default `VkInstance`, initializing it with no application name
+    /// if it has not been created yet.
     pub fn device_count() -> Result<usize, VulkanError> {
-        let _cold = HotScope::leave();
         let lifecycle = VULKAN_LIFECYCLE.lock();
         let (_entry, instance, _api_version) = shared_default_instance(&lifecycle, None)?;
         // SAFETY: `instance` is a valid live `VkInstance`.
@@ -129,32 +153,29 @@ impl VulkanDevice {
     /// caller-requested extensions in `options`.
     ///
     /// Default opens (empty `extra_instance_extensions`) reuse the process-wide Vulkan instance;
-    /// non-empty `extra_instance_extensions` creates a dedicated `VkInstance` that is destroyed when
-    /// the owned device drops. Callers should open one `Arc<VulkanDevice>` per physical device and
-    /// share it across threads.
+    /// `options.application_name` applies only when first initializing that shared instance and is
+    /// ignored once initialized (including if [`VulkanDevice::device_count`] ran first). Non-empty
+    /// `extra_instance_extensions` creates a dedicated `VkInstance` using `options.application_name`
+    /// that is destroyed when the owned device drops. Callers should open one `Arc<VulkanDevice>`
+    /// per physical device and share it across threads.
     pub fn open(ordinal: usize, options: &VulkanDeviceOptions) -> Result<Arc<Self>, VulkanError> {
         options.validate()?;
 
-        let _cold = HotScope::leave();
         let lifecycle = VULKAN_LIFECYCLE.lock();
-        let use_shared = options.extra_instance_extensions.is_empty();
-        let (entry, shared_inst, dedicated_guard, instance_api_version) = if use_shared {
-            let (entry, inst, ver) =
-                shared_default_instance(&lifecycle, options.application_name.as_deref())?;
-            (entry, Some(inst), None, ver)
-        } else {
-            let (entry, guard, ver) = load_and_create_instance(
-                &lifecycle,
-                options.application_name.as_deref(),
-                &options.extra_instance_extensions,
-            )?;
-            (entry, None, Some(guard), ver)
-        };
-        let instance = match (&shared_inst, &dedicated_guard) {
-            (Some(inst), None) => inst,
-            (None, Some(guard)) => guard.get(),
-            _ => unreachable!(),
-        };
+        let (entry, open_instance, instance_api_version) =
+            if options.extra_instance_extensions.is_empty() {
+                let (entry, inst, ver) =
+                    shared_default_instance(&lifecycle, options.application_name.as_deref())?;
+                (entry, OpenInstance::Shared(inst), ver)
+            } else {
+                let (entry, guard, ver) = load_and_create_instance(
+                    &lifecycle,
+                    options.application_name.as_deref(),
+                    &options.extra_instance_extensions,
+                )?;
+                (entry, OpenInstance::Dedicated(guard), ver)
+            };
+        let instance = open_instance.as_instance();
 
         // SAFETY: `instance` is a valid live `VkInstance`.
         let physical_devices = unsafe { instance.enumerate_physical_devices() }
@@ -228,11 +249,7 @@ impl VulkanDevice {
 
         // SAFETY: `device` was created with the queues described by `selection`.
         let (compute_queues, transfer_queues) = unsafe { fetch_queues(&device, selection) };
-        let (instance, owns_instance) = match (shared_inst, dedicated_guard) {
-            (Some(inst), None) => (inst, false),
-            (None, Some(guard)) => (guard.take(), true),
-            _ => unreachable!(),
-        };
+        let (instance, owns_instance) = open_instance.into_parts();
 
         Ok(Arc::new(Self {
             entry,
@@ -397,7 +414,7 @@ impl VulkanDevice {
         &self.device
     }
 
-    /// Returns `true` if this `VulkanDevice` owns and destroys its `VkDevice` and `VkInstance` on drop.
+    /// Returns `true` if this `VulkanDevice` owns and destroys its `VkDevice` (and any dedicated `VkInstance`) on drop.
     pub fn is_owned(&self) -> bool {
         self.owned
     }
@@ -488,7 +505,6 @@ impl VulkanDevice {
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
         if self.owned {
-            let _cold = HotScope::leave();
             let _lifecycle = VULKAN_LIFECYCLE.lock();
             // SAFETY: this device owns `self.device` created in `open` (and `self.instance` when
             // `self.owns_instance` is true), and callers retire device work before dropping the

@@ -411,6 +411,80 @@ fn repeated_open_and_device_count_reuses_shared_instance_with_stable_ordinal_zer
 }
 
 #[test]
+fn dedicated_instance_extension_opens_and_cleans_up_without_breaking_shared_instance() {
+    let default_opts = VulkanDeviceOptions::default();
+    let Some(first) = open_device(&default_opts) else {
+        return;
+    };
+    let shared_instance = first.raw_instance().handle();
+    // SAFETY: `first.raw_entry()` holds the loaded Vulkan entry points and no layer filter is passed.
+    let available = unsafe {
+        first
+            .raw_entry()
+            .enumerate_instance_extension_properties(None)
+    }
+    .expect("vkEnumerateInstanceExtensionProperties");
+    let preferred = [
+        c"VK_KHR_get_physical_device_properties2",
+        c"VK_KHR_external_memory_capabilities",
+        c"VK_KHR_external_semaphore_capabilities",
+    ];
+    let chosen_ext = preferred
+        .iter()
+        .find(|&&name| {
+            available
+                .iter()
+                .any(|ext| ext.extension_name_as_c_str().ok() == Some(name))
+        })
+        .map(|&name| CString::from(name))
+        .or_else(|| {
+            available
+                .iter()
+                .find_map(|ext| ext.extension_name_as_c_str().ok().map(CString::from))
+        });
+    drop(first);
+
+    let Some(ext_name) = chosen_ext else {
+        return;
+    };
+
+    // Dedicated open with an available instance extension creates and destroys its own VkInstance.
+    let dedicated_opts = VulkanDeviceOptions::default()
+        .with_application_name(CString::new("euhedral-dedicated-instance-test").unwrap())
+        .with_instance_extension(ext_name.clone());
+    let dedicated = VulkanDevice::open(0, &dedicated_opts).expect("dedicated VulkanDevice::open");
+    assert!(dedicated.is_owned());
+    assert_ne!(
+        dedicated.raw_instance().handle(),
+        shared_instance,
+        "non-empty extra_instance_extensions must create a dedicated VkInstance"
+    );
+    drop(dedicated);
+
+    assert!(VulkanDevice::device_count().expect("device_count after dedicated drop") >= 1);
+    let after_dedicated =
+        VulkanDevice::open(0, &default_opts).expect("shared open after dedicated drop");
+    assert_eq!(after_dedicated.raw_instance().handle(), shared_instance);
+    drop(after_dedicated);
+
+    // Out-of-range ordinal after dedicated vkCreateInstance exercises InstanceGuard::drop under VULKAN_LIFECYCLE.
+    let guard_opts = VulkanDeviceOptions::default().with_instance_extension(ext_name);
+    let err = VulkanDevice::open(usize::MAX, &guard_opts);
+    assert!(matches!(
+        err,
+        Err(VulkanError::NoDevice {
+            ordinal: usize::MAX,
+            count,
+        }) if count >= 1
+    ));
+
+    assert!(VulkanDevice::device_count().expect("device_count after InstanceGuard drop") >= 1);
+    let after_guard =
+        VulkanDevice::open(0, &default_opts).expect("shared open after InstanceGuard drop");
+    assert_eq!(after_guard.raw_instance().handle(), shared_instance);
+}
+
+#[test]
 fn concurrent_device_count_and_shared_device_use_across_threads() {
     let Some(dev) = open_device(&VulkanDeviceOptions::default()) else {
         return;

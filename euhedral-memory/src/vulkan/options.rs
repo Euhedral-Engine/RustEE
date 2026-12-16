@@ -29,6 +29,11 @@ pub struct VulkanDeviceOptions {
     /// Additional device extensions required by the caller.
     pub extra_device_extensions: Vec<CString>,
     /// Optional Vulkan application name passed in `VkApplicationInfo`.
+    ///
+    /// On default opens (empty `extra_instance_extensions`), applies only when first initializing
+    /// the shared process-wide `VkInstance` and is ignored once initialized (including if
+    /// [`VulkanDevice::device_count`](super::VulkanDevice::device_count) ran first). Non-empty
+    /// `extra_instance_extensions` creates a dedicated instance using this name.
     pub application_name: Option<CString>,
 }
 
@@ -77,6 +82,11 @@ impl VulkanDeviceOptions {
     }
 
     /// Sets the Vulkan application name passed to `VkApplicationInfo`.
+    ///
+    /// On default opens (empty `extra_instance_extensions`), applies only when first initializing
+    /// the shared process-wide `VkInstance` and is ignored once initialized (including if
+    /// [`VulkanDevice::device_count`](super::VulkanDevice::device_count) ran first). Non-empty
+    /// `extra_instance_extensions` creates a dedicated instance using this name.
     pub fn with_application_name(mut self, name: CString) -> Self {
         self.application_name = Some(name);
         self
