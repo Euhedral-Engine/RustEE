@@ -1017,6 +1017,7 @@ class Gitea(unittest.TestCase):
         self.assertNotIn("cargo clippy", warm_text)
         self.assertIn("aarch64-linux-android", warm_text)
         self.assertIn("cargo doc --no-deps --workspace", warm_text)
+        self.assertIn("cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda,vulkan", warm_text)
         self.assertIn("--cfg loom", warm_text)
 
     def test_the_device_job_runs_bazel_gpu_tests_on_a_shared_grant_of_the_card(self):
@@ -1065,6 +1066,10 @@ class Gitea(unittest.TestCase):
             bazelrc = f.read()
         self.assertIn("test:gpu --test_tag_filters=gpu", bazelrc)
         self.assertIn("test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
+        self.assertIn("test:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1", bazelrc)
+        self.assertIn("test:gpu --test_env=VK_ICD_FILENAMES", bazelrc)
+        self.assertIn("test:gpu --test_env=VK_DRIVER_FILES", bazelrc)
+        self.assertIn("test:gpu --test_arg=--test-threads=1", bazelrc)
 
     def test_no_device_crate_no_device_job(self):
         condition = GITEA["jobs"]["device-bazel"]["if"]
@@ -1276,7 +1281,7 @@ class Gitea(unittest.TestCase):
             self.assertIn("for crate in $CRATES $LINT_CRATES; do", rustdoc["run"])
             self.assertIn('test "${#packages[@]}" -gt 0 ||', rustdoc["run"])
             self.assertIn('cargo doc --no-deps "${packages[@]}"', rustdoc["run"])
-            self.assertIn('cargo doc --no-deps -p "$crate" --features cuda', rustdoc["run"])
+            self.assertIn('cargo doc --no-deps -p "$crate" --features cuda,vulkan', rustdoc["run"])
 
     def test_every_test_step_runs_a_build_the_build_step_made(self):
         # Cargo keeps one build per package set, profile, feature set, RUSTFLAGS and target selection, so a step whose

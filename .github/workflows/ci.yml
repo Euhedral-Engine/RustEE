@@ -189,7 +189,7 @@ jobs:
           cargo doc --no-deps "${packages[@]}"
           for crate in euhedral-memory euhedral-gpu; do
             case "$seen" in
-              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda,vulkan ;;
             esac
           done
 

@@ -257,7 +257,7 @@ jobs:
           cargo doc --no-deps "${packages[@]}"
           for crate in euhedral-memory euhedral-gpu; do
             case "$seen" in
-              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda ;;
+              *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda,vulkan ;;
             esac
           done
 
@@ -307,9 +307,10 @@ jobs:
           done
 
   # The device tests of euhedral-memory and euhedral-gpu, on the machine's card via Bazel (`--config=gpu`).
-  # `.bazelrc`'s `test:gpu` sets `--test_tag_filters=gpu`, `--test_env=EUHEDRAL_DEVICE_REQUIRED=1`, and passes NVRTC and
-  # library paths through so any missing driver, card, or NVRTC panics instead of skipping. The runner attaches the card,
-  # driver libraries, NVRTC, and `/checkout`, with no token or secret.
+  # `.bazelrc`'s `test:gpu` sets `--test_tag_filters=gpu`, `--test_env=EUHEDRAL_DEVICE_REQUIRED=1`,
+  # `--test_env=EUHEDRAL_VULKAN_REQUIRED=1`, and passes NVRTC, Vulkan ICD, and library paths through so any missing
+  # driver, Vulkan loader/ICD, card, or NVRTC panics instead of skipping. The `arbiter-gpu-bazel` runner attaches the
+  # card, driver libraries, host Vulkan loader and NVIDIA ICD read-only, NVRTC, and `/checkout`, with no token or secret.
   device-bazel:
     needs: [changes]
     if: needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'
