@@ -1668,3 +1668,227 @@ fn a_worker_over_idle_handles_reaches_the_unproductive_park_whatever_their_numbe
         registry.remove_thread();
     }
 }
+
+#[test]
+fn deep_idle_action_transitions_and_resets_deterministically() {
+    let base = Instant::now();
+
+    // Disabled never deep-idles or sets idle_since regardless of rank or elapsed time.
+    let mut cycle = Cycle::new(0, None);
+    cycle.now = base;
+    assert_eq!(
+        cycle.deep_idle_action(DeepIdlePolicy::Disabled, 4, Some(2)),
+        DeepIdleAction::Normal
+    );
+    cycle.now = base + Duration::from_secs(60);
+    assert_eq!(
+        cycle.deep_idle_action(DeepIdlePolicy::Disabled, 4, Some(2)),
+        DeepIdleAction::Normal
+    );
+    assert!(cycle.idle_since.is_none());
+
+    // Timed transitions after `after` for both primary and non-primary workers and resets on
+    // processed work or wake (`note_active`).
+    let timed = DeepIdlePolicy::Timed {
+        after: Duration::from_millis(10),
+        park: Duration::from_millis(25),
+    };
+    for (registered, rank) in [(1, Some(1)), (4, Some(1)), (4, Some(2)), (4, None)] {
+        let mut cycle = Cycle::new(0, None);
+        cycle.now = base;
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_millis(9);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_millis(10);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::TimedPark(Duration::from_millis(25))
+        );
+        cycle.note_active();
+        assert!(cycle.idle_since.is_none());
+        cycle.now = base + Duration::from_millis(15);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_millis(25);
+        assert_eq!(
+            cycle.deep_idle_action(timed, registered, rank),
+            DeepIdleAction::TimedPark(Duration::from_millis(25))
+        );
+    }
+
+    // Timed with zero `after` transitions immediately on the first empty cycle.
+    let immediate_timed = DeepIdlePolicy::Timed {
+        after: Duration::ZERO,
+        park: Duration::from_secs(1),
+    };
+    let mut cycle = Cycle::new(0, None);
+    cycle.now = base;
+    assert_eq!(
+        cycle.deep_idle_action(immediate_timed, 1, Some(1)),
+        DeepIdleAction::TimedPark(Duration::from_secs(1))
+    );
+
+    // ExternalWake keeps primary workers (rank <= 1, rank None, or registered <= 1) on normal idle
+    // and parks non-primary workers (rank > 1 with registered > 1) after `after`.
+    let external = DeepIdlePolicy::ExternalWake {
+        after: Duration::from_millis(5),
+    };
+    for (registered, rank) in [
+        (0, Some(2)),
+        (1, Some(2)),
+        (1, Some(1)),
+        (4, Some(1)),
+        (4, None),
+    ] {
+        let mut cycle = Cycle::new(0, None);
+        cycle.now = base;
+        assert_eq!(
+            cycle.deep_idle_action(external, registered, rank),
+            DeepIdleAction::Normal
+        );
+        cycle.now = base + Duration::from_secs(60);
+        assert_eq!(
+            cycle.deep_idle_action(external, registered, rank),
+            DeepIdleAction::Normal
+        );
+        assert!(cycle.idle_since.is_none());
+    }
+
+    let mut non_primary = Cycle::new(0, None);
+    non_primary.now = base;
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    non_primary.now = base + Duration::from_millis(4);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    non_primary.now = base + Duration::from_millis(5);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::ExternalPark
+    );
+    non_primary.note_active();
+    assert!(non_primary.idle_since.is_none());
+    non_primary.now = base + Duration::from_millis(6);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    // Becoming primary clears any in-progress idle timer.
+    non_primary.now = base + Duration::from_millis(9);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(1)),
+        DeepIdleAction::Normal
+    );
+    assert!(non_primary.idle_since.is_none());
+    // Returning to non-primary starts a fresh `after` interval.
+    non_primary.now = base + Duration::from_millis(10);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::Normal
+    );
+    non_primary.now = base + Duration::from_millis(15);
+    assert_eq!(
+        non_primary.deep_idle_action(external, 2, Some(2)),
+        DeepIdleAction::ExternalPark
+    );
+}
+
+#[test]
+fn external_wake_fragment_resumes_as_primary_when_rank_one_unregisters() {
+    use crate::config::IdlePolicy;
+    use crate::flow_control::{LatticeVertex, Router};
+    use crate::frames::RunnableFrame;
+    use crate::impls::DefaultExecutor;
+    use crate::ingest::{IngestSink, QueueIngestSink};
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let Some((core, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    let topology = Topology::system().clone();
+    let other_cpu = if cpu == 0 { 1 } else { 0 };
+    let span = topology.cpu_span().max(other_cpu + 1);
+    let p_cpus: CpuSet = [other_cpu].into_iter().collect();
+    let registry = UpstreamRegistry::with_topology(span, p_cpus);
+    let directory = CacheDirectory::new(Arc::clone(&registry), topology);
+
+    // Register the calling thread as the rank-1 primary worker before starting the fragment.
+    registry.register_with(|| Some(other_cpu));
+    assert_eq!(registry.thread_rank(other_cpu), Some(1));
+
+    let config = FragmentConfig::default().with_idle_policy(IdlePolicy::default().with_deep_idle(
+        DeepIdlePolicy::ExternalWake {
+            after: Duration::ZERO,
+        },
+    ));
+    let clone = CloneConfig::new("promote-primary", core, [cpu].into_iter().collect())
+        .with_cache_directory(directory);
+    let fragment = ControlPlaneFragment::new(&config, &clone).unwrap();
+    struct CloseGuard {
+        fragment: Arc<ControlPlaneFragment>,
+        registry: Arc<UpstreamRegistry>,
+    }
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            self.registry.remove_thread();
+            self.fragment.close();
+            self.fragment.await_executors(HANG_GUARD);
+        }
+    }
+    let _guard = CloseGuard {
+        fragment: Arc::clone(&fragment),
+        registry: Arc::clone(&registry),
+    };
+
+    let vertex = LatticeVertex::with_router(&registry, "promote-vertex", 1, Router::ByHash, None);
+    let edge = LatticeEdge::new(&registry, vertex.edge().drain_flag().clone());
+    fragment.clone().input_edge(Arc::clone(&edge));
+    vertex.set_drain(true);
+    assert!(vertex.set_downstream_mapping(&[0], &[Some(edge as Arc<dyn LatticeNode>)]));
+    vertex.set_drain(false);
+    Arc::new(DefaultExecutor::new()).input(fragment.output().unwrap());
+
+    fragment.start();
+    wait_until("external-wake fragment to get ready", || fragment.ready());
+    assert_eq!(registry.thread_rank(cpu), Some(2));
+
+    // Attach a sink and offer a frame while the rank-1 primary unregisters; no explicit wake call
+    // is made. Unregistering the primary must promote the fragment to rank 1 and wake it so the
+    // frame runs.
+    let sink = QueueIngestSink::new();
+    let _interceptor = vertex.ingest(sink.delegate()).unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut work = RunnableFrame::new(
+        42,
+        Arc::new(move || {
+            let _ = done_tx.send(42u64);
+        }),
+    );
+    work.header_mut().randomize_hash(99);
+    assert!(sink.offer(work.into_box()).is_ok());
+
+    registry.remove_thread();
+    assert_eq!(registry.thread_rank(cpu), Some(1));
+
+    let executed = done_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("promoted fragment did not wake and execute frame after primary unregistered");
+    assert_eq!(executed, 42);
+    sink.complete_gracefully();
+    vertex.close();
+}

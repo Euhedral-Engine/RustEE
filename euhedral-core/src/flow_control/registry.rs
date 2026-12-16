@@ -1,8 +1,8 @@
 use super::upstream_queue::{Entry, UpstreamHandle, UpstreamQueue};
 use super::views::Views;
-use euhedral_data_structures::atomics::PaddedAtomicLong;
+use euhedral_data_structures::atomics::{CachePadded, PaddedAtomicLong};
 use euhedral_data_structures::queues::{MpscQueue, Multi, Producer};
-use euhedral_data_structures::sync::LifecycleMutex;
+use euhedral_data_structures::sync::{ClaimCell, LifecycleMutex, Mailbox};
 use euhedral_hardware_utils::affinity;
 use euhedral_hardware_utils::topology::Topology;
 use euhedral_hardware_utils::util::CpuSet;
@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::thread::{self, Thread};
 
 /// Chunk size of each worker's handle queue.
 const HANDLE_QUEUE_CHUNK: usize = 256;
@@ -67,6 +68,7 @@ struct Worker {
     queue_id: u64,
     cpu: Option<usize>,
     producer: Producer<Entry, Multi>,
+    thread: Thread,
 }
 
 struct State {
@@ -98,6 +100,20 @@ impl State {
     }
 }
 
+/// Snapshot of registered worker threads and the latest wake epoch already served for them.
+#[derive(Default)]
+struct WakeState {
+    threads: Box<[Thread]>,
+    served_epoch: u64,
+}
+
+/// Lock-free wake hand-off state isolated on its own cache line from read-mostly registry fields.
+#[derive(Default)]
+struct WakeHandles {
+    threads: ClaimCell<WakeState>,
+    pending: Mailbox<Box<[Thread]>>,
+}
+
 /// The upstream handles feeding one lattice, and the workers servicing them.
 ///
 /// Every thread that pulls or requests through the lattice has its own [`UpstreamQueue`]. A
@@ -118,6 +134,8 @@ pub struct UpstreamRegistry {
     p_cpus: CpuSet,
     shuffle_window: usize,
     state: LifecycleMutex<State>,
+    wake_epoch: CachePadded<AtomicU64>,
+    wake_handles: CachePadded<WakeHandles>,
 }
 
 impl UpstreamRegistry {
@@ -138,6 +156,8 @@ impl UpstreamRegistry {
             p_cpus,
             shuffle_window: cpu_span.max(1),
             state: LifecycleMutex::new(State::default()),
+            wake_epoch: CachePadded::new(AtomicU64::new(0)),
+            wake_handles: CachePadded::new(WakeHandles::default()),
         })
     }
 
@@ -181,6 +201,7 @@ impl UpstreamRegistry {
             queue_id: queue.queue_id,
             cpu: queue.cpu,
             producer: queue.producer.clone(),
+            thread: thread::current(),
         });
         let Some(worker) = worker else {
             return;
@@ -202,6 +223,7 @@ impl UpstreamRegistry {
         state.workers.push(worker);
         self.thread_count.fetch_add(1, Ordering::Relaxed);
         self.rank_cpus(&state);
+        self.publish_worker_threads(&state);
         log::trace!("registered a worker thread");
     }
 
@@ -258,6 +280,56 @@ impl UpstreamRegistry {
     pub fn thread_rank(&self, cpu: usize) -> Option<usize> {
         let rank = self.ranks.get(cpu)?.load(Ordering::Acquire);
         (rank != 0).then_some(rank)
+    }
+
+    /// Monotonic counter incremented by every [`wake_workers`](Self::wake_workers) call.
+    ///
+    /// Thread safe and lock-free.
+    pub fn wake_epoch(&self) -> u64 {
+        self.wake_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Increments [`wake_epoch`](Self::wake_epoch) and unparks every registered worker thread
+    /// other than the calling thread.
+    ///
+    /// Thread safe and lock-free on every thread, including unregistered external threads and
+    /// lattice workers inside a hot scope or nested view read.
+    pub fn wake_workers(&self) {
+        self.wake_epoch.fetch_add(1, Ordering::SeqCst);
+        self.drain_wakes();
+    }
+
+    /// Drains any pending worker-thread snapshot and serves any unserved wake epoch using
+    /// `SeqCst` Dekker pairing with [`ClaimCell`] and [`Mailbox`].
+    fn drain_wakes(&self) {
+        let current = thread::current().id();
+        loop {
+            let Some(mut state) = self.wake_handles.threads.try_claim() else {
+                return;
+            };
+            let updated = if let Some(latest) = self.wake_handles.pending.take() {
+                state.threads = latest;
+                true
+            } else {
+                false
+            };
+            let epoch = self.wake_epoch.load(Ordering::SeqCst);
+            if epoch != state.served_epoch || (updated && epoch != 0) {
+                state.served_epoch = epoch;
+                for worker in state.threads.iter() {
+                    if worker.id() != current {
+                        worker.unpark();
+                    }
+                }
+            }
+            let served = state.served_epoch;
+            state.release_seq_cst();
+            if self.wake_epoch.load(Ordering::SeqCst) == served
+                && self.wake_handles.pending.is_empty_seq_cst()
+            {
+                return;
+            }
+        }
     }
 
     /// Adds `handle`: every worker's queue receives it, and it counts as live until
@@ -323,18 +395,41 @@ impl UpstreamRegistry {
     }
 
     fn unregister(&self, queue_id: u64) {
-        let mut state = self.state.lock();
-        let Some(index) = state
+        let has_remaining = {
+            let mut state = self.state.lock();
+            let Some(index) = state
+                .workers
+                .iter()
+                .position(|worker| worker.queue_id == queue_id)
+            else {
+                return;
+            };
+            state.workers.swap_remove(index);
+            self.thread_count.fetch_sub(1, Ordering::Relaxed);
+            self.rank_cpus(&state);
+            self.publish_worker_threads(&state);
+            log::trace!("removed a worker thread");
+            !state.workers.is_empty()
+        };
+        if has_remaining {
+            // Wake remaining workers so a newly promoted rank-1 primary worker exits ExternalWake.
+            self.wake_workers();
+        } else {
+            // Drain the empty snapshot through the Dekker path so the departing Thread handle is
+            // dropped promptly without swallowing any concurrent wake_workers() call.
+            self.drain_wakes();
+        }
+    }
+
+    /// Publishes the registered worker thread handles to `self.wake_handles.pending`.
+    /// Called while holding `self.state` so snapshots cannot publish out of order.
+    fn publish_worker_threads(&self, state: &State) {
+        let threads: Box<[Thread]> = state
             .workers
             .iter()
-            .position(|worker| worker.queue_id == queue_id)
-        else {
-            return;
-        };
-        state.workers.swap_remove(index);
-        self.thread_count.fetch_sub(1, Ordering::Relaxed);
-        self.rank_cpus(&state);
-        log::trace!("removed a worker thread");
+            .map(|worker| worker.thread.clone())
+            .collect();
+        self.wake_handles.pending.replace_seq_cst(threads);
     }
 
     fn rank_cpus(&self, state: &State) {

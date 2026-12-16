@@ -1304,3 +1304,294 @@ fn add_upstream_refuses_wrapper_that_attaches_inner_source() {
     fixture.lattice.add_upstream(good).unwrap();
     assert_eq!(fixture.lattice.registry().upstream_handle_count(), 1);
 }
+
+fn close_within_hang_guard(lattice: &Arc<ControlPlaneLattice>, guard: Duration, what: &str) {
+    let closing = lattice.close();
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            closing.wait();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(guard)
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    });
+}
+
+fn two_allowed_cpus() -> Option<Vec<usize>> {
+    use crate::control_plane::testing::SMT_CORE;
+    use euhedral_hardware_utils::affinity::base_mask;
+    use euhedral_hardware_utils::topology::Topology;
+
+    if let Some((_, cpus)) = SMT_CORE.as_ref()
+        && cpus.len() >= 2
+    {
+        return Some(cpus[..2].to_vec());
+    }
+    let allowed = base_mask();
+    let cpus: Vec<usize> = Topology::system()
+        .core_infos()
+        .iter()
+        .rev()
+        .flat_map(|core| core.cpus.iter())
+        .filter(|&cpu| allowed.contains(cpu))
+        .take(2)
+        .collect();
+    (cpus.len() >= 2).then_some(cpus)
+}
+
+#[test]
+fn external_wake_keeps_primary_active_and_wakes_workers_from_hot_scope() {
+    use crate::config::{DeepIdlePolicy, FragmentConfig, IdlePolicy};
+    use crate::control_plane::testing::pinned_turn;
+    use crate::frames::{Frame, FrameError, FrameHeader, RunnableFrame};
+    use crate::impls::{BaseCloneableObject, DefaultExecutor};
+    use crate::ingest::{IngestSink, QueueIngestSink};
+    use euhedral_hardware_utils::topology::Topology;
+    use std::collections::BTreeSet;
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let Some(cpus) = two_allowed_cpus() else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    let fragment = FragmentConfig::default().with_idle_policy(
+        IdlePolicy::default().with_deep_idle(DeepIdlePolicy::ExternalWake {
+            after: Duration::ZERO,
+        }),
+    );
+    let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    config.name = "deep-idle-external".into();
+    config.allowed_cpus = cpus.iter().copied().collect();
+    config.startup_timeout = HANG_GUARD;
+    config.shutdown_timeout = HANG_GUARD;
+
+    let lattice = ControlPlaneLattice::new(config).unwrap();
+    struct CloseGuard(Option<Arc<ControlPlaneLattice>>);
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            if let Some(lattice) = self.0.take() {
+                lattice.close().wait();
+            }
+        }
+    }
+    let mut guard = CloseGuard(Some(Arc::clone(&lattice)));
+
+    let sink = QueueIngestSink::new();
+    lattice.add_upstream(sink.delegate()).unwrap();
+    let hot = Arc::new(LatticeHotSource::new());
+    lattice.add_upstream(hot.clone()).unwrap();
+
+    if lattice.registry().thread_count() < 2 {
+        let lattice = guard.0.take().unwrap();
+        close_within_hang_guard(&lattice, HANG_GUARD, "external-wake lattice close");
+        return;
+    }
+
+    // Push a CacheLocal frame targeting the non-primary CPU directly into its cache. If that
+    // worker is already parked under ExternalWake, it will run once the primary worker calls
+    // `lattice.wake()` below.
+    let non_primary_cpu = cpus
+        .iter()
+        .copied()
+        .find(|&cpu| lattice.registry().thread_rank(cpu).is_some_and(|r| r > 1));
+    let (targeted_tx, targeted_rx) = mpsc::channel();
+    if let Some(target_cpu) = non_primary_cpu
+        && let Some(origin) = Topology::system().cpu_info(target_cpu).copied()
+    {
+        let mut frame = RunnableFrame::new(
+            1000,
+            Arc::new(move || {
+                let _ = targeted_tx.send(target_cpu);
+            }),
+        );
+        frame.header_mut().set_origin(Some(origin));
+        frame
+            .header_mut()
+            .set_routing_policy(RoutingPolicy::CacheLocal);
+        hot.accept(frame.into_box());
+    } else {
+        drop(targeted_tx);
+    }
+
+    // Submit an unordered frame: the primary worker stays active under ExternalWake and executes
+    // it, calling `lattice.wake()` inside the worker's HotScope without taking lifecycle locks.
+    struct WakeFromHotScope {
+        lattice: Arc<ControlPlaneLattice>,
+        tx: mpsc::Sender<(u64, u64)>,
+    }
+    impl Frame for WakeFromHotScope {
+        fn execute(&mut self, _header: &mut FrameHeader) -> Result<(), FrameError> {
+            let before = self.lattice.registry().wake_epoch();
+            #[cfg(debug_assertions)]
+            {
+                let locks = HotScope::count_lifecycle_locks(|| self.lattice.wake());
+                assert_eq!(
+                    locks, 0,
+                    "lattice.wake() must take zero lifecycle locks in HotScope"
+                );
+            }
+            #[cfg(not(debug_assertions))]
+            self.lattice.wake();
+            let after = self.lattice.registry().wake_epoch();
+            let _ = self.tx.send((before, after));
+            Ok(())
+        }
+    }
+
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let mut header = FrameHeader::new(1);
+    header.randomize_hash(7);
+    assert!(
+        sink.offer(FrameBox::new(
+            header,
+            WakeFromHotScope {
+                lattice: Arc::clone(&lattice),
+                tx: wake_tx,
+            },
+        ))
+        .is_ok()
+    );
+    let (before_epoch, after_epoch) = wake_rx
+        .recv_timeout(HANG_GUARD)
+        .expect("primary worker did not execute trigger frame under ExternalWake");
+    assert!(
+        after_epoch > before_epoch,
+        "lattice.wake() from primary worker did not advance wake_epoch"
+    );
+
+    if let Some(target_cpu) = non_primary_cpu {
+        let ran = targeted_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("non-primary worker did not wake and execute its cached frame");
+        assert_eq!(ran, target_cpu);
+    }
+
+    // Subsequent batch of unordered frames completes cleanly after wake.
+    const BATCH: u64 = 32;
+    let (batch_tx, batch_rx) = mpsc::channel();
+    for id in 0..BATCH {
+        let tx = batch_tx.clone();
+        let mut frame = RunnableFrame::new(
+            id,
+            Arc::new(move || {
+                let _ = tx.send(id);
+            }),
+        );
+        frame.header_mut().randomize_hash(id + 101);
+        assert!(sink.offer(frame.into_box()).is_ok());
+    }
+    let deadline = Instant::now() + HANG_GUARD;
+    let mut completed = BTreeSet::new();
+    for _ in 0..BATCH {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let id = batch_rx
+            .recv_timeout(remaining)
+            .expect("post-wake batch frame did not complete");
+        assert!(completed.insert(id), "duplicate execution of frame {id}");
+    }
+    assert_eq!(completed.len(), BATCH as usize);
+
+    sink.complete_gracefully();
+    let lattice = guard.0.take().unwrap();
+    close_within_hang_guard(&lattice, HANG_GUARD, "external-wake lattice close");
+}
+
+#[test]
+fn timed_deep_idle_wakes_and_closes_without_waiting_out_long_park() {
+    use crate::config::{DeepIdlePolicy, FragmentConfig, IdlePolicy};
+    use crate::control_plane::testing::{SINGLE_CORE, pinned_turn};
+    use crate::frames::RunnableFrame;
+    use crate::impls::{BaseCloneableObject, DefaultExecutor};
+    use crate::ingest::{IngestSink, QueueIngestSink};
+    use std::collections::BTreeSet;
+
+    const HANG_GUARD: Duration = Duration::from_secs(15);
+
+    let Some((_, cpu)) = *SINGLE_CORE else {
+        return;
+    };
+    let _turn = pinned_turn();
+
+    let fragment = FragmentConfig::default().with_idle_policy(
+        IdlePolicy::default().with_deep_idle(DeepIdlePolicy::Timed {
+            after: Duration::ZERO,
+            park: Duration::from_secs(60),
+        }),
+    );
+    let mut config = LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        fragment,
+        DefaultExecutor::new(),
+    )));
+    config.name = "deep-idle-timed".into();
+    config.allowed_cpus = [cpu].into_iter().collect();
+    config.startup_timeout = HANG_GUARD;
+    config.shutdown_timeout = HANG_GUARD;
+
+    let lattice = ControlPlaneLattice::new(config).unwrap();
+    struct CloseGuard(Option<Arc<ControlPlaneLattice>>);
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            if let Some(lattice) = self.0.take() {
+                lattice.close().wait();
+            }
+        }
+    }
+    let mut guard = CloseGuard(Some(Arc::clone(&lattice)));
+
+    lattice.start().unwrap();
+    if lattice.active_workers() == 0 {
+        let lattice = guard.0.take().unwrap();
+        close_within_hang_guard(&lattice, HANG_GUARD, "timed deep-idle lattice close");
+        return;
+    }
+
+    let sink = QueueIngestSink::new();
+    lattice.add_upstream(sink.delegate()).unwrap();
+
+    // Offer both an unordered and an ordered frame, then wake the worker so it exits the 60s park
+    // immediately and processes both without re-parking while its cache holds the staged frame.
+    let (done_tx, done_rx) = mpsc::channel();
+    {
+        let tx = done_tx.clone();
+        let mut unordered = RunnableFrame::new(
+            1,
+            Arc::new(move || {
+                let _ = tx.send(1u64);
+            }),
+        );
+        unordered.header_mut().randomize_hash(11);
+        assert!(sink.offer(unordered.into_box()).is_ok());
+
+        let tx = done_tx.clone();
+        let ordered = RunnableFrame::new(
+            2,
+            Arc::new(move || {
+                let _ = tx.send(2u64);
+            }),
+        );
+        assert!(sink.offer(ordered.into_box()).is_ok());
+    }
+    lattice.wake();
+
+    let deadline = Instant::now() + HANG_GUARD;
+    let mut seen = BTreeSet::new();
+    for _ in 0..2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let id = done_rx
+            .recv_timeout(remaining)
+            .expect("worker did not wake from 60s Timed deep-idle park to run frame");
+        seen.insert(id);
+    }
+    assert_eq!(seen, BTreeSet::from([1, 2]));
+
+    sink.complete_gracefully();
+    let lattice = guard.0.take().unwrap();
+    close_within_hang_guard(&lattice, HANG_GUARD, "timed deep-idle lattice close");
+}

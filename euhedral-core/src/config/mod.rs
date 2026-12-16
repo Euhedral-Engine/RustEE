@@ -12,7 +12,7 @@ pub mod liveness;
 pub use cache_config::{CacheConfig, InvalidMemoryBudget};
 pub use clone_config::{CloneConfig, RegistryMismatch};
 pub use fragment_config::FragmentConfig;
-pub use idle_policy::{IdlePolicy, ZeroHalfLife};
+pub use idle_policy::{DeepIdlePolicy, IdlePolicy, ZeroHalfLife};
 pub use idle_timing::{
     FixedTiming, IdleTimingFunction, InvalidTimingModel, TimingCoefficients, TimingModel,
     TimingProvider,
