@@ -105,17 +105,19 @@ impl<D: VideoDecoder> DecodeSession<D> {
         }
     }
 
-    /// Configures the underlying decoder, clears any held packet, and resets the open-GOP filter.
+    /// Configures the underlying decoder, clearing any held packet and resetting the open-GOP
+    /// filter only if configuration succeeds.
     pub fn configure(&mut self, format: &VideoFormat) -> Result<(), MediaError> {
         format.validate()?;
+        self.decoder.configure(format)?;
         self.held = None;
         self.open_gop.reset();
-        self.decoder.configure(format)
+        Ok(())
     }
 
     /// Feeds `packet` through the open-GOP filter and into the decoder.
     ///
-    /// Refusal contract: if a held packet is still pending or the decoder returns
+    /// Refusal contract: if a held packet is still pending or fails, or if the decoder returns
     /// `Err((packet, err))` (such as [`MediaError::Busy`]), `packet` is returned untouched and the
     /// open-GOP filter state is not advanced.
     pub fn feed(
@@ -123,8 +125,12 @@ impl<D: VideoDecoder> DecodeSession<D> {
         packet: EncodedPacket,
         out: &mut Vec<DecodeOutput>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
-        if self.held.is_some() && !self.try_feed_held(out).unwrap_or(false) {
-            return Err((packet, MediaError::Busy));
+        if self.held.is_some() {
+            match self.try_feed_held(out) {
+                Ok(true) => {}
+                Ok(false) => return Err((packet, MediaError::Busy)),
+                Err(err) => return Err((packet, err)),
+            }
         }
         if self.open_gop.would_drop(packet.key, packet.pts) {
             return Ok(());

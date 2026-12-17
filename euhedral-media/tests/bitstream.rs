@@ -44,6 +44,10 @@ impl BitWriter {
         self.write_bits(code_num, bits);
     }
 
+    fn write_se_code(&mut self, code_num: u32) {
+        self.write_ue(code_num);
+    }
+
     fn finish(mut self) -> Vec<u8> {
         if self.bits_used > 0 {
             self.cur <<= 8 - self.bits_used;
@@ -353,4 +357,55 @@ fn open_gop_filter_handles_idr_cra_midstream_and_reset() {
     filter.reset();
     assert!(!filter.should_drop(true, Timestamp(1000)));
     assert!(filter.should_drop(false, Timestamp(990)));
+}
+
+fn build_h264_high_sps_with_scaling_delta(delta_se_code: u32) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.write_bits(100, 8); // High profile
+    w.write_bits(0x00, 8);
+    w.write_bits(40, 8);
+    w.write_ue(0); // sps_id
+    w.write_ue(1); // chroma_format_idc = 4:2:0
+    w.write_ue(0); // bit_depth_luma_minus8
+    w.write_ue(0); // bit_depth_chroma_minus8
+    w.write_bit(0); // qpprime_y_zero_transform_bypass
+    w.write_bit(1); // seq_scaling_matrix_present_flag = 1
+    w.write_bit(1); // seq_scaling_list_present_flag[0] = 1 (4x4 list, 16 entries)
+    w.write_se_code(delta_se_code);
+    for _ in 1..16 {
+        w.write_se_code(0);
+    }
+    for _ in 1..8 {
+        w.write_bit(0); // remaining scaling lists absent
+    }
+    w.write_ue(0); // log2_max_frame_num_minus4
+    w.write_ue(0); // pic_order_cnt_type
+    w.write_ue(0); // log2_max_pic_order_cnt_lsb_minus4
+    w.write_ue(2); // max_num_ref_frames
+    w.write_bit(0); // gaps_in_frame_num_allowed
+    w.write_ue(119); // 1920
+    w.write_ue(67); // 1088
+    w.write_bit(1); // frame_mbs_only_flag
+    let mut nal = vec![0x00, 0x00, 0x00, 0x01, 0x67];
+    nal.extend(escape_rbsp(&w.finish()));
+    nal
+}
+
+#[test]
+fn h264_sps_malformed_scaling_list_deltas_return_none_without_panicking() {
+    // Valid delta_scale = +1 (se code 1 -> next_scale = 9 != 0, reads all 16 entries).
+    let valid = build_h264_high_sps_with_scaling_delta(1);
+    assert_eq!(coded_size(VideoCodec::H264, &valid), Some((1920, 1088)));
+
+    // Extreme signed Exp-Golomb code corresponding to i32::MAX (se code = u32::MAX - 2).
+    let extreme_pos = build_h264_high_sps_with_scaling_delta(u32::MAX - 2);
+    assert_eq!(coded_size(VideoCodec::H264, &extreme_pos), None);
+
+    // Out-of-range delta_scale = +128 (se code = 255).
+    let over_pos = build_h264_high_sps_with_scaling_delta(255);
+    assert_eq!(coded_size(VideoCodec::H264, &over_pos), None);
+
+    // Out-of-range delta_scale = -129 (se code = 258).
+    let under_neg = build_h264_high_sps_with_scaling_delta(258);
+    assert_eq!(coded_size(VideoCodec::H264, &under_neg), None);
 }

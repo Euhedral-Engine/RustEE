@@ -128,6 +128,11 @@ fn color_info_and_rational_behavior() {
     assert_eq!(Rational::new(60, 0).as_f64(), 0.0);
     assert_eq!(Rational::new(60, 0).frame_interval(), None);
     assert_eq!(Rational::new(0, 1).frame_interval(), None);
+    // Rates exceeding 1 GHz clamp to a 1 ns non-zero interval instead of truncating to zero.
+    assert_eq!(
+        Rational::new(2_000_000_000, 1).frame_interval(),
+        Some(Duration::from_nanos(1))
+    );
 }
 
 #[test]

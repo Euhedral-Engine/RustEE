@@ -6,7 +6,7 @@
 //! [`KeySlot`] and [`DownstreamSlot`] with zero locks and zero `unsafe`.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -77,6 +77,14 @@ pub trait BitstreamLockRunner: Send + Sync + 'static {
     fn is_idle(&self) -> bool;
 }
 
+struct FinishGuard<'a>(&'a KeyFrameLockRunner);
+
+impl Drop for FinishGuard<'_> {
+    fn drop(&mut self) {
+        self.0.try_finish_if_idle();
+    }
+}
+
 /// Recycled ordered key frame executed by the lattice to lock one encoder bitstream buffer.
 struct BitstreamLockFrame {
     owner: Weak<KeyFrameLockRunner>,
@@ -120,11 +128,9 @@ impl BitstreamLockFrame {
             })
         };
         let owner = Self::home_frame(frame);
+        let _finish = owner.as_deref().map(FinishGuard);
         if let Some((on_done, outcome)) = delivery {
             on_done(outcome);
-        }
-        if let Some(owner) = owner {
-            owner.try_finish_if_idle();
         }
     }
 
@@ -133,8 +139,10 @@ impl BitstreamLockFrame {
         frame.completed = None;
         frame.header_mut().reset_hash();
         let owner = frame.owner.upgrade()?;
-        owner.home.home(frame);
+        // Clear `in_flight` before returning the key to `home` so a concurrent `try_submit`
+        // cannot acquire the key and set `in_flight = true` before this store runs.
         owner.in_flight.store(false, Ordering::SeqCst);
+        owner.home.home(frame);
         Some(owner)
     }
 }
@@ -199,11 +207,11 @@ impl Drop for BitstreamLockFrame {
         self.pending = None;
         self.completed = None;
         if let Some(owner) = self.owner.upgrade() {
+            owner.in_flight.store(false, Ordering::SeqCst);
             owner.home.home_replacement(
                 BitstreamLockFrame::new(owner.key_frame_id, self.owner.clone()),
                 |replacement| replacement.owner = Weak::new(),
             );
-            owner.in_flight.store(false, Ordering::SeqCst);
             owner.try_finish_if_idle();
         }
     }
@@ -260,20 +268,21 @@ impl KeyFrameLockRunner {
     /// finishes (or immediately if idle).
     pub fn complete_gracefully(&self) {
         self.finishing.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         self.try_finish_if_idle();
     }
 
     /// Stops accepting new lock requests and completes downstream immediately.
+    ///
+    /// Any staged request that has not been pushed to downstream yet has its `on_done` callback
+    /// invoked with [`MediaError::DeviceLost`].
     pub fn complete(&self) {
         self.finishing.store(true, Ordering::SeqCst);
-        if let Some(mut frame) = self.staged.take() {
-            frame.pending = None;
-            frame.completed = None;
-            frame.header_mut().reset_hash();
-            self.home.home(frame);
-            self.in_flight.store(false, Ordering::SeqCst);
-        }
         self.downstream.complete_and_fire();
+        fence(Ordering::SeqCst);
+        if let Some(frame) = self.staged.take() {
+            self.cancel_staged_frame(frame, "bitstream lock runner completed");
+        }
     }
 
     /// Returns `true` once downstream completion has occurred.
@@ -286,6 +295,25 @@ impl KeyFrameLockRunner {
     /// complete). Refuses a second registration by returning `Err(callback)` untouched.
     pub fn on_complete(&self, callback: Callback) -> Result<(), Callback> {
         self.downstream.on_complete(callback)
+    }
+
+    fn cancel_staged_frame(&self, mut frame: TypedFrame<BitstreamLockFrame>, reason: &'static str) {
+        let pending = frame.pending.take();
+        frame.completed = None;
+        frame.header_mut().reset_hash();
+        self.in_flight.store(false, Ordering::SeqCst);
+        self.home.home(frame);
+        let _finish = FinishGuard(self);
+        if let Some(req) = pending {
+            (req.on_done)(LockOutcome {
+                tag: req.tag,
+                pts: req.pts,
+                buffer_index: req.buffer_index,
+                idr: req.idr,
+                result: Err(MediaError::DeviceLost(reason.into())),
+                lock_wait: Duration::ZERO,
+            });
+        }
     }
 
     fn try_finish_if_idle(&self) {
@@ -308,14 +336,33 @@ impl BitstreamLockRunner for KeyFrameLockRunner {
         };
         self.in_flight.store(true, Ordering::SeqCst);
         if self.finishing.load(Ordering::SeqCst) || self.downstream.is_complete() {
-            self.home.home(frame);
             self.in_flight.store(false, Ordering::SeqCst);
+            self.home.home(frame);
             self.try_finish_if_idle();
             return Err(req);
         }
         let (header, body) = frame.parts_mut();
         body.arm(header, req);
         self.staged.home(frame);
+        // Dekker handshake with `complete()` / `complete_gracefully()`: if shutdown raced staging,
+        // reclaim the staged frame and return `req` untouched unless `complete()` or `request()`
+        // already claimed ownership of delivering its completion.
+        fence(Ordering::SeqCst);
+        if self.finishing.load(Ordering::SeqCst) || self.downstream.is_complete() {
+            if let Some(mut staged) = self.staged.take() {
+                let req = staged
+                    .pending
+                    .take()
+                    .expect("staged frame holds armed request");
+                staged.completed = None;
+                staged.header_mut().reset_hash();
+                self.in_flight.store(false, Ordering::SeqCst);
+                self.home.home(staged);
+                self.try_finish_if_idle();
+                return Err(req);
+            }
+            return Ok(());
+        }
         Ok(())
     }
 
@@ -348,16 +395,12 @@ impl LatticeSource for KeyFrameLockRunner {
         let Some(receiver) = self.downstream.fast_receiver() else {
             return;
         };
-        let Some(mut frame) = self.staged.take() else {
+        let Some(frame) = self.staged.take() else {
             self.try_finish_if_idle();
             return;
         };
         if self.downstream.is_complete() {
-            frame.pending = None;
-            frame.completed = None;
-            frame.header_mut().reset_hash();
-            self.home.home(frame);
-            self.in_flight.store(false, Ordering::SeqCst);
+            self.cancel_staged_frame(frame, "bitstream lock runner completed");
             return;
         }
         receiver.push(frame.into_box());

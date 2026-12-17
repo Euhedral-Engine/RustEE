@@ -310,12 +310,20 @@ pub trait VideoEncoder: Send {
     fn flush(&mut self);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferState {
+    Free,
+    Queued { epoch: u64, tag: u64 },
+    Dispatched { epoch: u64, tag: u64 },
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingLock {
     tag: u64,
     pts: Timestamp,
     buffer_index: usize,
     idr: bool,
+    finished_at: Instant,
     due_at: Instant,
 }
 
@@ -324,6 +332,7 @@ struct PendingLock {
 pub struct EncodeSession<E: VideoEncoder> {
     encoder: E,
     free_buffers: PlainQueue<usize>,
+    buffer_states: Vec<BufferState>,
     pending_locks: VecDeque<PendingLock>,
     idr_clock: CompletionClock,
     p_clock: CompletionClock,
@@ -332,6 +341,7 @@ pub struct EncodeSession<E: VideoEncoder> {
     headers: Vec<u8>,
     gop_length: u32,
     frames_since_idr: u32,
+    epoch: u64,
     configured: bool,
 }
 
@@ -339,6 +349,7 @@ impl<E: VideoEncoder> fmt::Debug for EncodeSession<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EncodeSession")
             .field("configured", &self.configured)
+            .field("epoch", &self.epoch)
             .field("free_buffers", &self.free_buffer_count())
             .field("pending_locks", &self.pending_locks.len())
             .field("idr_estimate", &self.idr_clock.estimate())
@@ -358,6 +369,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
         Self {
             encoder,
             free_buffers: PlainQueue::new(8),
+            buffer_states: Vec::new(),
             pending_locks: VecDeque::new(),
             idr_clock,
             p_clock,
@@ -366,6 +378,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
             headers: Vec::new(),
             gop_length: 0,
             frames_since_idr: 0,
+            epoch: 0,
             configured: false,
         }
     }
@@ -382,7 +395,9 @@ impl<E: VideoEncoder> EncodeSession<E> {
             ));
         }
 
+        self.epoch = self.epoch.wrapping_add(1);
         self.free_buffers = PlainQueue::bounded(count);
+        self.buffer_states = vec![BufferState::Free; count];
         for index in 0..count {
             let _ = self.free_buffers.offer(index);
         }
@@ -430,17 +445,22 @@ impl<E: VideoEncoder> EncodeSession<E> {
                 } else {
                     self.frames_since_idr.saturating_add(1)
                 };
-                let (due_at, new_free) = if idr {
+                let (due_at, finished_at) = if idr {
                     self.idr_clock.submitted_after(now, self.device_free)
                 } else {
                     self.p_clock.submitted_after(now, self.device_free)
                 };
-                self.device_free = Some(new_free);
+                self.device_free = Some(finished_at);
+                self.buffer_states[buffer_index] = BufferState::Queued {
+                    epoch: self.epoch,
+                    tag: meta.tag,
+                };
                 self.pending_locks.push_back(PendingLock {
                     tag: meta.tag,
                     pts: meta.pts,
                     buffer_index,
                     idr,
+                    finished_at,
                     due_at,
                 });
                 Ok(EncodeStatus::Queued)
@@ -456,21 +476,46 @@ impl<E: VideoEncoder> EncodeSession<E> {
         }
     }
 
-    /// Re-anchors the predicted lock deadline for pending submission `tag` once its input has been
-    /// consumed by the device at `now`.
+    /// Re-anchors the predicted lock deadline for pending submission `tag` directly from `now`
+    /// once its input has been consumed by the device, re-chaining later pending locks if needed
+    /// to preserve FIFO order.
     ///
-    /// Returns `true` if `tag` was still pending and updated.
+    /// Idempotent for repeated calls with the same `(tag, now)`. Returns `true` if `tag` was
+    /// still pending and updated.
     pub fn mark_input_consumed(&mut self, tag: u64, now: Instant) -> bool {
-        let Some(entry) = self.pending_locks.iter_mut().find(|item| item.tag == tag) else {
+        let Some(idx) = self.pending_locks.iter().position(|item| item.tag == tag) else {
             return false;
         };
-        let (due_at, new_free) = if entry.idr {
-            self.idr_clock.submitted_after(now, self.device_free)
+        let is_idr = self.pending_locks[idx].idr;
+        let (due_at, finished_at) = if is_idr {
+            self.idr_clock.deadline_from(now)
         } else {
-            self.p_clock.submitted_after(now, self.device_free)
+            self.p_clock.deadline_from(now)
         };
-        self.device_free = Some(new_free);
-        entry.due_at = due_at;
+        self.pending_locks[idx].finished_at = finished_at;
+        self.pending_locks[idx].due_at = due_at;
+
+        let mut prev_finished = finished_at;
+        let mut prev_due = due_at;
+        for i in (idx + 1)..self.pending_locks.len() {
+            let entry = &mut self.pending_locks[i];
+            let clock = if entry.idr {
+                &self.idr_clock
+            } else {
+                &self.p_clock
+            };
+            let (rechained_due, rechained_finished) = clock.deadline_from(prev_finished);
+            if rechained_finished > entry.finished_at {
+                entry.finished_at = rechained_finished;
+                entry.due_at = rechained_due;
+            }
+            if entry.due_at < prev_due {
+                entry.due_at = prev_due;
+            }
+            prev_finished = entry.finished_at;
+            prev_due = entry.due_at;
+        }
+        self.device_free = self.pending_locks.back().map(|tail| tail.finished_at);
         true
     }
 
@@ -504,7 +549,13 @@ impl<E: VideoEncoder> EncodeSession<E> {
             on_done: Box::new(on_done),
         };
         match runner.try_submit(req) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.buffer_states[head.buffer_index] = BufferState::Dispatched {
+                    epoch: self.epoch,
+                    tag: head.tag,
+                };
+                true
+            }
             Err(_refused) => {
                 self.pending_locks.push_front(head);
                 false
@@ -512,15 +563,25 @@ impl<E: VideoEncoder> EncodeSession<E> {
         }
     }
 
-    /// Releases `outcome.buffer_index` back to the free buffer pool, updates the matching IDR or P
-    /// [`CompletionClock`] with `outcome.lock_wait`, and returns `outcome`.
+    /// Releases `outcome.buffer_index` back to the free buffer pool if it matches a currently
+    /// dispatched lock, updates the matching IDR or P [`CompletionClock`] when the outcome belongs
+    /// to the current epoch and succeeded, and returns `outcome`.
+    ///
+    /// Duplicate, out-of-range, or mismatched outcomes are ignored without corrupting the free
+    /// buffer list or completion clocks.
     pub fn on_lock_done(&mut self, outcome: LockOutcome) -> LockOutcome {
-        let _ = self.free_buffers.offer(outcome.buffer_index);
-        if outcome.result.is_ok() {
-            if outcome.idr {
-                self.idr_clock.observed(outcome.lock_wait);
-            } else {
-                self.p_clock.observed(outcome.lock_wait);
+        if let Some(state) = self.buffer_states.get_mut(outcome.buffer_index)
+            && let BufferState::Dispatched { epoch, tag } = *state
+            && tag == outcome.tag
+        {
+            *state = BufferState::Free;
+            let _ = self.free_buffers.offer(outcome.buffer_index);
+            if epoch == self.epoch && outcome.result.is_ok() {
+                if outcome.idr {
+                    self.idr_clock.observed(outcome.lock_wait);
+                } else {
+                    self.p_clock.observed(outcome.lock_wait);
+                }
             }
         }
         outcome
@@ -532,19 +593,23 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.encoder.reconfigure_bitrate(rate_control)
     }
 
-    /// Flushes encoder state, returns all configured bitstream buffers to the free pool, clears
-    /// pending locks, and restarts both completion clocks.
+    /// Flushes encoder state, advances the session epoch, returns queued (undispatched) bitstream
+    /// buffers to the free pool, clears pending locks, and restarts both completion clocks.
+    ///
+    /// Buffers currently dispatched to a [`BitstreamLockRunner`] remain checked out until their
+    /// [`on_lock_done`](Self::on_lock_done) returns so post-flush submissions cannot overwrite a
+    /// buffer being read by a worker.
     pub fn flush(&mut self) {
         self.encoder.flush();
+        self.epoch = self.epoch.wrapping_add(1);
         self.pending_locks.clear();
         self.device_free = None;
         self.idr_clock.restart();
         self.p_clock.restart();
         self.frames_since_idr = 0;
-        if self.configured {
-            let count = self.encoder.bitstream_buffer_count();
-            self.free_buffers = PlainQueue::bounded(count);
-            for index in 0..count {
+        for (index, state) in self.buffer_states.iter_mut().enumerate() {
+            if matches!(*state, BufferState::Queued { .. }) {
+                *state = BufferState::Free;
                 let _ = self.free_buffers.offer(index);
             }
         }

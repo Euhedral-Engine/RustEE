@@ -2,7 +2,7 @@
 //! [`Mailbox`].
 
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Weak};
 
 use euhedral_data_structures::pool::FreeIndexStack;
@@ -22,7 +22,7 @@ pub struct FakeSurfacePool {
     spec: SurfacePoolSpec,
     layout: SurfaceLayout,
     free: FreeIndexStack,
-    free_count: AtomicU32,
+    free_count: AtomicI64,
     buf_pool: MediaBufPool,
     waker: Mailbox<Arc<dyn Fn() + Send + Sync>>,
     me: Weak<Self>,
@@ -60,7 +60,7 @@ impl FakeSurfacePool {
             spec,
             layout,
             free,
-            free_count: AtomicU32::new(spec.slots),
+            free_count: AtomicI64::new(i64::from(spec.slots)),
             buf_pool,
             waker: Mailbox::new(),
             me: me.clone(),
@@ -70,7 +70,7 @@ impl FakeSurfacePool {
     /// Number of currently free surface slots.
     #[inline]
     pub fn available(&self) -> usize {
-        self.free_count.load(Ordering::Acquire) as usize
+        self.free_count.load(Ordering::Acquire).max(0) as usize
     }
 }
 
@@ -108,7 +108,9 @@ impl SurfacePool for FakeSurfacePool {
             return;
         }
         self.free_count.fetch_add(1, Ordering::SeqCst);
-        if let Some(waker) = self.waker.take() {
+        if !self.waker.is_empty_seq_cst()
+            && let Some(waker) = self.waker.take()
+        {
             waker();
         }
     }

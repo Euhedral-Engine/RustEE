@@ -6,8 +6,9 @@ use euhedral_graph::Clock;
 use euhedral_graph::testing::StepClock;
 use euhedral_media::fake::{FakeSurfacePool, FakeVideoDecoder, FakeVideoDecoderConfig};
 use euhedral_media::{
-    ColorInfo, DecodeOutput, DecodeSession, EncodedPacket, MediaBuf, MediaError, PixelFormat,
-    Rational, SurfaceMemory, SurfacePool, SurfacePoolSpec, Timestamp, VideoCodec, VideoFormat,
+    ColorInfo, DecodeOutput, DecodeProbe, DecodeSession, DecodeWaits, EncodedPacket, MediaBuf,
+    MediaError, PixelFormat, Rational, SurfaceMemory, SurfacePool, SurfacePoolSpec, Timestamp,
+    VideoCodec, VideoDecoder, VideoFormat,
 };
 
 fn test_video_format() -> VideoFormat {
@@ -303,4 +304,98 @@ fn decode_session_handles_corrupt_slot_wait_and_flush() {
     session.advance(&mut out).expect("advance post-flush");
     assert_eq!(out.len(), 1);
     assert!(matches!(&out[0], DecodeOutput::Picture(p) if p.pts == Timestamp(500)));
+}
+
+struct FailingDecoder {
+    fail_configure: bool,
+    feed_error: Option<MediaError>,
+}
+
+impl VideoDecoder for FailingDecoder {
+    fn configure(&mut self, _format: &VideoFormat) -> Result<(), MediaError> {
+        if self.fail_configure {
+            return Err(MediaError::Unsupported("bad profile".into()));
+        }
+        Ok(())
+    }
+
+    fn probe(&mut self) -> DecodeProbe {
+        DecodeProbe::default()
+    }
+
+    fn feed(
+        &mut self,
+        packet: EncodedPacket,
+        _out: &mut Vec<DecodeOutput>,
+    ) -> Result<(), (EncodedPacket, MediaError)> {
+        if let Some(err) = self.feed_error.clone() {
+            return Err((packet, err));
+        }
+        Ok(())
+    }
+
+    fn end_of_stream(&mut self, _out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
+        Ok(())
+    }
+
+    fn advance(&mut self, _out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
+        Ok(())
+    }
+
+    fn waits(&self) -> DecodeWaits {
+        DecodeWaits::default()
+    }
+
+    fn wait_for_slot(&mut self, _waker: Arc<dyn Fn() + Send + Sync>) -> bool {
+        false
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn decode_session_propagates_non_busy_held_error_and_preserves_state_on_failed_configure() {
+    let clock = Clock::stepped(StepClock::new());
+    let dec = FailingDecoder {
+        fail_configure: false,
+        feed_error: None,
+    };
+    let mut session = DecodeSession::new(dec, clock);
+    session
+        .configure(&test_video_format())
+        .expect("initial configure");
+
+    let mut out = Vec::new();
+    // Advance OpenGopFilter past first key (PTS 100) and park a held packet.
+    session
+        .feed(packet(100, true, 1), &mut out)
+        .expect("key 100");
+    session
+        .hold_packet(packet(110, false, 2))
+        .expect("hold 110");
+
+    // A failed reconfigure must preserve both `held` and `open_gop` state.
+    session.decoder_mut().fail_configure = true;
+    let err = session.configure(&test_video_format()).unwrap_err();
+    assert!(matches!(err, MediaError::Unsupported(_)));
+    assert!(
+        session.has_held(),
+        "failed configure must not drop held packet"
+    );
+    assert!(
+        session.open_gop_filter().would_drop(false, Timestamp(90)),
+        "failed configure must not reset OpenGopFilter"
+    );
+
+    // When the held packet hits a non-Busy error during `feed`, propagate that error instead of
+    // masking it as `MediaError::Busy`, and return the new packet untouched.
+    session.decoder_mut().feed_error = Some(MediaError::DeviceLost("gpu reset".into()));
+    let (returned, err) = session.feed(packet(120, false, 3), &mut out).unwrap_err();
+    assert!(
+        matches!(err, MediaError::DeviceLost(_)),
+        "expected DeviceLost, got {err:?}"
+    );
+    assert_eq!(returned.pts, Timestamp(120));
+    assert_eq!(returned.data.as_slice(), &[3, 120]);
+    assert!(session.has_held(), "failed held packet stays held");
 }

@@ -10,14 +10,6 @@
 //! - `nvdec`, `nvenc`, `nvidia`: NVIDIA hardware backend feature gates.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    test,
-    allow(
-        clippy::disallowed_types,
-        clippy::disallowed_methods,
-        reason = "test fixtures lock their records and run peer threads"
-    )
-)]
 
 pub mod audio;
 pub mod bitstream;

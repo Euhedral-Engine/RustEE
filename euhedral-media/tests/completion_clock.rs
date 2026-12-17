@@ -173,3 +173,34 @@ fn invalid_configs_are_refused() {
         Err(MediaError::InvalidConfig(_))
     ));
 }
+
+#[test]
+fn extreme_durations_saturate_without_panicking() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step);
+    let t0 = clock.now();
+
+    // Overshoot to Duration::MAX followed by submitted / submitted_after must never panic.
+    let mut cc = CompletionClock::new(CompletionClockConfig {
+        seed: Duration::MAX,
+        margin: Duration::MAX,
+        floor: Duration::MAX,
+        slow_threshold: Duration::MAX,
+        fall_alpha: 0.5,
+        interval: None,
+    })
+    .expect("valid extreme config");
+
+    // Fast path (took < slow_threshold) with Duration::MAX estimate and floor must not panic.
+    cc.observed(Duration::ZERO);
+    assert_eq!(cc.estimate(), Duration::MAX);
+
+    // Slow path (took >= slow_threshold) saturates cleanly.
+    cc.observed(Duration::MAX);
+    assert_eq!(cc.estimate(), Duration::MAX);
+
+    let (due, free) = cc.submitted_after(t0, Some(t0));
+    assert!(free >= t0);
+    assert!(due >= free);
+    assert!(cc.submitted(t0) >= t0);
+}

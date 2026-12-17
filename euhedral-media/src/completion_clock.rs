@@ -101,7 +101,8 @@ impl CompletionClock {
     ///
     /// Returns `(due_at, new_device_free)` where `new_device_free` is the predicted completion
     /// instant to pass into the next submission on the shared device (for example chaining IDR and
-    /// P-frame clocks on one hardware encoder).
+    /// P-frame clocks on one hardware encoder). Saturates safely if adding the duration would
+    /// overflow `Instant`.
     pub fn submitted_after(
         &mut self,
         now: Instant,
@@ -118,9 +119,17 @@ impl CompletionClock {
         {
             start = shared;
         }
-        let finished = start + self.estimate;
+        let (due_at, finished) = self.deadline_from(start);
         self.busy_until = Some(finished);
-        let due_at = finished + self.config.margin;
+        (due_at, finished)
+    }
+
+    /// Computes `(due_at, finished_at)` for work starting at `start` without mutating clock queue
+    /// state. Saturates safely if adding the duration would overflow `Instant`.
+    #[inline]
+    pub fn deadline_from(&self, start: Instant) -> (Instant, Instant) {
+        let finished = saturating_add_instant(start, self.estimate);
+        let due_at = saturating_add_instant(finished, self.config.margin);
         (due_at, finished)
     }
 
@@ -136,7 +145,11 @@ impl CompletionClock {
             let current_secs = self.estimate.as_secs_f64();
             let floor_secs = self.config.floor.as_secs_f64();
             let decayed = ewma(current_secs, floor_secs, self.config.fall_alpha);
-            Duration::from_secs_f64(decayed.max(0.0))
+            if decayed.is_finite() {
+                Duration::try_from_secs_f64(decayed.max(0.0)).unwrap_or(Duration::MAX)
+            } else {
+                Duration::MAX
+            }
         };
         self.estimate = self.clamp_estimate(next);
     }
@@ -160,6 +173,12 @@ impl CompletionClock {
         self.estimate
     }
 
+    /// Returns the configured safety margin added past predicted finish time.
+    #[inline]
+    pub const fn margin(&self) -> Duration {
+        self.config.margin
+    }
+
     /// Resets the estimate to the configured seed (clamped) and clears queued busy state.
     pub fn restart(&mut self) {
         self.estimate = self.clamp_estimate(self.config.seed);
@@ -173,5 +192,24 @@ impl CompletionClock {
             Some(cap) => raised.min(cap),
             None => raised,
         }
+    }
+}
+
+#[cold]
+fn saturating_add_instant_overflow(base: Instant, mut delta: Duration) -> Instant {
+    while !delta.is_zero() {
+        if let Some(next) = base.checked_add(delta) {
+            return next;
+        }
+        delta /= 2;
+    }
+    base
+}
+
+#[inline]
+fn saturating_add_instant(base: Instant, delta: Duration) -> Instant {
+    match base.checked_add(delta) {
+        Some(next) => next,
+        None => saturating_add_instant_overflow(base, delta / 2),
     }
 }

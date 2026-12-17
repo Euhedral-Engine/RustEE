@@ -107,7 +107,7 @@ impl PixelFormat {
 /// ITU-T H.273 color description for a video stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ColorInfo {
-    /// H.273 colour primaries code point (e.g. `1` = BT.709, `9` = BT.2020).
+    /// H.273 color primaries code point (e.g. `1` = BT.709, `9` = BT.2020).
     pub primaries: u8,
     /// H.273 transfer characteristics code point (e.g. `1` = BT.709, `16` = PQ, `18` = HLG).
     pub transfer: u8,
@@ -166,13 +166,14 @@ impl Rational {
     }
 
     /// Interprets this rational as frames per second and returns the duration of one frame
-    /// (`den / num` seconds), or `None` if `num == 0` or `den == 0`.
+    /// (`den / num` seconds, clamped to at least 1 ns for positive rates exceeding 1 GHz), or
+    /// `None` if `num == 0` or `den == 0`.
     #[inline]
     pub fn frame_interval(&self) -> Option<Duration> {
         if self.num == 0 || self.den == 0 {
             return None;
         }
-        let nanos = (u128::from(self.den) * 1_000_000_000) / u128::from(self.num);
+        let nanos = ((u128::from(self.den) * 1_000_000_000) / u128::from(self.num)).max(1);
         let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
         let subsec_nanos = (nanos % 1_000_000_000) as u32;
         Some(Duration::new(secs, subsec_nanos))

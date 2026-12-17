@@ -535,7 +535,10 @@ fn skip_h264_scaling_list(bits: &mut BitReader<'_>, size: usize) -> Option<()> {
     for _ in 0..size {
         if next_scale != 0 {
             let delta = bits.read_se()?;
-            next_scale = (last_scale + delta + 256) % 256;
+            if !(-128..=127).contains(&delta) {
+                return None;
+            }
+            next_scale = (i64::from(last_scale) + i64::from(delta)).rem_euclid(256) as i32;
         }
         if next_scale != 0 {
             last_scale = next_scale;
