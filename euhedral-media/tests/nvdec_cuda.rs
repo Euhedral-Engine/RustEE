@@ -1077,16 +1077,14 @@ fn decode_hevc_12bit_pattern(pixel_format: PixelFormat, bitstream: &[u8]) {
     let mut picture = None;
     wait_for("12-bit HEVC picture emission", || {
         session.advance(&mut out).expect("advance 12-bit decode");
-        for item in out.drain(..) {
-            match item {
-                DecodeOutput::Picture(pic) => {
-                    picture = Some(pic);
-                    return true;
-                }
-                other => panic!("unexpected 12-bit decode output: {other:?}"),
-            }
+        if out.is_empty() {
+            return false;
         }
-        false
+        match out.remove(0) {
+            DecodeOutput::Picture(pic) => picture = Some(pic),
+            other => panic!("unexpected 12-bit decode output: {other:?}"),
+        }
+        true
     });
     let pic = picture.expect("12-bit picture");
     assert_eq!(pic.surface.layout.pixel_format, pixel_format);
@@ -1116,7 +1114,9 @@ fn decode_hevc_12bit_pattern(pixel_format: PixelFormat, bitstream: &[u8]) {
             ready,
         ));
         assert!(
-            uv.chunks_exact(2)
+            uv.as_chunks::<2>()
+                .0
+                .iter()
                 .all(|p| p[0] == HEVC12_U && p[1] == HEVC12_V),
             "12-bit interleaved UV row: {:?}",
             &uv[..8]
