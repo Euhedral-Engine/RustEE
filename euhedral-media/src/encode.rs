@@ -273,7 +273,7 @@ pub struct EncodeConfig {
     pub repeat_headers_on_idr: bool,
     pub split_frame: SplitFrameMode,
     pub multipass: MultiPassMode,
-    /// Bitstream buffer count; at least `b_frames + lookahead_depth + 1` so the encoder can hold
+    /// Bitstream buffer count; at least `b_frames + lookahead_depth + extra_output_delay + 1` so the encoder can hold
     /// its reorder and lookahead frames and still accept the frame that releases them.
     pub bitstream_buffers: usize,
     pub intra_refresh: Option<IntraRefreshConfig>,
@@ -281,7 +281,15 @@ pub struct EncodeConfig {
     /// input again until its frame is output, so a surface slot or host buffer is reusable only
     /// after [`EncodeSession::on_lock_done`] returns that frame.
     pub lookahead_depth: u8,
+    /// Extra frames of output delay: the session locks a frame only after this many more submits
+    /// than `b_frames + lookahead_depth` require, and `bitstream_buffers` must cover them. `0` is
+    /// right for most devices; raise it if locks return stale or invalid data on a given driver
+    /// or card. At most [`MAX_EXTRA_OUTPUT_DELAY`].
+    pub extra_output_delay: u8,
 }
+
+/// Largest accepted [`EncodeConfig::extra_output_delay`].
+pub const MAX_EXTRA_OUTPUT_DELAY: u8 = 8;
 
 impl EncodeConfig {
     /// Enables gradual intra refresh on this encode configuration.
@@ -322,12 +330,24 @@ impl EncodeConfig {
                 "encode bitstream_buffers must be non-zero, got 0".into(),
             ));
         }
-        let min_buffers = usize::from(self.b_frames) + usize::from(self.lookahead_depth) + 1;
+        if self.extra_output_delay > MAX_EXTRA_OUTPUT_DELAY {
+            return Err(MediaError::InvalidConfig(format!(
+                "encode extra_output_delay must be at most {MAX_EXTRA_OUTPUT_DELAY}, got {}",
+                self.extra_output_delay
+            )));
+        }
+        let min_buffers = usize::from(self.b_frames)
+            + usize::from(self.lookahead_depth)
+            + usize::from(self.extra_output_delay)
+            + 1;
         if self.bitstream_buffers < min_buffers {
             return Err(MediaError::InvalidConfig(format!(
                 "encode bitstream_buffers must be at least b_frames ({}) + lookahead_depth ({}) \
-                 + 1 = {min_buffers}, got {}",
-                self.b_frames, self.lookahead_depth, self.bitstream_buffers
+                 + extra_output_delay ({}) + 1 = {min_buffers}, got {}",
+                self.b_frames,
+                self.lookahead_depth,
+                self.extra_output_delay,
+                self.bitstream_buffers
             )));
         }
         if let Some(ir) = self.intra_refresh {
@@ -419,8 +439,9 @@ pub trait VideoEncoder: Send {
     /// the encoder.
     fn flush(&mut self) -> Result<(), MediaError>;
 
-    /// Reports that the frame submitted with `tag` was locked, so its input is no longer needed.
-    fn frame_locked(&mut self, tag: u64);
+    /// Reports that the frame submitted with `pts` was locked, so its input is no longer needed.
+    /// Only called for reordering encoders, whose in-flight pts values are distinct.
+    fn frame_locked(&mut self, pts: Timestamp);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +503,7 @@ pub struct EncodeSession<E: VideoEncoder> {
     configured: bool,
     reorders: bool,
     draining: bool,
+    failed: bool,
 }
 
 impl<E: VideoEncoder> fmt::Debug for EncodeSession<E> {
@@ -527,6 +549,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
             configured: false,
             reorders: false,
             draining: false,
+            failed: false,
         }
     }
 
@@ -552,8 +575,10 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.retained.clear();
         self.submitted = 0;
         self.output_through = 0;
-        self.lock_gate = if config.lookahead_depth > 0 {
-            u64::from(config.b_frames) + u64::from(config.lookahead_depth)
+        self.lock_gate = if config.lookahead_depth > 0 || config.extra_output_delay > 0 {
+            u64::from(config.b_frames)
+                + u64::from(config.lookahead_depth)
+                + u64::from(config.extra_output_delay)
         } else {
             0
         };
@@ -570,6 +595,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.frames_since_idr = 0;
         self.reorders = config.b_frames > 0 || config.lookahead_depth > 0;
         self.draining = false;
+        self.failed = false;
         self.configured = true;
         Ok(&self.headers)
     }
@@ -596,6 +622,9 @@ impl<E: VideoEncoder> EncodeSession<E> {
                 input,
                 MediaError::InvalidConfig("encode session is not configured".into()),
             ));
+        }
+        if self.failed {
+            return Err((input, Self::failed_error()));
         }
         if self.draining {
             return Err((input, MediaError::EndOfStream));
@@ -664,6 +693,9 @@ impl<E: VideoEncoder> EncodeSession<E> {
                 "encode session is not configured".into(),
             ));
         }
+        if self.failed {
+            return Err(Self::failed_error());
+        }
         if self.draining {
             return Ok(());
         }
@@ -671,6 +703,12 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.draining = true;
         self.release_retained(now);
         Ok(())
+    }
+
+    fn failed_error() -> MediaError {
+        MediaError::Corrupt(
+            "encode session failed after a lost frame; flush or configure to restart".into(),
+        )
     }
 
     /// Queues the locks of every retained buffer, oldest first.
@@ -812,6 +850,11 @@ impl<E: VideoEncoder> EncodeSession<E> {
     /// frame the encoder reported (matched by pts), and the encoder is told that frame's input is
     /// no longer needed.
     ///
+    /// When the encoder reorders, a failed lock, or a successful one whose pts is not in flight
+    /// (returned as an error outcome), keeps its buffer out of the free pool, leaves the in-flight
+    /// table alone, and makes every later submit fail with [`MediaError::Corrupt`] until a
+    /// successful [`flush`](Self::flush) or [`configure`](Self::configure).
+    ///
     /// Duplicate, out-of-range, or mismatched outcomes are ignored without corrupting the free
     /// buffer list or completion clocks.
     pub fn on_lock_done(&mut self, mut outcome: LockOutcome) -> LockOutcome {
@@ -824,23 +867,38 @@ impl<E: VideoEncoder> EncodeSession<E> {
         if tag != outcome.tag {
             return outcome;
         }
-        *state = BufferState::Free;
-        let _ = self.free_buffers.offer(outcome.buffer_index);
         if epoch != self.epoch {
+            *state = BufferState::Free;
+            let _ = self.free_buffers.offer(outcome.buffer_index);
             return outcome;
         }
-        if self.reorders
-            && let Some(at) = self
-                .in_flight
-                .iter()
-                .position(|&(pts, _)| pts == outcome.pts)
-        {
-            let (_, frame_tag) = self.in_flight.swap_remove(at);
-            if outcome.result.is_ok() {
-                outcome.tag = frame_tag;
-                self.encoder.frame_locked(frame_tag);
-            }
+        if self.reorders {
+            // A reordering encoder's lock identity cannot be trusted after a failure: keep the
+            // buffer out of the pool, leave the in-flight table alone and refuse later submits.
+            let frame = match &outcome.result {
+                Ok(_) => self
+                    .in_flight
+                    .iter()
+                    .position(|&(pts, _)| pts == outcome.pts),
+                Err(_) => None,
+            };
+            let Some(at) = frame else {
+                if outcome.result.is_ok() {
+                    outcome.result = Err(MediaError::Corrupt(format!(
+                        "encoder returned pts {} that is not in flight",
+                        outcome.pts.0
+                    )));
+                }
+                *state = BufferState::Retained;
+                self.failed = true;
+                return outcome;
+            };
+            let (pts, frame_tag) = self.in_flight.swap_remove(at);
+            outcome.tag = frame_tag;
+            self.encoder.frame_locked(pts);
         }
+        *state = BufferState::Free;
+        let _ = self.free_buffers.offer(outcome.buffer_index);
         if outcome.result.is_ok() {
             if outcome.idr {
                 self.idr_clock.observed(outcome.lock_wait);
@@ -867,11 +925,16 @@ impl<E: VideoEncoder> EncodeSession<E> {
     ///
     /// # Errors
     ///
-    /// Returns the encoder's error when it could not confirm the reset. Retained buffers then stay
-    /// out of the free pool until [`configure`](Self::configure), because the encoder may still
-    /// own them; everything else is reset as above.
+    /// Returns the encoder's error when it could not confirm the reset. Nothing is changed, since
+    /// the encoder may still own held frames and buffers, and every submit is refused with
+    /// [`MediaError::Corrupt`] until a later `flush` succeeds or [`configure`](Self::configure)
+    /// runs.
     pub fn flush(&mut self) -> Result<(), MediaError> {
-        let reset = self.encoder.flush();
+        if let Err(err) = self.encoder.flush() {
+            // The encoder may still own held frames and buffers: change nothing, refuse submits.
+            self.failed = true;
+            return Err(err);
+        }
         self.epoch = self.epoch.wrapping_add(1);
         self.pending_locks.clear();
         self.retained.clear();
@@ -881,19 +944,15 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.p_clock.restart();
         self.frames_since_idr = 0;
         self.draining = false;
-        let confirmed = reset.is_ok();
+        self.failed = false;
         for (index, state) in self.buffer_states.iter_mut().enumerate() {
-            let discard = match *state {
-                BufferState::Queued { .. } => true,
-                BufferState::Retained => confirmed,
-                BufferState::Free | BufferState::Dispatched { .. } => false,
-            };
+            let discard = matches!(*state, BufferState::Queued { .. } | BufferState::Retained);
             if discard {
                 *state = BufferState::Free;
                 let _ = self.free_buffers.offer(index);
             }
         }
-        reset
+        Ok(())
     }
 
     /// Returns the due instant of the next pending bitstream lock, if any.

@@ -33,6 +33,7 @@ use crate::stats::{NvencDriverStats, duration_to_ns};
 use crate::surface::SurfaceLayout;
 #[cfg(feature = "nvdec")]
 use crate::surface::SurfacePool;
+use crate::types::Timestamp;
 
 use super::config::{NvencConfig, NvencSurfaceRegistration};
 use super::ffi::{
@@ -171,6 +172,9 @@ unsafe impl Send for MappedInput {}
 /// (`mapped`) and its staging slot (`staging`) stays held until `frame_locked` reports its frame.
 struct PendingInput {
     tag: u64,
+    pts: Timestamp,
+    /// Registered surface slot the input reads, if any.
+    surface_slot: Option<u32>,
     marker: Marker,
     mapped: Option<MappedInput>,
     staging: Option<usize>,
@@ -384,7 +388,9 @@ impl NvencEncoder {
     /// # Errors
     ///
     /// Returns [`MediaError::InvalidConfig`] on invalid descriptors, duplicate slot IDs, or
-    /// dimension/format mismatch with the active configuration; [`MediaError::DeviceLost`] if the
+    /// dimension/format mismatch with the active configuration, or when removing or renumbering a
+    /// registration while the encoder still reads a mapped input from a surface;
+    /// [`MediaError::DeviceLost`] if the
     /// device is poisoned; or [`MediaError::Driver`] if `nvEncRegisterResource` fails.
     pub fn register_surfaces(
         &mut self,
@@ -448,6 +454,23 @@ impl NvencEncoder {
 
         // Stage all genuinely new device pointers before mutating `self.registered_slots` so any
         // NVENC registration failure leaves existing registrations untouched.
+        let changes_existing = self.registered_slots.iter().any(|existing| {
+            !validated.iter().any(|(desc, _)| {
+                desc.device_ptr == existing.device_ptr && desc.slot == existing.slot
+            })
+        });
+        if changes_existing
+            && self
+                .pending_inputs
+                .iter()
+                .any(|entry| entry.mapped.is_some() && entry.surface_slot.is_some())
+        {
+            return Err(MediaError::InvalidConfig(
+                "cannot remove or re-register surfaces while the encoder still reads mapped inputs; \
+                 drain or flush first"
+                    .into(),
+            ));
+        }
         let to_register: Vec<(NvencSurfaceRegistration, u32)> = validated
             .iter()
             .copied()
@@ -588,22 +611,22 @@ impl NvencEncoder {
         let poisoned = self.is_poisoned();
         let mut drained = 0usize;
         let mut unmap = Vec::new();
-        let mut kept = VecDeque::with_capacity(self.pending_inputs.len());
-        while let Some(entry) = self.pending_inputs.pop_front() {
-            let retired = poisoned || self.lanes.reached(entry.marker) || self.lanes.is_dead();
+        let lanes = &self.lanes;
+        let staging_held = &mut self.host_staging_held;
+        self.pending_inputs.retain_mut(|entry| {
+            let retired = poisoned || lanes.reached(entry.marker) || lanes.is_dead();
             let released = entry.mapped.is_none() || entry.output_seen || poisoned;
             if !(retired && released) {
-                kept.push_back(entry);
-                continue;
+                return true;
             }
-            unmap.extend(entry.mapped);
+            unmap.extend(entry.mapped.take());
             if let Some(slot) = entry.staging {
-                self.host_staging_held[slot] = false;
+                staging_held[slot] = false;
             }
             out.push((entry.tag, now));
             drained += 1;
-        }
-        self.pending_inputs = kept;
+            false
+        });
         if let Some(session) = self.session.clone() {
             unmap_inputs(&self.lane, &session, unmap);
         }
@@ -898,6 +921,14 @@ impl VideoEncoder for NvencEncoder {
                 debug_assert_eq!(reg.layout.width, session.width);
                 debug_assert_eq!(reg.layout.height, session.height);
                 debug_assert_eq!(reg.layout.pixel_format, session.pixel_format);
+                if self
+                    .pending_inputs
+                    .iter()
+                    .any(|e| e.mapped.is_some() && e.surface_slot == Some(slot))
+                {
+                    // The encoder still reads this surface until its frame is output.
+                    return Err((input, MediaError::Busy));
+                }
 
                 let registered_handle = reg.registered;
                 let pitch = reg.pitch;
@@ -936,6 +967,8 @@ impl VideoEncoder for NvencEncoder {
                         self.frame_seq = self.frame_seq.wrapping_add(1);
                         self.pending_inputs.push_back(PendingInput {
                             tag: meta.tag,
+                            pts: meta.pts,
+                            surface_slot: Some(slot),
                             marker,
                             mapped,
                             staging: None,
@@ -1066,6 +1099,8 @@ impl VideoEncoder for NvencEncoder {
                         self.frame_seq = self.frame_seq.wrapping_add(1);
                         self.pending_inputs.push_back(PendingInput {
                             tag: meta.tag,
+                            pts: meta.pts,
+                            surface_slot: None,
                             marker,
                             mapped,
                             staging: mapped.map(|_| staging_idx),
@@ -1177,8 +1212,12 @@ impl VideoEncoder for NvencEncoder {
         eos
     }
 
-    fn frame_locked(&mut self, tag: u64) {
-        if let Some(entry) = self.pending_inputs.iter_mut().find(|e| e.tag == tag) {
+    fn frame_locked(&mut self, pts: Timestamp) {
+        if let Some(entry) = self
+            .pending_inputs
+            .iter_mut()
+            .find(|e| e.pts == pts && !e.output_seen)
+        {
             entry.output_seen = true;
         }
     }

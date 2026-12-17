@@ -65,13 +65,16 @@ assert!(Resampler::new(ResamplerSettings::new(5), Rational::new(1, 1000)).is_err
 
 The live tests (`tests/audio_decoders.rs`) skip with a message when a library is missing, and fail instead when `EUHEDRAL_AUDIO_REQUIRED=1`. Their fixtures are described in `tests/fixtures/audio/README.md`.
 
+## Video encode with B-frames
+
+`NvencEncoder` encodes with B-frames (`EncodeConfig::b_frames`) and rate-control lookahead (`lookahead_depth`) where the card allows; a larger `extra_output_delay` is the knob to raise if locks come back stale on a given driver or card. Frames come out in decode order, each once, with their real `pts`. Call `EncodeSession::drain` at end of stream to output every held frame, then keep pumping locks. With either setting, keep an input surface or host buffer until `on_lock_done` returns its frame. A failed lock or a failed `flush` makes the session refuse submits until a `flush` succeeds or `configure` runs.
+
 ## Features
 
 - `default = []`: core types, bitstream utilities, completion clock, surface seam, codec traits, sessions, and lock runners with no GPU driver dependency.
 - `fake`: deterministic fake surface pool and video/audio codecs for testing.
 - `nvdec`: runtime-loaded `libnvcuvid` hardware video decoder (`NvdecDecoder`, 8-, 10- and 12-bit 4:2:0 and 4:4:4 into `Nv12`/`P010`/`P012` and `Yuv444P8`/`Yuv444P10`/`Yuv444P12`, plus 8- and 10-bit 4:2:2 into `Nv16`/`P210`) and `CudaSurfacePool` (`Pitched` and `VmmExportable` backing); depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
 - `nvenc`: runtime-loaded `libnvidia-encode` / `nvEncodeAPI64.dll` hardware video encoder (`NvencEncoder`) and `NvencBitstreamLocker`, built for NVENC API 13.0 (driver 570.0 or newer on Linux and Windows; older drivers are refused with `MediaError::Unsupported`); depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
-- NVENC encodes with B-frames (`EncodeConfig::b_frames`) and lookahead (`lookahead_depth`) where the card allows. Frames come out in decode order, each once, with their real `pts`; call `EncodeSession::drain` at end of stream to output every held frame. With either setting, keep an input surface or host buffer until `on_lock_done` returns its frame.
 - `nvidia`: enables both `nvdec` and `nvenc`.
 - `cuda`: alias for `nvidia` used by workspace CUDA device builds and GPU tests.
 

@@ -993,7 +993,7 @@ fn validate_422_config(config: &EncodeConfig) -> Result<(), MediaError> {
 const MAX_REORDER_DEPTH: u32 = 31;
 
 /// Refuses `lookahead_depth + b_frames` beyond the SDK range.
-pub(crate) fn validate_reorder_depth(config: &EncodeConfig) -> Result<(), MediaError> {
+fn validate_reorder_depth(config: &EncodeConfig) -> Result<(), MediaError> {
     let depth = u32::from(config.b_frames) + u32::from(config.lookahead_depth);
     if depth > MAX_REORDER_DEPTH {
         return Err(MediaError::InvalidConfig(format!(
@@ -1006,7 +1006,7 @@ pub(crate) fn validate_reorder_depth(config: &EncodeConfig) -> Result<(), MediaE
 }
 
 /// Refuses B-frame and lookahead settings the device's caps for the codec do not allow.
-pub(crate) fn check_reorder_caps(
+fn check_reorder_caps(
     config: &EncodeConfig,
     max_bframes: i32,
     lookahead_supported: bool,
@@ -1027,12 +1027,15 @@ pub(crate) fn check_reorder_caps(
         )));
     }
     // The encoder keeps each input until its frame is output; host staging must cover that.
-    let needed = usize::from(config.b_frames) + usize::from(config.lookahead_depth) + 1;
+    let needed = usize::from(config.b_frames)
+        + usize::from(config.lookahead_depth)
+        + usize::from(config.extra_output_delay)
+        + 1;
     if host_staging_slots > 0 && host_staging_slots < needed {
         return Err(MediaError::InvalidConfig(format!(
             "nvenc host_staging_slots must be 0 or at least b_frames ({}) + lookahead_depth ({}) \
-             + 1 = {needed}, got {host_staging_slots}",
-            config.b_frames, config.lookahead_depth
+             + extra_output_delay ({}) + 1 = {needed}, got {host_staging_slots}",
+            config.b_frames, config.lookahead_depth, config.extra_output_delay
         )));
     }
     Ok(())

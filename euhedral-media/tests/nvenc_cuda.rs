@@ -125,6 +125,7 @@ fn encode_config_test(codec: VideoCodec, buffers: usize) -> EncodeConfig {
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
         lookahead_depth: 0,
+        extra_output_delay: 0,
         intra_refresh: None,
     }
 }
@@ -787,6 +788,7 @@ fn nvenc_hevc_and_av1_registered_cuda_surface_pool_with_cross_lane_marker() {
             multipass: MultiPassMode::Disabled,
             bitstream_buffers: 2,
             lookahead_depth: 0,
+            extra_output_delay: 0,
             intra_refresh: None,
         };
         let headers = encoder
@@ -970,6 +972,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: 4,
         lookahead_depth: 0,
+        extra_output_delay: 0,
         intra_refresh: None,
     };
     let headers = enc_session
@@ -1411,6 +1414,7 @@ fn reordering_round_trip(
         multipass: MultiPassMode::Disabled,
         bitstream_buffers,
         lookahead_depth,
+        extra_output_delay: 0,
         intra_refresh: None,
     };
     let headers = session
@@ -1591,7 +1595,6 @@ fn nvenc_refuses_reordering_settings_the_device_cannot_do() {
         fast_clock(),
     );
     let base = encode_config_test(VideoCodec::H264, 40);
-    // Default host staging (2 slots) is below the 3 that 2 B-frames need.
     // Above any device maximum.
     assert!(matches!(
         session.configure(&EncodeConfig {
@@ -1600,7 +1603,7 @@ fn nvenc_refuses_reordering_settings_the_device_cannot_do() {
         }),
         Err(MediaError::Unsupported(_))
     ));
-    // Beyond the SDK lookahead range, and below the host staging the depth needs.
+    // Beyond the SDK lookahead range.
     assert!(matches!(
         session.configure(&EncodeConfig {
             lookahead_depth: 32,
@@ -1608,6 +1611,7 @@ fn nvenc_refuses_reordering_settings_the_device_cannot_do() {
         }),
         Err(MediaError::InvalidConfig(_))
     ));
+    // Default host staging (2 slots) is below the 3 that 2 B-frames need.
     assert!(matches!(
         session.configure(&EncodeConfig {
             b_frames: 2,
@@ -1615,4 +1619,98 @@ fn nvenc_refuses_reordering_settings_the_device_cannot_do() {
         }),
         Err(MediaError::InvalidConfig(_))
     ));
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvenc_held_surface_inputs_block_slot_reuse_and_re_registration() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("bf-held", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 3,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate CUDA surface pool");
+    let mut encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig {
+            host_staging_slots: 0,
+            ..NvencConfig::default()
+        },
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+    let cfg = EncodeConfig {
+        b_frames: 2,
+        ..encode_config_test(VideoCodec::H264, 4)
+    };
+    match encoder.configure(&cfg) {
+        Ok(_) => {}
+        Err(MediaError::Unsupported(reason)) => {
+            skip(format_args!("B-frames unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("configure: {err}"),
+    }
+    encoder
+        .register_cuda_surface_pool(&pool)
+        .expect("register CudaSurfacePool");
+    let submit = |encoder: &mut NvencEncoder, slot: u32, pts: i64, buffer: usize| {
+        encoder.submit(
+            EncodeInput::RegisteredSurface {
+                slot,
+                wait_marker: None,
+            },
+            EncodeMeta {
+                tag: 0,
+                pts: Timestamp(pts),
+                force_idr: pts == 10,
+            },
+            buffer,
+        )
+    };
+    submit(&mut encoder, 0, 10, 0).unwrap_or_else(|(_, e)| panic!("submit slot 0: {e}"));
+    submit(&mut encoder, 1, 20, 1).unwrap_or_else(|(_, e)| panic!("submit slot 1: {e}"));
+
+    // The encoder still reads both surfaces: neither may be reused or unregistered.
+    assert!(matches!(
+        submit(&mut encoder, 1, 30, 2),
+        Err((_, MediaError::Busy))
+    ));
+    assert!(matches!(
+        encoder.register_surfaces(&[]),
+        Err(MediaError::InvalidConfig(_))
+    ));
+    assert_eq!(encoder.registered_surface_count(), 3);
+
+    encoder.drain().expect("drain");
+    let locker = encoder.locker();
+    for buffer in 0..2 {
+        let mut bitstream = Vec::new();
+        locker
+            .lock_bitstream(buffer, &mut bitstream)
+            .expect("lock drained frame");
+    }
+    encoder.frame_locked(Timestamp(10));
+    encoder.frame_locked(Timestamp(20));
+    let mut consumed = Vec::new();
+    wait_for("held inputs retire after their frames are output", || {
+        encoder.poll_input_consumed(&mut consumed);
+        consumed.len() == 2
+    });
+    submit(&mut encoder, 1, 40, 2).unwrap_or_else(|(_, e)| panic!("submit freed slot: {e}"));
 }

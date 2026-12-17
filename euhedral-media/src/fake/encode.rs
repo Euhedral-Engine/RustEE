@@ -127,7 +127,7 @@ pub struct FakeVideoEncoder {
     frames_since_idr: u32,
     submitted_count: u64,
     held: Vec<HeldFrame>,
-    locked_tags: Vec<u64>,
+    locked_pts: Vec<Timestamp>,
 }
 
 impl FakeVideoEncoder {
@@ -145,7 +145,7 @@ impl FakeVideoEncoder {
             frames_since_idr: 0,
             submitted_count: 0,
             held: Vec::new(),
-            locked_tags: Vec::new(),
+            locked_pts: Vec::new(),
         }
     }
 
@@ -189,10 +189,10 @@ impl FakeVideoEncoder {
         self.held.len()
     }
 
-    /// Tags passed to [`VideoEncoder::frame_locked`], in call order.
+    /// Pts values passed to [`VideoEncoder::frame_locked`], in call order.
     #[inline]
-    pub fn locked_tags(&self) -> &[u64] {
-        &self.locked_tags
+    pub fn locked_pts(&self) -> &[Timestamp] {
+        &self.locked_pts
     }
 
     /// Fills the held frames' buffers in coding order: the newest frame first (the reference),
@@ -217,7 +217,7 @@ impl VideoEncoder for FakeVideoEncoder {
         self.frames_since_idr = 0;
         self.reconfigured.clear();
         self.held.clear();
-        self.locked_tags.clear();
+        self.locked_pts.clear();
         Ok(self.config.headers.clone())
     }
 
@@ -345,7 +345,7 @@ impl VideoEncoder for FakeVideoEncoder {
         Ok(())
     }
 
-    fn frame_locked(&mut self, tag: u64) {
-        self.locked_tags.push(tag);
+    fn frame_locked(&mut self, pts: Timestamp) {
+        self.locked_pts.push(pts);
     }
 }

@@ -35,6 +35,7 @@ fn profile_config(codec: VideoCodec, pixel_format: PixelFormat) -> EncodeConfig 
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: 2,
         lookahead_depth: 0,
+        extra_output_delay: 0,
         intra_refresh: None,
     }
 }

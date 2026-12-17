@@ -225,6 +225,7 @@ fn encode_config_dims(
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
         lookahead_depth: 0,
+        extra_output_delay: 0,
         intra_refresh: None,
     }
 }
