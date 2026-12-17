@@ -560,8 +560,28 @@ pub(crate) struct NvencConfigH264 {
 }
 
 impl NvencConfigH264 {
+    const OUTPUT_RECOVERY_POINT_SEI_BIT: u32 = 1 << 9;
+    const ENABLE_INTRA_REFRESH_BIT: u32 = 1 << 10;
     const REPEAT_SPSPPS_BIT: u32 = 1 << 12;
     const QP_PRIME_Y_ZERO_TRANSFORM_BYPASS_BIT: u32 = 1 << 15;
+
+    #[inline]
+    pub(crate) fn set_output_recovery_point_sei(&mut self, enable: bool) {
+        if enable {
+            self.flags |= Self::OUTPUT_RECOVERY_POINT_SEI_BIT;
+        } else {
+            self.flags &= !Self::OUTPUT_RECOVERY_POINT_SEI_BIT;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_enable_intra_refresh(&mut self, enable: bool) {
+        if enable {
+            self.flags |= Self::ENABLE_INTRA_REFRESH_BIT;
+        } else {
+            self.flags &= !Self::ENABLE_INTRA_REFRESH_BIT;
+        }
+    }
 
     #[inline]
     pub(crate) fn set_repeat_spspps(&mut self, enable: bool) {
@@ -613,10 +633,12 @@ pub(crate) struct NvencConfigHevc {
 
 impl NvencConfigHevc {
     const REPEAT_SPSPPS_BIT: u32 = 1 << 7;
+    const ENABLE_INTRA_REFRESH_BIT: u32 = 1 << 8;
     const CHROMA_FORMAT_SHIFT: u32 = 9;
     const CHROMA_FORMAT_MASK: u32 = 0b11 << Self::CHROMA_FORMAT_SHIFT;
     const PIXEL_BIT_DEPTH_MINUS8_SHIFT: u32 = 11;
     const PIXEL_BIT_DEPTH_MINUS8_MASK: u32 = 0b111 << Self::PIXEL_BIT_DEPTH_MINUS8_SHIFT;
+    const OUTPUT_RECOVERY_POINT_SEI_BIT: u32 = 1 << 18;
 
     #[inline]
     pub(crate) fn set_repeat_spspps(&mut self, enable: bool) {
@@ -624,6 +646,24 @@ impl NvencConfigHevc {
             self.flags |= Self::REPEAT_SPSPPS_BIT;
         } else {
             self.flags &= !Self::REPEAT_SPSPPS_BIT;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_enable_intra_refresh(&mut self, enable: bool) {
+        if enable {
+            self.flags |= Self::ENABLE_INTRA_REFRESH_BIT;
+        } else {
+            self.flags &= !Self::ENABLE_INTRA_REFRESH_BIT;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_output_recovery_point_sei(&mut self, enable: bool) {
+        if enable {
+            self.flags |= Self::OUTPUT_RECOVERY_POINT_SEI_BIT;
+        } else {
+            self.flags &= !Self::OUTPUT_RECOVERY_POINT_SEI_BIT;
         }
     }
 
@@ -673,6 +713,7 @@ pub(crate) struct NvencConfigAv1 {
 
 impl NvencConfigAv1 {
     const REPEAT_SEQ_HDR_BIT: u32 = 1 << 5;
+    const ENABLE_INTRA_REFRESH_BIT: u32 = 1 << 6;
     const CHROMA_FORMAT_SHIFT: u32 = 7;
     const CHROMA_FORMAT_MASK: u32 = 0b11 << Self::CHROMA_FORMAT_SHIFT;
     const INPUT_BIT_DEPTH_MINUS8_SHIFT: u32 = 12;
@@ -686,6 +727,15 @@ impl NvencConfigAv1 {
             self.flags |= Self::REPEAT_SEQ_HDR_BIT;
         } else {
             self.flags &= !Self::REPEAT_SEQ_HDR_BIT;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_enable_intra_refresh(&mut self, enable: bool) {
+        if enable {
+            self.flags |= Self::ENABLE_INTRA_REFRESH_BIT;
+        } else {
+            self.flags &= !Self::ENABLE_INTRA_REFRESH_BIT;
         }
     }
 

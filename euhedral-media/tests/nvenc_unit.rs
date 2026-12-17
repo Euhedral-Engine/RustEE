@@ -7,7 +7,9 @@ use euhedral_media::nvenc::{
     NvencBitstreamLocker, NvencConfig, NvencEncoder, NvencGuid, NvencSurfaceRegistration,
     codec_to_nvenc_guid, pixel_format_to_nvenc, validate_codec_pixel_format,
 };
-use euhedral_media::{MediaError, PixelFormat, SurfaceLayout, VideoCodec};
+use euhedral_media::{
+    DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS, MediaError, PixelFormat, SurfaceLayout, VideoCodec,
+};
 use euhedral_memory::{PitchedLayout, PlaneLayout};
 
 #[test]
@@ -15,11 +17,20 @@ fn nvenc_config_defaults_validate_and_reject_invalid_element_bytes() {
     let cfg = NvencConfig::default();
     assert_eq!(cfg.host_staging_slots, DEFAULT_HOST_STAGING_SLOTS);
     assert_eq!(cfg.pitched_element_bytes, DEFAULT_PITCHED_ELEMENT_BYTES);
+    assert_eq!(
+        cfg.slow_driver_call_threshold_ns,
+        DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS
+    );
     assert_eq!(cfg.validate(), Ok(()));
+
+    let custom_threshold = NvencConfig::default().with_slow_driver_call_threshold_ns(250_000);
+    assert_eq!(custom_threshold.slow_driver_call_threshold_ns, 250_000);
+    assert_eq!(custom_threshold.validate(), Ok(()));
 
     let zero_staging = NvencConfig {
         host_staging_slots: 0,
         pitched_element_bytes: 8,
+        ..NvencConfig::default()
     };
     assert_eq!(zero_staging.validate(), Ok(()));
 

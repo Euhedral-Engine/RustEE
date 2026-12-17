@@ -125,6 +125,8 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(align_of::<NvencConfigH264>(), 8);
         assert_eq!(offset_of!(NvencConfigH264, level), 4);
         assert_eq!(offset_of!(NvencConfigH264, idr_period), 8);
+        assert_eq!(offset_of!(NvencConfigH264, intra_refresh_period), 52);
+        assert_eq!(offset_of!(NvencConfigH264, intra_refresh_cnt), 56);
         assert_eq!(offset_of!(NvencConfigH264, vui_parameters), 72);
         assert_eq!(offset_of!(NvencConfigH264, chroma_format_idc), 192);
         assert_eq!(offset_of!(NvencConfigH264, reserved1), 212);
@@ -134,6 +136,8 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(align_of::<NvencConfigHevc>(), 8);
         assert_eq!(offset_of!(NvencConfigHevc, min_cu_size), 8);
         assert_eq!(offset_of!(NvencConfigHevc, idr_period), 20);
+        assert_eq!(offset_of!(NvencConfigHevc, intra_refresh_period), 24);
+        assert_eq!(offset_of!(NvencConfigHevc, intra_refresh_cnt), 28);
         assert_eq!(offset_of!(NvencConfigHevc, vui_parameters), 64);
         assert_eq!(offset_of!(NvencConfigHevc, reserved1), 192);
         assert_eq!(offset_of!(NvencConfigHevc, reserved2), 1048);
@@ -141,6 +145,8 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(size_of::<NvencConfigAv1>(), 1552);
         assert_eq!(align_of::<NvencConfigAv1>(), 8);
         assert_eq!(offset_of!(NvencConfigAv1, idr_period), 20);
+        assert_eq!(offset_of!(NvencConfigAv1, intra_refresh_period), 24);
+        assert_eq!(offset_of!(NvencConfigAv1, intra_refresh_cnt), 28);
         assert_eq!(offset_of!(NvencConfigAv1, tile_widths), 48);
         assert_eq!(offset_of!(NvencConfigAv1, color_primaries), 68);
         assert_eq!(offset_of!(NvencConfigAv1, transfer_characteristics), 72);
@@ -512,11 +518,30 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
     // SAFETY: `h264.encode_codec_config` is zero-initialized plain C ABI storage; accessing the
     // `h264` union member to test its bitfield helpers is valid.
     unsafe {
+        h264.encode_codec_config
+            .h264
+            .set_output_recovery_point_sei(true);
+        assert_eq!(h264.encode_codec_config.h264.flags, 1 << 9);
+        h264.encode_codec_config.h264.set_enable_intra_refresh(true);
+        assert_eq!(h264.encode_codec_config.h264.flags, (1 << 9) | (1 << 10));
         h264.encode_codec_config.h264.set_repeat_spspps(true);
-        assert_eq!(h264.encode_codec_config.h264.flags, 1 << 12);
+        assert_eq!(
+            h264.encode_codec_config.h264.flags,
+            (1 << 9) | (1 << 10) | (1 << 12)
+        );
         h264.encode_codec_config
             .h264
             .set_qp_prime_y_zero_transform_bypass(true);
+        assert_eq!(
+            h264.encode_codec_config.h264.flags,
+            (1 << 9) | (1 << 10) | (1 << 12) | (1 << 15)
+        );
+        h264.encode_codec_config
+            .h264
+            .set_output_recovery_point_sei(false);
+        h264.encode_codec_config
+            .h264
+            .set_enable_intra_refresh(false);
         assert_eq!(h264.encode_codec_config.h264.flags, (1 << 12) | (1 << 15));
     }
 
@@ -526,8 +551,22 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
     // `hevc` union member to test its bitfield helpers is valid.
     unsafe {
         hevc.encode_codec_config.hevc.set_repeat_spspps(true);
+        hevc.encode_codec_config.hevc.set_enable_intra_refresh(true);
         hevc.encode_codec_config.hevc.set_chroma_format_idc(1);
         hevc.encode_codec_config.hevc.set_pixel_bit_depth_minus8(2);
+        hevc.encode_codec_config
+            .hevc
+            .set_output_recovery_point_sei(true);
+        assert_eq!(
+            hevc.encode_codec_config.hevc.flags,
+            (1 << 7) | (1 << 8) | (1 << 9) | (2 << 11) | (1 << 18)
+        );
+        hevc.encode_codec_config
+            .hevc
+            .set_enable_intra_refresh(false);
+        hevc.encode_codec_config
+            .hevc
+            .set_output_recovery_point_sei(false);
         assert_eq!(
             hevc.encode_codec_config.hevc.flags,
             (1 << 7) | (1 << 9) | (2 << 11)
@@ -540,11 +579,17 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
     // `av1` union member to test its bitfield helpers is valid.
     unsafe {
         av1.encode_codec_config.av1.set_repeat_seq_hdr(true);
+        av1.encode_codec_config.av1.set_enable_intra_refresh(true);
         av1.encode_codec_config.av1.set_chroma_format_idc(1);
         av1.encode_codec_config
             .av1
             .set_input_pixel_bit_depth_minus8(2);
         av1.encode_codec_config.av1.set_pixel_bit_depth_minus8(2);
+        assert_eq!(
+            av1.encode_codec_config.av1.flags,
+            (1 << 5) | (1 << 6) | (1 << 7) | (2 << 12) | (2 << 15)
+        );
+        av1.encode_codec_config.av1.set_enable_intra_refresh(false);
         assert_eq!(
             av1.encode_codec_config.av1.flags,
             (1 << 5) | (1 << 7) | (2 << 12) | (2 << 15)

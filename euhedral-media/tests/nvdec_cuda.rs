@@ -508,8 +508,12 @@ fn nvdec_decode_session_end_to_end_pixels_backpressure_slot_wait_eos_and_flush()
         .expect_err("feed after EOS must return EndOfStream");
     assert_eq!(eos_err, MediaError::EndOfStream);
 
-    // 7. Flush and decode another frame cleanly.
+    // 7. Flush and decode another frame cleanly, verifying flush_generation and driver stats.
+    assert_eq!(session.flush_generation(), 0);
+    assert_eq!(session.decoder().flush_generation(), 0);
     session.flush();
+    assert_eq!(session.flush_generation(), 1);
+    assert_eq!(session.decoder().flush_generation(), 1);
     session
         .feed(packet(H264_FRAME_0, 9000, true), &mut out)
         .expect("feed after flush");
@@ -526,6 +530,7 @@ fn nvdec_decode_session_end_to_end_pixels_backpressure_slot_wait_eos_and_flush()
     });
     let pic_after = pic_after_flush.expect("picture after flush");
     assert_eq!(pic_after.pts, Timestamp(9000));
+    assert_eq!(pic_after.flush_generation, 1);
     let ready_after = pic_after.ready.expect("marker after flush");
     wait_for("post-flush copy marker", || {
         lanes.queues.reached(ready_after)
@@ -537,6 +542,29 @@ fn nvdec_decode_session_end_to_end_pixels_backpressure_slot_wait_eos_and_flush()
         session.advance(&mut out).expect("advance to unmap");
         session.decoder().mapped_in_flight() == 0
     });
+
+    // Verify per-call NVDEC driver timing counters and reset behavior (counts only, never timings).
+    let stats = *session.decoder().driver_stats();
+    assert!(stats.parse.count > 0, "expected parse calls recorded");
+    assert!(
+        stats.decode_submit.count >= 4,
+        "expected decode_submit calls recorded, got {}",
+        stats.decode_submit.count
+    );
+    assert_eq!(stats.create.count, 1, "expected exactly 1 decoder creation");
+    assert!(stats.map.count >= 4, "expected map calls recorded");
+    assert!(stats.unmap.count >= 4, "expected unmap calls recorded");
+    assert!(
+        stats.query_status.count > 0,
+        "expected query_status calls recorded"
+    );
+    let taken = session.decoder_mut().take_driver_stats();
+    assert_eq!(taken, stats);
+    assert!(
+        session.decoder().driver_stats().is_empty(),
+        "take_driver_stats must zero all counters"
+    );
+
     drop(session);
     assert_eq!(pool.available(), 2, "all surface slots must be returned");
 }
@@ -826,4 +854,125 @@ fn nvdec_mid_flight_drop_synchronizes_cleanly_without_driver_errors() {
         !gpu.device().failure_domain().is_dead(),
         "mid-flight cold teardown must not fault the CUDA device"
     );
+}
+
+#[test]
+fn nvdec_surface_memory_budget_caps_active_decode_surfaces_and_decodes_cleanly() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvdec-budget", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let lane = lanes.pool.lane(LaneId(0)).expect("lane 0").clone();
+
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate surface pool");
+
+    // 1. Unbounded decoder with generous extra_decode_surfaces.
+    let unbounded_cfg = NvdecConfig {
+        extra_decode_surfaces: 12,
+        ..NvdecConfig::default()
+    };
+    let mut unbounded = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        Arc::clone(&pool),
+        Clock::wall(),
+        unbounded_cfg,
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+    assert_eq!(unbounded.active_decode_surface_count(), None);
+    unbounded
+        .configure(&h264_format_64x64())
+        .expect("configure unbounded");
+    let mut out = Vec::new();
+    unbounded
+        .feed(packet(H264_FRAME_0, 100, true), &mut out)
+        .expect("feed unbounded");
+    let unbounded_surfaces = unbounded
+        .active_decode_surface_count()
+        .expect("active decode surface count must be populated after sequence header");
+    wait_for("unbounded frame", || {
+        unbounded.advance(&mut out).expect("advance unbounded");
+        out.iter().any(|o| matches!(o, DecodeOutput::Picture(_)))
+    });
+    out.clear();
+    wait_for("unbounded unmap drain", || {
+        unbounded.advance(&mut out).expect("advance unmap");
+        unbounded.mapped_in_flight() == 0
+    });
+    drop(unbounded);
+
+    // 2. Budget-capped decoder with a tiny budget that floors decode surfaces at `min_surfaces`.
+    let budgeted_cfg = NvdecConfig {
+        extra_decode_surfaces: 12,
+        ..NvdecConfig::default()
+    }
+    .with_surface_memory_budget_bytes(1);
+    let mut budgeted = NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        Arc::clone(&pool),
+        Clock::wall(),
+        budgeted_cfg,
+    )
+    .expect("create budgeted NvdecDecoder");
+    budgeted
+        .configure(&h264_format_64x64())
+        .expect("configure budgeted");
+
+    let frames = [
+        (H264_FRAME_0, 200u8),
+        (H264_FRAME_1, 128),
+        (H264_FRAME_2, 60),
+    ];
+    for (idx, (bytes, expected_y)) in frames.into_iter().enumerate() {
+        budgeted
+            .feed(packet(bytes, (idx as i64 + 1) * 1000, true), &mut out)
+            .expect("feed budgeted frame");
+        let mut got = None;
+        wait_for("budgeted decoded picture", || {
+            budgeted.advance(&mut out).expect("advance budgeted");
+            for item in out.drain(..) {
+                if let DecodeOutput::Picture(pic) = item {
+                    got = Some(pic);
+                    return true;
+                }
+            }
+            false
+        });
+        let pic = got.expect("picture");
+        let ready = pic.ready.expect("marker");
+        let row0 = read_luma_row0(&lanes.queues, &lane, &pic.surface, ready);
+        let avg = row0.iter().map(|&b| u32::from(b)).sum::<u32>() as f64 / row0.len() as f64;
+        assert!(
+            (avg - f64::from(expected_y)).abs() <= 4.0,
+            "budgeted frame {idx}: expected Y ~= {expected_y}, got {avg:.1}"
+        );
+        drop(pic);
+    }
+
+    let budgeted_surfaces = budgeted
+        .active_decode_surface_count()
+        .expect("active decode surface count must be populated");
+    assert!(
+        budgeted_surfaces >= 1 && budgeted_surfaces < unbounded_surfaces,
+        "expected budgeted decode surfaces ({budgeted_surfaces}) < unbounded ({unbounded_surfaces})"
+    );
+    drop(budgeted);
 }

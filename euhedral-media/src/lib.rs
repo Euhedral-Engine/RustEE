@@ -26,6 +26,7 @@ pub mod lock_runner;
 pub mod nvdec;
 #[cfg(feature = "nvenc")]
 pub mod nvenc;
+pub mod stats;
 pub mod surface;
 pub mod types;
 
@@ -40,12 +41,15 @@ pub use decode::{
 };
 pub use encode::{
     EncodeConfig, EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
-    MultiPassMode, RateControl, SplitFrameMode, VideoEncoder,
+    IntraRefreshConfig, MultiPassMode, RateControl, SplitFrameMode, VideoEncoder,
 };
 pub use error::MediaError;
 pub use lock_runner::{
     BitstreamLockRunner, BitstreamLocker, KeyFrameLockRunner, LockCallback, LockOutcome,
     LockRequest,
+};
+pub use stats::{
+    DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS, DriverCallStat, NvdecDriverStats, NvencDriverStats,
 };
 pub use surface::{
     SurfaceGuard, SurfaceLayout, SurfaceMemory, SurfacePool, SurfacePoolSpec, VideoSurface,

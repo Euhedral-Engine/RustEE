@@ -12,12 +12,14 @@ use crate::error::MediaError;
 use crate::surface::VideoSurface;
 use crate::types::{EncodedPacket, Timestamp, VideoFormat};
 
-/// One decoded video picture paired with its surface and optional device readiness [`Marker`].
+/// One decoded video picture paired with its surface, optional device readiness [`Marker`], and
+/// the decoder flush generation active when it was emitted.
 #[derive(Debug)]
 pub struct DecodedPicture {
     pub pts: Timestamp,
     pub surface: VideoSurface,
     pub ready: Option<Marker>,
+    pub flush_generation: u64,
 }
 
 /// Output event produced by [`VideoDecoder::feed`], [`VideoDecoder::advance`], or
@@ -104,6 +106,7 @@ pub struct DecodeSession<D: VideoDecoder> {
     open_gop: OpenGopFilter,
     clock: Clock,
     held: Option<EncodedPacket>,
+    flush_generation: u64,
 }
 
 impl<D: VideoDecoder> DecodeSession<D> {
@@ -114,6 +117,23 @@ impl<D: VideoDecoder> DecodeSession<D> {
             open_gop: OpenGopFilter::new(),
             clock,
             held: None,
+            flush_generation: 0,
+        }
+    }
+
+    /// Returns the current flush generation, starting at `0` and advancing on each
+    /// [`flush`](Self::flush).
+    #[inline]
+    pub const fn flush_generation(&self) -> u64 {
+        self.flush_generation
+    }
+
+    #[inline]
+    fn stamp_flush_generation(&self, slice: &mut [DecodeOutput]) {
+        for item in slice {
+            if let DecodeOutput::Picture(pic) = item {
+                pic.flush_generation = self.flush_generation;
+            }
         }
     }
 
@@ -137,19 +157,29 @@ impl<D: VideoDecoder> DecodeSession<D> {
         packet: EncodedPacket,
         out: &mut Vec<DecodeOutput>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
+        let out_start = out.len();
         if self.held.is_some() {
             match self.try_feed_held(out) {
                 Ok(true) => {}
-                Ok(false) => return Err((packet, MediaError::Busy)),
-                Err(err) => return Err((packet, err)),
+                Ok(false) => {
+                    self.stamp_flush_generation(&mut out[out_start..]);
+                    return Err((packet, MediaError::Busy));
+                }
+                Err(err) => {
+                    self.stamp_flush_generation(&mut out[out_start..]);
+                    return Err((packet, err));
+                }
             }
         }
         if self.open_gop.would_drop(packet.key, packet.pts) {
+            self.stamp_flush_generation(&mut out[out_start..]);
             return Ok(());
         }
         let key = packet.key;
         let pts = packet.pts;
-        match self.decoder.feed(packet, out) {
+        let res = self.decoder.feed(packet, out);
+        self.stamp_flush_generation(&mut out[out_start..]);
+        match res {
             Ok(()) => {
                 self.open_gop.observe_accepted(key, pts);
                 Ok(())
@@ -196,7 +226,10 @@ impl<D: VideoDecoder> DecodeSession<D> {
         }
         let key = packet.key;
         let pts = packet.pts;
-        match self.decoder.feed(packet, out) {
+        let out_start = out.len();
+        let res = self.decoder.feed(packet, out);
+        self.stamp_flush_generation(&mut out[out_start..]);
+        match res {
             Ok(()) => {
                 self.open_gop.observe_accepted(key, pts);
                 Ok(true)
@@ -216,23 +249,41 @@ impl<D: VideoDecoder> DecodeSession<D> {
     ///
     /// Returns [`MediaError::Busy`] if a held packet has not yet been accepted by the decoder.
     pub fn end_of_stream(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
-        if self.held.is_some() && !self.try_feed_held(out)? {
-            return Err(MediaError::Busy);
+        let out_start = out.len();
+        if self.held.is_some() {
+            match self.try_feed_held(out) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.stamp_flush_generation(&mut out[out_start..]);
+                    return Err(MediaError::Busy);
+                }
+                Err(err) => {
+                    self.stamp_flush_generation(&mut out[out_start..]);
+                    return Err(err);
+                }
+            }
         }
-        self.decoder.end_of_stream(out)
+        let res = self.decoder.end_of_stream(out);
+        self.stamp_flush_generation(&mut out[out_start..]);
+        res
     }
 
     /// Advances the decoder to retire completed work and retries any held packet.
     pub fn advance(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
-        self.decoder.advance(out)?;
+        let out_start = out.len();
+        let res = self.decoder.advance(out);
+        self.stamp_flush_generation(&mut out[out_start..]);
+        res?;
         if self.held.is_some() {
             let _ = self.try_feed_held(out)?;
         }
         Ok(())
     }
 
-    /// Flushes the decoder, drops any held packet, and resets open-GOP filtering.
+    /// Advances the flush generation, drops any held packet, resets open-GOP filtering, and
+    /// flushes the decoder.
     pub fn flush(&mut self) {
+        self.flush_generation = self.flush_generation.wrapping_add(1);
         self.held = None;
         self.open_gop.reset();
         self.decoder.flush();

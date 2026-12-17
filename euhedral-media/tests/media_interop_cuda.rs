@@ -36,9 +36,9 @@ use euhedral_media::nvenc::{NvencConfig, NvencEncoder};
 use euhedral_media::{
     AccessUnit, ColorInfo, CompletionClock, CompletionClockConfig, DecodeOutput, DecodeSession,
     EncodeConfig, EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
-    EncodedPacket, KeyFrameLockRunner, LockOutcome, MediaBuf, MediaBufPool, MediaError,
-    MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode, SurfaceMemory, SurfacePool,
-    SurfacePoolSpec, Timestamp, VideoCodec, VideoFormat, VideoSurface,
+    EncodedPacket, IntraRefreshConfig, KeyFrameLockRunner, LockOutcome, MediaBuf, MediaBufPool,
+    MediaError, MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode, SurfaceMemory,
+    SurfacePool, SurfacePoolSpec, Timestamp, VideoCodec, VideoFormat, VideoSurface,
 };
 use euhedral_memory::cuda::DeviceMemory;
 use euhedral_memory::{Backend, LocationId};
@@ -224,6 +224,7 @@ fn encode_config_dims(
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
+        intra_refresh: None,
     }
 }
 
@@ -2118,6 +2119,557 @@ fn host_iyuv_to_h264_nv12_round_trip_eos_and_zero_leaks() {
     });
     assert_eq!(dec_pool.available(), dec_pool.capacity());
 
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+    drop(enc_session);
+}
+
+/// Extracts the first header byte of every Annex-B NAL unit in `bytes`.
+fn annex_b_nal_headers(bytes: &[u8]) -> Vec<u8> {
+    let mut headers = Vec::new();
+    let mut i = 0usize;
+    while i + 3 < bytes.len() {
+        if bytes[i] == 0 && bytes[i + 1] == 0 {
+            if bytes[i + 2] == 1 {
+                headers.push(bytes[i + 3]);
+                i += 4;
+                continue;
+            }
+            if i + 4 < bytes.len() && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
+                headers.push(bytes[i + 4]);
+                i += 5;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    headers
+}
+
+/// Reads back the top-left `width x height` luma region of a decoded NV12 surface behind `ready`.
+fn read_nv12_region_luma_average(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<CudaQueue>,
+    surface: &VideoSurface,
+    ready: Marker,
+    width: u32,
+    height: u32,
+) -> f64 {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let y_plane = surface.layout.pitched.plane(0).expect("Y plane");
+    let total_bytes = surface.layout.pitched.total_bytes() as usize;
+    let mut host = vec![0u8; total_bytes];
+    let ((), copied) = lane
+        .submit_marked_after(&[ready], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `host` stays alive until `copied` retires and `base` covers `total_bytes`.
+            unsafe {
+                q.copy_to_host(host.as_mut_ptr(), base, total_bytes)
+            }
+        })
+        .expect("enqueue NV12 readback");
+    wait_for("NV12 region readback marker", || lanes.reached(copied));
+
+    let y_pitch = y_plane.pitch() as usize;
+    let y_off = y_plane.offset() as usize;
+    let mut sum: u64 = 0;
+    let mut count: u64 = 0;
+    for r in 0..height as usize {
+        let start = y_off + r * y_pitch;
+        for &px in &host[start..start + width as usize] {
+            sum += u64::from(px);
+            count += 1;
+        }
+    }
+    sum as f64 / count as f64
+}
+
+fn encode_h264_nv12_sequence(
+    gpu: &Arc<CudaGpu>,
+    lanes: &Arc<LanePool<CudaQueue>>,
+    lane_id: LaneId,
+    dims: (u32, u32),
+    lumas: &[u8],
+    pts_base: i64,
+    runner: &Arc<KeyFrameLockRunner>,
+) -> Option<(Vec<u8>, Vec<AccessUnit>)> {
+    let (width, height) = dims;
+    let encoder = open_encoder(gpu, lanes, lane_id, NvencConfig::default())?;
+    let buf_pool = Arc::new(MediaBufPool::new(8, 32 * 1024).expect("MediaBufPool"));
+    let mut enc_session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+    let mut cfg = encode_config_dims(VideoCodec::H264, width, height, PixelFormat::Nv12, 4);
+    cfg.rate_control = RateControl::ConstQp {
+        qp_i: 18,
+        qp_p: 18,
+        qp_b: 18,
+    };
+    cfg.vbv_seconds = 0.0;
+    let headers = enc_session
+        .configure(&cfg)
+        .expect("configure H.264 encoder")
+        .to_vec();
+
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let mut units = Vec::with_capacity(lumas.len());
+    for (idx, &y) in lumas.iter().enumerate() {
+        let input = EncodeInput::Host {
+            width,
+            height,
+            stride: width,
+            pixel_format: PixelFormat::Nv12,
+            data: MediaBuf::from_vec(solid_nv12(width, height, y, 128, 128)),
+        };
+        let meta = EncodeMeta {
+            tag: idx as u64 + 1,
+            pts: Timestamp(pts_base + (idx as i64 + 1) * 1000),
+            force_idr: idx == 0,
+        };
+        let status = enc_session
+            .submit(input, meta, Instant::now())
+            .expect("submit frame");
+        assert_eq!(status, EncodeStatus::Queued);
+        units.extend(drain_locks(&mut enc_session, runner, &inbox, 1));
+    }
+    enc_session.flush();
+    Some((headers, units))
+}
+
+#[test]
+fn nvdec_in_place_reconfigure_across_resolution_switch_within_max_coded_size() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("reconf-enc", StreamOptions::default()),
+            ("reconf-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+    let (lattice, runner) = start_lock_lattice("reconf-lock-lattice", 0xA001_0001);
+
+    let lumas_small = [200u8, 140, 80];
+    let Some((headers_small, units_small)) = encode_h264_nv12_sequence(
+        &gpu,
+        &lanes.pool,
+        LaneId(0),
+        (256, 160),
+        &lumas_small,
+        0,
+        &runner,
+    ) else {
+        runner.complete_gracefully();
+        lattice.close_gracefully(Duration::from_secs(5)).wait();
+        return;
+    };
+
+    let lumas_large = [60u8, 120, 180];
+    let Some((_headers_large, units_large)) = encode_h264_nv12_sequence(
+        &gpu,
+        &lanes.pool,
+        LaneId(0),
+        (384, 224),
+        &lumas_large,
+        10_000,
+        &runner,
+    ) else {
+        runner.complete_gracefully();
+        lattice.close_gracefully(Duration::from_secs(5)).wait();
+        return;
+    };
+
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: 512,
+            height: 320,
+            pixel_format: PixelFormat::Nv12,
+            slots: 4,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate 512x320 decode pool");
+
+    let dec_cfg = NvdecConfig::default().with_max_coded_size(512, 320);
+    let decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(1),
+        Arc::clone(&dec_pool),
+        Clock::wall(),
+        dec_cfg,
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            runner.complete_gracefully();
+            lattice.close_gracefully(Duration::from_secs(5)).wait();
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    dec_session
+        .configure(&VideoFormat {
+            codec: VideoCodec::H264,
+            width: 256,
+            height: 160,
+            rate: Rational::new(30, 1),
+            color: ColorInfo::BT709,
+            pixel_format: PixelFormat::Nv12,
+            codec_config: headers_small,
+        })
+        .expect("configure 256x160 NVDEC with 512x320 max_coded_size");
+
+    // 1. Decode all 256x160 frames and release every surface/mapping so `!has_active_refs`.
+    let mut dec_out = Vec::new();
+    let mut small_decoded = Vec::new();
+    for au in units_small {
+        dec_session
+            .feed(
+                EncodedPacket {
+                    pts: au.pts,
+                    dts: au.pts,
+                    key: au.key,
+                    data: au.data,
+                },
+                &mut dec_out,
+            )
+            .expect("feed 256x160 packet");
+        let mut got = None;
+        wait_for("256x160 decoded picture", || {
+            dec_session.advance(&mut dec_out).expect("advance 256x160");
+            for item in dec_out.drain(..) {
+                if let DecodeOutput::Picture(pic) = item {
+                    got = Some(pic);
+                    return true;
+                }
+            }
+            false
+        });
+        let pic = got.expect("256x160 picture");
+        let ready = pic.ready.expect("marker");
+        let avg_y =
+            read_nv12_region_luma_average(&lanes.queues, &dec_lane, &pic.surface, ready, 256, 160);
+        small_decoded.push((pic.pts, avg_y));
+        drop(pic);
+    }
+    wait_for("256x160 mapped frames unmapped before reconfigure", || {
+        dec_session
+            .advance(&mut dec_out)
+            .expect("advance to unmap 256x160");
+        dec_session.decoder().mapped_in_flight() == 0
+    });
+    assert_eq!(small_decoded.len(), lumas_small.len());
+    for (idx, (&exp_y, &(pts, got_y))) in lumas_small.iter().zip(small_decoded.iter()).enumerate() {
+        assert_eq!(pts, Timestamp((idx as i64 + 1) * 1000));
+        assert!(
+            (got_y - f64::from(exp_y)).abs() <= 4.0,
+            "256x160 frame {idx}: expected Y ~= {exp_y}, got {got_y:.2}"
+        );
+    }
+    assert_eq!(
+        dec_session.decoder().active_max_coded_size(),
+        Some((512, 320))
+    );
+
+    // 2. Feed 384x224 stream into the SAME NvdecDecoder without calling configure() again.
+    let mut large_decoded = Vec::new();
+    decode_all_with_eos(&mut dec_session, units_large, |pic| {
+        let ready = pic.ready.expect("marker");
+        let avg_y =
+            read_nv12_region_luma_average(&lanes.queues, &dec_lane, &pic.surface, ready, 384, 224);
+        large_decoded.push((pic.pts, avg_y));
+        drop(pic);
+    });
+    wait_for("384x224 mapped frames unmapped", || {
+        dec_session
+            .advance(&mut dec_out)
+            .expect("advance to unmap 384x224");
+        dec_session.decoder().mapped_in_flight() == 0
+    });
+
+    assert_eq!(large_decoded.len(), lumas_large.len());
+    for (idx, (&exp_y, &(pts, got_y))) in lumas_large.iter().zip(large_decoded.iter()).enumerate() {
+        assert_eq!(pts, Timestamp(10_000 + (idx as i64 + 1) * 1000));
+        assert!(
+            (got_y - f64::from(exp_y)).abs() <= 4.0,
+            "384x224 frame {idx}: expected Y ~= {exp_y}, got {got_y:.2}"
+        );
+    }
+    assert_eq!(
+        dec_session.decoder().active_max_coded_size(),
+        Some((512, 320))
+    );
+
+    let stats = *dec_session.decoder().driver_stats();
+    assert_eq!(
+        stats.create.count, 1,
+        "resolution switch within max_coded_size must reuse the single decoder handle"
+    );
+    assert!(
+        stats.reconfigure.count >= 1,
+        "resolution switch within max_coded_size must invoke cuvidReconfigureDecoder, got {}",
+        stats.reconfigure.count
+    );
+    assert!(stats.parse.count > 0);
+    assert!(stats.decode_submit.count >= 6);
+    assert!(stats.map.count >= 6);
+    assert!(stats.unmap.count >= 6);
+
+    let taken = dec_session.decoder_mut().take_driver_stats();
+    assert_eq!(taken, stats);
+    assert!(dec_session.decoder().driver_stats().is_empty());
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+}
+
+#[test]
+fn nvenc_gradual_intra_refresh_h264_and_hevc_emit_recovery_sei_and_decode_cleanly() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("ir-enc", StreamOptions::default()),
+            ("ir-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let (lattice, runner) = start_lock_lattice("intra-refresh-lattice", 0xA002_0001);
+
+    let width = 256u32;
+    let height = HEVC_TEST_HEIGHT;
+    let frame_count = 25usize;
+
+    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+        let Some(encoder) = open_encoder(&gpu, &lanes.pool, LaneId(0), NvencConfig::default())
+        else {
+            runner.complete_gracefully();
+            lattice.close_gracefully(Duration::from_secs(5)).wait();
+            return;
+        };
+        let dec_pool = CudaSurfacePool::new(
+            Arc::clone(&gpu),
+            SurfacePoolSpec {
+                width,
+                height,
+                pixel_format: PixelFormat::Nv12,
+                slots: 4,
+            },
+            CudaSurfaceMemoryMode::Pitched,
+        )
+        .expect("allocate decode pool");
+        let Some(decoder) = open_decoder(&gpu, &lanes.pool, LaneId(1), Arc::clone(&dec_pool))
+        else {
+            runner.complete_gracefully();
+            lattice.close_gracefully(Duration::from_secs(5)).wait();
+            return;
+        };
+
+        let buf_pool = Arc::new(MediaBufPool::new(8, 32 * 1024).expect("MediaBufPool"));
+        let mut enc_session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+        let mut enc_cfg = encode_config_dims(codec, width, height, PixelFormat::Nv12, 4)
+            .with_intra_refresh(IntraRefreshConfig::new(20, 4));
+        // Infinite GOP is required by NVENC for periodic intra refresh.
+        enc_cfg.gop_length = 0;
+        let headers = enc_session
+            .configure(&enc_cfg)
+            .unwrap_or_else(|e| panic!("configure {codec:?} intra refresh: {e}"))
+            .to_vec();
+
+        let inbox = Arc::new(Mutex::new(VecDeque::new()));
+        let mut all_units = Vec::with_capacity(frame_count);
+        for idx in 0..frame_count {
+            let y_val = 40u8.saturating_add(((idx * 7) % 180) as u8);
+            let input = EncodeInput::Host {
+                width,
+                height,
+                stride: width,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(solid_nv12(width, height, y_val, 128, 128)),
+            };
+            let meta = EncodeMeta {
+                tag: idx as u64 + 1,
+                pts: Timestamp((idx as i64 + 1) * 1000),
+                force_idr: idx == 0,
+            };
+            let status = enc_session
+                .submit(input, meta, Instant::now())
+                .unwrap_or_else(|(_, e)| panic!("submit {codec:?} frame {idx}: {e}"));
+            assert_eq!(status, EncodeStatus::Queued);
+            let mut batch = drain_locks(&mut enc_session, &runner, &inbox, 1);
+            all_units.append(&mut batch);
+        }
+        assert_eq!(all_units.len(), frame_count);
+
+        let saw_sei = all_units.iter().any(|au| {
+            let nals = annex_b_nal_headers(au.data.as_slice());
+            match codec {
+                VideoCodec::H264 => nals.iter().any(|&h| (h & 0x1F) == 6),
+                VideoCodec::Hevc => nals.iter().any(|&h| ((h >> 1) & 0x3F) == 39),
+                _ => false,
+            }
+        });
+        assert!(
+            saw_sei,
+            "{codec:?} intra refresh with recovery_point_sei=true must emit SEI NAL units (H.264 type 6 / HEVC PREFIX_SEI type 39)"
+        );
+
+        let enc_stats = *enc_session.encoder_mut().driver_stats();
+        assert!(enc_stats.encode.count >= frame_count as u64);
+        assert!(enc_stats.map_input.count >= frame_count as u64);
+        assert!(enc_stats.unmap_input.count >= frame_count as u64);
+        assert!(enc_stats.lock_bitstream.count >= frame_count as u64);
+        assert!(enc_stats.unlock_bitstream.count >= frame_count as u64);
+        let taken = enc_session.encoder_mut().take_driver_stats();
+        assert_eq!(taken, enc_stats);
+        assert!(enc_session.encoder_mut().driver_stats().is_empty());
+
+        let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+        dec_session
+            .configure(&VideoFormat {
+                codec,
+                width,
+                height,
+                rate: Rational::new(30, 1),
+                color: ColorInfo::BT709,
+                pixel_format: PixelFormat::Nv12,
+                codec_config: headers,
+            })
+            .unwrap_or_else(|e| panic!("configure {codec:?} NVDEC: {e}"));
+
+        let mut decoded_pts = Vec::with_capacity(frame_count);
+        decode_all_with_eos(&mut dec_session, all_units, |pic| {
+            decoded_pts.push(pic.pts);
+            drop(pic);
+        });
+        assert_eq!(decoded_pts.len(), frame_count);
+        for (idx, &pts) in decoded_pts.iter().enumerate() {
+            assert_eq!(pts, Timestamp((idx as i64 + 1) * 1000));
+        }
+
+        dec_session.flush();
+        enc_session.flush();
+        drop(dec_session);
+        drop(enc_session);
+    }
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+}
+
+#[test]
+fn nvenc_av1_intra_refresh_refuses_recovery_sei_and_accepts_without_sei() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("ir-av1-enc", StreamOptions::default()),
+            ("ir-av1-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let Some(encoder) = open_encoder(&gpu, &lanes.pool, LaneId(0), NvencConfig::default()) else {
+        return;
+    };
+
+    let width = 256u32;
+    let height = HEVC_TEST_HEIGHT;
+    let buf_pool = Arc::new(MediaBufPool::new(8, 32 * 1024).expect("MediaBufPool"));
+    let mut enc_session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+
+    // AV1 has no SEI recovery point and must refuse `recovery_point_sei == true` with Unsupported.
+    let mut bad_av1 = encode_config_dims(VideoCodec::Av1, width, height, PixelFormat::Nv12, 4)
+        .with_intra_refresh(IntraRefreshConfig::new(20, 4));
+    bad_av1.gop_length = 0;
+    assert!(
+        matches!(
+            enc_session.configure(&bad_av1),
+            Err(MediaError::Unsupported(_))
+        ),
+        "AV1 intra refresh with recovery_point_sei=true must return MediaError::Unsupported"
+    );
+
+    // AV1 intra refresh with `recovery_point_sei == false` encodes and decodes cleanly.
+    let mut good_av1 = encode_config_dims(VideoCodec::Av1, width, height, PixelFormat::Nv12, 4)
+        .with_intra_refresh(IntraRefreshConfig::new(20, 4).with_recovery_point_sei(false));
+    good_av1.gop_length = 0;
+    let headers = enc_session
+        .configure(&good_av1)
+        .expect("configure AV1 intra refresh without recovery SEI")
+        .to_vec();
+    assert!(!headers.is_empty(), "AV1 sequence header must be non-empty");
+
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width,
+            height,
+            pixel_format: PixelFormat::Nv12,
+            slots: 4,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate AV1 decode pool");
+    let Some(decoder) = open_decoder(&gpu, &lanes.pool, LaneId(1), Arc::clone(&dec_pool)) else {
+        return;
+    };
+
+    let (lattice, runner) = start_lock_lattice("av1-ir-lattice", 0xA002_0002);
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let frame_count = 10usize;
+    let mut units = Vec::with_capacity(frame_count);
+    for idx in 0..frame_count {
+        let input = EncodeInput::Host {
+            width,
+            height,
+            stride: width,
+            pixel_format: PixelFormat::Nv12,
+            data: MediaBuf::from_vec(solid_nv12(width, height, 100 + (idx as u8) * 8, 128, 128)),
+        };
+        let meta = EncodeMeta {
+            tag: idx as u64 + 1,
+            pts: Timestamp((idx as i64 + 1) * 1000),
+            force_idr: idx == 0,
+        };
+        let status = enc_session
+            .submit(input, meta, Instant::now())
+            .expect("submit AV1 intra-refresh frame");
+        assert_eq!(status, EncodeStatus::Queued);
+        let mut batch = drain_locks(&mut enc_session, &runner, &inbox, 1);
+        units.append(&mut batch);
+    }
+    assert_eq!(units.len(), frame_count);
+
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    dec_session
+        .configure(&VideoFormat {
+            codec: VideoCodec::Av1,
+            width,
+            height,
+            rate: Rational::new(30, 1),
+            color: ColorInfo::BT709,
+            pixel_format: PixelFormat::Nv12,
+            // Raw OBU stream carries sequence headers in-band; pass empty codec_config.
+            codec_config: Vec::new(),
+        })
+        .expect("configure AV1 NVDEC");
+
+    let mut decoded_count = 0usize;
+    decode_all_with_eos(&mut dec_session, units, |pic| {
+        decoded_count += 1;
+        drop(pic);
+    });
+    assert_eq!(decoded_count, frame_count);
+
+    dec_session.flush();
+    enc_session.flush();
     runner.complete_gracefully();
     lattice.close_gracefully(Duration::from_secs(5)).wait();
     drop(dec_session);

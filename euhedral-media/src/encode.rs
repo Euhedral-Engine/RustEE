@@ -195,6 +195,59 @@ impl MultiPassMode {
     }
 }
 
+/// Gradual intra-refresh configuration for video encoding.
+///
+/// Spreads intra macroblocks/CTUs across `count` consecutive frames every `period` frames so a
+/// decoder can recover from packet loss without full IDR bitrate spikes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntraRefreshConfig {
+    /// Interval in frames between the starts of successive intra-refresh waves.
+    pub period: u32,
+    /// Duration in frames of each intra-refresh wave (must be `> 0` and `< period`).
+    pub count: u32,
+    /// Emit recovery-point SEI messages (`H.264` and `HEVC` only; unsupported on `AV1`).
+    pub recovery_point_sei: bool,
+}
+
+impl IntraRefreshConfig {
+    /// Creates an intra-refresh configuration with `recovery_point_sei` enabled by default.
+    #[inline]
+    pub const fn new(period: u32, count: u32) -> Self {
+        Self {
+            period,
+            count,
+            recovery_point_sei: true,
+        }
+    }
+
+    /// Sets whether recovery-point SEI messages are emitted alongside intra-refresh waves.
+    #[inline]
+    pub const fn with_recovery_point_sei(mut self, enabled: bool) -> Self {
+        self.recovery_point_sei = enabled;
+        self
+    }
+
+    /// Validates intra-refresh period and wave length bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::InvalidConfig`] if `count == 0` or `period <= count`.
+    pub fn validate(&self) -> Result<(), MediaError> {
+        if self.count == 0 {
+            return Err(MediaError::InvalidConfig(
+                "intra_refresh count must be non-zero, got 0".into(),
+            ));
+        }
+        if self.period <= self.count {
+            return Err(MediaError::InvalidConfig(format!(
+                "intra_refresh period ({}) must be greater than count ({})",
+                self.period, self.count
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for opening a [`VideoEncoder`] session.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncodeConfig {
@@ -214,10 +267,19 @@ pub struct EncodeConfig {
     pub split_frame: SplitFrameMode,
     pub multipass: MultiPassMode,
     pub bitstream_buffers: usize,
+    pub intra_refresh: Option<IntraRefreshConfig>,
 }
 
 impl EncodeConfig {
-    /// Validates dimensions, frame rate, rate control, VBV duration, and bitstream buffer count.
+    /// Enables gradual intra refresh on this encode configuration.
+    #[inline]
+    pub const fn with_intra_refresh(mut self, config: IntraRefreshConfig) -> Self {
+        self.intra_refresh = Some(config);
+        self
+    }
+
+    /// Validates dimensions, frame rate, rate control, VBV duration, intra refresh, and bitstream
+    /// buffer count.
     ///
     /// # Errors
     ///
@@ -246,6 +308,15 @@ impl EncodeConfig {
             return Err(MediaError::InvalidConfig(
                 "encode bitstream_buffers must be non-zero, got 0".into(),
             ));
+        }
+        if let Some(ir) = self.intra_refresh {
+            ir.validate()?;
+            if self.b_frames > 0 {
+                return Err(MediaError::InvalidConfig(format!(
+                    "intra_refresh requires b_frames == 0, got {}",
+                    self.b_frames
+                )));
+            }
         }
         Ok(())
     }

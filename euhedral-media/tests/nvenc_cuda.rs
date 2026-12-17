@@ -124,6 +124,7 @@ fn encode_config_test(codec: VideoCodec, buffers: usize) -> EncodeConfig {
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
+        intra_refresh: None,
     }
 }
 
@@ -245,10 +246,21 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
             pts: Timestamp((idx as i64 + 1) * 1000),
             force_idr: idx == 0,
         };
-        let status = session
-            .submit(input, meta, Instant::now())
-            .expect("submit H.264 host frame");
-        assert_eq!(status, EncodeStatus::Queued);
+        let mut pending = Some(input);
+        wait_for("submit H.264 host frame", || {
+            let inp = pending.take().expect("pending host input");
+            match session.submit(inp, meta, Instant::now()) {
+                Ok(status) => {
+                    assert_eq!(status, EncodeStatus::Queued);
+                    true
+                }
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    false
+                }
+                Err((_, err)) => panic!("submit H.264 host frame: {err}"),
+            }
+        });
     }
 
     let units = drain_session_locks(&mut session, &runner, &inbox, 3);
@@ -302,6 +314,44 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
     assert_eq!(post_units.len(), 1);
     assert!(post_units[0].key);
     assert!(has_annex_b_start_code(post_units[0].data.as_slice()));
+
+    // Verify NVENC driver call counters (counts and reset only; never wall-clock latency bounds).
+    let stats = *session.encoder_mut().driver_stats();
+    assert!(
+        stats.encode.count >= 4,
+        "expected encode calls recorded, got {}",
+        stats.encode.count
+    );
+    assert!(
+        stats.map_input.count >= 4,
+        "expected map_input calls recorded, got {}",
+        stats.map_input.count
+    );
+    assert!(
+        stats.unmap_input.count >= 4,
+        "expected unmap_input calls recorded, got {}",
+        stats.unmap_input.count
+    );
+    assert!(
+        stats.lock_bitstream.count >= 4,
+        "expected lock_bitstream calls recorded, got {}",
+        stats.lock_bitstream.count
+    );
+    assert!(
+        stats.unlock_bitstream.count >= 4,
+        "expected unlock_bitstream calls recorded, got {}",
+        stats.unlock_bitstream.count
+    );
+    assert_eq!(
+        stats.reconfigure.count, 1,
+        "expected exactly 1 reconfigure call recorded"
+    );
+    let taken = session.encoder_mut().take_driver_stats();
+    assert_eq!(taken, stats);
+    assert!(
+        session.encoder_mut().driver_stats().is_empty(),
+        "take_driver_stats must zero all counters"
+    );
 
     runner.complete_gracefully();
     lattice.close_gracefully(Duration::from_secs(5)).wait();
@@ -734,6 +784,7 @@ fn nvenc_hevc_and_av1_registered_cuda_surface_pool_with_cross_lane_marker() {
             split_frame: SplitFrameMode::Disabled,
             multipass: MultiPassMode::Disabled,
             bitstream_buffers: 2,
+            intra_refresh: None,
         };
         let headers = encoder
             .configure(&cfg)
@@ -915,6 +966,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: 4,
+        intra_refresh: None,
     };
     let headers = enc_session
         .configure(&enc_cfg)
@@ -937,10 +989,21 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
             pts: Timestamp((idx as i64 + 1) * 1000),
             force_idr: idx == 0,
         };
-        let status = enc_session
-            .submit(input, meta, Instant::now())
-            .expect("submit frame for round-trip");
-        assert_eq!(status, EncodeStatus::Queued);
+        let mut pending = Some(input);
+        wait_for("submit frame for round-trip", || {
+            let inp = pending.take().expect("pending host input");
+            match enc_session.submit(inp, meta, Instant::now()) {
+                Ok(status) => {
+                    assert_eq!(status, EncodeStatus::Queued);
+                    true
+                }
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    false
+                }
+                Err((_, err)) => panic!("submit frame for round-trip: {err}"),
+            }
+        });
     }
 
     let encoded_units = drain_session_locks(&mut enc_session, &runner, &inbox, 3);

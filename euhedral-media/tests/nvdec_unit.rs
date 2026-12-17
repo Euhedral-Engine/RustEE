@@ -7,10 +7,14 @@ use std::time::Duration;
 use euhedral_media::nvdec::{
     CudaSurfaceMemoryMode, CudaSurfacePool, CudaSurfacePoolConfig, DEFAULT_EXTRA_DECODE_SURFACES,
     DEFAULT_MAX_QUEUED_DECODES, DEFAULT_OUTPUT_SURFACES, DEFAULT_PARSE_SLICE_BYTES,
-    DEFAULT_PITCHED_ELEMENT_BYTES, DEFAULT_VMM_PITCH_ALIGNMENT, NvdecConfig, NvdecDecoder,
-    codec_to_cuda, pixel_format_to_cuda,
+    DEFAULT_PITCHED_ELEMENT_BYTES, DEFAULT_VMM_PITCH_ALIGNMENT, MAX_DECODE_SURFACES, NvdecConfig,
+    NvdecDecoder, choose_decode_surface_count, codec_to_cuda, pixel_format_to_cuda,
+    resolve_max_coded_size,
 };
-use euhedral_media::{CompletionClockConfig, MediaError, PixelFormat, SurfaceLayout, VideoCodec};
+use euhedral_media::{
+    CompletionClockConfig, DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS, MediaError, PixelFormat,
+    SurfaceLayout, VideoCodec,
+};
 
 #[test]
 fn nvdec_config_defaults_validate_and_match_constants() {
@@ -19,7 +23,30 @@ fn nvdec_config_defaults_validate_and_match_constants() {
     assert_eq!(cfg.max_queued_decodes, DEFAULT_MAX_QUEUED_DECODES);
     assert_eq!(cfg.output_surfaces, DEFAULT_OUTPUT_SURFACES);
     assert_eq!(cfg.extra_decode_surfaces, DEFAULT_EXTRA_DECODE_SURFACES);
+    assert_eq!(cfg.max_coded_width, None);
+    assert_eq!(cfg.max_coded_height, None);
+    assert_eq!(cfg.coded_size_round_up, 0);
+    assert_eq!(cfg.surface_memory_budget_bytes, None);
+    assert_eq!(
+        cfg.slow_driver_call_threshold_ns,
+        DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS
+    );
     assert_eq!(cfg.validate(), Ok(()));
+
+    let built = NvdecConfig::default()
+        .with_max_coded_size(512, 320)
+        .with_coded_size_round_up(64)
+        .with_surface_memory_budget_bytes(64 * 1024 * 1024)
+        .with_slow_driver_call_threshold_ns(500_000);
+    assert_eq!(built.max_coded_width, Some(512));
+    assert_eq!(built.max_coded_height, Some(320));
+    assert_eq!(built.coded_size_round_up, 64);
+    assert_eq!(built.surface_memory_budget_bytes, Some(64 * 1024 * 1024));
+    assert_eq!(built.slow_driver_call_threshold_ns, 500_000);
+    assert_eq!(built.validate(), Ok(()));
+
+    let zero_slow = NvdecConfig::default().with_slow_driver_call_threshold_ns(0);
+    assert_eq!(zero_slow.validate(), Ok(()));
 }
 
 #[test]
@@ -74,6 +101,255 @@ fn nvdec_config_rejects_zero_limits_and_invalid_clock() {
         zero_interval.validate(),
         Err(MediaError::InvalidConfig(_))
     ));
+
+    let zero_max_w = NvdecConfig {
+        max_coded_width: Some(0),
+        ..NvdecConfig::default()
+    };
+    assert!(matches!(
+        zero_max_w.validate(),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains('0')
+    ));
+
+    let zero_max_h = NvdecConfig {
+        max_coded_height: Some(0),
+        ..NvdecConfig::default()
+    };
+    assert!(matches!(
+        zero_max_h.validate(),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains('0')
+    ));
+
+    let zero_budget = NvdecConfig {
+        surface_memory_budget_bytes: Some(0),
+        ..NvdecConfig::default()
+    };
+    assert!(matches!(
+        zero_budget.validate(),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains('0')
+    ));
+}
+
+#[test]
+fn resolve_max_coded_size_handles_rounding_config_clamping_and_caps() {
+    // Plain passthrough when no max and no rounding are set.
+    assert_eq!(
+        resolve_max_coded_size(256, 160, None, None, 0, 4096, 4096),
+        Ok((256, 160))
+    );
+
+    // Explicit configured maximums above stream size are preserved within GPU caps.
+    assert_eq!(
+        resolve_max_coded_size(256, 160, Some(512), Some(320), 0, 4096, 4096),
+        Ok((512, 320))
+    );
+
+    // Configured maximums smaller than stream coded size clamp up to coded size.
+    assert_eq!(
+        resolve_max_coded_size(1920, 1080, Some(640), Some(480), 0, 4096, 4096),
+        Ok((1920, 1080))
+    );
+
+    // Configured maximums exceeding GPU caps clamp down to GPU caps.
+    assert_eq!(
+        resolve_max_coded_size(1920, 1080, Some(8192), Some(8192), 0, 4096, 2304),
+        Ok((4096, 2304))
+    );
+
+    // Rounding up to a multiple of granularity, combined with optional configured max.
+    assert_eq!(
+        resolve_max_coded_size(257, 161, None, None, 64, 4096, 4096),
+        Ok((320, 192))
+    );
+    assert_eq!(
+        resolve_max_coded_size(256, 160, Some(512), Some(200), 128, 4096, 4096),
+        Ok((512, 256))
+    );
+    assert_eq!(
+        resolve_max_coded_size(256, 160, None, None, 1, 4096, 4096),
+        Ok((256, 160))
+    );
+
+    // Rounding overflow falls back to GPU cap cleanly without panicking.
+    assert_eq!(
+        resolve_max_coded_size(u32::MAX - 5, 160, None, None, 64, u32::MAX, 4096),
+        Ok((u32::MAX, 192))
+    );
+
+    // Stream exceeding GPU caps is refused with Unsupported.
+    assert!(matches!(
+        resolve_max_coded_size(4097, 1080, None, None, 0, 4096, 4096),
+        Err(MediaError::Unsupported(_))
+    ));
+    assert!(matches!(
+        resolve_max_coded_size(1920, 4097, None, None, 0, 4096, 4096),
+        Err(MediaError::Unsupported(_))
+    ));
+
+    // Zero coded dimensions are refused as Corrupt.
+    assert!(matches!(
+        resolve_max_coded_size(0, 160, None, None, 0, 4096, 4096),
+        Err(MediaError::Corrupt(_))
+    ));
+    assert!(matches!(
+        resolve_max_coded_size(256, 0, None, None, 0, 4096, 4096),
+        Err(MediaError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn choose_decode_surface_count_respects_budget_formats_bounds_and_overflow() {
+    // Unbounded: returns min + extra clamped to MAX_DECODE_SURFACES.
+    assert_eq!(
+        choose_decode_surface_count(5, 4, 4, 1920, 1080, PixelFormat::Nv12, None),
+        9
+    );
+    assert_eq!(
+        choose_decode_surface_count(16, 30, 4, 1920, 1080, PixelFormat::Nv12, None),
+        MAX_DECODE_SURFACES
+    );
+
+    // 1920x1080 NV12 = 1920 * 1080 * 3 / 2 = 3_110_400 bytes per surface.
+    let nv12_1080p = 1920u64 * 1080 * 3 / 2;
+    assert_eq!(nv12_1080p, 3_110_400);
+
+    // Mid-range cut: budget fits 12 total surfaces minus 4 output surfaces = 8 decode surfaces.
+    assert_eq!(
+        choose_decode_surface_count(
+            5,
+            10,
+            4,
+            1920,
+            1080,
+            PixelFormat::Nv12,
+            Some(nv12_1080p * 12)
+        ),
+        8
+    );
+
+    // Tiny budget never drops below min_surfaces.
+    assert_eq!(
+        choose_decode_surface_count(5, 10, 4, 1920, 1080, PixelFormat::Nv12, Some(1024)),
+        5
+    );
+    assert_eq!(
+        choose_decode_surface_count(
+            5,
+            10,
+            4,
+            1920,
+            1080,
+            PixelFormat::Nv12,
+            Some(nv12_1080p * 4)
+        ),
+        5
+    );
+
+    // Huge budget caps at requested (min + extra), never exceeding MAX_DECODE_SURFACES.
+    assert_eq!(
+        choose_decode_surface_count(5, 10, 4, 1920, 1080, PixelFormat::Nv12, Some(u64::MAX)),
+        15
+    );
+    assert_eq!(
+        choose_decode_surface_count(20, 20, 4, 1920, 1080, PixelFormat::Nv12, Some(u64::MAX)),
+        MAX_DECODE_SURFACES
+    );
+
+    // 8-bit 4:2:0 vs 10-bit 4:2:0 (2x) vs 8-bit 4:4:4 (2x) vs 10-bit 4:4:4 (4x) on same budget.
+    let budget_24_nv12 = nv12_1080p * 24;
+    // NV12: 24 - 4 = 20, capped at requested 18.
+    assert_eq!(
+        choose_decode_surface_count(
+            4,
+            14,
+            4,
+            1920,
+            1080,
+            PixelFormat::Nv12,
+            Some(budget_24_nv12)
+        ),
+        18
+    );
+    // P010: 12 - 4 = 8.
+    assert_eq!(
+        choose_decode_surface_count(
+            4,
+            14,
+            4,
+            1920,
+            1080,
+            PixelFormat::P010,
+            Some(budget_24_nv12)
+        ),
+        8
+    );
+    // Yuv444P8: 12 - 4 = 8.
+    assert_eq!(
+        choose_decode_surface_count(
+            4,
+            14,
+            4,
+            1920,
+            1080,
+            PixelFormat::Yuv444P8,
+            Some(budget_24_nv12)
+        ),
+        8
+    );
+    // Yuv444P10: 6 - 4 = 2 -> floored at min_surfaces = 4.
+    assert_eq!(
+        choose_decode_surface_count(
+            4,
+            14,
+            4,
+            1920,
+            1080,
+            PixelFormat::Yuv444P10,
+            Some(budget_24_nv12)
+        ),
+        4
+    );
+
+    // Odd height rounds up to even before computing surface bytes (1081 -> 1082).
+    let nv12_1081 = 1920u64 * 1082 * 3 / 2;
+    assert_eq!(
+        choose_decode_surface_count(4, 10, 2, 1920, 1081, PixelFormat::Nv12, Some(nv12_1081 * 8)),
+        6
+    );
+
+    // Overflow safety and defensive bounds never panic.
+    assert_eq!(
+        choose_decode_surface_count(
+            6,
+            10,
+            4,
+            u32::MAX,
+            u32::MAX,
+            PixelFormat::Yuv444P10,
+            Some(u64::MAX)
+        ),
+        6
+    );
+    assert_eq!(
+        choose_decode_surface_count(
+            6,
+            10,
+            4,
+            u32::MAX,
+            u32::MAX,
+            PixelFormat::Nv12,
+            Some(u64::MAX)
+        ),
+        6
+    );
+    assert_eq!(
+        choose_decode_surface_count(0, 0, 4, 1920, 1080, PixelFormat::Nv12, Some(1)),
+        1
+    );
+    assert_eq!(
+        choose_decode_surface_count(40, 10, 4, 1920, 1080, PixelFormat::Nv12, Some(1)),
+        MAX_DECODE_SURFACES
+    );
 }
 
 #[test]

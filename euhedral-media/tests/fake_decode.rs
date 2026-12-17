@@ -469,3 +469,248 @@ fn decode_session_propagates_non_busy_held_error_and_preserves_state_on_failed_c
     assert_eq!(returned.data.as_slice(), &[3, 120]);
     assert!(session.has_held(), "failed held packet stays held");
 }
+
+#[test]
+fn decode_session_and_fake_decoder_stamp_flush_generation_across_flushes() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step.clone());
+    let pool = FakeSurfacePool::new(SurfacePoolSpec {
+        width: 32,
+        height: 32,
+        pixel_format: PixelFormat::Nv12,
+        slots: 4,
+    })
+    .expect("pool");
+
+    // Direct FakeVideoDecoder usage tracks flush_generation independently of DecodeSession.
+    let mut direct = FakeVideoDecoder::new(
+        FakeVideoDecoderConfig {
+            queue_depth: 4,
+            reorder_depth: 0,
+            decode_latency: Duration::from_millis(1),
+        },
+        Arc::clone(&pool) as Arc<dyn SurfacePool>,
+        clock.clone(),
+    )
+    .expect("direct decoder");
+    assert_eq!(direct.flush_generation(), 0);
+    direct.configure(&test_video_format()).expect("configure");
+    assert_eq!(
+        direct.flush_generation(),
+        0,
+        "initial configure must keep flush_generation at 0"
+    );
+
+    let mut out = Vec::new();
+    direct.feed(packet(10, true, 1), &mut out).expect("feed 10");
+    step.advance_by(Duration::from_millis(1));
+    direct.advance(&mut out).expect("advance 10");
+    let pic_gen0 = match out.pop().expect("pic 10") {
+        DecodeOutput::Picture(p) => p,
+        other => panic!("expected Picture, got {other:?}"),
+    };
+    assert_eq!(pic_gen0.flush_generation, 0);
+
+    direct.flush();
+    assert_eq!(direct.flush_generation(), 1);
+    direct.feed(packet(20, true, 2), &mut out).expect("feed 20");
+    step.advance_by(Duration::from_millis(1));
+    direct.advance(&mut out).expect("advance 20");
+    let pic_gen1 = match out.pop().expect("pic 20") {
+        DecodeOutput::Picture(p) => p,
+        other => panic!("expected Picture, got {other:?}"),
+    };
+    assert_eq!(pic_gen1.flush_generation, 1);
+    assert_eq!(pic_gen0.flush_generation, 0, "old picture retains gen 0");
+    drop((pic_gen0, pic_gen1));
+
+    // DecodeSession tracks and stamps flush_generation across flushes.
+    let decoder = FakeVideoDecoder::new(
+        FakeVideoDecoderConfig {
+            queue_depth: 4,
+            reorder_depth: 0,
+            decode_latency: Duration::from_millis(1),
+        },
+        pool,
+        clock.clone(),
+    )
+    .expect("session decoder");
+    let mut session = DecodeSession::new(decoder, clock);
+    assert_eq!(session.flush_generation(), 0);
+    session.configure(&test_video_format()).expect("configure");
+    assert_eq!(session.flush_generation(), 0);
+
+    session.feed(packet(100, true, 3), &mut out).expect("f100");
+    step.advance_by(Duration::from_millis(1));
+    session.advance(&mut out).expect("a100");
+    let s_pic0 = match out.pop().expect("s_pic0") {
+        DecodeOutput::Picture(p) => p,
+        other => panic!("expected Picture, got {other:?}"),
+    };
+    assert_eq!(s_pic0.flush_generation, 0);
+
+    session.flush();
+    assert_eq!(session.flush_generation(), 1);
+    assert_eq!(session.decoder().flush_generation(), 1);
+
+    session.feed(packet(200, true, 4), &mut out).expect("f200");
+    step.advance_by(Duration::from_millis(1));
+    session.advance(&mut out).expect("a200");
+    let s_pic1 = match out.pop().expect("s_pic1") {
+        DecodeOutput::Picture(p) => p,
+        other => panic!("expected Picture, got {other:?}"),
+    };
+    assert_eq!(s_pic1.flush_generation, 1);
+    assert_eq!(s_pic0.flush_generation, 0, "old picture retains gen 0");
+}
+
+struct EmitThenBusyDecoder {
+    pool: Arc<FakeSurfacePool>,
+    feed_calls: usize,
+    fail_after_emit_on_eos: bool,
+}
+
+impl EmitThenBusyDecoder {
+    fn make_picture(&self, pts: Timestamp) -> euhedral_media::DecodedPicture {
+        euhedral_media::DecodedPicture {
+            pts,
+            surface: self.pool.try_acquire().expect("surface slot"),
+            ready: None,
+            // Deliberately wrong sentinel to prove DecodeSession stamps every emitted picture.
+            flush_generation: 999,
+        }
+    }
+}
+
+impl VideoDecoder for EmitThenBusyDecoder {
+    fn configure(&mut self, _format: &VideoFormat) -> Result<(), MediaError> {
+        Ok(())
+    }
+
+    fn probe(&mut self) -> DecodeProbe {
+        DecodeProbe::default()
+    }
+
+    fn feed(
+        &mut self,
+        packet: EncodedPacket,
+        out: &mut Vec<DecodeOutput>,
+    ) -> Result<(), (EncodedPacket, MediaError)> {
+        self.feed_calls += 1;
+        if self.feed_calls == 1 {
+            // First call (draining the held packet): emit a picture and accept it.
+            out.push(DecodeOutput::Picture(self.make_picture(packet.pts)));
+            return Ok(());
+        }
+        // Second call (the new packet): refuse with Busy (still emitting a picture on a
+        // later call if tested on an error path).
+        Err((packet, MediaError::Busy))
+    }
+
+    fn end_of_stream(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
+        out.push(DecodeOutput::Picture(self.make_picture(Timestamp(500))));
+        if self.fail_after_emit_on_eos {
+            return Err(MediaError::DeviceLost("device fault during eos".into()));
+        }
+        out.push(DecodeOutput::EndOfStream);
+        Ok(())
+    }
+
+    fn advance(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
+        out.push(DecodeOutput::Picture(self.make_picture(Timestamp(400))));
+        Err(MediaError::DeviceLost("device fault during advance".into()))
+    }
+
+    fn waits(&self) -> DecodeWaits {
+        DecodeWaits::default()
+    }
+
+    fn available_surface_slots(&self) -> usize {
+        self.pool.available()
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn decode_session_stamps_flush_generation_on_busy_and_error_return_paths() {
+    let clock = Clock::stepped(StepClock::new());
+    let pool = FakeSurfacePool::new(SurfacePoolSpec {
+        width: 32,
+        height: 32,
+        pixel_format: PixelFormat::Nv12,
+        slots: 8,
+    })
+    .expect("pool");
+
+    let dec = EmitThenBusyDecoder {
+        pool: Arc::clone(&pool),
+        feed_calls: 0,
+        fail_after_emit_on_eos: true,
+    };
+    let mut session = DecodeSession::new(dec, clock);
+    session.configure(&test_video_format()).expect("configure");
+    session.flush();
+    session.flush();
+    assert_eq!(session.flush_generation(), 2);
+
+    // Pre-populate `out` with an older picture from generation 0 to ensure we never overwrite
+    // entries that were already in `out` before the call.
+    let mut out = vec![DecodeOutput::Picture(euhedral_media::DecodedPicture {
+        pts: Timestamp(1),
+        surface: pool.try_acquire().expect("old slot"),
+        ready: None,
+        flush_generation: 0,
+    })];
+
+    // Park a held packet, then call `feed` with a new packet: `try_feed_held` drains the held
+    // packet (emitting a picture with sentinel 999), and the new packet is refused with `Busy`.
+    session
+        .hold_packet(packet(100, true, 1))
+        .expect("hold packet");
+    let (refused, err) = session
+        .feed(packet(200, false, 2), &mut out)
+        .expect_err("new packet must be refused with Busy");
+    assert_eq!(err, MediaError::Busy);
+    assert_eq!(refused.pts, Timestamp(200));
+    assert_eq!(out.len(), 2);
+    match (&out[0], &out[1]) {
+        (DecodeOutput::Picture(old), DecodeOutput::Picture(emitted)) => {
+            assert_eq!(
+                old.flush_generation, 0,
+                "prior out entry must stay untouched"
+            );
+            assert_eq!(emitted.pts, Timestamp(100));
+            assert_eq!(
+                emitted.flush_generation, 2,
+                "picture emitted before Busy refusal must be stamped with current generation"
+            );
+        }
+        other => panic!("unexpected outputs: {other:?}"),
+    }
+
+    // Error paths on `advance` and `end_of_stream` must also stamp any emitted pictures.
+    assert!(matches!(
+        session.advance(&mut out),
+        Err(MediaError::DeviceLost(_))
+    ));
+    match out.last().expect("advance picture") {
+        DecodeOutput::Picture(p) => {
+            assert_eq!(p.pts, Timestamp(400));
+            assert_eq!(p.flush_generation, 2);
+        }
+        other => panic!("expected Picture, got {other:?}"),
+    }
+
+    assert!(matches!(
+        session.end_of_stream(&mut out),
+        Err(MediaError::DeviceLost(_))
+    ));
+    match out.last().expect("eos picture") {
+        DecodeOutput::Picture(p) => {
+            assert_eq!(p.pts, Timestamp(500));
+            assert_eq!(p.flush_generation, 2);
+        }
+        other => panic!("expected Picture, got {other:?}"),
+    }
+}
