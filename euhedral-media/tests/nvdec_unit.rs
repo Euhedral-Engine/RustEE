@@ -10,7 +10,7 @@ use euhedral_media::nvdec::{
     DEFAULT_PITCHED_ELEMENT_BYTES, DEFAULT_VMM_PITCH_ALIGNMENT, NvdecConfig, NvdecDecoder,
     codec_to_cuda, pixel_format_to_cuda,
 };
-use euhedral_media::{CompletionClockConfig, MediaError, PixelFormat, VideoCodec};
+use euhedral_media::{CompletionClockConfig, MediaError, PixelFormat, SurfaceLayout, VideoCodec};
 
 #[test]
 fn nvdec_config_defaults_validate_and_match_constants() {
@@ -141,4 +141,27 @@ fn nvdec_public_types_satisfy_thread_safety_bounds() {
     assert_send_sync::<CudaSurfacePool>();
     assert_send_sync::<NvdecConfig>();
     assert_send::<NvdecDecoder>();
+}
+
+#[test]
+fn surface_layout_with_pitch_handles_aligned_and_odd_dimensions() {
+    let layout = SurfaceLayout::with_pitch(63, 47, PixelFormat::Nv12, 512).expect("valid layout");
+    let y = layout.pitched.plane(0).expect("Y plane");
+    let uv = layout.pitched.plane(1).expect("UV plane");
+    assert_eq!(y.pitch(), 512);
+    assert_eq!(y.row_bytes(), 63);
+    assert_eq!(y.rows(), 47);
+    assert_eq!(uv.offset(), 512 * 47);
+    assert_eq!(uv.pitch(), 512);
+    assert_eq!(uv.row_bytes(), 64);
+    assert_eq!(uv.rows(), 24);
+
+    assert!(matches!(
+        SurfaceLayout::with_pitch(63, 47, PixelFormat::Nv12, 63),
+        Err(MediaError::Layout(_))
+    ));
+    assert!(matches!(
+        SurfaceLayout::with_pitch(0, 47, PixelFormat::Nv12, 512),
+        Err(MediaError::InvalidConfig(_))
+    ));
 }

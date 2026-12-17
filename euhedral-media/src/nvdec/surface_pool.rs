@@ -24,7 +24,7 @@ use euhedral_memory::backend::Reaper;
 use euhedral_memory::cuda::{
     CuDevicePtr, CudaError, Device, PitchedAllocation, ShareableHandle, Vmm, VmmBlock,
 };
-use euhedral_memory::{LocationId, PitchedLayout, Place, PlaneLayout};
+use euhedral_memory::{LocationId, Place};
 
 use crate::error::MediaError;
 use crate::surface::{
@@ -274,14 +274,16 @@ impl Drop for CudaSurfacePool {
     fn drop(&mut self) {
         let _ = self.reaper.reap();
         if self.reaper.pending() > 0 && !self.backing.is_poisoned() {
-            // Keep the backing store alive until deferred frees run on an idle device when a
-            // deferral is attached.
-            let backing = Arc::clone(&self.backing);
-            self.backing
-                .device
-                .defer_or_run(Place::Device, 0, move |_| {
-                    drop(backing);
-                });
+            // Cold teardown backstop: wait for any real GPU stream work still reading or writing
+            // pool surfaces before freeing CUDA memory. Returns immediately when no real GPU work
+            // is in flight on this context.
+            if let Ok(_ctx) = self.backing.device.enter() {
+                #[allow(unsafe_code)]
+                // SAFETY: primary context is current on cold teardown and device is not poisoned.
+                unsafe {
+                    (self.backing.device.driver.fns.ctx_synchronize)();
+                }
+            }
         }
         let _ = self.reaper.reap_all();
     }
@@ -360,7 +362,8 @@ impl CudaSurfacePool {
         let vmm = match config.memory_mode {
             CudaSurfaceMemoryMode::Pitched => None,
             CudaSurfaceMemoryMode::VmmExportable => Some(Arc::new(
-                Vmm::new(Arc::clone(&device), LocationId(0), true).map_err(cuda_alloc_error)?,
+                Vmm::new(Arc::clone(&device), LocationId(0), true)
+                    .map_err(|err| cuda_alloc_error(&device, err))?,
             )),
         };
 
@@ -382,9 +385,9 @@ impl CudaSurfacePool {
                         total_rows,
                         config.pitched_element_bytes,
                     )
-                    .map_err(cuda_alloc_error)?;
+                    .map_err(|err| cuda_alloc_error(&device, err))?;
                     let pitch = alloc.pitch() as u64;
-                    let layout = surface_layout_with_pitch(
+                    let layout = SurfaceLayout::with_pitch(
                         spec.width,
                         spec.height,
                         spec.pixel_format,
@@ -410,7 +413,7 @@ impl CudaSurfacePool {
                             config.vmm_pitch_alignment
                         ))
                     })?;
-                let layout = surface_layout_with_pitch(
+                let layout = SurfaceLayout::with_pitch(
                     spec.width,
                     spec.height,
                     spec.pixel_format,
@@ -418,7 +421,9 @@ impl CudaSurfacePool {
                 )?;
                 let min_bytes = layout.pitched.total_bytes();
                 for _ in 0..spec.slots {
-                    let block = vmm.alloc_vmm(min_bytes).map_err(cuda_alloc_error)?;
+                    let block = vmm
+                        .alloc_vmm(min_bytes)
+                        .map_err(|err| cuda_alloc_error(&device, err))?;
                     backing.slots.push(SlotAllocation {
                         ptr: block.ptr,
                         layout,
@@ -498,7 +503,8 @@ impl CudaSurfacePool {
                 "export_shareable_handle requires CudaSurfaceMemoryMode::VmmExportable".into(),
             ));
         };
-        vmm.export_fd(block).map_err(cuda_alloc_error)
+        vmm.export_fd(block)
+            .map_err(|err| cuda_alloc_error(&self.backing.device, err))
     }
 
     /// Attaches an in-flight CUDA lane `marker` to an acquired `slot` so dropping its
@@ -546,13 +552,7 @@ impl CudaSurfacePool {
         self.reaper.pending()
     }
 
-    fn return_slot_now(&self, slot: u32) {
-        if !self.free.push(slot) {
-            return;
-        }
-        // SeqCst pairs with `arm_wake` (Dekker pattern) so a concurrent arm cannot miss a slot
-        // return while exhausted.
-        self.free_count.fetch_add(1, Ordering::SeqCst);
+    fn fire_doorbell_if_armed(&self) {
         if self.wake_armed.load(Ordering::SeqCst)
             && let Some(guard) = self.doorbell.try_claim()
         {
@@ -564,6 +564,16 @@ impl CudaSurfacePool {
                 doorbell();
             }
         }
+    }
+
+    fn return_slot_now(&self, slot: u32) {
+        if !self.free.push(slot) {
+            return;
+        }
+        // SeqCst pairs with `arm_wake` (Dekker pattern) so a concurrent arm cannot miss a slot
+        // return while exhausted.
+        self.free_count.fetch_add(1, Ordering::SeqCst);
+        self.fire_doorbell_if_armed();
     }
 }
 
@@ -626,6 +636,9 @@ impl SurfacePool for CudaSurfacePool {
                 // the lane pool is declared dead, or the device is poisoned.
                 self.reaper
                     .push(move || backing.is_poisoned() || retirement.is_ready(), item);
+                // If a caller parked before this mid-flight drop, wake it so it observes
+                // `pending_reap() > 0` and polls `reap()` instead of parking indefinitely.
+                self.fire_doorbell_if_armed();
             }
             _ => {
                 self.return_slot_now(slot);
@@ -652,15 +665,20 @@ impl SurfacePool for CudaSurfacePool {
         Ok(())
     }
 
+    /// Arms a one-shot wake notification when every slot is actively held by live consumers.
+    ///
+    /// Returns `false` if a slot is already available OR if any dropped slot is pending marker
+    /// retirement in the internal reaper (since no background thread drives `reap()`, callers must
+    /// continue polling `reap()` / `advance()` instead of parking indefinitely).
     fn arm_wake(&self) -> bool {
         if self.reaper.pending() > 0 {
             let _ = self.reaper.reap();
         }
-        if self.free_count.load(Ordering::SeqCst) > 0 {
+        if self.free_count.load(Ordering::SeqCst) > 0 || self.reaper.pending() > 0 {
             return false;
         }
         self.wake_armed.store(true, Ordering::SeqCst);
-        if self.free_count.load(Ordering::SeqCst) > 0 {
+        if self.free_count.load(Ordering::SeqCst) > 0 || self.reaper.pending() > 0 {
             self.wake_armed.store(false, Ordering::SeqCst);
             return false;
         }
@@ -706,59 +724,9 @@ fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaE
     Ok((width_bytes, total_rows))
 }
 
-pub(crate) fn surface_layout_with_pitch(
-    width: u32,
-    height: u32,
-    pixel_format: PixelFormat,
-    pitch: u64,
-) -> Result<SurfaceLayout, MediaError> {
-    let w = u64::from(width);
-    let h = u64::from(height);
-    let pitched = match pixel_format {
-        PixelFormat::Nv12 => {
-            let y = PlaneLayout::new(0, pitch, w, h)?;
-            let uv_row = w.div_ceil(2) * 2;
-            let uv_rows = h.div_ceil(2);
-            let uv = PlaneLayout::new(y.end_offset(), pitch, uv_row, uv_rows)?;
-            PitchedLayout::from_planes(&[y, uv])?
-        }
-        PixelFormat::P010 => {
-            let y_row = w * 2;
-            let y = PlaneLayout::new(0, pitch, y_row, h)?;
-            let uv_row = w.div_ceil(2) * 4;
-            let uv_rows = h.div_ceil(2);
-            let uv = PlaneLayout::new(y.end_offset(), pitch, uv_row, uv_rows)?;
-            PitchedLayout::from_planes(&[y, uv])?
-        }
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
-            let row = w * 4;
-            let plane = PlaneLayout::new(0, pitch, row, h)?;
-            PitchedLayout::single(plane)
-        }
-        PixelFormat::Yuv444P8 => {
-            let y = PlaneLayout::new(0, pitch, w, h)?;
-            let u = PlaneLayout::new(y.end_offset(), pitch, w, h)?;
-            let v = PlaneLayout::new(u.end_offset(), pitch, w, h)?;
-            PitchedLayout::from_planes(&[y, u, v])?
-        }
-        PixelFormat::Yuv444P10 => {
-            let row = w * 2;
-            let y = PlaneLayout::new(0, pitch, row, h)?;
-            let u = PlaneLayout::new(y.end_offset(), pitch, row, h)?;
-            let v = PlaneLayout::new(u.end_offset(), pitch, row, h)?;
-            PitchedLayout::from_planes(&[y, u, v])?
-        }
-    };
-    Ok(SurfaceLayout {
-        width,
-        height,
-        pixel_format,
-        pitched,
-    })
-}
-
-fn cuda_alloc_error(err: CudaError) -> MediaError {
+fn cuda_alloc_error(device: &Device, err: CudaError) -> MediaError {
     if is_fault(err.code) {
+        device.failure_domain().declare_dead();
         MediaError::DeviceLost(err.to_string())
     } else {
         MediaError::Memory(err.to_string())

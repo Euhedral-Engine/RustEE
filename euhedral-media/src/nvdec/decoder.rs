@@ -15,10 +15,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use euhedral_gpu::api::check_pitched;
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue, is_fault};
 use euhedral_gpu::{Gpu, GpuError, Lane, LaneEnqueue, LaneStream};
 use euhedral_graph::{Clock, LaneId, LanePool, Marker};
-use euhedral_memory::Place;
 use euhedral_memory::backend::Reaper;
 use euhedral_memory::cuda::{CuResult, CudaError};
 
@@ -38,7 +38,7 @@ use super::ffi::{
     CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS, CUVID_PKT_DISCONTINUITY,
     CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP, CuVideoDecoder,
     CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoCodec, CudaVideoSurfaceFormat,
-    CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidDecodeStatus, CuvidGetDecodeStatus,
+    CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidDecodeStatus, CuvidGetDecodeStatus, CuvidIntRect,
     CuvidParserDispInfo, CuvidParserParams, CuvidPicParams, CuvidProcParams,
     CuvidReconfigureDecoderInfo, CuvidShortRect, CuvidSourceDataPacket, NvcuvidLib, codec_to_cuda,
     pixel_format_to_cuda,
@@ -47,12 +47,13 @@ use super::surface_pool::CudaSurfacePool;
 
 /// Owned NVDEC hardware decoder handle.
 ///
-/// Shared by [`NvdecDecoder`] and every in-flight [`MappedFrame`] so `cuvidDestroyDecoder` runs
-/// only after all mapped frames have been unmapped. Skips `cuvidDestroyDecoder` when the device is
-/// poisoned or declared dead.
+/// Shared by [`NvdecDecoder`], queued [`DisplayedPicture`]s, and every in-flight [`MappedFrame`]
+/// so `cuvidDestroyDecoder` runs only after all queued/mapped frames have finished. Skips
+/// `cuvidDestroyDecoder` when the device or lane pool is poisoned or declared dead.
 struct DecoderHandle {
     cuvid: Arc<NvcuvidLib>,
     gpu: Arc<CudaGpu>,
+    lanes: Arc<LanePool>,
     handle: CuVideoDecoder,
     decodes: AtomicU64,
 }
@@ -69,7 +70,9 @@ unsafe impl Sync for DecoderHandle {}
 impl DecoderHandle {
     #[inline]
     fn is_poisoned(&self) -> bool {
-        self.gpu.poisoned().is_some() || self.gpu.device().failure_domain().is_dead()
+        self.gpu.poisoned().is_some()
+            || self.gpu.device().failure_domain().is_dead()
+            || self.lanes.is_dead()
     }
 }
 
@@ -112,10 +115,13 @@ struct PendingDecode {
     due_at: Instant,
 }
 
-#[derive(Clone, Copy, Debug)]
 struct DisplayedPicture {
+    decoder: Arc<DecoderHandle>,
     surface: c_int,
     pts: i64,
+    width: u32,
+    height: u32,
+    bytes_per_sample: u32,
     progressive: bool,
     top_field_first: bool,
     overwritten: bool,
@@ -204,6 +210,26 @@ impl SurfacePoolHandle {
         self.available() > 0
     }
 
+    fn pending_reap(&self) -> usize {
+        match self {
+            Self::Cuda(pool) => pool.pending_reap(),
+            Self::Custom { reaper, .. } => reaper.pending(),
+        }
+    }
+
+    fn custom_pending_reap(&self) -> usize {
+        match self {
+            Self::Cuda(_) => 0,
+            Self::Custom { reaper, .. } => reaper.pending(),
+        }
+    }
+
+    fn reap_all_custom(&self) {
+        if let Self::Custom { reaper, .. } = self {
+            let _ = reaper.reap_all();
+        }
+    }
+
     fn try_acquire(&self) -> Option<VideoSurface> {
         match self {
             Self::Cuda(pool) => pool.try_acquire(),
@@ -222,6 +248,9 @@ impl SurfacePoolHandle {
             Self::Custom { pool, reaper } => {
                 if reaper.pending() > 0 {
                     let _ = reaper.reap();
+                }
+                if reaper.pending() > 0 {
+                    return false;
                 }
                 pool.arm_wake()
             }
@@ -270,6 +299,7 @@ impl SurfacePoolHandle {
 struct CallbackState {
     cuvid: Arc<NvcuvidLib>,
     gpu: Arc<CudaGpu>,
+    lanes: Arc<LanePool>,
     config: NvdecConfig,
     pool_spec: SurfacePoolSpec,
     clock: Clock,
@@ -419,7 +449,7 @@ impl NvdecDecoder {
 
         Ok(Self {
             lanes,
-            lanes_query,
+            lanes_query: Arc::clone(&lanes_query),
             lane,
             pool,
             framing: None,
@@ -428,6 +458,7 @@ impl NvdecDecoder {
             state: CallbackState {
                 cuvid,
                 gpu,
+                lanes: lanes_query,
                 config,
                 pool_spec,
                 clock,
@@ -489,10 +520,11 @@ impl NvdecDecoder {
 
     fn has_spare_decode_surface(&self) -> bool {
         match self.state.stream_format {
-            Some(fmt) => {
-                let spare = fmt.surfaces.saturating_sub(fmt.min_surfaces);
-                spare == 0 || (self.state.displayed.len() as u32) + 1 < spare
-            }
+            Some(fmt) => has_spare_surface_for(
+                fmt.surfaces,
+                fmt.min_surfaces,
+                self.state.displayed.len() as u32,
+            ),
             None => true,
         }
     }
@@ -506,38 +538,6 @@ impl NvdecDecoder {
             && self.has_spare_decode_surface()
     }
 
-    fn create_parser(&mut self, codec: CudaVideoCodec) -> Result<CuVideoParser, MediaError> {
-        let mut params = CuvidParserParams {
-            codec_type: codec,
-            // Overridden by the sequence callback return value.
-            max_num_decode_surfaces: 1,
-            // Timestamps are passed through verbatim as opaque i64 ticks.
-            clock_rate: 1_000_000_000,
-            error_threshold: 100,
-            max_display_delay: 0,
-            user_data: std::ptr::from_ref::<Cell<*mut CallbackState>>(&*self.parse_slot)
-                .cast_mut()
-                .cast::<c_void>(),
-            sequence_callback: Some(sequence_callback),
-            decode_picture: Some(decode_callback),
-            display_picture: Some(display_callback),
-            ..CuvidParserParams::default()
-        };
-        let mut parser: CuVideoParser = std::ptr::null_mut();
-        let _ctx = self
-            .state
-            .gpu
-            .device()
-            .enter()
-            .map_err(cuda_error_to_media)?;
-        #[allow(unsafe_code)]
-        // SAFETY: `params` is valid and `user_data` points to `self.parse_slot`, which stays at a
-        // stable heap address until after `cuvidDestroyVideoParser`.
-        let code = unsafe { (self.state.cuvid.fns.create_video_parser)(&mut parser, &mut params) };
-        check_cuvid(&self.state.gpu, "cuvidCreateVideoParser", code)?;
-        Ok(parser)
-    }
-
     fn destroy_parser(&mut self) {
         if self.parser.is_null() {
             return;
@@ -547,13 +547,7 @@ impl NvdecDecoder {
         if self.is_poisoned() {
             return;
         }
-        if let Ok(_ctx) = self.state.gpu.device().enter() {
-            #[allow(unsafe_code)]
-            // SAFETY: `parser` came from `cuvidCreateVideoParser` and is not inside a parse call.
-            unsafe {
-                (self.state.cuvid.fns.destroy_video_parser)(parser);
-            }
-        }
+        destroy_parser_raw(&self.state.cuvid, &self.state.gpu, parser);
     }
 
     fn ensure_parser(&mut self) -> Result<(), MediaError> {
@@ -565,7 +559,8 @@ impl NvdecDecoder {
                 MediaError::InvalidConfig("nvdec decoder is not configured".into())
             })?;
         let codec = codec_to_cuda(format.codec)?;
-        let parser = self.create_parser(codec)?;
+        let parser =
+            create_parser_with_slot(&self.state.cuvid, &self.state.gpu, codec, &self.parse_slot)?;
         self.parser = parser;
         let headers = self
             .framing
@@ -573,7 +568,10 @@ impl NvdecDecoder {
             .map(|f| f.headers().to_vec())
             .unwrap_or_default();
         if !headers.is_empty() {
-            self.parse_chunk(&headers, 0, 0)?;
+            if let Err(err) = self.parse_chunk(&headers, 0, 0) {
+                self.destroy_parser();
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -585,55 +583,14 @@ impl NvdecDecoder {
         pts: i64,
     ) -> Result<(), MediaError> {
         self.check_alive()?;
-        if self.parser.is_null() {
-            return Err(MediaError::InvalidConfig(
-                "nvdec parser is not initialized".into(),
-            ));
-        }
-        let payload_len = c_ulong::try_from(payload.len()).map_err(|_| {
-            MediaError::InvalidConfig(format!(
-                "packet slice length {} overflows CUVIDSOURCEDATAPACKET::payload_size",
-                payload.len()
-            ))
-        })?;
-        let mut pkt = CuvidSourceDataPacket {
-            flags: flags as c_ulong,
-            payload_size: payload_len,
-            payload: if payload.is_empty() {
-                std::ptr::null()
-            } else {
-                payload.as_ptr()
-            },
-            timestamp: pts,
-        };
-        let parser = self.parser;
-        let parse_fn = self.state.cuvid.fns.parse_video_data;
-        let device = Arc::clone(self.state.gpu.device());
-        let _ctx = device.enter().map_err(cuda_error_to_media)?;
-
-        self.state.callback_error = None;
-        self.parse_slot.set(std::ptr::from_mut(&mut self.state));
-        let _reset = ParseSlotGuard(&self.parse_slot);
-
-        #[allow(unsafe_code)]
-        // SAFETY: `parser` is live, `pkt.payload` outlives the call, `parse_slot` holds exclusive
-        // access to `self.state` while callbacks run synchronously on this thread, and `_reset`
-        // clears the slot before `self.state` is accessed again.
-        let code = unsafe { parse_fn(parser, &mut pkt) };
-        drop(_reset);
-        drop(_ctx);
-
-        if let Some(err) = self.state.callback_error.take() {
-            return Err(err);
-        }
-        if code != CUDA_SUCCESS {
-            return Err(classify_parse_error(
-                &self.state.gpu,
-                "cuvidParseVideoData",
-                code,
-            ));
-        }
-        Ok(())
+        parse_chunk_on(
+            self.parser,
+            &self.parse_slot,
+            &mut self.state,
+            payload,
+            flags,
+            pts,
+        )
     }
 
     fn feed_pending_slice(&mut self) -> Result<(), MediaError> {
@@ -696,7 +653,11 @@ impl NvdecDecoder {
                 CUVID_DECODE_STATUS_IN_PROGRESS
             });
         }
-        let _ctx = state.gpu.device().enter().map_err(cuda_error_to_media)?;
+        let _ctx = state
+            .gpu
+            .device()
+            .enter()
+            .map_err(|err| cuda_error_to_media(&state.gpu, err))?;
         let mut status = CuvidGetDecodeStatus::default();
         #[allow(unsafe_code)]
         // SAFETY: `decoder.handle` is live, `surface` came from the parser, `status` is a valid
@@ -758,7 +719,7 @@ impl NvdecDecoder {
                 .gpu
                 .device()
                 .enter()
-                .map_err(cuda_error_to_media)?;
+                .map_err(|err| cuda_error_to_media(&self.state.gpu, err))?;
             #[allow(unsafe_code)]
             // SAFETY: `done.dev_ptr` was mapped from `done.decoder.handle`, the lane marker
             // covering all copies reading it has retired, and the primary context is current.
@@ -772,25 +733,43 @@ impl NvdecDecoder {
 
     fn emit_ready(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
         self.waiting_for_surface_slot = false;
-        while let Some(head) = self.state.displayed.front().copied() {
-            let Some(decoder) = self.state.decoder.clone() else {
-                break;
-            };
-            if head.overwritten {
+        while let Some(head) = self.state.displayed.front() {
+            let head_decoder = Arc::clone(&head.decoder);
+            let head_surface = head.surface;
+            let head_pts = head.pts;
+            let head_overwritten = head.overwritten;
+            let head_width = head.width;
+            let head_height = head.height;
+            let head_bps = head.bytes_per_sample;
+            let head_progressive = head.progressive;
+            let head_tff = head.top_field_first;
+
+            if head_overwritten {
                 self.state.displayed.pop_front();
-                out.push(DecodeOutput::Corrupt(Timestamp(head.pts)));
+                out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
             }
-            let status = Self::poll_surface_status(&mut self.state, &decoder, head.surface)?;
+            let status = Self::poll_surface_status(&mut self.state, &head_decoder, head_surface)?;
             if status == CUVID_DECODE_STATUS_IN_PROGRESS {
                 break;
             }
+            // Keep `decoding` consistent if the surface finished between `retire_decodes` and this
+            // poll so emitting a picture never leaves its completed decode blocking `feed()`.
+            if self
+                .state
+                .decoder
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &head_decoder))
+            {
+                self.state
+                    .decoding
+                    .retain(|entry| entry.surface != head_surface);
+            }
             if status == CUVID_DECODE_STATUS_ERROR || status == CUVID_DECODE_STATUS_INVALID {
                 self.state.displayed.pop_front();
-                out.push(DecodeOutput::Corrupt(Timestamp(head.pts)));
+                out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
             }
-            // CUVID_DECODE_STATUS_SUCCESS or CUVID_DECODE_STATUS_ERROR_CONCEALED: map and copy.
             let _ = status == CUVID_DECODE_STATUS_ERROR_CONCEALED;
 
             if self.mapped.len() >= self.state.config.output_surfaces as usize {
@@ -805,11 +784,20 @@ impl NvdecDecoder {
                 break;
             };
 
-            match self.map_and_copy(&decoder, head, &mut surface)? {
+            let frame_meta = FrameCopyMeta {
+                surface: head_surface,
+                width: head_width,
+                height: head_height,
+                bytes_per_sample: head_bps,
+                progressive: head_progressive,
+                top_field_first: head_tff,
+            };
+
+            match self.map_and_copy(&head_decoder, frame_meta, &mut surface)? {
                 Some(marker) => {
                     self.state.displayed.pop_front();
                     out.push(DecodeOutput::Picture(DecodedPicture {
-                        pts: Timestamp(head.pts),
+                        pts: Timestamp(head_pts),
                         surface,
                         ready: Some(marker),
                     }));
@@ -828,12 +816,9 @@ impl NvdecDecoder {
     fn map_and_copy(
         &mut self,
         decoder: &Arc<DecoderHandle>,
-        head: DisplayedPicture,
+        frame: FrameCopyMeta,
         surface: &mut VideoSurface,
     ) -> Result<Option<Marker>, MediaError> {
-        let stream_fmt = self.state.stream_format.ok_or_else(|| {
-            MediaError::InvalidConfig("nvdec stream format unavailable for frame copy".into())
-        })?;
         let SurfaceMemory::DevicePtr(dst_base) = surface.memory else {
             return Err(MediaError::Unsupported(
                 "nvdec requires a SurfacePool providing SurfaceMemory::DevicePtr surfaces".into(),
@@ -848,13 +833,13 @@ impl NvdecDecoder {
         }
         let y_plane = planes[0];
         let uv_plane = planes[1];
-        let copy_row_bytes = usize::try_from(stream_fmt.width * stream_fmt.bytes_per_sample)
-            .map_err(|_| MediaError::InvalidConfig("row byte width overflows usize".into()))?;
-        let y_rows = stream_fmt.height as usize;
-        let uv_rows = stream_fmt.height.div_ceil(2) as usize;
-        if y_plane.row_bytes() < copy_row_bytes as u64
+        let (y_copy_row_bytes, uv_copy_row_bytes) =
+            copy_row_bytes_420(frame.width, frame.bytes_per_sample)?;
+        let y_rows = frame.height as usize;
+        let uv_rows = frame.height.div_ceil(2) as usize;
+        if y_plane.row_bytes() < y_copy_row_bytes as u64
             || y_plane.rows() < y_rows as u64
-            || uv_plane.row_bytes() < copy_row_bytes as u64
+            || uv_plane.row_bytes() < uv_copy_row_bytes as u64
             || uv_plane.rows() < uv_rows as u64
         {
             return Err(MediaError::InvalidConfig(format!(
@@ -862,73 +847,140 @@ impl NvdecDecoder {
                 surface.slot,
                 surface.layout.width,
                 surface.layout.height,
-                stream_fmt.width,
-                stream_fmt.height
+                frame.width,
+                frame.height
             )));
         }
+        let y_dst = dst_base.checked_add(y_plane.offset()).ok_or_else(|| {
+            MediaError::InvalidConfig("Y plane destination pointer overflow".into())
+        })?;
+        let uv_dst = dst_base.checked_add(uv_plane.offset()).ok_or_else(|| {
+            MediaError::InvalidConfig("UV plane destination pointer overflow".into())
+        })?;
+        let y_dst_pitch = usize::try_from(y_plane.pitch())
+            .map_err(|_| MediaError::InvalidConfig("Y plane pitch overflows usize".into()))?;
+        let uv_dst_pitch = usize::try_from(uv_plane.pitch())
+            .map_err(|_| MediaError::InvalidConfig("UV plane pitch overflows usize".into()))?;
 
         let map_fn = self.state.cuvid.fns.map_video_frame;
+        let unmap_fn = self.state.cuvid.fns.unmap_video_frame;
         let dec_handle = decoder.handle;
         let gpu = Arc::clone(&self.state.gpu);
         let status_unsupported = self.state.status_unsupported;
         let map_start = status_unsupported.then(|| self.state.clock.now());
         let mut map_error: Option<MediaError> = None;
+        let mut mapped_ptr_in_flight: Option<u64> = None;
+        let mut y_copy_enqueued = false;
 
         let submitted = self.lane.submit_marked(|q| {
             let raw_stream = q.raw_stream().ok_or_else(|| {
                 GpuError::Invalid("CUDA lane did not lend a raw stream for NVDEC copy".into())
             })?;
             let mut proc_params = CuvidProcParams {
-                progressive_frame: c_int::from(head.progressive),
-                top_field_first: c_int::from(head.top_field_first),
+                progressive_frame: c_int::from(frame.progressive),
+                top_field_first: c_int::from(frame.top_field_first),
                 output_stream: raw_stream.as_raw(),
                 ..CuvidProcParams::default()
             };
             let mut mapped_ptr: u64 = 0;
             let mut src_pitch: u32 = 0;
             #[allow(unsafe_code)]
-            // SAFETY: `dec_handle` is live, `head.surface` is a completed decode surface,
+            // SAFETY: `dec_handle` is live, `frame.surface` is a completed decode surface,
             // `raw_stream` is the lane's lent CUDA stream under exclusive SubmitGate access, and
             // `CudaQueue::submit_marked` has already made the primary CUDA context current.
             let code = unsafe {
                 map_fn(
                     dec_handle,
-                    head.surface,
+                    frame.surface,
                     &mut mapped_ptr,
                     &mut src_pitch,
                     &mut proc_params,
                 )
             };
             if code != CUDA_SUCCESS {
-                map_error = Some(cuvid_error(&gpu, "cuvidMapVideoFrame64", code));
-                return Err(GpuError::Call {
-                    call: "cuvidMapVideoFrame64",
-                    code,
-                    name: format!("cuvidMapVideoFrame64 failed ({code})"),
+                let err = cuvid_error(&gpu, "cuvidMapVideoFrame64", code);
+                let name = err.to_string();
+                map_error = Some(err);
+                return Err(if is_fault(code) {
+                    GpuError::Fault {
+                        call: "cuvidMapVideoFrame64",
+                        code,
+                        name,
+                    }
+                } else {
+                    GpuError::Call {
+                        call: "cuvidMapVideoFrame64",
+                        code,
+                        name,
+                    }
                 });
             }
+
+            // Validate both Y and UV copy geometry BEFORE enqueuing the first copy so any invalid
+            // geometry immediately unmaps `mapped_ptr` cleanly with zero GPU copies enqueued.
             let src_pitch_usize = src_pitch as usize;
-            let chroma_offset = u64::from(src_pitch) * u64::from((stream_fmt.height + 1) & !1);
+            let aligned_h = frame.height.checked_add(1).map(|v| v & !1);
+            let uv_src = aligned_h
+                .and_then(|h| u64::from(src_pitch).checked_mul(u64::from(h)))
+                .and_then(|off| mapped_ptr.checked_add(off));
+            let geom_ok = uv_src
+                .ok_or_else(|| {
+                    GpuError::Invalid("NVDEC mapped frame chroma offset overflow".into())
+                })
+                .and_then(|uv_ptr| {
+                    check_pitched(y_dst_pitch, src_pitch_usize, y_copy_row_bytes, y_rows)?;
+                    check_pitched(uv_dst_pitch, src_pitch_usize, uv_copy_row_bytes, uv_rows)?;
+                    Ok(uv_ptr)
+                });
+            let uv_src = match geom_ok {
+                Ok(uv_ptr) => uv_ptr,
+                Err(err) => {
+                    if !decoder.is_poisoned() {
+                        #[allow(unsafe_code)]
+                        // SAFETY: `mapped_ptr` was just mapped and no copy was enqueued on it.
+                        unsafe {
+                            unmap_fn(dec_handle, mapped_ptr);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
+
             #[allow(unsafe_code)]
-            // SAFETY: `mapped_ptr` is a live NVDEC mapped frame and `dst_base` is a live acquired
-            // device surface; both remain live until the returned marker retires (the mapped frame
-            // is held in `self.mapped` and the surface has its retirement attached to the same
-            // marker).
-            unsafe {
+            // SAFETY: `mapped_ptr` is a live NVDEC mapped frame and `y_dst` is a live acquired
+            // device surface; geometry was validated above.
+            let y_res = unsafe {
                 q.copy_pitched_on_device(
-                    dst_base + y_plane.offset(),
-                    y_plane.pitch() as usize,
+                    y_dst,
+                    y_dst_pitch,
                     mapped_ptr,
                     src_pitch_usize,
-                    copy_row_bytes,
+                    y_copy_row_bytes,
                     y_rows,
-                )?;
+                )
+            };
+            if let Err(err) = y_res {
+                if !decoder.is_poisoned() && !matches!(err, GpuError::Fault { .. }) {
+                    #[allow(unsafe_code)]
+                    // SAFETY: Y copy failed synchronously without enqueuing work on `mapped_ptr`.
+                    unsafe {
+                        unmap_fn(dec_handle, mapped_ptr);
+                    }
+                }
+                return Err(err);
+            }
+            y_copy_enqueued = true;
+            mapped_ptr_in_flight = Some(mapped_ptr);
+
+            #[allow(unsafe_code)]
+            // SAFETY: `uv_src` and `uv_dst` lie inside the live mapped frame and acquired surface.
+            unsafe {
                 q.copy_pitched_on_device(
-                    dst_base + uv_plane.offset(),
-                    uv_plane.pitch() as usize,
-                    mapped_ptr + chroma_offset,
+                    uv_dst,
+                    uv_dst_pitch,
+                    uv_src,
                     src_pitch_usize,
-                    copy_row_bytes,
+                    uv_copy_row_bytes,
                     uv_rows,
                 )?;
             }
@@ -950,12 +1002,49 @@ impl NvdecDecoder {
                 });
                 Ok(Some(marker))
             }
-            Err(GpuError::Busy) => Ok(None),
+            Err(GpuError::Busy) if !y_copy_enqueued => Ok(None),
             Err(err) => {
+                // If Y copy already entered the CUDA stream before UV copy or marker recording
+                // failed, guard both `mapped_ptr` and `surface` behind a fallback marker (or
+                // cold-error stream sync + unmap) so neither is leaked or freed mid-copy.
+                if y_copy_enqueued
+                    && let Some(mapped_ptr) = mapped_ptr_in_flight
+                    && !self.is_poisoned()
+                    && !decoder.is_poisoned()
+                    && !matches!(err, GpuError::Fault { .. })
+                {
+                    match self.lane.mark() {
+                        Ok(fallback_marker) => {
+                            self.pool.attach_retirement(
+                                surface,
+                                &self.lanes_query,
+                                &self.state.gpu,
+                                fallback_marker,
+                            );
+                            self.mapped.push_back(MappedFrame {
+                                decoder: Arc::clone(decoder),
+                                dev_ptr: mapped_ptr,
+                                marker: fallback_marker,
+                            });
+                        }
+                        Err(_) => {
+                            sync_lane(&self.lane, &self.state.gpu);
+                            if !self.is_poisoned()
+                                && let Ok(_ctx) = self.state.gpu.device().enter()
+                            {
+                                #[allow(unsafe_code)]
+                                // SAFETY: the lane was synchronized above so the Y copy finished.
+                                unsafe {
+                                    unmap_fn(dec_handle, mapped_ptr);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(media_err) = map_error {
                     return Err(media_err);
                 }
-                Err(gpu_error_to_media(err))
+                Err(gpu_error_to_media(&self.state.gpu, err))
             }
         }
     }
@@ -980,47 +1069,57 @@ impl NvdecDecoder {
     }
 }
 
+#[derive(Clone, Copy)]
+struct FrameCopyMeta {
+    surface: c_int,
+    width: u32,
+    height: u32,
+    bytes_per_sample: u32,
+    progressive: bool,
+    top_field_first: bool,
+}
+
 impl Drop for NvdecDecoder {
     fn drop(&mut self) {
         if self.is_poisoned() {
             // Skip all driver calls (unmap, destroy parser, destroy decoder) on poisoned context.
             self.mapped.clear();
+            self.state.displayed.clear();
             self.parser = std::ptr::null_mut();
             self.state.decoder = None;
+            self.pool.reap_all_custom();
             return;
         }
 
         let _ = self.reap_mapped();
 
-        if !self.mapped.is_empty() {
-            let remaining: Vec<MappedFrame> = self.mapped.drain(..).collect();
-            let cuvid = Arc::clone(&self.state.cuvid);
-            let gpu = Arc::clone(&self.state.gpu);
-            // Defer unmapping remaining in-flight frames (and dropping their `Arc<DecoderHandle>`)
-            // so `cuvidDestroyDecoder` never runs while copies are still in flight.
-            self.state
-                .gpu
-                .device()
-                .defer_or_run(Place::Device, 0, move |device| {
-                    if gpu.poisoned().is_some() || device.failure_domain().is_dead() {
-                        return;
-                    }
-                    if let Ok(_ctx) = device.enter() {
-                        for frame in remaining {
-                            if !frame.decoder.is_poisoned() {
-                                #[allow(unsafe_code)]
-                                // SAFETY: deferred teardown on a healthy device with context
-                                // current; unmaps before `frame.decoder` drops.
-                                unsafe {
-                                    (cuvid.fns.unmap_video_frame)(
-                                        frame.decoder.handle,
-                                        frame.dev_ptr,
-                                    );
-                                }
+        let has_in_flight = !self.mapped.is_empty() || self.pool.custom_pending_reap() > 0;
+        if has_in_flight && !self.is_poisoned() {
+            // Cold teardown backstop: wait for this lane's queued copies to finish before
+            // unmapping frames, releasing custom surface guards, and destroying the decoder.
+            sync_lane(&self.lane, &self.state.gpu);
+            if !self.is_poisoned() && !self.mapped.is_empty() {
+                if let Ok(_ctx) = self.state.gpu.device().enter() {
+                    for frame in self.mapped.drain(..) {
+                        if !frame.decoder.is_poisoned() {
+                            #[allow(unsafe_code)]
+                            // SAFETY: `self.lane` was synchronized above so all copies reading
+                            // `frame.dev_ptr` have completed; primary context is current.
+                            unsafe {
+                                (self.state.cuvid.fns.unmap_video_frame)(
+                                    frame.decoder.handle,
+                                    frame.dev_ptr,
+                                );
                             }
                         }
                     }
-                });
+                } else {
+                    self.mapped.clear();
+                }
+            } else {
+                self.mapped.clear();
+            }
+            self.pool.reap_all_custom();
         }
 
         // Destroy the parser before `self.parse_slot` drops.
@@ -1060,7 +1159,7 @@ impl VideoDecoder for NvdecDecoder {
             }
         };
 
-        // Check hardware capabilities before mutating existing decoder state (refusal contract).
+        // Check hardware capabilities before creating or mutating any decoder state.
         query_decoder_caps(
             &self.state.cuvid,
             &self.state.gpu,
@@ -1071,29 +1170,61 @@ impl VideoDecoder for NvdecDecoder {
             format.height,
         )?;
 
-        // Commit new configuration cleanly.
+        // Stage the new parser and out-of-band header parse before tearing down existing state
+        // so any failure preserves the previous configuration untouched (refusal contract).
+        let mut staged_clock = CompletionClock::new(self.state.config.clock_config)?;
+        if let Some(interval) = format.rate.frame_interval() {
+            staged_clock.set_interval(interval);
+        }
+        let mut staged_state = CallbackState {
+            cuvid: Arc::clone(&self.state.cuvid),
+            gpu: Arc::clone(&self.state.gpu),
+            lanes: Arc::clone(&self.lanes_query),
+            config: self.state.config,
+            pool_spec: self.state.pool_spec,
+            clock: self.state.clock.clone(),
+            completion_clock: staged_clock,
+            format: Some(format.clone()),
+            decoder: None,
+            stream_format: None,
+            decoding: VecDeque::with_capacity(self.state.config.max_queued_decodes + 1),
+            displayed: VecDeque::with_capacity(8),
+            status_unsupported: false,
+            callback_error: None,
+        };
+        let staged_slot = Box::new(Cell::new(std::ptr::null_mut()));
+        let staged_parser =
+            create_parser_with_slot(&self.state.cuvid, &self.state.gpu, cuda_codec, &staged_slot)?;
+        if !framing.headers().is_empty()
+            && let Err(err) = parse_chunk_on(
+                staged_parser,
+                &staged_slot,
+                &mut staged_state,
+                framing.headers(),
+                0,
+                0,
+            )
+        {
+            if !self.is_poisoned() {
+                destroy_parser_raw(&self.state.cuvid, &self.state.gpu, staged_parser);
+            }
+            return Err(err);
+        }
+
+        // Staging succeeded: commit cleanly, destroying only the old parser (old `DecoderHandle`
+        // stays alive in any still-in-flight `self.mapped` entries until they retire).
         self.destroy_parser();
         let _ = self.reap_mapped();
-        self.state.decoder = None;
-        self.state.stream_format = None;
-        self.state.decoding.clear();
-        self.state.displayed.clear();
-        self.state.status_unsupported = false;
-        self.state.callback_error = None;
+        self.parser = staged_parser;
+        self.parse_slot = staged_slot;
+        self.state = staged_state;
+        self.framing = Some(framing);
         self.pending_feed = None;
         self.eos_received = false;
         self.eos_sent = false;
         self.eos_after_feed = false;
         self.eos_emitted = false;
         self.waiting_for_surface_slot = false;
-        self.state.completion_clock.restart();
-        if let Some(interval) = format.rate.frame_interval() {
-            self.state.completion_clock.set_interval(interval);
-        }
-
-        self.state.format = Some(format.clone());
-        self.framing = Some(framing);
-        self.ensure_parser()?;
         Ok(())
     }
 
@@ -1121,15 +1252,14 @@ impl VideoDecoder for NvdecDecoder {
             _ => false,
         };
 
-        let emit_ready = if let (Some(decoder), Some(head)) = (
-            self.state.decoder.clone(),
-            self.state.displayed.front().copied(),
-        ) {
+        let emit_ready = if let Some(head) = self.state.displayed.front() {
             if head.overwritten {
                 true
             } else {
+                let head_decoder = Arc::clone(&head.decoder);
+                let head_surface = head.surface;
                 let status_done =
-                    Self::poll_surface_status(&mut self.state, &decoder, head.surface)
+                    Self::poll_surface_status(&mut self.state, &head_decoder, head_surface)
                         .is_ok_and(|status| status != CUVID_DECODE_STATUS_IN_PROGRESS);
                 status_done
                     && self.mapped.len() < self.state.config.output_surfaces as usize
@@ -1148,6 +1278,7 @@ impl VideoDecoder for NvdecDecoder {
         });
 
         let eos_ready = self.eos_received
+            && self.eos_sent
             && !self.eos_emitted
             && self.pending_feed.is_none()
             && self.state.displayed.is_empty()
@@ -1247,13 +1378,16 @@ impl VideoDecoder for NvdecDecoder {
                 "nvdec decoder is not configured".into(),
             ));
         }
-        self.eos_received = true;
         if self.pending_feed.is_some() {
+            self.eos_received = true;
             self.eos_after_feed = true;
         } else if !self.eos_sent {
             self.ensure_parser()?;
             self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0)?;
+            self.eos_received = true;
             self.eos_sent = true;
+        } else {
+            self.eos_received = true;
         }
         self.advance(out)
     }
@@ -1282,7 +1416,9 @@ impl VideoDecoder for NvdecDecoder {
     fn waits(&self) -> DecodeWaits {
         DecodeWaits {
             decode_submitted_at: self.state.decoding.front().map(|d| d.submitted_at),
-            copies_in_flight: !self.mapped.is_empty() || !self.state.decoding.is_empty(),
+            copies_in_flight: !self.mapped.is_empty()
+                || !self.state.decoding.is_empty()
+                || self.pool.pending_reap() > 0,
             waiting_for_surface_slot: self.waiting_for_surface_slot,
         }
     }
@@ -1314,6 +1450,134 @@ impl VideoDecoder for NvdecDecoder {
         self.eos_emitted = false;
         self.waiting_for_surface_slot = false;
     }
+}
+
+fn create_parser_with_slot(
+    cuvid: &NvcuvidLib,
+    gpu: &CudaGpu,
+    codec: CudaVideoCodec,
+    parse_slot: &Cell<*mut CallbackState>,
+) -> Result<CuVideoParser, MediaError> {
+    let mut params = CuvidParserParams {
+        codec_type: codec,
+        // Overridden by the sequence callback return value.
+        max_num_decode_surfaces: 1,
+        // Timestamps are passed through verbatim as opaque i64 ticks.
+        clock_rate: 1_000_000_000,
+        error_threshold: 100,
+        max_display_delay: 0,
+        user_data: std::ptr::from_ref::<Cell<*mut CallbackState>>(parse_slot)
+            .cast_mut()
+            .cast::<c_void>(),
+        sequence_callback: Some(sequence_callback),
+        decode_picture: Some(decode_callback),
+        display_picture: Some(display_callback),
+        ..CuvidParserParams::default()
+    };
+    let mut parser: CuVideoParser = std::ptr::null_mut();
+    let _ctx = gpu
+        .device()
+        .enter()
+        .map_err(|err| cuda_error_to_media(gpu, err))?;
+    #[allow(unsafe_code)]
+    // SAFETY: `params` is valid and `user_data` points to `parse_slot`, which stays at a stable
+    // heap address until after `cuvidDestroyVideoParser`.
+    let code = unsafe { (cuvid.fns.create_video_parser)(&mut parser, &mut params) };
+    check_cuvid(gpu, "cuvidCreateVideoParser", code)?;
+    Ok(parser)
+}
+
+fn destroy_parser_raw(cuvid: &NvcuvidLib, gpu: &CudaGpu, parser: CuVideoParser) {
+    if parser.is_null() {
+        return;
+    }
+    if let Ok(_ctx) = gpu.device().enter() {
+        #[allow(unsafe_code)]
+        // SAFETY: `parser` came from `cuvidCreateVideoParser` and is not inside a parse call.
+        unsafe {
+            (cuvid.fns.destroy_video_parser)(parser);
+        }
+    }
+}
+
+fn parse_chunk_on(
+    parser: CuVideoParser,
+    parse_slot: &Cell<*mut CallbackState>,
+    state: &mut CallbackState,
+    payload: &[u8],
+    flags: CuVideoPacketFlags,
+    pts: i64,
+) -> Result<(), MediaError> {
+    if parser.is_null() {
+        return Err(MediaError::InvalidConfig(
+            "nvdec parser is not initialized".into(),
+        ));
+    }
+    let payload_len = c_ulong::try_from(payload.len()).map_err(|_| {
+        MediaError::InvalidConfig(format!(
+            "packet slice length {} overflows CUVIDSOURCEDATAPACKET::payload_size",
+            payload.len()
+        ))
+    })?;
+    let mut pkt = CuvidSourceDataPacket {
+        flags: c_ulong::from(flags),
+        payload_size: payload_len,
+        payload: if payload.is_empty() {
+            std::ptr::null()
+        } else {
+            payload.as_ptr()
+        },
+        timestamp: pts,
+    };
+    let parse_fn = state.cuvid.fns.parse_video_data;
+    let device = Arc::clone(state.gpu.device());
+    let _ctx = device
+        .enter()
+        .map_err(|err| cuda_error_to_media(&state.gpu, err))?;
+
+    state.callback_error = None;
+    parse_slot.set(std::ptr::from_mut(state));
+    let _reset = ParseSlotGuard(parse_slot);
+
+    #[allow(unsafe_code)]
+    // SAFETY: `parser` is live, `pkt.payload` outlives the call, `parse_slot` holds exclusive
+    // access to `state` while callbacks run synchronously on this thread, and `_reset` clears the
+    // slot before `state` is accessed again.
+    let code = unsafe { parse_fn(parser, &mut pkt) };
+    drop(_reset);
+    drop(_ctx);
+
+    if let Some(err) = state.callback_error.take() {
+        return Err(err);
+    }
+    if code != CUDA_SUCCESS {
+        return Err(classify_parse_error(
+            &state.gpu,
+            "cuvidParseVideoData",
+            code,
+        ));
+    }
+    Ok(())
+}
+
+/// Cold teardown / error-recovery synchronization of `lane`'s CUDA stream.
+fn sync_lane(lane: &CudaQueue, gpu: &CudaGpu) {
+    if gpu.poisoned().is_some() || gpu.device().failure_domain().is_dead() {
+        return;
+    }
+    let stream_sync = gpu.device().driver.fns.stream_synchronize;
+    let _ = lane.submit(|q| {
+        if let Some(raw) = q.raw_stream() {
+            #[allow(unsafe_code)]
+            // SAFETY: cold teardown/error synchronization on `lane`'s stream while context is
+            // current and device is not poisoned.
+            let code = unsafe { stream_sync(raw.as_raw()) };
+            if is_fault(code) {
+                gpu.device().failure_domain().declare_dead();
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Runs a parser callback body without ever allowing a Rust panic to unwind across FFI.
@@ -1387,12 +1651,12 @@ unsafe extern "system" fn decode_callback(
         if let Some(waiting) = st
             .displayed
             .iter_mut()
-            .find(|d| d.surface == surface && !d.overwritten)
+            .find(|d| Arc::ptr_eq(&d.decoder, &decoder) && d.surface == surface && !d.overwritten)
         {
             waiting.overwritten = true;
         }
         // SAFETY: `decoder.handle` is live, `picture` is valid for the callback, and the primary
-        // CUDA context is current (`parse_chunk` entered it).
+        // CUDA context is current (`parse_chunk_on` entered it).
         let code = unsafe { (st.cuvid.fns.decode_picture)(decoder.handle, picture) };
         decoder.decodes.fetch_add(1, Ordering::Relaxed);
         if code != CUDA_SUCCESS {
@@ -1419,11 +1683,21 @@ unsafe extern "system" fn display_callback(
         if info.is_null() {
             return 1;
         }
+        let (Some(decoder), Some(stream_fmt)) = (st.decoder.clone(), st.stream_format) else {
+            st.callback_error = Some(MediaError::Corrupt(
+                "nvdec received display callback before sequence header".into(),
+            ));
+            return 0;
+        };
         // SAFETY: the parser passes a valid `CUVIDPARSERDISPINFO` pointer for the callback.
         let disp = unsafe { &*info };
         st.displayed.push_back(DisplayedPicture {
+            decoder,
             surface: disp.picture_index,
             pts: disp.timestamp,
+            width: stream_fmt.width,
+            height: stream_fmt.height,
+            bytes_per_sample: stream_fmt.bytes_per_sample,
             progressive: disp.progressive_frame != 0,
             top_field_first: disp.top_field_first != 0,
             overwritten: false,
@@ -1445,27 +1719,9 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             "nvdec {bit_depth}-bit stream is unsupported (only 8-bit and 10-bit are supported)"
         )));
     }
-    let area = fmt.display_area;
-    let disp_w = (area.right - area.left).max(0) as u32;
-    let disp_h = (area.bottom - area.top).max(0) as u32;
-    let (width, height, display) = if disp_w > 0 && disp_h > 0 {
-        (
-            disp_w,
-            disp_h,
-            (area.left, area.top, area.right, area.bottom),
-        )
-    } else {
-        (
-            fmt.coded_width,
-            fmt.coded_height,
-            (0, 0, fmt.coded_width as i32, fmt.coded_height as i32),
-        )
-    };
-    if width == 0 || height == 0 {
-        return Err(MediaError::Corrupt(format!(
-            "nvdec sequence header reported zero dimensions ({width}x{height})"
-        )));
-    }
+    let (width, height, display_rect, display) =
+        checked_display_rect(fmt.display_area, fmt.coded_width, fmt.coded_height)?;
+
     let configured = st
         .format
         .as_ref()
@@ -1484,6 +1740,9 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         )));
     }
 
+    let target_width = align_even_u32(width)?;
+    let target_height = align_even_u32(height)?;
+
     let min_surfaces = u32::from(fmt.min_num_decode_surfaces).max(1);
     let output_format = if bit_depth > 8 {
         CUDA_VIDEO_SURFACE_FORMAT_P016
@@ -1496,6 +1755,12 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             .decoder
             .as_ref()
             .is_none_or(|d| d.decodes.load(Ordering::Relaxed) == 0);
+        // Active mappings (`self.mapped`) or queued `DisplayedPicture`s hold extra `Arc` clones
+        // of the current `DecoderHandle`.
+        let has_active_refs = st
+            .decoder
+            .as_ref()
+            .is_some_and(|d| Arc::strong_count(d) > 1);
         let fits = existing.codec == fmt.codec
             && existing.bit_depth == bit_depth
             && fmt.coded_width <= existing.max_width
@@ -1511,7 +1776,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             });
             return Ok(existing.surfaces);
         }
-        if fits {
+        if fits && !has_active_refs {
             let decoder = st
                 .decoder
                 .clone()
@@ -1519,20 +1784,15 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             let mut reconfig = CuvidReconfigureDecoderInfo {
                 width: fmt.coded_width,
                 height: fmt.coded_height,
-                target_width: width,
-                target_height: height,
+                target_width,
+                target_height,
                 num_decode_surfaces: existing.surfaces,
-                display_area: CuvidShortRect {
-                    left: display.0 as i16,
-                    top: display.1 as i16,
-                    right: display.2 as i16,
-                    bottom: display.3 as i16,
-                },
+                display_area: display_rect,
                 ..CuvidReconfigureDecoderInfo::default()
             };
             #[allow(unsafe_code)]
-            // SAFETY: `decoder.handle` is live, `reconfig` is within max dimensions, and the
-            // primary CUDA context is current (`parse_chunk` entered it).
+            // SAFETY: `decoder.handle` is live with zero active mappings/displayed pictures,
+            // `reconfig` is within max dimensions, and the primary CUDA context is current.
             let code = unsafe { (st.cuvid.fns.reconfigure_decoder)(decoder.handle, &mut reconfig) };
             check_cuvid(&st.gpu, "cuvidReconfigureDecoder", code)?;
             st.stream_format = Some(StreamFormat {
@@ -1546,12 +1806,14 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             });
             return Ok(existing.surfaces);
         }
-        if !unused {
+        if !unused && !has_active_refs {
             return Err(MediaError::Unsupported(
                 "nvdec stream changed beyond active decoder limits; call configure() to rebuild"
                     .into(),
             ));
         }
+        // When active mappings exist on a resolution change (or the old decoder was unused),
+        // create a fresh `DecoderHandle` below so old frames keep their old handle until retired.
         st.decoder = None;
         st.stream_format = None;
     }
@@ -1570,38 +1832,34 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         .saturating_add(st.config.extra_decode_surfaces)
         .clamp(min_surfaces, MAX_DECODE_SURFACES);
     let mut create = CuvidDecodeCreateInfo {
-        width: fmt.coded_width as c_ulong,
-        height: fmt.coded_height as c_ulong,
-        num_decode_surfaces: surfaces as c_ulong,
+        width: c_ulong::from(fmt.coded_width),
+        height: c_ulong::from(fmt.coded_height),
+        num_decode_surfaces: c_ulong::from(surfaces),
         codec_type: fmt.codec,
         chroma_format: fmt.chroma_format,
-        creation_flags: CUDA_VIDEO_CREATE_PREFER_CUVID as c_ulong,
+        creation_flags: c_ulong::from(CUDA_VIDEO_CREATE_PREFER_CUVID),
         bit_depth_minus8: c_ulong::from(bit_depth - 8),
-        max_width: fmt.coded_width as c_ulong,
-        max_height: fmt.coded_height as c_ulong,
-        display_area: CuvidShortRect {
-            left: display.0 as i16,
-            top: display.1 as i16,
-            right: display.2 as i16,
-            bottom: display.3 as i16,
-        },
+        max_width: c_ulong::from(fmt.coded_width),
+        max_height: c_ulong::from(fmt.coded_height),
+        display_area: display_rect,
         output_format,
         deinterlace_mode: CUDA_VIDEO_DEINTERLACE_MODE_WEAVE,
-        target_width: width as c_ulong,
-        target_height: height as c_ulong,
-        num_output_surfaces: st.config.output_surfaces as c_ulong,
+        target_width: c_ulong::from(target_width),
+        target_height: c_ulong::from(target_height),
+        num_output_surfaces: c_ulong::from(st.config.output_surfaces),
         ..CuvidDecodeCreateInfo::default()
     };
     let mut handle: CuVideoDecoder = std::ptr::null_mut();
     #[allow(unsafe_code)]
     // SAFETY: `create` has validated parameters, `handle` is an out pointer, and the primary CUDA
-    // context is current (`parse_chunk` entered it).
+    // context is current (`parse_chunk_on` entered it).
     let code = unsafe { (st.cuvid.fns.create_decoder)(&mut handle, &mut create) };
     check_cuvid(&st.gpu, "cuvidCreateDecoder", code)?;
 
     st.decoder = Some(Arc::new(DecoderHandle {
         cuvid: Arc::clone(&st.cuvid),
         gpu: Arc::clone(&st.gpu),
+        lanes: Arc::clone(&st.lanes),
         handle,
         decodes: AtomicU64::new(0),
     }));
@@ -1623,6 +1881,104 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
     Ok(surfaces)
 }
 
+#[inline]
+fn has_spare_surface_for(surfaces: u32, min_surfaces: u32, displayed: u32) -> bool {
+    let spare = surfaces.saturating_sub(min_surfaces);
+    spare <= 1 || displayed.saturating_add(1) < spare
+}
+
+#[inline]
+fn align_even_u32(dim: u32) -> Result<u32, MediaError> {
+    dim.checked_add(1)
+        .map(|v| v & !1)
+        .ok_or_else(|| MediaError::Corrupt(format!("nvdec dimension {dim} overflows alignment")))
+}
+
+fn copy_row_bytes_420(width: u32, bytes_per_sample: u32) -> Result<(usize, usize), MediaError> {
+    let y_bytes = width
+        .checked_mul(bytes_per_sample)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| MediaError::InvalidConfig("Y row byte width overflows usize".into()))?;
+    let uv_bytes = width
+        .div_ceil(2)
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(bytes_per_sample))
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| MediaError::InvalidConfig("UV row byte width overflows usize".into()))?;
+    Ok((y_bytes, uv_bytes))
+}
+
+fn checked_display_rect(
+    area: CuvidIntRect,
+    coded_width: u32,
+    coded_height: u32,
+) -> Result<(u32, u32, CuvidShortRect, (i32, i32, i32, i32)), MediaError> {
+    if area.left < 0 || area.top < 0 || area.right < area.left || area.bottom < area.top {
+        return Err(MediaError::Corrupt(format!(
+            "nvdec sequence header reported invalid display_area ({}, {}, {}, {})",
+            area.left, area.top, area.right, area.bottom
+        )));
+    }
+    let disp_w_i32 = area
+        .right
+        .checked_sub(area.left)
+        .ok_or_else(|| MediaError::Corrupt("nvdec display_area width overflow".into()))?;
+    let disp_h_i32 = area
+        .bottom
+        .checked_sub(area.top)
+        .ok_or_else(|| MediaError::Corrupt("nvdec display_area height overflow".into()))?;
+
+    let (width, height, display) = if disp_w_i32 > 0 && disp_h_i32 > 0 {
+        (
+            disp_w_i32 as u32,
+            disp_h_i32 as u32,
+            (area.left, area.top, area.right, area.bottom),
+        )
+    } else {
+        let coded_w_i32 = i32::try_from(coded_width).map_err(|_| {
+            MediaError::Corrupt(format!("nvdec coded_width {coded_width} overflows i32"))
+        })?;
+        let coded_h_i32 = i32::try_from(coded_height).map_err(|_| {
+            MediaError::Corrupt(format!("nvdec coded_height {coded_height} overflows i32"))
+        })?;
+        (coded_width, coded_height, (0, 0, coded_w_i32, coded_h_i32))
+    };
+
+    if width == 0 || height == 0 {
+        return Err(MediaError::Corrupt(format!(
+            "nvdec sequence header reported zero dimensions ({width}x{height})"
+        )));
+    }
+
+    let short_rect = CuvidShortRect {
+        left: i16::try_from(display.0).map_err(|_| {
+            MediaError::Corrupt(format!(
+                "nvdec display_area.left {} overflows i16",
+                display.0
+            ))
+        })?,
+        top: i16::try_from(display.1).map_err(|_| {
+            MediaError::Corrupt(format!(
+                "nvdec display_area.top {} overflows i16",
+                display.1
+            ))
+        })?,
+        right: i16::try_from(display.2).map_err(|_| {
+            MediaError::Corrupt(format!(
+                "nvdec display_area.right {} overflows i16",
+                display.2
+            ))
+        })?,
+        bottom: i16::try_from(display.3).map_err(|_| {
+            MediaError::Corrupt(format!(
+                "nvdec display_area.bottom {} overflows i16",
+                display.3
+            ))
+        })?,
+    };
+    Ok((width, height, short_rect, display))
+}
+
 fn query_decoder_caps(
     cuvid: &NvcuvidLib,
     gpu: &CudaGpu,
@@ -1632,7 +1988,10 @@ fn query_decoder_caps(
     width: u32,
     height: u32,
 ) -> Result<(), MediaError> {
-    let _ctx = gpu.device().enter().map_err(cuda_error_to_media)?;
+    let _ctx = gpu
+        .device()
+        .enter()
+        .map_err(|err| cuda_error_to_media(gpu, err))?;
     let mut caps = CuvidDecodeCaps {
         codec_type: codec,
         chroma_format: CUDA_VIDEO_CHROMA_FORMAT_420,
@@ -1682,6 +2041,7 @@ fn cuvid_error(gpu: &CudaGpu, call: &'static str, code: CuResult) -> MediaError 
         Err(err) => err.name,
     };
     if is_fault(code) {
+        gpu.device().failure_domain().declare_dead();
         MediaError::DeviceLost(format!(
             "{call} failed with device fault {message} ({code})"
         ))
@@ -1700,6 +2060,7 @@ fn classify_parse_error(gpu: &CudaGpu, call: &'static str, code: CuResult) -> Me
         Err(err) => err.name,
     };
     if is_fault(code) {
+        gpu.device().failure_domain().declare_dead();
         MediaError::DeviceLost(format!(
             "{call} failed with device fault {message} ({code})"
         ))
@@ -1708,8 +2069,9 @@ fn classify_parse_error(gpu: &CudaGpu, call: &'static str, code: CuResult) -> Me
     }
 }
 
-fn cuda_error_to_media(err: CudaError) -> MediaError {
+fn cuda_error_to_media(gpu: &CudaGpu, err: CudaError) -> MediaError {
     if is_fault(err.code) {
+        gpu.device().failure_domain().declare_dead();
         MediaError::DeviceLost(err.to_string())
     } else {
         MediaError::Driver {
@@ -1720,12 +2082,17 @@ fn cuda_error_to_media(err: CudaError) -> MediaError {
     }
 }
 
-fn gpu_error_to_media(err: GpuError) -> MediaError {
+fn gpu_error_to_media(gpu: &CudaGpu, err: GpuError) -> MediaError {
     match err {
         GpuError::Busy => MediaError::Busy,
         GpuError::Fault { .. } | GpuError::Poisoned(_) | GpuError::DeclaredDead => {
+            gpu.device().failure_domain().declare_dead();
             MediaError::DeviceLost(err.to_string())
         }
         other => MediaError::Gpu(other),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/nvdec/decoder.rs"]
+mod tests;

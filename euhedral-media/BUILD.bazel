@@ -52,6 +52,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],
@@ -81,6 +82,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],
@@ -113,6 +115,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],
@@ -145,6 +148,7 @@ rust_library(
         [
             "README.md",
             "src/**",
+            "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],

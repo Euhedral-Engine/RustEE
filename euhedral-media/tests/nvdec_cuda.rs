@@ -52,6 +52,16 @@ const H264_FRAME_2: &[u8] = &[
     0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xe0,
 ];
 
+/// 128x128 Baseline H.264 Annex-B SPS+PPS+IDR used to trigger sequence failure on a 64x64 pool.
+const H264_128X128_FRAME: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x20, 0x46, 0x84, 0x00, 0x00, 0x03, 0x00,
+    0x04, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x3c, 0x58, 0xbe, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x06,
+    0xcb, 0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3f, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27, 0x27,
+    0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+    0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+];
+
 const HANG_GUARD: Duration = Duration::from_secs(10);
 
 fn skip(reason: impl Display) {
@@ -277,22 +287,30 @@ fn cuda_surface_pool_defers_slot_return_until_attached_marker_retires() {
     let slot = surface.slot;
     pool.attach_retirement(slot, Arc::clone(&lanes), marker)
         .expect("attach retirement marker");
-    drop(surface);
 
-    // Work is still in flight: slot must stay held in the deferred reaper queue.
+    // While consumer actively holds the sole slot (`pending_reap() == 0`), `arm_wake` returns true.
+    assert!(pool.arm_wake());
+    // Dropping mid-flight defers the slot AND wakes any caller that armed before the drop so it
+    // observes `pending_reap() > 0` instead of parking indefinitely.
+    drop(surface);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Work is still in flight: slot stays held in the deferred reaper queue, and `arm_wake` must
+    // return `false` while deferred slots are pending so callers keep polling `reap()`.
     assert_eq!(pool.pending_reap(), 1);
     assert_eq!(pool.available(), 0);
     assert!(pool.try_acquire().is_none());
-    assert!(pool.arm_wake());
+    assert!(
+        !pool.arm_wake(),
+        "arm_wake must return false while slots wait in the deferred reaper"
+    );
     assert_eq!(pool.reap(), 0);
-    assert_eq!(wakes.load(Ordering::SeqCst), 0);
 
-    // Retire marker -> reap returns slot and fires wake doorbell.
+    // Retire marker -> reap returns slot.
     step.advance_by(Duration::from_millis(5));
     assert_eq!(pool.reap(), 1);
     assert_eq!(pool.pending_reap(), 0);
     assert_eq!(pool.available(), 1);
-    assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
     // Case 2: lane pool declared dead releases deferred slot even if marker never advances.
     let dead_step = StepClock::new();
@@ -306,6 +324,7 @@ fn cuda_surface_pool_defers_slot_return_until_attached_marker_retires() {
 
     assert_eq!(pool.pending_reap(), 1);
     assert_eq!(pool.available(), 0);
+    assert!(!pool.arm_wake());
     dead_lanes.declare_dead();
     assert_eq!(pool.reap(), 1);
     assert_eq!(pool.pending_reap(), 0);
@@ -601,4 +620,209 @@ fn nvdec_decode_multi_slice_packet_splits_across_advance_visits() {
         decoder.advance(&mut out).expect("advance unmap");
         decoder.mapped_in_flight() == 0
     });
+}
+
+#[test]
+fn nvdec_decode_with_single_extra_decode_surface_does_not_deadlock() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvdec-spare1", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate surface pool");
+
+    let cfg = NvdecConfig {
+        extra_decode_surfaces: 1,
+        ..NvdecConfig::default()
+    };
+    let mut decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        pool,
+        Clock::wall(),
+        cfg,
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    decoder
+        .configure(&h264_format_64x64())
+        .expect("configure H.264 64x64");
+
+    let mut out = Vec::new();
+    for (frame_bytes, pts) in [(H264_FRAME_0, 100), (H264_FRAME_1, 200)] {
+        decoder
+            .feed(packet(frame_bytes, pts, true), &mut out)
+            .expect("feed must not deadlock when extra_decode_surfaces == 1");
+        let mut emitted = None;
+        wait_for("single-spare-surface frame decode", || {
+            decoder.advance(&mut out).expect("advance");
+            for item in out.drain(..) {
+                if let DecodeOutput::Picture(pic) = item {
+                    emitted = Some(pic);
+                    return true;
+                }
+            }
+            false
+        });
+        assert_eq!(emitted.expect("picture").pts, Timestamp(pts));
+    }
+}
+
+#[test]
+fn nvdec_configure_failure_preserves_prior_working_configuration() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvdec-reconf", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let lane = lanes.pool.lane(LaneId(0)).expect("lane 0").clone();
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate surface pool");
+
+    let mut decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        pool,
+        Clock::wall(),
+        NvdecConfig::default(),
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    let good_fmt = h264_format_64x64();
+    decoder.configure(&good_fmt).expect("initial configure");
+
+    // Attempt a configure whose out-of-band Annex-B header decodes 128x128 > 64x64 pool inside
+    // `parse_chunk` during staging (trailing AUD flushes the access unit immediately in the parser).
+    // Must fail without disturbing the prior 64x64 configuration.
+    let mut bad_headers = H264_128X128_FRAME.to_vec();
+    bad_headers.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x09, 0x10]);
+    let bad_header_fmt = VideoFormat {
+        codec_config: bad_headers,
+        ..good_fmt.clone()
+    };
+    assert!(
+        matches!(
+            decoder.configure(&bad_header_fmt),
+            Err(MediaError::InvalidConfig(_))
+        ),
+        "mismatched header dimensions must fail configure"
+    );
+    assert_eq!(decoder.configured_format(), Some(&good_fmt));
+
+    // Prior configuration must still decode cleanly.
+    let mut out = Vec::new();
+    decoder
+        .feed(packet(H264_FRAME_0, 555, true), &mut out)
+        .expect("feed after failed reconfigure");
+    let mut pic = None;
+    wait_for("decode after failed reconfigure", || {
+        decoder.advance(&mut out).expect("advance");
+        for item in out.drain(..) {
+            if let DecodeOutput::Picture(p) = item {
+                pic = Some(p);
+                return true;
+            }
+        }
+        false
+    });
+    let pic = pic.expect("decoded picture");
+    assert_eq!(pic.pts, Timestamp(555));
+    let ready = pic.ready.expect("ready marker");
+    let y = read_luma_row0(&lanes.queues, &lane, &pic.surface, ready);
+    assert!(
+        y.iter().all(|&v| v.abs_diff(200) <= 2),
+        "expected Y ~= 200, got {:?}",
+        &y[..8]
+    );
+}
+
+#[test]
+fn nvdec_mid_flight_drop_synchronizes_cleanly_without_driver_errors() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvdec-drop", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate surface pool");
+
+    let mut decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        Arc::clone(&pool),
+        Clock::wall(),
+        NvdecConfig::default(),
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    decoder
+        .configure(&h264_format_64x64())
+        .expect("configure H.264 64x64");
+    let mut out = Vec::new();
+    decoder
+        .feed(packet(H264_FRAME_0, 123, true), &mut out)
+        .expect("feed frame");
+    let mut pic = None;
+    wait_for("frame emission before immediate drop", || {
+        decoder.advance(&mut out).expect("advance");
+        for item in out.drain(..) {
+            if let DecodeOutput::Picture(p) = item {
+                pic = Some(p);
+                return true;
+            }
+        }
+        false
+    });
+
+    // Drop picture, decoder, and pool immediately while mapped frame / copy may still be in flight.
+    drop(pic);
+    drop(decoder);
+    drop(pool);
+    assert!(
+        !gpu.device().failure_domain().is_dead(),
+        "mid-flight cold teardown must not fault the CUDA device"
+    );
 }
