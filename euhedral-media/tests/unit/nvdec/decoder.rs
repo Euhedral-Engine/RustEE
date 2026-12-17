@@ -9,8 +9,9 @@ use super::{
 };
 use crate::error::MediaError;
 use crate::nvdec::ffi::{
-    CUDA_VIDEO_CHROMA_FORMAT_420, CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_SURFACE_FORMAT_NV12,
-    CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_YUV444,
+    CUDA_VIDEO_CHROMA_FORMAT_420, CUDA_VIDEO_CHROMA_FORMAT_422, CUDA_VIDEO_CHROMA_FORMAT_444,
+    CUDA_VIDEO_SURFACE_FORMAT_NV12, CUDA_VIDEO_SURFACE_FORMAT_NV16, CUDA_VIDEO_SURFACE_FORMAT_P016,
+    CUDA_VIDEO_SURFACE_FORMAT_P216, CUDA_VIDEO_SURFACE_FORMAT_YUV444,
     CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT, CuvidIntRect, CuvidShortRect,
 };
 use crate::surface::{SurfaceGuard, SurfaceLayout, SurfaceMemory, VideoSurface};
@@ -180,6 +181,22 @@ fn copy_row_bytes_444_and_chroma_validation_cover_420_and_444() {
             CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT
         ))
     );
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::Nv16),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_422,
+            8,
+            CUDA_VIDEO_SURFACE_FORMAT_NV16
+        ))
+    );
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::P210),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_422,
+            10,
+            CUDA_VIDEO_SURFACE_FORMAT_P216
+        ))
+    );
     for unsupported in [
         PixelFormat::Rgba8,
         PixelFormat::Bgra8,
@@ -220,10 +237,28 @@ fn copy_row_bytes_444_and_chroma_validation_cover_420_and_444() {
         validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_420, PixelFormat::Yuv444P8),
         Err(MediaError::Unsupported(_))
     ));
-    assert!(matches!(
-        validate_stream_chroma(2, PixelFormat::Nv12),
-        Err(MediaError::Unsupported(_))
-    ));
+    assert_eq!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_422, PixelFormat::Nv16),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_NV16)
+    );
+    assert_eq!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_422, PixelFormat::P210),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_P216)
+    );
+    for (stream, configured) in [
+        (CUDA_VIDEO_CHROMA_FORMAT_422, PixelFormat::Nv12),
+        (CUDA_VIDEO_CHROMA_FORMAT_422, PixelFormat::Yuv444P8),
+        (CUDA_VIDEO_CHROMA_FORMAT_420, PixelFormat::Nv16),
+        (CUDA_VIDEO_CHROMA_FORMAT_444, PixelFormat::P210),
+    ] {
+        assert!(
+            matches!(
+                validate_stream_chroma(stream, configured),
+                Err(MediaError::Unsupported(_))
+            ),
+            "stream chroma {stream} into {configured:?} must be refused"
+        );
+    }
     assert!(matches!(
         validate_stream_chroma(0, PixelFormat::Yuv444P8),
         Err(MediaError::Unsupported(_))
@@ -283,6 +318,8 @@ fn stream_bit_depth_must_fall_in_configured_format_depth_class() {
         (PixelFormat::Yuv444P8, 8),
         (PixelFormat::Yuv444P10, 10),
         (PixelFormat::Yuv444P12, 12),
+        (PixelFormat::Nv16, 8),
+        (PixelFormat::P210, 10),
     ];
     for (format, format_depth) in formats {
         for stream_depth in [8u8, 10, 12] {
@@ -320,4 +357,29 @@ fn stream_bit_depth_is_the_larger_of_luma_and_chroma() {
         validate_stream_bit_depth(mixed, PixelFormat::P010),
         Err(MediaError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn build_plane_copy_plans_copies_full_height_chroma_for_422() {
+    let surface = VideoSurface {
+        slot: 0,
+        layout: SurfaceLayout::with_pitch(64, 48, PixelFormat::P210, 512).expect("P210 layout"),
+        memory: SurfaceMemory::DevicePtr(0x10_0000),
+        guard: SurfaceGuard::None,
+    };
+    let meta = FrameCopyMeta {
+        surface: 0,
+        width: 64,
+        height: 48,
+        bytes_per_sample: 2,
+        chroma_format: CUDA_VIDEO_CHROMA_FORMAT_422,
+        progressive: true,
+        top_field_first: false,
+    };
+    let (plans, count) = build_plane_copy_plans(0x10_0000, meta, &surface).expect("2-plane plan");
+    assert_eq!(count, 2);
+    assert_eq!(plans[0].rows, 48);
+    assert_eq!(plans[1].rows, 48);
+    assert_eq!(plans[1].dst_ptr, 0x10_0000 + 512 * 48);
+    assert_eq!(plans[1].row_bytes, 128);
 }

@@ -210,6 +210,8 @@ fn codec_and_pixel_format_mappings_cover_all_supported_variants() {
         pixel_format_to_cuda(PixelFormat::P012),
         Ok(CUDA_VIDEO_SURFACE_FORMAT_P016)
     );
+    assert_eq!(pixel_format_to_cuda(PixelFormat::Nv16), Ok(4));
+    assert_eq!(pixel_format_to_cuda(PixelFormat::P210), Ok(5));
     assert_eq!(
         pixel_format_to_cuda(PixelFormat::Yuv444P12),
         Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT)

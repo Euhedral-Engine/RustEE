@@ -207,7 +207,7 @@ impl NvencEncoder {
     /// Returns [`MediaError::InvalidConfig`] if `config` is invalid or `lane` is outside `lanes`,
     /// [`MediaError::DeviceLost`] if `gpu` or `lanes` is poisoned/dead, or
     /// [`MediaError::BackendUnavailable`] if `libnvidia-encode` / `nvEncodeAPI64.dll` cannot be
-    /// loaded or the driver API version is older than 12.1.
+    /// loaded, or [`MediaError::Unsupported`] if the driver API version is older than 13.0.
     pub fn new(
         gpu: Arc<CudaGpu>,
         lanes: Arc<LanePool<CudaQueue>>,
@@ -1016,8 +1016,10 @@ impl VideoEncoder for NvencEncoder {
 
         let mut reconf = Box::new(NvencReconfigureParams {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            reserved: 0,
             re_init_encode_params: *next_init,
             flags: 0,
+            reserved2: 0,
         });
         let started = Instant::now();
         #[allow(unsafe_code)]

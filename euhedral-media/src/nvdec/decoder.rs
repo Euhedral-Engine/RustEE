@@ -33,18 +33,18 @@ use crate::types::{EncodedPacket, PixelFormat, Timestamp, VideoFormat};
 use super::config::{MAX_DECODE_SURFACES, NvdecConfig};
 use super::ffi::{
     CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_FORMAT_420,
-    CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_CREATE_PREFER_CUVID,
+    CUDA_VIDEO_CHROMA_FORMAT_422, CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_CREATE_PREFER_CUVID,
     CUDA_VIDEO_DEINTERLACE_MODE_WEAVE, CUDA_VIDEO_SURFACE_FORMAT_NV12,
-    CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_YUV444,
-    CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT, CUVID_DECODE_STATUS_ERROR,
-    CUVID_DECODE_STATUS_ERROR_CONCEALED, CUVID_DECODE_STATUS_IN_PROGRESS,
-    CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS, CUVID_PKT_DISCONTINUITY,
-    CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP, CuVideoDecoder,
-    CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoChromaFormat, CudaVideoCodec,
-    CudaVideoSurfaceFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidDecodeStatus,
-    CuvidGetDecodeStatus, CuvidIntRect, CuvidParserDispInfo, CuvidParserParams, CuvidPicParams,
-    CuvidProcParams, CuvidReconfigureDecoderInfo, CuvidShortRect, CuvidSourceDataPacket,
-    NvcuvidLib, codec_to_cuda,
+    CUDA_VIDEO_SURFACE_FORMAT_NV16, CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_P216,
+    CUDA_VIDEO_SURFACE_FORMAT_YUV444, CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
+    CUVID_DECODE_STATUS_ERROR, CUVID_DECODE_STATUS_ERROR_CONCEALED,
+    CUVID_DECODE_STATUS_IN_PROGRESS, CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS,
+    CUVID_PKT_DISCONTINUITY, CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP,
+    CuVideoDecoder, CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoChromaFormat,
+    CudaVideoCodec, CudaVideoSurfaceFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo,
+    CuvidDecodeStatus, CuvidGetDecodeStatus, CuvidIntRect, CuvidParserDispInfo, CuvidParserParams,
+    CuvidPicParams, CuvidProcParams, CuvidReconfigureDecoderInfo, CuvidShortRect,
+    CuvidSourceDataPacket, NvcuvidLib, codec_to_cuda,
 };
 use super::surface_pool::CudaSurfacePool;
 
@@ -1195,7 +1195,11 @@ fn build_plane_copy_plans(
     let (y_copy_row_bytes, uv_copy_row_bytes) =
         copy_row_bytes_420(frame.width, frame.bytes_per_sample)?;
     let y_rows = frame.height as usize;
-    let uv_rows = frame.height.div_ceil(2) as usize;
+    let uv_rows = if frame.chroma_format == CUDA_VIDEO_CHROMA_FORMAT_422 {
+        frame.height as usize
+    } else {
+        frame.height.div_ceil(2) as usize
+    };
     let specs = [
         (planes[0], y_copy_row_bytes, y_rows, "Y"),
         (planes[1], uv_copy_row_bytes, uv_rows, "UV"),
@@ -2150,6 +2154,8 @@ fn estimated_decode_surface_bytes(
     let luma_pixels = w.checked_mul(h)?;
     match pixel_format {
         PixelFormat::Nv12 | PixelFormat::Iyuv => w.checked_mul(h / 2)?.checked_mul(3),
+        PixelFormat::Nv16 => luma_pixels.checked_mul(2),
+        PixelFormat::P210 => luma_pixels.checked_mul(4),
         PixelFormat::P010 | PixelFormat::P012 | PixelFormat::Yuv444P8 => luma_pixels.checked_mul(3),
         PixelFormat::Yuv444P10 | PixelFormat::Yuv444P12 => luma_pixels.checked_mul(6),
         PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgba10 | PixelFormat::Bgra10 => {
@@ -2192,6 +2198,16 @@ fn decode_pixel_format_params(
             10,
             CUDA_VIDEO_SURFACE_FORMAT_P016,
         )),
+        PixelFormat::Nv16 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_422,
+            8,
+            CUDA_VIDEO_SURFACE_FORMAT_NV16,
+        )),
+        PixelFormat::P210 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_422,
+            10,
+            CUDA_VIDEO_SURFACE_FORMAT_P216,
+        )),
         PixelFormat::Yuv444P8 => Ok((
             CUDA_VIDEO_CHROMA_FORMAT_444,
             8,
@@ -2213,7 +2229,7 @@ fn decode_pixel_format_params(
             CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
         )),
         other => Err(MediaError::Unsupported(format!(
-            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, P012, Yuv444P8, Yuv444P10, or Yuv444P12"
+            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, P012, Nv16, P210, Yuv444P8, Yuv444P10, or Yuv444P12"
         ))),
     }
 }
@@ -2253,10 +2269,11 @@ fn validate_stream_chroma(
     configured_format: PixelFormat,
 ) -> Result<CudaVideoSurfaceFormat, MediaError> {
     if stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_420
+        && stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_422
         && stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_444
     {
         return Err(MediaError::Unsupported(format!(
-            "nvdec chroma format {stream_chroma} ({}) is unsupported (only 4:2:0 and 4:4:4 are supported)",
+            "nvdec chroma format {stream_chroma} ({}) is unsupported (only 4:2:0, 4:2:2 and 4:4:4 are supported)",
             chroma_format_name(stream_chroma)
         )));
     }
@@ -2276,7 +2293,7 @@ const fn chroma_format_name(chroma: CudaVideoChromaFormat) -> &'static str {
     match chroma {
         0 => "monochrome",
         CUDA_VIDEO_CHROMA_FORMAT_420 => "4:2:0",
-        2 => "4:2:2",
+        CUDA_VIDEO_CHROMA_FORMAT_422 => "4:2:2",
         CUDA_VIDEO_CHROMA_FORMAT_444 => "4:4:4",
         _ => "unknown",
     }
