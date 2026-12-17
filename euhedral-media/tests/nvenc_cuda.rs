@@ -1,0 +1,1144 @@
+//! Live GPU integration tests for `NvencEncoder` and `NvencBitstreamLocker` (`feature = "nvenc"`).
+//!
+//! When CUDA or `libnvidia-encode` / `nvEncodeAPI64.dll` is unavailable and
+//! `EUHEDRAL_DEVICE_REQUIRED` is not set, tests print a skip line and return cleanly. When
+//! `EUHEDRAL_DEVICE_REQUIRED` is set (as under `bazel test --config=gpu`), any skip panics so GPU
+//! CI fails closed.
+
+#![cfg(feature = "nvenc")]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "GPU hardware tests poll asynchronous device and lattice completion with a hang guard"
+)]
+#![allow(
+    clippy::disallowed_types,
+    reason = "test harness collects lock outcomes delivered from lattice worker callbacks"
+)]
+
+use std::collections::VecDeque;
+use std::fmt::Display;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use euhedral_core::config::LatticeConfig;
+use euhedral_core::control_plane::ControlPlaneLattice;
+use euhedral_core::generics::LatticeSource;
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_gpu::cuda::CudaGpu;
+use euhedral_gpu::{StreamOptions, open_shared_lanes};
+use euhedral_graph::LaneId;
+use euhedral_media::nvenc::{NvencConfig, NvencEncoder, NvencSurfaceRegistration};
+use euhedral_media::{
+    AccessUnit, ColorInfo, CompletionClock, CompletionClockConfig, EncodeConfig, EncodeInput,
+    EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning, KeyFrameLockRunner,
+    LockOutcome, MediaBuf, MediaBufPool, MediaError, MultiPassMode, PixelFormat, RateControl,
+    Rational, SplitFrameMode, SurfaceLayout, Timestamp, VideoCodec, VideoEncoder,
+};
+
+#[cfg(feature = "nvdec")]
+use euhedral_gpu::{Lane, LaneEnqueue};
+#[cfg(feature = "nvdec")]
+use euhedral_graph::{Clock, LanePool, Marker};
+#[cfg(feature = "nvdec")]
+use euhedral_media::nvdec::{CudaSurfaceMemoryMode, CudaSurfacePool, NvdecConfig, NvdecDecoder};
+#[cfg(feature = "nvdec")]
+use euhedral_media::{
+    DecodeOutput, DecodeSession, EncodedPacket, SurfaceMemory, SurfacePool, SurfacePoolSpec,
+    VideoFormat,
+};
+
+const HANG_GUARD: Duration = Duration::from_secs(10);
+
+fn skip(reason: impl Display) {
+    eprintln!("DEVICE-TEST-SKIPPED: {reason}");
+    assert!(
+        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
+        "EUHEDRAL_DEVICE_REQUIRED is set and the test would have skipped: {reason}"
+    );
+}
+
+fn open_gpu() -> Option<Arc<CudaGpu>> {
+    match CudaGpu::open(0) {
+        Ok(gpu) => Some(gpu),
+        Err(err) => {
+            skip(format_args!("no CUDA device: {err}"));
+            None
+        }
+    }
+}
+
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(
+            start.elapsed() < HANG_GUARD,
+            "timed out after {HANG_GUARD:?} waiting for {what}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn solid_nv12_frame(width: u32, height: u32, y_val: u8, u_val: u8, v_val: u8) -> Vec<u8> {
+    let y_bytes = (width * height) as usize;
+    let uv_bytes = (width * height / 2) as usize;
+    let mut buf = vec![y_val; y_bytes + uv_bytes];
+    for chunk in buf[y_bytes..].chunks_exact_mut(2) {
+        chunk[0] = u_val;
+        chunk[1] = v_val;
+    }
+    buf
+}
+
+const TEST_WIDTH: u32 = 256;
+const TEST_HEIGHT: u32 = 128;
+
+fn encode_config_test(codec: VideoCodec, buffers: usize) -> EncodeConfig {
+    EncodeConfig {
+        codec,
+        width: TEST_WIDTH,
+        height: TEST_HEIGHT,
+        pixel_format: PixelFormat::Nv12,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        preset: EncodePreset::P4,
+        tuning: EncodeTuning::LowLatency,
+        rate_control: RateControl::Cbr {
+            bitrate_kbps: 2_000,
+        },
+        vbv_seconds: 0.25,
+        gop_length: 30,
+        b_frames: 0,
+        repeat_headers_on_idr: true,
+        split_frame: SplitFrameMode::Disabled,
+        multipass: MultiPassMode::Disabled,
+        bitstream_buffers: buffers,
+    }
+}
+
+fn fast_clock() -> CompletionClock {
+    CompletionClock::new(CompletionClockConfig {
+        seed: Duration::ZERO,
+        margin: Duration::ZERO,
+        ..CompletionClockConfig::default()
+    })
+    .expect("valid test completion clock")
+}
+
+fn start_lock_lattice(
+    name: &str,
+    key_id: u64,
+) -> (Arc<ControlPlaneLattice>, Arc<KeyFrameLockRunner>) {
+    let mut cfg = LatticeConfig::with_executor(DefaultExecutor::new());
+    cfg.name = name.into();
+    let lattice = ControlPlaneLattice::new(cfg).expect("create control plane lattice");
+    let runner = KeyFrameLockRunner::new(key_id);
+    let source: Arc<dyn LatticeSource> = runner.clone();
+    lattice
+        .add_upstream(source)
+        .expect("attach KeyFrameLockRunner to lattice");
+    (lattice, runner)
+}
+
+fn has_annex_b_start_code(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == [0x00, 0x00, 0x00, 0x01])
+        || bytes.windows(3).any(|w| w == [0x00, 0x00, 0x01])
+}
+
+/// Pumps pending locks through `runner` and collects finished `AccessUnit`s via `on_lock_done`.
+fn drain_session_locks(
+    session: &mut EncodeSession<NvencEncoder>,
+    runner: &Arc<KeyFrameLockRunner>,
+    inbox: &Arc<Mutex<VecDeque<LockOutcome>>>,
+    expected: usize,
+) -> Vec<AccessUnit> {
+    let mut consumed = Vec::new();
+    let mut units = Vec::with_capacity(expected);
+    wait_for(
+        "NVENC EncodeSession + KeyFrameLockRunner completions",
+        || {
+            consumed.clear();
+            session.encoder_mut().poll_input_consumed(&mut consumed);
+            for &(tag, ts) in &consumed {
+                session.mark_input_consumed(tag, ts);
+            }
+
+            while let Some(outcome) = inbox.lock().expect("lock").pop_front() {
+                let done = session.on_lock_done(outcome);
+                let au = done.result.expect("bitstream lock must succeed");
+                units.push(au);
+            }
+
+            let now = Instant::now();
+            let sink = Arc::clone(inbox);
+            let _ = session.pump_locks(now, runner.as_ref(), move |outcome| {
+                sink.lock().expect("lock").push_back(outcome);
+            });
+
+            units.len() >= expected
+        },
+    );
+    units
+}
+
+#[test]
+fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-h264", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+
+    let encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig::default(),
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let (lattice, runner) = start_lock_lattice("nvenc-h264-test", 0xA1B2_C3D4);
+    let buf_pool = Arc::new(MediaBufPool::new(8, 16 * 1024).expect("buf pool"));
+    let mut session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+
+    let cfg = encode_config_test(VideoCodec::H264, 4);
+    let headers = session
+        .configure(&cfg)
+        .expect("configure H.264 256x128 NV12")
+        .to_vec();
+    assert!(
+        !headers.is_empty(),
+        "H.264 sequence headers must be non-empty"
+    );
+    assert!(
+        has_annex_b_start_code(&headers),
+        "H.264 sequence headers must contain Annex-B start codes"
+    );
+
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let y_values = [200u8, 160u8, 100u8];
+    for (idx, &y) in y_values.iter().enumerate() {
+        let input = EncodeInput::Host {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            stride: TEST_WIDTH,
+            pixel_format: PixelFormat::Nv12,
+            data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, y, 128, 128)),
+        };
+        let meta = EncodeMeta {
+            tag: idx as u64 + 1,
+            pts: Timestamp((idx as i64 + 1) * 1000),
+            force_idr: idx == 0,
+        };
+        let status = session
+            .submit(input, meta, Instant::now())
+            .expect("submit H.264 host frame");
+        assert_eq!(status, EncodeStatus::Queued);
+    }
+
+    let units = drain_session_locks(&mut session, &runner, &inbox, 3);
+    assert_eq!(units.len(), 3);
+    assert!(units[0].key, "first frame must be marked key/IDR");
+    assert!(!units[1].key, "second frame must be P frame");
+    assert!(!units[2].key, "third frame must be P frame");
+    for (idx, au) in units.iter().enumerate() {
+        assert_eq!(au.pts, Timestamp((idx as i64 + 1) * 1000));
+        assert!(
+            !au.data.is_empty(),
+            "encoded frame {idx} must have non-empty payload"
+        );
+        assert!(
+            has_annex_b_start_code(au.data.as_slice()),
+            "encoded H.264 frame {idx} must carry Annex-B start code"
+        );
+    }
+    assert_eq!(session.free_buffer_count(), 4);
+
+    // Dynamic bitrate reconfiguration.
+    session
+        .reconfigure_bitrate(RateControl::Cbr {
+            bitrate_kbps: 4_000,
+        })
+        .expect("reconfigure CBR bitrate");
+
+    // Flush and encode another IDR cleanly.
+    session.flush();
+    let post_flush_input = EncodeInput::Host {
+        width: TEST_WIDTH,
+        height: TEST_HEIGHT,
+        stride: TEST_WIDTH,
+        pixel_format: PixelFormat::Nv12,
+        data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, 80, 128, 128)),
+    };
+    let status = session
+        .submit(
+            post_flush_input,
+            EncodeMeta {
+                tag: 99,
+                pts: Timestamp(99_000),
+                force_idr: true,
+            },
+            Instant::now(),
+        )
+        .expect("submit after reconfigure and flush");
+    assert_eq!(status, EncodeStatus::Queued);
+
+    let post_units = drain_session_locks(&mut session, &runner, &inbox, 1);
+    assert_eq!(post_units.len(), 1);
+    assert!(post_units[0].key);
+    assert!(has_annex_b_start_code(post_units[0].data.as_slice()));
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(session);
+}
+
+#[test]
+fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-refusal", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+
+    let mut encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig::default(),
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    // Unconfigured submit returns input untouched.
+    let sentinel = vec![0x5Au8; 64];
+    let (returned, err) = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: TEST_WIDTH,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(sentinel.clone()),
+            },
+            EncodeMeta {
+                tag: 1,
+                pts: Timestamp(1),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect_err("unconfigured submit must fail");
+    assert!(matches!(err, MediaError::InvalidConfig(_)));
+    match returned {
+        EncodeInput::Host { data, .. } => assert_eq!(data.as_slice(), sentinel.as_slice()),
+        other => panic!("expected Host input untouched, got {other:?}"),
+    }
+
+    // Configure a working H.264 256x128 NV12 session.
+    let good_cfg = encode_config_test(VideoCodec::H264, 2);
+    let headers = encoder.configure(&good_cfg).expect("initial configure");
+    assert!(!headers.is_empty());
+
+    // Invalid host stride (< width) returns input untouched.
+    let short_payload = vec![0xA5u8; 32];
+    let (returned, err) = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: 32,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(short_payload.clone()),
+            },
+            EncodeMeta {
+                tag: 2,
+                pts: Timestamp(2),
+                force_idr: false,
+            },
+            0,
+        )
+        .expect_err("stride < width must fail");
+    assert!(matches!(err, MediaError::Layout(_)));
+    match returned {
+        EncodeInput::Host { stride, data, .. } => {
+            assert_eq!(stride, 32);
+            assert_eq!(data.as_slice(), short_payload.as_slice());
+        }
+        other => panic!("expected Host input untouched, got {other:?}"),
+    }
+
+    // Truncated host buffer returns input untouched.
+    let truncated = vec![0x3Cu8; 100];
+    let (returned, err) = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: TEST_WIDTH,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(truncated.clone()),
+            },
+            EncodeMeta {
+                tag: 3,
+                pts: Timestamp(3),
+                force_idr: false,
+            },
+            0,
+        )
+        .expect_err("truncated buffer must fail");
+    assert!(matches!(err, MediaError::InvalidConfig(_)));
+    match returned {
+        EncodeInput::Host { data, .. } => assert_eq!(data.as_slice(), truncated.as_slice()),
+        other => panic!("expected Host input untouched, got {other:?}"),
+    }
+
+    // Unregistered surface slot returns input untouched.
+    let (returned, err) = encoder
+        .submit(
+            EncodeInput::RegisteredSurface {
+                slot: 7,
+                wait_marker: None,
+            },
+            EncodeMeta {
+                tag: 4,
+                pts: Timestamp(4),
+                force_idr: false,
+            },
+            0,
+        )
+        .expect_err("unregistered slot must fail");
+    assert!(matches!(err, MediaError::InvalidConfig(_)));
+    assert!(matches!(
+        returned,
+        EncodeInput::RegisteredSurface { slot: 7, .. }
+    ));
+
+    // Failed configure (VP9, 10-bit H.264, B-frames > 0, odd NV12 dimensions) preserves prior session.
+    let bad_vp9 = encode_config_test(VideoCodec::Vp9, 2);
+    assert!(matches!(
+        encoder.configure(&bad_vp9),
+        Err(MediaError::Unsupported(_))
+    ));
+
+    let bad_10bit_h264 = EncodeConfig {
+        pixel_format: PixelFormat::P010,
+        ..good_cfg.clone()
+    };
+    assert!(matches!(
+        encoder.configure(&bad_10bit_h264),
+        Err(MediaError::Unsupported(_))
+    ));
+
+    let bad_bframes = EncodeConfig {
+        b_frames: 2,
+        ..good_cfg.clone()
+    };
+    assert!(matches!(
+        encoder.configure(&bad_bframes),
+        Err(MediaError::Unsupported(_))
+    ));
+
+    let bad_odd = EncodeConfig {
+        width: 255,
+        height: 127,
+        ..good_cfg.clone()
+    };
+    assert!(matches!(
+        encoder.configure(&bad_odd),
+        Err(MediaError::InvalidConfig(_))
+    ));
+
+    // Duplicate registration slot or duplicate device_ptr refuses without disturbing existing state.
+    let layout =
+        SurfaceLayout::with_pitch(TEST_WIDTH, TEST_HEIGHT, PixelFormat::Nv12, 512).expect("layout");
+    assert!(matches!(
+        encoder.register_surfaces(&[
+            NvencSurfaceRegistration {
+                slot: 0,
+                device_ptr: 0x1000,
+                layout,
+            },
+            NvencSurfaceRegistration {
+                slot: 0,
+                device_ptr: 0x2000,
+                layout,
+            },
+        ]),
+        Err(MediaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        encoder.register_surfaces(&[
+            NvencSurfaceRegistration {
+                slot: 0,
+                device_ptr: 0x1000,
+                layout,
+            },
+            NvencSurfaceRegistration {
+                slot: 1,
+                device_ptr: 0x1000,
+                layout,
+            },
+        ]),
+        Err(MediaError::InvalidConfig(_))
+    ));
+
+    assert_eq!(encoder.configured(), Some(&good_cfg));
+    assert_eq!(encoder.bitstream_buffer_count(), 2);
+
+    // Prior working session must still encode and lock cleanly.
+    let status = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: TEST_WIDTH,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, 180, 128, 128)),
+            },
+            EncodeMeta {
+                tag: 5,
+                pts: Timestamp(5000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("prior working session must still submit");
+    assert_eq!(status, EncodeStatus::Queued);
+
+    let mut out = Vec::new();
+    let _wait = encoder
+        .locker()
+        .lock_bitstream(0, &mut out)
+        .expect("prior working session must still lock bitstream");
+    assert!(has_annex_b_start_code(&out));
+
+    // HighQuality tuning clears preset lookahead/B-frame reorder so 1:1 submit/lock produces
+    // `EncodeStatus::Queued` immediately without `NV_ENC_ERR_NEED_MORE_INPUT`.
+    let hq_cfg = EncodeConfig {
+        tuning: EncodeTuning::HighQuality,
+        preset: EncodePreset::P7,
+        ..good_cfg
+    };
+    encoder
+        .configure(&hq_cfg)
+        .expect("configure HighQuality P7");
+    let status = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: TEST_WIDTH,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, 140, 128, 128)),
+            },
+            EncodeMeta {
+                tag: 6,
+                pts: Timestamp(6000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("HighQuality P7 submit must succeed without lookahead stall");
+    assert_eq!(status, EncodeStatus::Queued);
+    let _wait = encoder
+        .locker()
+        .lock_bitstream(0, &mut out)
+        .expect("HighQuality P7 lock must succeed");
+    assert!(has_annex_b_start_code(&out));
+}
+
+#[test]
+fn nvenc_mid_flight_drop_and_worker_lifetime_safety() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-drop", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+
+    let mut encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig::default(),
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let cfg = encode_config_test(VideoCodec::H264, 2);
+    encoder.configure(&cfg).expect("configure");
+    let locker = encoder.locker();
+
+    // Submit a frame and immediately drop `NvencEncoder` BEFORE locking the bitstream.
+    // Because `NvencBitstreamLocker` holds `Arc<NvencSessionInner>`, the session and bitstream
+    // buffer must remain valid until the locker finishes and drops!
+    let status = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: TEST_WIDTH,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, 150, 128, 128)),
+            },
+            EncodeMeta {
+                tag: 42,
+                pts: Timestamp(42_000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("submit before drop");
+    assert_eq!(status, EncodeStatus::Queued);
+
+    drop(encoder);
+
+    let mut bytes = Vec::new();
+    let _wait = locker
+        .lock_bitstream(0, &mut bytes)
+        .expect("in-flight locker must still complete after NvencEncoder dropped");
+    assert!(has_annex_b_start_code(&bytes));
+    drop(locker);
+}
+
+#[cfg(feature = "nvdec")]
+fn upload_solid_nv12_to_surface(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<euhedral_gpu::cuda::CudaQueue>,
+    surface: &euhedral_media::VideoSurface,
+    y_val: u8,
+    u_val: u8,
+    v_val: u8,
+) -> Marker {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let y_plane = surface.layout.pitched.plane(0).expect("Y plane");
+    let uv_plane = surface.layout.pitched.plane(1).expect("UV plane");
+    let y_pitch = y_plane.pitch() as usize;
+    let y_rows = y_plane.rows() as usize;
+    let uv_pitch = uv_plane.pitch() as usize;
+    let uv_rows = uv_plane.rows() as usize;
+
+    let y_host = vec![y_val; y_pitch * y_rows];
+    let mut uv_host = vec![0u8; uv_pitch * uv_rows];
+    for row in 0..uv_rows {
+        let row_slice =
+            &mut uv_host[row * uv_pitch..row * uv_pitch + uv_plane.row_bytes() as usize];
+        for pair in row_slice.chunks_exact_mut(2) {
+            pair[0] = u_val;
+            pair[1] = v_val;
+        }
+    }
+
+    let ((), marker) = lane
+        .submit_marked_after(&[], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `y_host` and `uv_host` stay alive until `marker` retires below.
+            unsafe {
+                q.copy_to_device(base + y_plane.offset(), y_host.as_ptr(), y_host.len())?;
+                q.copy_to_device(base + uv_plane.offset(), uv_host.as_ptr(), uv_host.len())?;
+            }
+            Ok(())
+        })
+        .expect("enqueue NV12 upload");
+
+    wait_for("NV12 surface upload marker", || lanes.reached(marker));
+    marker
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvenc_hevc_and_av1_registered_cuda_surface_pool_with_cross_lane_marker() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("nvenc-upload", StreamOptions::default()),
+            ("nvenc-encode", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let upload_lane = lanes.pool.lane(LaneId(0)).expect("upload lane").clone();
+
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate CUDA surface pool");
+
+    for codec in [VideoCodec::Hevc, VideoCodec::Av1] {
+        let mut encoder = match NvencEncoder::new(
+            Arc::clone(&gpu),
+            Arc::clone(&lanes.pool),
+            LaneId(1),
+            NvencConfig {
+                host_staging_slots: 0,
+                ..NvencConfig::default()
+            },
+        ) {
+            Ok(enc) => enc,
+            Err(MediaError::BackendUnavailable(reason)) => {
+                skip(format_args!("NVENC unavailable: {reason}"));
+                return;
+            }
+            Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+        };
+
+        let cfg = EncodeConfig {
+            codec,
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            rate: Rational::new(30, 1),
+            color: ColorInfo::BT709,
+            preset: EncodePreset::P4,
+            tuning: EncodeTuning::LowLatency,
+            rate_control: RateControl::Vbr {
+                average_kbps: 2_000,
+                max_kbps: 4_000,
+                target_quality: 24,
+                max_qp: 40,
+            },
+            vbv_seconds: 0.25,
+            gop_length: 30,
+            b_frames: 0,
+            repeat_headers_on_idr: true,
+            split_frame: SplitFrameMode::Disabled,
+            multipass: MultiPassMode::Disabled,
+            bitstream_buffers: 2,
+        };
+        let headers = encoder
+            .configure(&cfg)
+            .unwrap_or_else(|e| panic!("configure {codec:?}: {e}"));
+        assert!(
+            !headers.is_empty(),
+            "{codec:?} sequence headers must be non-empty"
+        );
+
+        encoder
+            .register_cuda_surface_pool(&pool)
+            .expect("register CudaSurfacePool");
+        assert_eq!(encoder.registered_surface_count(), 2);
+
+        let surface = pool.try_acquire().expect("acquire surface");
+        let upload_marker =
+            upload_solid_nv12_to_surface(&lanes.queues, &upload_lane, &surface, 180, 128, 128);
+
+        let status = encoder
+            .submit(
+                EncodeInput::RegisteredSurface {
+                    slot: surface.slot,
+                    wait_marker: Some(upload_marker),
+                },
+                EncodeMeta {
+                    tag: 1,
+                    pts: Timestamp(1000),
+                    force_idr: true,
+                },
+                0,
+            )
+            .unwrap_or_else(|(_, e)| panic!("submit {codec:?} registered surface: {e}"));
+        assert_eq!(status, EncodeStatus::Queued);
+
+        let mut bitstream = Vec::new();
+        let _wait = encoder
+            .locker()
+            .lock_bitstream(0, &mut bitstream)
+            .unwrap_or_else(|e| panic!("lock {codec:?} bitstream: {e}"));
+        assert!(
+            !bitstream.is_empty(),
+            "{codec:?} encoded bitstream must be non-empty"
+        );
+        if codec == VideoCodec::Hevc {
+            assert!(
+                has_annex_b_start_code(&bitstream),
+                "HEVC bitstream must carry Annex-B start codes"
+            );
+        }
+
+        let mut consumed = Vec::new();
+        wait_for("input consumed marker", || {
+            encoder.poll_input_consumed(&mut consumed);
+            !consumed.is_empty()
+        });
+        assert_eq!(consumed[0].0, 1);
+
+        drop(surface);
+    }
+}
+
+#[cfg(feature = "nvdec")]
+fn read_luma_average(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<euhedral_gpu::cuda::CudaQueue>,
+    surface: &euhedral_media::VideoSurface,
+    ready: Marker,
+) -> f64 {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let y_plane = surface.layout.pitched.plane(0).expect("Y plane");
+    let pitch = y_plane.pitch() as usize;
+    let row_bytes = y_plane.row_bytes() as usize;
+    let rows = y_plane.rows() as usize;
+    let mut host = vec![0u8; pitch * rows];
+    let ((), copied) = lane
+        .submit_marked_after(&[ready], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `host` stays alive until `copied` retires and `base + offset` covers
+            // `pitch * rows` bytes of the decoded surface.
+            unsafe {
+                q.copy_to_host(host.as_mut_ptr(), base + y_plane.offset(), host.len())
+            }
+        })
+        .expect("enqueue Y-plane readback");
+    wait_for("Y-plane readback marker", || lanes.reached(copied));
+
+    let mut sum: u64 = 0;
+    let mut count: u64 = 0;
+    for row in 0..rows {
+        let slice = &host[row * pitch..row * pitch + row_bytes];
+        for &px in slice {
+            sum += u64::from(px);
+            count += 1;
+        }
+    }
+    sum as f64 / count as f64
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("rt-nvenc", StreamOptions::default()),
+            ("rt-nvdec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+
+    let encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig::default(),
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 4,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate decode surface pool");
+
+    let decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(1),
+        Arc::clone(&dec_pool),
+        Clock::wall(),
+        NvdecConfig::default(),
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("NVDEC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    let (lattice, runner) = start_lock_lattice("nvenc-nvdec-rt", 0xCAFE_BABE);
+    let buf_pool = Arc::new(MediaBufPool::new(8, 32 * 1024).expect("buf pool"));
+    let mut enc_session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+
+    let enc_cfg = EncodeConfig {
+        codec: VideoCodec::H264,
+        width: TEST_WIDTH,
+        height: TEST_HEIGHT,
+        pixel_format: PixelFormat::Nv12,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        preset: EncodePreset::P4,
+        tuning: EncodeTuning::LowLatency,
+        rate_control: RateControl::ConstQp {
+            qp_i: 18,
+            qp_p: 18,
+            qp_b: 18,
+        },
+        vbv_seconds: 0.0,
+        gop_length: 30,
+        b_frames: 0,
+        repeat_headers_on_idr: true,
+        split_frame: SplitFrameMode::Disabled,
+        multipass: MultiPassMode::Disabled,
+        bitstream_buffers: 4,
+    };
+    let headers = enc_session
+        .configure(&enc_cfg)
+        .expect("configure H.264 ConstQp")
+        .to_vec();
+    assert!(has_annex_b_start_code(&headers));
+
+    let expected_y = [200u8, 128u8, 60u8];
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    for (idx, &y) in expected_y.iter().enumerate() {
+        let input = EncodeInput::Host {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            stride: TEST_WIDTH,
+            pixel_format: PixelFormat::Nv12,
+            data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, y, 128, 128)),
+        };
+        let meta = EncodeMeta {
+            tag: idx as u64 + 1,
+            pts: Timestamp((idx as i64 + 1) * 1000),
+            force_idr: idx == 0,
+        };
+        let status = enc_session
+            .submit(input, meta, Instant::now())
+            .expect("submit frame for round-trip");
+        assert_eq!(status, EncodeStatus::Queued);
+    }
+
+    let encoded_units = drain_session_locks(&mut enc_session, &runner, &inbox, 3);
+    assert_eq!(encoded_units.len(), 3);
+
+    // Feed encoded Annex-B access units directly into NvdecDecoder + DecodeSession.
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    let dec_fmt = VideoFormat {
+        codec: VideoCodec::H264,
+        width: TEST_WIDTH,
+        height: TEST_HEIGHT,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        pixel_format: PixelFormat::Nv12,
+        codec_config: headers,
+    };
+    dec_session
+        .configure(&dec_fmt)
+        .expect("configure NVDEC 256x128 H.264");
+
+    let mut dec_out = Vec::new();
+    let mut decoded_avgs = Vec::new();
+    for au in encoded_units {
+        let pkt = EncodedPacket {
+            pts: au.pts,
+            dts: au.pts,
+            key: au.key,
+            data: au.data,
+        };
+        dec_session
+            .feed(pkt, &mut dec_out)
+            .expect("feed NVDEC packet");
+        let mut got = None;
+        wait_for("NVDEC decoded picture", || {
+            dec_session.advance(&mut dec_out).expect("advance NVDEC");
+            for item in dec_out.drain(..) {
+                if let DecodeOutput::Picture(pic) = item {
+                    got = Some(pic);
+                    return true;
+                }
+            }
+            false
+        });
+        let pic = got.expect("decoded picture");
+        let ready = pic.ready.expect("decode ready marker");
+        let avg_y = read_luma_average(&lanes.queues, &dec_lane, &pic.surface, ready);
+        decoded_avgs.push((pic.pts, avg_y));
+        drop(pic);
+    }
+
+    assert_eq!(decoded_avgs.len(), 3);
+    for (idx, (&exp_y, &(pts, avg_y))) in expected_y.iter().zip(decoded_avgs.iter()).enumerate() {
+        assert_eq!(pts, Timestamp((idx as i64 + 1) * 1000));
+        let diff = (avg_y - f64::from(exp_y)).abs();
+        assert!(
+            diff <= 3.0,
+            "round-trip frame {idx}: expected Y ~= {exp_y}, got average {avg_y:.2} (diff {diff:.2})"
+        );
+    }
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+    drop(enc_session);
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvenc_register_overlap_failure_preserves_slots_and_incompatible_configure_clears_stale_descs() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("nvenc-overlap-up", StreamOptions::default()),
+            ("nvenc-overlap-enc", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let upload_lane = lanes.pool.lane(LaneId(0)).expect("upload lane").clone();
+
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate CUDA surface pool");
+
+    let mut encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(1),
+        NvencConfig {
+            host_staging_slots: 0,
+            ..NvencConfig::default()
+        },
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let cfg_256 = encode_config_test(VideoCodec::H264, 2);
+    encoder.configure(&cfg_256).expect("configure 256x128");
+    encoder
+        .register_cuda_surface_pool(&pool)
+        .expect("register initial pool");
+    assert_eq!(encoder.registered_surface_count(), 2);
+
+    // Overlap slot 0's valid device_ptr with an invalid non-CUDA address so `nvEncRegisterResource`
+    // fails mid-batch; prior registrations must remain intact and usable.
+    let ptr0 = pool.slot_device_ptr(0).expect("slot 0 ptr");
+    let layout0 = pool.slot_layout(0).expect("slot 0 layout");
+    let overlap_err = encoder
+        .register_surfaces(&[
+            NvencSurfaceRegistration {
+                slot: 0,
+                device_ptr: ptr0,
+                layout: layout0,
+            },
+            NvencSurfaceRegistration {
+                slot: 1,
+                device_ptr: 0x1000,
+                layout: layout0,
+            },
+        ])
+        .expect_err("registering invalid CUDA pointer must fail");
+    assert!(
+        matches!(
+            overlap_err,
+            MediaError::Driver { .. } | MediaError::InvalidConfig(_)
+        ),
+        "expected driver/config error on bogus pointer, got {overlap_err:?}"
+    );
+    assert_eq!(
+        encoder.registered_surface_count(),
+        2,
+        "failed overlapping register_surfaces must preserve prior registrations"
+    );
+
+    let surface = pool.try_acquire().expect("acquire surface");
+    let upload_marker =
+        upload_solid_nv12_to_surface(&lanes.queues, &upload_lane, &surface, 175, 128, 128);
+    let status = encoder
+        .submit(
+            EncodeInput::RegisteredSurface {
+                slot: surface.slot,
+                wait_marker: Some(upload_marker),
+            },
+            EncodeMeta {
+                tag: 1,
+                pts: Timestamp(1000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("preserved registration must still submit cleanly");
+    assert_eq!(status, EncodeStatus::Queued);
+    let mut bitstream = Vec::new();
+    let _wait = encoder
+        .locker()
+        .lock_bitstream(0, &mut bitstream)
+        .expect("preserved registration must still lock bitstream");
+    assert!(has_annex_b_start_code(&bitstream));
+    drop(surface);
+
+    // Reconfiguring to an incompatible resolution must clear saved surface_descs so returning to
+    // the original resolution later does NOT resurrect stale pointers.
+    let cfg_320 = EncodeConfig {
+        width: 320,
+        height: 192,
+        ..cfg_256.clone()
+    };
+    encoder
+        .configure(&cfg_320)
+        .expect("configure incompatible 320x192");
+    assert_eq!(encoder.registered_surface_count(), 0);
+
+    encoder
+        .configure(&cfg_256)
+        .expect("reconfigure back to 256x128");
+    assert_eq!(
+        encoder.registered_surface_count(),
+        0,
+        "stale surface_descs must not be resurrected after an incompatible configure"
+    );
+    let (returned, err) = encoder
+        .submit(
+            EncodeInput::RegisteredSurface {
+                slot: 0,
+                wait_marker: None,
+            },
+            EncodeMeta {
+                tag: 2,
+                pts: Timestamp(2000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect_err("stale slot 0 must be refused until re-registered");
+    assert!(matches!(err, MediaError::InvalidConfig(_)));
+    assert!(matches!(
+        returned,
+        EncodeInput::RegisteredSurface { slot: 0, .. }
+    ));
+}
