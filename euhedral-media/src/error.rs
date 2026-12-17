@@ -29,6 +29,8 @@ pub enum MediaError {
         code: i32,
         message: String,
     },
+    /// Native media backend library or required symbols are unavailable on this system.
+    BackendUnavailable(String),
     /// Underlying GPU operation failed.
     Gpu(GpuError),
     /// Backing memory allocation or registration failed.
@@ -51,6 +53,7 @@ impl fmt::Display for MediaError {
                 code,
                 message,
             } => write!(f, "media driver error in {call} ({code}): {message}"),
+            Self::BackendUnavailable(msg) => write!(f, "media backend unavailable: {msg}"),
             Self::Gpu(err) => write!(f, "gpu error: {err}"),
             Self::Memory(msg) => write!(f, "media memory error: {msg}"),
             Self::Layout(err) => write!(f, "surface layout error: {err}"),

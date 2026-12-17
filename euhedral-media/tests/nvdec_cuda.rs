@@ -1,0 +1,604 @@
+//! Live GPU integration tests for `CudaSurfacePool` and `NvdecDecoder` (`feature = "nvdec"`).
+//!
+//! When CUDA or `libnvcuvid` is unavailable and `EUHEDRAL_DEVICE_REQUIRED` is not set, tests print
+//! a skip line and return cleanly. When `EUHEDRAL_DEVICE_REQUIRED` is set (as under
+//! `bazel test --config=gpu`), any skip panics so GPU CI fails closed.
+
+#![cfg(feature = "nvdec")]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "GPU hardware tests poll asynchronous device completion with a hang guard"
+)]
+
+use std::fmt::Display;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
+use euhedral_gpu::{Lane, LaneEnqueue, StreamOptions, open_shared_lanes};
+use euhedral_graph::testing::{FakeTimeline, StepClock};
+use euhedral_graph::{Clock, LaneId, LanePool, Marker};
+use euhedral_media::nvdec::{
+    CudaSurfaceMemoryMode, CudaSurfacePool, DEFAULT_VMM_PITCH_ALIGNMENT, NvdecConfig, NvdecDecoder,
+};
+use euhedral_media::{
+    ColorInfo, DecodeOutput, DecodeSession, EncodedPacket, MediaBuf, MediaError, PixelFormat,
+    Rational, SurfaceMemory, SurfacePool, SurfacePoolSpec, Timestamp, VideoCodec, VideoDecoder,
+    VideoFormat,
+};
+
+/// 64x64 Baseline H.264 Annex-B IDR frame with solid luma Y = 200 (U = V = 128).
+const H264_FRAME_0: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x42, 0x68, 0x40, 0x00, 0x00, 0x03, 0x00,
+    0x40, 0x00, 0x00, 0x0f, 0x03, 0xc5, 0x8b, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x06, 0xcb,
+    0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3f, 0x26, 0x28, 0x00, 0x08, 0xef, 0x49, 0xc9, 0xc9,
+    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xe0,
+];
+
+/// 64x64 Baseline H.264 Annex-B IDR frame with solid luma Y = 128 (U = V = 128).
+const H264_FRAME_1: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x42, 0x68, 0x40, 0x00, 0x00, 0x03, 0x00,
+    0x40, 0x00, 0x00, 0x0f, 0x03, 0xc5, 0x8b, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x06, 0xcb,
+    0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x82, 0x0f, 0xc9, 0xc9, 0xc9, 0xc9, 0xd7, 0x5d, 0x75, 0xd7,
+    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xe0,
+];
+
+/// 64x64 Baseline H.264 Annex-B IDR frame with solid luma Y = 60 (U = V = 128).
+const H264_FRAME_2: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1e, 0xdc, 0x42, 0x68, 0x40, 0x00, 0x00, 0x03, 0x00,
+    0x40, 0x00, 0x00, 0x0f, 0x03, 0xc5, 0x8b, 0xe0, 0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x06, 0xcb,
+    0x20, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3f, 0x26, 0x28, 0x00, 0x08, 0xe1, 0xc9, 0xc9, 0xc9,
+    0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xe0,
+];
+
+const HANG_GUARD: Duration = Duration::from_secs(10);
+
+fn skip(reason: impl Display) {
+    eprintln!("DEVICE-TEST-SKIPPED: {reason}");
+    assert!(
+        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
+        "EUHEDRAL_DEVICE_REQUIRED is set and the test would have skipped: {reason}"
+    );
+}
+
+fn open_gpu() -> Option<Arc<CudaGpu>> {
+    match CudaGpu::open(0) {
+        Ok(gpu) => Some(gpu),
+        Err(err) => {
+            skip(format_args!("no CUDA device: {err}"));
+            None
+        }
+    }
+}
+
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(
+            start.elapsed() < HANG_GUARD,
+            "timed out after {HANG_GUARD:?} waiting for {what}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn packet(bytes: &[u8], pts: i64, key: bool) -> EncodedPacket {
+    EncodedPacket {
+        pts: Timestamp(pts),
+        dts: Timestamp(pts),
+        key,
+        data: MediaBuf::from_vec(bytes.to_vec()),
+    }
+}
+
+fn h264_format_64x64() -> VideoFormat {
+    VideoFormat {
+        codec: VideoCodec::H264,
+        width: 64,
+        height: 64,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        pixel_format: PixelFormat::Nv12,
+        codec_config: Vec::new(),
+    }
+}
+
+/// Copies row 0 (64 luma bytes) from a decoded NV12 surface after `ready` retires on `lane`.
+fn read_luma_row0(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<CudaQueue>,
+    surface: &euhedral_media::VideoSurface,
+    ready: Marker,
+) -> Vec<u8> {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let y_plane = surface.layout.pitched.plane(0).expect("Y plane");
+    let mut host = vec![0u8; y_plane.row_bytes() as usize];
+    let ((), copied) = lane
+        .submit_marked_after(&[ready], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `host` stays alive until `copied` retires and `base + offset` is a live
+            // surface row of at least `host.len()` bytes.
+            unsafe {
+                q.copy_to_host(host.as_mut_ptr(), base + y_plane.offset(), host.len())
+            }
+        })
+        .expect("enqueue Y-plane readback");
+    wait_for("Y-plane copy_to_host marker retirement", || {
+        lanes.reached(copied)
+    });
+    host
+}
+
+#[test]
+fn cuda_surface_pool_pitched_acquire_release_and_wake_doorbell() {
+    let Some(gpu) = open_gpu() else { return };
+    let spec = SurfacePoolSpec {
+        width: 64,
+        height: 64,
+        pixel_format: PixelFormat::Nv12,
+        slots: 2,
+    };
+    let pool = CudaSurfacePool::new(gpu, spec, CudaSurfaceMemoryMode::Pitched)
+        .expect("allocate pitched CUDA surface pool");
+
+    assert_eq!(pool.spec(), spec);
+    assert_eq!(pool.capacity(), 2);
+    assert_eq!(pool.available(), 2);
+    assert!(pool.has_free_slot());
+    assert_eq!(pool.memory_mode(), CudaSurfaceMemoryMode::Pitched);
+    assert!(matches!(
+        pool.export_shareable_handle(0),
+        Err(MediaError::Unsupported(_))
+    ));
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    assert!(
+        pool.set_wake_doorbell(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })))
+        .is_ok(),
+        "install wake doorbell"
+    );
+    assert!(!pool.arm_wake(), "must not arm while slots are free");
+
+    let s0 = pool.try_acquire().expect("acquire slot 0");
+    let s1 = pool.try_acquire().expect("acquire slot 1");
+    assert_ne!(s0.slot, s1.slot);
+    assert_eq!(pool.available(), 0);
+    assert!(!pool.has_free_slot());
+    assert!(pool.try_acquire().is_none());
+
+    for s in [&s0, &s1] {
+        assert!(matches!(s.memory, SurfaceMemory::DevicePtr(ptr) if ptr != 0));
+        assert_eq!(s.layout.width, 64);
+        assert_eq!(s.layout.height, 64);
+        assert_eq!(s.layout.pixel_format, PixelFormat::Nv12);
+        let y = s.layout.pitched.plane(0).expect("Y plane");
+        let uv = s.layout.pitched.plane(1).expect("UV plane");
+        assert!(y.pitch() >= 64);
+        assert_eq!(y.pitch(), uv.pitch());
+        assert_eq!(y.rows(), 64);
+        assert_eq!(uv.rows(), 32);
+        assert_eq!(uv.offset(), y.end_offset());
+    }
+
+    assert!(pool.arm_wake(), "arm_wake returns true when exhausted");
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    drop(s0);
+    assert_eq!(pool.available(), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(!pool.arm_wake());
+
+    drop(s1);
+    assert_eq!(pool.available(), 2);
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "one-shot doorbell must not fire again without re-arming"
+    );
+}
+
+#[test]
+fn cuda_surface_pool_vmm_exportable_handle_and_layout() {
+    let Some(gpu) = open_gpu() else { return };
+    let spec = SurfacePoolSpec {
+        width: 64,
+        height: 64,
+        pixel_format: PixelFormat::Nv12,
+        slots: 2,
+    };
+    let pool = CudaSurfacePool::new(gpu, spec, CudaSurfaceMemoryMode::VmmExportable)
+        .expect("allocate VMM exportable CUDA surface pool");
+
+    assert_eq!(pool.memory_mode(), CudaSurfaceMemoryMode::VmmExportable);
+    assert_eq!(pool.available(), 2);
+
+    let layout = pool.slot_layout(0).expect("slot 0 layout");
+    let y = layout.pitched.plane(0).expect("Y plane");
+    assert_eq!(y.pitch() as usize % DEFAULT_VMM_PITCH_ALIGNMENT, 0);
+    let alloc_bytes = pool
+        .slot_allocation_bytes(0)
+        .expect("slot 0 allocation bytes");
+    assert!(alloc_bytes >= layout.pitched.total_bytes());
+
+    let handle0 = pool
+        .export_shareable_handle(0)
+        .expect("export shareable handle for slot 0");
+    let handle1 = pool
+        .export_shareable_handle(1)
+        .expect("export shareable handle for slot 1");
+    drop(handle0);
+    drop(handle1);
+
+    assert!(matches!(
+        pool.export_shareable_handle(2),
+        Err(MediaError::InvalidConfig(_))
+    ));
+
+    let s = pool.try_acquire().expect("acquire VMM slot");
+    assert!(matches!(s.memory, SurfaceMemory::DevicePtr(ptr) if ptr != 0));
+    drop(s);
+    assert_eq!(pool.available(), 2);
+}
+
+#[test]
+fn cuda_surface_pool_defers_slot_return_until_attached_marker_retires() {
+    let Some(gpu) = open_gpu() else { return };
+    let spec = SurfacePoolSpec {
+        width: 64,
+        height: 64,
+        pixel_format: PixelFormat::Nv12,
+        slots: 1,
+    };
+    let pool = CudaSurfacePool::new(gpu, spec, CudaSurfaceMemoryMode::Pitched)
+        .expect("allocate 1-slot pitched CUDA surface pool");
+
+    // Case 1: marker reaches completion deterministically via stepped FakeTimeline.
+    let step = StepClock::new();
+    let (lanes, timelines) = FakeTimeline::pool_stepped(&["fake-copy"], &step);
+    let marker = timelines[0].submit(Duration::from_millis(5), &[]);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    assert!(
+        pool.set_wake_doorbell(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })))
+        .is_ok(),
+        "install wake doorbell"
+    );
+
+    let surface = pool.try_acquire().expect("acquire sole slot");
+    let slot = surface.slot;
+    pool.attach_retirement(slot, Arc::clone(&lanes), marker)
+        .expect("attach retirement marker");
+    drop(surface);
+
+    // Work is still in flight: slot must stay held in the deferred reaper queue.
+    assert_eq!(pool.pending_reap(), 1);
+    assert_eq!(pool.available(), 0);
+    assert!(pool.try_acquire().is_none());
+    assert!(pool.arm_wake());
+    assert_eq!(pool.reap(), 0);
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // Retire marker -> reap returns slot and fires wake doorbell.
+    step.advance_by(Duration::from_millis(5));
+    assert_eq!(pool.reap(), 1);
+    assert_eq!(pool.pending_reap(), 0);
+    assert_eq!(pool.available(), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Case 2: lane pool declared dead releases deferred slot even if marker never advances.
+    let dead_step = StepClock::new();
+    let (dead_lanes, dead_timelines) = FakeTimeline::pool_stepped(&["dead-copy"], &dead_step);
+    let dead_marker = dead_timelines[0].submit(Duration::from_secs(60), &[]);
+
+    let surface2 = pool.try_acquire().expect("re-acquire slot");
+    pool.attach_retirement(surface2.slot, Arc::clone(&dead_lanes), dead_marker)
+        .expect("attach dead-lane marker");
+    drop(surface2);
+
+    assert_eq!(pool.pending_reap(), 1);
+    assert_eq!(pool.available(), 0);
+    dead_lanes.declare_dead();
+    assert_eq!(pool.reap(), 1);
+    assert_eq!(pool.pending_reap(), 0);
+    assert_eq!(pool.available(), 1);
+}
+
+#[test]
+fn nvdec_decode_session_end_to_end_pixels_backpressure_slot_wait_eos_and_flush() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvdec", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let lane = lanes.pool.lane(LaneId(0)).expect("lane 0").clone();
+
+    let pool_spec = SurfacePoolSpec {
+        width: 64,
+        height: 64,
+        pixel_format: PixelFormat::Nv12,
+        slots: 2,
+    };
+    let pool = CudaSurfacePool::new(Arc::clone(&gpu), pool_spec, CudaSurfaceMemoryMode::Pitched)
+        .expect("allocate decode surface pool");
+
+    let decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        Arc::clone(&pool),
+        Clock::wall(),
+        NvdecConfig::default(),
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    let mut session = DecodeSession::new(decoder, Clock::wall());
+    let fmt = h264_format_64x64();
+    session.configure(&fmt).expect("configure H.264 64x64 NV12");
+
+    let mut out = Vec::new();
+
+    // 1. Feed frame 0; verify waits and Busy refusal contract when max_queued_decodes == 1.
+    session
+        .feed(packet(H264_FRAME_0, 1000, true), &mut out)
+        .expect("feed frame 0");
+    let waits = session.waits();
+    assert!(waits.decode_submitted_at.is_some());
+    assert!(waits.copies_in_flight);
+
+    let (refused, err) = session
+        .feed(packet(H264_FRAME_1, 2000, true), &mut out)
+        .expect_err("second feed before advance must return Busy");
+    assert_eq!(err, MediaError::Busy);
+    assert_eq!(refused.pts, Timestamp(2000));
+    assert_eq!(refused.data.as_slice(), H264_FRAME_1);
+    session.hold_packet(refused).expect("hold refused frame 1");
+    assert!(session.has_held());
+
+    // 2. Advance until frame 0 is emitted (and held frame 1 is automatically submitted).
+    let mut pic0 = None;
+    wait_for("NVDEC frame 0 emission", || {
+        session.advance(&mut out).expect("advance for frame 0");
+        for item in out.drain(..) {
+            match item {
+                DecodeOutput::Picture(pic) => {
+                    pic0 = Some(pic);
+                    return true;
+                }
+                other => panic!("unexpected output before frame 0: {other:?}"),
+            }
+        }
+        false
+    });
+    let pic0 = pic0.expect("frame 0 picture");
+    assert_eq!(pic0.pts, Timestamp(1000));
+    let ready0 = pic0.ready.expect("frame 0 ready marker");
+    let y0 = read_luma_row0(&lanes.queues, &lane, &pic0.surface, ready0);
+    assert!(
+        y0.iter().all(|&v| v.abs_diff(200) <= 2),
+        "expected Y ~= 200 for frame 0, got {:?}",
+        &y0[..8]
+    );
+    assert!(!session.has_held(), "held frame 1 should have been fed");
+
+    // 3. Advance until frame 1 is emitted while holding pic0 (exhausting both pool slots).
+    let mut pic1 = None;
+    wait_for("NVDEC frame 1 emission", || {
+        session.advance(&mut out).expect("advance for frame 1");
+        for item in out.drain(..) {
+            match item {
+                DecodeOutput::Picture(pic) => {
+                    pic1 = Some(pic);
+                    return true;
+                }
+                other => panic!("unexpected output before frame 1: {other:?}"),
+            }
+        }
+        false
+    });
+    let pic1 = pic1.expect("frame 1 picture");
+    assert_eq!(pic1.pts, Timestamp(2000));
+    let ready1 = pic1.ready.expect("frame 1 ready marker");
+    let y1 = read_luma_row0(&lanes.queues, &lane, &pic1.surface, ready1);
+    assert!(
+        y1.iter().all(|&v| v.abs_diff(128) <= 2),
+        "expected Y ~= 128 for frame 1, got {:?}",
+        &y1[..8]
+    );
+    assert_eq!(session.available_surface_slots(), 0);
+    assert!(!session.has_free_surface_slot());
+
+    // 4. Feed frame 2 while pool is exhausted -> decoder reports waiting_for_surface_slot.
+    session
+        .feed(packet(H264_FRAME_2, 3000, true), &mut out)
+        .expect("feed frame 2");
+    wait_for("NVDEC waiting_for_surface_slot", || {
+        session.advance(&mut out).expect("advance while pool empty");
+        session.waits().waiting_for_surface_slot
+    });
+    assert!(out.is_empty());
+    assert!(
+        session.arm_slot_wake(),
+        "arm_slot_wake should arm while pool is exhausted"
+    );
+
+    // 5. Release frame 0's surface -> frame 2 emits without dropping.
+    drop(pic0);
+    let mut pic2 = None;
+    wait_for("NVDEC frame 2 emission after slot release", || {
+        session.advance(&mut out).expect("advance for frame 2");
+        for item in out.drain(..) {
+            match item {
+                DecodeOutput::Picture(pic) => {
+                    pic2 = Some(pic);
+                    return true;
+                }
+                other => panic!("unexpected output before frame 2: {other:?}"),
+            }
+        }
+        false
+    });
+    let pic2 = pic2.expect("frame 2 picture");
+    assert_eq!(pic2.pts, Timestamp(3000));
+    let ready2 = pic2.ready.expect("frame 2 ready marker");
+    let y2 = read_luma_row0(&lanes.queues, &lane, &pic2.surface, ready2);
+    assert!(
+        y2.iter().all(|&v| v.abs_diff(60) <= 2),
+        "expected Y ~= 60 for frame 2, got {:?}",
+        &y2[..8]
+    );
+    assert!(!session.waits().waiting_for_surface_slot);
+
+    drop(pic1);
+    drop(pic2);
+
+    // 6. Signal end-of-stream and drain EndOfStream.
+    session.end_of_stream(&mut out).expect("end_of_stream");
+    let mut saw_eos = out
+        .drain(..)
+        .any(|o| matches!(o, DecodeOutput::EndOfStream));
+    wait_for("NVDEC EndOfStream", || {
+        if saw_eos {
+            return true;
+        }
+        session.advance(&mut out).expect("advance for EOS");
+        for item in out.drain(..) {
+            if matches!(item, DecodeOutput::EndOfStream) {
+                saw_eos = true;
+                return true;
+            }
+        }
+        false
+    });
+
+    let (_, eos_err) = session
+        .feed(packet(H264_FRAME_0, 4000, true), &mut out)
+        .expect_err("feed after EOS must return EndOfStream");
+    assert_eq!(eos_err, MediaError::EndOfStream);
+
+    // 7. Flush and decode another frame cleanly.
+    session.flush();
+    session
+        .feed(packet(H264_FRAME_0, 9000, true), &mut out)
+        .expect("feed after flush");
+    let mut pic_after_flush = None;
+    wait_for("NVDEC frame after flush", || {
+        session.advance(&mut out).expect("advance after flush");
+        for item in out.drain(..) {
+            if let DecodeOutput::Picture(pic) = item {
+                pic_after_flush = Some(pic);
+                return true;
+            }
+        }
+        false
+    });
+    let pic_after = pic_after_flush.expect("picture after flush");
+    assert_eq!(pic_after.pts, Timestamp(9000));
+    let ready_after = pic_after.ready.expect("marker after flush");
+    wait_for("post-flush copy marker", || {
+        lanes.queues.reached(ready_after)
+    });
+    drop(pic_after);
+
+    // Unmap all finished output frames before dropping.
+    wait_for("NVDEC unmap drain", || {
+        session.advance(&mut out).expect("advance to unmap");
+        session.decoder().mapped_in_flight() == 0
+    });
+    drop(session);
+    assert_eq!(pool.available(), 2, "all surface slots must be returned");
+}
+
+#[test]
+fn nvdec_decode_multi_slice_packet_splits_across_advance_visits() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvdec-slice", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let lane = lanes.pool.lane(LaneId(0)).expect("lane 0").clone();
+
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate surface pool");
+
+    let cfg = NvdecConfig {
+        parse_slice_bytes: 16,
+        ..NvdecConfig::default()
+    };
+    let mut decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        Arc::clone(&pool),
+        Clock::wall(),
+        cfg,
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    decoder
+        .configure(&h264_format_64x64())
+        .expect("configure H.264 64x64");
+
+    let mut out = Vec::new();
+    decoder
+        .feed(packet(H264_FRAME_0, 777, true), &mut out)
+        .expect("feed multi-slice frame");
+
+    // Remaining slices are still queued, so a concurrent feed returns Busy untouched.
+    let (returned, err) = decoder
+        .feed(packet(H264_FRAME_1, 888, true), &mut out)
+        .expect_err("feed while slices pending must return Busy");
+    assert_eq!(err, MediaError::Busy);
+    assert_eq!(returned.pts, Timestamp(888));
+
+    let mut pic = None;
+    wait_for("multi-slice frame decode", || {
+        decoder.advance(&mut out).expect("advance multi-slice");
+        for item in out.drain(..) {
+            if let DecodeOutput::Picture(p) = item {
+                pic = Some(p);
+                return true;
+            }
+        }
+        false
+    });
+    let pic = pic.expect("decoded multi-slice picture");
+    assert_eq!(pic.pts, Timestamp(777));
+    let ready = pic.ready.expect("ready marker");
+    let y = read_luma_row0(&lanes.queues, &lane, &pic.surface, ready);
+    assert!(
+        y.iter().all(|&v| v.abs_diff(200) <= 2),
+        "expected Y ~= 200, got {:?}",
+        &y[..8]
+    );
+    drop(pic);
+    wait_for("multi-slice unmap", || {
+        decoder.advance(&mut out).expect("advance unmap");
+        decoder.mapped_in_flight() == 0
+    });
+}
