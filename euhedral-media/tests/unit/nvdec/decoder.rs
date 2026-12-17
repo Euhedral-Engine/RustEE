@@ -2,9 +2,19 @@
 //!
 //! Runs without opening a GPU or loading `libnvcuvid`.
 
-use super::{align_even_u32, checked_display_rect, copy_row_bytes_420, has_spare_surface_for};
+use super::{
+    FrameCopyMeta, align_even_u32, build_plane_copy_plans, checked_display_rect,
+    copy_row_bytes_420, copy_row_bytes_444, decode_pixel_format_params, has_spare_surface_for,
+    validate_stream_chroma,
+};
 use crate::error::MediaError;
-use crate::nvdec::ffi::{CuvidIntRect, CuvidShortRect};
+use crate::nvdec::ffi::{
+    CUDA_VIDEO_CHROMA_FORMAT_420, CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_SURFACE_FORMAT_NV12,
+    CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_YUV444,
+    CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT, CuvidIntRect, CuvidShortRect,
+};
+use crate::surface::{SurfaceGuard, SurfaceLayout, SurfaceMemory, VideoSurface};
+use crate::types::PixelFormat;
 
 #[test]
 fn has_spare_surface_for_never_deadlocks_when_spare_is_zero_or_one() {
@@ -108,5 +118,142 @@ fn checked_display_rect_validates_and_rejects_corrupt_bounds() {
     assert!(matches!(
         checked_display_rect(CuvidIntRect::default(), 0, 0),
         Err(MediaError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn copy_row_bytes_444_and_chroma_validation_cover_420_and_444() {
+    assert_eq!(copy_row_bytes_444(64, 1), Ok(64));
+    assert_eq!(copy_row_bytes_444(63, 1), Ok(63));
+    assert_eq!(copy_row_bytes_444(64, 2), Ok(128));
+    assert_eq!(copy_row_bytes_444(63, 2), Ok(126));
+    assert!(matches!(
+        copy_row_bytes_444(u32::MAX, 2),
+        Err(MediaError::InvalidConfig(_))
+    ));
+
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::Nv12),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_420,
+            8,
+            CUDA_VIDEO_SURFACE_FORMAT_NV12
+        ))
+    );
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::P010),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_420,
+            10,
+            CUDA_VIDEO_SURFACE_FORMAT_P016
+        ))
+    );
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::Yuv444P8),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_444,
+            8,
+            CUDA_VIDEO_SURFACE_FORMAT_YUV444
+        ))
+    );
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::Yuv444P10),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_444,
+            10,
+            CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT
+        ))
+    );
+    for unsupported in [
+        PixelFormat::Rgba8,
+        PixelFormat::Bgra8,
+        PixelFormat::Rgba10,
+        PixelFormat::Bgra10,
+        PixelFormat::Iyuv,
+    ] {
+        assert!(matches!(
+            decode_pixel_format_params(unsupported),
+            Err(MediaError::Unsupported(_))
+        ));
+    }
+
+    // Matching chroma formats succeed.
+    assert_eq!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_420, PixelFormat::Nv12),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_NV12)
+    );
+    assert_eq!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_420, PixelFormat::P010),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_P016)
+    );
+    assert_eq!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_444, PixelFormat::Yuv444P8),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444)
+    );
+    assert_eq!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_444, PixelFormat::Yuv444P10),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT)
+    );
+
+    // Mismatched or unsupported stream chroma formats are refused with Unsupported.
+    assert!(matches!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_444, PixelFormat::Nv12),
+        Err(MediaError::Unsupported(_))
+    ));
+    assert!(matches!(
+        validate_stream_chroma(CUDA_VIDEO_CHROMA_FORMAT_420, PixelFormat::Yuv444P8),
+        Err(MediaError::Unsupported(_))
+    ));
+    assert!(matches!(
+        validate_stream_chroma(2, PixelFormat::Nv12),
+        Err(MediaError::Unsupported(_))
+    ));
+    assert!(matches!(
+        validate_stream_chroma(0, PixelFormat::Yuv444P8),
+        Err(MediaError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn build_plane_copy_plans_handles_420_and_444_and_rejects_short_surfaces() {
+    let layout_444 =
+        SurfaceLayout::with_pitch(64, 48, PixelFormat::Yuv444P10, 512).expect("4:4:4 layout");
+    let surface_444 = VideoSurface {
+        slot: 0,
+        layout: layout_444,
+        memory: SurfaceMemory::DevicePtr(0x10_0000),
+        guard: SurfaceGuard::None,
+    };
+    let meta_444 = FrameCopyMeta {
+        surface: 0,
+        width: 64,
+        height: 48,
+        bytes_per_sample: 2,
+        chroma_format: CUDA_VIDEO_CHROMA_FORMAT_444,
+        progressive: true,
+        top_field_first: false,
+    };
+    let (plans, count) =
+        build_plane_copy_plans(0x10_0000, meta_444, &surface_444).expect("3-plane plan");
+    assert_eq!(count, 3);
+    assert_eq!(plans[0].dst_ptr, 0x10_0000);
+    assert_eq!(plans[1].dst_ptr, 0x10_0000 + 512 * 48);
+    assert_eq!(plans[2].dst_ptr, 0x10_0000 + 512 * 48 * 2);
+    for plan in &plans[..3] {
+        assert_eq!(plan.dst_pitch, 512);
+        assert_eq!(plan.row_bytes, 128);
+        assert_eq!(plan.rows, 48);
+    }
+
+    // Passing a 2-plane NV12 surface to a 4:4:4 frame is refused before mapping.
+    let surface_nv12 = VideoSurface {
+        slot: 1,
+        layout: SurfaceLayout::with_pitch(64, 48, PixelFormat::Nv12, 512).expect("NV12 layout"),
+        memory: SurfaceMemory::DevicePtr(0x20_0000),
+        guard: SurfaceGuard::None,
+    };
+    assert!(matches!(
+        build_plane_copy_plans(0x20_0000, meta_444, &surface_nv12),
+        Err(MediaError::InvalidConfig(_))
     ));
 }

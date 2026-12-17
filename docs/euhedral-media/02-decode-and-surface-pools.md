@@ -6,7 +6,7 @@ This page explains how `SurfacePool`, `CudaSurfacePool`, `BitstreamFraming`, `Op
 
 `SurfacePool` (`euhedral-media/src/surface.rs`) is a `Send + Sync`, non-blocking, fixed-capacity pool of `VideoSurface` slots configured by `SurfacePoolSpec` (`width`, `height`, `pixel_format`, `slots`).
 
-- **`SurfaceLayout`:** Wraps `euhedral_memory::PitchedLayout` for up to three planes (`Nv12` 2 planes, `P010` 2 planes, `Rgba8` / `Bgra8` 1 plane, `Yuv444P8` / `Yuv444P10` 3 planes). Constructors `SurfaceLayout::tight` and `SurfaceLayout::with_pitch` validate non-zero dimensions and overflow once at creation.
+- **`SurfaceLayout`:** Wraps `euhedral_memory::PitchedLayout` for up to three planes (`Nv12` / `P010` 2 planes; `Rgba8` / `Bgra8` / `Rgba10` / `Bgra10` 1 plane; `Yuv444P8` / `Yuv444P10` 3 full-resolution planes; `Iyuv` 3 planar 4:2:0 planes with half-pitch U/V). Constructors `SurfaceLayout::tight` and `SurfaceLayout::with_pitch` validate non-zero dimensions, even luma pitch for `Iyuv`, and overflow once at creation.
 - **`VideoSurface` and `SurfaceGuard`:** Each acquired `VideoSurface` carries its logical `slot`, validated `layout`, `SurfaceMemory` (`DevicePtr(u64)` or `Host(MediaBuf)`), and `SurfaceGuard`. On the common slot-release path, `SurfaceGuard::Slot { pool, slot }` returns the slot on `Drop` without allocating.
 - **Wake doorbell (`WakeDoorbell`):** Callers may install one reusable callback via `set_wake_doorbell(Some(cb))` and arm a one-shot notification via `arm_wake()`. `arm_wake()` returns `true` only when the pool is exhausted; if a slot is already free (or becomes free while arming), `arm_wake()` returns `false` so the caller never misses a wake.
 
@@ -14,7 +14,7 @@ This page explains how `SurfacePool`, `CudaSurfacePool`, `BitstreamFraming`, `Op
 
 `CudaSurfacePool` (`euhedral-media/src/nvdec/surface_pool.rs`) implements `SurfacePool` over `euhedral-memory::cuda` with lock-free `FreeIndexStack` slot management and two backing modes (`CudaSurfaceMemoryMode`):
 
-- **`Pitched` (default):** Allocates each slot via `PitchedAllocation` (`cuMemAllocPitch_v2`) using `pitched_element_bytes` (`4`, `8`, or `16`). Every slot stores a uniform row pitch across its planes.
+- **`Pitched` (default):** Allocates each slot via `PitchedAllocation` (`cuMemAllocPitch_v2`) using `pitched_element_bytes` (`4`, `8`, or `16`). Every slot uses the returned CUDA pitch for plane 0 (`Iyuv` uses half that pitch for U and V; all other formats share it uniformly across planes).
 - **`VmmExportable`:** Allocates each slot as an exportable `VmmBlock` aligned to `vmm_pitch_alignment` (non-zero power of two, default `DEFAULT_VMM_PITCH_ALIGNMENT`). `export_shareable_handle(slot)` exports the platform handle (`ShareableHandle`) for cross-API import.
 
 A downstream consumer may drop a `VideoSurface` while GPU kernels or copies are still reading or writing it on a CUDA lane. `CudaSurfacePool` prevents premature slot reuse through `attach_retirement(slot, lanes, marker)`:
@@ -40,7 +40,7 @@ stateDiagram-v2
 - **H.264 (`avcC` or Annex-B):** Parses `avcC` length-prefix size (`1`, `2`, or `4`) and extracts SPS/PPS headers as Annex-B; accepts existing Annex-B headers directly.
 - **HEVC (`hvcC` or Annex-B):** Parses `hvcC` length-prefix size and extracts VPS/SPS/PPS headers as Annex-B; accepts existing Annex-B headers directly.
 - **AV1 (`av1C` or empty pass-through):** Parses MP4 `av1C` records or passes raw OBU streams straight through when `codec_config` is empty.
-- **VP9:** Pass-through framing.
+- **VP9, MPEG-1, MPEG-2, MPEG-4, VC-1, VP8, and JPEG:** Pass-through framing.
 - **`sample_in_place`:** Converts length-prefixed NAL units to Annex-B in place (prepending headers on key frames). On malformed or truncated input, returns `Err(MediaError::Corrupt(_))` without mutating the caller's bytes.
 - **`coded_size`:** Parses H.264 and HEVC SPS headers (including RBSP unescaping and scaling lists) to determine coded dimensions before decoder creation.
 
@@ -62,7 +62,7 @@ stateDiagram-v2
 3. **Parser callbacks:** `sequence`, `decode_picture`, and `display_picture` callbacks wrap their bodies in `catch_unwind` so no Rust panic crosses FFI. `sequence` creates or reconfigures the NVDEC `CUvideodecoder` handle (validating dimensions against the output `SurfacePoolSpec` and capping surfaces to `MAX_DECODE_SURFACES`); `decode_picture` queues hardware decodes via `cuvidDecodePicture`; `display_picture` appends ready display indices to a plain FIFO queue.
 4. **Backpressure (`Busy` refusal):** Before parsing a new packet, `NvdecDecoder::feed` checks whether queued hardware decodes reached `max_queued_decodes`, whether a prior sliced packet is still draining, or whether internal decode surfaces lack spare headroom. When full, it returns `Err((packet, MediaError::Busy))` untouched.
 5. **Completion check and clock fallback:** `probe()` and `advance()` query `cuvidGetDecodeStatus`. On drivers where `cuvidGetDecodeStatus` returns `CUDA_ERROR_NOT_SUPPORTED`, `NvdecDecoder` falls back to its internal `CompletionClock` using its injected `Clock`.
-6. **Lane-native 2D copy and `Marker`:** For each ready displayed picture, `advance()` acquires a free slot from the output `SurfacePool`, maps the NVDEC surface with `cuvidMapVideoFrame64` on the lent `euhedral-gpu` raw CUDA stream, enqueues pitched 2D Y and UV plane device-to-device copies on that stream, records a lane `Marker`, attaches that `Marker` to the output slot (via `CudaSurfacePool::attach_retirement` or an internal `Reaper` for custom pools), tracks the mapped NVDEC surface until its `Marker` retires before calling `cuvidUnmapVideoFrame64`, and emits `DecodeOutput::Picture(DecodedPicture { pts, surface, ready: Some(marker) })`.
+6. **Lane-native 2D copy and `Marker`:** For each ready displayed picture, `advance()` acquires a free slot from the output `SurfacePool`, maps the NVDEC surface with `cuvidMapVideoFrame64` on the lent `euhedral-gpu` raw CUDA stream, enqueues pitched 2D device-to-device plane copies on that stream (2 planes for 4:2:0 `Nv12`/`P010` or 3 full-resolution planes for 4:4:4 `Yuv444P8`/`Yuv444P10`), records a lane `Marker`, attaches that `Marker` to the output slot (via `CudaSurfacePool::attach_retirement` or an internal `Reaper` for custom pools), tracks the mapped NVDEC surface until its `Marker` retires before calling `cuvidUnmapVideoFrame64`, and emits `DecodeOutput::Picture(DecodedPicture { pts, surface, ready: Some(marker) })`.
 
 ```mermaid
 sequenceDiagram

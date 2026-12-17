@@ -1339,3 +1339,787 @@ fn zero_copy_nvrtc_kernel_surface_pool_nvenc_nvdec_gpu_readback_round_trip() {
         dev_mem.free(stats_dev);
     }
 }
+
+fn solid_yuv444p8(width: u32, height: u32, y_val: u8, u_val: u8, v_val: u8) -> Vec<u8> {
+    let plane = (width * height) as usize;
+    let mut buf = Vec::with_capacity(plane * 3);
+    buf.resize(plane, y_val);
+    buf.resize(plane * 2, u_val);
+    buf.resize(plane * 3, v_val);
+    buf
+}
+
+fn solid_yuv444p10(width: u32, height: u32, y10: u16, u10: u16, v10: u16) -> Vec<u8> {
+    let samples = (width * height) as usize;
+    let mut buf = Vec::with_capacity(samples * 3 * 2);
+    for val in [y10, u10, v10] {
+        let msb = ((val & 0x03FF) << 6).to_le_bytes();
+        for _ in 0..samples {
+            buf.extend_from_slice(&msb);
+        }
+    }
+    buf
+}
+
+fn solid_packed_rgb10(
+    width: u32,
+    height: u32,
+    r10: u16,
+    g10: u16,
+    b10: u16,
+    bgra: bool,
+) -> Vec<u8> {
+    let r = u32::from(r10 & 0x03FF);
+    let g = u32::from(g10 & 0x03FF);
+    let b = u32::from(b10 & 0x03FF);
+    let word = if bgra {
+        (3u32 << 30) | (r << 20) | (g << 10) | b
+    } else {
+        (3u32 << 30) | (b << 20) | (g << 10) | r
+    };
+    let bytes = word.to_le_bytes();
+    let pixels = (width * height) as usize;
+    let mut buf = Vec::with_capacity(pixels * 4);
+    for _ in 0..pixels {
+        buf.extend_from_slice(&bytes);
+    }
+    buf
+}
+
+fn solid_iyuv_pitched(
+    width: u32,
+    height: u32,
+    y_stride: u32,
+    y_val: u8,
+    u_val: u8,
+    v_val: u8,
+) -> Vec<u8> {
+    let y_pitch = y_stride as usize;
+    let uv_pitch = y_pitch / 2;
+    let h = height as usize;
+    let uv_h = h / 2;
+    let y_bytes = y_pitch * h;
+    let uv_bytes = uv_pitch * uv_h;
+    let mut buf = vec![0u8; y_bytes + uv_bytes * 2];
+    for row in 0..h {
+        let start = row * y_pitch;
+        buf[start..start + width as usize].fill(y_val);
+    }
+    let u_base = y_bytes;
+    let v_base = y_bytes + uv_bytes;
+    let uv_w = (width / 2) as usize;
+    for row in 0..uv_h {
+        let u_start = u_base + row * uv_pitch;
+        buf[u_start..u_start + uv_w].fill(u_val);
+        let v_start = v_base + row * uv_pitch;
+        buf[v_start..v_start + uv_w].fill(v_val);
+    }
+    buf
+}
+
+/// Reads back a decoded Yuv444P8 surface behind `ready` and returns `(avg_y, avg_u, avg_v)`.
+fn read_yuv444p8_averages(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<CudaQueue>,
+    surface: &VideoSurface,
+    ready: Marker,
+) -> (f64, f64, f64) {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let total_bytes = surface.layout.pitched.total_bytes() as usize;
+    let mut host = vec![0u8; total_bytes];
+    let ((), copied) = lane
+        .submit_marked_after(&[ready], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `host` stays alive until `copied` retires and `base` covers `total_bytes`.
+            unsafe {
+                q.copy_to_host(host.as_mut_ptr(), base, total_bytes)
+            }
+        })
+        .expect("enqueue Yuv444P8 readback");
+    wait_for("Yuv444P8 readback marker", || lanes.reached(copied));
+
+    let mut avgs = [0.0f64; 3];
+    for (idx, avg) in avgs.iter_mut().enumerate() {
+        let plane = surface.layout.pitched.plane(idx).expect("4:4:4 plane");
+        let pitch = plane.pitch() as usize;
+        let row_bytes = plane.row_bytes() as usize;
+        let rows = plane.rows() as usize;
+        let mut sum: u64 = 0;
+        let mut cnt: u64 = 0;
+        for r in 0..rows {
+            let start = plane.offset() as usize + r * pitch;
+            for &px in &host[start..start + row_bytes] {
+                sum += u64::from(px);
+                cnt += 1;
+            }
+        }
+        *avg = sum as f64 / cnt as f64;
+    }
+    (avgs[0], avgs[1], avgs[2])
+}
+
+/// Reads back a decoded Yuv444P10 surface behind `ready` and returns 10-bit `(avg_y, avg_u, avg_v)`.
+fn read_yuv444p10_averages(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<CudaQueue>,
+    surface: &VideoSurface,
+    ready: Marker,
+) -> (f64, f64, f64) {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let total_bytes = surface.layout.pitched.total_bytes() as usize;
+    let mut host = vec![0u8; total_bytes];
+    let ((), copied) = lane
+        .submit_marked_after(&[ready], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `host` stays alive until `copied` retires and `base` covers `total_bytes`.
+            unsafe {
+                q.copy_to_host(host.as_mut_ptr(), base, total_bytes)
+            }
+        })
+        .expect("enqueue Yuv444P10 readback");
+    wait_for("Yuv444P10 readback marker", || lanes.reached(copied));
+
+    let mut avgs = [0.0f64; 3];
+    for (idx, avg) in avgs.iter_mut().enumerate() {
+        let plane = surface
+            .layout
+            .pitched
+            .plane(idx)
+            .expect("4:4:4 10-bit plane");
+        let pitch = plane.pitch() as usize;
+        let row_bytes = plane.row_bytes() as usize;
+        let rows = plane.rows() as usize;
+        let mut sum: u64 = 0;
+        let mut cnt: u64 = 0;
+        for r in 0..rows {
+            let start = plane.offset() as usize + r * pitch;
+            for sample in host[start..start + row_bytes].as_chunks::<2>().0 {
+                let val16 = u16::from_le_bytes([sample[0], sample[1]]);
+                sum += u64::from(val16 >> 6);
+                cnt += 1;
+            }
+        }
+        *avg = sum as f64 / cnt as f64;
+    }
+    (avgs[0], avgs[1], avgs[2])
+}
+
+#[test]
+fn hevc_yuv444p8_round_trip_reconfigure_eos_and_zero_leaks() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("interop-444p8-enc", StreamOptions::default()),
+            ("interop-444p8-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+
+    let Some(encoder) = open_encoder(&gpu, &lanes.pool, LaneId(0), NvencConfig::default()) else {
+        return;
+    };
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: HEVC_TEST_HEIGHT,
+            pixel_format: PixelFormat::Yuv444P8,
+            slots: 6,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate Yuv444P8 CudaSurfacePool");
+    let Some(decoder) = open_decoder(&gpu, &lanes.pool, LaneId(1), Arc::clone(&dec_pool)) else {
+        return;
+    };
+
+    let buf_pool = Arc::new(MediaBufPool::new(8, 4096).expect("create MediaBufPool"));
+    let buffers = 4;
+    let mut enc_session =
+        EncodeSession::new(encoder, Arc::clone(&buf_pool), fast_clock(), fast_clock());
+    let enc_cfg = encode_config_dims(
+        VideoCodec::Hevc,
+        TEST_WIDTH,
+        HEVC_TEST_HEIGHT,
+        PixelFormat::Yuv444P8,
+        buffers,
+    );
+    let headers = enc_session
+        .configure(&enc_cfg)
+        .expect("configure HEVC Yuv444P8 NVENC")
+        .to_vec();
+
+    let (lattice, runner) = start_lock_lattice("interop-hevc-444p8", 106);
+    let inbox: Arc<Mutex<VecDeque<LockOutcome>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    let samples: [(u8, u8, u8); 4] = [
+        (48, 100, 160),
+        (128, 128, 128),
+        (204, 152, 104),
+        (164, 112, 144),
+    ];
+
+    let mut units = Vec::with_capacity(samples.len());
+    for (idx, &(y, u, v)) in samples.iter().enumerate() {
+        if idx == 2 {
+            enc_session
+                .reconfigure_bitrate(RateControl::Cbr {
+                    bitrate_kbps: 5_000,
+                })
+                .expect("dynamic reconfigure_bitrate HEVC Yuv444P8");
+        }
+        let status = enc_session
+            .submit(
+                EncodeInput::Host {
+                    width: TEST_WIDTH,
+                    height: HEVC_TEST_HEIGHT,
+                    stride: TEST_WIDTH,
+                    pixel_format: PixelFormat::Yuv444P8,
+                    data: MediaBuf::from_vec(solid_yuv444p8(TEST_WIDTH, HEVC_TEST_HEIGHT, y, u, v)),
+                },
+                EncodeMeta {
+                    tag: idx as u64 + 1,
+                    pts: Timestamp((idx as i64 + 1) * 1000),
+                    force_idr: idx == 0,
+                },
+                Instant::now(),
+            )
+            .expect("submit Yuv444P8 host frame");
+        assert_eq!(status, EncodeStatus::Queued);
+        units.extend(drain_locks(&mut enc_session, &runner, &inbox, 1));
+    }
+
+    assert_eq!(units.len(), samples.len());
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    dec_session
+        .configure(&VideoFormat {
+            codec: VideoCodec::Hevc,
+            width: TEST_WIDTH,
+            height: HEVC_TEST_HEIGHT,
+            rate: Rational::new(30, 1),
+            color: ColorInfo::BT709,
+            pixel_format: PixelFormat::Yuv444P8,
+            codec_config: headers,
+        })
+        .expect("configure HEVC Yuv444P8 NVDEC");
+
+    let mut decoded = Vec::new();
+    decode_all_with_eos(&mut dec_session, units, |pic| {
+        assert_eq!(pic.surface.layout.width, TEST_WIDTH);
+        assert_eq!(pic.surface.layout.height, HEVC_TEST_HEIGHT);
+        assert_eq!(pic.surface.layout.pixel_format, PixelFormat::Yuv444P8);
+        let ready = pic.ready.expect("decode ready marker");
+        let avgs = read_yuv444p8_averages(&lanes.queues, &dec_lane, &pic.surface, ready);
+        decoded.push((pic.pts, avgs));
+        drop(pic);
+    });
+
+    assert_eq!(decoded.len(), samples.len());
+    for (idx, (&(exp_y, exp_u, exp_v), &(pts, (got_y, got_u, got_v)))) in
+        samples.iter().zip(decoded.iter()).enumerate()
+    {
+        assert_eq!(pts, Timestamp((idx as i64 + 1) * 1000));
+        assert!(
+            (got_y - f64::from(exp_y)).abs() <= 6.0,
+            "HEVC Yuv444P8 frame {idx}: expected Y ~= {exp_y}, got {got_y:.2}"
+        );
+        assert!(
+            (got_u - f64::from(exp_u)).abs() <= 6.0,
+            "HEVC Yuv444P8 frame {idx}: expected U ~= {exp_u}, got {got_u:.2}"
+        );
+        assert!(
+            (got_v - f64::from(exp_v)).abs() <= 6.0,
+            "HEVC Yuv444P8 frame {idx}: expected V ~= {exp_v}, got {got_v:.2}"
+        );
+    }
+
+    dec_session.flush();
+    enc_session.flush();
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+
+    wait_for("Yuv444P8 decode surface pool fully reclaimed", || {
+        dec_pool.reap();
+        dec_pool.available() == dec_pool.capacity()
+    });
+    assert_eq!(dec_pool.available(), dec_pool.capacity());
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+    drop(enc_session);
+}
+
+#[test]
+fn hevc_yuv444p10_round_trip_reconfigure_eos_and_zero_leaks() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("interop-444p10-enc", StreamOptions::default()),
+            ("interop-444p10-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+
+    let Some(encoder) = open_encoder(&gpu, &lanes.pool, LaneId(0), NvencConfig::default()) else {
+        return;
+    };
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: HEVC_TEST_HEIGHT,
+            pixel_format: PixelFormat::Yuv444P10,
+            slots: 6,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate Yuv444P10 CudaSurfacePool");
+    let Some(decoder) = open_decoder(&gpu, &lanes.pool, LaneId(1), Arc::clone(&dec_pool)) else {
+        return;
+    };
+
+    let buf_pool = Arc::new(MediaBufPool::new(8, 4096).expect("create MediaBufPool"));
+    let buffers = 4;
+    let mut enc_session =
+        EncodeSession::new(encoder, Arc::clone(&buf_pool), fast_clock(), fast_clock());
+    let enc_cfg = encode_config_dims(
+        VideoCodec::Hevc,
+        TEST_WIDTH,
+        HEVC_TEST_HEIGHT,
+        PixelFormat::Yuv444P10,
+        buffers,
+    );
+    let headers = enc_session
+        .configure(&enc_cfg)
+        .expect("configure HEVC Yuv444P10 NVENC")
+        .to_vec();
+
+    let (lattice, runner) = start_lock_lattice("interop-hevc-444p10", 107);
+    let inbox: Arc<Mutex<VecDeque<LockOutcome>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    let samples: [(u16, u16, u16); 4] = [
+        (192, 400, 620),
+        (512, 512, 512),
+        (820, 608, 416),
+        (656, 448, 576),
+    ];
+
+    let mut units = Vec::with_capacity(samples.len());
+    for (idx, &(y10, u10, v10)) in samples.iter().enumerate() {
+        if idx == 2 {
+            enc_session
+                .reconfigure_bitrate(RateControl::Cbr {
+                    bitrate_kbps: 5_000,
+                })
+                .expect("dynamic reconfigure_bitrate HEVC Yuv444P10");
+        }
+        let status = enc_session
+            .submit(
+                EncodeInput::Host {
+                    width: TEST_WIDTH,
+                    height: HEVC_TEST_HEIGHT,
+                    stride: TEST_WIDTH * 2,
+                    pixel_format: PixelFormat::Yuv444P10,
+                    data: MediaBuf::from_vec(solid_yuv444p10(
+                        TEST_WIDTH,
+                        HEVC_TEST_HEIGHT,
+                        y10,
+                        u10,
+                        v10,
+                    )),
+                },
+                EncodeMeta {
+                    tag: idx as u64 + 1,
+                    pts: Timestamp((idx as i64 + 1) * 1000),
+                    force_idr: idx == 0,
+                },
+                Instant::now(),
+            )
+            .expect("submit Yuv444P10 host frame");
+        assert_eq!(status, EncodeStatus::Queued);
+        units.extend(drain_locks(&mut enc_session, &runner, &inbox, 1));
+    }
+
+    assert_eq!(units.len(), samples.len());
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    dec_session
+        .configure(&VideoFormat {
+            codec: VideoCodec::Hevc,
+            width: TEST_WIDTH,
+            height: HEVC_TEST_HEIGHT,
+            rate: Rational::new(30, 1),
+            color: ColorInfo {
+                bit_depth: 10,
+                ..ColorInfo::BT709
+            },
+            pixel_format: PixelFormat::Yuv444P10,
+            codec_config: headers,
+        })
+        .expect("configure HEVC Yuv444P10 NVDEC");
+
+    let mut decoded = Vec::new();
+    decode_all_with_eos(&mut dec_session, units, |pic| {
+        assert_eq!(pic.surface.layout.width, TEST_WIDTH);
+        assert_eq!(pic.surface.layout.height, HEVC_TEST_HEIGHT);
+        assert_eq!(pic.surface.layout.pixel_format, PixelFormat::Yuv444P10);
+        let ready = pic.ready.expect("decode ready marker");
+        let avgs = read_yuv444p10_averages(&lanes.queues, &dec_lane, &pic.surface, ready);
+        decoded.push((pic.pts, avgs));
+        drop(pic);
+    });
+
+    assert_eq!(decoded.len(), samples.len());
+    for (idx, (&(exp_y, exp_u, exp_v), &(pts, (got_y, got_u, got_v)))) in
+        samples.iter().zip(decoded.iter()).enumerate()
+    {
+        assert_eq!(pts, Timestamp((idx as i64 + 1) * 1000));
+        assert!(
+            (got_y - f64::from(exp_y)).abs() <= 20.0,
+            "HEVC Yuv444P10 frame {idx}: expected 10-bit Y ~= {exp_y}, got {got_y:.2}"
+        );
+        assert!(
+            (got_u - f64::from(exp_u)).abs() <= 20.0,
+            "HEVC Yuv444P10 frame {idx}: expected 10-bit U ~= {exp_u}, got {got_u:.2}"
+        );
+        assert!(
+            (got_v - f64::from(exp_v)).abs() <= 20.0,
+            "HEVC Yuv444P10 frame {idx}: expected 10-bit V ~= {exp_v}, got {got_v:.2}"
+        );
+    }
+
+    dec_session.flush();
+    enc_session.flush();
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+
+    wait_for("Yuv444P10 decode surface pool fully reclaimed", || {
+        dec_pool.reap();
+        dec_pool.available() == dec_pool.capacity()
+    });
+    assert_eq!(dec_pool.available(), dec_pool.capacity());
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+    drop(enc_session);
+}
+
+#[test]
+fn host_rgba10_and_bgra10_to_hevc_p010_round_trip_preserves_luma_and_chroma_order() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("interop-rgb10-enc", StreamOptions::default()),
+            ("interop-rgb10-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: HEVC_TEST_HEIGHT,
+            pixel_format: PixelFormat::P010,
+            slots: 6,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate P010 CudaSurfacePool");
+
+    let (lattice, runner) = start_lock_lattice("interop-rgb10-hevc", 108);
+    let inbox: Arc<Mutex<VecDeque<LockOutcome>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let buf_pool = Arc::new(MediaBufPool::new(8, 4096).expect("create MediaBufPool"));
+    let buffers = 4;
+
+    for (fmt_idx, pixel_format) in [PixelFormat::Rgba10, PixelFormat::Bgra10]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(encoder) = open_encoder(&gpu, &lanes.pool, LaneId(0), NvencConfig::default())
+        else {
+            runner.complete_gracefully();
+            lattice.close_gracefully(Duration::from_secs(5)).wait();
+            return;
+        };
+        let Some(decoder) = open_decoder(&gpu, &lanes.pool, LaneId(1), Arc::clone(&dec_pool))
+        else {
+            runner.complete_gracefully();
+            lattice.close_gracefully(Duration::from_secs(5)).wait();
+            return;
+        };
+
+        let mut enc_session =
+            EncodeSession::new(encoder, Arc::clone(&buf_pool), fast_clock(), fast_clock());
+        let mut enc_cfg = encode_config_dims(
+            VideoCodec::Hevc,
+            TEST_WIDTH,
+            HEVC_TEST_HEIGHT,
+            pixel_format,
+            buffers,
+        );
+        enc_cfg.color = ColorInfo {
+            bit_depth: 10,
+            ..ColorInfo::BT709
+        };
+        let headers = enc_session
+            .configure(&enc_cfg)
+            .expect("configure 10-bit RGB HEVC NVENC")
+            .to_vec();
+
+        // Logical 10-bit RGB tuples: dark gray, bright gray, solid red, solid blue.
+        let rgb_colors: [(u16, u16, u16); 4] = [
+            (128, 128, 128),
+            (896, 896, 896),
+            (880, 80, 80),
+            (80, 80, 880),
+        ];
+
+        let mut units = Vec::with_capacity(rgb_colors.len());
+        let is_bgra = pixel_format == PixelFormat::Bgra10;
+        for (idx, &(r, g, b)) in rgb_colors.iter().enumerate() {
+            let raw = solid_packed_rgb10(TEST_WIDTH, HEVC_TEST_HEIGHT, r, g, b, is_bgra);
+            let status = enc_session
+                .submit(
+                    EncodeInput::Host {
+                        width: TEST_WIDTH,
+                        height: HEVC_TEST_HEIGHT,
+                        stride: TEST_WIDTH * 4,
+                        pixel_format,
+                        data: MediaBuf::from_vec(raw),
+                    },
+                    EncodeMeta {
+                        tag: (fmt_idx as u64) * 10 + idx as u64 + 1,
+                        pts: Timestamp((idx as i64 + 1) * 1000),
+                        force_idr: idx == 0,
+                    },
+                    Instant::now(),
+                )
+                .expect("submit 10-bit RGB host frame");
+            assert_eq!(status, EncodeStatus::Queued);
+            units.extend(drain_locks(&mut enc_session, &runner, &inbox, 1));
+        }
+
+        assert_eq!(enc_session.free_buffer_count(), buffers);
+
+        let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+        dec_session
+            .configure(&VideoFormat {
+                codec: VideoCodec::Hevc,
+                width: TEST_WIDTH,
+                height: HEVC_TEST_HEIGHT,
+                rate: Rational::new(30, 1),
+                color: ColorInfo {
+                    bit_depth: 10,
+                    ..ColorInfo::BT709
+                },
+                pixel_format: PixelFormat::P010,
+                codec_config: headers,
+            })
+            .expect("configure HEVC P010 NVDEC for 10-bit RGB round-trip");
+
+        let mut decoded = Vec::new();
+        decode_all_with_eos(&mut dec_session, units, |pic| {
+            assert_eq!(pic.surface.layout.width, TEST_WIDTH);
+            assert_eq!(pic.surface.layout.height, HEVC_TEST_HEIGHT);
+            assert_eq!(pic.surface.layout.pixel_format, PixelFormat::P010);
+            let ready = pic.ready.expect("decode ready marker");
+            let avgs = read_p010_averages(&lanes.queues, &dec_lane, &pic.surface, ready);
+            decoded.push(avgs);
+            drop(pic);
+        });
+
+        assert_eq!(decoded.len(), 4);
+        let (dark_y, _, _) = decoded[0];
+        let (bright_y, _, _) = decoded[1];
+        let (red_y, red_u, red_v) = decoded[2];
+        let (blue_y, blue_u, blue_v) = decoded[3];
+
+        assert!(
+            dark_y < 280.0 && bright_y > 720.0,
+            "{pixel_format:?}: expected 10-bit dark Y < 280 and bright Y > 720, got dark={dark_y:.2}, bright={bright_y:.2}"
+        );
+        // Red must map to high V / low U, and blue must map to high U / low V (verifying R/B order).
+        assert!(
+            red_v > red_u + 160.0,
+            "{pixel_format:?}: solid red must have V >> U, got Y={red_y:.2} U={red_u:.2} V={red_v:.2}"
+        );
+        assert!(
+            blue_u > blue_v + 160.0,
+            "{pixel_format:?}: solid blue must have U >> V, got Y={blue_y:.2} U={blue_u:.2} V={blue_v:.2}"
+        );
+        assert!(
+            red_y > blue_y + 40.0,
+            "{pixel_format:?}: BT.709 red luma ({red_y:.2}) must exceed blue luma ({blue_y:.2})"
+        );
+
+        dec_session.flush();
+        enc_session.flush();
+        wait_for("10-bit RGB decode surface pool fully reclaimed", || {
+            dec_pool.reap();
+            dec_pool.available() == dec_pool.capacity()
+        });
+        assert_eq!(dec_pool.available(), dec_pool.capacity());
+    }
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+}
+
+#[test]
+fn host_iyuv_to_h264_nv12_round_trip_eos_and_zero_leaks() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("interop-iyuv-enc", StreamOptions::default()),
+            ("interop-iyuv-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+
+    let Some(encoder) = open_encoder(&gpu, &lanes.pool, LaneId(0), NvencConfig::default()) else {
+        return;
+    };
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 6,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate NV12 CudaSurfacePool");
+    let Some(decoder) = open_decoder(&gpu, &lanes.pool, LaneId(1), Arc::clone(&dec_pool)) else {
+        return;
+    };
+
+    let buf_pool = Arc::new(MediaBufPool::new(8, 4096).expect("create MediaBufPool"));
+    let buffers = 4;
+    let mut enc_session =
+        EncodeSession::new(encoder, Arc::clone(&buf_pool), fast_clock(), fast_clock());
+    let enc_cfg = encode_config(VideoCodec::H264, PixelFormat::Iyuv, buffers);
+    let headers = enc_session
+        .configure(&enc_cfg)
+        .expect("configure H.264 Iyuv NVENC")
+        .to_vec();
+
+    let (lattice, runner) = start_lock_lattice("interop-iyuv-h264", 109);
+    let inbox: Arc<Mutex<VecDeque<LockOutcome>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    let samples: [(u8, u8, u8); 4] = [
+        (48, 100, 160),
+        (128, 128, 128),
+        (204, 152, 104),
+        (164, 112, 144),
+    ];
+
+    let mut units = Vec::with_capacity(samples.len());
+    for (idx, &(y, u, v)) in samples.iter().enumerate() {
+        // Exercise both tightly packed (stride == width) and padded host strides for IYUV.
+        let stride = if idx < 2 { TEST_WIDTH } else { TEST_WIDTH + 64 };
+        let status = enc_session
+            .submit(
+                EncodeInput::Host {
+                    width: TEST_WIDTH,
+                    height: TEST_HEIGHT,
+                    stride,
+                    pixel_format: PixelFormat::Iyuv,
+                    data: MediaBuf::from_vec(solid_iyuv_pitched(
+                        TEST_WIDTH,
+                        TEST_HEIGHT,
+                        stride,
+                        y,
+                        u,
+                        v,
+                    )),
+                },
+                EncodeMeta {
+                    tag: idx as u64 + 1,
+                    pts: Timestamp((idx as i64 + 1) * 1000),
+                    force_idr: idx == 0,
+                },
+                Instant::now(),
+            )
+            .expect("submit Iyuv host frame");
+        assert_eq!(status, EncodeStatus::Queued);
+        units.extend(drain_locks(&mut enc_session, &runner, &inbox, 1));
+    }
+
+    assert_eq!(units.len(), samples.len());
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    dec_session
+        .configure(&VideoFormat {
+            codec: VideoCodec::H264,
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            rate: Rational::new(30, 1),
+            color: ColorInfo::BT709,
+            pixel_format: PixelFormat::Nv12,
+            codec_config: headers,
+        })
+        .expect("configure H.264 NV12 NVDEC");
+
+    let mut decoded = Vec::new();
+    decode_all_with_eos(&mut dec_session, units, |pic| {
+        assert_eq!(pic.surface.layout.width, TEST_WIDTH);
+        assert_eq!(pic.surface.layout.height, TEST_HEIGHT);
+        assert_eq!(pic.surface.layout.pixel_format, PixelFormat::Nv12);
+        let ready = pic.ready.expect("decode ready marker");
+        let avgs = read_nv12_averages(&lanes.queues, &dec_lane, &pic.surface, ready);
+        decoded.push((pic.pts, avgs));
+        drop(pic);
+    });
+
+    assert_eq!(decoded.len(), samples.len());
+    for (idx, (&(exp_y, exp_u, exp_v), &(pts, (got_y, got_u, got_v)))) in
+        samples.iter().zip(decoded.iter()).enumerate()
+    {
+        assert_eq!(pts, Timestamp((idx as i64 + 1) * 1000));
+        assert!(
+            (got_y - f64::from(exp_y)).abs() <= 6.0,
+            "IYUV->H264 frame {idx}: expected Y ~= {exp_y}, got {got_y:.2}"
+        );
+        assert!(
+            (got_u - f64::from(exp_u)).abs() <= 6.0,
+            "IYUV->H264 frame {idx}: expected U ~= {exp_u}, got {got_u:.2}"
+        );
+        assert!(
+            (got_v - f64::from(exp_v)).abs() <= 6.0,
+            "IYUV->H264 frame {idx}: expected V ~= {exp_v}, got {got_v:.2}"
+        );
+    }
+
+    dec_session.flush();
+    enc_session.flush();
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+
+    wait_for("IYUV decode surface pool fully reclaimed", || {
+        dec_pool.reap();
+        dec_pool.available() == dec_pool.capacity()
+    });
+    assert_eq!(dec_pool.available(), dec_pool.capacity());
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+    drop(enc_session);
+}

@@ -14,10 +14,27 @@ fn enum_discriminants_round_trip() {
         VideoCodec::Hevc,
         VideoCodec::Av1,
         VideoCodec::Vp9,
+        VideoCodec::Mpeg1,
+        VideoCodec::Mpeg2,
+        VideoCodec::Mpeg4,
+        VideoCodec::Vc1,
+        VideoCodec::Vp8,
+        VideoCodec::Jpeg,
     ] {
         assert_eq!(VideoCodec::from_u8(codec.as_u8()), Some(codec));
     }
+    assert_eq!(VideoCodec::H264.as_u8(), 1);
+    assert_eq!(VideoCodec::Hevc.as_u8(), 2);
+    assert_eq!(VideoCodec::Av1.as_u8(), 3);
+    assert_eq!(VideoCodec::Vp9.as_u8(), 4);
+    assert_eq!(VideoCodec::Mpeg1.as_u8(), 5);
+    assert_eq!(VideoCodec::Mpeg2.as_u8(), 6);
+    assert_eq!(VideoCodec::Mpeg4.as_u8(), 7);
+    assert_eq!(VideoCodec::Vc1.as_u8(), 8);
+    assert_eq!(VideoCodec::Vp8.as_u8(), 9);
+    assert_eq!(VideoCodec::Jpeg.as_u8(), 10);
     assert_eq!(VideoCodec::from_u8(0), None);
+    assert_eq!(VideoCodec::from_u8(11), None);
     assert_eq!(VideoCodec::from_u8(99), None);
 
     for fmt in [
@@ -27,22 +44,36 @@ fn enum_discriminants_round_trip() {
         PixelFormat::Bgra8,
         PixelFormat::Yuv444P8,
         PixelFormat::Yuv444P10,
+        PixelFormat::Rgba10,
+        PixelFormat::Bgra10,
+        PixelFormat::Iyuv,
     ] {
         assert_eq!(PixelFormat::from_u8(fmt.as_u8()), Some(fmt));
     }
+    assert_eq!(PixelFormat::Rgba10.as_u8(), 7);
+    assert_eq!(PixelFormat::Bgra10.as_u8(), 8);
+    assert_eq!(PixelFormat::Iyuv.as_u8(), 9);
     assert_eq!(PixelFormat::from_u8(0), None);
-    assert_eq!(PixelFormat::from_u8(7), None);
+    assert_eq!(PixelFormat::from_u8(10), None);
 
     assert_eq!(PixelFormat::Nv12.plane_count(), 2);
     assert_eq!(PixelFormat::Nv12.bytes_per_sample(), 1);
     assert_eq!(PixelFormat::P010.plane_count(), 2);
     assert_eq!(PixelFormat::P010.bytes_per_sample(), 2);
     assert_eq!(PixelFormat::Rgba8.plane_count(), 1);
+    assert_eq!(PixelFormat::Rgba8.bytes_per_sample(), 1);
     assert_eq!(PixelFormat::Bgra8.plane_count(), 1);
+    assert_eq!(PixelFormat::Bgra8.bytes_per_sample(), 1);
     assert_eq!(PixelFormat::Yuv444P8.plane_count(), 3);
     assert_eq!(PixelFormat::Yuv444P8.bytes_per_sample(), 1);
     assert_eq!(PixelFormat::Yuv444P10.plane_count(), 3);
     assert_eq!(PixelFormat::Yuv444P10.bytes_per_sample(), 2);
+    assert_eq!(PixelFormat::Rgba10.plane_count(), 1);
+    assert_eq!(PixelFormat::Rgba10.bytes_per_sample(), 2);
+    assert_eq!(PixelFormat::Bgra10.plane_count(), 1);
+    assert_eq!(PixelFormat::Bgra10.bytes_per_sample(), 2);
+    assert_eq!(PixelFormat::Iyuv.plane_count(), 3);
+    assert_eq!(PixelFormat::Iyuv.bytes_per_sample(), 1);
 
     for sf in [
         SampleFormat::I16Interleaved,

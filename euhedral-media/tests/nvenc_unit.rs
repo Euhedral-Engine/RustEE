@@ -98,6 +98,16 @@ fn nvenc_surface_registration_validates_pointer_pitch_and_layout() {
         mismatched_height.validate(),
         Err(MediaError::InvalidConfig(_))
     ));
+
+    // Iyuv and 10-bit RGB registrations validate pitch and half-pitch chroma offsets.
+    for fmt in [PixelFormat::Rgba10, PixelFormat::Bgra10, PixelFormat::Iyuv] {
+        let valid_fmt = NvencSurfaceRegistration {
+            slot: 4,
+            device_ptr: 0x5000,
+            layout: SurfaceLayout::with_pitch(64, 64, fmt, 512).expect("valid layout"),
+        };
+        assert_eq!(valid_fmt.validate(), Ok(512));
+    }
 }
 
 #[test]
@@ -105,26 +115,66 @@ fn nvenc_public_codec_and_pixel_format_mappings_refuse_unsupported_combinations(
     assert!(codec_to_nvenc_guid(VideoCodec::H264).is_ok());
     assert!(codec_to_nvenc_guid(VideoCodec::Hevc).is_ok());
     assert!(codec_to_nvenc_guid(VideoCodec::Av1).is_ok());
-    assert!(matches!(
-        codec_to_nvenc_guid(VideoCodec::Vp9),
-        Err(MediaError::Unsupported(_))
-    ));
+    for unsupported in [
+        VideoCodec::Vp9,
+        VideoCodec::Mpeg1,
+        VideoCodec::Mpeg2,
+        VideoCodec::Mpeg4,
+        VideoCodec::Vc1,
+        VideoCodec::Vp8,
+        VideoCodec::Jpeg,
+    ] {
+        assert!(
+            matches!(
+                codec_to_nvenc_guid(unsupported),
+                Err(MediaError::Unsupported(_))
+            ),
+            "expected Unsupported for {unsupported:?}"
+        );
+    }
 
-    assert!(pixel_format_to_nvenc(PixelFormat::Nv12).is_ok());
-    assert!(pixel_format_to_nvenc(PixelFormat::P010).is_ok());
-    assert!(pixel_format_to_nvenc(PixelFormat::Rgba8).is_ok());
-    assert!(pixel_format_to_nvenc(PixelFormat::Bgra8).is_ok());
-    assert!(pixel_format_to_nvenc(PixelFormat::Yuv444P8).is_ok());
-    assert!(pixel_format_to_nvenc(PixelFormat::Yuv444P10).is_ok());
+    for fmt in [
+        PixelFormat::Nv12,
+        PixelFormat::P010,
+        PixelFormat::Rgba8,
+        PixelFormat::Bgra8,
+        PixelFormat::Yuv444P8,
+        PixelFormat::Yuv444P10,
+        PixelFormat::Rgba10,
+        PixelFormat::Bgra10,
+        PixelFormat::Iyuv,
+    ] {
+        assert!(
+            pixel_format_to_nvenc(fmt).is_ok(),
+            "expected pixel_format_to_nvenc({fmt:?}) to succeed"
+        );
+    }
 
     assert!(validate_codec_pixel_format(VideoCodec::H264, PixelFormat::Nv12).is_ok());
-    assert!(matches!(
-        validate_codec_pixel_format(VideoCodec::H264, PixelFormat::P010),
-        Err(MediaError::Unsupported(_))
-    ));
+    assert!(validate_codec_pixel_format(VideoCodec::H264, PixelFormat::Iyuv).is_ok());
+    for ten_bit in [
+        PixelFormat::P010,
+        PixelFormat::Yuv444P10,
+        PixelFormat::Rgba10,
+        PixelFormat::Bgra10,
+    ] {
+        assert!(
+            matches!(
+                validate_codec_pixel_format(VideoCodec::H264, ten_bit),
+                Err(MediaError::Unsupported(_))
+            ),
+            "expected H.264 to refuse 10-bit {ten_bit:?}"
+        );
+    }
     assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::P010).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Rgba10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Bgra10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Iyuv).is_ok());
     assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Nv12).is_ok());
     assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::P010).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Rgba10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Bgra10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Iyuv).is_ok());
     assert!(matches!(
         validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Yuv444P8),
         Err(MediaError::Unsupported(_))

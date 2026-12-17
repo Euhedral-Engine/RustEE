@@ -142,13 +142,18 @@ pub(crate) const NV_ENC_INPUT_IMAGE: u32 = 0;
 
 // `NV_ENC_BUFFER_FORMAT` discriminants.
 pub(crate) const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
+pub(crate) const NV_ENC_BUFFER_FORMAT_IYUV: u32 = 0x0000_0100;
 pub(crate) const NV_ENC_BUFFER_FORMAT_YUV444: u32 = 0x0000_1000;
 pub(crate) const NV_ENC_BUFFER_FORMAT_YUV420_10BIT: u32 = 0x0001_0000;
 pub(crate) const NV_ENC_BUFFER_FORMAT_YUV444_10BIT: u32 = 0x0010_0000;
 /// 8-bit packed A8R8G8B8 word-ordered (memory bytes `[B, G, R, A]` on little-endian).
 pub(crate) const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
+/// 10-bit packed A2R10G10B10 word-ordered (B in bits 0..10, G in 10..20, R in 20..30, A in 30..32).
+pub(crate) const NV_ENC_BUFFER_FORMAT_ARGB10: u32 = 0x0200_0000;
 /// 8-bit packed A8B8G8R8 word-ordered (memory bytes `[R, G, B, A]` on little-endian).
 pub(crate) const NV_ENC_BUFFER_FORMAT_ABGR: u32 = 0x1000_0000;
+/// 10-bit packed A2B10G10R10 word-ordered (R in bits 0..10, G in 10..20, B in 20..30, A in 30..32).
+pub(crate) const NV_ENC_BUFFER_FORMAT_ABGR10: u32 = 0x2000_0000;
 
 // `NV_ENC_PARAMS_RC_MODE` discriminants.
 pub(crate) const NV_ENC_PARAMS_RC_CONSTQP: u32 = 0;
@@ -338,6 +343,9 @@ pub fn pixel_format_to_nvenc(pixel_format: PixelFormat) -> Result<u32, MediaErro
         PixelFormat::Bgra8 => Ok(NV_ENC_BUFFER_FORMAT_ARGB),
         PixelFormat::Yuv444P8 => Ok(NV_ENC_BUFFER_FORMAT_YUV444),
         PixelFormat::Yuv444P10 => Ok(NV_ENC_BUFFER_FORMAT_YUV444_10BIT),
+        PixelFormat::Rgba10 => Ok(NV_ENC_BUFFER_FORMAT_ABGR10),
+        PixelFormat::Bgra10 => Ok(NV_ENC_BUFFER_FORMAT_ARGB10),
+        PixelFormat::Iyuv => Ok(NV_ENC_BUFFER_FORMAT_IYUV),
     }
 }
 
@@ -346,7 +354,7 @@ pub fn pixel_format_to_nvenc(pixel_format: PixelFormat) -> Result<u32, MediaErro
 /// # Errors
 ///
 /// Returns [`MediaError::Unsupported`] when the codec or codec/pixel-format combination is not
-/// supported by NVENC API 12.1 (e.g. VP9, 10-bit H.264, or 4:4:4 AV1).
+/// supported by NVENC API 12.1 (e.g. decode-only codecs, 10-bit H.264, or 4:4:4 AV1).
 pub fn validate_codec_pixel_format(
     codec: VideoCodec,
     pixel_format: PixelFormat,
@@ -354,7 +362,10 @@ pub fn validate_codec_pixel_format(
     let guid = codec_to_nvenc_guid(codec)?;
     let fmt = pixel_format_to_nvenc(pixel_format)?;
     match (codec, pixel_format) {
-        (VideoCodec::H264, PixelFormat::P010 | PixelFormat::Yuv444P10) => {
+        (
+            VideoCodec::H264,
+            PixelFormat::P010 | PixelFormat::Yuv444P10 | PixelFormat::Rgba10 | PixelFormat::Bgra10,
+        ) => {
             return Err(MediaError::Unsupported(format!(
                 "nvenc H.264 supports 8-bit input only, got {pixel_format:?}"
             )));

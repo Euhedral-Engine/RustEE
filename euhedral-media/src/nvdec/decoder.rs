@@ -32,16 +32,18 @@ use crate::types::{EncodedPacket, PixelFormat, Timestamp, VideoFormat};
 use super::config::{MAX_DECODE_SURFACES, NvdecConfig};
 use super::ffi::{
     CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_FORMAT_420,
-    CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_MODE_WEAVE,
-    CUDA_VIDEO_SURFACE_FORMAT_NV12, CUDA_VIDEO_SURFACE_FORMAT_P016, CUVID_DECODE_STATUS_ERROR,
+    CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_CREATE_PREFER_CUVID,
+    CUDA_VIDEO_DEINTERLACE_MODE_WEAVE, CUDA_VIDEO_SURFACE_FORMAT_NV12,
+    CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_YUV444,
+    CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT, CUVID_DECODE_STATUS_ERROR,
     CUVID_DECODE_STATUS_ERROR_CONCEALED, CUVID_DECODE_STATUS_IN_PROGRESS,
     CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS, CUVID_PKT_DISCONTINUITY,
     CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP, CuVideoDecoder,
-    CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoCodec, CudaVideoSurfaceFormat,
-    CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidDecodeStatus, CuvidGetDecodeStatus, CuvidIntRect,
-    CuvidParserDispInfo, CuvidParserParams, CuvidPicParams, CuvidProcParams,
-    CuvidReconfigureDecoderInfo, CuvidShortRect, CuvidSourceDataPacket, NvcuvidLib, codec_to_cuda,
-    pixel_format_to_cuda,
+    CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoChromaFormat, CudaVideoCodec,
+    CudaVideoSurfaceFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidDecodeStatus,
+    CuvidGetDecodeStatus, CuvidIntRect, CuvidParserDispInfo, CuvidParserParams, CuvidPicParams,
+    CuvidProcParams, CuvidReconfigureDecoderInfo, CuvidShortRect, CuvidSourceDataPacket,
+    NvcuvidLib, codec_to_cuda,
 };
 use super::surface_pool::CudaSurfacePool;
 
@@ -95,6 +97,7 @@ impl Drop for DecoderHandle {
 #[derive(Clone, Copy, Debug)]
 struct StreamFormat {
     codec: CudaVideoCodec,
+    chroma_format: CudaVideoChromaFormat,
     coded_width: u32,
     coded_height: u32,
     max_width: u32,
@@ -122,6 +125,7 @@ struct DisplayedPicture {
     width: u32,
     height: u32,
     bytes_per_sample: u32,
+    chroma_format: CudaVideoChromaFormat,
     progressive: bool,
     top_field_first: bool,
     overwritten: bool,
@@ -741,6 +745,7 @@ impl NvdecDecoder {
             let head_width = head.width;
             let head_height = head.height;
             let head_bps = head.bytes_per_sample;
+            let head_chroma = head.chroma_format;
             let head_progressive = head.progressive;
             let head_tff = head.top_field_first;
 
@@ -789,6 +794,7 @@ impl NvdecDecoder {
                 width: head_width,
                 height: head_height,
                 bytes_per_sample: head_bps,
+                chroma_format: head_chroma,
                 progressive: head_progressive,
                 top_field_first: head_tff,
             };
@@ -824,43 +830,7 @@ impl NvdecDecoder {
                 "nvdec requires a SurfacePool providing SurfaceMemory::DevicePtr surfaces".into(),
             ));
         };
-        let planes = surface.layout.pitched.planes();
-        if planes.len() < 2 {
-            return Err(MediaError::InvalidConfig(format!(
-                "nvdec semi-planar output requires 2 surface planes, got {}",
-                planes.len()
-            )));
-        }
-        let y_plane = planes[0];
-        let uv_plane = planes[1];
-        let (y_copy_row_bytes, uv_copy_row_bytes) =
-            copy_row_bytes_420(frame.width, frame.bytes_per_sample)?;
-        let y_rows = frame.height as usize;
-        let uv_rows = frame.height.div_ceil(2) as usize;
-        if y_plane.row_bytes() < y_copy_row_bytes as u64
-            || y_plane.rows() < y_rows as u64
-            || uv_plane.row_bytes() < uv_copy_row_bytes as u64
-            || uv_plane.rows() < uv_rows as u64
-        {
-            return Err(MediaError::InvalidConfig(format!(
-                "surface slot {} layout ({}x{}) is smaller than decoded frame ({}x{})",
-                surface.slot,
-                surface.layout.width,
-                surface.layout.height,
-                frame.width,
-                frame.height
-            )));
-        }
-        let y_dst = dst_base.checked_add(y_plane.offset()).ok_or_else(|| {
-            MediaError::InvalidConfig("Y plane destination pointer overflow".into())
-        })?;
-        let uv_dst = dst_base.checked_add(uv_plane.offset()).ok_or_else(|| {
-            MediaError::InvalidConfig("UV plane destination pointer overflow".into())
-        })?;
-        let y_dst_pitch = usize::try_from(y_plane.pitch())
-            .map_err(|_| MediaError::InvalidConfig("Y plane pitch overflows usize".into()))?;
-        let uv_dst_pitch = usize::try_from(uv_plane.pitch())
-            .map_err(|_| MediaError::InvalidConfig("UV plane pitch overflows usize".into()))?;
+        let (plane_plans, plane_count) = build_plane_copy_plans(dst_base, frame, surface)?;
 
         let map_fn = self.state.cuvid.fns.map_video_frame;
         let unmap_fn = self.state.cuvid.fns.unmap_video_frame;
@@ -870,7 +840,7 @@ impl NvdecDecoder {
         let map_start = status_unsupported.then(|| self.state.clock.now());
         let mut map_error: Option<MediaError> = None;
         let mut mapped_ptr_in_flight: Option<u64> = None;
-        let mut y_copy_enqueued = false;
+        let mut any_copy_enqueued = false;
 
         let submitted = self.lane.submit_marked(|q| {
             let raw_stream = q.raw_stream().ok_or_else(|| {
@@ -916,73 +886,72 @@ impl NvdecDecoder {
                 });
             }
 
-            // Validate both Y and UV copy geometry BEFORE enqueuing the first copy so any invalid
-            // geometry immediately unmaps `mapped_ptr` cleanly with zero GPU copies enqueued.
+            // Pre-validate all plane source offsets and 2D copy geometry BEFORE enqueuing the
+            // first copy so any invalid geometry immediately unmaps `mapped_ptr` cleanly with
+            // zero GPU copies enqueued.
             let src_pitch_usize = src_pitch as usize;
             let aligned_h = frame.height.checked_add(1).map(|v| v & !1);
-            let uv_src = aligned_h
-                .and_then(|h| u64::from(src_pitch).checked_mul(u64::from(h)))
-                .and_then(|off| mapped_ptr.checked_add(off));
-            let geom_ok = uv_src
-                .ok_or_else(|| {
-                    GpuError::Invalid("NVDEC mapped frame chroma offset overflow".into())
-                })
-                .and_then(|uv_ptr| {
-                    check_pitched(y_dst_pitch, src_pitch_usize, y_copy_row_bytes, y_rows)?;
-                    check_pitched(uv_dst_pitch, src_pitch_usize, uv_copy_row_bytes, uv_rows)?;
-                    Ok(uv_ptr)
-                });
-            let uv_src = match geom_ok {
-                Ok(uv_ptr) => uv_ptr,
-                Err(err) => {
-                    if !decoder.is_poisoned() {
-                        #[allow(unsafe_code)]
-                        // SAFETY: `mapped_ptr` was just mapped and no copy was enqueued on it.
-                        unsafe {
-                            unmap_fn(dec_handle, mapped_ptr);
-                        }
-                    }
-                    return Err(err);
+            let plane_stride =
+                aligned_h.and_then(|h| u64::from(src_pitch).checked_mul(u64::from(h)));
+            let mut src_ptrs = [0u64; 3];
+            let geom_ok: Result<(), GpuError> = (|| {
+                let stride = plane_stride.ok_or_else(|| {
+                    GpuError::Invalid("NVDEC mapped frame plane stride overflow".into())
+                })?;
+                for i in 0..plane_count {
+                    let off = stride.checked_mul(i as u64).ok_or_else(|| {
+                        GpuError::Invalid("NVDEC mapped frame plane offset overflow".into())
+                    })?;
+                    src_ptrs[i] = mapped_ptr.checked_add(off).ok_or_else(|| {
+                        GpuError::Invalid("NVDEC mapped frame plane pointer overflow".into())
+                    })?;
+                    let plan = plane_plans[i];
+                    check_pitched(plan.dst_pitch, src_pitch_usize, plan.row_bytes, plan.rows)?;
                 }
-            };
-
-            #[allow(unsafe_code)]
-            // SAFETY: `mapped_ptr` is a live NVDEC mapped frame and `y_dst` is a live acquired
-            // device surface; geometry was validated above.
-            let y_res = unsafe {
-                q.copy_pitched_on_device(
-                    y_dst,
-                    y_dst_pitch,
-                    mapped_ptr,
-                    src_pitch_usize,
-                    y_copy_row_bytes,
-                    y_rows,
-                )
-            };
-            if let Err(err) = y_res {
-                if !decoder.is_poisoned() && !matches!(err, GpuError::Fault { .. }) {
+                Ok(())
+            })();
+            if let Err(err) = geom_ok {
+                if !decoder.is_poisoned() {
                     #[allow(unsafe_code)]
-                    // SAFETY: Y copy failed synchronously without enqueuing work on `mapped_ptr`.
+                    // SAFETY: `mapped_ptr` was just mapped and no copy was enqueued on it.
                     unsafe {
                         unmap_fn(dec_handle, mapped_ptr);
                     }
                 }
                 return Err(err);
             }
-            y_copy_enqueued = true;
-            mapped_ptr_in_flight = Some(mapped_ptr);
 
-            #[allow(unsafe_code)]
-            // SAFETY: `uv_src` and `uv_dst` lie inside the live mapped frame and acquired surface.
-            unsafe {
-                q.copy_pitched_on_device(
-                    uv_dst,
-                    uv_dst_pitch,
-                    uv_src,
-                    src_pitch_usize,
-                    uv_copy_row_bytes,
-                    uv_rows,
-                )?;
+            for i in 0..plane_count {
+                let plan = plane_plans[i];
+                #[allow(unsafe_code)]
+                // SAFETY: `src_ptrs[i]` and `plan.dst_ptr` lie inside the live mapped frame and
+                // acquired surface; all planes' geometry was validated above.
+                let copy_res = unsafe {
+                    q.copy_pitched_on_device(
+                        plan.dst_ptr,
+                        plan.dst_pitch,
+                        src_ptrs[i],
+                        src_pitch_usize,
+                        plan.row_bytes,
+                        plan.rows,
+                    )
+                };
+                if let Err(err) = copy_res {
+                    if !any_copy_enqueued
+                        && !decoder.is_poisoned()
+                        && !matches!(err, GpuError::Fault { .. })
+                    {
+                        #[allow(unsafe_code)]
+                        // SAFETY: plane 0 copy failed synchronously without enqueuing work on
+                        // `mapped_ptr`.
+                        unsafe {
+                            unmap_fn(dec_handle, mapped_ptr);
+                        }
+                    }
+                    return Err(err);
+                }
+                any_copy_enqueued = true;
+                mapped_ptr_in_flight = Some(mapped_ptr);
             }
             Ok(mapped_ptr)
         });
@@ -1002,12 +971,13 @@ impl NvdecDecoder {
                 });
                 Ok(Some(marker))
             }
-            Err(GpuError::Busy) if !y_copy_enqueued => Ok(None),
+            Err(GpuError::Busy) if !any_copy_enqueued => Ok(None),
             Err(err) => {
-                // If Y copy already entered the CUDA stream before UV copy or marker recording
-                // failed, guard both `mapped_ptr` and `surface` behind a fallback marker (or
-                // cold-error stream sync + unmap) so neither is leaked or freed mid-copy.
-                if y_copy_enqueued
+                // If an earlier plane copy already entered the CUDA stream before a later plane or
+                // marker recording failed, guard both `mapped_ptr` and `surface` behind a fallback
+                // marker (or cold-error stream sync + unmap) so neither is leaked or freed
+                // mid-copy.
+                if any_copy_enqueued
                     && let Some(mapped_ptr) = mapped_ptr_in_flight
                     && !self.is_poisoned()
                     && !decoder.is_poisoned()
@@ -1033,7 +1003,8 @@ impl NvdecDecoder {
                                 && let Ok(_ctx) = self.state.gpu.device().enter()
                             {
                                 #[allow(unsafe_code)]
-                                // SAFETY: the lane was synchronized above so the Y copy finished.
+                                // SAFETY: the lane was synchronized above so in-flight plane
+                                // copies finished.
                                 unsafe {
                                     unmap_fn(dec_handle, mapped_ptr);
                                 }
@@ -1075,8 +1046,101 @@ struct FrameCopyMeta {
     width: u32,
     height: u32,
     bytes_per_sample: u32,
+    chroma_format: CudaVideoChromaFormat,
     progressive: bool,
     top_field_first: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlaneCopyPlan {
+    dst_ptr: u64,
+    dst_pitch: usize,
+    row_bytes: usize,
+    rows: usize,
+}
+
+fn build_plane_copy_plans(
+    dst_base: u64,
+    frame: FrameCopyMeta,
+    surface: &VideoSurface,
+) -> Result<([PlaneCopyPlan; 3], usize), MediaError> {
+    let planes = surface.layout.pitched.planes();
+    let mut plans = [PlaneCopyPlan::default(); 3];
+    if frame.chroma_format == CUDA_VIDEO_CHROMA_FORMAT_444 {
+        if planes.len() < 3 {
+            return Err(MediaError::InvalidConfig(format!(
+                "nvdec 4:4:4 planar output requires 3 surface planes, got {}",
+                planes.len()
+            )));
+        }
+        let row_bytes = copy_row_bytes_444(frame.width, frame.bytes_per_sample)?;
+        let rows = frame.height as usize;
+        for (idx, plane) in planes[..3].iter().enumerate() {
+            if plane.row_bytes() < row_bytes as u64 || plane.rows() < rows as u64 {
+                return Err(MediaError::InvalidConfig(format!(
+                    "surface slot {} layout ({}x{}) is smaller than decoded frame ({}x{})",
+                    surface.slot,
+                    surface.layout.width,
+                    surface.layout.height,
+                    frame.width,
+                    frame.height
+                )));
+            }
+            let dst_ptr = dst_base.checked_add(plane.offset()).ok_or_else(|| {
+                MediaError::InvalidConfig(format!("plane {idx} destination pointer overflow"))
+            })?;
+            let dst_pitch = usize::try_from(plane.pitch()).map_err(|_| {
+                MediaError::InvalidConfig(format!("plane {idx} pitch overflows usize"))
+            })?;
+            plans[idx] = PlaneCopyPlan {
+                dst_ptr,
+                dst_pitch,
+                row_bytes,
+                rows,
+            };
+        }
+        return Ok((plans, 3));
+    }
+
+    if planes.len() < 2 {
+        return Err(MediaError::InvalidConfig(format!(
+            "nvdec semi-planar output requires 2 surface planes, got {}",
+            planes.len()
+        )));
+    }
+    let (y_copy_row_bytes, uv_copy_row_bytes) =
+        copy_row_bytes_420(frame.width, frame.bytes_per_sample)?;
+    let y_rows = frame.height as usize;
+    let uv_rows = frame.height.div_ceil(2) as usize;
+    let specs = [
+        (planes[0], y_copy_row_bytes, y_rows, "Y"),
+        (planes[1], uv_copy_row_bytes, uv_rows, "UV"),
+    ];
+    for (idx, (plane, row_bytes, rows, label)) in specs.into_iter().enumerate() {
+        if plane.row_bytes() < row_bytes as u64 || plane.rows() < rows as u64 {
+            return Err(MediaError::InvalidConfig(format!(
+                "surface slot {} layout ({}x{}) is smaller than decoded frame ({}x{})",
+                surface.slot,
+                surface.layout.width,
+                surface.layout.height,
+                frame.width,
+                frame.height
+            )));
+        }
+        let dst_ptr = dst_base.checked_add(plane.offset()).ok_or_else(|| {
+            MediaError::InvalidConfig(format!("{label} plane destination pointer overflow"))
+        })?;
+        let dst_pitch = usize::try_from(plane.pitch()).map_err(|_| {
+            MediaError::InvalidConfig(format!("{label} plane pitch overflows usize"))
+        })?;
+        plans[idx] = PlaneCopyPlan {
+            dst_ptr,
+            dst_pitch,
+            row_bytes,
+            rows,
+        };
+    }
+    Ok((plans, 2))
 }
 
 impl Drop for NvdecDecoder {
@@ -1132,7 +1196,8 @@ impl VideoDecoder for NvdecDecoder {
         format.validate()?;
         self.check_alive()?;
         let cuda_codec = codec_to_cuda(format.codec)?;
-        let output_format = pixel_format_to_cuda(format.pixel_format)?;
+        let (chroma_format, bit_depth, output_format) =
+            decode_pixel_format_params(format.pixel_format)?;
 
         let spec = self.pool.spec();
         if spec.pixel_format != format.pixel_format {
@@ -1149,25 +1214,19 @@ impl VideoDecoder for NvdecDecoder {
         }
 
         let framing = BitstreamFraming::new(format.codec, &format.codec_config)?;
-        let bit_depth: u8 = match format.pixel_format {
-            PixelFormat::P010 => 10,
-            PixelFormat::Nv12 => 8,
-            other => {
-                return Err(MediaError::Unsupported(format!(
-                    "nvdec does not support pixel format {other:?}"
-                )));
-            }
-        };
 
         // Check hardware capabilities before creating or mutating any decoder state.
         query_decoder_caps(
             &self.state.cuvid,
             &self.state.gpu,
-            cuda_codec,
-            bit_depth,
-            output_format,
-            format.width,
-            format.height,
+            DecoderCapsQuery {
+                codec: cuda_codec,
+                chroma_format,
+                bit_depth,
+                output_format,
+                width: format.width,
+                height: format.height,
+            },
         )?;
 
         // Stage the new parser and out-of-band header parse before tearing down existing state
@@ -1698,6 +1757,7 @@ unsafe extern "system" fn display_callback(
             width: stream_fmt.width,
             height: stream_fmt.height,
             bytes_per_sample: stream_fmt.bytes_per_sample,
+            chroma_format: stream_fmt.chroma_format,
             progressive: disp.progressive_frame != 0,
             top_field_first: disp.top_field_first != 0,
             overwritten: false,
@@ -1707,26 +1767,24 @@ unsafe extern "system" fn display_callback(
 }
 
 fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, MediaError> {
-    if fmt.chroma_format != CUDA_VIDEO_CHROMA_FORMAT_420 {
-        return Err(MediaError::Unsupported(format!(
-            "nvdec chroma format {} is unsupported (only 4:2:0 is supported)",
-            fmt.chroma_format
-        )));
-    }
     let bit_depth = fmt.bit_depth_luma_minus8.saturating_add(8);
     if bit_depth > 10 {
         return Err(MediaError::Unsupported(format!(
             "nvdec {bit_depth}-bit stream is unsupported (only 8-bit and 10-bit are supported)"
         )));
     }
-    let (width, height, display_rect, display) =
-        checked_display_rect(fmt.display_area, fmt.coded_width, fmt.coded_height)?;
-
     let configured = st
         .format
         .as_ref()
         .ok_or_else(|| MediaError::InvalidConfig("nvdec decoder is not configured".into()))?;
-    let expected_10bit = configured.pixel_format == PixelFormat::P010;
+    let output_format = validate_stream_chroma(fmt.chroma_format, configured.pixel_format)?;
+    let (width, height, display_rect, display) =
+        checked_display_rect(fmt.display_area, fmt.coded_width, fmt.coded_height)?;
+
+    let expected_10bit = matches!(
+        configured.pixel_format,
+        PixelFormat::P010 | PixelFormat::Yuv444P10
+    );
     if (bit_depth > 8) != expected_10bit {
         return Err(MediaError::InvalidConfig(format!(
             "nvdec stream is {bit_depth}-bit, but decoder was configured for {:?}",
@@ -1744,11 +1802,6 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
     let target_height = align_even_u32(height)?;
 
     let min_surfaces = u32::from(fmt.min_num_decode_surfaces).max(1);
-    let output_format = if bit_depth > 8 {
-        CUDA_VIDEO_SURFACE_FORMAT_P016
-    } else {
-        CUDA_VIDEO_SURFACE_FORMAT_NV12
-    };
 
     if let Some(existing) = st.stream_format {
         let unused = st
@@ -1762,6 +1815,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             .as_ref()
             .is_some_and(|d| Arc::strong_count(d) > 1);
         let fits = existing.codec == fmt.codec
+            && existing.chroma_format == fmt.chroma_format
             && existing.bit_depth == bit_depth
             && fmt.coded_width <= existing.max_width
             && fmt.coded_height <= existing.max_height
@@ -1823,11 +1877,14 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
     query_decoder_caps(
         &st.cuvid,
         &st.gpu,
-        fmt.codec,
-        bit_depth,
-        output_format,
-        fmt.coded_width,
-        fmt.coded_height,
+        DecoderCapsQuery {
+            codec: fmt.codec,
+            chroma_format: fmt.chroma_format,
+            bit_depth,
+            output_format,
+            width: fmt.coded_width,
+            height: fmt.coded_height,
+        },
     )?;
 
     let surfaces = min_surfaces
@@ -1867,6 +1924,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
     }));
     st.stream_format = Some(StreamFormat {
         codec: fmt.codec,
+        chroma_format: fmt.chroma_format,
         coded_width: fmt.coded_width,
         coded_height: fmt.coded_height,
         max_width: fmt.coded_width,
@@ -1903,6 +1961,70 @@ fn align_even_u32(dim: u32) -> Result<u32, MediaError> {
         .ok_or_else(|| MediaError::Corrupt(format!("nvdec dimension {dim} overflows alignment")))
 }
 
+fn decode_pixel_format_params(
+    pixel_format: PixelFormat,
+) -> Result<(CudaVideoChromaFormat, u8, CudaVideoSurfaceFormat), MediaError> {
+    match pixel_format {
+        PixelFormat::Nv12 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_420,
+            8,
+            CUDA_VIDEO_SURFACE_FORMAT_NV12,
+        )),
+        PixelFormat::P010 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_420,
+            10,
+            CUDA_VIDEO_SURFACE_FORMAT_P016,
+        )),
+        PixelFormat::Yuv444P8 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_444,
+            8,
+            CUDA_VIDEO_SURFACE_FORMAT_YUV444,
+        )),
+        PixelFormat::Yuv444P10 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_444,
+            10,
+            CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
+        )),
+        other => Err(MediaError::Unsupported(format!(
+            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, Yuv444P8, or Yuv444P10"
+        ))),
+    }
+}
+
+fn validate_stream_chroma(
+    stream_chroma: CudaVideoChromaFormat,
+    configured_format: PixelFormat,
+) -> Result<CudaVideoSurfaceFormat, MediaError> {
+    if stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_420
+        && stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_444
+    {
+        return Err(MediaError::Unsupported(format!(
+            "nvdec chroma format {stream_chroma} ({}) is unsupported (only 4:2:0 and 4:4:4 are supported)",
+            chroma_format_name(stream_chroma)
+        )));
+    }
+    let (expected_chroma, _, output_format) = decode_pixel_format_params(configured_format)?;
+    if stream_chroma != expected_chroma {
+        return Err(MediaError::Unsupported(format!(
+            "nvdec stream chroma format {stream_chroma} ({}) does not match configured pixel format {configured_format:?} ({})",
+            chroma_format_name(stream_chroma),
+            chroma_format_name(expected_chroma)
+        )));
+    }
+    Ok(output_format)
+}
+
+#[inline]
+const fn chroma_format_name(chroma: CudaVideoChromaFormat) -> &'static str {
+    match chroma {
+        0 => "monochrome",
+        CUDA_VIDEO_CHROMA_FORMAT_420 => "4:2:0",
+        2 => "4:2:2",
+        CUDA_VIDEO_CHROMA_FORMAT_444 => "4:4:4",
+        _ => "unknown",
+    }
+}
+
 fn copy_row_bytes_420(width: u32, bytes_per_sample: u32) -> Result<(usize, usize), MediaError> {
     let y_bytes = width
         .checked_mul(bytes_per_sample)
@@ -1915,6 +2037,13 @@ fn copy_row_bytes_420(width: u32, bytes_per_sample: u32) -> Result<(usize, usize
         .and_then(|v| usize::try_from(v).ok())
         .ok_or_else(|| MediaError::InvalidConfig("UV row byte width overflows usize".into()))?;
     Ok((y_bytes, uv_bytes))
+}
+
+fn copy_row_bytes_444(width: u32, bytes_per_sample: u32) -> Result<usize, MediaError> {
+    width
+        .checked_mul(bytes_per_sample)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| MediaError::InvalidConfig("4:4:4 row byte width overflows usize".into()))
 }
 
 type CheckedDisplayRect = (u32, u32, CuvidShortRect, (i32, i32, i32, i32));
@@ -1990,23 +2119,29 @@ fn checked_display_rect(
     Ok((width, height, short_rect, display))
 }
 
-fn query_decoder_caps(
-    cuvid: &NvcuvidLib,
-    gpu: &CudaGpu,
+#[derive(Clone, Copy)]
+struct DecoderCapsQuery {
     codec: CudaVideoCodec,
+    chroma_format: CudaVideoChromaFormat,
     bit_depth: u8,
     output_format: CudaVideoSurfaceFormat,
     width: u32,
     height: u32,
+}
+
+fn query_decoder_caps(
+    cuvid: &NvcuvidLib,
+    gpu: &CudaGpu,
+    query: DecoderCapsQuery,
 ) -> Result<(), MediaError> {
     let _ctx = gpu
         .device()
         .enter()
         .map_err(|err| cuda_error_to_media(gpu, err))?;
     let mut caps = CuvidDecodeCaps {
-        codec_type: codec,
-        chroma_format: CUDA_VIDEO_CHROMA_FORMAT_420,
-        bit_depth_minus8: u32::from(bit_depth.saturating_sub(8)),
+        codec_type: query.codec,
+        chroma_format: query.chroma_format,
+        bit_depth_minus8: u32::from(query.bit_depth.saturating_sub(8)),
         ..CuvidDecodeCaps::default()
     };
     #[allow(unsafe_code)]
@@ -2015,25 +2150,28 @@ fn query_decoder_caps(
     check_cuvid(gpu, "cuvidGetDecoderCaps", code)?;
     if caps.is_supported == 0 {
         return Err(MediaError::Unsupported(format!(
-            "nvdec codec {codec} at {bit_depth}-bit 4:2:0 is not supported by this GPU"
+            "nvdec codec {} at {}-bit {} is not supported by this GPU",
+            query.codec,
+            query.bit_depth,
+            chroma_format_name(query.chroma_format)
         )));
     }
-    if width < u32::from(caps.min_width) || height < u32::from(caps.min_height) {
+    if query.width < u32::from(caps.min_width) || query.height < u32::from(caps.min_height) {
         return Err(MediaError::Unsupported(format!(
-            "nvdec dimensions {width}x{height} are below GPU minimum {}x{}",
-            caps.min_width, caps.min_height
+            "nvdec dimensions {}x{} are below GPU minimum {}x{}",
+            query.width, query.height, caps.min_width, caps.min_height
         )));
     }
-    if width > caps.max_width || height > caps.max_height {
+    if query.width > caps.max_width || query.height > caps.max_height {
         return Err(MediaError::Unsupported(format!(
-            "nvdec dimensions {width}x{height} exceed GPU maximum {}x{}",
-            caps.max_width, caps.max_height
+            "nvdec dimensions {}x{} exceed GPU maximum {}x{}",
+            query.width, query.height, caps.max_width, caps.max_height
         )));
     }
-    if caps.output_format_mask & (1u16 << output_format) == 0 {
+    if caps.output_format_mask & (1u16 << query.output_format) == 0 {
         return Err(MediaError::Unsupported(format!(
-            "nvdec output surface format {output_format} is unsupported (mask {:#x})",
-            caps.output_format_mask
+            "nvdec output surface format {} is unsupported (mask {:#x})",
+            query.output_format, caps.output_format_mask
         )));
     }
     Ok(())

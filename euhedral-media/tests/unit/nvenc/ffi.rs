@@ -5,7 +5,8 @@
 use std::mem::{align_of, offset_of, size_of};
 
 use super::{
-    NV_ENC_BUFFER_FORMAT_ABGR, NV_ENC_BUFFER_FORMAT_ARGB, NV_ENC_BUFFER_FORMAT_NV12,
+    NV_ENC_BUFFER_FORMAT_ABGR, NV_ENC_BUFFER_FORMAT_ABGR10, NV_ENC_BUFFER_FORMAT_ARGB,
+    NV_ENC_BUFFER_FORMAT_ARGB10, NV_ENC_BUFFER_FORMAT_IYUV, NV_ENC_BUFFER_FORMAT_NV12,
     NV_ENC_BUFFER_FORMAT_YUV420_10BIT, NV_ENC_BUFFER_FORMAT_YUV444,
     NV_ENC_BUFFER_FORMAT_YUV444_10BIT, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
     NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
@@ -350,10 +351,27 @@ fn nvenc_guid_and_enum_mappings_match_sdk() {
         codec_to_nvenc_guid(VideoCodec::Av1),
         Ok(NV_ENC_CODEC_AV1_GUID)
     );
-    assert!(matches!(
-        codec_to_nvenc_guid(VideoCodec::Vp9),
-        Err(MediaError::Unsupported(_))
-    ));
+    for unsupported in [
+        VideoCodec::Vp9,
+        VideoCodec::Mpeg1,
+        VideoCodec::Mpeg2,
+        VideoCodec::Mpeg4,
+        VideoCodec::Vc1,
+        VideoCodec::Vp8,
+        VideoCodec::Jpeg,
+    ] {
+        assert!(
+            matches!(
+                codec_to_nvenc_guid(unsupported),
+                Err(MediaError::Unsupported(_))
+            ),
+            "expected Unsupported for {unsupported:?}"
+        );
+    }
+
+    assert_eq!(NV_ENC_BUFFER_FORMAT_IYUV, 0x0000_0100);
+    assert_eq!(NV_ENC_BUFFER_FORMAT_ARGB10, 0x0200_0000);
+    assert_eq!(NV_ENC_BUFFER_FORMAT_ABGR10, 0x2000_0000);
 
     assert_eq!(
         pixel_format_to_nvenc(PixelFormat::Nv12),
@@ -379,16 +397,49 @@ fn nvenc_guid_and_enum_mappings_match_sdk() {
         pixel_format_to_nvenc(PixelFormat::Yuv444P10),
         Ok(NV_ENC_BUFFER_FORMAT_YUV444_10BIT)
     );
+    assert_eq!(
+        pixel_format_to_nvenc(PixelFormat::Rgba10),
+        Ok(NV_ENC_BUFFER_FORMAT_ABGR10)
+    );
+    assert_eq!(
+        pixel_format_to_nvenc(PixelFormat::Bgra10),
+        Ok(NV_ENC_BUFFER_FORMAT_ARGB10)
+    );
+    assert_eq!(
+        pixel_format_to_nvenc(PixelFormat::Iyuv),
+        Ok(NV_ENC_BUFFER_FORMAT_IYUV)
+    );
 
     assert!(validate_codec_pixel_format(VideoCodec::H264, PixelFormat::Nv12).is_ok());
-    assert!(matches!(
-        validate_codec_pixel_format(VideoCodec::H264, PixelFormat::P010),
-        Err(MediaError::Unsupported(_))
-    ));
+    assert!(validate_codec_pixel_format(VideoCodec::H264, PixelFormat::Iyuv).is_ok());
+    for unsupported_h264 in [
+        PixelFormat::P010,
+        PixelFormat::Yuv444P10,
+        PixelFormat::Rgba10,
+        PixelFormat::Bgra10,
+    ] {
+        assert!(
+            matches!(
+                validate_codec_pixel_format(VideoCodec::H264, unsupported_h264),
+                Err(MediaError::Unsupported(_))
+            ),
+            "expected H.264 to refuse 10-bit {unsupported_h264:?}"
+        );
+    }
     assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::P010).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Rgba10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Bgra10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Iyuv).is_ok());
     assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::P010).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Rgba10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Bgra10).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Iyuv).is_ok());
     assert!(matches!(
         validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Yuv444P8),
+        Err(MediaError::Unsupported(_))
+    ));
+    assert!(matches!(
+        validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Yuv444P10),
         Err(MediaError::Unsupported(_))
     ));
 

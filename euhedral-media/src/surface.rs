@@ -65,12 +65,17 @@ impl SurfaceLayout {
         Self::build(width, height, pixel_format, None)
     }
 
-    /// Constructs a [`SurfaceLayout`] whose planes share a uniform row `pitch` in bytes.
+    /// Constructs a [`SurfaceLayout`] whose luma/packed plane uses row `pitch` in bytes.
+    ///
+    /// For [`PixelFormat::Iyuv`], the U and V planes use `pitch / 2`, so `pitch` must be even.
+    /// All other formats share `pitch` uniformly across their planes.
     ///
     /// # Errors
     ///
-    /// Returns [`MediaError::InvalidConfig`] if dimensions are zero, or [`MediaError::Layout`] if
-    /// `pitch` is smaller than any plane's active row width or on geometry overflow.
+    /// Returns [`MediaError::InvalidConfig`] if dimensions are zero or if `pixel_format` is
+    /// [`PixelFormat::Iyuv`] with an odd `pitch`, or [`MediaError::Layout`] if `pitch` (or
+    /// `pitch / 2` for `Iyuv` chroma) is smaller than any plane's active row width or on geometry
+    /// overflow.
     pub fn with_pitch(
         width: u32,
         height: u32,
@@ -84,7 +89,7 @@ impl SurfaceLayout {
         width: u32,
         height: u32,
         pixel_format: PixelFormat,
-        uniform_pitch: Option<u64>,
+        luma_pitch: Option<u64>,
     ) -> Result<Self, MediaError> {
         if width == 0 || height == 0 {
             return Err(MediaError::InvalidConfig(format!(
@@ -94,7 +99,7 @@ impl SurfaceLayout {
         }
         let w = u64::from(width);
         let h = u64::from(height);
-        let plane_pitch = |row_bytes: u64| uniform_pitch.unwrap_or(row_bytes);
+        let plane_pitch = |row_bytes: u64| luma_pitch.unwrap_or(row_bytes);
         let pitched = match pixel_format {
             PixelFormat::Nv12 => {
                 let y = PlaneLayout::new(0, plane_pitch(w), w, h)?;
@@ -111,7 +116,7 @@ impl SurfaceLayout {
                 let uv = PlaneLayout::new(y.end_offset(), plane_pitch(uv_row), uv_row, uv_rows)?;
                 PitchedLayout::from_planes(&[y, uv])?
             }
-            PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgba10 | PixelFormat::Bgra10 => {
                 let row = w * 4;
                 let plane = PlaneLayout::new(0, plane_pitch(row), row, h)?;
                 PitchedLayout::single(plane)
@@ -129,6 +134,25 @@ impl SurfaceLayout {
                 let y = PlaneLayout::new(0, p, row, h)?;
                 let u = PlaneLayout::new(y.end_offset(), p, row, h)?;
                 let v = PlaneLayout::new(u.end_offset(), p, row, h)?;
+                PitchedLayout::from_planes(&[y, u, v])?
+            }
+            PixelFormat::Iyuv => {
+                let uv_row = w.div_ceil(2);
+                let uv_rows = h.div_ceil(2);
+                let (y_pitch, uv_pitch) = match luma_pitch {
+                    Some(p) => {
+                        if !p.is_multiple_of(2) {
+                            return Err(MediaError::InvalidConfig(format!(
+                                "Iyuv luma pitch must be even so chroma pitch is half luma pitch, got {p}"
+                            )));
+                        }
+                        (p, p / 2)
+                    }
+                    None => (w, uv_row),
+                };
+                let y = PlaneLayout::new(0, y_pitch, w, h)?;
+                let u = PlaneLayout::new(y.end_offset(), uv_pitch, uv_row, uv_rows)?;
+                let v = PlaneLayout::new(u.end_offset(), uv_pitch, uv_row, uv_rows)?;
                 PitchedLayout::from_planes(&[y, u, v])?
             }
         };
