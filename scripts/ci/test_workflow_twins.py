@@ -70,6 +70,10 @@ BAZEL_WINDOWS_GPU_CUDA_UNIT = (
     "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
     "--test_tag_filters=gpu --test_arg=cuda::"
 )
+BAZEL_WINDOWS_MEDIA_CUDA_UNIT = (
+    "bazel test //euhedral-media:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
+    "--test_tag_filters=gpu"
+)
 SHORT_OUTPUT_BASE = 'echo "startup --output_base=C:/b" > user.bazelrc'
 BAZEL_CLIPPY_RUN = (
     'seen=" "\n'
@@ -421,7 +425,7 @@ class Twins(unittest.TestCase):
         # Every workspace crate the script names has the output a job could read.
         crates = {
             "euhedral_" + n for n in
-            ["data_structures", "hashing", "hardware_utils", "core", "graph", "io", "memory", "net", "gpu", "benchmarks"]
+            ["data_structures", "hashing", "hardware_utils", "core", "graph", "io", "memory", "net", "gpu", "media", "benchmarks"]
         }
         for doc in (GITEA, GITHUB):
             self.assertTrue(crates <= set(doc["jobs"]["changes"]["outputs"]))
@@ -913,7 +917,7 @@ class Gitea(unittest.TestCase):
             "check-repo": "needs.changes.outputs.any == 'true'",
             "bazel": ANY_OR_LINT,
             "bazel-release": BAZEL_RELEASE_IF,
-            "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'",
+            "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
             "windows-bazel": ANY_OR_LINT,
@@ -1018,6 +1022,7 @@ class Gitea(unittest.TestCase):
         self.assertIn("aarch64-linux-android", warm_text)
         self.assertIn("cargo doc --no-deps --workspace", warm_text)
         self.assertIn("cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda,vulkan", warm_text)
+        self.assertIn("cargo doc --no-deps -p euhedral-media --features nvidia,fake", warm_text)
         self.assertIn("--cfg loom", warm_text)
 
     def test_the_device_job_runs_bazel_gpu_tests_on_a_shared_grant_of_the_card(self):
@@ -1030,6 +1035,7 @@ class Gitea(unittest.TestCase):
         self.assertEqual(device["env"]["EUHEDRAL_NVRTC_DIR"], "${{ vars.EUHEDRAL_NVRTC_DIR }}")
         self.assertEqual(device["env"]["MEMORY"], "${{ needs.changes.outputs.euhedral_memory }}")
         self.assertEqual(device["env"]["GPU"], "${{ needs.changes.outputs.euhedral_gpu }}")
+        self.assertEqual(device["env"]["MEDIA"], "${{ needs.changes.outputs.euhedral_media }}")
         self.assertNotIn("device", GITHUB["jobs"])
         self.assertNotIn("device-bazel", GITHUB["jobs"])
         # Runs on arbiter-gpu-bazel with no token, no secret, no actions, and no Cargo/mise/rustup.
@@ -1058,6 +1064,7 @@ class Gitea(unittest.TestCase):
         dev_run = device["steps"][2]["run"]
         self.assertIn('if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi', dev_run)
         self.assertIn('if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi', dev_run)
+        self.assertIn('if [ "$MEDIA" = true ]; then targets+=(//euhedral-media/...); fi', dev_run)
         self.assertIn('test "${#targets[@]}" -gt 0 ||', dev_run)
         self.assertIn('bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1', dev_run)
         self.assertEqual(device["steps"][3], {"name": "Stop the Bazel server (gitea)", "if": "always()", "run": "bazel shutdown"})
@@ -1067,13 +1074,15 @@ class Gitea(unittest.TestCase):
         self.assertIn("test:gpu --test_tag_filters=gpu", bazelrc)
         self.assertIn("test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1", bazelrc)
         self.assertIn("test:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1", bazelrc)
+        self.assertIn("test:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1", bazelrc)
+        self.assertIn("test:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1", bazelrc)
         self.assertIn("test:gpu --test_env=VK_ICD_FILENAMES", bazelrc)
         self.assertIn("test:gpu --test_env=VK_DRIVER_FILES", bazelrc)
         self.assertIn("test:gpu --test_arg=--test-threads=1", bazelrc)
 
     def test_no_device_crate_no_device_job(self):
         condition = GITEA["jobs"]["device-bazel"]["if"]
-        self.assertEqual(sorted(CHANGES_OUTPUT.findall(condition)), ["euhedral_gpu", "euhedral_memory"])
+        self.assertEqual(sorted(CHANGES_OUTPUT.findall(condition)), ["euhedral_gpu", "euhedral_media", "euhedral_memory"])
         self.assertNotIn("&&", condition)
 
     def test_every_docker_job_asks_for_what_it_uses(self):
@@ -1179,6 +1188,12 @@ class Gitea(unittest.TestCase):
                 "env": {"MSYS_NO_PATHCONV": "1"},
                 "run": BAZEL_WINDOWS_GPU_CUDA_UNIT,
             },
+            {
+                "name": "CUDA unit tests (euhedral-media)",
+                "if": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_media == 'true'",
+                "env": {"MSYS_NO_PATHCONV": "1"},
+                "run": BAZEL_WINDOWS_MEDIA_CUDA_UNIT,
+            },
             {"name": "Stop the Bazel server", "if": "always()", "run": "bazel shutdown"},
         ])
         self.assertEqual(steps(GITHUB, "bazel-windows")[0], CHECKOUT)
@@ -1282,6 +1297,7 @@ class Gitea(unittest.TestCase):
             self.assertIn('test "${#packages[@]}" -gt 0 ||', rustdoc["run"])
             self.assertIn('cargo doc --no-deps "${packages[@]}"', rustdoc["run"])
             self.assertIn('cargo doc --no-deps -p "$crate" --features cuda,vulkan', rustdoc["run"])
+            self.assertIn('cargo doc --no-deps -p euhedral-media --features nvidia,fake', rustdoc["run"])
 
     def test_every_test_step_runs_a_build_the_build_step_made(self):
         # Cargo keeps one build per package set, profile, feature set, RUSTFLAGS and target selection, so a step whose

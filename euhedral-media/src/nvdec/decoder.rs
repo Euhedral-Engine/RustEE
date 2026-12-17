@@ -567,11 +567,11 @@ impl NvdecDecoder {
             .as_ref()
             .map(|f| f.headers().to_vec())
             .unwrap_or_default();
-        if !headers.is_empty() {
-            if let Err(err) = self.parse_chunk(&headers, 0, 0) {
-                self.destroy_parser();
-                return Err(err);
-            }
+        if !headers.is_empty()
+            && let Err(err) = self.parse_chunk(&headers, 0, 0)
+        {
+            self.destroy_parser();
+            return Err(err);
         }
         Ok(())
     }
@@ -1917,11 +1917,13 @@ fn copy_row_bytes_420(width: u32, bytes_per_sample: u32) -> Result<(usize, usize
     Ok((y_bytes, uv_bytes))
 }
 
+type CheckedDisplayRect = (u32, u32, CuvidShortRect, (i32, i32, i32, i32));
+
 fn checked_display_rect(
     area: CuvidIntRect,
     coded_width: u32,
     coded_height: u32,
-) -> Result<(u32, u32, CuvidShortRect, (i32, i32, i32, i32)), MediaError> {
+) -> Result<CheckedDisplayRect, MediaError> {
     if area.left < 0 || area.top < 0 || area.right < area.left || area.bottom < area.top {
         return Err(MediaError::Corrupt(format!(
             "nvdec sequence header reported invalid display_area ({}, {}, {}, {})",

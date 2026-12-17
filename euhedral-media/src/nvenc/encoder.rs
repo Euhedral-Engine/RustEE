@@ -544,9 +544,7 @@ impl NvencEncoder {
             Ok(())
         });
         self.pending_inputs.clear();
-        for slot_marker in &mut self.host_staging_markers {
-            *slot_marker = None;
-        }
+        self.host_staging_markers.fill(None);
         self.last_lane_marker = None;
     }
 
@@ -960,9 +958,7 @@ impl VideoEncoder for NvencEncoder {
             return;
         };
         if self.is_poisoned() {
-            for slot_marker in &mut self.host_staging_markers {
-                *slot_marker = None;
-            }
+            self.host_staging_markers.fill(None);
             self.last_lane_marker = None;
             return;
         }

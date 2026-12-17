@@ -76,6 +76,7 @@ jobs:
       euhedral_memory: ${{ steps.merge.outputs.euhedral_memory || steps.affected.outputs.euhedral_memory }}
       euhedral_net: ${{ steps.merge.outputs.euhedral_net || steps.affected.outputs.euhedral_net }}
       euhedral_gpu: ${{ steps.merge.outputs.euhedral_gpu || steps.affected.outputs.euhedral_gpu }}
+      euhedral_media: ${{ steps.merge.outputs.euhedral_media || steps.affected.outputs.euhedral_media }}
       euhedral_benchmarks: ${{ steps.merge.outputs.euhedral_benchmarks || steps.affected.outputs.euhedral_benchmarks }}
       lint_any: ${{ steps.merge.outputs.lint_any || steps.affected.outputs.lint_any }}
       lint_packages: ${{ steps.merge.outputs.lint_packages || steps.affected.outputs.lint_packages }}
@@ -260,6 +261,9 @@ jobs:
               *" $crate "*) cargo doc --no-deps -p "$crate" --features cuda,vulkan ;;
             esac
           done
+          case "$seen" in
+            *" euhedral-media "*) cargo doc --no-deps -p euhedral-media --features nvidia,fake ;;
+          esac
 
       - name: Build the loom tests once
         if: needs.changes.outputs.any == 'true' && (needs.changes.outputs.euhedral_data_structures == 'true' || needs.changes.outputs.euhedral_graph == 'true' || needs.changes.outputs.euhedral_gpu == 'true')
@@ -306,14 +310,16 @@ jobs:
             esac
           done
 
-  # The device tests of euhedral-memory and euhedral-gpu, on the machine's card via Bazel (`--config=gpu`).
+  # The device tests of euhedral-memory, euhedral-gpu, and euhedral-media, on the machine's card via Bazel (`--config=gpu`).
   # `.bazelrc`'s `test:gpu` sets `--test_tag_filters=gpu`, `--test_env=EUHEDRAL_DEVICE_REQUIRED=1`,
-  # `--test_env=EUHEDRAL_VULKAN_REQUIRED=1`, and passes NVRTC, Vulkan ICD, and library paths through so any missing
-  # driver, Vulkan loader/ICD, card, or NVRTC panics instead of skipping. The `arbiter-gpu-bazel` runner attaches the
-  # card, driver libraries, host Vulkan loader and NVIDIA ICD read-only, NVRTC, and `/checkout`, with no token or secret.
+  # `--test_env=EUHEDRAL_VULKAN_REQUIRED=1`, `--test_env=EUHEDRAL_NVDEC_REQUIRED=1`,
+  # `--test_env=EUHEDRAL_NVENC_REQUIRED=1`, and passes NVRTC, Vulkan ICD, and library paths through so any missing
+  # driver, Vulkan loader/ICD, NVDEC/NVENC library, card, or NVRTC panics instead of skipping. The `arbiter-gpu-bazel`
+  # runner attaches the card, driver libraries, host Vulkan loader and NVIDIA ICD read-only, NVRTC, and `/checkout`,
+  # with no token or secret.
   device-bazel:
     needs: [changes]
-    if: needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true'
+    if: needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'
     runs-on: arbiter-gpu-bazel
     defaults:
       run:
@@ -324,6 +330,7 @@ jobs:
       EUHEDRAL_NVRTC_DIR: ${{ vars.EUHEDRAL_NVRTC_DIR }}
       MEMORY: ${{ needs.changes.outputs.euhedral_memory }}
       GPU: ${{ needs.changes.outputs.euhedral_gpu }}
+      MEDIA: ${{ needs.changes.outputs.euhedral_media }}
     steps:
       - name: Copy the runner's checkout (gitea)
         run: cp -a /checkout/. .
@@ -339,6 +346,7 @@ jobs:
           targets=()
           if [ "$MEMORY" = true ]; then targets+=(//euhedral-memory/...); fi
           if [ "$GPU" = true ]; then targets+=(//euhedral-gpu/...); fi
+          if [ "$MEDIA" = true ]; then targets+=(//euhedral-media/...); fi
           test "${#targets[@]}" -gt 0 || { echo "no device crate selected"; exit 1; }
           bazel test "${targets[@]}" --config=ci --config=gpu --local_test_jobs=1
 
@@ -824,6 +832,12 @@ jobs:
         env:
           MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
         run: "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::"
+
+      - name: CUDA unit tests (euhedral-media)
+        if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_media == 'true'
+        env:
+          MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
+        run: bazel test //euhedral-media:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu
 
       - name: Stop the Bazel server
         if: always()

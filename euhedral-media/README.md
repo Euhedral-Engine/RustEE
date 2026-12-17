@@ -26,6 +26,9 @@ Backend-neutral video and audio media primitives for RustEE.
 - `nvdec`: runtime-loaded `libnvcuvid` hardware video decoder (`NvdecDecoder`) and `CudaSurfacePool` (`Pitched` and `VmmExportable` backing); depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
 - `nvenc`: runtime-loaded `libnvidia-encode` / `nvEncodeAPI64.dll` hardware video encoder (`NvencEncoder`) and `NvencBitstreamLocker`; depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
 - `nvidia`: enables both `nvdec` and `nvenc`.
+- `cuda`: alias for `nvidia` used by workspace CUDA device builds and GPU tests.
+
+For architecture, decode/encode lifecycles, and teardown diagrams, see [`docs/euhedral-media/`](../docs/euhedral-media/README.md).
 
 ## Example
 

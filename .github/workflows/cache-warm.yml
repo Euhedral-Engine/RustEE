@@ -69,6 +69,7 @@ jobs:
         run: |
           cargo doc --no-deps --workspace
           cargo doc --no-deps -p euhedral-memory -p euhedral-gpu --features cuda,vulkan
+          cargo doc --no-deps -p euhedral-media --features nvidia,fake
 
       - name: Dependencies for the loom models
         if: steps.cache.outputs.cache-hit != 'true'
