@@ -33,7 +33,7 @@ fn packet(pts: i64, key: bool, tag: u8) -> EncodedPacket {
 }
 
 #[test]
-fn fake_surface_pool_acquire_release_and_waker() {
+fn fake_surface_pool_acquire_release_availability_and_doorbell_wake() {
     let spec = SurfacePoolSpec {
         width: 32,
         height: 32,
@@ -44,13 +44,18 @@ fn fake_surface_pool_acquire_release_and_waker() {
     assert_eq!(pool.spec(), spec);
     assert_eq!(pool.capacity(), 2);
     assert_eq!(pool.available(), 2);
+    assert!(pool.has_free_slot());
 
-    // Waker registration returns false when slots are already free.
+    // Install wake doorbell once at setup; arming while slots are free returns false.
     let wakes = Arc::new(AtomicUsize::new(0));
     let waker_count = Arc::clone(&wakes);
-    assert!(!pool.register_waker(Arc::new(move || {
-        waker_count.fetch_add(1, Ordering::Relaxed);
-    })));
+    assert!(
+        pool.set_wake_doorbell(Some(Arc::new(move || {
+            waker_count.fetch_add(1, Ordering::Relaxed);
+        })))
+        .is_ok()
+    );
+    assert!(!pool.arm_wake());
     assert_eq!(wakes.load(Ordering::Relaxed), 0);
 
     // Acquire all slots.
@@ -59,22 +64,41 @@ fn fake_surface_pool_acquire_release_and_waker() {
     assert_ne!(s0.slot, s1.slot);
     assert!(pool.try_acquire().is_none());
     assert_eq!(pool.available(), 0);
+    assert!(!pool.has_free_slot());
 
-    // Register waker while exhausted -> parks and fires once when a surface drops.
-    let waker_count = Arc::clone(&wakes);
-    assert!(pool.register_waker(Arc::new(move || {
-        waker_count.fetch_add(1, Ordering::Relaxed);
-    })));
+    // Arm while exhausted -> returns true and fires doorbell exactly once on next release.
+    assert!(pool.arm_wake());
     assert_eq!(wakes.load(Ordering::Relaxed), 0);
 
     drop(s0);
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
     assert_eq!(pool.available(), 1);
+    assert!(pool.has_free_slot());
 
-    // Duplicate manual release does not corrupt free count or re-fire.
+    // Second release does not re-fire because wake arm is one-shot.
     let slot1_idx = s1.slot;
     drop(s1);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
     assert_eq!(pool.available(), 2);
+
+    // Re-arming without replacing the doorbell fires again after exhausting the pool.
+    let a = pool.try_acquire().expect("reacquire 0");
+    let b = pool.try_acquire().expect("reacquire 1");
+    assert!(pool.arm_wake());
+    drop(a);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    drop(b);
+
+    // Clearing the doorbell with None stops notifications even when armed.
+    assert!(pool.set_wake_doorbell(None).is_ok());
+    let a = pool.try_acquire().expect("reacquire 2");
+    let b = pool.try_acquire().expect("reacquire 3");
+    assert!(pool.arm_wake());
+    drop(a);
+    drop(b);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+    // Duplicate manual release does not corrupt free count.
     pool.release(slot1_idx);
     assert_eq!(pool.available(), 2);
 }
@@ -246,6 +270,14 @@ fn decode_session_handles_corrupt_slot_wait_and_flush() {
         slots: 1,
     })
     .expect("pool");
+    let woke = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&woke);
+    assert!(
+        pool.set_wake_doorbell(Some(Arc::new(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        })))
+        .is_ok()
+    );
 
     let decoder = FakeVideoDecoder::new(
         FakeVideoDecoderConfig {
@@ -259,6 +291,10 @@ fn decode_session_handles_corrupt_slot_wait_and_flush() {
     .expect("decoder");
 
     let mut session = DecodeSession::new(decoder, clock);
+    assert_eq!(session.available_surface_slots(), 1);
+    assert!(session.has_free_surface_slot());
+    assert_eq!(session.decoder().available_surface_slots(), 1);
+    assert!(session.decoder().has_free_surface_slot());
     session.configure(&test_video_format()).expect("configure");
     session.decoder_mut().inject_corrupt_pts(Timestamp(20));
 
@@ -275,16 +311,16 @@ fn decode_session_handles_corrupt_slot_wait_and_flush() {
     assert!(matches!(&out[0], DecodeOutput::Picture(p) if p.pts == Timestamp(10)));
     assert!(matches!(&out[1], DecodeOutput::Corrupt(Timestamp(20))));
     assert!(session.waits().waiting_for_surface_slot);
+    assert_eq!(session.available_surface_slots(), 0);
+    assert!(!session.has_free_surface_slot());
 
-    let woke = Arc::new(AtomicUsize::new(0));
-    let w = Arc::clone(&woke);
-    assert!(session.wait_for_slot(Arc::new(move || {
-        w.fetch_add(1, Ordering::Relaxed);
-    })));
+    assert!(session.arm_slot_wake());
 
-    // Dropping PTS 10's surface frees the slot and fires the waker.
+    // Dropping PTS 10's surface frees the slot and fires the doorbell.
     out.clear();
     assert_eq!(woke.load(Ordering::Relaxed), 1);
+    assert_eq!(session.available_surface_slots(), 1);
+    assert!(session.has_free_surface_slot());
 
     session.advance(&mut out).expect("advance after slot free");
     assert!(!session.waits().waiting_for_surface_slot);
@@ -346,8 +382,8 @@ impl VideoDecoder for FailingDecoder {
         DecodeWaits::default()
     }
 
-    fn wait_for_slot(&mut self, _waker: Arc<dyn Fn() + Send + Sync>) -> bool {
-        false
+    fn available_surface_slots(&self) -> usize {
+        1
     }
 
     fn flush(&mut self) {}

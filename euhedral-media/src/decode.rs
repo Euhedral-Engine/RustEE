@@ -3,7 +3,6 @@
 //! Thread safety: [`VideoDecoder`] and [`DecodeSession`] are `Send` and driven by one owner at a
 //! time via `&mut self`, with no internal locks or background threads.
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use euhedral_graph::{Clock, Marker};
@@ -76,7 +75,20 @@ pub trait VideoDecoder: Send {
 
     fn waits(&self) -> DecodeWaits;
 
-    fn wait_for_slot(&mut self, waker: Arc<dyn Fn() + Send + Sync>) -> bool;
+    /// Returns the number of currently free output surface slots.
+    fn available_surface_slots(&self) -> usize;
+
+    /// Returns `true` when at least one output surface slot is currently available.
+    #[inline]
+    fn has_free_surface_slot(&self) -> bool {
+        self.available_surface_slots() > 0
+    }
+
+    /// Arms a one-shot wake notification on the decoder's output surface pool.
+    #[inline]
+    fn arm_slot_wake(&mut self) -> bool {
+        false
+    }
 
     fn flush(&mut self);
 }
@@ -238,10 +250,22 @@ impl<D: VideoDecoder> DecodeSession<D> {
         self.decoder.probe()
     }
 
-    /// Registers a surface-slot waker on the underlying decoder.
+    /// Returns the number of currently free output surface slots.
     #[inline]
-    pub fn wait_for_slot(&mut self, waker: Arc<dyn Fn() + Send + Sync>) -> bool {
-        self.decoder.wait_for_slot(waker)
+    pub fn available_surface_slots(&self) -> usize {
+        self.decoder.available_surface_slots()
+    }
+
+    /// Returns `true` when at least one output surface slot is currently available.
+    #[inline]
+    pub fn has_free_surface_slot(&self) -> bool {
+        self.decoder.has_free_surface_slot()
+    }
+
+    /// Arms a one-shot wake notification on the underlying decoder's surface pool.
+    #[inline]
+    pub fn arm_slot_wake(&mut self) -> bool {
+        self.decoder.arm_slot_wake()
     }
 
     /// Returns the current instant from this session's [`Clock`].

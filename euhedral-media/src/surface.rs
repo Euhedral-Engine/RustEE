@@ -171,17 +171,45 @@ pub struct VideoSurface {
 /// Thread-safe fixed-capacity pool of reusable [`VideoSurface`] slots.
 ///
 /// Implementations must be non-blocking: [`try_acquire`](Self::try_acquire) returns `None` at once
-/// when exhausted. [`register_waker`](Self::register_waker) installs a one-shot callback invoked
-/// when a slot next becomes free, returning `true` if parked or `false` if a slot is already
-/// available and the caller should retry `try_acquire` immediately.
+/// when exhausted, and [`available`](Self::available) / [`has_free_slot`](Self::has_free_slot)
+/// inspect free-slot availability without allocating or locking.
+///
+/// For external-wake or full-park integrations, callers may install a reusable doorbell callback
+/// once via [`set_wake_doorbell`](Self::set_wake_doorbell) and arm one-shot notifications with
+/// [`arm_wake`](Self::arm_wake), which returns `true` if armed while exhausted or `false` if a
+/// slot is already available.
 pub trait SurfacePool: Send + Sync {
     fn spec(&self) -> SurfacePoolSpec;
 
     fn capacity(&self) -> usize;
 
+    fn available(&self) -> usize;
+
+    #[inline]
+    fn has_free_slot(&self) -> bool {
+        self.available() > 0
+    }
+
     fn try_acquire(&self) -> Option<VideoSurface>;
 
     fn release(&self, slot: u32);
 
-    fn register_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) -> bool;
+    /// Installs or clears the optional wake doorbell invoked when an armed pool frees a slot.
+    ///
+    /// Refusal contract: returns `Err(doorbell)` untouched if unsupported or contended.
+    fn set_wake_doorbell(
+        &self,
+        doorbell: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<(), Option<Arc<dyn Fn() + Send + Sync>>> {
+        Err(doorbell)
+    }
+
+    /// Arms a one-shot wake notification for the next freed slot.
+    ///
+    /// Returns `true` if armed while exhausted, or `false` if a slot is already available or wake
+    /// notifications are unsupported.
+    #[inline]
+    fn arm_wake(&self) -> bool {
+        false
+    }
 }

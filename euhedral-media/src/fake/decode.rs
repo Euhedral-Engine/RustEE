@@ -265,8 +265,14 @@ impl VideoDecoder for FakeVideoDecoder {
         }
     }
 
-    fn wait_for_slot(&mut self, waker: Arc<dyn Fn() + Send + Sync>) -> bool {
-        self.pool.register_waker(waker)
+    #[inline]
+    fn available_surface_slots(&self) -> usize {
+        self.pool.available()
+    }
+
+    #[inline]
+    fn arm_slot_wake(&mut self) -> bool {
+        self.pool.arm_wake()
     }
 
     fn flush(&mut self) {
