@@ -714,7 +714,10 @@ jobs:
         if: needs.changes.outputs.any == 'true'
         run: |
           audio=/ci-dependencies/audio/lib
-          EUHEDRAL_AUDIO_LIBS_SHA="$(cat "$audio/libfdk-aac.so.2" "$audio/libopus.so.0" 2>/dev/null | sha256sum | cut -d' ' -f1)"
+          for lib in libfdk-aac.so.2 libopus.so.0; do
+            test -r "$audio/$lib" || { echo "the audio library $audio/$lib is not attached to this runner"; exit 1; }
+          done
+          EUHEDRAL_AUDIO_LIBS_SHA="$(cat "$audio/libfdk-aac.so.2" "$audio/libopus.so.0" | sha256sum | cut -d' ' -f1)"
           export EUHEDRAL_AUDIO_LIBS_SHA
           bazel test //euhedral-media:audio_decoders_test --config=ci --config=audio
 

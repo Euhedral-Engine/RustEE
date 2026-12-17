@@ -536,6 +536,28 @@ fn aac_packets_with_too_many_or_partial_frames_are_refused_untouched() {
 }
 
 #[test]
+fn aac_raw_data_blocks_count_toward_the_frame_cap() {
+    let Some(mut decoder) = aac_adts(48_000) else {
+        return;
+    };
+    // Nine ADTS frames that each declare two raw data blocks decode to eighteen frames: over the cap of sixteen.
+    let mut data = mono_frames(9);
+    let mut at = 0;
+    while at < data.len() {
+        let len = (usize::from(data[at + 3] & 3) << 11)
+            | (usize::from(data[at + 4]) << 3)
+            | usize::from(data[at + 5] >> 5);
+        data[at + 6] = (data[at + 6] & !3) | 1;
+        at += len;
+    }
+    let mut out = Vec::new();
+    let (back, err) = decoder.decode(packet(5, &data), &mut out).unwrap_err();
+    assert!(matches!(err, MediaError::Corrupt(_)), "{err:?}");
+    assert_eq!(back.data.as_slice(), &data[..]);
+    assert!(out.is_empty());
+}
+
+#[test]
 fn aac_a_multi_frame_packet_decodes_every_frame_at_its_pts() {
     let parsed = adts_frames(AAC_FIXTURES[1].1);
     let Some(mut together) = aac_adts(48_000) else {

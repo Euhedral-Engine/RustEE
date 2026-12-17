@@ -34,7 +34,7 @@ use ffi::{AAC_PCM_LIMITER_ENABLE, AacApi, AacHandle, TT_MP4_ADTS, TT_MP4_RAW};
 
 /// Largest packet accepted in bytes: the AAC limit of 768 bytes per channel for eight channels.
 pub const MAX_PACKET_BYTES: usize = 6144;
-/// Most ADTS frames one packet may hold.
+/// Most decoded frames (ADTS raw data blocks) one packet may hold.
 pub const MAX_FRAMES_PER_PACKET: usize = 16;
 /// Room for eight channels of the largest frame (2048 samples with spectral band replication).
 const PCM_SAMPLES: usize = 8 * 2048;
@@ -383,7 +383,8 @@ impl AudioDecoder for AacDecoder {
     ///
     /// A packet that passes those checks and that the library then rejects is consumed as damaged: no audio is
     /// emitted for it, [`damaged_packets`](Self::damaged_packets) counts it, the library restarts so the next packet
-    /// decodes as the start of a new stream, and `decode` returns `Ok`.
+    /// decodes as the start of a new stream, and `decode` returns `Ok`. The one exception is a restart that itself
+    /// fails (the library cannot be reopened): the packet comes back with that error and is not counted.
     fn decode(
         &mut self,
         packet: EncodedPacket,
@@ -473,10 +474,10 @@ fn scan_adts(data: &[u8]) -> Result<(AdtsHeader, usize), MediaError> {
                     .into(),
             ));
         }
-        frames += 1;
+        frames += header.raw_blocks;
         if frames > MAX_FRAMES_PER_PACKET {
             return Err(MediaError::Corrupt(format!(
-                "AAC packet holds more than {MAX_FRAMES_PER_PACKET} ADTS frames"
+                "AAC packet holds more than {MAX_FRAMES_PER_PACKET} decoded frames"
             )));
         }
         at += header.frame_len;

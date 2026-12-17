@@ -104,6 +104,8 @@ pub struct AdtsHeader {
     pub header_len: usize,
     /// Frame length in bytes, header included.
     pub frame_len: usize,
+    /// Raw data blocks the frame holds (the header's count plus one); the decoder emits one block of audio for each.
+    pub raw_blocks: usize,
 }
 
 impl AdtsHeader {
@@ -151,6 +153,7 @@ impl AdtsHeader {
             channel_config,
             header_len,
             frame_len,
+            raw_blocks: usize::from(bytes[6] & 3) + 1,
         })
     }
 
