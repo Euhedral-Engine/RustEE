@@ -187,14 +187,7 @@ impl NvencSessionInner {
         }
         let (codec_guid, nvenc_buffer_fmt) =
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
-        if matches!(config.pixel_format, PixelFormat::Nv16 | PixelFormat::P210)
-            && !config.width.is_multiple_of(2)
-        {
-            return Err(MediaError::InvalidConfig(format!(
-                "nvenc 4:2:2 format {:?} requires an even width, got {}",
-                config.pixel_format, config.width
-            )));
-        }
+        validate_422_config(config)?;
         if matches!(
             config.pixel_format,
             PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Iyuv
@@ -932,7 +925,28 @@ fn fill_vui(vui: &mut NvencVuiParameters, color: crate::types::ColorInfo) {
     vui.chroma_sample_location_flag = 0;
 }
 
-pub(crate) fn configure_codec_specific(
+/// Refuses 4:2:2 configurations the encoder cannot take: odd widths (chroma pairs) and H.264
+/// lossless tuning (High 4:4:4 only).
+fn validate_422_config(config: &EncodeConfig) -> Result<(), MediaError> {
+    if !matches!(config.pixel_format, PixelFormat::Nv16 | PixelFormat::P210) {
+        return Ok(());
+    }
+    if !config.width.is_multiple_of(2) {
+        return Err(MediaError::InvalidConfig(format!(
+            "nvenc 4:2:2 format {:?} requires an even width, got {}",
+            config.pixel_format, config.width
+        )));
+    }
+    if config.codec == VideoCodec::H264 && config.tuning == EncodeTuning::Lossless {
+        return Err(MediaError::Unsupported(format!(
+            "nvenc H.264 lossless tuning does not support 4:2:2 format {:?}",
+            config.pixel_format
+        )));
+    }
+    Ok(())
+}
+
+fn configure_codec_specific(
     codec_config: &mut NvencConfigRaw,
     config: &EncodeConfig,
     gop: u32,
@@ -1181,3 +1195,7 @@ pub(crate) fn gpu_error_to_media(gpu: &CudaGpu, err: euhedral_gpu::GpuError) -> 
         other => MediaError::Gpu(other),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/nvenc/session.rs"]
+mod tests;

@@ -1435,7 +1435,7 @@ impl Default for NvEncodeApiFunctionList {
     }
 }
 
-/// Verified non-null subset of NVENC API 12.1 entry points populated by `NvEncodeAPICreateInstance`.
+/// Verified non-null subset of NVENC API 13.0 entry points populated by `NvEncodeAPICreateInstance`.
 pub(crate) struct NvencFns {
     pub(crate) open_encode_session_ex: PfnOpenEncodeSessionEx,
     pub(crate) get_encode_caps: PfnGetEncodeCaps,

@@ -383,33 +383,3 @@ fn build_plane_copy_plans_copies_full_height_chroma_for_422() {
     assert_eq!(plans[1].dst_ptr, 0x10_0000 + 512 * 48);
     assert_eq!(plans[1].row_bytes, 128);
 }
-
-#[test]
-fn surface_pool_allocation_covers_the_422_layout_for_odd_widths() {
-    use crate::nvdec::surface_pool::allocation_dimensions;
-    use crate::surface::SurfacePoolSpec;
-
-    for (format, width, height, width_bytes) in [
-        (PixelFormat::Nv16, 63, 47, 64),
-        (PixelFormat::Nv16, 64, 48, 64),
-        (PixelFormat::P210, 63, 47, 128),
-        (PixelFormat::P210, 64, 48, 128),
-    ] {
-        let spec = SurfacePoolSpec {
-            width,
-            height,
-            pixel_format: format,
-            slots: 1,
-        };
-        // One luma plane plus one full-height chroma plane.
-        assert_eq!(
-            allocation_dimensions(spec),
-            Ok((width_bytes, 2 * height as usize)),
-            "{format:?} {width}x{height}"
-        );
-        let layout = SurfaceLayout::tight(width, height, format).expect("tight 4:2:2 layout");
-        let uv = layout.pitched.plane(1).expect("UV plane");
-        assert_eq!(uv.rows(), u64::from(height));
-        assert_eq!(uv.row_bytes(), width_bytes as u64);
-    }
-}

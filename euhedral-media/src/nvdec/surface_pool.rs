@@ -699,7 +699,7 @@ impl SurfacePool for CudaSurfacePool {
     }
 }
 
-pub(crate) fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaError> {
+fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaError> {
     let w = usize::try_from(spec.width).map_err(|_| {
         MediaError::InvalidConfig(format!("surface width {} overflows usize", spec.width))
     })?;
@@ -761,3 +761,7 @@ fn cuda_alloc_error(device: &Device, err: CudaError) -> MediaError {
         MediaError::Memory(err.to_string())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/nvdec/surface_pool.rs"]
+mod tests;

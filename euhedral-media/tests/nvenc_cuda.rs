@@ -1217,3 +1217,74 @@ fn nvenc_register_overlap_failure_preserves_slots_and_incompatible_configure_cle
         EncodeInput::RegisteredSurface { slot: 0, .. }
     ));
 }
+
+#[test]
+fn nvenc_av1_p010_host_input_encodes_one_10bit_frame() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvenc-av1-10bit", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let mut encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig::default(),
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let cfg = EncodeConfig {
+        pixel_format: PixelFormat::P010,
+        ..encode_config_test(VideoCodec::Av1, 2)
+    };
+    let headers = encoder
+        .configure(&cfg)
+        .unwrap_or_else(|e| panic!("configure AV1 P010: {e}"));
+    assert!(
+        !headers.is_empty(),
+        "AV1 10-bit sequence headers must be non-empty"
+    );
+
+    // P010 stores 10-bit samples in the high bits of little-endian 16-bit words.
+    let luma_words = (TEST_WIDTH * TEST_HEIGHT) as usize;
+    let chroma_words = luma_words / 2;
+    let mut frame = Vec::with_capacity((luma_words + chroma_words) * 2);
+    for _ in 0..luma_words {
+        frame.extend_from_slice(&(700u16 << 6).to_le_bytes());
+    }
+    for _ in 0..chroma_words {
+        frame.extend_from_slice(&(512u16 << 6).to_le_bytes());
+    }
+    let status = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: TEST_WIDTH * 2,
+                pixel_format: PixelFormat::P010,
+                data: MediaBuf::from_vec(frame),
+            },
+            EncodeMeta {
+                tag: 1,
+                pts: Timestamp(1000),
+                force_idr: true,
+            },
+            0,
+        )
+        .unwrap_or_else(|(_, e)| panic!("submit AV1 P010 host frame: {e}"));
+    assert_eq!(status, EncodeStatus::Queued);
+
+    let mut bitstream = Vec::new();
+    let _wait = encoder
+        .locker()
+        .lock_bitstream(0, &mut bitstream)
+        .unwrap_or_else(|e| panic!("lock AV1 10-bit bitstream: {e}"));
+    assert!(
+        !bitstream.is_empty(),
+        "AV1 10-bit bitstream must be non-empty"
+    );
+}
