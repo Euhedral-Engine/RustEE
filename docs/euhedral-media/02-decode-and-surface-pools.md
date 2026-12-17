@@ -14,7 +14,7 @@ This page explains how `SurfacePool`, `CudaSurfacePool`, `BitstreamFraming`, `Op
 
 `CudaSurfacePool` (`euhedral-media/src/nvdec/surface_pool.rs`) implements `SurfacePool` over `euhedral-memory::cuda` with lock-free `FreeIndexStack` slot management and two backing modes (`CudaSurfaceMemoryMode`):
 
-- **`Pitched` (default):** Allocates each slot via `PitchedAllocation` (`cuMemAllocPitch_v2`) using `pitched_element_bytes` (`4`, `8`, or `16`). Every slot stores a uniform row pitch across its planes.
+- **`Pitched` (default):** Allocates each slot via `PitchedAllocation` (`cuMemAllocPitch_v2`) using `pitched_element_bytes` (`4`, `8`, or `16`). Every slot uses the returned CUDA pitch for plane 0 (`Iyuv` uses half that pitch for U and V; all other formats share it uniformly across planes).
 - **`VmmExportable`:** Allocates each slot as an exportable `VmmBlock` aligned to `vmm_pitch_alignment` (non-zero power of two, default `DEFAULT_VMM_PITCH_ALIGNMENT`). `export_shareable_handle(slot)` exports the platform handle (`ShareableHandle`) for cross-API import.
 
 A downstream consumer may drop a `VideoSurface` while GPU kernels or copies are still reading or writing it on a CUDA lane. `CudaSurfacePool` prevents premature slot reuse through `attach_retirement(slot, lanes, marker)`:

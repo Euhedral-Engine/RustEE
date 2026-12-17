@@ -1980,7 +1980,7 @@ fn host_rgba10_and_bgra10_to_hevc_p010_round_trip_preserves_luma_and_chroma_orde
 }
 
 #[test]
-fn host_iyuv_to_h264_nv12_round_trip_reconfigure_eos_and_zero_leaks() {
+fn host_iyuv_to_h264_nv12_round_trip_eos_and_zero_leaks() {
     let Some(gpu) = open_gpu() else { return };
     let lanes = open_shared_lanes(
         &gpu,

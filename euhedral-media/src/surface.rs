@@ -89,7 +89,7 @@ impl SurfaceLayout {
         width: u32,
         height: u32,
         pixel_format: PixelFormat,
-        uniform_pitch: Option<u64>,
+        luma_pitch: Option<u64>,
     ) -> Result<Self, MediaError> {
         if width == 0 || height == 0 {
             return Err(MediaError::InvalidConfig(format!(
@@ -99,7 +99,7 @@ impl SurfaceLayout {
         }
         let w = u64::from(width);
         let h = u64::from(height);
-        let plane_pitch = |row_bytes: u64| uniform_pitch.unwrap_or(row_bytes);
+        let plane_pitch = |row_bytes: u64| luma_pitch.unwrap_or(row_bytes);
         let pitched = match pixel_format {
             PixelFormat::Nv12 => {
                 let y = PlaneLayout::new(0, plane_pitch(w), w, h)?;
@@ -139,7 +139,7 @@ impl SurfaceLayout {
             PixelFormat::Iyuv => {
                 let uv_row = w.div_ceil(2);
                 let uv_rows = h.div_ceil(2);
-                let (y_pitch, uv_pitch) = match uniform_pitch {
+                let (y_pitch, uv_pitch) = match luma_pitch {
                     Some(p) => {
                         if !p.is_multiple_of(2) {
                             return Err(MediaError::InvalidConfig(format!(
