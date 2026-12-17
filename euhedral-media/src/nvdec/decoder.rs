@@ -1479,6 +1479,8 @@ impl VideoDecoder for NvdecDecoder {
         }
     }
 
+    /// An error after the packet's picture was submitted for decode is not a refusal: the packet
+    /// is accepted and that picture comes out through `advance` as `Picture` or `Corrupt`.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1520,6 +1522,7 @@ impl VideoDecoder for NvdecDecoder {
             return Err((packet, err));
         }
 
+        let decodes_before = self.state.decodes_submitted;
         let payload_len = if use_scratch {
             self.framing_scratch.len()
         } else {
@@ -1536,7 +1539,9 @@ impl VideoDecoder for NvdecDecoder {
             } else {
                 self.parse_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
             };
-            if let Err(err) = result {
+            if let Err(err) = result
+                && self.state.decodes_submitted == decodes_before
+            {
                 return Err((packet, err));
             }
             return Ok(());
@@ -1555,7 +1560,9 @@ impl VideoDecoder for NvdecDecoder {
         });
         if let Err(err) = self.feed_pending_slice(out) {
             self.pending_feed = None;
-            return Err((packet, err));
+            if self.state.decodes_submitted == decodes_before {
+                return Err((packet, err));
+            }
         }
         Ok(())
     }
