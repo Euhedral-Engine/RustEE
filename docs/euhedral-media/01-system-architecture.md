@@ -6,7 +6,7 @@ This page explains the role of `euhedral-media` in the workspace layer hierarchy
 
 `euhedral-media` provides backend-neutral video and audio media primitives on the RustEE control plane. Applications parse bitstream framing, pace hardware completion deadlines, pool pitched video surfaces, drive single-owner decode and encode sessions, and run off-path encoder bitstream locks on `ControlPlaneLattice` without spawning extra OS threads or taking hot-path locks.
 
-`tests/layering.rs` enforces a strict directed acyclic graph across workspace manifests. `euhedral-media` sits at Layer 7 alongside `euhedral-net` and depends only on lower layers.
+`tests/layering.rs` enforces a strict directed acyclic graph across workspace manifests. `euhedral-media` sits at Layer 7 and depends only on lower layers.
 
 ```mermaid
 flowchart TB

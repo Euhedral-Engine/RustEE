@@ -46,7 +46,7 @@ The [`wiki/`](wiki/INDEX.md) organizes RustEE's architecture, contracts, and tun
 - [`wiki/using/`](wiki/using/INDEX.md): building applications on RustEE (runtime guarantees, frames and sources, dataflow, async I/O, HTTP, memory planning, GPU streams, and teardown).
 - [`wiki/optimizing/`](wiki/optimizing/INDEX.md): workload tuning by trade-off (locality, batching, offloads, GPU pipelining, worker idling, observability, and PGO/BOLT builds).
 - [`wiki/internals/`](wiki/internals/INDEX.md): contributor reference (layering, per-crate architecture, test harnesses, and build rules).
-- Per-crate architecture docs: [`docs/euhedral-core/`](docs/euhedral-core/README.md), [`docs/euhedral-graph/`](docs/euhedral-graph/README.md), [`docs/euhedral-memory/`](docs/euhedral-memory/README.md), [`docs/euhedral-net/`](docs/euhedral-net/README.md), [`docs/euhedral-gpu/`](docs/euhedral-gpu/README.md), and [`docs/euhedral-media/`](docs/euhedral-media/README.md).
+- Per-crate architecture docs: [`docs/euhedral-core/`](docs/euhedral-core/), [`docs/euhedral-graph/`](docs/euhedral-graph/), [`docs/euhedral-memory/`](docs/euhedral-memory/README.md), [`docs/euhedral-net/`](docs/euhedral-net/README.md), [`docs/euhedral-gpu/`](docs/euhedral-gpu/README.md), and [`docs/euhedral-media/`](docs/euhedral-media/README.md).
 - [`benchmarks/`](benchmarks/README.md): recorded benchmark campaigns with full hardware, OS, driver, toolchain, and reproduction details.
 
 For symbol-level API reference, build and open workspace `rustdoc`:

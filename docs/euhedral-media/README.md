@@ -35,7 +35,7 @@ flowchart TB
     Encode -->|"submits due LockRequest"| Runner
     Runner -->|"acquires MediaBuf"| CoreTypes
     Runner <-->|"request / push ordered key frame"| Lattice
-    Nvdec -.->|"implements VideoDecoder + SurfacePool"| Decode
+    Nvdec -.->|"implements VideoDecoder"| Decode
     Nvdec -.->|"implements SurfacePool"| Surface
     Nvdec -.->|"falls back on NOT_SUPPORTED"| Clock
     Nvenc -.->|"implements VideoEncoder"| Encode

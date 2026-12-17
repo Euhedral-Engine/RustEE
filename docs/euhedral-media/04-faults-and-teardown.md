@@ -58,11 +58,11 @@ To release the CUDA primary context cleanly (so `Driver::primary_context_active(
 ```mermaid
 flowchart TD
     Step1["1. Complete KeyFrameLockRunner (complete_gracefully or complete)"]
-    Step2["2. Close ControlPlaneLattice (close_gracefully().wait()) so all lock workers exit"]
+    Step2["2. Close ControlPlaneLattice (close_gracefully(bound).wait()) so all lock workers exit"]
     Step3["3. Drop DecodeSession / NvdecDecoder and EncodeSession / NvencEncoder (and any standalone BitstreamLocker)"]
     Step4["4. Drop in-flight VideoSurface values, then reap and drop CudaSurfacePool"]
     Step5["5. Drop SharedLanes / LanePool and CUDA modules or memory allocations"]
-    Step6["6. Drop CudaGpu and any remaining Arc<Device> -> primary CUDA context releases"]
+    Step6["6. Drop CudaGpu and any remaining Device Arc handles -> primary CUDA context releases"]
 
     Step1 --> Step2 --> Step3 --> Step4 --> Step5 --> Step6
 ```
