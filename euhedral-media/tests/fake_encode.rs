@@ -41,6 +41,7 @@ fn test_encode_config(buffers: usize) -> EncodeConfig {
         split_frame: SplitFrameMode::Auto,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
+        lookahead_depth: 0,
         intra_refresh: None,
     }
 }
@@ -79,25 +80,27 @@ impl RecordingRunner {
             return false;
         };
         let mut buf = req.buf_pool.acquire();
-        let (result, lock_wait) = match req
+        let (result, lock_wait, pts, idr) = match req
             .locker
             .lock_bitstream(req.buffer_index, buf.as_mut_vec())
         {
-            Ok(wait) => (
+            Ok(locked) => (
                 Ok(euhedral_media::AccessUnit {
-                    pts: req.pts,
-                    key: req.idr,
+                    pts: locked.pts,
+                    key: locked.idr,
                     data: buf,
                 }),
-                wait,
+                locked.wait,
+                locked.pts,
+                locked.idr,
             ),
-            Err(err) => (Err(err), Duration::ZERO),
+            Err(err) => (Err(err), Duration::ZERO, req.pts, req.idr),
         };
         (req.on_done)(LockOutcome {
             tag: req.tag,
-            pts: req.pts,
+            pts,
             buffer_index: req.buffer_index,
-            idr: req.idr,
+            idr,
             result,
             lock_wait,
         });
@@ -840,7 +843,7 @@ fn encode_session_flush_and_duplicate_on_lock_done_preserve_buffer_ownership() {
     assert_eq!(stale_outcome.tag, 1);
 
     // Flush while buf 0 is still Dispatched: only Queued buf 1 returns to free_buffers!
-    session.flush();
+    session.flush().expect("flush");
     assert_eq!(session.free_buffer_count(), 1);
     assert_eq!(session.pending_lock_count(), 0);
 
@@ -1027,4 +1030,257 @@ fn encode_config_validates_intra_refresh_bounds_and_b_frames() {
         with_b_frames.validate(),
         Err(MediaError::InvalidConfig(ref msg)) if msg.contains('2')
     ));
+}
+
+/// Submits through `session` and returns the status; `pts` doubles as the tag's identity.
+fn submit_frame(
+    session: &mut EncodeSession<FakeVideoEncoder>,
+    tag: u64,
+    pts: i64,
+    idr: bool,
+    now: std::time::Instant,
+) -> Result<EncodeStatus, MediaError> {
+    session
+        .submit(
+            host_input(tag as u8),
+            EncodeMeta {
+                tag,
+                pts: Timestamp(pts),
+                force_idr: idr,
+            },
+            now,
+        )
+        .map_err(|(_, err)| err)
+}
+
+/// Locks every queued frame in order and returns the outcomes after `on_lock_done`.
+fn lock_all(
+    session: &mut EncodeSession<FakeVideoEncoder>,
+    now: std::time::Instant,
+) -> Vec<LockOutcome> {
+    let runner = RecordingRunner::new(true);
+    let outcomes = Arc::new(Mutex::new(Vec::<LockOutcome>::new()));
+    let mut done = Vec::new();
+    // Far enough ahead that every predicted lock is due.
+    let due = now + Duration::from_secs(10);
+    loop {
+        let sink = Arc::clone(&outcomes);
+        let dispatched = session.pump_locks(due, &runner, move |o| {
+            sink.lock().expect("lock").push(o);
+        });
+        if !dispatched {
+            break;
+        }
+        assert!(runner.run_pending(), "dispatched lock never ran");
+        let outcome = outcomes.lock().expect("lock").remove(0);
+        done.push(session.on_lock_done(outcome));
+    }
+    done
+}
+
+fn reorder_session(
+    b_frames: u8,
+    lookahead_depth: u8,
+    buffers: usize,
+) -> (EncodeSession<FakeVideoEncoder>, std::time::Instant) {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step);
+    let buf_pool = Arc::new(MediaBufPool::new(8, 128).expect("pool"));
+    let mut session = EncodeSession::new(
+        FakeVideoEncoder::new(FakeVideoEncoderConfig::default()),
+        buf_pool,
+        CompletionClock::new(CompletionClockConfig::default()).expect("idr"),
+        CompletionClock::new(CompletionClockConfig::default()).expect("p"),
+    );
+    session
+        .configure(&EncodeConfig {
+            b_frames,
+            lookahead_depth,
+            ..test_encode_config(buffers)
+        })
+        .expect("configure");
+    (session, clock.now())
+}
+
+#[test]
+fn reordering_encoder_releases_retained_buffers_in_submission_order_with_real_identity() {
+    let (mut session, now) = reorder_session(2, 0, 4);
+    // The IDR is output at once; the next three frames come out last-first.
+    assert_eq!(
+        submit_frame(&mut session, 1, 10, true, now),
+        Ok(EncodeStatus::Queued)
+    );
+    let first = lock_all(&mut session, now);
+    assert_eq!(first.len(), 1);
+    assert_eq!(
+        (first[0].tag, first[0].pts, first[0].idr),
+        (1, Timestamp(10), true)
+    );
+
+    assert_eq!(
+        submit_frame(&mut session, 2, 20, false, now),
+        Ok(EncodeStatus::Busy)
+    );
+    assert_eq!(
+        submit_frame(&mut session, 3, 30, false, now),
+        Ok(EncodeStatus::Busy)
+    );
+    assert_eq!(session.retained_buffer_count(), 2);
+    assert_eq!(session.pending_lock_count(), 0);
+    assert_eq!(session.free_buffer_count(), 2);
+    assert_eq!(
+        submit_frame(&mut session, 4, 40, false, now),
+        Ok(EncodeStatus::Queued)
+    );
+    assert_eq!(session.retained_buffer_count(), 0);
+    assert_eq!(session.pending_lock_count(), 3);
+
+    let outcomes = lock_all(&mut session, now);
+    let frames: Vec<(u64, i64)> = outcomes.iter().map(|o| (o.tag, o.pts.0)).collect();
+    assert_eq!(frames, vec![(4, 40), (2, 20), (3, 30)]);
+    let mut buffers: Vec<usize> = outcomes.iter().map(|o| o.buffer_index).collect();
+    buffers.sort_unstable();
+    buffers.dedup();
+    assert_eq!(buffers.len(), 3, "a retained buffer was handed out twice");
+    assert_eq!(session.free_buffer_count(), 4);
+    assert_eq!(session.encoder().locked_tags(), &[1, 4, 2, 3]);
+}
+
+#[test]
+fn drain_outputs_every_retained_frame_and_ends_the_stream() {
+    let (mut session, now) = reorder_session(2, 1, 4);
+    assert_eq!(
+        submit_frame(&mut session, 1, 0, true, now),
+        Ok(EncodeStatus::Queued)
+    );
+    assert_eq!(lock_all(&mut session, now).len(), 1);
+    for (tag, pts) in [(2, 20), (3, 30)] {
+        assert_eq!(
+            submit_frame(&mut session, tag, pts, false, now),
+            Ok(EncodeStatus::Busy)
+        );
+    }
+    session.drain(now).expect("drain");
+    session.drain(now).expect("drain is idempotent");
+    assert_eq!(session.retained_buffer_count(), 0);
+    assert_eq!(
+        submit_frame(&mut session, 9, 90, false, now),
+        Err(MediaError::EndOfStream)
+    );
+
+    let outcomes = lock_all(&mut session, now);
+    let mut pts: Vec<i64> = outcomes.iter().map(|o| o.pts.0).collect();
+    pts.sort_unstable();
+    assert_eq!(pts, vec![20, 30]);
+    assert!(outcomes.iter().all(|o| o.result.is_ok()));
+    assert_eq!(session.free_buffer_count(), 4);
+    assert_eq!(session.encoder().held_count(), 0);
+
+    // A flush starts a new stream.
+    session.flush().expect("flush");
+    assert_eq!(
+        submit_frame(&mut session, 10, 100, true, now),
+        Ok(EncodeStatus::Queued)
+    );
+}
+
+#[test]
+fn flush_during_retention_frees_only_what_the_encoder_gave_up() {
+    let (mut session, now) = reorder_session(2, 0, 4);
+    assert_eq!(
+        submit_frame(&mut session, 1, 10, true, now),
+        Ok(EncodeStatus::Queued)
+    );
+    assert_eq!(lock_all(&mut session, now).len(), 1);
+    for (tag, pts) in [(2, 20), (3, 30)] {
+        submit_frame(&mut session, tag, pts, false, now).expect("retain");
+    }
+    assert_eq!(session.free_buffer_count(), 2);
+
+    // One buffer is dispatched to a worker while the others are queued; flush keeps it checked out.
+    submit_frame(&mut session, 4, 40, false, now).expect("release group");
+    let runner = RecordingRunner::new(true);
+    let outcomes = Arc::new(Mutex::new(Vec::<LockOutcome>::new()));
+    let sink = Arc::clone(&outcomes);
+    assert!(
+        session.pump_locks(now + Duration::from_secs(10), &runner, move |o| {
+            sink.lock().expect("lock").push(o);
+        })
+    );
+    session.flush().expect("flush");
+    assert_eq!(session.free_buffer_count(), 3);
+    assert!(runner.run_pending());
+    let stale = outcomes.lock().expect("lock").remove(0);
+    session.on_lock_done(stale);
+    assert_eq!(session.free_buffer_count(), 4);
+
+    // Retained buffers return to the pool once the encoder confirmed the reset.
+    submit_frame(&mut session, 5, 50, true, now).expect("idr");
+    assert_eq!(lock_all(&mut session, now).len(), 1);
+    for (tag, pts) in [(6, 60), (7, 70)] {
+        submit_frame(&mut session, tag, pts, false, now).expect("retain");
+    }
+    session.flush().expect("flush");
+    assert_eq!(session.free_buffer_count(), 4);
+    assert_eq!(session.retained_buffer_count(), 0);
+
+    // When the encoder cannot confirm the reset, it may still own them: they stay out of the pool.
+    submit_frame(&mut session, 8, 80, true, now).expect("idr");
+    assert_eq!(lock_all(&mut session, now).len(), 1);
+    for (tag, pts) in [(9, 90), (10, 100)] {
+        submit_frame(&mut session, tag, pts, false, now).expect("retain");
+    }
+    session.encoder_mut().fail_next_flush();
+    assert!(matches!(session.flush(), Err(MediaError::DeviceLost(_))));
+    assert_eq!(session.free_buffer_count(), 2);
+}
+
+#[test]
+fn reordering_session_refuses_a_pts_already_in_flight() {
+    let (mut session, now) = reorder_session(2, 0, 4);
+    submit_frame(&mut session, 1, 10, true, now).expect("idr");
+    assert_eq!(lock_all(&mut session, now).len(), 1);
+    submit_frame(&mut session, 2, 20, false, now).expect("retain");
+    let free = session.free_buffer_count();
+    let (returned, err) = session
+        .submit(
+            host_input(3),
+            EncodeMeta {
+                tag: 3,
+                pts: Timestamp(20),
+                force_idr: false,
+            },
+            now,
+        )
+        .expect_err("duplicate pts");
+    assert!(matches!(err, MediaError::InvalidConfig(_)));
+    assert!(matches!(returned, EncodeInput::Host { .. }));
+    assert_eq!(session.free_buffer_count(), free);
+}
+
+#[test]
+fn encode_config_refuses_too_few_buffers_for_reordering() {
+    let few = EncodeConfig {
+        b_frames: 2,
+        ..test_encode_config(2)
+    };
+    assert!(matches!(
+        few.validate(),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains("= 3")
+    ));
+    let few_lookahead = EncodeConfig {
+        b_frames: 2,
+        lookahead_depth: 4,
+        ..test_encode_config(6)
+    };
+    assert!(matches!(
+        few_lookahead.validate(),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains("= 7")
+    ));
+    let enough = EncodeConfig {
+        b_frames: 2,
+        lookahead_depth: 4,
+        ..test_encode_config(7)
+    };
+    assert_eq!(enough.validate(), Ok(()));
 }

@@ -428,8 +428,14 @@ enum BufferState {
     Free,
     /// Kept by the encoder (`Busy`) until a later submit or drain fills it.
     Retained,
-    Queued { epoch: u64, tag: u64 },
-    Dispatched { epoch: u64, tag: u64 },
+    Queued {
+        epoch: u64,
+        tag: u64,
+    },
+    Dispatched {
+        epoch: u64,
+        tag: u64,
+    },
 }
 
 /// A buffer the encoder kept for reordering, in submission order.

@@ -11,7 +11,7 @@ use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ptr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use euhedral_data_structures::queues::{Multi, Producer};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
@@ -32,9 +32,9 @@ use crate::types::{PixelFormat, Timestamp, VideoCodec};
 use super::config::NvencConfig;
 use super::ffi::{
     NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BIT_DEPTH_8, NV_ENC_BIT_DEPTH_10,
-    NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_SUPPORT_LOOKAHEAD,
-    NV_ENC_CAPS_SUPPORT_YUV422_ENCODE, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
-    NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_ENCODER_BUSY, NV_ENC_ERR_INVALID_PTR, NV_ENC_ERR_LOCK_BUSY,
+    NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_SUPPORT_LOOKAHEAD, NV_ENC_CAPS_SUPPORT_YUV422_ENCODE,
+    NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_DEVICE_TYPE_CUDA,
+    NV_ENC_ERR_ENCODER_BUSY, NV_ENC_ERR_INVALID_PTR, NV_ENC_ERR_LOCK_BUSY,
     NV_ENC_ERR_OUT_OF_MEMORY, NV_ENC_ERR_UNIMPLEMENTED, NV_ENC_ERR_UNSUPPORTED_DEVICE,
     NV_ENC_ERR_UNSUPPORTED_PARAM, NV_ENC_H264_PROFILE_HIGH_422_GUID,
     NV_ENC_H264_PROFILE_HIGH_444_GUID, NV_ENC_H264_PROFILE_HIGH_GUID,
@@ -42,15 +42,15 @@ use super::ffi::{
     NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE, NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
     NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
     NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME, NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_CONSTQP,
-    NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG_VER,
-    NV_ENC_RC_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER,
-    NV_ENC_SUCCESS, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED, NVENC_INFINITE_GOPLENGTH,
-    NVENCAPI_VERSION, NvencCapsParam, NvencConfigRaw, NvencCreateBitstreamBuffer,
-    NvencInitializeParams, NvencLib, NvencLockBitstream, NvencOpenEncodeSessionExParams,
-    NvencPicParams, NvencPresetConfig, NvencQp, NvencRcParams, NvencRegisterResource,
-    NvencSequenceParamPayload, NvencStatus, NvencVuiParameters, is_nvenc_device_fault,
-    multipass_to_nvenc, preset_to_guid, split_frame_to_nvenc, status_name, tuning_to_nvenc,
-    validate_codec_pixel_format,
+    NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_TYPE_IDR,
+    NV_ENC_PRESET_CONFIG_VER, NV_ENC_RC_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER,
+    NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, NV_ENC_SUCCESS, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED,
+    NVENC_INFINITE_GOPLENGTH, NVENCAPI_VERSION, NvencCapsParam, NvencConfigRaw,
+    NvencCreateBitstreamBuffer, NvencGuid, NvencInitializeParams, NvencLib, NvencLockBitstream,
+    NvencOpenEncodeSessionExParams, NvencPicParams, NvencPresetConfig, NvencQp, NvencRcParams,
+    NvencRegisterResource, NvencSequenceParamPayload, NvencStatus, NvencVuiParameters,
+    is_nvenc_device_fault, multipass_to_nvenc, preset_to_guid, split_frame_to_nvenc, status_name,
+    tuning_to_nvenc, validate_codec_pixel_format,
 };
 
 const SEQUENCE_PARAM_BUFFER_BYTES: usize = 4096;
@@ -183,7 +183,7 @@ impl NvencSessionInner {
         let (codec_guid, nvenc_buffer_fmt) =
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
         validate_422_config(config)?;
-        validate_reorder_config(config, backend_cfg.host_staging_slots)?;
+        validate_reorder_depth(config)?;
         if matches!(
             config.pixel_format,
             PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Iyuv
@@ -304,7 +304,12 @@ impl NvencSessionInner {
             } else {
                 0
             };
-            check_reorder_caps(config, max_bframes, lookahead != 0)?;
+            check_reorder_caps(
+                config,
+                max_bframes,
+                lookahead != 0,
+                backend_cfg.host_staging_slots,
+            )?;
         }
 
         let preset_guid = preset_to_guid(config.preset);
@@ -987,27 +992,14 @@ fn validate_422_config(config: &EncodeConfig) -> Result<(), MediaError> {
 /// Largest `lookahead_depth + b_frames` the SDK accepts (`lookaheadDepth` range 0..=31-B-frames).
 const MAX_REORDER_DEPTH: u32 = 31;
 
-/// Refuses reorder and lookahead settings that no device can honor or that would stall the
-/// encoder: depth beyond the SDK range, or too few host staging slots to hold the inputs the
-/// encoder keeps until their frames are output.
-pub(crate) fn validate_reorder_config(
-    config: &EncodeConfig,
-    host_staging_slots: usize,
-) -> Result<(), MediaError> {
+/// Refuses `lookahead_depth + b_frames` beyond the SDK range.
+pub(crate) fn validate_reorder_depth(config: &EncodeConfig) -> Result<(), MediaError> {
     let depth = u32::from(config.b_frames) + u32::from(config.lookahead_depth);
     if depth > MAX_REORDER_DEPTH {
         return Err(MediaError::InvalidConfig(format!(
             "nvenc lookahead_depth ({}) must be at most {MAX_REORDER_DEPTH} - b_frames ({}), got \
              a sum of {depth}",
             config.lookahead_depth, config.b_frames
-        )));
-    }
-    let needed = depth as usize + 1;
-    if depth > 0 && host_staging_slots > 0 && host_staging_slots < needed {
-        return Err(MediaError::InvalidConfig(format!(
-            "nvenc host_staging_slots must be at least b_frames ({}) + lookahead_depth ({}) + 1 \
-             = {needed} or 0, got {host_staging_slots}",
-            config.b_frames, config.lookahead_depth
         )));
     }
     Ok(())
@@ -1018,6 +1010,7 @@ pub(crate) fn check_reorder_caps(
     config: &EncodeConfig,
     max_bframes: i32,
     lookahead_supported: bool,
+    host_staging_slots: usize,
 ) -> Result<(), MediaError> {
     if i32::from(config.b_frames) > max_bframes.max(0) {
         return Err(MediaError::Unsupported(format!(
@@ -1031,6 +1024,15 @@ pub(crate) fn check_reorder_caps(
         return Err(MediaError::Unsupported(format!(
             "nvenc {:?} does not support lookahead on this device, got lookahead_depth {}",
             config.codec, config.lookahead_depth
+        )));
+    }
+    // The encoder keeps each input until its frame is output; host staging must cover that.
+    let needed = usize::from(config.b_frames) + usize::from(config.lookahead_depth) + 1;
+    if host_staging_slots > 0 && host_staging_slots < needed {
+        return Err(MediaError::InvalidConfig(format!(
+            "nvenc host_staging_slots must be 0 or at least b_frames ({}) + lookahead_depth ({}) \
+             + 1 = {needed}, got {host_staging_slots}",
+            config.b_frames, config.lookahead_depth
         )));
     }
     Ok(())

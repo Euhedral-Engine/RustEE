@@ -1,6 +1,8 @@
 //! Codec-specific configuration and 4:2:2 refusal rules, run without a device.
 
-use super::{configure_codec_specific, validate_422_config};
+use super::{
+    check_reorder_caps, configure_codec_specific, validate_422_config, validate_reorder_depth,
+};
 use crate::encode::{
     EncodeConfig, EncodePreset, EncodeTuning, MultiPassMode, RateControl, SplitFrameMode,
 };
@@ -32,6 +34,7 @@ fn profile_config(codec: VideoCodec, pixel_format: PixelFormat) -> EncodeConfig 
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: 2,
+        lookahead_depth: 0,
         intra_refresh: None,
     }
 }
@@ -193,4 +196,52 @@ fn nvenc_422_refuses_odd_width_and_h264_lossless() {
         ..profile_config(VideoCodec::H264, PixelFormat::Nv12)
     };
     assert!(validate_422_config(&nv12).is_ok());
+}
+
+fn reorder_config(b_frames: u8, lookahead_depth: u8) -> EncodeConfig {
+    EncodeConfig {
+        b_frames,
+        lookahead_depth,
+        bitstream_buffers: 40,
+        ..profile_config(VideoCodec::H264, PixelFormat::Nv12)
+    }
+}
+
+#[test]
+fn reorder_depth_beyond_the_sdk_range_is_refused() {
+    assert!(validate_reorder_depth(&reorder_config(4, 27)).is_ok());
+    assert!(matches!(
+        validate_reorder_depth(&reorder_config(4, 28)),
+        Err(MediaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        validate_reorder_depth(&reorder_config(0, 32)),
+        Err(MediaError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn reorder_caps_refuse_what_the_device_cannot_do() {
+    // B-frames over the device maximum, or on a codec with none.
+    assert!(check_reorder_caps(&reorder_config(2, 0), 4, true, 8).is_ok());
+    assert!(matches!(
+        check_reorder_caps(&reorder_config(5, 0), 4, true, 8),
+        Err(MediaError::Unsupported(_))
+    ));
+    assert!(matches!(
+        check_reorder_caps(&reorder_config(1, 0), 0, true, 8),
+        Err(MediaError::Unsupported(_))
+    ));
+    // Lookahead on a device without it.
+    assert!(matches!(
+        check_reorder_caps(&reorder_config(0, 8), 0, false, 16),
+        Err(MediaError::Unsupported(_))
+    ));
+    // Host staging too small for the inputs the encoder keeps; 0 means no host input.
+    assert!(matches!(
+        check_reorder_caps(&reorder_config(2, 3), 4, true, 5),
+        Err(MediaError::InvalidConfig(_))
+    ));
+    assert!(check_reorder_caps(&reorder_config(2, 3), 4, true, 6).is_ok());
+    assert!(check_reorder_caps(&reorder_config(2, 3), 4, true, 0).is_ok());
 }

@@ -46,7 +46,6 @@ struct FakeSlot {
 #[derive(Debug)]
 struct HeldFrame {
     buffer_index: usize,
-    tag: u64,
     slot: FakeSlot,
 }
 
@@ -121,6 +120,7 @@ pub struct FakeVideoEncoder {
     encode_config: Option<EncodeConfig>,
     locker: Arc<FakeBitstreamLocker>,
     force_busy: bool,
+    fail_next_flush: bool,
     next_lock_wait: Option<Duration>,
     next_lock_error: Option<MediaError>,
     reconfigured: Vec<RateControl>,
@@ -138,6 +138,7 @@ impl FakeVideoEncoder {
             encode_config: None,
             locker: FakeBitstreamLocker::new(0),
             force_busy: false,
+            fail_next_flush: false,
             next_lock_wait: None,
             next_lock_error: None,
             reconfigured: Vec::new(),
@@ -152,6 +153,12 @@ impl FakeVideoEncoder {
     /// `busy` is `true`.
     pub fn set_busy(&mut self, busy: bool) {
         self.force_busy = busy;
+    }
+
+    /// Makes the next [`VideoEncoder::flush`] fail with [`MediaError::DeviceLost`] and leave the
+    /// held frames in place.
+    pub fn fail_next_flush(&mut self) {
+        self.fail_next_flush = true;
     }
 
     /// Overrides the synthetic `lock_wait` duration reported for the next submitted frame.
@@ -289,7 +296,6 @@ impl VideoEncoder for FakeVideoEncoder {
         let depth = usize::from(cfg.b_frames) + usize::from(cfg.lookahead_depth);
         self.held.push(HeldFrame {
             buffer_index,
-            tag: meta.tag,
             slot: FakeSlot {
                 payload,
                 lock_wait,
@@ -323,6 +329,9 @@ impl VideoEncoder for FakeVideoEncoder {
     }
 
     fn flush(&mut self) -> Result<(), MediaError> {
+        if std::mem::take(&mut self.fail_next_flush) {
+            return Err(MediaError::DeviceLost("fake flush failure".into()));
+        }
         self.held.clear();
         self.locker.clear_all();
         self.frames_since_idr = 0;

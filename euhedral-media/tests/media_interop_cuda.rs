@@ -224,6 +224,7 @@ fn encode_config_dims(
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
+        lookahead_depth: 0,
         intra_refresh: None,
     }
 }
@@ -674,7 +675,7 @@ fn run_nv12_codec_round_trip(codec: VideoCodec, lattice_name: &str, key_id: u64)
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("decode surface pool fully reclaimed", || {
@@ -845,7 +846,7 @@ fn hevc_p010_10bit_round_trip_reconfigure_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("P010 decode surface pool fully reclaimed", || {
@@ -1004,7 +1005,7 @@ fn host_rgba8_and_bgra8_to_h264_nv12_round_trip_preserves_luma_and_chroma_order(
         );
 
         dec_session.flush();
-        enc_session.flush();
+        enc_session.flush().expect("flush");
         wait_for("RGB decode surface pool fully reclaimed", || {
             dec_pool.reap();
             dec_pool.available() == dec_pool.capacity()
@@ -1319,7 +1320,7 @@ fn zero_copy_nvrtc_kernel_surface_pool_nvenc_nvdec_gpu_readback_round_trip() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
 
     wait_for("encode and decode pools fully reclaimed", || {
         enc_pool.reap();
@@ -1643,7 +1644,7 @@ fn hevc_yuv444p8_round_trip_reconfigure_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("Yuv444P8 decode surface pool fully reclaimed", || {
@@ -1801,7 +1802,7 @@ fn hevc_yuv444p10_round_trip_reconfigure_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("Yuv444P10 decode surface pool fully reclaimed", || {
@@ -1968,7 +1969,7 @@ fn host_rgba10_and_bgra10_to_hevc_p010_round_trip_preserves_luma_and_chroma_orde
         );
 
         dec_session.flush();
-        enc_session.flush();
+        enc_session.flush().expect("flush");
         wait_for("10-bit RGB decode surface pool fully reclaimed", || {
             dec_pool.reap();
             dec_pool.available() == dec_pool.capacity()
@@ -2110,7 +2111,7 @@ fn host_iyuv_to_h264_nv12_round_trip_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("IYUV decode surface pool fully reclaimed", || {
@@ -2233,7 +2234,7 @@ fn encode_h264_nv12_sequence(
         assert_eq!(status, EncodeStatus::Queued);
         units.extend(drain_locks(&mut enc_session, runner, &inbox, 1));
     }
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     Some((headers, units))
 }
 
@@ -2555,7 +2556,7 @@ fn nvenc_gradual_intra_refresh_h264_and_hevc_emit_recovery_sei_and_decode_cleanl
         }
 
         dec_session.flush();
-        enc_session.flush();
+        enc_session.flush().expect("flush");
         drop(dec_session);
         drop(enc_session);
     }
@@ -2669,7 +2670,7 @@ fn nvenc_av1_intra_refresh_refuses_recovery_sei_and_accepts_without_sei() {
     assert_eq!(decoded_count, frame_count);
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     runner.complete_gracefully();
     lattice.close_gracefully(Duration::from_secs(5)).wait();
     drop(dec_session);
@@ -2936,7 +2937,7 @@ fn run_422_round_trip(codec: VideoCodec, pixel_format: PixelFormat) {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
     wait_for("4:2:2 decode surface pool fully reclaimed", || {
         dec_pool.reap();

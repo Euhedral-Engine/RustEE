@@ -124,6 +124,7 @@ fn encode_config_test(codec: VideoCodec, buffers: usize) -> EncodeConfig {
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
+        lookahead_depth: 0,
         intra_refresh: None,
     }
 }
@@ -289,7 +290,7 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
         .expect("reconfigure CBR bitrate");
 
     // Flush and encode another IDR cleanly.
-    session.flush();
+    session.flush().expect("flush");
     let post_flush_input = EncodeInput::Host {
         width: TEST_WIDTH,
         height: TEST_HEIGHT,
@@ -482,7 +483,7 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
         EncodeInput::RegisteredSurface { slot: 7, .. }
     ));
 
-    // Failed configure (VP9, 10-bit H.264, B-frames > 0, odd NV12 dimensions) preserves prior session.
+    // Failed configure (VP9, 10-bit H.264, B-frames over the cap, odd NV12 dimensions) preserves prior session.
     let bad_vp9 = encode_config_test(VideoCodec::Vp9, 2);
     assert!(matches!(
         encoder.configure(&bad_vp9),
@@ -499,7 +500,8 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
     ));
 
     let bad_bframes = EncodeConfig {
-        b_frames: 2,
+        b_frames: 31,
+        bitstream_buffers: 40,
         ..good_cfg.clone()
     };
     assert!(matches!(
@@ -784,6 +786,7 @@ fn nvenc_hevc_and_av1_registered_cuda_surface_pool_with_cross_lane_marker() {
             split_frame: SplitFrameMode::Disabled,
             multipass: MultiPassMode::Disabled,
             bitstream_buffers: 2,
+            lookahead_depth: 0,
             intra_refresh: None,
         };
         let headers = encoder
@@ -966,6 +969,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: 4,
+        lookahead_depth: 0,
         intra_refresh: None,
     };
     let headers = enc_session
@@ -1287,4 +1291,315 @@ fn nvenc_av1_p010_host_input_encodes_one_10bit_frame() {
         !bitstream.is_empty(),
         "AV1 10-bit bitstream must be non-empty"
     );
+}
+
+/// One round of encode-session housekeeping: retire inputs, finish locks, start due locks.
+fn pump_step(
+    session: &mut EncodeSession<NvencEncoder>,
+    runner: &Arc<KeyFrameLockRunner>,
+    inbox: &Arc<Mutex<VecDeque<LockOutcome>>>,
+    units: &mut Vec<AccessUnit>,
+) {
+    let mut consumed = Vec::new();
+    session.encoder_mut().poll_input_consumed(&mut consumed);
+    for &(tag, ts) in &consumed {
+        session.mark_input_consumed(tag, ts);
+    }
+    while let Some(outcome) = inbox.lock().expect("lock").pop_front() {
+        let done = session.on_lock_done(outcome);
+        units.push(done.result.expect("bitstream lock must succeed"));
+    }
+    let sink = Arc::clone(inbox);
+    let _ = session.pump_locks(Instant::now(), runner.as_ref(), move |outcome| {
+        sink.lock().expect("lock").push_back(outcome);
+    });
+}
+
+/// Encodes `frames` solid frames (luma rises with the index) through a reordering session,
+/// drains the stream, checks every frame came out once and that nothing leaked, then decodes the
+/// access units in coded order and checks each decoded picture against the frame its pts names.
+#[cfg(feature = "nvdec")]
+fn reordering_round_trip(
+    codec: VideoCodec,
+    b_frames: u8,
+    lookahead_depth: u8,
+    bitstream_buffers: usize,
+    host_staging_slots: usize,
+    frames: usize,
+) {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("bf-nvenc", StreamOptions::default()),
+            ("bf-nvdec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+    let encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig {
+            host_staging_slots,
+            ..NvencConfig::default()
+        },
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 4,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate decode surface pool");
+    let decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(1),
+        Arc::clone(&dec_pool),
+        Clock::wall(),
+        NvdecConfig::default(),
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip_nvdec(format_args!("NVDEC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+
+    let (lattice, runner) = start_lock_lattice("nvenc-reorder-rt", 0xB0B0_F00D);
+    let buf_pool = Arc::new(MediaBufPool::new(8, 32 * 1024).expect("buf pool"));
+    let mut session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+    let cfg = EncodeConfig {
+        codec,
+        width: TEST_WIDTH,
+        height: TEST_HEIGHT,
+        pixel_format: PixelFormat::Nv12,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        preset: EncodePreset::P4,
+        tuning: EncodeTuning::HighQuality,
+        rate_control: RateControl::ConstQp {
+            qp_i: 18,
+            qp_p: 18,
+            qp_b: 18,
+        },
+        vbv_seconds: 0.0,
+        gop_length: 30,
+        b_frames,
+        repeat_headers_on_idr: true,
+        split_frame: SplitFrameMode::Disabled,
+        multipass: MultiPassMode::Disabled,
+        bitstream_buffers,
+        lookahead_depth,
+        intra_refresh: None,
+    };
+    let headers = session
+        .configure(&cfg)
+        .expect("configure reordering")
+        .to_vec();
+    assert!(has_annex_b_start_code(&headers));
+
+    let luma = |idx: usize| 40 + 10 * idx as u8;
+    let pts_of = |idx: usize| Timestamp((idx as i64 + 1) * 1000);
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let mut units: Vec<AccessUnit> = Vec::with_capacity(frames);
+    for idx in 0..frames {
+        let meta = EncodeMeta {
+            tag: idx as u64 + 1,
+            pts: pts_of(idx),
+            force_idr: idx == 0,
+        };
+        let mut pending = Some(EncodeInput::Host {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            stride: TEST_WIDTH,
+            pixel_format: PixelFormat::Nv12,
+            data: MediaBuf::from_vec(solid_nv12_frame(
+                TEST_WIDTH,
+                TEST_HEIGHT,
+                luma(idx),
+                128,
+                128,
+            )),
+        });
+        wait_for("submit reordering frame", || {
+            let inp = pending.take().expect("pending host input");
+            match session.submit(inp, meta, Instant::now()) {
+                Ok(_) => true,
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    pump_step(&mut session, &runner, &inbox, &mut units);
+                    false
+                }
+                Err((_, err)) => panic!("submit reordering frame: {err}"),
+            }
+        });
+    }
+
+    session
+        .drain(Instant::now())
+        .expect("drain at end of stream");
+    wait_for("every frame to come out after drain", || {
+        pump_step(&mut session, &runner, &inbox, &mut units);
+        units.len() >= frames
+    });
+    wait_for("inputs to retire", || {
+        pump_step(&mut session, &runner, &inbox, &mut units);
+        session.encoder_mut().pending_input_count() == 0
+    });
+
+    assert_eq!(units.len(), frames, "every frame exactly once");
+    let mut pts: Vec<i64> = units.iter().map(|u| u.pts.0).collect();
+    assert!(
+        pts.windows(2).any(|w| w[0] > w[1]),
+        "B-frames must reorder the output; coded order was {pts:?}"
+    );
+    pts.sort_unstable();
+    let expected: Vec<i64> = (0..frames).map(|i| pts_of(i).0).collect();
+    assert_eq!(pts, expected, "the pts set must equal the input set");
+    assert!(units[0].key && units.iter().filter(|u| u.key).count() == 1);
+    assert_eq!(
+        session.free_buffer_count(),
+        bitstream_buffers,
+        "bitstream buffer leaked"
+    );
+    assert_eq!(session.retained_buffer_count(), 0);
+    assert_eq!(session.pending_lock_count(), 0);
+
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    dec_session
+        .configure(&VideoFormat {
+            codec,
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            rate: Rational::new(30, 1),
+            color: ColorInfo::BT709,
+            pixel_format: PixelFormat::Nv12,
+            codec_config: headers,
+        })
+        .expect("configure NVDEC");
+    let mut dec_out = Vec::new();
+    let mut decoded: Vec<(Timestamp, f64)> = Vec::new();
+    let collect = |dec_session: &mut DecodeSession<NvdecDecoder>,
+                       dec_out: &mut Vec<DecodeOutput>,
+                       decoded: &mut Vec<(Timestamp, f64)>| {
+        dec_session.advance(dec_out).expect("advance NVDEC");
+        for item in dec_out.drain(..) {
+            if let DecodeOutput::Picture(pic) = item {
+                let ready = pic.ready.expect("decode ready marker");
+                let avg = read_luma_average(&lanes.queues, &dec_lane, &pic.surface, ready);
+                decoded.push((pic.pts, avg));
+            }
+        }
+    };
+    for (idx, au) in units.into_iter().enumerate() {
+        let pkt = EncodedPacket {
+            pts: au.pts,
+            dts: Timestamp(idx as i64),
+            key: au.key,
+            data: au.data,
+        };
+        dec_session
+            .feed(pkt, &mut dec_out)
+            .expect("feed NVDEC packet");
+        collect(&mut dec_session, &mut dec_out, &mut decoded);
+    }
+    wait_for("every decoded picture", || {
+        collect(&mut dec_session, &mut dec_out, &mut decoded);
+        decoded.len() >= frames
+    });
+    assert_eq!(decoded.len(), frames, "every picture decoded once");
+    for (pts, avg) in decoded {
+        let idx = (pts.0 / 1000 - 1) as usize;
+        let diff = (avg - f64::from(luma(idx))).abs();
+        assert!(
+            diff <= 3.0,
+            "picture pts {} expected Y ~= {}, got {avg:.2}",
+            pts.0,
+            luma(idx)
+        );
+    }
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+    drop(session);
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvenc_h264_b_frames_round_trip_drains_every_frame_once() {
+    // Two B-frames; the buffer and staging counts are the minimum the session accepts.
+    reordering_round_trip(VideoCodec::H264, 2, 0, 3, 3, 9);
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvenc_hevc_b_frames_with_lookahead_round_trip_drains_every_frame_once() {
+    reordering_round_trip(VideoCodec::Hevc, 2, 4, 7, 7, 12);
+}
+
+#[test]
+fn nvenc_refuses_reordering_settings_the_device_cannot_do() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("bf-refuse", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig::default(),
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+    let mut session = EncodeSession::new(
+        encoder,
+        Arc::new(MediaBufPool::new(4, 1024).expect("buf pool")),
+        fast_clock(),
+        fast_clock(),
+    );
+    let base = encode_config_test(VideoCodec::H264, 40);
+    // Default host staging (2 slots) is below the 3 that 2 B-frames need.
+    // Above any device maximum.
+    assert!(matches!(
+        session.configure(&EncodeConfig {
+            b_frames: 31,
+            ..base.clone()
+        }),
+        Err(MediaError::Unsupported(_))
+    ));
+    // Beyond the SDK lookahead range, and below the host staging the depth needs.
+    assert!(matches!(
+        session.configure(&EncodeConfig {
+            lookahead_depth: 32,
+            ..base.clone()
+        }),
+        Err(MediaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        session.configure(&EncodeConfig {
+            b_frames: 2,
+            ..base
+        }),
+        Err(MediaError::InvalidConfig(_))
+    ));
 }
