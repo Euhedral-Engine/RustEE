@@ -25,7 +25,7 @@ use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::generics::LatticeSource;
 use euhedral_core::impls::DefaultExecutor;
 use euhedral_gpu::cuda::CudaGpu;
-use euhedral_gpu::{Lane, LaneEnqueue, StreamOptions, open_shared_lanes};
+use euhedral_gpu::{StreamOptions, open_shared_lanes};
 use euhedral_graph::LaneId;
 use euhedral_media::nvenc::{NvencConfig, NvencEncoder, NvencSurfaceRegistration};
 use euhedral_media::{
@@ -35,6 +35,8 @@ use euhedral_media::{
     Rational, SplitFrameMode, SurfaceLayout, Timestamp, VideoCodec, VideoEncoder,
 };
 
+#[cfg(feature = "nvdec")]
+use euhedral_gpu::{Lane, LaneEnqueue};
 #[cfg(feature = "nvdec")]
 use euhedral_graph::{Clock, LanePool, Marker};
 #[cfg(feature = "nvdec")]
@@ -418,7 +420,7 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
         EncodeInput::RegisteredSurface { slot: 7, .. }
     ));
 
-    // Failed configure (unsupported VP9, 10-bit H.264, odd NV12 dimensions) preserves prior session.
+    // Failed configure (VP9, 10-bit H.264, B-frames > 0, odd NV12 dimensions) preserves prior session.
     let bad_vp9 = encode_config_test(VideoCodec::Vp9, 2);
     assert!(matches!(
         encoder.configure(&bad_vp9),
@@ -434,6 +436,15 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
         Err(MediaError::Unsupported(_))
     ));
 
+    let bad_bframes = EncodeConfig {
+        b_frames: 2,
+        ..good_cfg.clone()
+    };
+    assert!(matches!(
+        encoder.configure(&bad_bframes),
+        Err(MediaError::Unsupported(_))
+    ));
+
     let bad_odd = EncodeConfig {
         width: 255,
         height: 127,
@@ -444,7 +455,7 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
         Err(MediaError::InvalidConfig(_))
     ));
 
-    // Duplicate registration slot refuses without disturbing existing state.
+    // Duplicate registration slot or duplicate device_ptr refuses without disturbing existing state.
     let layout =
         SurfaceLayout::with_pitch(TEST_WIDTH, TEST_HEIGHT, PixelFormat::Nv12, 512).expect("layout");
     assert!(matches!(
@@ -457,6 +468,21 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
             NvencSurfaceRegistration {
                 slot: 0,
                 device_ptr: 0x2000,
+                layout,
+            },
+        ]),
+        Err(MediaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        encoder.register_surfaces(&[
+            NvencSurfaceRegistration {
+                slot: 0,
+                device_ptr: 0x1000,
+                layout,
+            },
+            NvencSurfaceRegistration {
+                slot: 1,
+                device_ptr: 0x1000,
                 layout,
             },
         ]),
@@ -491,6 +517,40 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
         .locker()
         .lock_bitstream(0, &mut out)
         .expect("prior working session must still lock bitstream");
+    assert!(has_annex_b_start_code(&out));
+
+    // HighQuality tuning clears preset lookahead/B-frame reorder so 1:1 submit/lock produces
+    // `EncodeStatus::Queued` immediately without `NV_ENC_ERR_NEED_MORE_INPUT`.
+    let hq_cfg = EncodeConfig {
+        tuning: EncodeTuning::HighQuality,
+        preset: EncodePreset::P7,
+        ..good_cfg
+    };
+    encoder
+        .configure(&hq_cfg)
+        .expect("configure HighQuality P7");
+    let status = encoder
+        .submit(
+            EncodeInput::Host {
+                width: TEST_WIDTH,
+                height: TEST_HEIGHT,
+                stride: TEST_WIDTH,
+                pixel_format: PixelFormat::Nv12,
+                data: MediaBuf::from_vec(solid_nv12_frame(TEST_WIDTH, TEST_HEIGHT, 140, 128, 128)),
+            },
+            EncodeMeta {
+                tag: 6,
+                pts: Timestamp(6000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("HighQuality P7 submit must succeed without lookahead stall");
+    assert_eq!(status, EncodeStatus::Queued);
+    let _wait = encoder
+        .locker()
+        .lock_bitstream(0, &mut out)
+        .expect("HighQuality P7 lock must succeed");
     assert!(has_annex_b_start_code(&out));
 }
 
@@ -933,4 +993,152 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
     lattice.close_gracefully(Duration::from_secs(5)).wait();
     drop(dec_session);
     drop(enc_session);
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvenc_register_overlap_failure_preserves_slots_and_incompatible_configure_clears_stale_descs() {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("nvenc-overlap-up", StreamOptions::default()),
+            ("nvenc-overlap-enc", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let upload_lane = lanes.pool.lane(LaneId(0)).expect("upload lane").clone();
+
+    let pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height: TEST_HEIGHT,
+            pixel_format: PixelFormat::Nv12,
+            slots: 2,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate CUDA surface pool");
+
+    let mut encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(1),
+        NvencConfig {
+            host_staging_slots: 0,
+            ..NvencConfig::default()
+        },
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let cfg_256 = encode_config_test(VideoCodec::H264, 2);
+    encoder.configure(&cfg_256).expect("configure 256x128");
+    encoder
+        .register_cuda_surface_pool(&pool)
+        .expect("register initial pool");
+    assert_eq!(encoder.registered_surface_count(), 2);
+
+    // Overlap slot 0's valid device_ptr with an invalid non-CUDA address so `nvEncRegisterResource`
+    // fails mid-batch; prior registrations must remain intact and usable.
+    let ptr0 = pool.slot_device_ptr(0).expect("slot 0 ptr");
+    let layout0 = pool.slot_layout(0).expect("slot 0 layout");
+    let overlap_err = encoder
+        .register_surfaces(&[
+            NvencSurfaceRegistration {
+                slot: 0,
+                device_ptr: ptr0,
+                layout: layout0,
+            },
+            NvencSurfaceRegistration {
+                slot: 1,
+                device_ptr: 0x1000,
+                layout: layout0,
+            },
+        ])
+        .expect_err("registering invalid CUDA pointer must fail");
+    assert!(
+        matches!(
+            overlap_err,
+            MediaError::Driver { .. } | MediaError::InvalidConfig(_)
+        ),
+        "expected driver/config error on bogus pointer, got {overlap_err:?}"
+    );
+    assert_eq!(
+        encoder.registered_surface_count(),
+        2,
+        "failed overlapping register_surfaces must preserve prior registrations"
+    );
+
+    let surface = pool.try_acquire().expect("acquire surface");
+    let upload_marker =
+        upload_solid_nv12_to_surface(&lanes.queues, &upload_lane, &surface, 175, 128, 128);
+    let status = encoder
+        .submit(
+            EncodeInput::RegisteredSurface {
+                slot: surface.slot,
+                wait_marker: Some(upload_marker),
+            },
+            EncodeMeta {
+                tag: 1,
+                pts: Timestamp(1000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("preserved registration must still submit cleanly");
+    assert_eq!(status, EncodeStatus::Queued);
+    let mut bitstream = Vec::new();
+    let _wait = encoder
+        .locker()
+        .lock_bitstream(0, &mut bitstream)
+        .expect("preserved registration must still lock bitstream");
+    assert!(has_annex_b_start_code(&bitstream));
+    drop(surface);
+
+    // Reconfiguring to an incompatible resolution must clear saved surface_descs so returning to
+    // the original resolution later does NOT resurrect stale pointers.
+    let cfg_320 = EncodeConfig {
+        width: 320,
+        height: 192,
+        ..cfg_256.clone()
+    };
+    encoder
+        .configure(&cfg_320)
+        .expect("configure incompatible 320x192");
+    assert_eq!(encoder.registered_surface_count(), 0);
+
+    encoder
+        .configure(&cfg_256)
+        .expect("reconfigure back to 256x128");
+    assert_eq!(
+        encoder.registered_surface_count(),
+        0,
+        "stale surface_descs must not be resurrected after an incompatible configure"
+    );
+    let (returned, err) = encoder
+        .submit(
+            EncodeInput::RegisteredSurface {
+                slot: 0,
+                wait_marker: None,
+            },
+            EncodeMeta {
+                tag: 2,
+                pts: Timestamp(2000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect_err("stale slot 0 must be refused until re-registered");
+    assert!(matches!(err, MediaError::InvalidConfig(_)));
+    assert!(matches!(
+        returned,
+        EncodeInput::RegisteredSurface { slot: 0, .. }
+    ));
 }

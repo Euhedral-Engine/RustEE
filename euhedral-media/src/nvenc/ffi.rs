@@ -460,6 +460,7 @@ pub(crate) struct NvencRcParams {
 
 impl NvencRcParams {
     const ENABLE_MAX_QP_BIT: u32 = 1 << 1;
+    const ENABLE_LOOKAHEAD_BIT: u32 = 1 << 5;
     const ZERO_REORDER_DELAY_BIT: u32 = 1 << 9;
 
     #[inline]
@@ -468,6 +469,15 @@ impl NvencRcParams {
             self.flags |= Self::ENABLE_MAX_QP_BIT;
         } else {
             self.flags &= !Self::ENABLE_MAX_QP_BIT;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_enable_lookahead(&mut self, enable: bool) {
+        if enable {
+            self.flags |= Self::ENABLE_LOOKAHEAD_BIT;
+        } else {
+            self.flags &= !Self::ENABLE_LOOKAHEAD_BIT;
         }
     }
 
@@ -846,21 +856,11 @@ impl NvencInitializeParams {
 
 /// `NV_ENC_RECONFIGURE_PARAMS`.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct NvencReconfigureParams {
     pub version: u32,
     pub re_init_encode_params: NvencInitializeParams,
     pub flags: u32,
-}
-
-impl Default for NvencReconfigureParams {
-    fn default() -> Self {
-        Self {
-            version: 0,
-            re_init_encode_params: NvencInitializeParams::default(),
-            flags: 0,
-        }
-    }
 }
 
 /// `NV_ENC_CREATE_BITSTREAM_BUFFER`.

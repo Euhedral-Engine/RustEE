@@ -162,6 +162,7 @@ pub struct NvencEncoder {
     registered_slots: Vec<RegisteredSlot>,
     host_staging_markers: Vec<Option<Marker>>,
     pending_inputs: VecDeque<(u64, Marker)>,
+    last_lane_marker: Option<Marker>,
     frame_seq: u32,
 }
 
@@ -225,6 +226,7 @@ impl NvencEncoder {
             registered_slots: Vec::new(),
             host_staging_markers: Vec::new(),
             pending_inputs: VecDeque::with_capacity(16),
+            last_lane_marker: None,
             frame_seq: 0,
         })
     }
@@ -276,6 +278,15 @@ impl NvencEncoder {
                     desc.slot
                 )));
             }
+            if surfaces[..i]
+                .iter()
+                .any(|prev| prev.device_ptr == desc.device_ptr)
+            {
+                return Err(MediaError::InvalidConfig(format!(
+                    "duplicate surface registration device_ptr {:#x} for slot {}",
+                    desc.device_ptr, desc.slot
+                )));
+            }
             validated.push((*desc, pitch));
         }
 
@@ -285,7 +296,7 @@ impl NvencEncoder {
         };
 
         self.check_alive()?;
-        for (desc, _) in &validated {
+        for (desc, pitch) in &validated {
             if desc.layout.width != session.width
                 || desc.layout.height != session.height
                 || desc.layout.pixel_format != session.pixel_format
@@ -301,31 +312,66 @@ impl NvencEncoder {
                     session.pixel_format
                 )));
             }
-        }
-
-        let has_ptr_overlap = validated.iter().any(|(desc, _)| {
-            self.registered_slots
+            if let Some(existing) = self
+                .registered_slots
                 .iter()
-                .any(|existing| existing.device_ptr == desc.device_ptr)
+                .find(|existing| existing.device_ptr == desc.device_ptr)
+                && existing.pitch != *pitch
+            {
+                return Err(MediaError::InvalidConfig(format!(
+                    "surface slot {} reuses already-registered device_ptr {:#x} with pitch {pitch} (existing {}); clear registrations with register_surfaces(&[]) first",
+                    desc.slot, desc.device_ptr, existing.pitch
+                )));
+            }
+        }
+
+        // Stage all genuinely new device pointers before mutating `self.registered_slots` so any
+        // NVENC registration failure leaves existing registrations untouched.
+        let to_register: Vec<(NvencSurfaceRegistration, u32)> = validated
+            .iter()
+            .copied()
+            .filter(|(desc, _)| {
+                !self
+                    .registered_slots
+                    .iter()
+                    .any(|existing| existing.device_ptr == desc.device_ptr)
+            })
+            .collect();
+        let mut staged_new = register_descriptors_on_session(&session, &to_register)?;
+
+        // Commit point: synchronize lane only if any existing registration is being removed.
+        let removes_any = self.registered_slots.iter().any(|existing| {
+            !validated
+                .iter()
+                .any(|(desc, _)| desc.device_ptr == existing.device_ptr)
         });
-
-        if has_ptr_overlap {
-            // Unregister overlapping pointers only after synchronizing any in-flight reads on our
-            // lane so NVENC does not reject duplicate CUdeviceptr registrations.
+        if removes_any {
             self.sync_lane_if_in_flight();
-            for mut old in self.registered_slots.drain(..) {
-                old.unregister_now();
-            }
         }
 
-        let new_slots = register_descriptors_on_session(&session, &validated)?;
-        if !has_ptr_overlap {
-            self.sync_lane_if_in_flight();
-            for mut old in self.registered_slots.drain(..) {
-                old.unregister_now();
+        let mut old_slots = std::mem::take(&mut self.registered_slots);
+        let mut final_slots = Vec::with_capacity(validated.len());
+        for (desc, _) in &validated {
+            if let Some(pos) = old_slots
+                .iter()
+                .position(|existing| existing.device_ptr == desc.device_ptr)
+            {
+                let mut reused = old_slots.swap_remove(pos);
+                reused.slot = desc.slot;
+                reused.layout = desc.layout;
+                final_slots.push(reused);
+            } else {
+                let pos = staged_new
+                    .iter()
+                    .position(|entry| entry.device_ptr == desc.device_ptr)
+                    .expect("newly registered descriptor must exist in staged_new");
+                final_slots.push(staged_new.swap_remove(pos));
             }
         }
-        self.registered_slots = new_slots;
+        for mut removed in old_slots {
+            removed.unregister_now();
+        }
+        self.registered_slots = final_slots;
         self.surface_descs = surfaces.to_vec();
         Ok(())
     }
@@ -467,7 +513,14 @@ impl NvencEncoder {
                 break;
             }
         }
-        !self.pending_inputs.is_empty() || self.host_staging_markers.iter().any(Option::is_some)
+        if let Some(marker) = self.last_lane_marker
+            && (self.lanes.reached(marker) || self.lanes.is_dead())
+        {
+            self.last_lane_marker = None;
+        }
+        !self.pending_inputs.is_empty()
+            || self.host_staging_markers.iter().any(Option::is_some)
+            || self.last_lane_marker.is_some()
     }
 
     /// Cold teardown/re-registration backstop: synchronizes `self.lane`'s CUDA stream when input
@@ -494,6 +547,7 @@ impl NvencEncoder {
         for slot_marker in &mut self.host_staging_markers {
             *slot_marker = None;
         }
+        self.last_lane_marker = None;
     }
 
     fn encode_mapped_picture(
@@ -603,6 +657,9 @@ impl VideoEncoder for NvencEncoder {
 
         // Commit point: synchronize any in-flight work on the previous session's lane, then swap.
         self.sync_lane_if_in_flight();
+        if !descs_match {
+            self.surface_descs.clear();
+        }
         self.registered_slots = staged_slots;
         let staging_count = opened.inner.host_staging.len();
         self.locker = Arc::new(NvencBitstreamLocker::with_session(Arc::clone(
@@ -699,6 +756,7 @@ impl VideoEncoder for NvencEncoder {
 
                 match submitted {
                     Ok((status, marker)) => {
+                        self.last_lane_marker = Some(marker);
                         self.frame_seq = self.frame_seq.wrapping_add(1);
                         self.pending_inputs.push_back((meta.tag, marker));
                         Ok(status)
@@ -739,7 +797,18 @@ impl VideoEncoder for NvencEncoder {
                     Ok(layout) => layout,
                     Err(err) => return Err((input, err)),
                 };
-                let required_bytes = host_layout.pitched.total_bytes() as usize;
+                let required_bytes = match usize::try_from(host_layout.pitched.total_bytes()) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return Err((
+                            input,
+                            MediaError::InvalidConfig(format!(
+                                "host input byte size {} overflows usize",
+                                host_layout.pitched.total_bytes()
+                            )),
+                        ));
+                    }
+                };
                 if data_len < required_bytes {
                     return Err((
                         input,
@@ -768,8 +837,18 @@ impl VideoEncoder for NvencEncoder {
                     let stream: CuStream = raw.as_raw();
                     debug_assert_eq!(stream, *session.lane_stream);
 
-                    if let Err(err) = copy_pinned_to_staging_device(&session, staging_slot, stream)
-                    {
+                    let mut any_copy_enqueued = false;
+                    if let Err(err) = copy_pinned_to_staging_device(
+                        &session,
+                        staging_slot,
+                        stream,
+                        &mut any_copy_enqueued,
+                    ) {
+                        if any_copy_enqueued {
+                            // Keep the marker so this staging slot cannot be overwritten while the
+                            // earlier plane's async copy is still in flight.
+                            return Ok(Err(err));
+                        }
                         nvenc_err = Some(err);
                         return Err(GpuError::Invalid("host staging memcpy2d failed".into()));
                     }
@@ -782,8 +861,11 @@ impl VideoEncoder for NvencEncoder {
                         frame_idx,
                         meta,
                     ) {
-                        Ok(status) => Ok(status),
+                        Ok(status) => Ok(Ok(status)),
                         Err(err) => {
+                            if any_copy_enqueued {
+                                return Ok(Err(err));
+                            }
                             nvenc_err = Some(err);
                             Err(GpuError::Invalid("NVENC encode failed".into()))
                         }
@@ -791,11 +873,17 @@ impl VideoEncoder for NvencEncoder {
                 });
 
                 match submitted {
-                    Ok((status, marker)) => {
+                    Ok((Ok(status), marker)) => {
                         self.host_staging_markers[staging_idx] = Some(marker);
+                        self.last_lane_marker = Some(marker);
                         self.frame_seq = self.frame_seq.wrapping_add(1);
                         self.pending_inputs.push_back((meta.tag, marker));
                         Ok(status)
+                    }
+                    Ok((Err(err), marker)) => {
+                        self.host_staging_markers[staging_idx] = Some(marker);
+                        self.last_lane_marker = Some(marker);
+                        Err((input, err))
                     }
                     Err(gpu_err) => {
                         let err =
@@ -868,23 +956,29 @@ impl VideoEncoder for NvencEncoder {
     fn flush(&mut self) {
         self.pending_inputs.clear();
         self.reap_host_staging();
-        let Some(session) = self.session.as_ref() else {
+        let Some(session) = self.session.clone() else {
             return;
         };
         if self.is_poisoned() {
             for slot_marker in &mut self.host_staging_markers {
                 *slot_marker = None;
             }
+            self.last_lane_marker = None;
             return;
         }
-        if let Ok(_ctx) = self.gpu.device().enter() {
+        let flushed = self.lane.submit_marked_after(&[], |q| {
+            let raw = q.raw_stream().ok_or_else(|| {
+                GpuError::Invalid("CUDA lane did not provide a raw stream".into())
+            })?;
+            debug_assert_eq!(raw.as_raw(), *session.lane_stream);
             let mut eos = Box::new(NvencPicParams {
                 version: NV_ENC_PIC_PARAMS_VER,
                 encode_pic_flags: NV_ENC_PIC_FLAG_EOS,
                 ..NvencPicParams::default()
             });
             #[allow(unsafe_code)]
-            // SAFETY: `session.encoder` is live and healthy; EOS picture carries no input/output.
+            // SAFETY: `session.encoder` is live and healthy under `SubmitGate`; EOS picture carries
+            // no input/output.
             let status = unsafe { (session.nvenc.fns.encode_picture)(session.encoder, &mut *eos) };
             let _ = check_nvenc(
                 &session.nvenc,
@@ -893,6 +987,10 @@ impl VideoEncoder for NvencEncoder {
                 "nvEncEncodePicture (flush EOS)",
                 status,
             );
+            Ok(())
+        });
+        if let Ok(((), marker)) = flushed {
+            self.last_lane_marker = Some(marker);
         }
     }
 }
@@ -992,6 +1090,7 @@ fn copy_pinned_to_staging_device(
     session: &NvencSessionInner,
     slot: &super::session::HostStagingSlot,
     stream: CuStream,
+    any_enqueued: &mut bool,
 ) -> Result<(), MediaError> {
     let device = session.gpu.device();
     let dst_base = slot.device.ptr();
@@ -1016,6 +1115,7 @@ fn copy_pinned_to_staging_device(
         if let Err(err) = device.driver.check("cuMemcpy2DAsync_v2", code) {
             return Err(cuda_error_to_media(&session.gpu, err));
         }
+        *any_enqueued = true;
     }
     Ok(())
 }

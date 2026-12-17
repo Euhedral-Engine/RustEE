@@ -91,6 +91,7 @@ pub(crate) struct NvencSessionInner {
     pub(crate) height: u32,
     pub(crate) pixel_format: PixelFormat,
     pub(crate) nvenc_buffer_fmt: u32,
+    initialized: bool,
 }
 
 #[allow(unsafe_code)]
@@ -155,6 +156,12 @@ impl NvencSessionInner {
         config: &EncodeConfig,
     ) -> Result<OpenedSession, MediaError> {
         config.validate()?;
+        if config.b_frames > 0 {
+            return Err(MediaError::Unsupported(format!(
+                "nvenc currently requires b_frames == 0 (no synchronous reorder drain), got {}",
+                config.b_frames
+            )));
+        }
         let (codec_guid, nvenc_buffer_fmt) =
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
         if matches!(config.pixel_format, PixelFormat::Nv12 | PixelFormat::P010)
@@ -232,6 +239,7 @@ impl NvencSessionInner {
             height: config.height,
             pixel_format: config.pixel_format,
             nvenc_buffer_fmt,
+            initialized: false,
         };
 
         let preset_guid = preset_to_guid(config.preset);
@@ -271,11 +279,7 @@ impl NvencSessionInner {
             config.gop_length
         };
         codec_config.gop_length = gop;
-        codec_config.frame_interval_p = if gop == NVENC_INFINITE_GOPLENGTH {
-            1
-        } else {
-            i32::from(config.b_frames) + 1
-        };
+        codec_config.frame_interval_p = 1;
         codec_config.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
         apply_rate_control(
             &mut codec_config.rc_params,
@@ -284,9 +288,11 @@ impl NvencSessionInner {
             config.vbv_seconds,
             config.multipass,
         );
-        if config.b_frames == 0 {
-            codec_config.rc_params.set_zero_reorder_delay(true);
-        }
+        // Disable preset lookahead and reorder buffering so synchronous 1:1 submit/lock never
+        // stalls on `NV_ENC_ERR_NEED_MORE_INPUT`.
+        codec_config.rc_params.set_enable_lookahead(false);
+        codec_config.rc_params.lookahead_depth = 0;
+        codec_config.rc_params.set_zero_reorder_delay(true);
 
         configure_codec_specific(&mut codec_config, config, gop);
 
@@ -322,6 +328,7 @@ impl NvencSessionInner {
             "nvEncInitializeEncoder",
             status,
         )?;
+        session.initialized = true;
         // Clear dangling pointer before moving `codec_config`; `reconfigure_bitrate` rebinds it.
         init_params.encode_config = ptr::null_mut();
 
@@ -504,15 +511,30 @@ impl Drop for NvencSessionInner {
             return;
         }
         if let Ok(_ctx) = self.gpu.device().enter() {
-            let mut eos = Box::new(NvencPicParams {
-                version: NV_ENC_PIC_PARAMS_VER,
-                encode_pic_flags: NV_ENC_PIC_FLAG_EOS,
-                ..NvencPicParams::default()
-            });
+            if self.initialized {
+                let mut eos = Box::new(NvencPicParams {
+                    version: NV_ENC_PIC_PARAMS_VER,
+                    encode_pic_flags: NV_ENC_PIC_FLAG_EOS,
+                    ..NvencPicParams::default()
+                });
+                #[allow(unsafe_code)]
+                // SAFETY: exclusive teardown in final `Drop` on an initialized session; context is
+                // current.
+                unsafe {
+                    (self.nvenc.fns.encode_picture)(self.encoder, &mut *eos);
+                }
+            }
+
             #[allow(unsafe_code)]
-            // SAFETY: exclusive teardown in final `Drop`; context is current.
-            unsafe {
-                (self.nvenc.fns.encode_picture)(self.encoder, &mut *eos);
+            // SAFETY: `*self.lane_stream` is a live CUDA stream owned by `self._lane` on the
+            // current primary context; synchronize on cold teardown before unregistering resources
+            // or freeing staging memory.
+            let sync_code =
+                unsafe { (self.gpu.device().driver.fns.stream_synchronize)(*self.lane_stream) };
+            if is_fault(sync_code) {
+                self.gpu.device().failure_domain().declare_dead();
+                self.encoder = ptr::null_mut();
+                return;
             }
 
             for reg in self.retired_registrations.get_mut().drain(..) {

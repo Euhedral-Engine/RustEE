@@ -8,6 +8,7 @@ use euhedral_media::nvenc::{
     codec_to_nvenc_guid, pixel_format_to_nvenc, validate_codec_pixel_format,
 };
 use euhedral_media::{MediaError, PixelFormat, SurfaceLayout, VideoCodec};
+use euhedral_memory::{PitchedLayout, PlaneLayout};
 
 #[test]
 fn nvenc_config_defaults_validate_and_reject_invalid_element_bytes() {
@@ -62,6 +63,40 @@ fn nvenc_surface_registration_validates_pointer_pitch_and_layout() {
     assert!(matches!(
         bad_pitch.validate(),
         Err(MediaError::InvalidConfig(ref msg)) if msg.contains("62")
+    ));
+
+    // Reject a SurfaceLayout whose `pitched` plane geometry disagrees with `(width, height, pixel_format)`.
+    let single_plane = PitchedLayout::single(PlaneLayout::new(0, 512, 64, 64).expect("plane"));
+    let mismatched_planes = NvencSurfaceRegistration {
+        slot: 2,
+        device_ptr: 0x3000,
+        layout: SurfaceLayout {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            pitched: single_plane,
+        },
+    };
+    assert!(matches!(
+        mismatched_planes.validate(),
+        Err(MediaError::InvalidConfig(_))
+    ));
+
+    let wrong_height_layout =
+        SurfaceLayout::with_pitch(64, 32, PixelFormat::Nv12, 512).expect("layout");
+    let mismatched_height = NvencSurfaceRegistration {
+        slot: 3,
+        device_ptr: 0x4000,
+        layout: SurfaceLayout {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            pitched: wrong_height_layout.pitched,
+        },
+    };
+    assert!(matches!(
+        mismatched_height.validate(),
+        Err(MediaError::InvalidConfig(_))
     ));
 }
 

@@ -115,23 +115,17 @@ impl NvencSurfaceRegistration {
                 self.slot
             ))
         })?;
-        let mut expected_offset = first.end_offset();
-        for (idx, plane) in planes.iter().enumerate().skip(1) {
-            if plane.pitch() != pitch_u64 {
-                return Err(MediaError::InvalidConfig(format!(
-                    "surface registration slot {} plane {idx} pitch {} differs from plane 0 pitch {pitch_u64}",
-                    self.slot,
-                    plane.pitch()
-                )));
-            }
-            if plane.offset() != expected_offset {
-                return Err(MediaError::InvalidConfig(format!(
-                    "surface registration slot {} plane {idx} offset {} is not contiguous with expected offset {expected_offset}",
-                    self.slot,
-                    plane.offset()
-                )));
-            }
-            expected_offset = plane.end_offset();
+        let expected = SurfaceLayout::with_pitch(
+            self.layout.width,
+            self.layout.height,
+            self.layout.pixel_format,
+            pitch_u64,
+        )?;
+        if self.layout.pitched != expected.pitched {
+            return Err(MediaError::InvalidConfig(format!(
+                "surface registration slot {} pitched layout does not match {}x{} {:?} with pitch {pitch_u64}",
+                self.slot, self.layout.width, self.layout.height, self.layout.pixel_format
+            )));
         }
         Ok(pitch)
     }

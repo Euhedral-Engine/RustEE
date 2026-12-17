@@ -441,7 +441,11 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
     let mut rc = NvencRcParams::default();
     rc.set_enable_max_qp(true);
     assert_eq!(rc.flags, 1 << 1);
+    rc.set_enable_lookahead(true);
+    assert_eq!(rc.flags, (1 << 1) | (1 << 5));
     rc.set_zero_reorder_delay(true);
+    assert_eq!(rc.flags, (1 << 1) | (1 << 5) | (1 << 9));
+    rc.set_enable_lookahead(false);
     assert_eq!(rc.flags, (1 << 1) | (1 << 9));
     rc.set_enable_max_qp(false);
     assert_eq!(rc.flags, 1 << 9);
@@ -454,6 +458,8 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
 
     let mut h264 = NvencConfigRaw::default();
     #[allow(unsafe_code)]
+    // SAFETY: `h264.encode_codec_config` is zero-initialized plain C ABI storage; accessing the
+    // `h264` union member to test its bitfield helpers is valid.
     unsafe {
         h264.encode_codec_config.h264.set_repeat_spspps(true);
         assert_eq!(h264.encode_codec_config.h264.flags, 1 << 12);
@@ -465,6 +471,8 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
 
     let mut hevc = NvencConfigRaw::default();
     #[allow(unsafe_code)]
+    // SAFETY: `hevc.encode_codec_config` is zero-initialized plain C ABI storage; accessing the
+    // `hevc` union member to test its bitfield helpers is valid.
     unsafe {
         hevc.encode_codec_config.hevc.set_repeat_spspps(true);
         hevc.encode_codec_config.hevc.set_chroma_format_idc(1);
@@ -477,6 +485,8 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
 
     let mut av1 = NvencConfigRaw::default();
     #[allow(unsafe_code)]
+    // SAFETY: `av1.encode_codec_config` is zero-initialized plain C ABI storage; accessing the
+    // `av1` union member to test its bitfield helpers is valid.
     unsafe {
         av1.encode_codec_config.av1.set_repeat_seq_hdr(true);
         av1.encode_codec_config.av1.set_chroma_format_idc(1);
