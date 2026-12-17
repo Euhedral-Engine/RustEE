@@ -46,10 +46,12 @@ pub struct DecodeWaits {
     /// `true` when the decoder is blocked waiting for a surface slot to become free.
     pub waiting_for_surface_slot: bool,
     /// Accepted packets whose picture (or [`DecodeOutput::Corrupt`]) has not yet come out of
-    /// `advance` or `end_of_stream`, including pictures a reordering stream still holds.
+    /// `feed`, `advance`, `try_feed_held` or `end_of_stream`, including pictures a reordering
+    /// stream still holds and a packet still being parsed.
     ///
-    /// A flush resets it to 0, and it is 0 once [`DecodeOutput::EndOfStream`] has been emitted.
-    /// A packet that carries no picture does not count.
+    /// A flush resets it to 0, and it is 0 once [`DecodeOutput::EndOfStream`] has been emitted or
+    /// the decoder has failed. A packet that carries no picture does not count. A picture the
+    /// stream never shows may count for a short while.
     pub pending_decodes: usize,
 }
 

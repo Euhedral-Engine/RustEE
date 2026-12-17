@@ -71,7 +71,7 @@ The live tests (`tests/audio_decoders.rs`) skip with a message when a library is
 
 ## Video decode: pending pictures
 
-`VideoDecoder::waits()` (and `DecodeSession::waits()`) reports `pending_decodes`: the accepted packets whose picture, or `Corrupt`, has not yet come out of `advance` or `end_of_stream`. On a stream with B-frames it counts the pictures the decoder still holds for reordering, so a caller pacing its feed can read how much work is outstanding. A flush resets it to 0 and it is 0 after `EndOfStream`. Packets that open-GOP filtering drops are never accepted and never count. A packet that carries no picture (for example only parameter sets) does not count.
+`VideoDecoder::waits()` (and `DecodeSession::waits()`) reports `pending_decodes`: the accepted packets whose picture, or `Corrupt`, has not yet come out of `advance` or `end_of_stream`. On a stream with B-frames it counts the pictures the decoder still holds for reordering, so a caller pacing its feed can read how much work is outstanding. A flush resets it to 0 and it is 0 after `EndOfStream`. Packets that open-GOP filtering drops are never accepted and never count. A packet that carries no picture (for example only parameter sets) does not count. A picture the stream never shows may count for a short while, and the count reads 0 once the decoder has failed.
 
 ## Features
 

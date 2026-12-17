@@ -1498,9 +1498,12 @@ fn reordering_round_trip(
         .expect("configure NVDEC");
     let mut dec_out = Vec::new();
     let mut decoded: Vec<(Timestamp, f64)> = Vec::new();
+    // These streams show every picture they decode (H.264 and HEVC B-frame streams have no hidden
+    // or field pictures), so the count is exactly the accepted packets minus the pictures out.
     let collect = |dec_session: &mut DecodeSession<NvdecDecoder>,
                    dec_out: &mut Vec<DecodeOutput>,
-                   decoded: &mut Vec<(Timestamp, f64)>| {
+                   decoded: &mut Vec<(Timestamp, f64)>,
+                   accepted: usize| {
         dec_session.advance(dec_out).expect("advance NVDEC");
         for item in dec_out.drain(..) {
             if let DecodeOutput::Picture(pic) = item {
@@ -1509,7 +1512,13 @@ fn reordering_round_trip(
                 decoded.push((pic.pts, avg));
             }
         }
+        assert_eq!(
+            dec_session.waits().pending_decodes,
+            accepted - decoded.len(),
+            "pending decodes after advance"
+        );
     };
+    let mut accepted = 0;
     // Every packet is fed before the first advance (advancing only when the decoder refuses a
     // packet), so a reordering stream has pictures waiting for their display.
     let mut peak_pending = 0;
@@ -1527,13 +1536,17 @@ fn reordering_round_trip(
                 Ok(()) => true,
                 Err((returned, MediaError::Busy)) => {
                     pending = Some(returned);
-                    collect(&mut dec_session, &mut dec_out, &mut decoded);
+                    collect(&mut dec_session, &mut dec_out, &mut decoded, accepted);
                     false
                 }
                 Err((_, err)) => panic!("feed NVDEC packet: {err}"),
             }
         });
-        peak_pending = peak_pending.max(dec_session.waits().pending_decodes);
+        accepted += 1;
+        let emitted = decoded.len() + dec_out.len();
+        let open = dec_session.waits().pending_decodes;
+        assert_eq!(open, accepted - emitted, "pending decodes after feed");
+        peak_pending = peak_pending.max(open);
     }
     assert!(
         peak_pending > 1,
@@ -1543,7 +1556,7 @@ fn reordering_round_trip(
         .end_of_stream(&mut dec_out)
         .expect("end of decode stream");
     wait_for("every decoded picture", || {
-        collect(&mut dec_session, &mut dec_out, &mut decoded);
+        collect(&mut dec_session, &mut dec_out, &mut decoded, accepted);
         decoded.len() >= frames
     });
     assert_eq!(decoded.len(), frames, "every picture decoded once");
