@@ -224,6 +224,8 @@ fn encode_config_dims(
         split_frame: SplitFrameMode::Disabled,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
+        lookahead_depth: 0,
+        extra_output_delay: 0,
         intra_refresh: None,
     }
 }
@@ -502,7 +504,7 @@ fn open_encoder(
 ) -> Option<NvencEncoder> {
     match NvencEncoder::new(Arc::clone(gpu), Arc::clone(lanes), lane_id, cfg) {
         Ok(enc) => Some(enc),
-        Err(MediaError::BackendUnavailable(reason)) => {
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
             skip(format_args!("NVENC unavailable: {reason}"));
             None
         }
@@ -674,7 +676,7 @@ fn run_nv12_codec_round_trip(codec: VideoCodec, lattice_name: &str, key_id: u64)
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("decode surface pool fully reclaimed", || {
@@ -845,7 +847,7 @@ fn hevc_p010_10bit_round_trip_reconfigure_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("P010 decode surface pool fully reclaimed", || {
@@ -1004,7 +1006,7 @@ fn host_rgba8_and_bgra8_to_h264_nv12_round_trip_preserves_luma_and_chroma_order(
         );
 
         dec_session.flush();
-        enc_session.flush();
+        enc_session.flush().expect("flush");
         wait_for("RGB decode surface pool fully reclaimed", || {
             dec_pool.reap();
             dec_pool.available() == dec_pool.capacity()
@@ -1319,7 +1321,7 @@ fn zero_copy_nvrtc_kernel_surface_pool_nvenc_nvdec_gpu_readback_round_trip() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
 
     wait_for("encode and decode pools fully reclaimed", || {
         enc_pool.reap();
@@ -1643,7 +1645,7 @@ fn hevc_yuv444p8_round_trip_reconfigure_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("Yuv444P8 decode surface pool fully reclaimed", || {
@@ -1801,7 +1803,7 @@ fn hevc_yuv444p10_round_trip_reconfigure_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("Yuv444P10 decode surface pool fully reclaimed", || {
@@ -1968,7 +1970,7 @@ fn host_rgba10_and_bgra10_to_hevc_p010_round_trip_preserves_luma_and_chroma_orde
         );
 
         dec_session.flush();
-        enc_session.flush();
+        enc_session.flush().expect("flush");
         wait_for("10-bit RGB decode surface pool fully reclaimed", || {
             dec_pool.reap();
             dec_pool.available() == dec_pool.capacity()
@@ -2110,7 +2112,7 @@ fn host_iyuv_to_h264_nv12_round_trip_eos_and_zero_leaks() {
     }
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     assert_eq!(enc_session.free_buffer_count(), buffers);
 
     wait_for("IYUV decode surface pool fully reclaimed", || {
@@ -2233,7 +2235,7 @@ fn encode_h264_nv12_sequence(
         assert_eq!(status, EncodeStatus::Queued);
         units.extend(drain_locks(&mut enc_session, runner, &inbox, 1));
     }
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     Some((headers, units))
 }
 
@@ -2555,7 +2557,7 @@ fn nvenc_gradual_intra_refresh_h264_and_hevc_emit_recovery_sei_and_decode_cleanl
         }
 
         dec_session.flush();
-        enc_session.flush();
+        enc_session.flush().expect("flush");
         drop(dec_session);
         drop(enc_session);
     }
@@ -2669,9 +2671,302 @@ fn nvenc_av1_intra_refresh_refuses_recovery_sei_and_accepts_without_sei() {
     assert_eq!(decoded_count, frame_count);
 
     dec_session.flush();
-    enc_session.flush();
+    enc_session.flush().expect("flush");
     runner.complete_gracefully();
     lattice.close_gracefully(Duration::from_secs(5)).wait();
     drop(dec_session);
     drop(enc_session);
+}
+
+/// Host 4:2:2 semi-planar frame: solid luma, and chroma that differs between the top and bottom
+/// halves so a decoder that keeps only half the chroma rows fails the vertical check.
+fn split_chroma_422(
+    width: u32,
+    height: u32,
+    ten_bit: bool,
+    luma: u16,
+    top: (u16, u16),
+    bottom: (u16, u16),
+) -> Vec<u8> {
+    let put = |buf: &mut Vec<u8>, value: u16| {
+        if ten_bit {
+            buf.extend_from_slice(&((value & 0x03FF) << 6).to_le_bytes());
+        } else {
+            buf.push(value as u8);
+        }
+    };
+    let mut buf = Vec::new();
+    for _ in 0..width * height {
+        put(&mut buf, luma);
+    }
+    for row in 0..height {
+        let (u, v) = if row < height / 2 { top } else { bottom };
+        for _ in 0..width / 2 {
+            put(&mut buf, u);
+            put(&mut buf, v);
+        }
+    }
+    buf
+}
+
+/// Reads back a decoded 4:2:2 surface behind `ready`. Returns the mean luma and the mean `(U, V)`
+/// of the top quarter and of the bottom quarter of the chroma rows, in the sample's own bit depth.
+fn read_422_averages(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<CudaQueue>,
+    surface: &VideoSurface,
+    ready: Marker,
+) -> (f64, (f64, f64), (f64, f64)) {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let ten_bit = surface.layout.pixel_format == PixelFormat::P210;
+    let y_plane = surface.layout.pitched.plane(0).expect("Y plane");
+    let uv_plane = surface.layout.pitched.plane(1).expect("UV plane");
+    assert_eq!(
+        uv_plane.rows(),
+        y_plane.rows(),
+        "4:2:2 chroma keeps the full luma height"
+    );
+    let total_bytes = surface.layout.pitched.total_bytes() as usize;
+    let mut host = vec![0u8; total_bytes];
+    let ((), copied) = lane
+        .submit_marked_after(&[ready], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `host` stays alive until `copied` retires and `base` covers `total_bytes`.
+            unsafe {
+                q.copy_to_host(host.as_mut_ptr(), base, total_bytes)
+            }
+        })
+        .expect("enqueue 4:2:2 readback");
+    wait_for("4:2:2 readback marker", || lanes.reached(copied));
+
+    let sample = |bytes: &[u8]| -> u64 {
+        if ten_bit {
+            u64::from(u16::from_le_bytes([bytes[0], bytes[1]]) >> 6)
+        } else {
+            u64::from(bytes[0])
+        }
+    };
+    let width_bytes = if ten_bit { 2 } else { 1 };
+
+    let y_pitch = y_plane.pitch() as usize;
+    let (mut y_sum, mut y_cnt) = (0u64, 0u64);
+    for r in 0..y_plane.rows() as usize {
+        let start = y_plane.offset() as usize + r * y_pitch;
+        let row_bytes = y_plane.row_bytes() as usize;
+        for bytes in host[start..start + row_bytes].chunks_exact(width_bytes) {
+            y_sum += sample(bytes);
+            y_cnt += 1;
+        }
+    }
+
+    let rows = uv_plane.rows() as usize;
+    let uv_pitch = uv_plane.pitch() as usize;
+    let uv_row = uv_plane.row_bytes() as usize;
+    let band = |range: std::ops::Range<usize>| -> (f64, f64) {
+        let (mut u_sum, mut v_sum, mut cnt) = (0u64, 0u64, 0u64);
+        for r in range {
+            let start = uv_plane.offset() as usize + r * uv_pitch;
+            for pair in host[start..start + uv_row].chunks_exact(2 * width_bytes) {
+                u_sum += sample(&pair[..width_bytes]);
+                v_sum += sample(&pair[width_bytes..]);
+                cnt += 1;
+            }
+        }
+        (u_sum as f64 / cnt as f64, v_sum as f64 / cnt as f64)
+    };
+    let top = band(0..rows / 4);
+    let bottom = band(rows - rows / 4..rows);
+    (y_sum as f64 / y_cnt as f64, top, bottom)
+}
+
+/// Luma, top-half `(U, V)` and bottom-half `(U, V)` of one 4:2:2 test frame.
+type Frame422 = (u16, (u16, u16), (u16, u16));
+
+/// NVENC-encodes 4:2:2 host frames and NVDEC-decodes them back into a 4:2:2 surface pool.
+/// Skips only when the device refuses 4:2:2 encode or decode.
+fn run_422_round_trip(codec: VideoCodec, pixel_format: PixelFormat) {
+    let ten_bit = pixel_format == PixelFormat::P210;
+    let height = HEVC_TEST_HEIGHT;
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("interop-422-enc", StreamOptions::default()),
+            ("interop-422-dec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let dec_lane = lanes.pool.lane(LaneId(1)).expect("decode lane").clone();
+
+    let Some(encoder) = open_encoder(&gpu, &lanes.pool, LaneId(0), NvencConfig::default()) else {
+        return;
+    };
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&gpu),
+        SurfacePoolSpec {
+            width: TEST_WIDTH,
+            height,
+            pixel_format,
+            slots: 6,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate 4:2:2 CudaSurfacePool");
+    let Some(decoder) = open_decoder(&gpu, &lanes.pool, LaneId(1), Arc::clone(&dec_pool)) else {
+        return;
+    };
+
+    let buf_pool = Arc::new(MediaBufPool::new(8, 4096).expect("create MediaBufPool"));
+    let buffers = 4;
+    let mut enc_session =
+        EncodeSession::new(encoder, Arc::clone(&buf_pool), fast_clock(), fast_clock());
+    let enc_cfg = encode_config_dims(codec, TEST_WIDTH, height, pixel_format, buffers);
+    let headers = match enc_session.configure(&enc_cfg) {
+        Ok(headers) => headers.to_vec(),
+        Err(MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC 4:2:2 unsupported: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected 4:2:2 encode configure error: {err}"),
+    };
+
+    let (lattice, runner) = start_lock_lattice("interop-422", 111);
+    let inbox: Arc<Mutex<VecDeque<LockOutcome>>> = Arc::new(Mutex::new(VecDeque::new()));
+
+    // 10-bit samples use the full 0..1023 range; 8-bit frames use the same values scaled by 4.
+    let scale = |v: u16| if ten_bit { v } else { v / 4 };
+    let samples: [Frame422; 3] = [
+        (
+            scale(192),
+            (scale(400), scale(620)),
+            (scale(800), scale(300)),
+        ),
+        (
+            scale(512),
+            (scale(256), scale(768)),
+            (scale(700), scale(380)),
+        ),
+        (
+            scale(820),
+            (scale(608), scale(416)),
+            (scale(240), scale(720)),
+        ),
+    ];
+
+    let mut units = Vec::with_capacity(samples.len());
+    for (idx, &(luma, top, bottom)) in samples.iter().enumerate() {
+        let status = enc_session
+            .submit(
+                EncodeInput::Host {
+                    width: TEST_WIDTH,
+                    height,
+                    stride: TEST_WIDTH * if ten_bit { 2 } else { 1 },
+                    pixel_format,
+                    data: MediaBuf::from_vec(split_chroma_422(
+                        TEST_WIDTH, height, ten_bit, luma, top, bottom,
+                    )),
+                },
+                EncodeMeta {
+                    tag: idx as u64 + 1,
+                    pts: Timestamp((idx as i64 + 1) * 1000),
+                    force_idr: idx == 0,
+                },
+                Instant::now(),
+            )
+            .expect("submit 4:2:2 host frame");
+        assert_eq!(status, EncodeStatus::Queued);
+        units.extend(drain_locks(&mut enc_session, &runner, &inbox, 1));
+    }
+    assert_eq!(units.len(), samples.len());
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+
+    let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+    match dec_session.configure(&VideoFormat {
+        codec,
+        width: TEST_WIDTH,
+        height,
+        rate: Rational::new(30, 1),
+        color: ColorInfo {
+            bit_depth: if ten_bit { 10 } else { 8 },
+            ..ColorInfo::BT709
+        },
+        pixel_format,
+        codec_config: headers,
+    }) {
+        Ok(_) => {}
+        Err(MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVDEC 4:2:2 unsupported: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected 4:2:2 decode configure error: {err}"),
+    }
+
+    let tolerance = if ten_bit { 24.0 } else { 6.0 };
+    let mut decoded = Vec::new();
+    decode_all_with_eos(&mut dec_session, units, |pic| {
+        assert_eq!(pic.surface.layout.pixel_format, pixel_format);
+        assert_eq!(pic.surface.layout.width, TEST_WIDTH);
+        assert_eq!(pic.surface.layout.height, height);
+        let ready = pic.ready.expect("decode ready marker");
+        decoded.push((
+            pic.pts,
+            read_422_averages(&lanes.queues, &dec_lane, &pic.surface, ready),
+        ));
+        drop(pic);
+    });
+
+    assert_eq!(decoded.len(), samples.len());
+    for (idx, (&(luma, top, bottom), &(pts, (got_y, got_top, got_bottom)))) in
+        samples.iter().zip(decoded.iter()).enumerate()
+    {
+        assert_eq!(pts, Timestamp((idx as i64 + 1) * 1000));
+        let checks = [
+            ("Y", f64::from(luma), got_y),
+            ("U top", f64::from(top.0), got_top.0),
+            ("V top", f64::from(top.1), got_top.1),
+            ("U bottom", f64::from(bottom.0), got_bottom.0),
+            ("V bottom", f64::from(bottom.1), got_bottom.1),
+        ];
+        for (name, expected, got) in checks {
+            assert!(
+                (got - expected).abs() <= tolerance,
+                "{codec:?} {pixel_format:?} frame {idx}: expected {name} ~= {expected}, got {got:.2}"
+            );
+        }
+    }
+
+    dec_session.flush();
+    enc_session.flush().expect("flush");
+    assert_eq!(enc_session.free_buffer_count(), buffers);
+    wait_for("4:2:2 decode surface pool fully reclaimed", || {
+        dec_pool.reap();
+        dec_pool.available() == dec_pool.capacity()
+    });
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(dec_session);
+    drop(enc_session);
+}
+
+#[test]
+fn h264_nv16_round_trip_preserves_full_height_chroma() {
+    run_422_round_trip(VideoCodec::H264, PixelFormat::Nv16);
+}
+
+#[test]
+fn h264_p210_round_trip_preserves_full_height_chroma() {
+    run_422_round_trip(VideoCodec::H264, PixelFormat::P210);
+}
+
+#[test]
+fn hevc_nv16_round_trip_preserves_full_height_chroma() {
+    run_422_round_trip(VideoCodec::Hevc, PixelFormat::Nv16);
+}
+
+#[test]
+fn hevc_p210_round_trip_preserves_full_height_chroma() {
+    run_422_round_trip(VideoCodec::Hevc, PixelFormat::P210);
 }

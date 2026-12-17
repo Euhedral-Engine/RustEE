@@ -1,5 +1,5 @@
 //! Runtime-loaded NVIDIA Video Codec SDK (`libnvidia-encode` / `nvEncodeAPI64.dll`) FFI bindings
-//! and ABI structures targeting NVENC API 12.1.
+//! and ABI structures targeting NVENC API 13.0.
 //!
 //! Uses `euhedral_memory::cuda::loader::Library` to load the driver library at runtime without
 //! link-time SDK dependencies.
@@ -24,8 +24,8 @@ pub const NVENCODE_LIBRARY: &str = if cfg!(windows) {
     "libnvidia-encode.so.1"
 };
 
-pub(crate) const NVENCAPI_MAJOR_VERSION: u32 = 12;
-pub(crate) const NVENCAPI_MINOR_VERSION: u32 = 1;
+pub(crate) const NVENCAPI_MAJOR_VERSION: u32 = 13;
+pub(crate) const NVENCAPI_MINOR_VERSION: u32 = 0;
 pub(crate) const NVENCAPI_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
 pub(crate) const NVENCAPI_MIN_DRIVER_VERSION: u32 =
     (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
@@ -40,17 +40,18 @@ pub(crate) const fn nvenc_struct_version_v2(ver: u32) -> u32 {
 
 pub(crate) const NV_ENCODE_API_FUNCTION_LIST_VER: u32 = nvenc_struct_version(2);
 pub(crate) const NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER: u32 = nvenc_struct_version(1);
-pub(crate) const NV_ENC_PRESET_CONFIG_VER: u32 = nvenc_struct_version_v2(4);
-pub(crate) const NV_ENC_CONFIG_VER: u32 = nvenc_struct_version_v2(8);
-pub(crate) const NV_ENC_INITIALIZE_PARAMS_VER: u32 = nvenc_struct_version_v2(6);
-pub(crate) const NV_ENC_RECONFIGURE_PARAMS_VER: u32 = nvenc_struct_version_v2(1);
+pub(crate) const NV_ENC_PRESET_CONFIG_VER: u32 = nvenc_struct_version_v2(5);
+pub(crate) const NV_ENC_CONFIG_VER: u32 = nvenc_struct_version_v2(9);
+pub(crate) const NV_ENC_INITIALIZE_PARAMS_VER: u32 = nvenc_struct_version_v2(7);
+pub(crate) const NV_ENC_RECONFIGURE_PARAMS_VER: u32 = nvenc_struct_version_v2(2);
 pub(crate) const NV_ENC_RC_PARAMS_VER: u32 = nvenc_struct_version(1);
-pub(crate) const NV_ENC_PIC_PARAMS_VER: u32 = nvenc_struct_version_v2(6);
-pub(crate) const NV_ENC_LOCK_BITSTREAM_VER: u32 = nvenc_struct_version_v2(1);
+pub(crate) const NV_ENC_PIC_PARAMS_VER: u32 = nvenc_struct_version_v2(7);
+pub(crate) const NV_ENC_LOCK_BITSTREAM_VER: u32 = nvenc_struct_version_v2(2);
 pub(crate) const NV_ENC_CREATE_BITSTREAM_BUFFER_VER: u32 = nvenc_struct_version(1);
-pub(crate) const NV_ENC_REGISTER_RESOURCE_VER: u32 = nvenc_struct_version(4);
+pub(crate) const NV_ENC_REGISTER_RESOURCE_VER: u32 = nvenc_struct_version(5);
 pub(crate) const NV_ENC_MAP_INPUT_RESOURCE_VER: u32 = nvenc_struct_version(4);
 pub(crate) const NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER: u32 = nvenc_struct_version(1);
+pub(crate) const NV_ENC_CAPS_PARAM_VER: u32 = nvenc_struct_version(1);
 
 pub(crate) const NVENC_INFINITE_GOPLENGTH: u32 = u32::MAX;
 
@@ -131,6 +132,14 @@ pub(crate) const fn status_name(status: NvencStatus) -> &'static str {
     }
 }
 
+// `NV_ENC_CAPS` discriminants.
+pub(crate) const NV_ENC_CAPS_NUM_MAX_BFRAMES: u32 = 0;
+pub(crate) const NV_ENC_CAPS_SUPPORT_LOOKAHEAD: u32 = 37;
+pub(crate) const NV_ENC_CAPS_SUPPORT_YUV422_ENCODE: u32 = 59;
+
+// `NV_ENC_PIC_TYPE` discriminants.
+pub(crate) const NV_ENC_PIC_TYPE_IDR: u32 = 3;
+
 // `NV_ENC_DEVICE_TYPE` discriminants.
 pub(crate) const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;
 
@@ -146,6 +155,10 @@ pub(crate) const NV_ENC_BUFFER_FORMAT_IYUV: u32 = 0x0000_0100;
 pub(crate) const NV_ENC_BUFFER_FORMAT_YUV444: u32 = 0x0000_1000;
 pub(crate) const NV_ENC_BUFFER_FORMAT_YUV420_10BIT: u32 = 0x0001_0000;
 pub(crate) const NV_ENC_BUFFER_FORMAT_YUV444_10BIT: u32 = 0x0010_0000;
+/// 8-bit 4:2:2 semi-planar (Y plane followed by an interleaved UV plane of full height).
+pub(crate) const NV_ENC_BUFFER_FORMAT_NV16: u32 = 0x4000_0001;
+/// 10-bit 4:2:2 semi-planar (16-bit words, Y plane followed by an interleaved UV plane).
+pub(crate) const NV_ENC_BUFFER_FORMAT_P210: u32 = 0x4000_0002;
 /// 8-bit packed A8R8G8B8 word-ordered (memory bytes `[B, G, R, A]` on little-endian).
 pub(crate) const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
 /// 10-bit packed A2R10G10B10 word-ordered (B in bits 0..10, G in 10..20, R in 20..30, A in 30..32).
@@ -154,6 +167,10 @@ pub(crate) const NV_ENC_BUFFER_FORMAT_ARGB10: u32 = 0x0200_0000;
 pub(crate) const NV_ENC_BUFFER_FORMAT_ABGR: u32 = 0x1000_0000;
 /// 10-bit packed A2B10G10R10 word-ordered (R in bits 0..10, G in 10..20, B in 20..30, A in 30..32).
 pub(crate) const NV_ENC_BUFFER_FORMAT_ABGR10: u32 = 0x2000_0000;
+
+// `NV_ENC_BIT_DEPTH` discriminants.
+pub(crate) const NV_ENC_BIT_DEPTH_8: u32 = 8;
+pub(crate) const NV_ENC_BIT_DEPTH_10: u32 = 10;
 
 // `NV_ENC_PARAMS_RC_MODE` discriminants.
 pub(crate) const NV_ENC_PARAMS_RC_CONSTQP: u32 = 0;
@@ -242,6 +259,12 @@ pub(crate) const NV_ENC_H264_PROFILE_HIGH_444_GUID: NvencGuid = NvencGuid::new(
     0xa598,
     0x4960,
     [0xb8, 0x44, 0x33, 0x9b, 0x26, 0x1a, 0x7d, 0x52],
+);
+pub(crate) const NV_ENC_H264_PROFILE_HIGH_422_GUID: NvencGuid = NvencGuid::new(
+    0xff32_42e9,
+    0x613c,
+    0x4295,
+    [0xa1, 0xe8, 0x2a, 0x7f, 0xe9, 0x4d, 0x81, 0x33],
 );
 pub(crate) const NV_ENC_HEVC_PROFILE_MAIN_GUID: NvencGuid = NvencGuid::new(
     0xb514_c39a,
@@ -346,6 +369,8 @@ pub fn pixel_format_to_nvenc(pixel_format: PixelFormat) -> Result<u32, MediaErro
         PixelFormat::Rgba10 => Ok(NV_ENC_BUFFER_FORMAT_ABGR10),
         PixelFormat::Bgra10 => Ok(NV_ENC_BUFFER_FORMAT_ARGB10),
         PixelFormat::Iyuv => Ok(NV_ENC_BUFFER_FORMAT_IYUV),
+        PixelFormat::Nv16 => Ok(NV_ENC_BUFFER_FORMAT_NV16),
+        PixelFormat::P210 => Ok(NV_ENC_BUFFER_FORMAT_P210),
         PixelFormat::P012 | PixelFormat::Yuv444P12 => Err(MediaError::Unsupported(format!(
             "nvenc has no 12-bit input format, got {pixel_format:?}"
         ))),
@@ -357,7 +382,7 @@ pub fn pixel_format_to_nvenc(pixel_format: PixelFormat) -> Result<u32, MediaErro
 /// # Errors
 ///
 /// Returns [`MediaError::Unsupported`] when the codec or codec/pixel-format combination is not
-/// supported by NVENC API 12.1 (e.g. decode-only codecs, 10-bit H.264, or 4:4:4 AV1).
+/// supported by NVENC API 13.0 (e.g. decode-only codecs, 10-bit 4:2:0 or 4:4:4 H.264, or 4:2:2 and 4:4:4 AV1).
 pub fn validate_codec_pixel_format(
     codec: VideoCodec,
     pixel_format: PixelFormat,
@@ -373,9 +398,12 @@ pub fn validate_codec_pixel_format(
                 "nvenc H.264 supports 8-bit input only, got {pixel_format:?}"
             )));
         }
-        (VideoCodec::Av1, PixelFormat::Yuv444P8 | PixelFormat::Yuv444P10) => {
+        (
+            VideoCodec::Av1,
+            PixelFormat::Yuv444P8 | PixelFormat::Yuv444P10 | PixelFormat::Nv16 | PixelFormat::P210,
+        ) => {
             return Err(MediaError::Unsupported(format!(
-                "nvenc AV1 does not support 4:4:4 pixel format {pixel_format:?}"
+                "nvenc AV1 supports 4:2:0 pixel formats only, got {pixel_format:?}"
             )));
         }
         _ => {}
@@ -469,7 +497,10 @@ pub(crate) struct NvencRcParams {
     pub cb_qp_index_offset: i8,
     pub cr_qp_index_offset: i8,
     pub reserved2: u16,
-    pub reserved: [u32; 4],
+    pub lookahead_level: u32,
+    pub view_bitrate_ratios: [u8; 7],
+    pub reserved3: u8,
+    pub reserved1: u32,
 }
 
 impl NvencRcParams {
@@ -558,7 +589,10 @@ pub(crate) struct NvencConfigH264 {
     pub use_b_frames_as_ref: u32,
     pub num_ref_l0: u32,
     pub num_ref_l1: u32,
-    pub reserved1: [u32; 267],
+    pub output_bit_depth: u32,
+    pub input_bit_depth: u32,
+    pub tf_level: u32,
+    pub reserved1: [u32; 264],
     pub reserved2: [*mut c_void; 64],
 }
 
@@ -630,7 +664,13 @@ pub(crate) struct NvencConfigHevc {
     pub use_b_frames_as_ref: u32,
     pub num_ref_l0: u32,
     pub num_ref_l1: u32,
-    pub reserved1: [u32; 214],
+    pub tf_level: u32,
+    pub disable_deblocking_filter_idc: u32,
+    pub output_bit_depth: u32,
+    pub input_bit_depth: u32,
+    pub num_temporal_layers: u32,
+    pub num_views: u32,
+    pub reserved1: [u32; 208],
     pub reserved2: [*mut c_void; 64],
 }
 
@@ -639,8 +679,6 @@ impl NvencConfigHevc {
     const ENABLE_INTRA_REFRESH_BIT: u32 = 1 << 8;
     const CHROMA_FORMAT_SHIFT: u32 = 9;
     const CHROMA_FORMAT_MASK: u32 = 0b11 << Self::CHROMA_FORMAT_SHIFT;
-    const PIXEL_BIT_DEPTH_MINUS8_SHIFT: u32 = 11;
-    const PIXEL_BIT_DEPTH_MINUS8_MASK: u32 = 0b111 << Self::PIXEL_BIT_DEPTH_MINUS8_SHIFT;
     const OUTPUT_RECOVERY_POINT_SEI_BIT: u32 = 1 << 18;
 
     #[inline]
@@ -675,12 +713,6 @@ impl NvencConfigHevc {
         self.flags =
             (self.flags & !Self::CHROMA_FORMAT_MASK) | ((idc & 0b11) << Self::CHROMA_FORMAT_SHIFT);
     }
-
-    #[inline]
-    pub(crate) fn set_pixel_bit_depth_minus8(&mut self, minus8: u32) {
-        self.flags = (self.flags & !Self::PIXEL_BIT_DEPTH_MINUS8_MASK)
-            | ((minus8 & 0b111) << Self::PIXEL_BIT_DEPTH_MINUS8_SHIFT);
-    }
 }
 
 /// `NV_ENC_CONFIG_AV1`.
@@ -698,6 +730,7 @@ pub(crate) struct NvencConfigAv1 {
     pub max_num_ref_frames_in_dpb: u32,
     pub num_tile_columns: u32,
     pub num_tile_rows: u32,
+    pub reserved2: u32,
     pub tile_widths: *mut u32,
     pub tile_heights: *mut u32,
     pub max_temporal_layers_minus1: u32,
@@ -710,8 +743,13 @@ pub(crate) struct NvencConfigAv1 {
     pub film_grain_params: *mut c_void,
     pub num_fwd_refs: u32,
     pub num_bwd_refs: u32,
-    pub reserved1: [u32; 235],
-    pub reserved2: [*mut c_void; 62],
+    pub output_bit_depth: u32,
+    pub input_bit_depth: u32,
+    pub ltr_num_frames: u32,
+    pub num_temporal_layers: u32,
+    pub tf_level: u32,
+    pub reserved1: [u32; 230],
+    pub reserved3: [*mut c_void; 62],
 }
 
 impl NvencConfigAv1 {
@@ -719,10 +757,6 @@ impl NvencConfigAv1 {
     const ENABLE_INTRA_REFRESH_BIT: u32 = 1 << 6;
     const CHROMA_FORMAT_SHIFT: u32 = 7;
     const CHROMA_FORMAT_MASK: u32 = 0b11 << Self::CHROMA_FORMAT_SHIFT;
-    const INPUT_BIT_DEPTH_MINUS8_SHIFT: u32 = 12;
-    const INPUT_BIT_DEPTH_MINUS8_MASK: u32 = 0b111 << Self::INPUT_BIT_DEPTH_MINUS8_SHIFT;
-    const PIXEL_BIT_DEPTH_MINUS8_SHIFT: u32 = 15;
-    const PIXEL_BIT_DEPTH_MINUS8_MASK: u32 = 0b111 << Self::PIXEL_BIT_DEPTH_MINUS8_SHIFT;
 
     #[inline]
     pub(crate) fn set_repeat_seq_hdr(&mut self, enable: bool) {
@@ -746,18 +780,6 @@ impl NvencConfigAv1 {
     pub(crate) fn set_chroma_format_idc(&mut self, idc: u32) {
         self.flags =
             (self.flags & !Self::CHROMA_FORMAT_MASK) | ((idc & 0b11) << Self::CHROMA_FORMAT_SHIFT);
-    }
-
-    #[inline]
-    pub(crate) fn set_input_pixel_bit_depth_minus8(&mut self, minus8: u32) {
-        self.flags = (self.flags & !Self::INPUT_BIT_DEPTH_MINUS8_MASK)
-            | ((minus8 & 0b111) << Self::INPUT_BIT_DEPTH_MINUS8_SHIFT);
-    }
-
-    #[inline]
-    pub(crate) fn set_pixel_bit_depth_minus8(&mut self, minus8: u32) {
-        self.flags = (self.flags & !Self::PIXEL_BIT_DEPTH_MINUS8_MASK)
-            | ((minus8 & 0b111) << Self::PIXEL_BIT_DEPTH_MINUS8_SHIFT);
     }
 }
 
@@ -822,8 +844,9 @@ impl Default for NvencConfigRaw {
 #[derive(Clone, Copy)]
 pub(crate) struct NvencPresetConfig {
     pub version: u32,
+    pub reserved: u32,
     pub preset_cfg: NvencConfigRaw,
-    pub reserved1: [u32; 255],
+    pub reserved1: [u32; 256],
     pub reserved2: [*mut c_void; 64],
 }
 
@@ -831,8 +854,9 @@ impl Default for NvencPresetConfig {
     fn default() -> Self {
         Self {
             version: 0,
+            reserved: 0,
             preset_cfg: NvencConfigRaw::default(),
-            reserved1: [0; 255],
+            reserved1: [0; 256],
             reserved2: [ptr::null_mut(); 64],
         }
     }
@@ -863,6 +887,7 @@ pub(crate) struct NvencInitializeParams {
     pub enable_ptd: u32,
     pub flags: u32,
     pub priv_data_size: u32,
+    pub reserved: u32,
     pub priv_data: *mut c_void,
     pub encode_config: *mut NvencConfigRaw,
     pub max_encode_width: u32,
@@ -872,7 +897,7 @@ pub(crate) struct NvencInitializeParams {
     pub buffer_format: u32,
     pub num_state_buffers: u32,
     pub output_stats_level: u32,
-    pub reserved: [u32; 285],
+    pub reserved1: [u32; 284],
     pub reserved2: [*mut c_void; 64],
 }
 
@@ -892,6 +917,7 @@ impl Default for NvencInitializeParams {
             enable_ptd: 0,
             flags: 0,
             priv_data_size: 0,
+            reserved: 0,
             priv_data: ptr::null_mut(),
             encode_config: ptr::null_mut(),
             max_encode_width: 0,
@@ -901,7 +927,7 @@ impl Default for NvencInitializeParams {
             buffer_format: 0,
             num_state_buffers: 0,
             output_stats_level: 0,
-            reserved: [0; 285],
+            reserved1: [0; 284],
             reserved2: [ptr::null_mut(); 64],
         }
     }
@@ -923,8 +949,10 @@ impl NvencInitializeParams {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NvencReconfigureParams {
     pub version: u32,
+    pub reserved: u32,
     pub re_init_encode_params: NvencInitializeParams,
     pub flags: u32,
+    pub reserved2: u32,
 }
 
 /// `NV_ENC_CREATE_BITSTREAM_BUFFER`.
@@ -972,7 +1000,8 @@ pub(crate) struct NvencRegisterResource {
     pub buffer_usage: u32,
     pub input_fence_point: *mut c_void,
     pub chroma_offset: [u32; 2],
-    pub reserved1: [u32; 245],
+    pub chroma_offset_in: [u32; 2],
+    pub reserved1: [u32; 244],
     pub reserved2: [*mut c_void; 61],
 }
 
@@ -991,7 +1020,8 @@ impl Default for NvencRegisterResource {
             buffer_usage: 0,
             input_fence_point: ptr::null_mut(),
             chroma_offset: [0; 2],
-            reserved1: [0; 245],
+            chroma_offset_in: [0; 2],
+            reserved1: [0; 244],
             reserved2: [ptr::null_mut(); 61],
         }
     }
@@ -1030,12 +1060,12 @@ impl Default for NvencMapInputResource {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct NvencCodecPicParams {
-    pub raw: [u64; 194],
+    pub raw: [u64; 193],
 }
 
 impl Default for NvencCodecPicParams {
     fn default() -> Self {
-        Self { raw: [0; 194] }
+        Self { raw: [0; 193] }
     }
 }
 
@@ -1060,19 +1090,20 @@ pub(crate) struct NvencPicParams {
     pub codec_pic_params: NvencCodecPicParams,
     pub me_hint_counts_per_block: [NvencExternalMeHintCounts; 2],
     pub me_external_hints: *mut c_void,
-    pub reserved1: [u32; 6],
-    pub reserved2: [*mut c_void; 2],
+    pub reserved2: [u32; 7],
+    pub reserved5: [*mut c_void; 2],
     pub qp_delta_map: *mut i8,
     pub qp_delta_map_size: u32,
     pub reserved_bit_fields: u32,
     pub me_hint_ref_pic_dist: [u16; 2],
+    pub reserved4: u32,
     pub alpha_buffer: *mut c_void,
     pub me_external_sb_hints: *mut c_void,
     pub me_sb_hints_count: u32,
     pub state_buffer_idx: u32,
     pub output_recon_buffer: *mut c_void,
     pub reserved3: [u32; 284],
-    pub reserved4: [*mut c_void; 57],
+    pub reserved6: [*mut c_void; 57],
 }
 
 impl Default for NvencPicParams {
@@ -1095,19 +1126,20 @@ impl Default for NvencPicParams {
             codec_pic_params: NvencCodecPicParams::default(),
             me_hint_counts_per_block: [NvencExternalMeHintCounts::default(); 2],
             me_external_hints: ptr::null_mut(),
-            reserved1: [0; 6],
-            reserved2: [ptr::null_mut(); 2],
+            reserved2: [0; 7],
+            reserved5: [ptr::null_mut(); 2],
             qp_delta_map: ptr::null_mut(),
             qp_delta_map_size: 0,
             reserved_bit_fields: 0,
             me_hint_ref_pic_dist: [0; 2],
+            reserved4: 0,
             alpha_buffer: ptr::null_mut(),
             me_external_sb_hints: ptr::null_mut(),
             me_sb_hints_count: 0,
             state_buffer_idx: 0,
             output_recon_buffer: ptr::null_mut(),
             reserved3: [0; 284],
-            reserved4: [ptr::null_mut(); 57],
+            reserved6: [ptr::null_mut(); 57],
         }
     }
 }
@@ -1140,9 +1172,10 @@ pub(crate) struct NvencLockBitstream {
     pub average_mvy: i32,
     pub alpha_layer_size_in_bytes: u32,
     pub output_stats_ptr_size: u32,
+    pub reserved: u32,
     pub output_stats_ptr: *mut c_void,
     pub frame_idx_display: u32,
-    pub reserved1: [u32; 220],
+    pub reserved1: [u32; 219],
     pub reserved2: [*mut c_void; 63],
     pub reserved_internal: [u32; 8],
 }
@@ -1174,9 +1207,10 @@ impl Default for NvencLockBitstream {
             average_mvy: 0,
             alpha_layer_size_in_bytes: 0,
             output_stats_ptr_size: 0,
+            reserved: 0,
             output_stats_ptr: ptr::null_mut(),
             frame_idx_display: 0,
-            reserved1: [0; 220],
+            reserved1: [0; 219],
             reserved2: [ptr::null_mut(); 63],
             reserved_internal: [0; 8],
         }
@@ -1239,6 +1273,31 @@ impl Default for NvencOpenEncodeSessionExParams {
     }
 }
 
+/// `NV_ENC_CAPS_PARAM`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct NvencCapsParam {
+    pub version: u32,
+    pub caps_to_query: u32,
+    pub reserved: [u32; 62],
+}
+
+impl NvencCapsParam {
+    pub(crate) const fn new(caps_to_query: u32) -> Self {
+        Self {
+            version: NV_ENC_CAPS_PARAM_VER,
+            caps_to_query,
+            reserved: [0; 62],
+        }
+    }
+}
+
+pub(crate) type PfnGetEncodeCaps = unsafe extern "system" fn(
+    *mut c_void,
+    NvencGuid,
+    *mut NvencCapsParam,
+    *mut c_int,
+) -> NvencStatus;
 pub(crate) type PfnOpenEncodeSessionEx =
     unsafe extern "system" fn(*mut NvencOpenEncodeSessionExParams, *mut *mut c_void) -> NvencStatus;
 pub(crate) type PfnGetEncodePresetConfigEx = unsafe extern "system" fn(
@@ -1289,7 +1348,7 @@ pub(crate) struct NvEncodeApiFunctionList {
     pub nv_enc_get_encode_guids: *mut c_void,
     pub nv_enc_get_input_format_count: *mut c_void,
     pub nv_enc_get_input_formats: *mut c_void,
-    pub nv_enc_get_encode_caps: *mut c_void,
+    pub nv_enc_get_encode_caps: Option<PfnGetEncodeCaps>,
     pub nv_enc_get_encode_preset_count: *mut c_void,
     pub nv_enc_get_encode_preset_guids: *mut c_void,
     pub nv_enc_get_encode_preset_config: *mut c_void,
@@ -1340,7 +1399,7 @@ impl Default for NvEncodeApiFunctionList {
             nv_enc_get_encode_guids: ptr::null_mut(),
             nv_enc_get_input_format_count: ptr::null_mut(),
             nv_enc_get_input_formats: ptr::null_mut(),
-            nv_enc_get_encode_caps: ptr::null_mut(),
+            nv_enc_get_encode_caps: None,
             nv_enc_get_encode_preset_count: ptr::null_mut(),
             nv_enc_get_encode_preset_guids: ptr::null_mut(),
             nv_enc_get_encode_preset_config: ptr::null_mut(),
@@ -1381,9 +1440,10 @@ impl Default for NvEncodeApiFunctionList {
     }
 }
 
-/// Verified non-null subset of NVENC API 12.1 entry points populated by `NvEncodeAPICreateInstance`.
+/// Verified non-null subset of NVENC API 13.0 entry points populated by `NvEncodeAPICreateInstance`.
 pub(crate) struct NvencFns {
     pub(crate) open_encode_session_ex: PfnOpenEncodeSessionEx,
+    pub(crate) get_encode_caps: PfnGetEncodeCaps,
     pub(crate) get_encode_preset_config_ex: PfnGetEncodePresetConfigEx,
     pub(crate) initialize_encoder: PfnInitializeEncoder,
     pub(crate) set_io_cuda_streams: PfnSetIoCudaStreams,
@@ -1413,6 +1473,9 @@ impl NvencFns {
             open_encode_session_ex: list
                 .nv_enc_open_encode_session_ex
                 .ok_or_else(|| missing("nvEncOpenEncodeSessionEx"))?,
+            get_encode_caps: list
+                .nv_enc_get_encode_caps
+                .ok_or_else(|| missing("nvEncGetEncodeCaps"))?,
             get_encode_preset_config_ex: list
                 .nv_enc_get_encode_preset_config_ex
                 .ok_or_else(|| missing("nvEncGetEncodePresetConfigEx"))?,
@@ -1494,6 +1557,21 @@ impl fmt::Debug for NvencLib {
     }
 }
 
+/// Refuses a driver whose maximum NVENC API version (`major << 4 | minor`) is below the version
+/// this crate's structures are built for.
+pub(crate) fn check_driver_api_version(max_driver_version: u32) -> Result<(), MediaError> {
+    if max_driver_version >= NVENCAPI_MIN_DRIVER_VERSION {
+        return Ok(());
+    }
+    Err(MediaError::Unsupported(format!(
+        "{NVENCODE_LIBRARY}: driver supports NVENC API {}.{}, requires NVENC API {}.{} or newer",
+        max_driver_version >> 4,
+        max_driver_version & 0xf,
+        NVENCAPI_MAJOR_VERSION,
+        NVENCAPI_MINOR_VERSION
+    )))
+}
+
 impl NvencLib {
     /// Loads `libnvidia-encode` / `nvEncodeAPI64.dll`, checks driver API version compatibility,
     /// and populates the NVENC function table without caching.
@@ -1534,15 +1612,7 @@ impl NvencLib {
                 status_name(status)
             )));
         }
-        if max_driver_version < NVENCAPI_MIN_DRIVER_VERSION {
-            return Err(MediaError::BackendUnavailable(format!(
-                "{NVENCODE_LIBRARY}: driver supports NVENC API {}.{}, requires at least {}.{}",
-                max_driver_version >> 4,
-                max_driver_version & 0xf,
-                NVENCAPI_MAJOR_VERSION,
-                NVENCAPI_MINOR_VERSION
-            )));
-        }
+        check_driver_api_version(max_driver_version)?;
 
         let mut list = Box::new(NvEncodeApiFunctionList {
             version: NV_ENCODE_API_FUNCTION_LIST_VER,

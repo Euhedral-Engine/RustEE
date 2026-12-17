@@ -85,7 +85,7 @@ jobs:
       # No action runs here: `actions/checkout` starts `node` by name, and the image's PATH starts with directories an earlier
       # job can write, so a planted `node` would hold the token. The token reaches git for these commands as a header, which
       # is not stored in the clone's configuration, and no redirect is followed. Every branch is fetched (the diff is against
-      # the base branch's merge base), and the commit is the run's own, by its sha, whatever its ref says now.
+      # the default branch's merge base), and the commit is the run's own, by its sha, whatever its ref says now.
       - name: Check out the commit (gitea)
         env:
           PATH: /usr/bin:/bin
@@ -127,18 +127,18 @@ jobs:
         env:
           PATH: /usr/bin:/bin
           EVENT: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
-            # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            # The selection script is the base branch's, copied outside the checkout: the pull request cannot edit its own selection.
+            # Against the merge base with the repository's default branch, not the PR's base: a stacked PR's run covers the whole stack.
+            # The selection script is the default branch's, copied outside the checkout: the pull request cannot edit its own selection.
             pull_request)
               base_scripts=$(
                 /usr/bin/python3 -I -c 'import tempfile; print(tempfile.mkdtemp())')
-              /usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"
+              /usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"
               /usr/bin/python3 -I "$base_scripts/affected.py" --root "$PWD" --miri-shards scripts/ci/miri-shards.json \
-                --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+                --base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
             # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
             push)
               if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
@@ -707,6 +707,20 @@ jobs:
         if: needs.changes.outputs.any == 'true'
         run: bazel test //... --config=ci
 
+      # The live audio decoder tests need the libraries the `arbiter-docker-bazel` runner attaches read-only at
+      # /ci-dependencies, and fail when they are missing (EUHEDRAL_AUDIO_REQUIRED=1 in `--config=audio`). The hash of the
+      # libraries keys the test cache, which does not see that folder. GitHub's hosted runners have no such folder.
+      - name: Bazel audio decoder tests (gitea)
+        if: needs.changes.outputs.any == 'true'
+        run: |
+          audio=/ci-dependencies/audio/lib
+          for lib in libfdk-aac.so.2 libopus.so.0; do
+            test -r "$audio/$lib" || { echo "the audio library $audio/$lib is not attached to this runner"; exit 1; }
+          done
+          EUHEDRAL_AUDIO_LIBS_SHA="$(cat "$audio/libfdk-aac.so.2" "$audio/libopus.so.0" | sha256sum | cut -d' ' -f1)"
+          export EUHEDRAL_AUDIO_LIBS_SHA
+          bazel test //euhedral-media:audio_decoders_test --config=ci --config=audio
+
       # forge's C7, the query of build/scripts/check-repo.sh (the `check-repo` job skips it): every target tagged gpu is also
       # tagged external, so no configuration caches a device result. A failed query fails the step.
       - name: Every gpu target is also external (C7)
@@ -825,7 +839,7 @@ jobs:
         if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_memory == 'true'
         env:
           MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::loader
+        run: bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=loader::tests
 
       - name: CUDA unit tests (euhedral-gpu)
         if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'

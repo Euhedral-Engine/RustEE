@@ -9,14 +9,17 @@
 //! - `fake`: deterministic, wall-clock-free fake surface pool and video/audio codecs for tests.
 //! - `nvdec`, `nvenc`, `nvidia`, `cuda`: NVIDIA hardware backend feature gates.
 
-#![cfg_attr(not(any(feature = "nvdec", feature = "nvenc")), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
+pub mod aac;
 pub mod audio;
+mod audio_out;
 pub mod bitstream;
 pub mod buf;
+mod codec_lib;
 pub mod completion_clock;
 pub mod decode;
+pub mod downmix;
 pub mod encode;
 pub mod error;
 #[cfg(feature = "fake")]
@@ -26,10 +29,15 @@ pub mod lock_runner;
 pub mod nvdec;
 #[cfg(feature = "nvenc")]
 pub mod nvenc;
+pub mod opus;
+mod pcm;
+pub mod resample;
 pub mod stats;
 pub mod surface;
+pub mod timebase;
 pub mod types;
 
+pub use aac::{AacConfig, AacDecoder, AacStream, AdtsHeader, AudioSpecificConfig};
 pub use audio::{
     AudioDecoder, AudioEncoder, AudioFormat, AudioLayout, ChannelRole, PcmBlock, SampleFormat,
 };
@@ -39,6 +47,7 @@ pub use completion_clock::{CompletionClock, CompletionClockConfig};
 pub use decode::{
     DecodeOutput, DecodeProbe, DecodeSession, DecodeWaits, DecodedPicture, VideoDecoder,
 };
+pub use downmix::{Downmix, DownmixSettings};
 pub use encode::{
     EncodeConfig, EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
     IntraRefreshConfig, MultiPassMode, RateControl, SplitFrameMode, VideoEncoder,
@@ -46,8 +55,10 @@ pub use encode::{
 pub use error::MediaError;
 pub use lock_runner::{
     BitstreamLockRunner, BitstreamLocker, KeyFrameLockRunner, LockCallback, LockOutcome,
-    LockRequest,
+    LockRequest, LockedFrame,
 };
+pub use opus::{OpusConfig, OpusDecoder, OpusHead};
+pub use resample::{Resampler, ResamplerSettings};
 pub use stats::{
     DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS, DriverCallStat, NvdecDriverStats, NvencDriverStats,
 };

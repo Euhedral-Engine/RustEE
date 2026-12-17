@@ -1,5 +1,5 @@
 {
-  "checksum": "f2b7525820426a32538557fe8e7e0a0e8521816b2bf36a5cc6e9207c5b4e809f",
+  "checksum": "012a5bc8cf09f6d3c814dd54e7ebe22f5b860788ed289f23a377ce256ab134e9",
   "conditions": {
     "aarch64-linux-android": [
       "aarch64-linux-android"
@@ -959,19 +959,24 @@
           "fake",
           "vulkan"
         ],
-        "deps": [
-          {
-            "id": "ash 0.38.0+1.3.281",
-            "target": "ash"
-          }
-        ],
-        "deps_dev": {
-          "common": [],
+        "deps": {
+          "common": [
+            {
+              "id": "ash 0.38.0+1.3.281",
+              "target": "ash"
+            }
+          ],
           "selects": {
             "cfg(unix)": [
               {
                 "id": "libc 0.2.191",
                 "target": "libc"
+              }
+            ],
+            "cfg(windows)": [
+              {
+                "id": "windows-sys 0.61.2",
+                "target": "windows_sys"
               }
             ]
           }

@@ -9,7 +9,8 @@ use crate::encode::{
     EncodeConfig, EncodeInput, EncodeMeta, EncodeStatus, RateControl, VideoEncoder,
 };
 use crate::error::MediaError;
-use crate::lock_runner::BitstreamLocker;
+use crate::lock_runner::{BitstreamLocker, LockedFrame};
+use crate::types::Timestamp;
 
 /// Configuration for [`FakeVideoEncoder`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +38,15 @@ struct FakeSlot {
     payload: Vec<u8>,
     lock_wait: Duration,
     error: Option<MediaError>,
+    pts: Timestamp,
+    idr: bool,
+}
+
+/// A frame the fake encoder keeps for reordering; its submit supplied `buffer_index`.
+#[derive(Debug)]
+struct HeldFrame {
+    buffer_index: usize,
+    slot: FakeSlot,
 }
 
 /// Lock-free [`BitstreamLocker`] paired with [`FakeVideoEncoder`].
@@ -60,6 +70,10 @@ impl FakeBitstreamLocker {
         self.slots[buffer_index].replace(slot);
     }
 
+    fn is_occupied(&self, buffer_index: usize) -> bool {
+        !self.slots[buffer_index].is_empty_seq_cst()
+    }
+
     fn clear_all(&self) {
         for slot in &self.slots {
             let _ = slot.take();
@@ -72,7 +86,7 @@ impl BitstreamLocker for FakeBitstreamLocker {
         &self,
         buffer_index: usize,
         out: &mut Vec<u8>,
-    ) -> Result<Duration, MediaError> {
+    ) -> Result<LockedFrame, MediaError> {
         let Some(mailbox) = self.slots.get(buffer_index) else {
             return Err(MediaError::InvalidConfig(format!(
                 "bitstream buffer index {buffer_index} out of range (count {})",
@@ -89,7 +103,11 @@ impl BitstreamLocker for FakeBitstreamLocker {
         }
         out.clear();
         out.extend_from_slice(&slot.payload);
-        Ok(slot.lock_wait)
+        Ok(LockedFrame {
+            wait: slot.lock_wait,
+            pts: slot.pts,
+            idr: slot.idr,
+        })
     }
 }
 
@@ -102,11 +120,14 @@ pub struct FakeVideoEncoder {
     encode_config: Option<EncodeConfig>,
     locker: Arc<FakeBitstreamLocker>,
     force_busy: bool,
+    fail_next_flush: bool,
     next_lock_wait: Option<Duration>,
     next_lock_error: Option<MediaError>,
     reconfigured: Vec<RateControl>,
     frames_since_idr: u32,
     submitted_count: u64,
+    held: Vec<HeldFrame>,
+    locked_pts: Vec<Timestamp>,
 }
 
 impl FakeVideoEncoder {
@@ -117,11 +138,14 @@ impl FakeVideoEncoder {
             encode_config: None,
             locker: FakeBitstreamLocker::new(0),
             force_busy: false,
+            fail_next_flush: false,
             next_lock_wait: None,
             next_lock_error: None,
             reconfigured: Vec::new(),
             frames_since_idr: 0,
             submitted_count: 0,
+            held: Vec::new(),
+            locked_pts: Vec::new(),
         }
     }
 
@@ -129,6 +153,12 @@ impl FakeVideoEncoder {
     /// `busy` is `true`.
     pub fn set_busy(&mut self, busy: bool) {
         self.force_busy = busy;
+    }
+
+    /// Makes the next [`VideoEncoder::flush`] fail with [`MediaError::DeviceLost`] and leave the
+    /// held frames in place.
+    pub fn fail_next_flush(&mut self) {
+        self.fail_next_flush = true;
     }
 
     /// Overrides the synthetic `lock_wait` duration reported for the next submitted frame.
@@ -152,6 +182,31 @@ impl FakeVideoEncoder {
     pub fn submitted_count(&self) -> u64 {
         self.submitted_count
     }
+
+    /// Number of frames held for reordering until a later submit or drain.
+    #[inline]
+    pub fn held_count(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Pts values passed to [`VideoEncoder::frame_locked`], in call order.
+    #[inline]
+    pub fn locked_pts(&self) -> &[Timestamp] {
+        &self.locked_pts
+    }
+
+    /// Fills the held frames' buffers in coding order: the newest frame first (the reference),
+    /// then the older ones. Buffer `j` of the group receives the `j`-th coded frame.
+    fn release_held(&mut self) {
+        let mut frames = std::mem::take(&mut self.held);
+        let buffers: Vec<usize> = frames.iter().map(|f| f.buffer_index).collect();
+        if let Some(newest) = frames.pop() {
+            frames.insert(0, newest);
+        }
+        for (buffer_index, frame) in buffers.into_iter().zip(frames) {
+            self.locker.store(buffer_index, frame.slot);
+        }
+    }
 }
 
 impl VideoEncoder for FakeVideoEncoder {
@@ -161,6 +216,8 @@ impl VideoEncoder for FakeVideoEncoder {
         self.locker = FakeBitstreamLocker::new(config.bitstream_buffers);
         self.frames_since_idr = 0;
         self.reconfigured.clear();
+        self.held.clear();
+        self.locked_pts.clear();
         Ok(self.config.headers.clone())
     }
 
@@ -198,6 +255,16 @@ impl VideoEncoder for FakeVideoEncoder {
                 )),
             ));
         }
+        if self.locker.is_occupied(buffer_index)
+            || self.held.iter().any(|f| f.buffer_index == buffer_index)
+        {
+            return Err((
+                input,
+                MediaError::InvalidConfig(format!(
+                    "bitstream buffer {buffer_index} is still owned by the encoder"
+                )),
+            ));
+        }
 
         let idr = meta.force_idr
             || self.frames_since_idr == 0
@@ -226,15 +293,29 @@ impl VideoEncoder for FakeVideoEncoder {
         });
         let error = self.next_lock_error.take();
 
-        self.locker.store(
+        let depth = usize::from(cfg.b_frames) + usize::from(cfg.lookahead_depth);
+        self.held.push(HeldFrame {
             buffer_index,
-            FakeSlot {
+            slot: FakeSlot {
                 payload,
                 lock_wait,
                 error,
+                pts: meta.pts,
+                idr,
             },
-        );
-        Ok(EncodeStatus::Queued)
+        });
+        if cfg.lookahead_depth > 0 {
+            // Lookahead: one frame leaves per submit once `depth` frames are held.
+            if self.held.len() > depth {
+                let oldest = self.held.remove(0);
+                self.locker.store(oldest.buffer_index, oldest.slot);
+                return Ok(EncodeStatus::Queued);
+            }
+        } else if self.held.len() > depth || (idr && self.held.len() == 1) {
+            self.release_held();
+            return Ok(EncodeStatus::Queued);
+        }
+        Ok(EncodeStatus::Busy)
     }
 
     fn reconfigure_bitrate(&mut self, rate_control: RateControl) -> Result<(), MediaError> {
@@ -249,8 +330,22 @@ impl VideoEncoder for FakeVideoEncoder {
         Ok(())
     }
 
-    fn flush(&mut self) {
+    fn drain(&mut self) -> Result<(), MediaError> {
+        self.release_held();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), MediaError> {
+        if std::mem::take(&mut self.fail_next_flush) {
+            return Err(MediaError::DeviceLost("fake flush failure".into()));
+        }
+        self.held.clear();
         self.locker.clear_all();
         self.frames_since_idr = 0;
+        Ok(())
+    }
+
+    fn frame_locked(&mut self, pts: Timestamp) {
+        self.locked_pts.push(pts);
     }
 }

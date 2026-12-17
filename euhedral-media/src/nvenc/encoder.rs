@@ -33,6 +33,7 @@ use crate::stats::{NvencDriverStats, duration_to_ns};
 use crate::surface::SurfaceLayout;
 #[cfg(feature = "nvdec")]
 use crate::surface::SurfacePool;
+use crate::types::Timestamp;
 
 use super::config::{NvencConfig, NvencSurfaceRegistration};
 use super::ffi::{
@@ -113,6 +114,12 @@ struct InputUnmapGuard<'a> {
 }
 
 impl<'a> InputUnmapGuard<'a> {
+    /// Leaves the input mapped; the caller unmaps it later with [`unmap_input`].
+    fn keep(mut self) -> *mut c_void {
+        self.unmapped = true;
+        self.mapped
+    }
+
     fn unmap(mut self) -> Result<(), MediaError> {
         self.unmapped = true;
         if self.mapped.is_null() || self.session.is_poisoned() {
@@ -152,6 +159,47 @@ impl Drop for InputUnmapGuard<'_> {
     }
 }
 
+/// A mapped input resource the encoder may still read; unmapped once its frame is output.
+#[derive(Clone, Copy)]
+struct MappedInput(*mut c_void);
+
+#[allow(unsafe_code)]
+// SAFETY: the pointer is an opaque NVENC handle, used only under the encoder's `&mut self`
+// and on the lane that mapped it.
+unsafe impl Send for MappedInput {}
+
+/// A submitted input awaiting retirement. With reordering or lookahead the input stays mapped
+/// (`mapped`) and its staging slot (`staging`) stays held until `frame_locked` reports its frame.
+struct PendingInput {
+    tag: u64,
+    pts: Timestamp,
+    /// Registered surface slot the input reads, if any.
+    surface_slot: Option<u32>,
+    marker: Marker,
+    mapped: Option<MappedInput>,
+    staging: Option<usize>,
+    output_seen: bool,
+}
+
+/// Unmaps `handles` on the lane so the CUDA context is current.
+fn unmap_inputs(lane: &CudaQueue, session: &Arc<NvencSessionInner>, handles: Vec<MappedInput>) {
+    if handles.is_empty() || session.is_poisoned() {
+        return;
+    }
+    let session = Arc::clone(session);
+    let _ = lane.submit(move |_q| {
+        for handle in &handles {
+            #[allow(unsafe_code)]
+            // SAFETY: each handle came from `nvEncMapInputResource` on `session.encoder`, is
+            // unmapped once, and the lane's context is current.
+            unsafe {
+                (session.nvenc.fns.unmap_input_resource)(session.encoder, handle.0);
+            }
+        }
+        Ok(())
+    });
+}
+
 /// Lane-native NVIDIA hardware [`VideoEncoder`] backed by `libnvidia-encode` / `nvEncodeAPI64.dll`
 /// and `euhedral-gpu` CUDA lanes.
 ///
@@ -175,7 +223,9 @@ pub struct NvencEncoder {
     surface_descs: Vec<NvencSurfaceRegistration>,
     registered_slots: Vec<RegisteredSlot>,
     host_staging_markers: Vec<Option<Marker>>,
-    pending_inputs: VecDeque<(u64, Marker)>,
+    host_staging_held: Vec<bool>,
+    hold_inputs: bool,
+    pending_inputs: VecDeque<PendingInput>,
     last_lane_marker: Option<Marker>,
     frame_seq: u32,
     driver_stats: NvencDriverStats,
@@ -207,7 +257,7 @@ impl NvencEncoder {
     /// Returns [`MediaError::InvalidConfig`] if `config` is invalid or `lane` is outside `lanes`,
     /// [`MediaError::DeviceLost`] if `gpu` or `lanes` is poisoned/dead, or
     /// [`MediaError::BackendUnavailable`] if `libnvidia-encode` / `nvEncodeAPI64.dll` cannot be
-    /// loaded or the driver API version is older than 12.1.
+    /// loaded, or [`MediaError::Unsupported`] if the driver API version is older than 13.0.
     pub fn new(
         gpu: Arc<CudaGpu>,
         lanes: Arc<LanePool<CudaQueue>>,
@@ -245,6 +295,8 @@ impl NvencEncoder {
             surface_descs: Vec::new(),
             registered_slots: Vec::new(),
             host_staging_markers: Vec::new(),
+            host_staging_held: Vec::new(),
+            hold_inputs: false,
             pending_inputs: VecDeque::with_capacity(16),
             last_lane_marker: None,
             frame_seq: 0,
@@ -336,7 +388,9 @@ impl NvencEncoder {
     /// # Errors
     ///
     /// Returns [`MediaError::InvalidConfig`] on invalid descriptors, duplicate slot IDs, or
-    /// dimension/format mismatch with the active configuration; [`MediaError::DeviceLost`] if the
+    /// dimension/format mismatch with the active configuration; [`MediaError::Busy`] when removing or
+    /// renumbering a registration while the encoder still reads a mapped input from a surface
+    /// (retry after the held frames are locked); [`MediaError::DeviceLost`] if the
     /// device is poisoned; or [`MediaError::Driver`] if `nvEncRegisterResource` fails.
     pub fn register_surfaces(
         &mut self,
@@ -400,6 +454,20 @@ impl NvencEncoder {
 
         // Stage all genuinely new device pointers before mutating `self.registered_slots` so any
         // NVENC registration failure leaves existing registrations untouched.
+        let changes_existing = self.registered_slots.iter().any(|existing| {
+            !validated.iter().any(|(desc, _)| {
+                desc.device_ptr == existing.device_ptr && desc.slot == existing.slot
+            })
+        });
+        if changes_existing
+            && self
+                .pending_inputs
+                .iter()
+                .any(|entry| entry.mapped.is_some() && entry.surface_slot.is_some())
+        {
+            // Clears once the held frames are locked and their inputs retire.
+            return Err(MediaError::Busy);
+        }
         let to_register: Vec<(NvencSurfaceRegistration, u32)> = validated
             .iter()
             .copied()
@@ -539,13 +607,25 @@ impl NvencEncoder {
         self.reap_host_staging();
         let poisoned = self.is_poisoned();
         let mut drained = 0usize;
-        while let Some(&(tag, marker)) = self.pending_inputs.front() {
-            if !(poisoned || self.lanes.reached(marker) || self.lanes.is_dead()) {
-                break;
+        let mut unmap = Vec::new();
+        let lanes = &self.lanes;
+        let staging_held = &mut self.host_staging_held;
+        self.pending_inputs.retain_mut(|entry| {
+            let retired = poisoned || lanes.reached(entry.marker) || lanes.is_dead();
+            let released = entry.mapped.is_none() || entry.output_seen || poisoned;
+            if !(retired && released) {
+                return true;
             }
-            self.pending_inputs.pop_front();
-            out.push((tag, now));
+            unmap.extend(entry.mapped.take());
+            if let Some(slot) = entry.staging {
+                staging_held[slot] = false;
+            }
+            out.push((entry.tag, now));
             drained += 1;
+            false
+        });
+        if let Some(session) = self.session.clone() {
+            unmap_inputs(&self.lane, &session, unmap);
         }
         drained
     }
@@ -569,8 +649,13 @@ impl NvencEncoder {
 
     fn reap_host_staging(&mut self) {
         let poisoned = self.is_poisoned();
-        for slot_marker in &mut self.host_staging_markers {
+        for (slot_marker, held) in self
+            .host_staging_markers
+            .iter_mut()
+            .zip(&self.host_staging_held)
+        {
             if let Some(marker) = *slot_marker
+                && !*held
                 && (poisoned || self.lanes.reached(marker) || self.lanes.is_dead())
             {
                 *slot_marker = None;
@@ -580,13 +665,10 @@ impl NvencEncoder {
 
     fn has_unretired_lane_work(&mut self) -> bool {
         self.reap_host_staging();
-        while let Some(&(_, marker)) = self.pending_inputs.front() {
-            if self.lanes.reached(marker) || self.lanes.is_dead() {
-                self.pending_inputs.pop_front();
-            } else {
-                break;
-            }
-        }
+        let lanes = &self.lanes;
+        self.pending_inputs.retain(|entry| {
+            entry.mapped.is_some() || !(lanes.reached(entry.marker) || lanes.is_dead())
+        });
         if let Some(marker) = self.last_lane_marker
             && (self.lanes.reached(marker) || self.lanes.is_dead())
         {
@@ -617,20 +699,43 @@ impl NvencEncoder {
             }
             Ok(())
         });
-        self.pending_inputs.clear();
-        self.host_staging_markers.fill(None);
+        self.pending_inputs.retain(|entry| entry.mapped.is_some());
+        for (marker, held) in self
+            .host_staging_markers
+            .iter_mut()
+            .zip(&self.host_staging_held)
+        {
+            if !*held {
+                *marker = None;
+            }
+        }
         self.last_lane_marker = None;
+    }
+
+    /// Unmaps every held input and forgets all pending inputs. Only valid once the encoder no
+    /// longer needs them (end of stream confirmed, session replaced or dropped).
+    fn release_all_inputs(&mut self) {
+        let handles: Vec<MappedInput> = self
+            .pending_inputs
+            .drain(..)
+            .filter_map(|entry| entry.mapped)
+            .collect();
+        if let Some(session) = self.session.clone() {
+            unmap_inputs(&self.lane, &session, handles);
+        }
+        self.host_staging_held.fill(false);
+        self.host_staging_markers.fill(None);
     }
 
     fn encode_mapped_picture(
         session: &NvencSessionInner,
-        registered: *mut c_void,
-        pitch: u32,
+        (registered, pitch): (*mut c_void, u32),
         buffer_index: usize,
         frame_idx: u32,
         meta: EncodeMeta,
+        hold: bool,
         timings: &mut EncodeCallTimings,
-    ) -> Result<EncodeStatus, MediaError> {
+    ) -> Result<(EncodeStatus, Option<MappedInput>), MediaError> {
         let mut map = Box::new(NvencMapInputResource {
             version: NV_ENC_MAP_INPUT_RESOURCE_VER,
             registered_resource: registered,
@@ -697,10 +802,13 @@ impl NvencEncoder {
             .expect_err("non-success status must return Err"))
         };
 
+        if hold && let Ok(status) = encode_outcome {
+            return Ok((status, Some(MappedInput(unmap_guard.keep()))));
+        }
         let unmap_res = unmap_guard.unmap();
         let encode_status = encode_outcome?;
         unmap_res?;
-        Ok(encode_status)
+        Ok((encode_status, None))
     }
 }
 
@@ -737,6 +845,7 @@ impl VideoEncoder for NvencEncoder {
 
         // Commit point: synchronize any in-flight work on the previous session's lane, then swap.
         self.sync_lane_if_in_flight();
+        self.release_all_inputs();
         if !descs_match {
             self.surface_descs.clear();
         }
@@ -750,6 +859,8 @@ impl VideoEncoder for NvencEncoder {
         self.codec_config = Some(opened.codec_config);
         self.encode_config = Some(config.clone());
         self.host_staging_markers = vec![None; staging_count];
+        self.host_staging_held = vec![false; staging_count];
+        self.hold_inputs = config.b_frames > 0 || config.lookahead_depth > 0;
         self.pending_inputs.clear();
         self.frame_seq = 0;
 
@@ -807,10 +918,19 @@ impl VideoEncoder for NvencEncoder {
                 debug_assert_eq!(reg.layout.width, session.width);
                 debug_assert_eq!(reg.layout.height, session.height);
                 debug_assert_eq!(reg.layout.pixel_format, session.pixel_format);
+                if self
+                    .pending_inputs
+                    .iter()
+                    .any(|e| e.mapped.is_some() && e.surface_slot == Some(slot))
+                {
+                    // The encoder still reads this surface until its frame is output.
+                    return Err((input, MediaError::Busy));
+                }
 
                 let registered_handle = reg.registered;
                 let pitch = reg.pitch;
                 let frame_idx = self.frame_seq;
+                let hold = self.hold_inputs;
                 let waits = wait_marker.as_slice();
                 let mut nvenc_err: Option<MediaError> = None;
                 let mut call_timings = EncodeCallTimings::default();
@@ -822,14 +942,14 @@ impl VideoEncoder for NvencEncoder {
                     debug_assert_eq!(raw.as_raw(), *session.lane_stream);
                     match Self::encode_mapped_picture(
                         &session,
-                        registered_handle,
-                        pitch,
+                        (registered_handle, pitch),
                         buffer_index,
                         frame_idx,
                         meta,
+                        hold,
                         &mut call_timings,
                     ) {
-                        Ok(status) => Ok(status),
+                        Ok(done) => Ok(done),
                         Err(err) => {
                             nvenc_err = Some(err);
                             Err(GpuError::Invalid("NVENC encode failed".into()))
@@ -839,10 +959,18 @@ impl VideoEncoder for NvencEncoder {
                 self.record_encode_timings(call_timings);
 
                 match submitted {
-                    Ok((status, marker)) => {
+                    Ok(((status, mapped), marker)) => {
                         self.last_lane_marker = Some(marker);
                         self.frame_seq = self.frame_seq.wrapping_add(1);
-                        self.pending_inputs.push_back((meta.tag, marker));
+                        self.pending_inputs.push_back(PendingInput {
+                            tag: meta.tag,
+                            pts: meta.pts,
+                            surface_slot: Some(slot),
+                            marker,
+                            mapped,
+                            staging: None,
+                            output_seen: false,
+                        });
                         Ok(status)
                     }
                     Err(gpu_err) => {
@@ -912,6 +1040,7 @@ impl VideoEncoder for NvencEncoder {
                 copy_host_planes_to_pinned(data.as_slice(), &host_layout, staging_slot);
 
                 let frame_idx = self.frame_seq;
+                let hold = self.hold_inputs;
                 let mut nvenc_err: Option<MediaError> = None;
                 let mut call_timings = EncodeCallTimings::default();
 
@@ -940,14 +1069,14 @@ impl VideoEncoder for NvencEncoder {
 
                     match Self::encode_mapped_picture(
                         &session,
-                        staging_slot.registered,
-                        staging_slot.pitch,
+                        (staging_slot.registered, staging_slot.pitch),
                         buffer_index,
                         frame_idx,
                         meta,
+                        hold,
                         &mut call_timings,
                     ) {
-                        Ok(status) => Ok(Ok(status)),
+                        Ok(done) => Ok(Ok(done)),
                         Err(err) => {
                             if any_copy_enqueued {
                                 return Ok(Err(err));
@@ -960,11 +1089,20 @@ impl VideoEncoder for NvencEncoder {
                 self.record_encode_timings(call_timings);
 
                 match submitted {
-                    Ok((Ok(status), marker)) => {
+                    Ok((Ok((status, mapped)), marker)) => {
                         self.host_staging_markers[staging_idx] = Some(marker);
+                        self.host_staging_held[staging_idx] = mapped.is_some();
                         self.last_lane_marker = Some(marker);
                         self.frame_seq = self.frame_seq.wrapping_add(1);
-                        self.pending_inputs.push_back((meta.tag, marker));
+                        self.pending_inputs.push_back(PendingInput {
+                            tag: meta.tag,
+                            pts: meta.pts,
+                            surface_slot: None,
+                            marker,
+                            mapped,
+                            staging: mapped.map(|_| staging_idx),
+                            output_seen: false,
+                        });
                         Ok(status)
                     }
                     Ok((Err(err), marker)) => {
@@ -1016,8 +1154,10 @@ impl VideoEncoder for NvencEncoder {
 
         let mut reconf = Box::new(NvencReconfigureParams {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            reserved: 0,
             re_init_encode_params: *next_init,
             flags: 0,
+            reserved2: 0,
         });
         let started = Instant::now();
         #[allow(unsafe_code)]
@@ -1047,19 +1187,54 @@ impl VideoEncoder for NvencEncoder {
         Ok(())
     }
 
-    fn flush(&mut self) {
-        self.drain_lock_timings();
-        self.pending_inputs.clear();
-        self.reap_host_staging();
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+    fn drain(&mut self) -> Result<(), MediaError> {
+        self.send_eos()
+    }
+
+    fn flush(&mut self) -> Result<(), MediaError> {
+        let eos = self.send_eos();
         if self.is_poisoned() {
+            self.pending_inputs.clear();
+            self.host_staging_held.fill(false);
             self.host_staging_markers.fill(None);
             self.last_lane_marker = None;
-            return;
+            return eos;
+        }
+        if eos.is_ok() {
+            self.release_all_inputs();
+        } else {
+            // The encoder may still read held inputs; keep them mapped.
+            self.pending_inputs.retain(|entry| entry.mapped.is_some());
+        }
+        eos
+    }
+
+    fn frame_locked(&mut self, pts: Timestamp) {
+        if let Some(entry) = self
+            .pending_inputs
+            .iter_mut()
+            .find(|e| e.pts == pts && !e.output_seen)
+        {
+            entry.output_seen = true;
+        }
+    }
+}
+
+impl NvencEncoder {
+    /// Sends end of stream, which makes the encoder output every frame it holds.
+    fn send_eos(&mut self) -> Result<(), MediaError> {
+        self.drain_lock_timings();
+        self.reap_host_staging();
+        let Some(session) = self.session.clone() else {
+            return Ok(());
+        };
+        if self.is_poisoned() {
+            return Err(MediaError::DeviceLost(
+                "NVENC GPU context is poisoned or declared dead".into(),
+            ));
         }
         let mut eos_encode_ns: Option<u64> = None;
+        let mut eos_result: Result<(), MediaError> = Ok(());
         let flushed = self.lane.submit_marked_after(&[], |q| {
             let raw = q.raw_stream().ok_or_else(|| {
                 GpuError::Invalid("CUDA lane did not provide a raw stream".into())
@@ -1076,11 +1251,11 @@ impl VideoEncoder for NvencEncoder {
             // no input/output.
             let status = unsafe { (session.nvenc.fns.encode_picture)(session.encoder, &mut *eos) };
             eos_encode_ns = Some(duration_to_ns(started.elapsed()));
-            let _ = check_nvenc(
+            eos_result = check_nvenc(
                 &session.nvenc,
                 &session.gpu,
                 session.encoder,
-                "nvEncEncodePicture (flush EOS)",
+                "nvEncEncodePicture (EOS)",
                 status,
             );
             Ok(())
@@ -1090,8 +1265,12 @@ impl VideoEncoder for NvencEncoder {
                 .encode
                 .record(ns, self.config.slow_driver_call_threshold_ns);
         }
-        if let Ok(((), marker)) = flushed {
-            self.last_lane_marker = Some(marker);
+        match flushed {
+            Ok(((), marker)) => {
+                self.last_lane_marker = Some(marker);
+                eos_result
+            }
+            Err(err) => Err(gpu_error_to_media(&self.gpu, err)),
         }
     }
 }
@@ -1099,6 +1278,7 @@ impl VideoEncoder for NvencEncoder {
 impl Drop for NvencEncoder {
     fn drop(&mut self) {
         self.sync_lane_if_in_flight();
+        self.release_all_inputs();
         self.registered_slots.clear();
         self.session = None;
     }

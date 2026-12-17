@@ -59,6 +59,7 @@ rust_library(
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
             "tests/unit/host.rs",
+            "tests/unit/loader.rs",
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
@@ -76,7 +77,12 @@ rust_library(
         "//euhedral-graph:euhedral_graph",
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
     edition = "2024",
     lint_config = ":lints",
     srcs = glob(["src/**/*.rs"]),
@@ -97,6 +103,7 @@ rust_library(
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
             "tests/unit/host.rs",
+            "tests/unit/loader.rs",
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
@@ -119,7 +126,12 @@ rust_library(
         "//euhedral-hardware-utils:euhedral_hardware_utils",
         "//euhedral-hashing:euhedral_hashing",
         "@crates//:ash",
-    ],
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
     edition = "2024",
     lint_config = ":lints",
     srcs = glob(["src/**/*.rs"]),
@@ -140,6 +152,7 @@ rust_library(
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
             "tests/unit/host.rs",
+            "tests/unit/loader.rs",
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
@@ -189,6 +202,7 @@ rust_library(
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
             "tests/unit/host.rs",
+            "tests/unit/loader.rs",
             "tests/unit/planner.rs",
             "tests/unit/tiers.rs",
             "tests/unit/vulkan/options.rs",
@@ -231,12 +245,6 @@ rust_test(
         "fake",
         "vulkan",
     ],
-    deps = select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "@platforms//os:android": ["@crates//:libc"],
-        "//conditions:default": [],
-    }),
     edition = "2024",
     lint_config = ":lints",
     version = "0.1.0",
@@ -251,12 +259,6 @@ rust_doc_test(
         "fake",
         "vulkan",
     ],
-    deps = select({
-        "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
-        "@platforms//os:android": ["@crates//:libc"],
-        "//conditions:default": [],
-    }),
 )
 
 rust_test(
@@ -286,7 +288,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -332,7 +334,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -378,7 +380,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -424,7 +426,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -470,7 +472,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -516,7 +518,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -562,7 +564,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -608,7 +610,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -654,7 +656,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -700,7 +702,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),
@@ -746,7 +748,7 @@ rust_test(
         "@crates//:ash",
     ] + select({
         "@platforms//os:linux": ["@crates//:libc"],
-        "@platforms//os:windows": [],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
         "@platforms//os:android": ["@crates//:libc"],
         "//conditions:default": [],
     }),

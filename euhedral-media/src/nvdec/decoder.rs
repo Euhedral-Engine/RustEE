@@ -33,18 +33,18 @@ use crate::types::{EncodedPacket, PixelFormat, Timestamp, VideoFormat};
 use super::config::{MAX_DECODE_SURFACES, NvdecConfig};
 use super::ffi::{
     CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_FORMAT_420,
-    CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_CREATE_PREFER_CUVID,
+    CUDA_VIDEO_CHROMA_FORMAT_422, CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_CREATE_PREFER_CUVID,
     CUDA_VIDEO_DEINTERLACE_MODE_WEAVE, CUDA_VIDEO_SURFACE_FORMAT_NV12,
-    CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_YUV444,
-    CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT, CUVID_DECODE_STATUS_ERROR,
-    CUVID_DECODE_STATUS_ERROR_CONCEALED, CUVID_DECODE_STATUS_IN_PROGRESS,
-    CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS, CUVID_PKT_DISCONTINUITY,
-    CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP, CuVideoDecoder,
-    CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoChromaFormat, CudaVideoCodec,
-    CudaVideoSurfaceFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidDecodeStatus,
-    CuvidGetDecodeStatus, CuvidIntRect, CuvidParserDispInfo, CuvidParserParams, CuvidPicParams,
-    CuvidProcParams, CuvidReconfigureDecoderInfo, CuvidShortRect, CuvidSourceDataPacket,
-    NvcuvidLib, codec_to_cuda,
+    CUDA_VIDEO_SURFACE_FORMAT_NV16, CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_P216,
+    CUDA_VIDEO_SURFACE_FORMAT_YUV444, CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
+    CUVID_DECODE_STATUS_ERROR, CUVID_DECODE_STATUS_ERROR_CONCEALED,
+    CUVID_DECODE_STATUS_IN_PROGRESS, CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS,
+    CUVID_PKT_DISCONTINUITY, CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP,
+    CuVideoDecoder, CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoChromaFormat,
+    CudaVideoCodec, CudaVideoSurfaceFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo,
+    CuvidDecodeStatus, CuvidGetDecodeStatus, CuvidIntRect, CuvidParserDispInfo, CuvidParserParams,
+    CuvidPicParams, CuvidProcParams, CuvidReconfigureDecoderInfo, CuvidShortRect,
+    CuvidSourceDataPacket, NvcuvidLib, codec_to_cuda,
 };
 use super::surface_pool::CudaSurfacePool;
 
@@ -314,6 +314,11 @@ struct CallbackState {
     stream_format: Option<StreamFormat>,
     decoding: VecDeque<PendingDecode>,
     displayed: VecDeque<DisplayedPicture>,
+    // Per decode surface: decoded into and not yet handed to display. Set again by a second
+    // field; cleared by flush, a new decoder handle and the emitted end of stream.
+    open_surfaces: Vec<bool>,
+    // Decode submissions so far; tells whether one parse started a decode.
+    decodes_submitted: u64,
     status_unsupported: bool,
     callback_error: Option<MediaError>,
     driver_stats: NvdecDriverStats,
@@ -476,6 +481,8 @@ impl NvdecDecoder {
                 stream_format: None,
                 decoding: VecDeque::with_capacity(config.max_queued_decodes + 1),
                 displayed: VecDeque::with_capacity(8),
+                open_surfaces: Vec::new(),
+                decodes_submitted: 0,
                 status_unsupported: false,
                 callback_error: None,
                 driver_stats: NvdecDriverStats::default(),
@@ -643,7 +650,22 @@ impl NvdecDecoder {
         )
     }
 
-    fn feed_pending_slice(&mut self) -> Result<(), MediaError> {
+    /// Decoded-not-displayed surfaces, plus pictures queued for output, plus a packet still being
+    /// parsed in slices; 0 once the context is poisoned.
+    fn pending_decodes(&self) -> usize {
+        if self.is_poisoned() {
+            return 0;
+        }
+        self.state
+            .open_surfaces
+            .iter()
+            .filter(|open| **open)
+            .count()
+            + self.state.displayed.len()
+            + usize::from(self.pending_feed.is_some())
+    }
+
+    fn feed_pending_slice(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
         let Some(mut pending) = self.pending_feed.take() else {
             return Ok(());
         };
@@ -668,13 +690,30 @@ impl NvdecDecoder {
         if is_last {
             flags |= CUVID_PKT_ENDOFPICTURE;
         }
+        let first_offset = pending.offset;
+        let decodes_before = self.state.decodes_submitted;
         let parsed = self.parse_chunk(&pending.data[pending.offset..end], flags, pending.pts);
         pending.offset = end;
         if !is_last && parsed.is_ok() {
             self.pending_feed = Some(pending);
             return Ok(());
         }
-        parsed?;
+        if let Err(err) = parsed {
+            // A later slice failed after the packet was accepted: report it as corrupt unless its
+            // picture was already submitted. A pending end of stream is still sent.
+            if first_offset > 0 {
+                if self.state.decodes_submitted == decodes_before {
+                    out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
+                }
+                if self.eos_after_feed {
+                    self.eos_after_feed = false;
+                    if !self.eos_sent && self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0).is_ok() {
+                        self.eos_sent = true;
+                    }
+                }
+            }
+            return Err(err);
+        }
         if self.eos_after_feed {
             self.eos_after_feed = false;
             if !self.eos_sent {
@@ -1195,7 +1234,11 @@ fn build_plane_copy_plans(
     let (y_copy_row_bytes, uv_copy_row_bytes) =
         copy_row_bytes_420(frame.width, frame.bytes_per_sample)?;
     let y_rows = frame.height as usize;
-    let uv_rows = frame.height.div_ceil(2) as usize;
+    let uv_rows = if frame.chroma_format == CUDA_VIDEO_CHROMA_FORMAT_422 {
+        frame.height as usize
+    } else {
+        frame.height.div_ceil(2) as usize
+    };
     let specs = [
         (planes[0], y_copy_row_bytes, y_rows, "Y"),
         (planes[1], uv_copy_row_bytes, uv_rows, "UV"),
@@ -1332,6 +1375,8 @@ impl VideoDecoder for NvdecDecoder {
             stream_format: None,
             decoding: VecDeque::with_capacity(self.state.config.max_queued_decodes + 1),
             displayed: VecDeque::with_capacity(8),
+            open_surfaces: Vec::new(),
+            decodes_submitted: 0,
             status_unsupported: false,
             callback_error: None,
             driver_stats: self.state.driver_stats,
@@ -1437,7 +1482,7 @@ impl VideoDecoder for NvdecDecoder {
     fn feed(
         &mut self,
         packet: EncodedPacket,
-        _out: &mut Vec<DecodeOutput>,
+        out: &mut Vec<DecodeOutput>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
         if let Err(err) = self.check_alive() {
             return Err((packet, err));
@@ -1508,7 +1553,7 @@ impl VideoDecoder for NvdecDecoder {
             offset: 0,
             pts: packet.pts.ticks(),
         });
-        if let Err(err) = self.feed_pending_slice() {
+        if let Err(err) = self.feed_pending_slice(out) {
             self.pending_feed = None;
             return Err((packet, err));
         }
@@ -1540,7 +1585,7 @@ impl VideoDecoder for NvdecDecoder {
         self.check_alive()?;
         self.reap_mapped()?;
         self.retire_decodes()?;
-        self.feed_pending_slice()?;
+        self.feed_pending_slice(out)?;
         self.retire_decodes()?;
         self.emit_ready(out)?;
 
@@ -1552,6 +1597,7 @@ impl VideoDecoder for NvdecDecoder {
             && self.state.decoding.is_empty()
         {
             self.eos_emitted = true;
+            self.state.open_surfaces.clear();
             out.push(DecodeOutput::EndOfStream);
         }
         Ok(())
@@ -1564,6 +1610,7 @@ impl VideoDecoder for NvdecDecoder {
                 || !self.state.decoding.is_empty()
                 || self.pool.pending_reap() > 0,
             waiting_for_surface_slot: self.waiting_for_surface_slot,
+            pending_decodes: self.pending_decodes(),
         }
     }
 
@@ -1588,6 +1635,7 @@ impl VideoDecoder for NvdecDecoder {
         // Discard any pre-flush frames pushed by synchronous display callbacks during
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
+        self.state.open_surfaces.clear();
         self.state.callback_error = None;
         self.state.completion_clock.restart();
         self.pending_feed = None;
@@ -1828,6 +1876,13 @@ unsafe extern "system" fn decode_callback(
             submitted_at: now,
             due_at,
         });
+        st.decodes_submitted += 1;
+        if let Ok(slot) = usize::try_from(surface) {
+            if st.open_surfaces.len() <= slot {
+                st.open_surfaces.resize(slot + 1, false);
+            }
+            st.open_surfaces[slot] = true;
+        }
         1
     })
 }
@@ -1849,6 +1904,12 @@ unsafe extern "system" fn display_callback(
         };
         // SAFETY: the parser passes a valid `CUVIDPARSERDISPINFO` pointer for the callback.
         let disp = unsafe { &*info };
+        if let Some(open) = usize::try_from(disp.picture_index)
+            .ok()
+            .and_then(|slot| st.open_surfaces.get_mut(slot))
+        {
+            *open = false;
+        }
         st.displayed.push_back(DisplayedPicture {
             decoder,
             surface: disp.picture_index,
@@ -1962,6 +2023,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         st.decoder = None;
         st.stream_format = None;
         st.decoding.clear();
+        st.open_surfaces.clear();
     }
 
     let caps = query_decoder_caps(
@@ -2150,6 +2212,8 @@ fn estimated_decode_surface_bytes(
     let luma_pixels = w.checked_mul(h)?;
     match pixel_format {
         PixelFormat::Nv12 | PixelFormat::Iyuv => w.checked_mul(h / 2)?.checked_mul(3),
+        PixelFormat::Nv16 => luma_pixels.checked_mul(2),
+        PixelFormat::P210 => luma_pixels.checked_mul(4),
         PixelFormat::P010 | PixelFormat::P012 | PixelFormat::Yuv444P8 => luma_pixels.checked_mul(3),
         PixelFormat::Yuv444P10 | PixelFormat::Yuv444P12 => luma_pixels.checked_mul(6),
         PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgba10 | PixelFormat::Bgra10 => {
@@ -2192,6 +2256,16 @@ fn decode_pixel_format_params(
             10,
             CUDA_VIDEO_SURFACE_FORMAT_P016,
         )),
+        PixelFormat::Nv16 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_422,
+            8,
+            CUDA_VIDEO_SURFACE_FORMAT_NV16,
+        )),
+        PixelFormat::P210 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_422,
+            10,
+            CUDA_VIDEO_SURFACE_FORMAT_P216,
+        )),
         PixelFormat::Yuv444P8 => Ok((
             CUDA_VIDEO_CHROMA_FORMAT_444,
             8,
@@ -2213,7 +2287,7 @@ fn decode_pixel_format_params(
             CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
         )),
         other => Err(MediaError::Unsupported(format!(
-            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, P012, Yuv444P8, Yuv444P10, or Yuv444P12"
+            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, P012, Nv16, P210, Yuv444P8, Yuv444P10, or Yuv444P12"
         ))),
     }
 }
@@ -2253,10 +2327,11 @@ fn validate_stream_chroma(
     configured_format: PixelFormat,
 ) -> Result<CudaVideoSurfaceFormat, MediaError> {
     if stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_420
+        && stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_422
         && stream_chroma != CUDA_VIDEO_CHROMA_FORMAT_444
     {
         return Err(MediaError::Unsupported(format!(
-            "nvdec chroma format {stream_chroma} ({}) is unsupported (only 4:2:0 and 4:4:4 are supported)",
+            "nvdec chroma format {stream_chroma} ({}) is unsupported (only 4:2:0, 4:2:2 and 4:4:4 are supported)",
             chroma_format_name(stream_chroma)
         )));
     }
@@ -2276,7 +2351,7 @@ const fn chroma_format_name(chroma: CudaVideoChromaFormat) -> &'static str {
     match chroma {
         0 => "monochrome",
         CUDA_VIDEO_CHROMA_FORMAT_420 => "4:2:0",
-        2 => "4:2:2",
+        CUDA_VIDEO_CHROMA_FORMAT_422 => "4:2:2",
         CUDA_VIDEO_CHROMA_FORMAT_444 => "4:4:4",
         _ => "unknown",
     }

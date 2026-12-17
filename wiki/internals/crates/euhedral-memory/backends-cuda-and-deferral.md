@@ -11,7 +11,7 @@
 
 ## Runtime-Loaded CUDA `Driver`, Primary Context `Device`, and Backends (`src/cuda/`)
 
-Under feature `cuda`, [`src/cuda/loader.rs`](../../../../euhedral-memory/src/cuda/loader.rs) dynamically loads `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) at run time with **zero** build-time CUDA toolkit or linker dependencies:
+Under feature `cuda`, [`src/loader.rs`](../../../../euhedral-memory/src/loader.rs) dynamically loads `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) at run time with **zero** build-time CUDA toolkit or linker dependencies:
 
 - **One `Driver` and one primary context per GPU (`src/cuda/mod.rs`):**
   - `Driver::shared()` loads the driver table once for the process and exposes `Driver::symbol` so callers can resolve additional CUDA 13+ entry points against the **exact same** library handle.
