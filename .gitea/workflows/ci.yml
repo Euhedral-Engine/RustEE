@@ -57,7 +57,7 @@ jobs:
       run:
         shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
     env:
-      ARBITER_ARGS: "--threads 2 --mem 8G"
+      ARBITER_ARGS: "--threads 2 --mem 2G"
       ARBITER_EST: "120"
     outputs:
       # A skipped merge push publishes what a change that affects nothing does (the `merge` step writes it).
@@ -194,7 +194,7 @@ jobs:
       run:
         shell: bash
     env:
-      ARBITER_ARGS: "--threads 8 --mem 6G"
+      ARBITER_ARGS: "--threads 8 --mem 3G"
       ARBITER_EST: "600"
     steps:
       - uses: actions/checkout@v4
