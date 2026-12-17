@@ -32,19 +32,20 @@ use crate::types::{EncodedPacket, PixelFormat, Timestamp, VideoFormat};
 
 use super::config::{MAX_DECODE_SURFACES, NvdecConfig};
 use super::ffi::{
-    CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_FORMAT_420,
-    CUDA_VIDEO_CHROMA_FORMAT_422, CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_CREATE_PREFER_CUVID,
-    CUDA_VIDEO_DEINTERLACE_MODE_WEAVE, CUDA_VIDEO_SURFACE_FORMAT_NV12,
-    CUDA_VIDEO_SURFACE_FORMAT_NV16, CUDA_VIDEO_SURFACE_FORMAT_P016, CUDA_VIDEO_SURFACE_FORMAT_P216,
-    CUDA_VIDEO_SURFACE_FORMAT_YUV444, CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
-    CUVID_DECODE_STATUS_ERROR, CUVID_DECODE_STATUS_ERROR_CONCEALED,
-    CUVID_DECODE_STATUS_IN_PROGRESS, CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS,
-    CUVID_PKT_DISCONTINUITY, CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP,
-    CuVideoDecoder, CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoChromaFormat,
-    CudaVideoCodec, CudaVideoSurfaceFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo,
-    CuvidDecodeStatus, CuvidGetDecodeStatus, CuvidIntRect, CuvidParserDispInfo, CuvidParserParams,
-    CuvidPicParams, CuvidProcParams, CuvidReconfigureDecoderInfo, CuvidShortRect,
-    CuvidSourceDataPacket, NvcuvidLib, codec_to_cuda,
+    CUDA_ERROR_INVALID_HANDLE, CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_OUT_OF_MEMORY, CUDA_SUCCESS,
+    CUDA_VIDEO_CHROMA_FORMAT_420, CUDA_VIDEO_CHROMA_FORMAT_422, CUDA_VIDEO_CHROMA_FORMAT_444,
+    CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_MODE_WEAVE,
+    CUDA_VIDEO_SURFACE_FORMAT_NV12, CUDA_VIDEO_SURFACE_FORMAT_NV16, CUDA_VIDEO_SURFACE_FORMAT_P016,
+    CUDA_VIDEO_SURFACE_FORMAT_P216, CUDA_VIDEO_SURFACE_FORMAT_YUV444,
+    CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT, CUVID_DECODE_STATUS_ERROR,
+    CUVID_DECODE_STATUS_ERROR_CONCEALED, CUVID_DECODE_STATUS_IN_PROGRESS,
+    CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS, CUVID_PKT_DISCONTINUITY,
+    CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP, CuVideoDecoder,
+    CuVideoFormat, CuVideoPacketFlags, CuVideoParser, CudaVideoChromaFormat, CudaVideoCodec,
+    CudaVideoSurfaceFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidDecodeStatus,
+    CuvidGetDecodeStatus, CuvidIntRect, CuvidParserDispInfo, CuvidParserParams, CuvidPicParams,
+    CuvidProcParams, CuvidReconfigureDecoderInfo, CuvidShortRect, CuvidSourceDataPacket,
+    NvcuvidLib, codec_to_cuda,
 };
 use super::surface_pool::CudaSurfacePool;
 
@@ -705,6 +706,7 @@ impl NvdecDecoder {
                 if self.state.decodes_submitted == decodes_before {
                     out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
                 }
+                self.discard_partial_picture();
                 if self.eos_after_feed {
                     self.eos_after_feed = false;
                     if !self.eos_sent && self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0).is_ok() {
@@ -1143,6 +1145,20 @@ impl NvdecDecoder {
         }
     }
 
+    /// Drops a picture the parser holds partially after abandoned slices or a refused parse, so
+    /// a later packet's parse can neither submit it nor be blamed for it. Best effort.
+    fn discard_partial_picture(&mut self) {
+        if self.parser.is_null() || self.is_poisoned() {
+            return;
+        }
+        let headers = self
+            .framing
+            .as_ref()
+            .map(|f| f.headers().to_vec())
+            .unwrap_or_default();
+        let _ = self.parse_chunk(&headers, CUVID_PKT_DISCONTINUITY, 0);
+    }
+
     fn resync_parser(&mut self) -> bool {
         if self.parser.is_null()
             || self.is_poisoned()
@@ -1479,8 +1495,8 @@ impl VideoDecoder for NvdecDecoder {
         }
     }
 
-    /// An error after the packet's picture was submitted for decode is not a refusal: the packet
-    /// is accepted and that picture comes out through `advance` as `Picture` or `Corrupt`.
+    /// An error after a picture was submitted for decode is not a refusal: the packet is accepted
+    /// and that picture comes out through `advance` as `Picture` or `Corrupt`.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1539,10 +1555,13 @@ impl VideoDecoder for NvdecDecoder {
             } else {
                 self.parse_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
             };
-            if let Err(err) = result
-                && self.state.decodes_submitted == decodes_before
-            {
-                return Err((packet, err));
+            if let Err(err) = result {
+                let submitted = self.state.decodes_submitted != decodes_before;
+                self.discard_partial_picture();
+                if !submitted {
+                    return Err((packet, err));
+                }
+                report_accepted_error(err, out);
             }
             return Ok(());
         }
@@ -1559,10 +1578,15 @@ impl VideoDecoder for NvdecDecoder {
             pts: packet.pts.ticks(),
         });
         if let Err(err) = self.feed_pending_slice(out) {
-            self.pending_feed = None;
-            if self.state.decodes_submitted == decodes_before {
+            let submitted = self.state.decodes_submitted != decodes_before;
+            self.discard_partial_picture();
+            if !submitted {
                 return Err((packet, err));
             }
+            // The tail of the packet is gone; a picture finished inside the first slice is
+            // complete and is emitted by itself.
+            out.push(DecodeOutput::Corrupt(packet.pts));
+            report_accepted_error(err, out);
         }
         Ok(())
     }
@@ -1856,13 +1880,6 @@ unsafe extern "system" fn decode_callback(
         // SAFETY: the parser passes a valid `CUVIDPICPARAMS` pointer whose `CurrPicIdx` field is
         // at offset 8.
         let surface = unsafe { (*picture).curr_pic_idx };
-        if let Some(waiting) = st
-            .displayed
-            .iter_mut()
-            .find(|d| Arc::ptr_eq(&d.decoder, &decoder) && d.surface == surface && !d.overwritten)
-        {
-            waiting.overwritten = true;
-        }
         let decode_started = Instant::now();
         // SAFETY: `decoder.handle` is live, `picture` is valid for the callback, and the primary
         // CUDA context is current (`parse_chunk_on` entered it).
@@ -1871,10 +1888,17 @@ unsafe extern "system" fn decode_callback(
             decode_started.elapsed(),
             st.config.slow_driver_call_threshold_ns,
         );
-        decoder.decodes.fetch_add(1, Ordering::Relaxed);
         if code != CUDA_SUCCESS {
             st.callback_error = Some(classify_parse_error(&st.gpu, "cuvidDecodePicture", code));
             return 0;
+        }
+        decoder.decodes.fetch_add(1, Ordering::Relaxed);
+        if let Some(waiting) = st
+            .displayed
+            .iter_mut()
+            .find(|d| Arc::ptr_eq(&d.decoder, &decoder) && d.surface == surface && !d.overwritten)
+        {
+            waiting.overwritten = true;
         }
         let now = st.clock.now();
         let due_at = st.completion_clock.submitted(now);
@@ -2561,8 +2585,22 @@ fn classify_parse_error(gpu: &CudaGpu, call: &'static str, code: CuResult) -> Me
         MediaError::DeviceLost(format!(
             "{call} failed with device fault {message} ({code})"
         ))
+    } else if matches!(code, CUDA_ERROR_OUT_OF_MEMORY | CUDA_ERROR_INVALID_HANDLE) {
+        MediaError::Driver {
+            call,
+            code,
+            message,
+        }
     } else {
         MediaError::Corrupt(format!("{call} failed: {message} ({code})"))
+    }
+}
+
+/// Reports an error of a packet that was accepted: plain corrupt data is already covered by the
+/// packet's picture output, anything else reaches the caller as `Failed`.
+fn report_accepted_error(err: MediaError, out: &mut Vec<DecodeOutput>) {
+    if !matches!(err, MediaError::Corrupt(_)) {
+        out.push(DecodeOutput::Failed(err));
     }
 }
 
