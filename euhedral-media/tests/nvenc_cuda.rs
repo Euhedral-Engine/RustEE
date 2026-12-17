@@ -1327,6 +1327,12 @@ fn reordering_round_trip(
     host_staging_slots: usize,
     frames: usize,
 ) {
+    // NVDEC's HEVC minimum frame size is larger than the H.264 test size.
+    let (width, height) = if codec == VideoCodec::Hevc {
+        (320, 192)
+    } else {
+        (TEST_WIDTH, TEST_HEIGHT)
+    };
     let Some(gpu) = open_gpu() else { return };
     let lanes = open_shared_lanes(
         &gpu,
@@ -1356,8 +1362,8 @@ fn reordering_round_trip(
     let dec_pool = CudaSurfacePool::new(
         Arc::clone(&gpu),
         SurfacePoolSpec {
-            width: TEST_WIDTH,
-            height: TEST_HEIGHT,
+            width,
+            height,
             pixel_format: PixelFormat::Nv12,
             slots: 4,
         },
@@ -1385,8 +1391,8 @@ fn reordering_round_trip(
     let mut session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
     let cfg = EncodeConfig {
         codec,
-        width: TEST_WIDTH,
-        height: TEST_HEIGHT,
+        width,
+        height,
         pixel_format: PixelFormat::Nv12,
         rate: Rational::new(30, 1),
         color: ColorInfo::BT709,
@@ -1424,17 +1430,11 @@ fn reordering_round_trip(
             force_idr: idx == 0,
         };
         let mut pending = Some(EncodeInput::Host {
-            width: TEST_WIDTH,
-            height: TEST_HEIGHT,
-            stride: TEST_WIDTH,
+            width,
+            height,
+            stride: width,
             pixel_format: PixelFormat::Nv12,
-            data: MediaBuf::from_vec(solid_nv12_frame(
-                TEST_WIDTH,
-                TEST_HEIGHT,
-                luma(idx),
-                128,
-                128,
-            )),
+            data: MediaBuf::from_vec(solid_nv12_frame(width, height, luma(idx), 128, 128)),
         });
         wait_for("submit reordering frame", || {
             let inp = pending.take().expect("pending host input");
@@ -1484,8 +1484,8 @@ fn reordering_round_trip(
     dec_session
         .configure(&VideoFormat {
             codec,
-            width: TEST_WIDTH,
-            height: TEST_HEIGHT,
+            width,
+            height,
             rate: Rational::new(30, 1),
             color: ColorInfo::BT709,
             pixel_format: PixelFormat::Nv12,
@@ -1495,8 +1495,8 @@ fn reordering_round_trip(
     let mut dec_out = Vec::new();
     let mut decoded: Vec<(Timestamp, f64)> = Vec::new();
     let collect = |dec_session: &mut DecodeSession<NvdecDecoder>,
-                       dec_out: &mut Vec<DecodeOutput>,
-                       decoded: &mut Vec<(Timestamp, f64)>| {
+                   dec_out: &mut Vec<DecodeOutput>,
+                   decoded: &mut Vec<(Timestamp, f64)>| {
         dec_session.advance(dec_out).expect("advance NVDEC");
         for item in dec_out.drain(..) {
             if let DecodeOutput::Picture(pic) = item {
@@ -1513,11 +1513,24 @@ fn reordering_round_trip(
             key: au.key,
             data: au.data,
         };
-        dec_session
-            .feed(pkt, &mut dec_out)
-            .expect("feed NVDEC packet");
+        let mut pending = Some(pkt);
+        wait_for("NVDEC to accept a packet", || {
+            let pkt = pending.take().expect("pending packet");
+            match dec_session.feed(pkt, &mut dec_out) {
+                Ok(()) => true,
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    collect(&mut dec_session, &mut dec_out, &mut decoded);
+                    false
+                }
+                Err((_, err)) => panic!("feed NVDEC packet: {err}"),
+            }
+        });
         collect(&mut dec_session, &mut dec_out, &mut decoded);
     }
+    dec_session
+        .end_of_stream(&mut dec_out)
+        .expect("end of decode stream");
     wait_for("every decoded picture", || {
         collect(&mut dec_session, &mut dec_out, &mut decoded);
         decoded.len() >= frames

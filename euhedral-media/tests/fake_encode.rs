@@ -1148,7 +1148,7 @@ fn reordering_encoder_releases_retained_buffers_in_submission_order_with_real_id
 
 #[test]
 fn drain_outputs_every_retained_frame_and_ends_the_stream() {
-    let (mut session, now) = reorder_session(2, 1, 4);
+    let (mut session, now) = reorder_session(2, 0, 4);
     assert_eq!(
         submit_frame(&mut session, 1, 0, true, now),
         Ok(EncodeStatus::Queued)
@@ -1182,6 +1182,35 @@ fn drain_outputs_every_retained_frame_and_ends_the_stream() {
         submit_frame(&mut session, 10, 100, true, now),
         Ok(EncodeStatus::Queued)
     );
+}
+
+#[test]
+fn lookahead_delays_each_lock_until_the_encoder_is_that_many_frames_past_it() {
+    let (mut session, now) = reorder_session(0, 2, 4);
+    for (tag, pts) in [(1, 10), (2, 20)] {
+        assert_eq!(
+            submit_frame(&mut session, tag, pts, tag == 1, now),
+            Ok(EncodeStatus::Busy)
+        );
+    }
+    assert_eq!(
+        submit_frame(&mut session, 3, 30, false, now),
+        Ok(EncodeStatus::Queued)
+    );
+    // The encoder reports output after this submit, yet only frame 1 is two frames behind.
+    assert_eq!(session.pending_lock_count(), 1);
+    assert_eq!(session.retained_buffer_count(), 2);
+    assert_eq!(
+        submit_frame(&mut session, 4, 40, false, now),
+        Ok(EncodeStatus::Queued)
+    );
+    assert_eq!(session.pending_lock_count(), 2);
+    let outcomes = lock_all(&mut session, now);
+    let frames: Vec<(u64, i64)> = outcomes.iter().map(|o| (o.tag, o.pts.0)).collect();
+    assert_eq!(frames, vec![(1, 10), (2, 20)]);
+    session.drain(now).expect("drain");
+    assert_eq!(session.retained_buffer_count(), 0);
+    assert_eq!(lock_all(&mut session, now).len(), 2);
 }
 
 #[test]

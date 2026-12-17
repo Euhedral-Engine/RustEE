@@ -304,7 +304,14 @@ impl VideoEncoder for FakeVideoEncoder {
                 idr,
             },
         });
-        if self.held.len() > depth || (idr && self.held.len() == 1) {
+        if cfg.lookahead_depth > 0 {
+            // Lookahead: one frame leaves per submit once `depth` frames are held.
+            if self.held.len() > depth {
+                let oldest = self.held.remove(0);
+                self.locker.store(oldest.buffer_index, oldest.slot);
+                return Ok(EncodeStatus::Queued);
+            }
+        } else if self.held.len() > depth || (idr && self.held.len() == 1) {
             self.release_held();
             return Ok(EncodeStatus::Queued);
         }

@@ -441,6 +441,8 @@ enum BufferState {
 /// A buffer the encoder kept for reordering, in submission order.
 #[derive(Clone, Copy, Debug)]
 struct Retained {
+    /// 1-based submit count within the stream.
+    seq: u64,
     tag: u64,
     pts: Timestamp,
     buffer_index: usize,
@@ -465,6 +467,9 @@ pub struct EncodeSession<E: VideoEncoder> {
     buffer_states: Vec<BufferState>,
     pending_locks: VecDeque<PendingLock>,
     retained: VecDeque<Retained>,
+    submitted: u64,
+    output_through: u64,
+    lock_gate: u64,
     in_flight: Vec<(Timestamp, u64)>,
     idr_clock: CompletionClock,
     p_clock: CompletionClock,
@@ -507,6 +512,9 @@ impl<E: VideoEncoder> EncodeSession<E> {
             buffer_states: Vec::new(),
             pending_locks: VecDeque::new(),
             retained: VecDeque::new(),
+            submitted: 0,
+            output_through: 0,
+            lock_gate: 0,
             in_flight: Vec::new(),
             idr_clock,
             p_clock,
@@ -542,6 +550,13 @@ impl<E: VideoEncoder> EncodeSession<E> {
         }
         self.pending_locks.clear();
         self.retained.clear();
+        self.submitted = 0;
+        self.output_through = 0;
+        self.lock_gate = if config.lookahead_depth > 0 {
+            u64::from(config.b_frames) + u64::from(config.lookahead_depth)
+        } else {
+            0
+        };
         self.in_flight.clear();
         self.device_free = None;
         self.idr_clock.restart();
@@ -561,9 +576,11 @@ impl<E: VideoEncoder> EncodeSession<E> {
 
     /// Submits `input` at `now` using the next free bitstream buffer.
     ///
-    /// [`EncodeStatus::Busy`] means the encoder holds the frame for reordering: its buffer stays
-    /// retained (not free) until a later `Queued` submit or [`drain`](Self::drain) releases it,
-    /// and all released buffers are then queued for locking in submission order.
+    /// Every submitted frame's buffer stays retained (not free) until the encoder has output it:
+    /// after a `Queued` submit, and with lookahead after `b_frames + lookahead_depth` further
+    /// submits, or after [`drain`](Self::drain). Released buffers are queued for locking in
+    /// submission order. [`EncodeStatus::Busy`] means the encoder produced no output for this
+    /// submit.
     ///
     /// Refusal contract: if the session is unconfigured or draining, no bitstream buffer is
     /// free, `meta.pts` is already in flight while the encoder reorders, or the encoder refuses
@@ -613,20 +630,20 @@ impl<E: VideoEncoder> EncodeSession<E> {
         if self.reorders {
             self.in_flight.push((meta.pts, meta.tag));
         }
-        let held = Retained {
+        self.submitted += 1;
+        self.buffer_states[buffer_index] = BufferState::Retained;
+        self.retained.push_back(Retained {
+            seq: self.submitted,
             tag: meta.tag,
             pts: meta.pts,
             buffer_index,
             idr,
-        };
-        if status == EncodeStatus::Busy {
-            self.buffer_states[buffer_index] = BufferState::Retained;
-            self.retained.push_back(held);
-            return Ok(EncodeStatus::Busy);
+        });
+        if status == EncodeStatus::Queued {
+            self.output_through = self.submitted;
         }
-        self.release_retained(now);
-        self.queue_lock(held, now);
-        Ok(EncodeStatus::Queued)
+        self.release_ready(now);
+        Ok(status)
     }
 
     /// Ends the stream at `now`: stops accepting submits, makes the encoder fill every buffer it
@@ -660,6 +677,19 @@ impl<E: VideoEncoder> EncodeSession<E> {
     fn release_retained(&mut self, now: Instant) {
         while let Some(held) = self.retained.pop_front() {
             self.queue_lock(held, now);
+        }
+    }
+
+    /// Queues, oldest first, the retained buffers the encoder has output: those covered by the
+    /// last `Queued` submit and, with lookahead, followed by enough later submits for the
+    /// encoder to have finished them.
+    fn release_ready(&mut self, now: Instant) {
+        while let Some(&front) = self.retained.front() {
+            if front.seq > self.output_through || self.submitted - front.seq < self.lock_gate {
+                break;
+            }
+            self.retained.pop_front();
+            self.queue_lock(front, now);
         }
     }
 
