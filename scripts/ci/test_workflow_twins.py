@@ -454,10 +454,22 @@ class Twins(unittest.TestCase):
             self.assertIn('push)', run)
             self.assertIn('--base "$BEFORE" --head HEAD --github-output', run)
             self.assertNotIn('--base "$BEFORE" --head HEAD --merge-base', run)
-            self.assertIn('--base "origin/$BASE_REF" --head HEAD --merge-base', run)
+            self.assertIn('--base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base', run)
             self.assertIn("--all", run)
 
-    def test_a_pull_request_is_selected_by_the_base_branchs_scripts_only(self):
+    def test_a_pull_request_is_selected_against_the_default_branch_and_its_scripts(self):
+        # A stacked PR's base is another PR's branch: selection compares with the default branch, so the run covers the stack.
+        for doc in (GITEA, GITHUB):
+            job = steps(doc, "changes")
+            self.assertNotIn("github.base_ref", repr(job))
+            affected = next(s for s in job if s.get("id") == "affected")
+            self.assertEqual(affected["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
+            self.assertNotIn("BASE_REF", affected["env"])
+            text = re.search(r"pull_request\)(.*?);;", affected["run"], re.DOTALL).group(1)
+            self.assertIn('/usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
+            self.assertIn('--base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base', text)
+
+    def test_a_pull_request_is_selected_by_the_default_branchs_scripts_only(self):
         # The pull request's own code must not run before the selection, nor be the selection script: it could select nothing.
         in_checkout = re.compile(r"python3 -I (?:\./)?scripts/ci/\S+\.py")
         for doc in (GITEA, GITHUB):
@@ -470,7 +482,7 @@ class Twins(unittest.TestCase):
             for step in job[chosen + 1:]:
                 self.assertNotEqual(step.get("id"), "merge")
             text = re.search(r"pull_request\)(.*?);;", job[chosen]["run"], re.DOTALL).group(1)
-            self.assertIn('/usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
+            self.assertIn('/usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"', text)
             self.assertIn('/usr/bin/python3 -I "$base_scripts/affected.py"', text)
             self.assertIsNone(in_checkout.search(text))
             self.assertNotIn("mktemp", text)
