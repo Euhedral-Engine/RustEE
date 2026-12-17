@@ -110,9 +110,14 @@ impl SurfacePool for FakeSurfacePool {
             return;
         }
         self.free_count.fetch_add(1, Ordering::SeqCst);
-        if self.wake_armed.load(Ordering::SeqCst) && self.wake_armed.swap(false, Ordering::SeqCst) {
-            let doorbell = self.doorbell.try_claim().and_then(|guard| guard.clone());
-            if let Some(doorbell) = doorbell {
+        if self.wake_armed.load(Ordering::SeqCst)
+            && let Some(guard) = self.doorbell.try_claim()
+        {
+            let doorbell = guard.clone();
+            drop(guard);
+            if self.wake_armed.swap(false, Ordering::SeqCst)
+                && let Some(doorbell) = doorbell
+            {
                 doorbell();
             }
         }
@@ -125,7 +130,15 @@ impl SurfacePool for FakeSurfacePool {
         let Some(mut slot) = self.doorbell.try_claim() else {
             return Err(doorbell);
         };
+        let installed = doorbell.clone();
         *slot = doorbell;
+        slot.release_seq_cst();
+        if self.free_count.load(Ordering::SeqCst) > 0
+            && self.wake_armed.swap(false, Ordering::SeqCst)
+            && let Some(cb) = installed
+        {
+            cb();
+        }
         Ok(())
     }
 

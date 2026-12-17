@@ -101,6 +101,40 @@ fn fake_surface_pool_acquire_release_availability_and_doorbell_wake() {
     // Duplicate manual release does not corrupt free count.
     pool.release(slot1_idx);
     assert_eq!(pool.available(), 2);
+
+    // Installing a doorbell while armed and exhausted does not fire prematurely, fires once on
+    // release, allows re-entrant `set_wake_doorbell` inside the callback (proving the ClaimCell
+    // guard was released before invoking), and does not double-fire on a subsequent install.
+    let a = pool.try_acquire().expect("reacquire 4");
+    let b = pool.try_acquire().expect("reacquire 5");
+    assert!(pool.arm_wake());
+    let reentrant_ok = Arc::new(AtomicUsize::new(0));
+    let pool_clone = Arc::clone(&pool);
+    let reentrant_flag = Arc::clone(&reentrant_ok);
+    let wakes_clone = Arc::clone(&wakes);
+    assert!(
+        pool.set_wake_doorbell(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+            if pool_clone.set_wake_doorbell(None).is_ok() {
+                reentrant_flag.fetch_add(1, Ordering::Relaxed);
+            }
+        })))
+        .is_ok()
+    );
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    drop(a);
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    assert_eq!(reentrant_ok.load(Ordering::Relaxed), 1);
+    drop(b);
+    // Installing another doorbell while slots are free and unarmed must not spuriously fire.
+    let wakes_clone = Arc::clone(&wakes);
+    assert!(
+        pool.set_wake_doorbell(Some(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        })))
+        .is_ok()
+    );
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
 }
 
 #[test]
