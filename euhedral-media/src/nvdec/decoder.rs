@@ -20,7 +20,7 @@ use euhedral_gpu::cuda::{CudaGpu, CudaQueue, is_fault};
 use euhedral_gpu::{Gpu, GpuError, Lane, LaneEnqueue, LaneStream};
 use euhedral_graph::{Clock, LaneId, LanePool, Marker};
 use euhedral_memory::backend::Reaper;
-use euhedral_memory::cuda::{CuResult, CudaError};
+use euhedral_memory::cuda::{CUDA_ERROR_OUT_OF_MEMORY, CuResult, CudaError};
 
 use crate::bitstream::BitstreamFraming;
 use crate::completion_clock::CompletionClock;
@@ -32,7 +32,7 @@ use crate::types::{EncodedPacket, PixelFormat, Timestamp, VideoFormat};
 
 use super::config::{MAX_DECODE_SURFACES, NvdecConfig};
 use super::ffi::{
-    CUDA_ERROR_INVALID_HANDLE, CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_OUT_OF_MEMORY, CUDA_SUCCESS,
+    CUDA_ERROR_INVALID_HANDLE, CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS,
     CUDA_VIDEO_CHROMA_FORMAT_420, CUDA_VIDEO_CHROMA_FORMAT_422, CUDA_VIDEO_CHROMA_FORMAT_444,
     CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_MODE_WEAVE,
     CUDA_VIDEO_SURFACE_FORMAT_NV12, CUDA_VIDEO_SURFACE_FORMAT_NV16, CUDA_VIDEO_SURFACE_FORMAT_P016,
@@ -703,10 +703,10 @@ impl NvdecDecoder {
             // A later slice failed after the packet was accepted: report it as corrupt unless its
             // picture was already submitted. A pending end of stream is still sent.
             if first_offset > 0 {
+                self.discard_partial_picture();
                 if self.state.decodes_submitted == decodes_before {
                     out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
                 }
-                self.discard_partial_picture();
                 if self.eos_after_feed {
                     self.eos_after_feed = false;
                     if !self.eos_sent && self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0).is_ok() {
@@ -1145,8 +1145,10 @@ impl NvdecDecoder {
         }
     }
 
-    /// Drops a picture the parser holds partially after abandoned slices or a refused parse, so
-    /// a later packet's parse can neither submit it nor be blamed for it. Best effort.
+    /// Closes the picture the parser holds partially after abandoned slices or a failed parse: a
+    /// DISCONTINUITY submits it for decode under its own pts (and does nothing when none is held),
+    /// so a later packet's parse can neither submit it nor be blamed for it. Callers read
+    /// `decodes_submitted` after this call. Best effort.
     fn discard_partial_picture(&mut self) {
         if self.parser.is_null() || self.is_poisoned() {
             return;
@@ -1556,8 +1558,8 @@ impl VideoDecoder for NvdecDecoder {
                 self.parse_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
             };
             if let Err(err) = result {
-                let submitted = self.state.decodes_submitted != decodes_before;
                 self.discard_partial_picture();
+                let submitted = self.state.decodes_submitted != decodes_before;
                 if !submitted {
                     return Err((packet, err));
                 }
@@ -1578,14 +1580,11 @@ impl VideoDecoder for NvdecDecoder {
             pts: packet.pts.ticks(),
         });
         if let Err(err) = self.feed_pending_slice(out) {
-            let submitted = self.state.decodes_submitted != decodes_before;
             self.discard_partial_picture();
+            let submitted = self.state.decodes_submitted != decodes_before;
             if !submitted {
                 return Err((packet, err));
             }
-            // The tail of the packet is gone; a picture finished inside the first slice is
-            // complete and is emitted by itself.
-            out.push(DecodeOutput::Corrupt(packet.pts));
             report_accepted_error(err, out);
         }
         Ok(())
@@ -2596,10 +2595,13 @@ fn classify_parse_error(gpu: &CudaGpu, call: &'static str, code: CuResult) -> Me
     }
 }
 
-/// Reports an error of a packet that was accepted: plain corrupt data is already covered by the
-/// packet's picture output, anything else reaches the caller as `Failed`.
+/// Reports an error of a packet that was accepted. Only a terminal error reaches the caller as
+/// `Failed`; any other error is covered by the packet's own picture output.
 fn report_accepted_error(err: MediaError, out: &mut Vec<DecodeOutput>) {
-    if !matches!(err, MediaError::Corrupt(_)) {
+    if matches!(
+        err,
+        MediaError::DeviceLost(_) | MediaError::Unsupported(_) | MediaError::InvalidConfig(_)
+    ) {
         out.push(DecodeOutput::Failed(err));
     }
 }

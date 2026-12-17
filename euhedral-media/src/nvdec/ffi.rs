@@ -37,7 +37,6 @@ pub(crate) type CuvidDecodeStatus = c_uint;
 pub(crate) type CuVideoPacketFlags = c_uint;
 
 pub(crate) const CUDA_SUCCESS: CuResult = 0;
-pub(crate) const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
 pub(crate) const CUDA_ERROR_INVALID_HANDLE: CuResult = 400;
 pub(crate) const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 
