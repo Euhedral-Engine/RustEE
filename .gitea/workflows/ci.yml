@@ -825,7 +825,7 @@ jobs:
         if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_memory == 'true'
         env:
           MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the // in the labels as a path
-        run: bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=cuda::loader
+        run: bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 --test_tag_filters=gpu --test_arg=loader::tests
 
       - name: CUDA unit tests (euhedral-gpu)
         if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_gpu == 'true'

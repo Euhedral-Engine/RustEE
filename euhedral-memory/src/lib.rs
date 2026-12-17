@@ -61,6 +61,7 @@ pub mod fake;
 pub mod host;
 pub mod io;
 pub mod layout;
+pub mod loader;
 pub mod planner;
 pub mod tiers;
 #[cfg(feature = "vulkan")]

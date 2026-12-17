@@ -64,7 +64,7 @@ BAZEL_WINDOWS_RING = (
 )
 BAZEL_WINDOWS_MEMORY_CUDA_UNIT = (
     "bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
-    "--test_tag_filters=gpu --test_arg=cuda::loader"
+    "--test_tag_filters=gpu --test_arg=loader::tests"
 )
 BAZEL_WINDOWS_GPU_CUDA_UNIT = (
     "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
