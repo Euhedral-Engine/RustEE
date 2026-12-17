@@ -7,47 +7,48 @@ use std::mem::{align_of, offset_of, size_of};
 use super::{
     NV_ENC_BUFFER_FORMAT_ABGR, NV_ENC_BUFFER_FORMAT_ABGR10, NV_ENC_BUFFER_FORMAT_ARGB,
     NV_ENC_BUFFER_FORMAT_ARGB10, NV_ENC_BUFFER_FORMAT_IYUV, NV_ENC_BUFFER_FORMAT_NV12,
-    NV_ENC_BUFFER_FORMAT_YUV420_10BIT, NV_ENC_BUFFER_FORMAT_YUV444,
-    NV_ENC_BUFFER_FORMAT_YUV444_10BIT, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID,
-    NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
-    NV_ENC_ERR_DEVICE_NOT_EXIST, NV_ENC_ERR_ENCODER_BUSY, NV_ENC_ERR_INVALID_DEVICE,
-    NV_ENC_ERR_INVALID_ENCODERDEVICE, NV_ENC_ERR_INVALID_PARAM, NV_ENC_ERR_NEED_MORE_INPUT,
-    NV_ENC_ERR_NO_ENCODE_DEVICE, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_LOCK_BITSTREAM_VER,
-    NV_ENC_MAP_INPUT_RESOURCE_VER, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PIC_PARAMS_VER,
-    NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_GUIDS, NV_ENC_RC_PARAMS_VER,
-    NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER,
-    NV_ENC_SPLIT_AUTO_MODE, NV_ENC_SPLIT_DISABLE_MODE, NV_ENC_SPLIT_TWO_FORCED_MODE,
-    NV_ENC_SUCCESS, NV_ENCODE_API_FUNCTION_LIST_VER, NVENC_INFINITE_GOPLENGTH,
-    NVENCAPI_MIN_DRIVER_VERSION, NVENCAPI_VERSION, NVENCODE_LIBRARY, NvEncodeApiFunctionList,
-    NvencCodecConfig, NvencCodecPicParams, NvencConfigAv1, NvencConfigH264, NvencConfigHevc,
-    NvencConfigRaw, NvencCreateBitstreamBuffer, NvencGuid, NvencInitializeParams, NvencLib,
-    NvencLockBitstream, NvencMapInputResource, NvencOpenEncodeSessionExParams, NvencPicParams,
-    NvencPresetConfig, NvencQp, NvencRcParams, NvencReconfigureParams, NvencRegisterResource,
-    NvencSequenceParamPayload, NvencVuiParameters, codec_to_nvenc_guid, is_nvenc_device_fault,
-    multipass_to_nvenc, pixel_format_to_nvenc, preset_to_guid, split_frame_to_nvenc, status_name,
-    tuning_to_nvenc, validate_codec_pixel_format,
+    NV_ENC_BUFFER_FORMAT_NV16, NV_ENC_BUFFER_FORMAT_P210, NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+    NV_ENC_BUFFER_FORMAT_YUV444, NV_ENC_BUFFER_FORMAT_YUV444_10BIT, NV_ENC_CODEC_AV1_GUID,
+    NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG_VER,
+    NV_ENC_CREATE_BITSTREAM_BUFFER_VER, NV_ENC_ERR_DEVICE_NOT_EXIST, NV_ENC_ERR_ENCODER_BUSY,
+    NV_ENC_ERR_INVALID_DEVICE, NV_ENC_ERR_INVALID_ENCODERDEVICE, NV_ENC_ERR_INVALID_PARAM,
+    NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_ERR_NO_ENCODE_DEVICE, NV_ENC_INITIALIZE_PARAMS_VER,
+    NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_MAP_INPUT_RESOURCE_VER,
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PIC_PARAMS_VER, NV_ENC_PRESET_CONFIG_VER,
+    NV_ENC_PRESET_GUIDS, NV_ENC_RC_PARAMS_VER, NV_ENC_RECONFIGURE_PARAMS_VER,
+    NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, NV_ENC_SPLIT_AUTO_MODE,
+    NV_ENC_SPLIT_DISABLE_MODE, NV_ENC_SPLIT_TWO_FORCED_MODE, NV_ENC_SUCCESS,
+    NV_ENCODE_API_FUNCTION_LIST_VER, NVENC_INFINITE_GOPLENGTH, NVENCAPI_MIN_DRIVER_VERSION,
+    NVENCAPI_VERSION, NVENCODE_LIBRARY, NvEncodeApiFunctionList, NvencCodecConfig,
+    NvencCodecPicParams, NvencConfigAv1, NvencConfigH264, NvencConfigHevc, NvencConfigRaw,
+    NvencCreateBitstreamBuffer, NvencGuid, NvencInitializeParams, NvencLib, NvencLockBitstream,
+    NvencMapInputResource, NvencOpenEncodeSessionExParams, NvencPicParams, NvencPresetConfig,
+    NvencQp, NvencRcParams, NvencReconfigureParams, NvencRegisterResource,
+    NvencSequenceParamPayload, NvencVuiParameters, check_driver_api_version, codec_to_nvenc_guid,
+    is_nvenc_device_fault, multipass_to_nvenc, pixel_format_to_nvenc, preset_to_guid,
+    split_frame_to_nvenc, status_name, tuning_to_nvenc, validate_codec_pixel_format,
 };
 use crate::encode::{EncodePreset, EncodeTuning, MultiPassMode, SplitFrameMode};
 use crate::error::MediaError;
 use crate::types::{PixelFormat, VideoCodec};
 
 #[test]
-fn nvenc_version_macros_and_constants_match_sdk_12_1() {
-    assert_eq!(NVENCAPI_VERSION, 0x0100_000c);
-    assert_eq!(NVENCAPI_MIN_DRIVER_VERSION, 0xc1);
-    assert_eq!(NV_ENCODE_API_FUNCTION_LIST_VER, 0x7102_000c);
-    assert_eq!(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, 0x7101_000c);
-    assert_eq!(NV_ENC_PRESET_CONFIG_VER, 0xf104_000c);
-    assert_eq!(NV_ENC_CONFIG_VER, 0xf108_000c);
-    assert_eq!(NV_ENC_INITIALIZE_PARAMS_VER, 0xf106_000c);
-    assert_eq!(NV_ENC_RECONFIGURE_PARAMS_VER, 0xf101_000c);
-    assert_eq!(NV_ENC_RC_PARAMS_VER, 0x7101_000c);
-    assert_eq!(NV_ENC_PIC_PARAMS_VER, 0xf106_000c);
-    assert_eq!(NV_ENC_LOCK_BITSTREAM_VER, 0xf101_000c);
-    assert_eq!(NV_ENC_CREATE_BITSTREAM_BUFFER_VER, 0x7101_000c);
-    assert_eq!(NV_ENC_REGISTER_RESOURCE_VER, 0x7104_000c);
-    assert_eq!(NV_ENC_MAP_INPUT_RESOURCE_VER, 0x7104_000c);
-    assert_eq!(NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, 0x7101_000c);
+fn nvenc_version_macros_and_constants_match_sdk_13_0() {
+    assert_eq!(NVENCAPI_VERSION, 0x0000_000d);
+    assert_eq!(NVENCAPI_MIN_DRIVER_VERSION, 0xd0);
+    assert_eq!(NV_ENCODE_API_FUNCTION_LIST_VER, 0x7002_000d);
+    assert_eq!(NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, 0x7001_000d);
+    assert_eq!(NV_ENC_PRESET_CONFIG_VER, 0xf005_000d);
+    assert_eq!(NV_ENC_CONFIG_VER, 0xf009_000d);
+    assert_eq!(NV_ENC_INITIALIZE_PARAMS_VER, 0xf007_000d);
+    assert_eq!(NV_ENC_RECONFIGURE_PARAMS_VER, 0xf002_000d);
+    assert_eq!(NV_ENC_RC_PARAMS_VER, 0x7001_000d);
+    assert_eq!(NV_ENC_PIC_PARAMS_VER, 0xf007_000d);
+    assert_eq!(NV_ENC_LOCK_BITSTREAM_VER, 0xf002_000d);
+    assert_eq!(NV_ENC_CREATE_BITSTREAM_BUFFER_VER, 0x7001_000d);
+    assert_eq!(NV_ENC_REGISTER_RESOURCE_VER, 0x7005_000d);
+    assert_eq!(NV_ENC_MAP_INPUT_RESOURCE_VER, 0x7004_000d);
+    assert_eq!(NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, 0x7001_000d);
     assert_eq!(NVENC_INFINITE_GOPLENGTH, u32::MAX);
 
     #[cfg(windows)]
@@ -110,7 +111,10 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencRcParams, lookahead_depth), 90);
         assert_eq!(offset_of!(NvencRcParams, qp_map_mode), 96);
         assert_eq!(offset_of!(NvencRcParams, multi_pass), 100);
-        assert_eq!(offset_of!(NvencRcParams, reserved), 112);
+        assert_eq!(offset_of!(NvencRcParams, lookahead_level), 112);
+        assert_eq!(offset_of!(NvencRcParams, view_bitrate_ratios), 116);
+        assert_eq!(offset_of!(NvencRcParams, reserved3), 123);
+        assert_eq!(offset_of!(NvencRcParams, reserved1), 124);
 
         assert_eq!(size_of::<NvencVuiParameters>(), 112);
         assert_eq!(align_of::<NvencVuiParameters>(), 4);
@@ -129,7 +133,10 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencConfigH264, intra_refresh_cnt), 56);
         assert_eq!(offset_of!(NvencConfigH264, vui_parameters), 72);
         assert_eq!(offset_of!(NvencConfigH264, chroma_format_idc), 192);
-        assert_eq!(offset_of!(NvencConfigH264, reserved1), 212);
+        assert_eq!(offset_of!(NvencConfigH264, output_bit_depth), 212);
+        assert_eq!(offset_of!(NvencConfigH264, input_bit_depth), 216);
+        assert_eq!(offset_of!(NvencConfigH264, tf_level), 220);
+        assert_eq!(offset_of!(NvencConfigH264, reserved1), 224);
         assert_eq!(offset_of!(NvencConfigH264, reserved2), 1280);
 
         assert_eq!(size_of::<NvencConfigHevc>(), 1560);
@@ -139,7 +146,16 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencConfigHevc, intra_refresh_period), 24);
         assert_eq!(offset_of!(NvencConfigHevc, intra_refresh_cnt), 28);
         assert_eq!(offset_of!(NvencConfigHevc, vui_parameters), 64);
-        assert_eq!(offset_of!(NvencConfigHevc, reserved1), 192);
+        assert_eq!(offset_of!(NvencConfigHevc, tf_level), 192);
+        assert_eq!(
+            offset_of!(NvencConfigHevc, disable_deblocking_filter_idc),
+            196
+        );
+        assert_eq!(offset_of!(NvencConfigHevc, output_bit_depth), 200);
+        assert_eq!(offset_of!(NvencConfigHevc, input_bit_depth), 204);
+        assert_eq!(offset_of!(NvencConfigHevc, num_temporal_layers), 208);
+        assert_eq!(offset_of!(NvencConfigHevc, num_views), 212);
+        assert_eq!(offset_of!(NvencConfigHevc, reserved1), 216);
         assert_eq!(offset_of!(NvencConfigHevc, reserved2), 1048);
 
         assert_eq!(size_of::<NvencConfigAv1>(), 1552);
@@ -153,8 +169,14 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencConfigAv1, matrix_coefficients), 76);
         assert_eq!(offset_of!(NvencConfigAv1, color_range), 80);
         assert_eq!(offset_of!(NvencConfigAv1, film_grain_params), 96);
-        assert_eq!(offset_of!(NvencConfigAv1, reserved1), 112);
-        assert_eq!(offset_of!(NvencConfigAv1, reserved2), 1056);
+        assert_eq!(offset_of!(NvencConfigAv1, reserved2), 44);
+        assert_eq!(offset_of!(NvencConfigAv1, output_bit_depth), 112);
+        assert_eq!(offset_of!(NvencConfigAv1, input_bit_depth), 116);
+        assert_eq!(offset_of!(NvencConfigAv1, ltr_num_frames), 120);
+        assert_eq!(offset_of!(NvencConfigAv1, num_temporal_layers), 124);
+        assert_eq!(offset_of!(NvencConfigAv1, tf_level), 128);
+        assert_eq!(offset_of!(NvencConfigAv1, reserved1), 132);
+        assert_eq!(offset_of!(NvencConfigAv1, reserved3), 1056);
 
         assert_eq!(size_of::<NvencCodecConfig>(), 1792);
         assert_eq!(align_of::<NvencCodecConfig>(), 8);
@@ -172,10 +194,11 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(size_of::<NvencPresetConfig>(), 5128);
         assert_eq!(align_of::<NvencPresetConfig>(), 8);
         assert_eq!(offset_of!(NvencPresetConfig, preset_cfg), 8);
+        assert_eq!(offset_of!(NvencPresetConfig, reserved), 4);
         assert_eq!(offset_of!(NvencPresetConfig, reserved1), 3592);
         assert_eq!(offset_of!(NvencPresetConfig, reserved2), 4616);
 
-        assert_eq!(size_of::<NvencInitializeParams>(), 1808);
+        assert_eq!(size_of::<NvencInitializeParams>(), 1800);
         assert_eq!(align_of::<NvencInitializeParams>(), 8);
         assert_eq!(offset_of!(NvencInitializeParams, encode_guid), 4);
         assert_eq!(offset_of!(NvencInitializeParams, preset_guid), 20);
@@ -186,12 +209,15 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencInitializeParams, max_encode_width), 96);
         assert_eq!(offset_of!(NvencInitializeParams, tuning_info), 136);
         assert_eq!(offset_of!(NvencInitializeParams, buffer_format), 140);
-        assert_eq!(offset_of!(NvencInitializeParams, reserved), 152);
-        assert_eq!(offset_of!(NvencInitializeParams, reserved2), 1296);
+        assert_eq!(offset_of!(NvencInitializeParams, reserved), 76);
+        assert_eq!(offset_of!(NvencInitializeParams, reserved1), 152);
+        assert_eq!(offset_of!(NvencInitializeParams, reserved2), 1288);
 
-        assert_eq!(size_of::<NvencReconfigureParams>(), 1824);
+        assert_eq!(size_of::<NvencReconfigureParams>(), 1816);
         assert_eq!(align_of::<NvencReconfigureParams>(), 8);
+        assert_eq!(offset_of!(NvencReconfigureParams, reserved), 4);
         assert_eq!(offset_of!(NvencReconfigureParams, re_init_encode_params), 8);
+        assert_eq!(offset_of!(NvencReconfigureParams, reserved2), 1812);
 
         assert_eq!(size_of::<NvencCreateBitstreamBuffer>(), 776);
         assert_eq!(align_of::<NvencCreateBitstreamBuffer>(), 8);
@@ -207,7 +233,8 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencRegisterResource, buffer_format), 40);
         assert_eq!(offset_of!(NvencRegisterResource, buffer_usage), 44);
         assert_eq!(offset_of!(NvencRegisterResource, input_fence_point), 48);
-        assert_eq!(offset_of!(NvencRegisterResource, reserved1), 64);
+        assert_eq!(offset_of!(NvencRegisterResource, chroma_offset_in), 64);
+        assert_eq!(offset_of!(NvencRegisterResource, reserved1), 72);
         assert_eq!(offset_of!(NvencRegisterResource, reserved2), 1048);
 
         assert_eq!(size_of::<NvencMapInputResource>(), 1544);
@@ -218,7 +245,7 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencMapInputResource, reserved1), 36);
         assert_eq!(offset_of!(NvencMapInputResource, reserved2), 1040);
 
-        assert_eq!(size_of::<NvencCodecPicParams>(), 1552);
+        assert_eq!(size_of::<NvencCodecPicParams>(), 1544);
         assert_eq!(align_of::<NvencCodecPicParams>(), 8);
 
         assert_eq!(size_of::<NvencPicParams>(), 3360);
@@ -230,21 +257,26 @@ fn nvenc_structs_match_64bit_abi() {
         assert_eq!(offset_of!(NvencPicParams, output_bitstream), 48);
         assert_eq!(offset_of!(NvencPicParams, buffer_fmt), 64);
         assert_eq!(offset_of!(NvencPicParams, codec_pic_params), 80);
-        assert_eq!(offset_of!(NvencPicParams, me_hint_counts_per_block), 1632);
+        assert_eq!(offset_of!(NvencPicParams, me_hint_counts_per_block), 1624);
+        assert_eq!(offset_of!(NvencPicParams, me_external_hints), 1656);
+        assert_eq!(offset_of!(NvencPicParams, reserved2), 1664);
+        assert_eq!(offset_of!(NvencPicParams, reserved5), 1696);
         assert_eq!(offset_of!(NvencPicParams, qp_delta_map), 1712);
         assert_eq!(offset_of!(NvencPicParams, reserved3), 1768);
-        assert_eq!(offset_of!(NvencPicParams, reserved4), 2904);
+        assert_eq!(offset_of!(NvencPicParams, reserved4), 1732);
+        assert_eq!(offset_of!(NvencPicParams, reserved6), 2904);
 
-        assert_eq!(size_of::<NvencLockBitstream>(), 1552);
+        assert_eq!(size_of::<NvencLockBitstream>(), 1544);
         assert_eq!(align_of::<NvencLockBitstream>(), 8);
         assert_eq!(offset_of!(NvencLockBitstream, output_bitstream), 8);
         assert_eq!(offset_of!(NvencLockBitstream, bitstream_size_in_bytes), 36);
         assert_eq!(offset_of!(NvencLockBitstream, bitstream_buffer_ptr), 56);
         assert_eq!(offset_of!(NvencLockBitstream, picture_type), 64);
         assert_eq!(offset_of!(NvencLockBitstream, frame_idx_display), 128);
+        assert_eq!(offset_of!(NvencLockBitstream, reserved), 116);
         assert_eq!(offset_of!(NvencLockBitstream, reserved1), 132);
-        assert_eq!(offset_of!(NvencLockBitstream, reserved2), 1016);
-        assert_eq!(offset_of!(NvencLockBitstream, reserved_internal), 1520);
+        assert_eq!(offset_of!(NvencLockBitstream, reserved2), 1008);
+        assert_eq!(offset_of!(NvencLockBitstream, reserved_internal), 1512);
 
         assert_eq!(size_of::<NvencSequenceParamPayload>(), 1544);
         assert_eq!(align_of::<NvencSequenceParamPayload>(), 8);
@@ -432,6 +464,29 @@ fn nvenc_guid_and_enum_mappings_match_sdk() {
             "expected H.264 to refuse 10-bit {unsupported_h264:?}"
         );
     }
+    assert_eq!(NV_ENC_BUFFER_FORMAT_NV16, 0x4000_0001);
+    assert_eq!(NV_ENC_BUFFER_FORMAT_P210, 0x4000_0002);
+    assert_eq!(
+        pixel_format_to_nvenc(PixelFormat::Nv16),
+        Ok(NV_ENC_BUFFER_FORMAT_NV16)
+    );
+    assert_eq!(
+        pixel_format_to_nvenc(PixelFormat::P210),
+        Ok(NV_ENC_BUFFER_FORMAT_P210)
+    );
+    assert!(validate_codec_pixel_format(VideoCodec::H264, PixelFormat::Nv16).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::H264, PixelFormat::P210).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Nv16).is_ok());
+    assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::P210).is_ok());
+    for av1_422 in [PixelFormat::Nv16, PixelFormat::P210] {
+        assert!(
+            matches!(
+                validate_codec_pixel_format(VideoCodec::Av1, av1_422),
+                Err(MediaError::Unsupported(_))
+            ),
+            "expected AV1 to refuse 4:2:2 {av1_422:?}"
+        );
+    }
     assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::P010).is_ok());
     assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Rgba10).is_ok());
     assert!(validate_codec_pixel_format(VideoCodec::Hevc, PixelFormat::Bgra10).is_ok());
@@ -553,13 +608,12 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
         hevc.encode_codec_config.hevc.set_repeat_spspps(true);
         hevc.encode_codec_config.hevc.set_enable_intra_refresh(true);
         hevc.encode_codec_config.hevc.set_chroma_format_idc(1);
-        hevc.encode_codec_config.hevc.set_pixel_bit_depth_minus8(2);
         hevc.encode_codec_config
             .hevc
             .set_output_recovery_point_sei(true);
         assert_eq!(
             hevc.encode_codec_config.hevc.flags,
-            (1 << 7) | (1 << 8) | (1 << 9) | (2 << 11) | (1 << 18)
+            (1 << 7) | (1 << 8) | (1 << 9) | (1 << 18)
         );
         hevc.encode_codec_config
             .hevc
@@ -567,10 +621,7 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
         hevc.encode_codec_config
             .hevc
             .set_output_recovery_point_sei(false);
-        assert_eq!(
-            hevc.encode_codec_config.hevc.flags,
-            (1 << 7) | (1 << 9) | (2 << 11)
-        );
+        assert_eq!(hevc.encode_codec_config.hevc.flags, (1 << 7) | (1 << 9));
     }
 
     let mut av1 = NvencConfigRaw::default();
@@ -581,18 +632,26 @@ fn nvenc_bitfield_helpers_set_exact_bits() {
         av1.encode_codec_config.av1.set_repeat_seq_hdr(true);
         av1.encode_codec_config.av1.set_enable_intra_refresh(true);
         av1.encode_codec_config.av1.set_chroma_format_idc(1);
-        av1.encode_codec_config
-            .av1
-            .set_input_pixel_bit_depth_minus8(2);
-        av1.encode_codec_config.av1.set_pixel_bit_depth_minus8(2);
         assert_eq!(
             av1.encode_codec_config.av1.flags,
-            (1 << 5) | (1 << 6) | (1 << 7) | (2 << 12) | (2 << 15)
+            (1 << 5) | (1 << 6) | (1 << 7)
         );
         av1.encode_codec_config.av1.set_enable_intra_refresh(false);
-        assert_eq!(
-            av1.encode_codec_config.av1.flags,
-            (1 << 5) | (1 << 7) | (2 << 12) | (2 << 15)
+        assert_eq!(av1.encode_codec_config.av1.flags, (1 << 5) | (1 << 7));
+    }
+}
+
+#[test]
+fn nvenc_driver_below_api_13_0_is_refused_as_unsupported() {
+    assert!(check_driver_api_version(0xd0).is_ok());
+    assert!(check_driver_api_version(0xd1).is_ok());
+    for old in [0xc1, 0xcf, 0x00] {
+        let Err(MediaError::Unsupported(message)) = check_driver_api_version(old) else {
+            panic!("driver API {old:#x} must be refused as Unsupported");
+        };
+        assert!(
+            message.contains("13.0"),
+            "refusal must name the needed API version: {message}"
         );
     }
 }

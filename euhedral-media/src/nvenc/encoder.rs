@@ -1016,8 +1016,10 @@ impl VideoEncoder for NvencEncoder {
 
         let mut reconf = Box::new(NvencReconfigureParams {
             version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            reserved: 0,
             re_init_encode_params: *next_init,
             flags: 0,
+            reserved2: 0,
         });
         let started = Instant::now();
         #[allow(unsafe_code)]

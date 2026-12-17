@@ -422,6 +422,8 @@ fn public_codec_and_pixel_format_helpers_match_expected_discriminants() {
     assert_eq!(pixel_format_to_cuda(PixelFormat::Yuv444P10), Ok(3));
     assert_eq!(pixel_format_to_cuda(PixelFormat::P012), Ok(1));
     assert_eq!(pixel_format_to_cuda(PixelFormat::Yuv444P12), Ok(3));
+    assert_eq!(pixel_format_to_cuda(PixelFormat::Nv16), Ok(4));
+    assert_eq!(pixel_format_to_cuda(PixelFormat::P210), Ok(5));
     for unsupported in [
         PixelFormat::Rgba8,
         PixelFormat::Bgra8,
@@ -463,6 +465,20 @@ fn surface_layout_with_pitch_handles_aligned_and_odd_dimensions() {
     assert_eq!(uv.pitch(), 512);
     assert_eq!(uv.row_bytes(), 64);
     assert_eq!(uv.rows(), 24);
+
+    // 4:2:2 chroma keeps the full luma height; P210 carries 16-bit words.
+    let nv16 = SurfaceLayout::with_pitch(63, 47, PixelFormat::Nv16, 512).expect("NV16 layout");
+    let uv = nv16.pitched.plane(1).expect("NV16 UV plane");
+    assert_eq!(nv16.pitched.plane(0).expect("Y plane").row_bytes(), 63);
+    assert_eq!((uv.offset(), uv.row_bytes(), uv.rows()), (512 * 47, 64, 47));
+    let p210 = SurfaceLayout::with_pitch(63, 47, PixelFormat::P210, 512).expect("P210 layout");
+    let uv = p210.pitched.plane(1).expect("P210 UV plane");
+    assert_eq!(p210.pitched.plane(0).expect("Y plane").row_bytes(), 126);
+    assert_eq!(
+        (uv.offset(), uv.row_bytes(), uv.rows()),
+        (512 * 47, 128, 47)
+    );
+    assert_eq!(p210.pitched.total_bytes(), 512 * 47 * 2);
 
     assert!(matches!(
         SurfaceLayout::with_pitch(63, 47, PixelFormat::Nv12, 63),

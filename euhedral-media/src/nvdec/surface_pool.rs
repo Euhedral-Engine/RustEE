@@ -699,7 +699,7 @@ impl SurfacePool for CudaSurfacePool {
     }
 }
 
-fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaError> {
+pub(crate) fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaError> {
     let w = usize::try_from(spec.width).map_err(|_| {
         MediaError::InvalidConfig(format!("surface width {} overflows usize", spec.width))
     })?;
@@ -712,11 +712,20 @@ fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaE
             let rows = h.checked_add(h.div_ceil(2));
             (uv_row.map(|uv| w.max(uv)), rows)
         }
+        PixelFormat::Nv16 => {
+            let uv_row = w.div_ceil(2).checked_mul(2);
+            (uv_row.map(|uv| w.max(uv)), h.checked_mul(2))
+        }
         PixelFormat::P010 | PixelFormat::P012 => {
             let y_row = w.checked_mul(2);
             let uv_row = w.div_ceil(2).checked_mul(4);
             let rows = h.checked_add(h.div_ceil(2));
             (y_row.zip(uv_row).map(|(y, uv)| y.max(uv)), rows)
+        }
+        PixelFormat::P210 => {
+            let y_row = w.checked_mul(2);
+            let uv_row = w.div_ceil(2).checked_mul(4);
+            (y_row.zip(uv_row).map(|(y, uv)| y.max(uv)), h.checked_mul(2))
         }
         PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgba10 | PixelFormat::Bgra10 => {
             (w.checked_mul(4), Some(h))
