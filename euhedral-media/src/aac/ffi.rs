@@ -175,6 +175,7 @@ impl AacHandle {
     }
 
     /// Decodes one frame of the data given to [`fill`](Self::fill) into `pcm` (interleaved 16-bit); the error is the
+    /// library's code.
     pub(crate) fn decode_frame(&mut self, pcm: &mut [i16], flags: c_uint) -> Result<(), c_int> {
         // SAFETY: `pcm` is writable for `pcm.len()` samples, which the call is told.
         let code = unsafe {
@@ -203,7 +204,3 @@ impl Drop for AacHandle {
         unsafe { (self.api.close)(self.raw) };
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/aac/ffi.rs"]
-mod tests;

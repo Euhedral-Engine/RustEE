@@ -84,7 +84,8 @@ impl AacConfig {
 #[derive(Debug)]
 pub struct AacDecoder {
     api: AacApi,
-    handle: AacHandle,
+    /// The library decoder; absent only after a restart that could not reopen it (the next packet retries).
+    handle: Option<AacHandle>,
     transport: c_int,
     /// The AudioSpecificConfig bytes of a raw stream.
     asc: Option<Vec<u8>>,
@@ -139,7 +140,7 @@ impl AacDecoder {
         let handle = Self::open_handle(api, transport, asc.as_deref())?;
         Ok(Self {
             api,
-            handle,
+            handle: Some(handle),
             transport,
             asc,
             stage,
@@ -191,15 +192,28 @@ impl AacDecoder {
         self.damaged.reset();
     }
 
-    /// Returns the library decoder to its initial state, as for the start of a new stream, and forgets the stream
-    /// parameters an ADTS stream fixed when `forget_parameters` is set.
+    /// Returns the decoder to its initial state, as for the start of a new stream: the old library handle is dropped, the
+    /// position is forgotten, and the stream parameters an ADTS stream fixed are forgotten when `forget_parameters` is
+    /// set. Then the library is reopened; when that fails the decoder holds no handle and the next packet tries again.
     fn restart(&mut self, forget_parameters: bool) -> Result<(), MediaError> {
-        self.handle = Self::open_handle(self.api, self.transport, self.asc.as_deref())?;
+        self.handle = None;
         self.end = None;
         if forget_parameters && self.adts.take().is_some() {
             self.rate = None;
             // An empty layout is always accepted.
             let _ = self.stage.set_native(AudioLayout::default());
+        }
+        self.reopen()
+    }
+
+    /// Opens the library decoder when there is none.
+    fn reopen(&mut self) -> Result<(), MediaError> {
+        if self.handle.is_none() {
+            self.handle = Some(Self::open_handle(
+                self.api,
+                self.transport,
+                self.asc.as_deref(),
+            )?);
         }
         Ok(())
     }
@@ -256,6 +270,8 @@ impl AacDecoder {
     ) -> Result<(), MediaError> {
         let rest = self
             .handle
+            .as_mut()
+            .ok_or_else(no_handle)?
             .fill(data)
             .map_err(|code| driver_error("aacDecoder_Fill", code))?;
         if rest != 0 {
@@ -269,6 +285,8 @@ impl AacDecoder {
         let mut rate = 0;
         for _ in 0..checked.frames {
             self.handle
+                .as_mut()
+                .ok_or_else(no_handle)?
                 .decode_frame(&mut self.pcm, 0)
                 .map_err(|code| corrupt_error("aacDecoder_DecodeFrame", code))?;
             let (block_rate, frames) = self.take_block(checked.pts, frames_total, blocks)?;
@@ -293,6 +311,8 @@ impl AacDecoder {
     ) -> Result<(u32, u32), MediaError> {
         let info = self
             .handle
+            .as_ref()
+            .ok_or_else(no_handle)?
             .stream_info()
             .ok_or_else(|| MediaError::Driver {
                 call: "aacDecoder_GetStreamInfo",
@@ -384,12 +404,17 @@ impl AudioDecoder for AacDecoder {
     /// A packet that passes those checks and that the library then rejects is consumed as damaged: no audio is
     /// emitted for it, [`damaged_packets`](Self::damaged_packets) counts it, the library restarts so the next packet
     /// decodes as the start of a new stream, and `decode` returns `Ok`. The one exception is a restart that itself
-    /// fails (the library cannot be reopened): the packet comes back with that error and is not counted.
+    /// fails (the library cannot be reopened): the decoder is then back at the start of a stream with no library
+    /// decoder, the packet is not counted and comes back with that error, and every later packet first tries to reopen
+    /// the library (refused untouched while that fails).
     fn decode(
         &mut self,
         packet: EncodedPacket,
         out: &mut Vec<PcmBlock>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
+        if let Err(err) = self.reopen() {
+            return Err((packet, err));
+        }
         let checked = match self.check_packet(&packet) {
             Ok(checked) => checked,
             Err(err) => return Err((packet, err)),
@@ -399,11 +424,12 @@ impl AudioDecoder for AacDecoder {
         match self.decode_frames(packet.data.as_slice(), &checked, &mut blocks) {
             Ok(()) => out.append(&mut blocks),
             Err(_) => {
-                self.damaged
-                    .record_duration(started.elapsed(), DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS);
+                let spent = started.elapsed();
                 if let Err(err) = self.restart(checked.first) {
                     return Err((packet, err));
                 }
+                self.damaged
+                    .record_duration(spent, DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS);
             }
         }
         Ok(())
@@ -413,7 +439,12 @@ impl AudioDecoder for AacDecoder {
     /// starts a stream (an ADTS stream fixes its parameters again).
     fn flush(&mut self, out: &mut Vec<PcmBlock>) -> Result<(), MediaError> {
         let drained = match self.end.take() {
-            Some((end, _)) if self.handle.decode_frame(&mut self.pcm, FLUSH).is_ok() => {
+            Some((end, _))
+                if self
+                    .handle
+                    .as_mut()
+                    .is_some_and(|h| h.decode_frame(&mut self.pcm, FLUSH).is_ok()) =>
+            {
                 let mut blocks = Vec::new();
                 self.take_block(end, 0, &mut blocks)
                     .map(|_| out.append(&mut blocks))
@@ -447,16 +478,15 @@ fn driver_error(call: &'static str, code: i32) -> MediaError {
     }
 }
 
-/// A library error while decoding data: everything but running out of memory (code 2) is the data's fault.
+/// A library error while decoding data: the data's fault.
 fn corrupt_error(call: &'static str, code: i32) -> MediaError {
-    const AAC_DEC_OUT_OF_MEMORY: i32 = 2;
-    if code == AAC_DEC_OUT_OF_MEMORY {
-        driver_error(call, code)
-    } else {
-        MediaError::Corrupt(format!(
-            "{call} rejected the packet (libfdk-aac error 0x{code:x})"
-        ))
-    }
+    MediaError::Corrupt(format!(
+        "{call} rejected the packet (libfdk-aac error 0x{code:x})"
+    ))
+}
+
+fn no_handle() -> MediaError {
+    MediaError::Unsupported("the libfdk-aac decoder is not open".into())
 }
 
 /// Checks every ADTS frame of `data` before the library sees it: whole frames back to back, none truncated, none
