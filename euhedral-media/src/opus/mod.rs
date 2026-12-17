@@ -96,6 +96,7 @@ impl OpusDecoder {
                 config.sample_format
             )));
         }
+        head.validate()?;
         let stage = OutputStage::new(
             config.downmix,
             config.input_time_base,

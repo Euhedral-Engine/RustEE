@@ -1658,6 +1658,12 @@ class Bazel(unittest.TestCase):
                 '/usr/bin/python3 -I scripts/ci/check_vendored_module.py /registry .\n',
             },
         ] + BAZEL_STEPS
+        # The live audio tests need the libraries only the Gitea runner attaches, so they run in a Gitea-only step
+        # right after the shared `bazel test //...`.
+        at = next(i for i, s in enumerate(gitea) if s.get("name") == "Bazel test") + 1
+        audio = step(GITEA, "bazel", "Bazel audio decoder tests (gitea)")
+        self.assertIn("//euhedral-media:audio_decoders_test --config=ci --config=audio", audio["run"])
+        gitea.insert(at, audio)
         github = [
             CHECKOUT,
             {

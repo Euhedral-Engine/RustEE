@@ -1,4 +1,6 @@
 use super::*;
+use std::ffi::OsString;
+use std::path::Path;
 
 /// A library every process of the platform can load, a function it exports, and the file names (lower case,
 /// substrings) the function's code may be in. On Windows `GetCurrentProcessId` may be a forwarder to
@@ -36,15 +38,6 @@ fn a_name_with_a_nul_is_an_error() {
 }
 
 #[test]
-fn the_driver_library_is_found_or_reported_by_name() {
-    // With no driver installed this is the skip path of every device test: an error, never a panic.
-    match open(DRIVER_LIBRARY) {
-        Ok(lib) => assert!(!lib.symbol(c"cuInit").is_null()),
-        Err(e) => assert!(e.starts_with(DRIVER_LIBRARY), "{e}"),
-    }
-}
-
-#[test]
 fn a_missing_symbol_is_named() {
     let lib = open(SYSTEM.0).unwrap();
     assert!(lib.symbol(c"euhedral_no_such_symbol").is_null());
@@ -65,4 +58,60 @@ fn a_symbol_is_found_and_its_file_is_the_library() {
 #[test]
 fn an_address_outside_any_library_has_no_file() {
     assert_eq!(Library::file_of(std::ptr::null_mut()), None);
+}
+
+#[test]
+fn an_explicit_path_is_the_only_candidate() {
+    let got = search_candidates(
+        Some(Path::new("/opt/x/libfoo.so")),
+        Some("/env/libfoo.so".into()),
+        "libfoo.so.1",
+    );
+    assert_eq!(got.unwrap(), vec!["/opt/x/libfoo.so".to_owned()]);
+}
+
+#[test]
+fn the_environment_path_comes_before_the_default_name() {
+    let got = search_candidates(None, Some("/env/libfoo.so".into()), "libfoo.so.1").unwrap();
+    assert_eq!(
+        got,
+        vec!["/env/libfoo.so".to_owned(), "libfoo.so.1".to_owned()]
+    );
+}
+
+#[test]
+fn an_unset_or_empty_environment_leaves_the_default_name() {
+    assert_eq!(
+        search_candidates(None, None, "libfoo.so.1").unwrap(),
+        vec!["libfoo.so.1".to_owned()]
+    );
+    assert_eq!(
+        search_candidates(None, Some(OsString::new()), "libfoo.so.1").unwrap(),
+        vec!["libfoo.so.1".to_owned()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStringExt;
+    let path = std::path::PathBuf::from(OsString::from_vec(vec![b'/', 0xFF, 0xFE]));
+    assert!(search_candidates(Some(&path), None, "x").is_err());
+}
+
+#[test]
+fn the_first_candidate_that_loads_wins_and_every_failure_is_reported() {
+    let names = ["/nonexistent/euhedral-a.so".to_owned(), SYSTEM.0.to_owned()];
+    // SAFETY: a system library.
+    assert!(unsafe { open_first(&names) }.is_ok());
+    let names = [
+        "/nonexistent/euhedral-a.so".to_owned(),
+        "/nonexistent/euhedral-b.so".to_owned(),
+    ];
+    // SAFETY: neither exists.
+    let err = unsafe { open_first(&names) }.unwrap_err();
+    assert!(
+        err.contains("euhedral-a") && err.contains("euhedral-b"),
+        "{err}"
+    );
 }

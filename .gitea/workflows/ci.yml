@@ -707,6 +707,17 @@ jobs:
         if: needs.changes.outputs.any == 'true'
         run: bazel test //... --config=ci
 
+      # The live audio decoder tests need the libraries the `arbiter-docker-bazel` runner attaches read-only at
+      # /ci-dependencies, and fail when they are missing (EUHEDRAL_AUDIO_REQUIRED=1 in `--config=audio`). The hash of the
+      # libraries keys the test cache, which does not see that folder. GitHub's hosted runners have no such folder.
+      - name: Bazel audio decoder tests (gitea)
+        if: needs.changes.outputs.any == 'true'
+        run: |
+          audio=/ci-dependencies/audio/lib
+          EUHEDRAL_AUDIO_LIBS_SHA="$(cat "$audio/libfdk-aac.so.2" "$audio/libopus.so.0" 2>/dev/null | sha256sum | cut -d' ' -f1)"
+          export EUHEDRAL_AUDIO_LIBS_SHA
+          bazel test //euhedral-media:audio_decoders_test --config=ci --config=audio
+
       # forge's C7, the query of build/scripts/check-repo.sh (the `check-repo` job skips it): every target tagged gpu is also
       # tagged external, so no configuration caches a device result. A failed query fails the step.
       - name: Every gpu target is also external (C7)

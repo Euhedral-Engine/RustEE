@@ -49,12 +49,16 @@ fn samples(block: &PcmBlock) -> Vec<f32> {
     let bytes = block.data.as_slice();
     match block.format {
         SampleFormat::I16Interleaved => bytes
-            .chunks_exact(2)
-            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from(i16::from_le_bytes(*c)) / 32768.0)
             .collect(),
         SampleFormat::F32Interleaved => bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect(),
         other => panic!("unexpected format {other:?}"),
     }
@@ -200,6 +204,8 @@ fn aac_adts_decodes_every_fixture_with_layout_timestamps_and_tones() {
             .collect();
         let mut blocks = decode_all(&mut decoder, packets);
         let before_flush = frames(&blocks);
+        assert_eq!(decoder.layout(), &parsed[0].0.layout(), "{name}");
+        assert_eq!(decoder.layout().channels(), channels, "{name}");
         let before_blocks = blocks.len();
         decoder.flush(&mut blocks).unwrap();
         // The library holds the overlap of the last frame: flush emits it as one more block continuing the stream.
@@ -217,8 +223,6 @@ fn aac_adts_decodes_every_fixture_with_layout_timestamps_and_tones() {
         decoder.flush(&mut again).unwrap();
         assert!(again.is_empty(), "{name}: a second flush drains nothing");
 
-        assert_eq!(decoder.layout(), &parsed[0].0.layout(), "{name}");
-        assert_eq!(decoder.layout().channels(), channels, "{name}");
         let mut next = 0u64;
         for block in &blocks {
             assert_eq!(
@@ -362,84 +366,212 @@ fn assert_whole_frames(blocks: &[PcmBlock], from_pts: i64, what: &str) {
     }
 }
 
+/// `frame` with its payload scrambled behind an intact ADTS header: only the library can tell.
+fn scramble(frame: &[u8]) -> Vec<u8> {
+    let mut data = frame.to_vec();
+    for (i, byte) in data.iter_mut().enumerate().skip(7) {
+        *byte ^= 0xA5 ^ (i as u8).wrapping_mul(31);
+    }
+    data
+}
+
+/// Decodes `frames` (ADTS frames numbered from `first`) one packet each.
+fn decode_frames(
+    decoder: &mut AacDecoder,
+    frames: &[(AdtsHeader, &[u8])],
+    first: usize,
+) -> Vec<PcmBlock> {
+    let packets = frames
+        .iter()
+        .enumerate()
+        .map(|(n, (_, data))| packet((first + n) as i64 * 1024, data))
+        .collect();
+    decode_all(decoder, packets)
+}
+
+fn assert_same_blocks(got: &[PcmBlock], want: &[PcmBlock], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: block count");
+    for (n, (a, b)) in got.iter().zip(want).enumerate() {
+        assert_eq!(
+            (a.pts, a.frames, a.sample_rate, a.channels),
+            (b.pts, b.frames, b.sample_rate, b.channels),
+            "{what}: block {n}"
+        );
+        assert_eq!(
+            a.data.as_slice(),
+            b.data.as_slice(),
+            "{what}: block {n} samples"
+        );
+    }
+}
+
 #[test]
-fn aac_a_packet_the_library_rejects_leaves_no_trace() {
+fn aac_a_packet_the_library_rejects_is_consumed_counted_and_restarts_the_stream() {
     let (_, bytes, rate, _) = AAC_FIXTURES[3];
     let parsed = adts_frames(bytes);
-    // Valid ADTS header, scrambled payload: only the library can tell.
-    let scramble = |frame: &[u8]| -> Vec<u8> {
-        let mut data = frame.to_vec();
-        for (i, byte) in data.iter_mut().enumerate().skip(7) {
-            *byte ^= 0xA5 ^ (i as u8).wrapping_mul(31);
-        }
-        data
-    };
     for bad_first in [true, false] {
-        let Some(mut decoder) = aac_adts(rate) else {
-            return;
-        };
-        let mut out = Vec::new();
-        if !bad_first {
-            decoder.decode(packet(0, parsed[0].1), &mut out).unwrap();
-        }
-        let start = usize::from(!bad_first);
-        let data = scramble(parsed[start].1);
-        let produced = out.len();
-        let result = decoder.decode(packet(77, &data), &mut out);
         let what = if bad_first {
             "first packet"
         } else {
             "mid-stream"
         };
-        if let Err((back, err)) = result {
-            assert!(matches!(err, MediaError::Corrupt(_)), "{what}: {err:?}");
-            assert_eq!(
-                (back.pts, back.data.as_slice()),
-                (Timestamp::new(77), &data[..]),
-                "{what}"
-            );
-            assert_eq!(out.len(), produced, "{what}: nothing appended");
-        } else {
-            panic!("{what}: the library accepted the scrambled packet");
+        let Some(mut decoder) = aac_adts(rate) else {
+            return;
+        };
+        let mut out = Vec::new();
+        let bad = usize::from(!bad_first);
+        if !bad_first {
+            decoder.decode(packet(0, parsed[0].1), &mut out).unwrap();
         }
-        // The good packets that follow decode as if the bad one had not come.
-        let mut after = Vec::new();
-        for (n, frame) in parsed.iter().enumerate().skip(start) {
-            decoder
-                .decode(packet(n as i64 * 1024, frame.1), &mut after)
-                .unwrap();
-        }
-        assert_whole_frames(&after, start as i64 * 1024, what);
-        assert_eq!(after.len(), parsed.len() - start, "{what}");
+        let produced = out.len();
+        decoder
+            .decode(packet(77, &scramble(parsed[bad].1)), &mut out)
+            .unwrap();
+        assert_eq!(
+            out.len(),
+            produced,
+            "{what}: a damaged packet emits nothing"
+        );
+        assert_eq!(decoder.damaged_packets().count, 1, "{what}");
+        // What follows equals a new decoder's output for the same packets, sample for sample.
+        let rest = &parsed[bad + 1..];
+        let after = decode_frames(&mut decoder, rest, bad + 1);
+        let Some(mut fresh) = aac_adts(rate) else {
+            return;
+        };
+        assert_same_blocks(&after, &decode_frames(&mut fresh, rest, bad + 1), what);
+        assert_eq!(
+            decoder.damaged_packets().count,
+            1,
+            "{what}: good packets are not counted"
+        );
     }
 }
 
 #[test]
-fn aac_a_rejected_first_packet_does_not_fix_the_stream_parameters() {
+fn aac_a_damaged_first_packet_does_not_fix_the_stream_parameters() {
     let (_, bytes, rate, _) = AAC_FIXTURES[3];
     let parsed = adts_frames(bytes);
     let Some(mut decoder) = aac_adts(rate) else {
         return;
     };
     // The header of a 5.1 stream at 44.1 kHz in front of a scrambled payload.
-    let mut data = adts_frames(AAC_FIXTURES[4].1)[0].1.to_vec();
-    for byte in data.iter_mut().skip(7) {
-        *byte = !*byte;
-    }
+    let damaged = scramble(adts_frames(AAC_FIXTURES[4].1)[0].1);
     let mut out = Vec::new();
-    let (back, _) = decoder.decode(packet(0, &data), &mut out).unwrap_err();
-    assert_eq!(back.data.as_slice(), &data[..]);
+    decoder.decode(packet(0, &damaged), &mut out).unwrap();
+    assert_eq!(decoder.damaged_packets().count, 1);
     assert!(
         decoder.layout().roles.is_empty(),
-        "the rejected packet fixed no layout"
+        "the damaged packet fixed no layout"
     );
-    for (n, frame) in parsed.iter().enumerate() {
-        decoder
-            .decode(packet(n as i64 * 1024, frame.1), &mut out)
-            .unwrap();
-    }
-    assert_whole_frames(&out, 0, "stereo after a rejected 5.1 packet");
+    let after = decode_frames(&mut decoder, &parsed, 0);
+    let Some(mut fresh) = aac_adts(rate) else {
+        return;
+    };
+    assert_same_blocks(
+        &after,
+        &decode_frames(&mut fresh, &parsed, 0),
+        "stereo after a damaged 5.1 packet",
+    );
     assert_eq!(decoder.layout(), &AudioLayout::stereo());
+}
+
+#[test]
+fn aac_flush_leaves_the_decoder_as_a_new_one() {
+    let (_, bytes, rate, _) = AAC_FIXTURES[3];
+    let parsed = adts_frames(bytes);
+    let Some(mut decoder) = aac_adts(rate) else {
+        return;
+    };
+    let mut out = decode_frames(&mut decoder, &parsed[..5], 0);
+    decoder.flush(&mut out).unwrap();
+    let after = decode_frames(&mut decoder, &parsed[5..], 5);
+    let Some(mut fresh) = aac_adts(rate) else {
+        return;
+    };
+    assert_same_blocks(
+        &after,
+        &decode_frames(&mut fresh, &parsed[5..], 5),
+        "after flush",
+    );
+}
+
+/// `count` ADTS frames of the mono fixture back to back.
+fn mono_frames(count: usize) -> Vec<u8> {
+    let parsed = adts_frames(AAC_FIXTURES[1].1);
+    (0..count)
+        .flat_map(|n| parsed[n % parsed.len()].1.to_vec())
+        .collect()
+}
+
+#[test]
+fn aac_packets_with_too_many_or_partial_frames_are_refused_untouched() {
+    let Some(mut decoder) = aac_adts(48_000) else {
+        return;
+    };
+    let mut out = Vec::new();
+    let mut half = mono_frames(3);
+    half.truncate(half.len() - 20);
+    let mut trailing = mono_frames(2);
+    trailing.extend_from_slice(&adts_frames(AAC_FIXTURES[1].1)[0].1[..30]);
+    for (what, data) in [
+        ("33 frames", mono_frames(33)),
+        ("truncated last frame", half),
+        ("trailing partial frame", trailing),
+    ] {
+        let (back, err) = decoder.decode(packet(9, &data), &mut out).unwrap_err();
+        assert!(matches!(err, MediaError::Corrupt(_)), "{what}: {err:?}");
+        assert_eq!(
+            (back.pts, back.data.as_slice()),
+            (Timestamp::new(9), &data[..]),
+            "{what}"
+        );
+        assert!(out.is_empty(), "{what}");
+    }
+    assert!(
+        decoder.layout().roles.is_empty(),
+        "a refused first packet fixed no layout"
+    );
+    assert_eq!(decoder.damaged_packets().count, 0);
+}
+
+#[test]
+fn aac_a_multi_frame_packet_decodes_every_frame_at_its_pts() {
+    let parsed = adts_frames(AAC_FIXTURES[1].1);
+    let Some(mut together) = aac_adts(48_000) else {
+        return;
+    };
+    let Some(mut apart) = aac_adts(48_000) else {
+        return;
+    };
+    let mut got = Vec::new();
+    together
+        .decode(packet(0, &mono_frames(4)), &mut got)
+        .unwrap();
+    assert_whole_frames(&got, 0, "four frames in one packet");
+    assert_eq!(got.len(), 4);
+    let want = decode_frames(&mut apart, &parsed[..4], 0);
+    assert_same_blocks(&got, &want, "one packet against four");
+    // The next packet continues where the four ended.
+    together
+        .decode(packet(4096, parsed[4].1), &mut got)
+        .unwrap();
+    assert_eq!(got.last().map(|b| b.pts), Some(Timestamp::new(4096)));
+}
+
+#[test]
+fn aac_output_is_not_delayed_by_the_library_limiter() {
+    let Some(mut decoder) = aac_adts(48_000) else {
+        return;
+    };
+    let blocks = decode_frames(&mut decoder, &adts_frames(AAC_FIXTURES[1].1), 0);
+    let onset = channel(&blocks, 0)
+        .iter()
+        .position(|s| s.abs() > 50.0 / 32768.0)
+        .unwrap();
+    // A reference decode of this file starts the tone at sample 282; the library's limiter, left on, delays it by
+    // 720 samples.
+    assert!(onset < 400, "the tone starts at sample {onset}");
 }
 
 #[test]
@@ -733,5 +865,18 @@ fn opus_missing_library_is_unsupported_and_named() {
     match OpusDecoder::new(config) {
         Err(MediaError::Unsupported(text)) => assert!(text.contains("libopus"), "{text}"),
         other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+#[test]
+fn opus_a_hand_built_head_with_a_short_mapping_is_refused_before_the_library() {
+    let mut head = opus_stream(OPUS_51).head;
+    head.mapping.truncate(2);
+    let mut config = OpusConfig::new(head, Rational::new(1, 48_000));
+    // Refused by the head check, so even an absent library is not reached.
+    config.library_path = Some("/nonexistent/libopus.so.0".into());
+    match OpusDecoder::new(config) {
+        Err(MediaError::InvalidConfig(text)) => assert!(text.contains("mapping"), "{text}"),
+        other => panic!("expected InvalidConfig, got {other:?}"),
     }
 }

@@ -21,20 +21,20 @@ pub(crate) fn unpack(block: &PcmBlock) -> Result<Vec<f32>, MediaError> {
     let mut out = vec![0.0f32; channels * frames];
     match block.format {
         SampleFormat::I16Interleaved => {
-            for (i, pair) in bytes.chunks_exact(2).enumerate() {
-                let v = f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0;
+            for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                let v = f32::from(i16::from_le_bytes(*pair)) / 32768.0;
                 out[(i % channels) * frames + i / channels] = v;
             }
         }
         SampleFormat::F32Interleaved => {
-            for (i, quad) in bytes.chunks_exact(4).enumerate() {
-                let v = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+            for (i, quad) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                let v = f32::from_le_bytes(*quad);
                 out[(i % channels) * frames + i / channels] = v;
             }
         }
         SampleFormat::F32Planar => {
-            for (dst, quad) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-                *dst = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+            for (dst, quad) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(*quad);
             }
         }
     }

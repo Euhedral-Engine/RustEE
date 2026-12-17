@@ -129,7 +129,7 @@ impl std::fmt::Debug for OpusHandle {
 
 impl OpusHandle {
     /// Creates a decoder at [`DECODE_RATE`] for `channels` outputs built from `streams` (of which `coupled` are
-    /// stereo) by `mapping`, which holds one entry per channel.
+    /// stereo) by `mapping`, which must hold one entry per channel (the caller checks it with `OpusHead::validate`).
     pub(crate) fn create(
         api: OpusApi,
         channels: u8,
@@ -137,7 +137,6 @@ impl OpusHandle {
         coupled: u8,
         mapping: &[u8],
     ) -> Result<Self, MediaError> {
-        debug_assert_eq!(mapping.len(), usize::from(channels));
         let mut error = 0;
         // SAFETY: `mapping` holds `channels` bytes that the call only reads; `error` is a valid out pointer.
         let raw = unsafe {

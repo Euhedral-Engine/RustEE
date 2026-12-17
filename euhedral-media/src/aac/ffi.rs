@@ -31,11 +31,9 @@ pub(crate) const TT_MP4_ADTS: c_int = 2;
 
 /// `AAC_DECODER_ERROR` values of `aacdecoder_lib.h`.
 pub(crate) const AAC_DEC_OK: c_int = 0;
-pub(crate) const AAC_DEC_NOT_ENOUGH_BITS: c_int = 0x1002;
 
-/// `AACDEC_PARAM` ids of `aacdecoder_lib.h` (checked against the library by the live tests: the limiter id by the output delay, the buffer id by a rejected packet).
+/// `AACDEC_PARAM` ids; every value in this file matches the installed `aacdecoder_lib.h` and `FDK_audio.h`.
 pub(crate) const AAC_PCM_LIMITER_ENABLE: c_int = 0x0004;
-pub(crate) const AAC_TPDEC_CLEAR_BUFFER: c_int = 0x0603;
 
 /// The first fields of `CStreamInfo`, which the library owns and the decoder only reads.
 #[repr(C)]
@@ -55,7 +53,7 @@ type SetParamFn = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 type StreamInfoFn = unsafe extern "C" fn(*mut c_void) -> *const StreamInfoHead;
 
 /// The entry points of an opened libfdk-aac. The library stays loaded for the process, so they stay valid.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct AacApi {
     open: OpenFn,
     close: CloseFn,
@@ -177,7 +175,6 @@ impl AacHandle {
     }
 
     /// Decodes one frame of the data given to [`fill`](Self::fill) into `pcm` (interleaved 16-bit); the error is the
-    /// library's code, [`AAC_DEC_NOT_ENOUGH_BITS`] when it needs more data.
     pub(crate) fn decode_frame(&mut self, pcm: &mut [i16], flags: c_uint) -> Result<(), c_int> {
         // SAFETY: `pcm` is writable for `pcm.len()` samples, which the call is told.
         let code = unsafe {

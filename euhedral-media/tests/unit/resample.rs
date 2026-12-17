@@ -27,7 +27,9 @@ fn left(blocks: &[PcmBlock]) -> Vec<f32> {
         .flat_map(|b| {
             b.data
                 .as_slice()
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         })
         .collect()
@@ -137,6 +139,7 @@ fn every_accepted_setting_works_and_every_refusal_is_early() {
             output_rate: MIN_RATE,
             filter_half_length: half,
             cutoff,
+            ..ResamplerSettings::new(MIN_RATE)
         };
         let mut resampler = Resampler::new(settings, MS).unwrap();
         let mut out = Vec::new();
@@ -164,6 +167,10 @@ fn every_accepted_setting_works_and_every_refusal_is_early() {
         },
         ResamplerSettings {
             cutoff: 1.01,
+            ..ResamplerSettings::new(48_000)
+        },
+        ResamplerSettings {
+            max_table_bytes: 0,
             ..ResamplerSettings::new(48_000)
         },
         ResamplerSettings {
@@ -233,4 +240,28 @@ fn reset_starts_a_new_stream() {
         .unwrap();
     resampler.flush(&mut out);
     assert_eq!(out.first().map(|b| b.pts), Some(Timestamp::new(900)));
+}
+
+#[test]
+fn a_first_block_whose_filter_table_is_over_the_limit_comes_back_untouched() {
+    let settings = ResamplerSettings {
+        max_table_bytes: 100_000,
+        ..ResamplerSettings::new(MIN_RATE)
+    };
+    let mut resampler = Resampler::new(settings, MS).unwrap();
+    let mut out = Vec::new();
+    // 48 kHz to 1 kHz lengthens the 16-tap half filter 48 times: far over 100 kB.
+    let (back, err) = resampler
+        .process(tone_block(48_000, 0, 480, 100.0, 0), &mut out)
+        .unwrap_err();
+    assert!(matches!(err, MediaError::InvalidConfig(_)), "{err:?}");
+    assert_eq!(
+        back.data.as_slice(),
+        tone_block(48_000, 0, 480, 100.0, 0).data.as_slice()
+    );
+    assert!(out.is_empty());
+    // A rate that needs a small table still works.
+    resampler
+        .process(tone_block(1_000, 0, 100, 10.0, 0), &mut out)
+        .unwrap();
 }

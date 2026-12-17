@@ -103,8 +103,7 @@ impl OpusHead {
                 )));
             }
         };
-        head.check_mapping()?;
-        head.layout()?;
+        head.validate()?;
         Ok(head)
     }
 
@@ -167,6 +166,26 @@ impl OpusHead {
                 "OpusHead family {family} does not hold {n} channels"
             ))),
         }
+    }
+
+    /// Checks the head as a decoder needs it: a channel count its family allows, one mapping entry per channel,
+    /// at least one stream, coupled streams at most the streams, and every mapping entry naming a decoded channel or
+    /// silence. [`parse`](Self::parse) returns only heads that pass; one built by hand is checked by
+    /// [`OpusDecoder::new`](crate::OpusDecoder::new).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::InvalidConfig`] naming the first problem.
+    pub fn validate(&self) -> Result<(), MediaError> {
+        if self.mapping.len() != usize::from(self.channels) {
+            return Err(MediaError::InvalidConfig(format!(
+                "OpusHead has {} channels but {} mapping entries",
+                self.channels,
+                self.mapping.len()
+            )));
+        }
+        self.check_mapping()?;
+        self.layout().map(|_| ())
     }
 
     fn check_mapping(&self) -> Result<(), MediaError> {

@@ -1,17 +1,56 @@
-//! The dynamic loader behind the runtime-loaded libraries (the CUDA backend, codecs): open a library by name, look up a symbol, find the file a loaded
-//! address came from. `dlopen`, `dlsym` and `dladdr` on Unix; `LoadLibraryExW`, `GetProcAddress` and
-//! `GetModuleHandleExW` with `GetModuleFileNameW` on Windows. The driver (`cuda::Driver`) and any
-//! other runtime-loaded libraries use this one type, so the two platforms differ only here.
+//! The dynamic loader behind the runtime-loaded libraries: open a library by name, look up a symbol, find the file a
+//! loaded address came from, and search for a library by an explicit path, an environment variable and a default name.
+//! `dlopen`, `dlsym` and `dladdr` on Unix; `LoadLibraryExW`, `GetProcAddress` and `GetModuleHandleExW` with
+//! `GetModuleFileNameW` on Windows. Every runtime-loaded library uses this one type, so the two platforms differ only
+//! here.
+//!
+//! Thread safety: [`Library`] is `Send + Sync`; the free functions hold no state.
 
-use std::ffi::{CStr, c_void};
-use std::path::PathBuf;
+use std::ffi::{CStr, OsString, c_void};
+use std::path::{Path, PathBuf};
 
-/// The CUDA driver library's name for the loader: `libcuda.so.1` on Unix, `nvcuda.dll` on Windows.
-pub const DRIVER_LIBRARY: &str = if cfg!(windows) {
-    "nvcuda.dll"
-} else {
-    "libcuda.so.1"
-};
+/// The library names to try, in order: only `explicit` when given, otherwise the path in `env_value` (when set and
+/// non-empty), then the platform loader's `default_name`.
+///
+/// # Errors
+///
+/// Returns a message when a path is not valid UTF-8.
+pub fn search_candidates(
+    explicit: Option<&Path>,
+    env_value: Option<OsString>,
+    default_name: &str,
+) -> Result<Vec<String>, String> {
+    let text = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("library path is not valid UTF-8: {path:?}"))
+    };
+    if let Some(path) = explicit {
+        return Ok(vec![text(path)?]);
+    }
+    let mut out = Vec::with_capacity(2);
+    if let Some(value) = env_value.filter(|v| !v.is_empty()) {
+        out.push(text(Path::new(&value))?);
+    }
+    out.push(default_name.to_owned());
+    Ok(out)
+}
+
+/// Opens the first of `candidates` that loads. The error is every candidate's failure, joined with `"; "`.
+///
+/// # Safety
+/// As [`Library::open`], for every candidate.
+pub unsafe fn open_first(candidates: &[String]) -> Result<Library, String> {
+    let mut failures = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        // SAFETY: the caller's contract covers every candidate.
+        match unsafe { Library::open(candidate) } {
+            Ok(library) => return Ok(library),
+            Err(reason) => failures.push(reason),
+        }
+    }
+    Err(failures.join("; "))
+}
 
 /// A library the loader opened. It is never closed: a driver or a compiler stays for the process, and the symbols
 /// looked up in it stay valid.

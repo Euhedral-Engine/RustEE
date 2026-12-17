@@ -32,6 +32,10 @@ pub struct ResamplerSettings {
     pub filter_half_length: u32,
     /// Cutoff as a fraction of the lower of the two Nyquist frequencies, in `0.5..=1.0`. Default `0.95`.
     pub cutoff: f32,
+    /// Largest filter table a stream may build, in bytes, in `1..=1_073_741_824`. The table grows with the ratio of
+    /// input to output rate (the filter lengthens in proportion when the rate falls); a first block whose stream
+    /// would need more comes back with an error. Default `16_777_216`.
+    pub max_table_bytes: u32,
 }
 
 impl ResamplerSettings {
@@ -41,6 +45,7 @@ impl ResamplerSettings {
             output_rate,
             filter_half_length: 16,
             cutoff: 0.95,
+            max_table_bytes: 16 * 1024 * 1024,
         }
     }
 
@@ -63,7 +68,20 @@ impl ResamplerSettings {
                 self.cutoff
             )));
         }
+        if !(1..=1 << 30).contains(&self.max_table_bytes) {
+            return Err(MediaError::InvalidConfig(format!(
+                "resampler max_table_bytes must be in 1..=1073741824, got {}",
+                self.max_table_bytes
+            )));
+        }
         Ok(())
+    }
+
+    /// Filter half-length and table size in bytes for a stream arriving at `in_rate`.
+    fn table_for(&self, in_rate: u64) -> (usize, u64) {
+        let ratio = (in_rate as f64 / f64::from(self.output_rate)).max(1.0);
+        let half = (f64::from(self.filter_half_length) * ratio).ceil() as usize;
+        (half, (PHASES + 1) * 2 * half as u64 * 4)
     }
 }
 
@@ -192,6 +210,15 @@ impl Resampler {
                 block.channels
             )));
         }
+        if self.stream.is_none() && block.sample_rate != self.settings.output_rate {
+            let (_, bytes) = self.settings.table_for(u64::from(block.sample_rate));
+            if bytes > u64::from(self.settings.max_table_bytes) {
+                return Err(MediaError::InvalidConfig(format!(
+                    "resampling {} Hz to {} Hz needs a {bytes}-byte filter table, over max_table_bytes {}",
+                    block.sample_rate, self.settings.output_rate, self.settings.max_table_bytes
+                )));
+            }
+        }
         if let Some(stream) = &self.stream
             && (u64::from(block.sample_rate) != stream.in_rate
                 || usize::from(block.channels) != stream.channels
@@ -251,8 +278,7 @@ impl Stream {
     fn new(settings: &ResamplerSettings, first: &PcmBlock) -> Self {
         let in_rate = u64::from(first.sample_rate);
         let out_rate = u64::from(settings.output_rate);
-        let ratio = (in_rate as f64 / out_rate as f64).max(1.0);
-        let half = (f64::from(settings.filter_half_length) * ratio).ceil() as usize;
+        let (half, _) = settings.table_for(in_rate);
         let cutoff = f64::from(settings.cutoff) * (out_rate as f64 / in_rate as f64).min(1.0);
         let channels = usize::from(first.channels);
         Self {
