@@ -932,7 +932,7 @@ fn fill_vui(vui: &mut NvencVuiParameters, color: crate::types::ColorInfo) {
     vui.chroma_sample_location_flag = 0;
 }
 
-fn configure_codec_specific(
+pub(crate) fn configure_codec_specific(
     codec_config: &mut NvencConfigRaw,
     config: &EncodeConfig,
     gop: u32,

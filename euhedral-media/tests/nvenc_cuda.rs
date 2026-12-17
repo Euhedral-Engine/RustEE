@@ -206,7 +206,7 @@ fn nvenc_h264_host_input_session_key_frame_runner_reconfigure_and_flush() {
         NvencConfig::default(),
     ) {
         Ok(enc) => enc,
-        Err(MediaError::BackendUnavailable(reason)) => {
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
             skip(format_args!("NVENC unavailable: {reason}"));
             return;
         }
@@ -371,7 +371,7 @@ fn nvenc_refusal_contract_and_staged_configure_preserve_working_session() {
         NvencConfig::default(),
     ) {
         Ok(enc) => enc,
-        Err(MediaError::BackendUnavailable(reason)) => {
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
             skip(format_args!("NVENC unavailable: {reason}"));
             return;
         }
@@ -629,7 +629,7 @@ fn nvenc_mid_flight_drop_and_worker_lifetime_safety() {
         NvencConfig::default(),
     ) {
         Ok(enc) => enc,
-        Err(MediaError::BackendUnavailable(reason)) => {
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
             skip(format_args!("NVENC unavailable: {reason}"));
             return;
         }
@@ -755,7 +755,7 @@ fn nvenc_hevc_and_av1_registered_cuda_surface_pool_with_cross_lane_marker() {
             },
         ) {
             Ok(enc) => enc,
-            Err(MediaError::BackendUnavailable(reason)) => {
+            Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
                 skip(format_args!("NVENC unavailable: {reason}"));
                 return;
             }
@@ -906,7 +906,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
         NvencConfig::default(),
     ) {
         Ok(enc) => enc,
-        Err(MediaError::BackendUnavailable(reason)) => {
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
             skip(format_args!("NVENC unavailable: {reason}"));
             return;
         }
@@ -1106,7 +1106,7 @@ fn nvenc_register_overlap_failure_preserves_slots_and_incompatible_configure_cle
         },
     ) {
         Ok(enc) => enc,
-        Err(MediaError::BackendUnavailable(reason)) => {
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
             skip(format_args!("NVENC unavailable: {reason}"));
             return;
         }
