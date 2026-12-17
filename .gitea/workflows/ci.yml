@@ -127,18 +127,18 @@ jobs:
         env:
           PATH: /usr/bin:/bin
           EVENT: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           BEFORE: ${{ github.event.before }}
         run: |
           case "$EVENT" in
-            # Against the merge base with the PR's base branch, which is not always main (stacked PRs).
-            # The selection script is the base branch's, copied outside the checkout: the pull request cannot edit its own selection.
+            # Against the merge base with the repository's default branch, not the PR's base: a stacked PR's run covers the whole stack.
+            # The selection script is the default branch's, copied outside the checkout: the pull request cannot edit its own selection.
             pull_request)
               base_scripts=$(
                 /usr/bin/python3 -I -c 'import tempfile; print(tempfile.mkdtemp())')
-              /usr/bin/git show "origin/$BASE_REF:scripts/ci/affected.py" > "$base_scripts/affected.py"
+              /usr/bin/git show "origin/$DEFAULT_BRANCH:scripts/ci/affected.py" > "$base_scripts/affected.py"
               /usr/bin/python3 -I "$base_scripts/affected.py" --root "$PWD" --miri-shards scripts/ci/miri-shards.json \
-                --base "origin/$BASE_REF" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
+                --base "origin/$DEFAULT_BRANCH" --head HEAD --merge-base --github-output "$GITHUB_OUTPUT" ;;
             # A push to main (Gitea's twin of this file runs on it): against the commit main was at before the push.
             push)
               if [ -n "$BEFORE" ] && [ "${BEFORE#0000}" = "$BEFORE" ]; then
