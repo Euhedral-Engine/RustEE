@@ -79,6 +79,10 @@ pub enum PixelFormat {
     Bgra10 = 8,
     /// 8-bit 4:2:0 planar Y, U, V (3 planes, half-width and half-height U and V).
     Iyuv = 9,
+    /// 12-bit (MSB-aligned in 16-bit words) 4:2:0 semi-planar Y + interleaved UV.
+    P012 = 10,
+    /// 12-bit (MSB-aligned in 16-bit words) 4:4:4 planar Y, U, V (3 planes).
+    Yuv444P12 = 11,
 }
 
 impl PixelFormat {
@@ -101,6 +105,8 @@ impl PixelFormat {
             7 => Some(Self::Rgba10),
             8 => Some(Self::Bgra10),
             9 => Some(Self::Iyuv),
+            10 => Some(Self::P012),
+            11 => Some(Self::Yuv444P12),
             _ => None,
         }
     }
@@ -110,19 +116,24 @@ impl PixelFormat {
     pub const fn plane_count(self) -> usize {
         match self {
             Self::Rgba8 | Self::Bgra8 | Self::Rgba10 | Self::Bgra10 => 1,
-            Self::Nv12 | Self::P010 => 2,
-            Self::Yuv444P8 | Self::Yuv444P10 | Self::Iyuv => 3,
+            Self::Nv12 | Self::P010 | Self::P012 => 2,
+            Self::Yuv444P8 | Self::Yuv444P10 | Self::Yuv444P12 | Self::Iyuv => 3,
         }
     }
 
-    /// Byte storage width needed for one component sample (`1` for 8-bit formats, `2` for 10-bit
-    /// formats; packed 2:10:10:10 formats [`Rgba10`](Self::Rgba10) and [`Bgra10`](Self::Bgra10)
+    /// Byte storage width needed for one component sample (`1` for 8-bit formats, `2` for 10-bit and
+    /// 12-bit formats; packed 2:10:10:10 formats [`Rgba10`](Self::Rgba10) and [`Bgra10`](Self::Bgra10)
     /// occupy 4 bytes per pixel).
     #[inline]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::Nv12 | Self::Rgba8 | Self::Bgra8 | Self::Yuv444P8 | Self::Iyuv => 1,
-            Self::P010 | Self::Yuv444P10 | Self::Rgba10 | Self::Bgra10 => 2,
+            Self::P010
+            | Self::P012
+            | Self::Yuv444P10
+            | Self::Yuv444P12
+            | Self::Rgba10
+            | Self::Bgra10 => 2,
         }
     }
 }

@@ -346,6 +346,9 @@ pub fn pixel_format_to_nvenc(pixel_format: PixelFormat) -> Result<u32, MediaErro
         PixelFormat::Rgba10 => Ok(NV_ENC_BUFFER_FORMAT_ABGR10),
         PixelFormat::Bgra10 => Ok(NV_ENC_BUFFER_FORMAT_ARGB10),
         PixelFormat::Iyuv => Ok(NV_ENC_BUFFER_FORMAT_IYUV),
+        PixelFormat::P012 | PixelFormat::Yuv444P12 => Err(MediaError::Unsupported(format!(
+            "nvenc has no 12-bit input format, got {pixel_format:?}"
+        ))),
     }
 }
 

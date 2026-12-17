@@ -105,16 +105,18 @@ pub fn codec_to_cuda(codec: VideoCodec) -> Result<u32, MediaError> {
 ///
 /// # Errors
 ///
-/// Returns [`MediaError::Unsupported`] for pixel formats other than `Nv12`, `P010`, `Yuv444P8`,
-/// and `Yuv444P10`.
+/// Returns [`MediaError::Unsupported`] for pixel formats other than `Nv12`, `P010`, `P012`,
+/// `Yuv444P8`, `Yuv444P10`, and `Yuv444P12`.
 pub fn pixel_format_to_cuda(pixel_format: PixelFormat) -> Result<u32, MediaError> {
     match pixel_format {
         PixelFormat::Nv12 => Ok(CUDA_VIDEO_SURFACE_FORMAT_NV12),
-        PixelFormat::P010 => Ok(CUDA_VIDEO_SURFACE_FORMAT_P016),
+        PixelFormat::P010 | PixelFormat::P012 => Ok(CUDA_VIDEO_SURFACE_FORMAT_P016),
         PixelFormat::Yuv444P8 => Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444),
-        PixelFormat::Yuv444P10 => Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT),
+        PixelFormat::Yuv444P10 | PixelFormat::Yuv444P12 => {
+            Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT)
+        }
         other => Err(MediaError::Unsupported(format!(
-            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, Yuv444P8, or Yuv444P10"
+            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, P012, Yuv444P8, Yuv444P10, or Yuv444P12"
         ))),
     }
 }

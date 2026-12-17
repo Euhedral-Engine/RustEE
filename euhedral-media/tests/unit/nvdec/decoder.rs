@@ -5,7 +5,7 @@
 use super::{
     FrameCopyMeta, align_even_u32, build_plane_copy_plans, checked_display_rect,
     copy_row_bytes_420, copy_row_bytes_444, decode_pixel_format_params, has_spare_surface_for,
-    validate_stream_chroma,
+    validate_stream_bit_depth, validate_stream_chroma,
 };
 use crate::error::MediaError;
 use crate::nvdec::ffi::{
@@ -164,6 +164,22 @@ fn copy_row_bytes_444_and_chroma_validation_cover_420_and_444() {
             CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT
         ))
     );
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::P012),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_420,
+            12,
+            CUDA_VIDEO_SURFACE_FORMAT_P016
+        ))
+    );
+    assert_eq!(
+        decode_pixel_format_params(PixelFormat::Yuv444P12),
+        Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_444,
+            12,
+            CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT
+        ))
+    );
     for unsupported in [
         PixelFormat::Rgba8,
         PixelFormat::Bgra8,
@@ -256,4 +272,33 @@ fn build_plane_copy_plans_handles_420_and_444_and_rejects_short_surfaces() {
         build_plane_copy_plans(0x20_0000, meta_444, &surface_nv12),
         Err(MediaError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn stream_bit_depth_must_match_configured_format_depth() {
+    let formats = [
+        (PixelFormat::Nv12, 8),
+        (PixelFormat::P010, 10),
+        (PixelFormat::P012, 12),
+        (PixelFormat::Yuv444P8, 8),
+        (PixelFormat::Yuv444P10, 10),
+        (PixelFormat::Yuv444P12, 12),
+    ];
+    for (format, format_depth) in formats {
+        for stream_depth in [8u8, 10, 12] {
+            let result = validate_stream_bit_depth(stream_depth, format);
+            if stream_depth == format_depth {
+                assert_eq!(result, Ok(()), "{stream_depth}-bit stream into {format:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(MediaError::InvalidConfig(_))),
+                    "{stream_depth}-bit stream into {format:?} must be refused: {result:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            validate_stream_bit_depth(16, format),
+            Err(MediaError::Unsupported(_))
+        ));
+    }
 }

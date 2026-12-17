@@ -310,6 +310,17 @@ fn choose_decode_surface_count_respects_budget_formats_bounds_and_overflow() {
         4
     );
 
+    // P012 sizes as P010 and Yuv444P12 as Yuv444P10.
+    for (twelve, ten) in [
+        (PixelFormat::P012, PixelFormat::P010),
+        (PixelFormat::Yuv444P12, PixelFormat::Yuv444P10),
+    ] {
+        assert_eq!(
+            choose_decode_surface_count(4, 14, 4, 1920, 1080, twelve, Some(budget_24_nv12)),
+            choose_decode_surface_count(4, 14, 4, 1920, 1080, ten, Some(budget_24_nv12)),
+        );
+    }
+
     // Odd height rounds up to even before computing surface bytes (1081 -> 1082).
     let nv12_1081 = 1920u64 * 1082 * 3 / 2;
     assert_eq!(
@@ -409,6 +420,8 @@ fn public_codec_and_pixel_format_helpers_match_expected_discriminants() {
     assert_eq!(pixel_format_to_cuda(PixelFormat::P010), Ok(1));
     assert_eq!(pixel_format_to_cuda(PixelFormat::Yuv444P8), Ok(2));
     assert_eq!(pixel_format_to_cuda(PixelFormat::Yuv444P10), Ok(3));
+    assert_eq!(pixel_format_to_cuda(PixelFormat::P012), Ok(1));
+    assert_eq!(pixel_format_to_cuda(PixelFormat::Yuv444P12), Ok(3));
     for unsupported in [
         PixelFormat::Rgba8,
         PixelFormat::Bgra8,
@@ -477,6 +490,16 @@ fn surface_layout_with_pitch_handles_aligned_and_odd_dimensions() {
     }
 
     // Iyuv uses 3 planes with U/V pitch equal to half the luma pitch.
+    for (twelve, ten) in [
+        (PixelFormat::P012, PixelFormat::P010),
+        (PixelFormat::Yuv444P12, PixelFormat::Yuv444P10),
+    ] {
+        let twelve_layout = SurfaceLayout::tight(63, 47, twelve).expect("tight 12-bit");
+        let ten_layout = SurfaceLayout::tight(63, 47, ten).expect("tight 10-bit");
+        assert_eq!(twelve_layout.pixel_format, twelve);
+        assert_eq!(twelve_layout.pitched, ten_layout.pitched);
+    }
+
     let iyuv_tight = SurfaceLayout::tight(64, 48, PixelFormat::Iyuv).expect("tight Iyuv");
     assert_eq!(iyuv_tight.pitched.planes().len(), 3);
     assert_eq!(iyuv_tight.pitched.plane(0).unwrap().row_bytes(), 64);
