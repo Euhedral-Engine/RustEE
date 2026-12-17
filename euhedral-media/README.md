@@ -69,7 +69,7 @@ The live tests (`tests/audio_decoders.rs`) skip with a message when a library is
 
 - `default = []`: core types, bitstream utilities, completion clock, surface seam, codec traits, sessions, and lock runners with no GPU driver dependency.
 - `fake`: deterministic fake surface pool and video/audio codecs for testing.
-- `nvdec`: runtime-loaded `libnvcuvid` hardware video decoder (`NvdecDecoder`) and `CudaSurfacePool` (`Pitched` and `VmmExportable` backing); depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
+- `nvdec`: runtime-loaded `libnvcuvid` hardware video decoder (`NvdecDecoder`, 8-, 10- and 12-bit 4:2:0 and 4:4:4 into `Nv12`/`P010`/`P012` and `Yuv444P8`/`Yuv444P10`/`Yuv444P12`) and `CudaSurfacePool` (`Pitched` and `VmmExportable` backing); depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
 - `nvenc`: runtime-loaded `libnvidia-encode` / `nvEncodeAPI64.dll` hardware video encoder (`NvencEncoder`) and `NvencBitstreamLocker`; depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
 - `nvidia`: enables both `nvdec` and `nvenc`.
 - `cuda`: alias for `nvidia` used by workspace CUDA device builds and GPU tests.

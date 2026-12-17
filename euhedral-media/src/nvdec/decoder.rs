@@ -1866,12 +1866,7 @@ unsafe extern "system" fn display_callback(
 }
 
 fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, MediaError> {
-    let bit_depth = fmt.bit_depth_luma_minus8.saturating_add(8);
-    if bit_depth > 10 {
-        return Err(MediaError::Unsupported(format!(
-            "nvdec {bit_depth}-bit stream is unsupported (only 8-bit and 10-bit are supported)"
-        )));
-    }
+    let bit_depth = stream_bit_depth(fmt.bit_depth_luma_minus8, fmt.bit_depth_chroma_minus8);
     let configured = st
         .format
         .as_ref()
@@ -1880,16 +1875,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
     let (width, height, display_rect, display) =
         checked_display_rect(fmt.display_area, fmt.coded_width, fmt.coded_height)?;
 
-    let expected_10bit = matches!(
-        configured.pixel_format,
-        PixelFormat::P010 | PixelFormat::Yuv444P10
-    );
-    if (bit_depth > 8) != expected_10bit {
-        return Err(MediaError::InvalidConfig(format!(
-            "nvdec stream is {bit_depth}-bit, but decoder was configured for {:?}",
-            configured.pixel_format
-        )));
-    }
+    validate_stream_bit_depth(bit_depth, configured.pixel_format)?;
     if width > st.pool_spec.width || height > st.pool_spec.height {
         return Err(MediaError::InvalidConfig(format!(
             "nvdec stream dimensions {width}x{height} exceed surface pool {}x{}",
@@ -2164,8 +2150,8 @@ fn estimated_decode_surface_bytes(
     let luma_pixels = w.checked_mul(h)?;
     match pixel_format {
         PixelFormat::Nv12 | PixelFormat::Iyuv => w.checked_mul(h / 2)?.checked_mul(3),
-        PixelFormat::P010 | PixelFormat::Yuv444P8 => luma_pixels.checked_mul(3),
-        PixelFormat::Yuv444P10 => luma_pixels.checked_mul(6),
+        PixelFormat::P010 | PixelFormat::P012 | PixelFormat::Yuv444P8 => luma_pixels.checked_mul(3),
+        PixelFormat::Yuv444P10 | PixelFormat::Yuv444P12 => luma_pixels.checked_mul(6),
         PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgba10 | PixelFormat::Bgra10 => {
             luma_pixels.checked_mul(4)
         }
@@ -2216,10 +2202,50 @@ fn decode_pixel_format_params(
             10,
             CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
         )),
+        PixelFormat::P012 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_420,
+            12,
+            CUDA_VIDEO_SURFACE_FORMAT_P016,
+        )),
+        PixelFormat::Yuv444P12 => Ok((
+            CUDA_VIDEO_CHROMA_FORMAT_444,
+            12,
+            CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
+        )),
         other => Err(MediaError::Unsupported(format!(
-            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, Yuv444P8, or Yuv444P10"
+            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, P012, Yuv444P8, Yuv444P10, or Yuv444P12"
         ))),
     }
+}
+
+/// Stream bit depth: the larger of the luma and chroma depths.
+fn stream_bit_depth(luma_minus8: u8, chroma_minus8: u8) -> u8 {
+    luma_minus8.max(chroma_minus8).saturating_add(8)
+}
+
+/// Refuses a stream deeper than 12 bits with `Unsupported`, and a stream whose depth class
+/// (8, 9-10 or 11-12 bits) differs from the configured format's with `InvalidConfig`.
+fn validate_stream_bit_depth(
+    stream_bit_depth: u8,
+    configured_format: PixelFormat,
+) -> Result<(), MediaError> {
+    if stream_bit_depth > 12 {
+        return Err(MediaError::Unsupported(format!(
+            "nvdec {stream_bit_depth}-bit stream is unsupported (only 8-bit, 10-bit and 12-bit are supported)"
+        )));
+    }
+    let (_, configured_bit_depth, _) = decode_pixel_format_params(configured_format)?;
+    let depth_class = |depth: u8| match depth {
+        ..=8 => 8,
+        9..=10 => 10,
+        _ => 12,
+    };
+    if depth_class(stream_bit_depth) != configured_bit_depth {
+        return Err(MediaError::InvalidConfig(format!(
+            "nvdec stream is {stream_bit_depth}-bit, but decoder was configured for {configured_format:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_stream_chroma(

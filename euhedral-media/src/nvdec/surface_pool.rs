@@ -712,7 +712,7 @@ fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaE
             let rows = h.checked_add(h.div_ceil(2));
             (uv_row.map(|uv| w.max(uv)), rows)
         }
-        PixelFormat::P010 => {
+        PixelFormat::P010 | PixelFormat::P012 => {
             let y_row = w.checked_mul(2);
             let uv_row = w.div_ceil(2).checked_mul(4);
             let rows = h.checked_add(h.div_ceil(2));
@@ -722,7 +722,7 @@ fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaE
             (w.checked_mul(4), Some(h))
         }
         PixelFormat::Yuv444P8 => (Some(w), h.checked_mul(3)),
-        PixelFormat::Yuv444P10 => (w.checked_mul(2), h.checked_mul(3)),
+        PixelFormat::Yuv444P10 | PixelFormat::Yuv444P12 => (w.checked_mul(2), h.checked_mul(3)),
         PixelFormat::Iyuv => {
             let aligned_w = w.div_ceil(2).checked_mul(2);
             let rows = h.checked_add(h.div_ceil(2));
