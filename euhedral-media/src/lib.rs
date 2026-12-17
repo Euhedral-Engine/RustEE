@@ -9,7 +9,8 @@
 //! - `fake`: deterministic, wall-clock-free fake surface pool and video/audio codecs for tests.
 //! - `nvdec`, `nvenc`, `nvidia`: NVIDIA hardware backend feature gates.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(any(feature = "nvdec", feature = "nvenc")), forbid(unsafe_code))]
+#![deny(unsafe_code)]
 
 pub mod audio;
 pub mod bitstream;
@@ -21,6 +22,8 @@ pub mod error;
 #[cfg(feature = "fake")]
 pub mod fake;
 pub mod lock_runner;
+#[cfg(feature = "nvdec")]
+pub mod nvdec;
 pub mod surface;
 pub mod types;
 

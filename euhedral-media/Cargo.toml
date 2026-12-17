@@ -29,7 +29,7 @@ euhedral-media = { path = ".", default-features = false, features = ["fake"] }
 euhedral-graph = { path = "../euhedral-graph", default-features = false, features = ["testing"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 
 [lints.clippy]

@@ -16,12 +16,14 @@ Backend-neutral video and audio media primitives for RustEE.
 | `VideoEncoder`, `EncodeSession`, `EncodeConfig`, `RateControl` | Single-owner video encoder trait and session coordinating submission and bitstream locks independently. | `Send` (`&mut self`) |
 | `BitstreamLocker`, `BitstreamLockRunner`, `KeyFrameLockRunner` | Pluggable bitstream lock execution seam and built-in `euhedral_core::generics::LatticeSource` runner. | `Send + Sync` |
 | `fake::*` (feature `fake`) | Deterministic, wall-clock-free fake surface pool, video decoder/encoder, and audio decoder/encoder for tests. | `FakeSurfacePool`, `FakeBitstreamLocker`: `Send + Sync`; fake codecs: `Send` (`&mut self`) |
+| `nvdec::*` (feature `nvdec`) | Runtime-loaded NVIDIA hardware video decoder (`NvdecDecoder`, `NvdecConfig`) and CUDA video surface pool (`CudaSurfacePool`, `CudaSurfacePoolConfig`, `CudaSurfaceMemoryMode`). | `CudaSurfacePool`: `Send + Sync`; `NvdecDecoder`: `Send` (`&mut self`) |
 
 ## Features
 
 - `default = []`: core types, bitstream utilities, completion clock, surface seam, codec traits, sessions, and lock runners with no GPU driver dependency.
 - `fake`: deterministic fake surface pool and video/audio codecs for testing.
-- `nvdec`, `nvenc`, `nvidia`: NVIDIA hardware backend feature gates (depend on `euhedral-memory/cuda` and `euhedral-gpu/cuda`).
+- `nvdec`: runtime-loaded `libnvcuvid` hardware video decoder (`NvdecDecoder`) and `CudaSurfacePool` (`Pitched` and `VmmExportable` backing); depends on `euhedral-memory/cuda` and `euhedral-gpu/cuda`.
+- `nvenc`, `nvidia`: NVIDIA hardware video encode and combined NVIDIA backend feature gates (depend on `euhedral-memory/cuda` and `euhedral-gpu/cuda`).
 
 ## Example
 
