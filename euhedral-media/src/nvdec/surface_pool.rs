@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering, fence};
 use std::sync::{Arc, Weak};
 
 use euhedral_data_structures::pool::FreeIndexStack;
@@ -280,8 +280,9 @@ impl Drop for CudaSurfacePool {
             if let Ok(_ctx) = self.backing.device.enter() {
                 #[allow(unsafe_code)]
                 // SAFETY: primary context is current on cold teardown and device is not poisoned.
-                unsafe {
-                    (self.backing.device.driver.fns.ctx_synchronize)();
+                let code = unsafe { (self.backing.device.driver.fns.ctx_synchronize)() };
+                if is_fault(code) {
+                    self.backing.device.failure_domain().declare_dead();
                 }
             }
         }
@@ -636,6 +637,9 @@ impl SurfacePool for CudaSurfacePool {
                 // the lane pool is declared dead, or the device is poisoned.
                 self.reaper
                     .push(move || backing.is_poisoned() || retirement.is_ready(), item);
+                // SeqCst fence orders the `reaper.push` ahead of loading `wake_armed` so a
+                // concurrent `arm_wake` on a weak memory model cannot miss the deferred slot.
+                fence(Ordering::SeqCst);
                 // If a caller parked before this mid-flight drop, wake it so it observes
                 // `pending_reap() > 0` and polls `reap()` instead of parking indefinitely.
                 self.fire_doorbell_if_armed();
@@ -656,7 +660,8 @@ impl SurfacePool for CudaSurfacePool {
         let installed = doorbell.clone();
         *slot = doorbell;
         slot.release_seq_cst();
-        if self.free_count.load(Ordering::SeqCst) > 0
+        fence(Ordering::SeqCst);
+        if (self.free_count.load(Ordering::SeqCst) > 0 || self.reaper.pending() > 0)
             && self.wake_armed.swap(false, Ordering::SeqCst)
             && let Some(cb) = installed
         {
@@ -678,6 +683,8 @@ impl SurfacePool for CudaSurfacePool {
             return false;
         }
         self.wake_armed.store(true, Ordering::SeqCst);
+        // Pairs with the SeqCst fence after `reaper.push` in `release()`.
+        fence(Ordering::SeqCst);
         if self.free_count.load(Ordering::SeqCst) > 0 || self.reaper.pending() > 0 {
             self.wake_armed.store(false, Ordering::SeqCst);
             return false;

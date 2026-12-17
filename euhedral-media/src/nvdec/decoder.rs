@@ -1520,7 +1520,7 @@ fn parse_chunk_on(
         ))
     })?;
     let mut pkt = CuvidSourceDataPacket {
-        flags: c_ulong::from(flags),
+        flags: to_c_ulong(flags),
         payload_size: payload_len,
         payload: if payload.is_empty() {
             std::ptr::null()
@@ -1806,16 +1806,18 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             });
             return Ok(existing.surfaces);
         }
-        if !unused && !has_active_refs {
+        if !fits && !unused {
             return Err(MediaError::Unsupported(
                 "nvdec stream changed beyond active decoder limits; call configure() to rebuild"
                     .into(),
             ));
         }
-        // When active mappings exist on a resolution change (or the old decoder was unused),
-        // create a fresh `DecoderHandle` below so old frames keep their old handle until retired.
+        // Create a fresh `DecoderHandle` when the existing decoder was unused or when an in-range
+        // format change arrives while active mappings/displayed frames still reference the old
+        // handle. Clear stale decode-queue entries belonging to the replaced handle.
         st.decoder = None;
         st.stream_format = None;
+        st.decoding.clear();
     }
 
     query_decoder_caps(
@@ -1832,21 +1834,21 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         .saturating_add(st.config.extra_decode_surfaces)
         .clamp(min_surfaces, MAX_DECODE_SURFACES);
     let mut create = CuvidDecodeCreateInfo {
-        width: c_ulong::from(fmt.coded_width),
-        height: c_ulong::from(fmt.coded_height),
-        num_decode_surfaces: c_ulong::from(surfaces),
+        width: to_c_ulong(fmt.coded_width),
+        height: to_c_ulong(fmt.coded_height),
+        num_decode_surfaces: to_c_ulong(surfaces),
         codec_type: fmt.codec,
         chroma_format: fmt.chroma_format,
-        creation_flags: c_ulong::from(CUDA_VIDEO_CREATE_PREFER_CUVID),
+        creation_flags: to_c_ulong(CUDA_VIDEO_CREATE_PREFER_CUVID),
         bit_depth_minus8: c_ulong::from(bit_depth - 8),
-        max_width: c_ulong::from(fmt.coded_width),
-        max_height: c_ulong::from(fmt.coded_height),
+        max_width: to_c_ulong(fmt.coded_width),
+        max_height: to_c_ulong(fmt.coded_height),
         display_area: display_rect,
         output_format,
         deinterlace_mode: CUDA_VIDEO_DEINTERLACE_MODE_WEAVE,
-        target_width: c_ulong::from(target_width),
-        target_height: c_ulong::from(target_height),
-        num_output_surfaces: c_ulong::from(st.config.output_surfaces),
+        target_width: to_c_ulong(target_width),
+        target_height: to_c_ulong(target_height),
+        num_output_surfaces: to_c_ulong(st.config.output_surfaces),
         ..CuvidDecodeCreateInfo::default()
     };
     let mut handle: CuVideoDecoder = std::ptr::null_mut();
@@ -1879,6 +1881,13 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
     });
     st.status_unsupported = false;
     Ok(surfaces)
+}
+
+#[inline]
+#[allow(clippy::unnecessary_cast)]
+const fn to_c_ulong(value: u32) -> c_ulong {
+    // Widens u32 -> u64 on LP64 Unix and is an identity cast on LLP64 Windows.
+    value as c_ulong
 }
 
 #[inline]
