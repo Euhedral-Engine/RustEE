@@ -52,6 +52,14 @@ test:ci --keep_going
 test:ci --test_output=errors
 common:ci --color=no
 
+# The live audio decoder tests (euhedral-media): the runner attaches the audio libraries read-only at /ci-dependencies, and
+# the hash of those files (EUHEDRAL_AUDIO_LIBS_SHA, exported by the job) keys the test cache, because Bazel's cache does
+# not see the folder. With EUHEDRAL_AUDIO_REQUIRED=1 a missing library fails the tests instead of skipping them.
+test:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2
+test:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0
+test:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1
+test:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA
+
 # Release optimization profile matching Cargo's [profile.release] (opt-level=3, fat LTO, single codegen unit).
 build:release --compilation_mode=opt
 build:release --@rules_rust//rust/settings:lto=fat

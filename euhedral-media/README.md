@@ -15,10 +15,55 @@ Backend-neutral video and audio media primitives for RustEE.
 | `VideoDecoder`, `DecodeSession`, `DecodedPicture`, `AudioDecoder`, `AudioEncoder` | Single-owner decoder and audio codec traits, flush-generation tracking, and session driver. | `Send` (`&mut self`) |
 | `VideoEncoder`, `EncodeSession`, `EncodeConfig`, `IntraRefreshConfig`, `RateControl` | Single-owner video encoder trait, gradual intra-refresh config, and session coordinating submission and bitstream locks independently. | `Send` (`&mut self`) |
 | `DriverCallStat`, `NvdecDriverStats`, `NvencDriverStats` | Plain per-owner hardware driver call timing counters with configurable slow-call threshold. | `Send + Sync` (`Copy`) |
+| `AacDecoder`, `AacConfig`, `AacStream`, `AudioSpecificConfig`, `AdtsHeader` | AAC-LC decoder (mono, stereo, 5.1; raw access units or ADTS) over the system libfdk-aac, loaded at run time. Emits 16-bit interleaved blocks. | `AacDecoder`: `Send` (`&mut self`, not `Sync`); config and header types: `Send + Sync` |
+| `OpusDecoder`, `OpusConfig`, `OpusHead` | Opus decoder (mono and stereo, Vorbis-order surround, ambisonic family 2) over the system libopus, loaded at run time. Emits 48 kHz `f32` or 16-bit blocks. | `OpusDecoder`: `Send` (`&mut self`, not `Sync`); config and head types: `Send + Sync` |
+| `Resampler`, `ResamplerSettings` | Stateful windowed-sinc sample-rate converter over `PcmBlock`s, keeping timestamps consistent at the new rate. | `Send + Sync` (`&mut self`) |
+| `Downmix`, `DownmixSettings` | Channel downmix matrix: ITU 5.1 to stereo or mono by default, or a caller matrix (required for ambisonic input). | `Send + Sync` |
+| `rescale`, `frames_to_ticks` (`timebase`) | Rounded time-base conversion helpers. | free functions |
 | `BitstreamLocker`, `BitstreamLockRunner`, `KeyFrameLockRunner` | Pluggable bitstream lock execution seam and built-in `euhedral_core::generics::LatticeSource` runner. | `Send + Sync` |
 | `fake::*` (feature `fake`) | Deterministic, wall-clock-free fake surface pool, video decoder/encoder, and audio decoder/encoder for tests. | `FakeSurfacePool`, `FakeBitstreamLocker`: `Send + Sync`; fake codecs: `Send` (`&mut self`) |
 | `nvdec::*` (feature `nvdec`) | Runtime-loaded NVIDIA hardware video decoder (`NvdecDecoder`, `NvdecConfig`) and CUDA video surface pool (`CudaSurfacePool`, `CudaSurfacePoolConfig`, `CudaSurfaceMemoryMode`). | `CudaSurfacePool`: `Send + Sync`; `NvdecDecoder`: `Send` (`&mut self`) |
 | `nvenc::*` (feature `nvenc`) | Runtime-loaded NVIDIA hardware video encoder (`NvencEncoder`, `NvencConfig`, `NvencSurfaceRegistration`) and thread-safe bitstream locker (`NvencBitstreamLocker`). | `NvencBitstreamLocker`: `Send + Sync`; `NvencEncoder`: `Send` (`&mut self`) |
+
+## Audio decoders (AAC and Opus)
+
+`AacDecoder` and `OpusDecoder` implement `AudioDecoder` over system libraries that are loaded at run time: libfdk-aac for AAC-LC and libopus for Opus. Nothing is linked at build time, bundled, or added as a Cargo dependency. When a library cannot be loaded, the decoder's constructor returns `MediaError::Unsupported` naming the library, and the rest of the crate keeps working.
+
+Library lookup, per decoder: the file in `library_path` when set (only that file is tried); otherwise the file named by the environment variable `EUHEDRAL_FDK_AAC` or `EUHEDRAL_OPUS`, then the default name (`libfdk-aac.so.2` / `libopus.so.0` on Linux, `fdk-aac.dll` / `opus.dll` on Windows).
+
+- Linux: install the distribution packages that provide `libopus.so.0` (package `libopus0` on Debian and Ubuntu, `opus` on Fedora and Arch) and `libfdk-aac.so.2` (package `libfdk-aac2` on Debian and Ubuntu, from the `multiverse` or `non-free` component on some releases; `fdk-aac-free` on Fedora; `libfdk-aac` on Arch).
+- Windows: ship `fdk-aac.dll` and `opus.dll` with the application and pass their absolute paths in `library_path`. A bare name loads from the Windows system directory only.
+
+Output and timestamps:
+
+- Layout comes from the stream: AAC channel configurations 1, 2 and 6 (5.1: front left and right, centre, LFE, back left and right); Opus mapping families 0, 1 (Vorbis order) and 2 (ACN ambisonic roles, then an optional front left and right pair). `layout()` returns it.
+- `set_output_layout` chooses mono or stereo and downmixes with the ITU coefficients of `DownmixSettings` (defaults: centre and surround `1/sqrt(2)`, LFE dropped). Ambisonic input is refused until the caller passes a matrix with `set_downmix(Downmix::with_matrix(..))`.
+- Each packet's `pts` is converted once from `input_time_base` to `output_time_base` at the decoder; blocks of one packet continue from it by frame count, and later stages (`Resampler`, `Downmix`) only carry timestamps.
+- AAC emits 16-bit interleaved samples, runs with the library's output limiter off so samples are not delayed, does not trim encoder delay, and on `flush` emits the one block the library still holds. Opus emits 48 kHz `f32` (default) or 16-bit interleaved samples, applies the header's output gain and trims the pre-skip: the first block's `pts` advances by the trimmed duration. Opus has nothing to drain on `flush`.
+- A refused packet comes back untouched with its error and nothing is appended to the output. A packet that passes those checks and that libfdk-aac then rejects is consumed as damaged: no audio comes out for it, `AacDecoder::damaged_packets` counts it, the library restarts so the next packet decodes as the start of a new stream, and `decode` returns `Ok`. An ADTS packet is checked frame by frame before the library sees it (whole frames only, at most `MAX_FRAMES_PER_PACKET`). `flush` leaves the decoder as a new one.
+
+Thread safety: both decoders are `Send` and driven by one owner through `&mut self`; neither is `Sync`, and neither takes locks, spawns threads or waits. `Resampler` and `Downmix` are plain values with the same single-owner rule for the stateful `Resampler`.
+
+```rust
+use euhedral_media::{
+    AacConfig, AacDecoder, AacStream, AudioDecoder, MediaError, Rational, Resampler,
+    ResamplerSettings,
+};
+
+// Without the libraries installed the constructor reports which one is missing.
+let mut config = AacConfig::new(AacStream::Adts, Rational::new(1, 48_000));
+config.library_path = Some("/nonexistent/libfdk-aac.so.2".into());
+match AacDecoder::new(config) {
+    Err(MediaError::Unsupported(reason)) => assert!(reason.contains("fdk-aac")),
+    other => panic!("unexpected {other:?}"),
+}
+
+// Settings are checked when the stage is built.
+assert!(Resampler::new(ResamplerSettings::new(48_000), Rational::new(1, 1000)).is_ok());
+assert!(Resampler::new(ResamplerSettings::new(5), Rational::new(1, 1000)).is_err());
+```
+
+The live tests (`tests/audio_decoders.rs`) skip with a message when a library is missing, and fail instead when `EUHEDRAL_AUDIO_REQUIRED=1`. Their fixtures are described in `tests/fixtures/audio/README.md`.
 
 ## Features
 

@@ -64,7 +64,7 @@ BAZEL_WINDOWS_RING = (
 )
 BAZEL_WINDOWS_MEMORY_CUDA_UNIT = (
     "bazel test //euhedral-memory:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
-    "--test_tag_filters=gpu --test_arg=cuda::loader"
+    "--test_tag_filters=gpu --test_arg=loader::tests"
 )
 BAZEL_WINDOWS_GPU_CUDA_UNIT = (
     "bazel test //euhedral-gpu:unit_cuda_test --config=ci --platforms=@euhedral_build//platforms:windows_x86_64 "
@@ -1658,6 +1658,32 @@ class Bazel(unittest.TestCase):
                 '/usr/bin/python3 -I scripts/ci/check_vendored_module.py /registry .\n',
             },
         ] + BAZEL_STEPS
+        # The live audio tests need the libraries only the Gitea runner attaches, so they run in a Gitea-only step
+        # right after the shared `bazel test //...`.
+        at = next(i for i, s in enumerate(gitea) if s.get("name") == "Bazel test") + 1
+        audio = step(GITEA, "bazel", "Bazel audio decoder tests (gitea)")
+        self.assertEqual(
+            audio["run"],
+            "audio=/ci-dependencies/audio/lib\n"
+            "for lib in libfdk-aac.so.2 libopus.so.0; do\n"
+            '  test -r "$audio/$lib" || { echo "the audio library $audio/$lib is not attached to this runner"; exit 1; }\n'
+            "done\n"
+            "EUHEDRAL_AUDIO_LIBS_SHA=\"$(cat \"$audio/libfdk-aac.so.2\" \"$audio/libopus.so.0\" | sha256sum | cut -d' ' -f1)\"\n"
+            "export EUHEDRAL_AUDIO_LIBS_SHA\n"
+            "bazel test //euhedral-media:audio_decoders_test --config=ci --config=audio\n",
+        )
+        self.assertNotIn("continue-on-error", audio)
+        self.assertEqual(audio["if"], "needs.changes.outputs.any == 'true'")
+        with open(os.path.join(ROOT, ".bazelrc")) as f:
+            bazelrc = f.read()
+        for line in (
+            "test:audio --test_env=EUHEDRAL_FDK_AAC=/ci-dependencies/audio/lib/libfdk-aac.so.2",
+            "test:audio --test_env=EUHEDRAL_OPUS=/ci-dependencies/audio/lib/libopus.so.0",
+            "test:audio --test_env=EUHEDRAL_AUDIO_REQUIRED=1",
+            "test:audio --test_env=EUHEDRAL_AUDIO_LIBS_SHA",
+        ):
+            self.assertIn(line, bazelrc)
+        gitea.insert(at, audio)
         github = [
             CHECKOUT,
             {

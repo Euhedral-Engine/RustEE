@@ -16,9 +16,9 @@
 pub mod backends;
 pub mod copier;
 pub mod external_semaphore;
-pub mod loader;
 pub mod pitched;
 
+pub mod loader;
 pub use backends::{DeviceMemory, PinnedHost, StreamPool, Vmm, VmmBlock};
 pub use copier::StreamCopier;
 pub use external_semaphore::ExternalSemaphore;
