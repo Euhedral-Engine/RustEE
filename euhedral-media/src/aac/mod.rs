@@ -7,7 +7,7 @@
 //!
 //! Output timestamps: each packet's `pts` is converted once, from [`AacConfig::input_time_base`] to
 //! [`AacConfig::output_time_base`]; the blocks of one packet continue from it by their frame counts. The decoder does
-//! not trim the encoder delay: a container that signals one (an edit list) tells the caller how many frames to drop.
+//! not trim the encoder delay (nor delay the output: the library's output limiter is off): a container that signals one (an edit list) tells the caller how many frames to drop.
 //!
 //! Thread safety: [`AacDecoder`] is `Send` and driven by one owner at a time via `&mut self`; it is not `Sync`.
 
@@ -27,7 +27,10 @@ use crate::types::{EncodedPacket, Rational, Timestamp};
 pub use config::{ADTS_HEADER_LEN, AdtsHeader, AudioSpecificConfig};
 pub use ffi::{AAC_LIBRARY, AAC_LIBRARY_ENV};
 
-use ffi::{AAC_DEC_NOT_ENOUGH_BITS, AacApi, AacHandle, TT_MP4_ADTS, TT_MP4_RAW};
+use ffi::{
+    AAC_DEC_NOT_ENOUGH_BITS, AAC_PCM_LIMITER_ENABLE, AAC_TPDEC_CLEAR_BUFFER, AacApi, AacHandle,
+    TT_MP4_ADTS, TT_MP4_RAW,
+};
 
 /// Largest packet accepted in bytes: the AAC limit of 768 bytes per channel for eight channels.
 pub const MAX_PACKET_BYTES: usize = 6144;
@@ -35,7 +38,8 @@ pub const MAX_PACKET_BYTES: usize = 6144;
 const MAX_FRAMES_PER_PACKET: usize = 16;
 /// Room for eight channels of the largest frame (2048 samples with spectral band replication).
 const PCM_SAMPLES: usize = 8 * 2048;
-const FLUSH: u32 = 4;
+/// `AACDEC_FLUSH`: drain what the decoder holds.
+const FLUSH: u32 = 2;
 
 /// How the access units of the stream are framed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +118,10 @@ impl AacDecoder {
         )?;
         let api = AacApi::load(config.library_path.as_deref())?;
         let mut handle = AacHandle::open(api, transport)?;
+        // The output limiter delays the signal by its look-ahead; the decoder emits samples where the stream puts them.
+        handle
+            .set_param(AAC_PCM_LIMITER_ENABLE, 0)
+            .map_err(|code| driver_error("aacDecoder_SetParam", code))?;
         if let AacStream::Raw(bytes) = &config.stream {
             handle
                 .config_raw(bytes)
@@ -184,6 +192,18 @@ impl AacDecoder {
             self.end = Some((Timestamp::new(pts.ticks().saturating_add(ticks)), rate));
         }
         Ok(())
+    }
+
+    /// Undoes what a failed packet left: the bytes the library kept of it, and the stream parameters a first ADTS
+    /// packet had fixed.
+    fn forget_failed_packet(&mut self, first: bool) {
+        // Best effort: when nothing was handed over, there is nothing to clear.
+        let _ = self.handle.set_param(AAC_TPDEC_CLEAR_BUFFER, 1);
+        if first && self.adts.take().is_some() {
+            self.rate = None;
+            // An empty layout is always accepted.
+            let _ = self.stage.set_native(AudioLayout::default());
+        }
     }
 
     /// The first ADTS header fixes the layout; later ones must agree.
@@ -301,20 +321,25 @@ impl AudioDecoder for AacDecoder {
 
     /// Decodes one packet (see [`AacStream`] for its framing). A packet that is empty, over [`MAX_PACKET_BYTES`], has
     /// no valid ADTS header, changes an ADTS stream's parameters, or cannot be mixed to the chosen layout is returned
-    /// untouched before the library sees it. A packet the library rejects is also returned with its error and
-    /// nothing is appended to `out`, but the library has consumed it.
+    /// untouched before the library sees it. A packet the library rejects is also returned with its error;
+    /// nothing is appended to `out`, the bytes the library kept of it are cleared, and a first ADTS packet fixes no
+    /// stream parameters.
     fn decode(
         &mut self,
         packet: EncodedPacket,
         out: &mut Vec<PcmBlock>,
     ) -> Result<(), (EncodedPacket, MediaError)> {
         let mut blocks = Vec::new();
+        let first = self.adts_stream && self.adts.is_none();
         match self.decode_packet(&packet, &mut blocks) {
             Ok(()) => {
                 out.append(&mut blocks);
                 Ok(())
             }
-            Err(err) => Err((packet, err)),
+            Err(err) => {
+                self.forget_failed_packet(first);
+                Err((packet, err))
+            }
         }
     }
 
@@ -352,13 +377,14 @@ fn driver_error(call: &'static str, code: i32) -> MediaError {
     }
 }
 
-/// A library error on data: stream errors are corruption, the rest driver faults.
+/// A library error while decoding data: everything but running out of memory (code 2) is the data's fault.
 fn corrupt_error(call: &'static str, code: i32) -> MediaError {
-    if code & 0xF000 == 0x1000 || code & 0xF000 == 0x4000 {
+    const AAC_DEC_OUT_OF_MEMORY: i32 = 2;
+    if code == AAC_DEC_OUT_OF_MEMORY {
+        driver_error(call, code)
+    } else {
         MediaError::Corrupt(format!(
             "{call} rejected the packet (libfdk-aac error 0x{code:x})"
         ))
-    } else {
-        driver_error(call, code)
     }
 }

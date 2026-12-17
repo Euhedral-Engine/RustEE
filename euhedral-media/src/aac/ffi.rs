@@ -33,6 +33,10 @@ pub(crate) const TT_MP4_ADTS: c_int = 2;
 pub(crate) const AAC_DEC_OK: c_int = 0;
 pub(crate) const AAC_DEC_NOT_ENOUGH_BITS: c_int = 0x1002;
 
+/// `AACDEC_PARAM` ids of `aacdecoder_lib.h` (checked against the library by the live tests: the limiter id by the output delay, the buffer id by a rejected packet).
+pub(crate) const AAC_PCM_LIMITER_ENABLE: c_int = 0x0004;
+pub(crate) const AAC_TPDEC_CLEAR_BUFFER: c_int = 0x0603;
+
 /// The first fields of `CStreamInfo`, which the library owns and the decoder only reads.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +51,7 @@ type CloseFn = unsafe extern "C" fn(*mut c_void);
 type ConfigRawFn = unsafe extern "C" fn(*mut c_void, *mut *mut u8, *const c_uint) -> c_int;
 type FillFn = unsafe extern "C" fn(*mut c_void, *mut *mut u8, *const c_uint, *mut c_uint) -> c_int;
 type DecodeFrameFn = unsafe extern "C" fn(*mut c_void, *mut i16, c_int, c_uint) -> c_int;
+type SetParamFn = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 type StreamInfoFn = unsafe extern "C" fn(*mut c_void) -> *const StreamInfoHead;
 
 /// The entry points of an opened libfdk-aac. The library stays loaded for the process, so they stay valid.
@@ -58,6 +63,7 @@ pub(crate) struct AacApi {
     fill: FillFn,
     decode_frame: DecodeFrameFn,
     stream_info: StreamInfoFn,
+    set_param: SetParamFn,
 }
 
 impl AacApi {
@@ -93,6 +99,10 @@ impl AacApi {
                     &lib,
                     c"aacDecoder_GetStreamInfo",
                 )?),
+                set_param: std::mem::transmute::<*mut c_void, SetParamFn>(sym(
+                    &lib,
+                    c"aacDecoder_SetParam",
+                )?),
             })
         }
     }
@@ -126,6 +136,17 @@ impl AacHandle {
             });
         }
         Ok(Self { api, raw })
+    }
+
+    /// Sets a decoder parameter; the error is the library's code.
+    pub(crate) fn set_param(&mut self, param: c_int, value: c_int) -> Result<(), c_int> {
+        // SAFETY: plain integers for a decoder this handle owns.
+        let code = unsafe { (self.api.set_param)(self.raw, param, value) };
+        if code == AAC_DEC_OK {
+            Ok(())
+        } else {
+            Err(code)
+        }
     }
 
     /// Hands the decoder an AudioSpecificConfig; the error is the library's code.
