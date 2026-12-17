@@ -53,7 +53,7 @@ stateDiagram-v2
 - **`configure(&format)`:** Validates `format`, configures the backend, and clears any held packet and open-GOP state only if backend configuration succeeds.
 - **`feed(packet, out)`:** Attempts to submit any held packet first. Returns `Err((packet, MediaError::Busy))` untouched if a held packet remains pending or the decoder reports `Busy`.
 - **`hold_packet(packet)` / `try_feed_held(out)`:** Lets a caller park one refused packet so subsequent `advance(out)` calls retry it automatically as hardware queue space or surface slots open.
-- **`probe()` / `waits()` / `arm_slot_wake()`:** Expose non-blocking hardware readiness, open wait timestamps, and pool-exhaustion wake arming without polling loops.
+- **`probe()` / `waits()` / `arm_slot_wake()`:** Expose non-blocking hardware readiness, open wait timestamps, the count of accepted packets whose picture has not come out yet (`DecodeWaits::pending_decodes`, 0 after a flush or `EndOfStream`), and pool-exhaustion wake arming without polling loops.
 - **Flush generation (`flush_generation()`):** `DecodeSession` (as well as `FakeVideoDecoder` and `NvdecDecoder` when driven directly) tracks a `u64` flush generation starting at `0` and wrapping-incremented by `flush()`. Every `DecodeOutput::Picture(DecodedPicture)` appended during `feed`, `try_feed_held`, `end_of_stream`, and `advance` is stamped with the active `flush_generation` on both `Ok` and `Err` return paths (including `Busy` refusals when a held packet drains a picture before the new packet is refused), letting downstream stages discard stale pre-flush pictures reliably.
 
 `NvdecDecoder` (`euhedral-media/src/nvdec/decoder.rs`) implements `VideoDecoder` directly on a single `euhedral-gpu` CUDA lane:

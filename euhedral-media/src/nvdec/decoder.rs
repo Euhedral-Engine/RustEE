@@ -314,6 +314,8 @@ struct CallbackState {
     stream_format: Option<StreamFormat>,
     decoding: VecDeque<PendingDecode>,
     displayed: VecDeque<DisplayedPicture>,
+    // Pictures submitted to decode and not yet emitted; zeroed by flush and by emitted end of stream.
+    open_pictures: usize,
     status_unsupported: bool,
     callback_error: Option<MediaError>,
     driver_stats: NvdecDriverStats,
@@ -476,6 +478,7 @@ impl NvdecDecoder {
                 stream_format: None,
                 decoding: VecDeque::with_capacity(config.max_queued_decodes + 1),
                 displayed: VecDeque::with_capacity(8),
+                open_pictures: 0,
                 status_unsupported: false,
                 callback_error: None,
                 driver_stats: NvdecDriverStats::default(),
@@ -807,6 +810,7 @@ impl NvdecDecoder {
 
             if head_overwritten {
                 self.state.displayed.pop_front();
+                self.state.open_pictures = self.state.open_pictures.saturating_sub(1);
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
             }
@@ -828,6 +832,7 @@ impl NvdecDecoder {
             }
             if status == CUVID_DECODE_STATUS_ERROR || status == CUVID_DECODE_STATUS_INVALID {
                 self.state.displayed.pop_front();
+                self.state.open_pictures = self.state.open_pictures.saturating_sub(1);
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
             }
@@ -858,6 +863,7 @@ impl NvdecDecoder {
             match self.map_and_copy(&head_decoder, frame_meta, &mut surface)? {
                 Some(marker) => {
                     self.state.displayed.pop_front();
+                    self.state.open_pictures = self.state.open_pictures.saturating_sub(1);
                     out.push(DecodeOutput::Picture(DecodedPicture {
                         pts: Timestamp(head_pts),
                         surface,
@@ -1336,6 +1342,7 @@ impl VideoDecoder for NvdecDecoder {
             stream_format: None,
             decoding: VecDeque::with_capacity(self.state.config.max_queued_decodes + 1),
             displayed: VecDeque::with_capacity(8),
+            open_pictures: 0,
             status_unsupported: false,
             callback_error: None,
             driver_stats: self.state.driver_stats,
@@ -1556,6 +1563,7 @@ impl VideoDecoder for NvdecDecoder {
             && self.state.decoding.is_empty()
         {
             self.eos_emitted = true;
+            self.state.open_pictures = 0;
             out.push(DecodeOutput::EndOfStream);
         }
         Ok(())
@@ -1568,6 +1576,7 @@ impl VideoDecoder for NvdecDecoder {
                 || !self.state.decoding.is_empty()
                 || self.pool.pending_reap() > 0,
             waiting_for_surface_slot: self.waiting_for_surface_slot,
+            pending_decodes: self.state.open_pictures + usize::from(self.pending_feed.is_some()),
         }
     }
 
@@ -1592,6 +1601,7 @@ impl VideoDecoder for NvdecDecoder {
         // Discard any pre-flush frames pushed by synchronous display callbacks during
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
+        self.state.open_pictures = 0;
         self.state.callback_error = None;
         self.state.completion_clock.restart();
         self.pending_feed = None;
@@ -1832,6 +1842,7 @@ unsafe extern "system" fn decode_callback(
             submitted_at: now,
             due_at,
         });
+        st.open_pictures += 1;
         1
     })
 }

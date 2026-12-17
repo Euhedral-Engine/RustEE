@@ -280,6 +280,7 @@ impl VideoDecoder for FakeVideoDecoder {
             decode_submitted_at: self.in_flight.front().map(|job| job.submitted_at),
             copies_in_flight: !self.in_flight.is_empty(),
             waiting_for_surface_slot: self.waiting_for_surface_slot,
+            pending_decodes: self.in_flight.len() + self.reorder_buf.len(),
         }
     }
 

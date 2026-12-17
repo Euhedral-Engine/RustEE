@@ -69,6 +69,10 @@ The live tests (`tests/audio_decoders.rs`) skip with a message when a library is
 
 `NvencEncoder` encodes with B-frames (`EncodeConfig::b_frames`) and rate-control lookahead (`lookahead_depth`) where the card allows; a larger `extra_output_delay` is the knob to raise if locks come back stale on a given driver or card. Frames come out in decode order, each once, with their real `pts`. Call `EncodeSession::drain` at end of stream to output every held frame, then keep pumping locks. With either setting, keep an input surface or host buffer until `on_lock_done` returns its frame. A failed lock or a failed `flush` makes the session refuse submits and `drain` until a `flush` succeeds or `configure` runs.
 
+## Video decode: pending pictures
+
+`VideoDecoder::waits()` (and `DecodeSession::waits()`) reports `pending_decodes`: the accepted packets whose picture, or `Corrupt`, has not yet come out of `advance` or `end_of_stream`. On a stream with B-frames it counts the pictures the decoder still holds for reordering, so a caller pacing its feed can read how much work is outstanding. A flush resets it to 0 and it is 0 after `EndOfStream`. Packets that open-GOP filtering drops are never accepted and never count. A packet that carries no picture (for example only parameter sets) does not count.
+
 ## Features
 
 - `default = []`: core types, bitstream utilities, completion clock, surface seam, codec traits, sessions, and lock runners with no GPU driver dependency.

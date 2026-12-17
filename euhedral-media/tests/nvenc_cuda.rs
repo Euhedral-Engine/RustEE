@@ -1510,6 +1510,9 @@ fn reordering_round_trip(
             }
         }
     };
+    // Every packet is fed before the first advance (advancing only when the decoder refuses a
+    // packet), so a reordering stream has pictures waiting for their display.
+    let mut peak_pending = 0;
     for (idx, au) in units.into_iter().enumerate() {
         let pkt = EncodedPacket {
             pts: au.pts,
@@ -1530,8 +1533,12 @@ fn reordering_round_trip(
                 Err((_, err)) => panic!("feed NVDEC packet: {err}"),
             }
         });
-        collect(&mut dec_session, &mut dec_out, &mut decoded);
+        peak_pending = peak_pending.max(dec_session.waits().pending_decodes);
     }
+    assert!(
+        peak_pending > 1,
+        "a reordering stream must show several pending decodes, peak {peak_pending}"
+    );
     dec_session
         .end_of_stream(&mut dec_out)
         .expect("end of decode stream");
@@ -1540,6 +1547,11 @@ fn reordering_round_trip(
         decoded.len() >= frames
     });
     assert_eq!(decoded.len(), frames, "every picture decoded once");
+    assert_eq!(
+        dec_session.waits().pending_decodes,
+        0,
+        "pending after end of stream"
+    );
     for (pts, avg) in decoded {
         let idx = (pts.0 / 1000 - 1) as usize;
         let diff = (avg - f64::from(luma(idx))).abs();

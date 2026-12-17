@@ -714,3 +714,68 @@ fn decode_session_stamps_flush_generation_on_busy_and_error_return_paths() {
         other => panic!("expected Picture, got {other:?}"),
     }
 }
+
+#[test]
+fn pending_decodes_rises_with_feeds_falls_with_pictures_and_resets_on_flush_and_end_of_stream() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step.clone());
+    let pool = FakeSurfacePool::new(SurfacePoolSpec {
+        width: 64,
+        height: 64,
+        pixel_format: PixelFormat::Nv12,
+        slots: 8,
+    })
+    .expect("pool");
+    let decoder = FakeVideoDecoder::new(
+        FakeVideoDecoderConfig {
+            queue_depth: 8,
+            reorder_depth: 2,
+            decode_latency: Duration::from_millis(2),
+        },
+        pool,
+        clock.clone(),
+    )
+    .expect("decoder");
+    let mut session = DecodeSession::new(decoder, clock);
+    session.configure(&test_video_format()).expect("configure");
+    session.decoder_mut().inject_corrupt_pts(Timestamp(3));
+
+    let mut out = Vec::new();
+    assert_eq!(session.waits().pending_decodes, 0);
+    for (i, pts) in [1, 2, 3, 4, 5].into_iter().enumerate() {
+        session
+            .feed(packet(pts, i == 0, 1), &mut out)
+            .expect("feed");
+        assert_eq!(
+            session.waits().pending_decodes,
+            i + 1,
+            "after feeding {pts}"
+        );
+    }
+
+    // All five decode: the corrupt one comes out at once and reorder_depth 2 keeps two of the
+    // four pictures held, so 5 - 1 corrupt - 2 pictures = 2 pending.
+    step.advance_by(Duration::from_millis(2));
+    session.advance(&mut out).expect("advance");
+    assert_eq!(out.len(), 3, "one Corrupt and two Pictures emitted");
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, DecodeOutput::Corrupt(t) if *t == Timestamp(3)))
+    );
+    assert_eq!(session.waits().pending_decodes, 2);
+    assert_eq!(session.decoder().waits().pending_decodes, 2);
+
+    // A flush drops everything still open.
+    session.flush();
+    assert_eq!(session.waits().pending_decodes, 0);
+
+    session.feed(packet(10, true, 1), &mut out).expect("feed");
+    session.feed(packet(11, false, 1), &mut out).expect("feed");
+    assert_eq!(session.waits().pending_decodes, 2);
+    out.clear();
+    session.end_of_stream(&mut out).expect("eos");
+    step.advance_by(Duration::from_millis(2));
+    session.advance(&mut out).expect("advance");
+    assert!(matches!(out.last(), Some(DecodeOutput::EndOfStream)));
+    assert_eq!(session.waits().pending_decodes, 0);
+}

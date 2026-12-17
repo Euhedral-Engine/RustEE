@@ -45,6 +45,12 @@ pub struct DecodeWaits {
     pub copies_in_flight: bool,
     /// `true` when the decoder is blocked waiting for a surface slot to become free.
     pub waiting_for_surface_slot: bool,
+    /// Accepted packets whose picture (or [`DecodeOutput::Corrupt`]) has not yet come out of
+    /// `advance` or `end_of_stream`, including pictures a reordering stream still holds.
+    ///
+    /// A flush resets it to 0, and it is 0 once [`DecodeOutput::EndOfStream`] has been emitted.
+    /// A packet that carries no picture does not count.
+    pub pending_decodes: usize,
 }
 
 /// Non-blocking readiness snapshot returned by [`VideoDecoder::probe`].
@@ -290,6 +296,9 @@ impl<D: VideoDecoder> DecodeSession<D> {
     }
 
     /// Returns the decoder's current wait snapshot.
+    ///
+    /// `pending_decodes` is the decoder's count unchanged. Open-GOP leading packets are dropped
+    /// before the decoder accepts them, so they never count.
     #[inline]
     pub fn waits(&self) -> DecodeWaits {
         self.decoder.waits()
