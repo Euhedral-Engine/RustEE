@@ -33,7 +33,7 @@ Any other file under .github/, .gitea/ or scripts/ci/ is a root build file. buil
 whatever the file) and scripts/ci/check_vendored_module.py run the workspace jobs in full: the Bazel job compares the copy
 with the published module.
 
-On a pull request the `changes` job runs this script as the base branch has it, before any step runs the pull request's
+On a pull request the `changes` job runs this script as the default branch has it, before any step runs the pull request's
 code, so the pull request cannot edit its own selection. A Miri shard of the base that the pull request drops or changes
 still runs, with the base's definition, when its crate is affected.
 
