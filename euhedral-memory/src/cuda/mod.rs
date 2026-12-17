@@ -10,13 +10,19 @@
 //!   power-of-two size class up to a limit: a pinned free synchronizes the device).
 //! - [`StreamCopier`]: the [`Copier`](crate::Copier) between a device and host memory for the tiers' moves:
 //!   `cuMemcpy*Async` on one stream, completion by a ring of events created once.
+//! - [`PitchedAllocation`]: 2D pitched device allocation (`cuMemAllocPitch_v2`) with deferred free and OOM reclaim retry.
+//! - [`ExternalSemaphore`]: CUDA external timeline semaphore import (`cuImportExternalSemaphore`) and stream wait/signal.
 
 pub mod backends;
 pub mod copier;
+pub mod external_semaphore;
 pub mod loader;
+pub mod pitched;
 
 pub use backends::{DeviceMemory, PinnedHost, StreamPool, Vmm, VmmBlock};
 pub use copier::StreamCopier;
+pub use external_semaphore::ExternalSemaphore;
+pub use pitched::PitchedAllocation;
 
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use loader::Library;
@@ -31,6 +37,12 @@ pub type CuStream = *mut c_void;
 pub type CuEvent = *mut c_void;
 pub type CuMemPool = *mut c_void;
 pub type CuMemHandle = u64;
+pub type CuExternalSemaphore = *mut c_void;
+
+/// `CUDA_ERROR_INVALID_VALUE`.
+pub const CUDA_ERROR_INVALID_VALUE: CuResult = 1;
+/// `CUDA_ERROR_OUT_OF_MEMORY`.
+pub const CUDA_ERROR_OUT_OF_MEMORY: CuResult = 2;
 
 /// `CUmemLocation`.
 #[repr(C)]
@@ -177,6 +189,146 @@ pub const EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE: c_uint = if cfg!(windows) {
 /// `CUDA_EXTERNAL_MEMORY_DEDICATED`: the memory is a Vulkan dedicated allocation.
 pub const EXTERNAL_MEMORY_DEDICATED: c_uint = 1;
 
+/// `CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD`.
+pub const EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD: c_uint = 1;
+/// `CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32`.
+pub const EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32: c_uint = 2;
+/// `CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD`.
+pub const EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD: c_uint = 9;
+/// `CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32`.
+pub const EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32: c_uint = 10;
+/// The timeline semaphore handle type the platform imports: an fd on Unix, an NT handle on Windows.
+pub const EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_OPAQUE: c_uint = if cfg!(windows) {
+    EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32
+} else {
+    EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD
+};
+
+/// `CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalSemaphoreHandleDesc {
+    pub kind: c_uint,
+    pub handle: ExternalHandle,
+    pub flags: c_uint,
+    pub reserved: [c_uint; 16],
+}
+
+/// Fence payload inside `CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS` and `CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSemaphoreFenceParams {
+    pub value: u64,
+}
+
+/// NvSciSync union inside `CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS` and `CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union ExternalSemaphoreNvSciSyncParams {
+    pub fence: *mut c_void,
+    pub reserved: u64,
+}
+
+impl Default for ExternalSemaphoreNvSciSyncParams {
+    fn default() -> Self {
+        Self { reserved: 0 }
+    }
+}
+
+impl fmt::Debug for ExternalSemaphoreNvSciSyncParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExternalSemaphoreNvSciSyncParams")
+    }
+}
+
+/// Keyed-mutex payload inside `CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSemaphoreSignalKeyedMutexParams {
+    pub key: u64,
+}
+
+/// Inner `params` struct of `CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSemaphoreSignalInnerParams {
+    pub fence: ExternalSemaphoreFenceParams,
+    pub nv_sci_sync: ExternalSemaphoreNvSciSyncParams,
+    pub keyed_mutex: ExternalSemaphoreSignalKeyedMutexParams,
+    pub reserved: [c_uint; 12],
+}
+
+/// `CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSemaphoreSignalParams {
+    pub params: ExternalSemaphoreSignalInnerParams,
+    pub flags: c_uint,
+    pub reserved: [c_uint; 16],
+}
+
+impl ExternalSemaphoreSignalParams {
+    /// Signal parameters targeting a timeline semaphore at `value` with zero flags.
+    pub const fn timeline(value: u64) -> Self {
+        Self {
+            params: ExternalSemaphoreSignalInnerParams {
+                fence: ExternalSemaphoreFenceParams { value },
+                nv_sci_sync: ExternalSemaphoreNvSciSyncParams { reserved: 0 },
+                keyed_mutex: ExternalSemaphoreSignalKeyedMutexParams { key: 0 },
+                reserved: [0; 12],
+            },
+            flags: 0,
+            reserved: [0; 16],
+        }
+    }
+}
+
+/// Keyed-mutex payload inside `CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSemaphoreWaitKeyedMutexParams {
+    pub key: u64,
+    pub timeout_ms: c_uint,
+}
+
+/// Inner `params` struct of `CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSemaphoreWaitInnerParams {
+    pub fence: ExternalSemaphoreFenceParams,
+    pub nv_sci_sync: ExternalSemaphoreNvSciSyncParams,
+    pub keyed_mutex: ExternalSemaphoreWaitKeyedMutexParams,
+    pub reserved: [c_uint; 10],
+}
+
+/// `CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExternalSemaphoreWaitParams {
+    pub params: ExternalSemaphoreWaitInnerParams,
+    pub flags: c_uint,
+    pub reserved: [c_uint; 16],
+}
+
+impl ExternalSemaphoreWaitParams {
+    /// Wait parameters targeting a timeline semaphore at `value` with zero flags.
+    pub const fn timeline(value: u64) -> Self {
+        Self {
+            params: ExternalSemaphoreWaitInnerParams {
+                fence: ExternalSemaphoreFenceParams { value },
+                nv_sci_sync: ExternalSemaphoreNvSciSyncParams { reserved: 0 },
+                keyed_mutex: ExternalSemaphoreWaitKeyedMutexParams {
+                    key: 0,
+                    timeout_ms: 0,
+                },
+                reserved: [0; 10],
+            },
+            flags: 0,
+            reserved: [0; 16],
+        }
+    }
+}
+
 pub const MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
 pub const MEM_HANDLE_TYPE_NONE: c_int = 0;
 pub const MEM_HANDLE_TYPE_POSIX_FD: c_int = 1;
@@ -242,6 +394,7 @@ driver_fns! {
     ctx_synchronize: "cuCtxSynchronize" => fn();
     mem_get_info: "cuMemGetInfo_v2" => fn(*mut usize, *mut usize);
     mem_alloc: "cuMemAlloc_v2" => fn(*mut CuDevicePtr, usize);
+    mem_alloc_pitch: "cuMemAllocPitch_v2" => fn(*mut CuDevicePtr, *mut usize, usize, usize, c_uint);
     mem_free: "cuMemFree_v2" => fn(CuDevicePtr);
     mem_host_alloc: "cuMemHostAlloc" => fn(*mut *mut c_void, usize, c_uint);
     mem_free_host: "cuMemFreeHost" => fn(*mut c_void);
@@ -278,6 +431,10 @@ driver_fns! {
     import_external_memory: "cuImportExternalMemory" => fn(*mut CuExternalMemory, *const ExternalMemoryHandleDesc);
     external_memory_get_mapped_buffer: "cuExternalMemoryGetMappedBuffer" => fn(*mut CuDevicePtr, CuExternalMemory, *const ExternalMemoryBufferDesc);
     destroy_external_memory: "cuDestroyExternalMemory" => fn(CuExternalMemory);
+    import_external_semaphore: "cuImportExternalSemaphore" => fn(*mut CuExternalSemaphore, *const ExternalSemaphoreHandleDesc);
+    wait_external_semaphores_async: "cuWaitExternalSemaphoresAsync" => fn(*const CuExternalSemaphore, *const ExternalSemaphoreWaitParams, c_uint, CuStream);
+    signal_external_semaphores_async: "cuSignalExternalSemaphoresAsync" => fn(*const CuExternalSemaphore, *const ExternalSemaphoreSignalParams, c_uint, CuStream);
+    destroy_external_semaphore: "cuDestroyExternalSemaphore" => fn(CuExternalSemaphore);
 }
 
 type ErrorNameFn = unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult;
@@ -469,11 +626,11 @@ impl Device {
     }
 
     /// Makes `deferral` the place this device's blocking calls wait (once; a second is refused and returned). From then on
-    /// `DeviceMemory::free`, `PinnedHost::trim`, dropping an [`Imported`], and any caller-deferred driver calls
-    /// (such as module unloads) queue their driver call on it instead of making it where the resource is dropped,
-    /// an allocation that runs out of memory asks it to make the calls queued so far and tries once more
-    /// (`DeviceMemory`, `PinnedHost`, `Vmm::alloc_vmm`, `StreamPool`), and `free_blocks` of the backends reports
-    /// that a free no longer waits.
+    /// `DeviceMemory::free`, `PinnedHost::trim`, dropping an [`Imported`], [`PitchedAllocation`], or [`ExternalSemaphore`],
+    /// and any caller-deferred driver calls (such as module unloads) queue their driver call on it instead of making it
+    /// where the resource is dropped, an allocation that runs out of memory asks it to make the calls queued so far and
+    /// tries once more (`DeviceMemory`, `PinnedHost`, `Vmm::alloc_vmm`, `StreamPool`, `PitchedAllocation::alloc`), and
+    /// `free_blocks` of the backends reports that a free no longer waits.
     ///
     /// The device holds the deferral **weakly**: the owner keeps the `DeferredCalls` (a queued call keeps the device alive, and
     /// the device must not keep the source alive). When the owner drops it, the source makes what is queued and the device makes
@@ -657,3 +814,7 @@ impl Drop for Device {
         unsafe { (self.driver.fns.primary_ctx_release)(self.ordinal) };
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/cuda/abi.rs"]
+mod tests;

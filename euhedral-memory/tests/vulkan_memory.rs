@@ -546,3 +546,222 @@ fn cuda_vmm_exports_into_vulkan_external_memory() {
     // SAFETY: `imported` has been destroyed and no work uses `block`.
     unsafe { vmm.free_vmm(block) };
 }
+
+#[test]
+fn external_timeline_semaphore_host_signal_wait_and_unsupported_refusal() {
+    use euhedral_memory::vulkan::{
+        ExportableVulkanTimelineSemaphore, VulkanFeatureSupport, VulkanRawDevice,
+    };
+
+    let Some(vk_dev) = open_vulkan_device() else {
+        return;
+    };
+
+    // Adopting a device without external semaphore support refuses creation cleanly.
+    let compute_queues: Vec<vk::Queue> = (0..vk_dev.compute_queue_count())
+        .map(|i| vk_dev.compute_queue(i).unwrap())
+        .collect();
+    let raw_without_ext = VulkanRawDevice {
+        entry: vk_dev.raw_entry().clone(),
+        instance: vk_dev.raw_instance().clone(),
+        physical_device: vk_dev.raw_physical_device(),
+        device: vk_dev.raw_device().clone(),
+        compute_family: vk_dev.compute_queue_family(),
+        compute_queues,
+        transfer_family: None,
+        transfer_queues: Vec::new(),
+        features: VulkanFeatureSupport {
+            external_semaphore_fd: false,
+            external_semaphore_win32: false,
+            ..vk_dev.properties().features
+        },
+        buffer_table_capacity: Some(16),
+    };
+    // SAFETY: `vk_dev` owns live handles with baseline features and outlives `adopted`.
+    let adopted = unsafe { VulkanDevice::from_raw(raw_without_ext) }.unwrap();
+    let err = ExportableVulkanTimelineSemaphore::new(&adopted, 0).unwrap_err();
+    assert!(matches!(err, VulkanError::Unsupported(_)));
+    drop(adopted);
+
+    #[cfg(unix)]
+    let has_ext = vk_dev.properties().features.external_semaphore_fd;
+    #[cfg(windows)]
+    let has_ext = vk_dev.properties().features.external_semaphore_win32;
+    if !has_ext {
+        skip_vulkan("Vulkan device lacks platform external semaphore extension");
+        return;
+    }
+
+    let sem = ExportableVulkanTimelineSemaphore::new(&vk_dev, 5).unwrap();
+    assert_ne!(sem.raw_semaphore(), vk::Semaphore::null());
+    assert!(Arc::ptr_eq(sem.device(), &vk_dev));
+    assert!(format!("{sem:?}").contains("ExportableVulkanTimelineSemaphore"));
+    assert_eq!(sem.value().unwrap(), 5);
+    assert!(sem.wait_host(5, 0).unwrap());
+    assert!(!sem.wait_host(6, 0).unwrap());
+
+    sem.signal_host(9).unwrap();
+    assert_eq!(sem.value().unwrap(), 9);
+    assert!(sem.wait_host(9, 0).unwrap());
+    assert!(!sem.wait_host(10, 0).unwrap());
+
+    let exported = sem.export_handle().unwrap();
+    drop(exported);
+    drop(sem);
+}
+
+#[cfg(all(feature = "cuda", feature = "vulkan"))]
+#[test]
+fn external_timeline_semaphore_vulkan_to_cuda_round_trip() {
+    use euhedral_memory::cuda::{
+        CuStream, Device as CudaDevice, Driver as CudaDriver, ExternalSemaphore,
+        STREAM_NON_BLOCKING,
+    };
+    use euhedral_memory::vulkan::ExportableVulkanTimelineSemaphore;
+    use euhedral_memory::{Bounds, DeferredCalls};
+
+    fn skip_cuda(reason: &str) {
+        eprintln!("DEVICE-TEST-SKIPPED: {reason}");
+        assert!(
+            env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
+            "EUHEDRAL_DEVICE_REQUIRED is set and the test would have skipped: {reason}"
+        );
+    }
+
+    struct StreamGuard<'a> {
+        dev: &'a CudaDevice,
+        stream: CuStream,
+    }
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(_c) = self.dev.enter() {
+                // SAFETY: `self.stream` was created on `self.dev` and is unused after drop.
+                unsafe {
+                    (self.dev.driver.fns.stream_synchronize)(self.stream);
+                    (self.dev.driver.fns.stream_destroy)(self.stream);
+                }
+            }
+        }
+    }
+
+    let Some(vk_dev) = open_vulkan_device() else {
+        return;
+    };
+
+    #[cfg(unix)]
+    let has_ext = vk_dev.properties().features.external_semaphore_fd;
+    #[cfg(windows)]
+    let has_ext = vk_dev.properties().features.external_semaphore_win32;
+    if !has_ext {
+        skip_vulkan("Vulkan device lacks platform external semaphore extension");
+        return;
+    }
+
+    let driver = match CudaDriver::load() {
+        Ok(driver) => driver,
+        Err(err) => {
+            skip_cuda(&format!("no CUDA driver ({err})"));
+            return;
+        }
+    };
+    let cuda_dev = match CudaDevice::open(driver, 0) {
+        Ok(dev) => dev,
+        Err(err) => {
+            skip_cuda(&format!("no CUDA device ({err:?})"));
+            return;
+        }
+    };
+
+    // On Unix, a failed import must close the passed fd rather than leaking it.
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (bad_end, mut peer) = UnixStream::pair().unwrap();
+        let bad_fd: OwnedFd = bad_end.into();
+        let err = ExternalSemaphore::import_timeline(cuda_dev.clone(), bad_fd).unwrap_err();
+        assert_ne!(err.code, 0);
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            peer.read(&mut buf).unwrap(),
+            0,
+            "failed cuImportExternalSemaphore must close the caller's fd"
+        );
+    }
+
+    let vk_sem = ExportableVulkanTimelineSemaphore::new(&vk_dev, 0).unwrap();
+    let handle = vk_sem.export_handle().unwrap();
+    let cuda_sem = ExternalSemaphore::import_timeline(cuda_dev.clone(), handle).unwrap();
+    assert!(!cuda_sem.raw().is_null());
+    assert!(Arc::ptr_eq(cuda_sem.device(), &cuda_dev));
+    assert!(format!("{cuda_sem:?}").contains("ExternalSemaphore"));
+
+    let mut stream: CuStream = std::ptr::null_mut();
+    {
+        let _c = cuda_dev.enter().unwrap();
+        // SAFETY: out pointer; primary context is current.
+        cuda_dev
+            .check("cuStreamCreate", unsafe {
+                (cuda_dev.driver.fns.stream_create)(&mut stream, STREAM_NON_BLOCKING)
+            })
+            .unwrap();
+    }
+    let guard = StreamGuard {
+        dev: &cuda_dev,
+        stream,
+    };
+
+    // Step 1: Vulkan host signals 1, CUDA stream waits on 1 and signals 2, Vulkan reads 2.
+    vk_sem.signal_host(1).unwrap();
+    assert_eq!(vk_sem.value().unwrap(), 1);
+    // SAFETY: `guard.stream` is a live CUDA stream on `cuda_dev`.
+    unsafe {
+        cuda_sem.wait_async(guard.stream, 1).unwrap();
+        cuda_sem.signal_async(guard.stream, 2).unwrap();
+    }
+    {
+        let _c = cuda_dev.enter().unwrap();
+        // SAFETY: `guard.stream` is live on the current context.
+        cuda_dev
+            .check("cuStreamSynchronize", unsafe {
+                (cuda_dev.driver.fns.stream_synchronize)(guard.stream)
+            })
+            .unwrap();
+    }
+    assert_eq!(vk_sem.value().unwrap(), 2);
+    assert!(vk_sem.wait_host(2, 0).unwrap());
+
+    // Step 2: Advance again (3 -> 4) to confirm monotonic reuse of the same semaphore pair.
+    vk_sem.signal_host(3).unwrap();
+    // SAFETY: `guard.stream` is a live CUDA stream on `cuda_dev`.
+    unsafe {
+        cuda_sem.wait_async(guard.stream, 3).unwrap();
+        cuda_sem.signal_async(guard.stream, 4).unwrap();
+    }
+    {
+        let _c = cuda_dev.enter().unwrap();
+        // SAFETY: `guard.stream` is live on the current context.
+        cuda_dev
+            .check("cuStreamSynchronize", unsafe {
+                (cuda_dev.driver.fns.stream_synchronize)(guard.stream)
+            })
+            .unwrap();
+    }
+    assert_eq!(vk_sem.value().unwrap(), 4);
+    assert!(vk_sem.wait_host(4, 0).unwrap());
+
+    drop(guard);
+
+    // Dropping ExternalSemaphore with a deferral attached queues cuDestroyExternalSemaphore.
+    let calls = DeferredCalls::new(Bounds::default());
+    cuda_dev
+        .attach_deferral(calls.handle())
+        .expect("attach deferral to fresh device");
+    drop(cuda_sem);
+    assert_eq!(calls.pending(), 1);
+    assert_eq!(calls.drain(), 1);
+    assert_eq!(calls.pending(), 0);
+    drop(vk_sem);
+}

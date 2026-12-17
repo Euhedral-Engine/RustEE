@@ -18,7 +18,8 @@ build time.
 - `VulkanDeviceMemory` and `VulkanPinnedHost` are `Send + Sync`: steady-state pooled reuse and
   frees are lock-free; cold slab allocation, dedicated oversized allocation/free, `trim`, and
   `Drop` serialize on cold locks.
-- `ExternalVulkanBuffer` is `Send + Sync`; callers retire GPU work before dropping it.
+- `ExternalVulkanBuffer` and `ExportableVulkanTimelineSemaphore` are `Send + Sync`; callers
+  retire GPU work referencing them before dropping them.
 - `StagingRing` is `Send + Sync` (all mutating operations require `&mut self`) and `StagingChunk`
   is `Send` and `!Sync`. Dropping a ring while a chunk is still held keeps the mapping alive until
   the chunk drops; callers retire GPU transfers before dropping the ring and held chunks.
@@ -30,13 +31,13 @@ build time.
 | [`VulkanDevice`](device.rs) | Opens a Vulkan 1.2+ device (`open`, `device_count`), adopts caller-owned handles (`from_raw`), and exposes raw handles, queues, properties, `find_memory_type`, `device_buffers`, and `host_buffers`. |
 | [`VulkanDeviceOptions`](options.rs) | Configurable queue counts, buffer table capacity, optional application name, and extra instance/device extensions. |
 | [`VulkanDeviceProperties`](options.rs) | Immutable queried device limits, subgroup size, memory types/heaps, feature flags, and `find_memory_type`. |
-| [`VulkanFeatureSupport`](options.rs) | Reports enabled `external_memory_fd`, `external_memory_win32`, `maintenance4`, and `synchronization2_core`. |
+| [`VulkanFeatureSupport`](options.rs) | Reports enabled `external_memory_fd`, `external_memory_win32`, `external_semaphore_fd`, `external_semaphore_win32`, `maintenance4`, and `synchronization2_core`. |
 | [`VulkanQueueFamily`](options.rs) / [`VulkanQueueSelection`](options.rs) | Queue family descriptor and compute/transfer queue selection (`select_queue_families`). |
 | [`VulkanMemoryType`](options.rs) / [`VulkanMemoryHeap`](options.rs) | Memory type and heap descriptors from `VkPhysicalDeviceMemoryProperties`. |
 | [`VulkanRawDevice`](options.rs) | Caller-owned handles passed to `VulkanDevice::from_raw`. |
 | [`BufferTable`](table.rs) / [`BufferRegion`](table.rs) | Fixed-capacity address-to-`VkBuffer` region table with lock-free `lookup` and cold `insert`/`remove`. |
 | [`VulkanDeviceMemory`](alloc.rs) / [`VulkanPinnedHost`](alloc.rs) / [`VulkanMemoryOptions`](alloc.rs) | `Backend` implementations for device-local and persistently mapped pinned-host memory, registered in `VulkanDevice` buffer tables. |
-| [`ExternalVulkanBuffer`](external.rs) / [`ShareableHandle`](external.rs) / [`import_external_memory`](external.rs) | Cross-API opaque handle import (`VK_KHR_external_memory_fd` on Unix, `VK_KHR_external_memory_win32` on Windows), registered in `device_buffers`. |
+| [`ExternalVulkanBuffer`](external.rs) / [`ExportableVulkanTimelineSemaphore`](external.rs) / [`ShareableHandle`](external.rs) / [`import_external_memory`](external.rs) | Cross-API opaque memory import (`VK_KHR_external_memory_fd` on Unix, `VK_KHR_external_memory_win32` on Windows), registered in `device_buffers`, and exportable timeline semaphores (`VK_KHR_external_semaphore_fd` / `VK_KHR_external_semaphore_win32`). |
 | [`StagingRing`](staging.rs) / [`StagingRingOptions`](staging.rs) / [`StagingChunk`](staging.rs) | Single-owner host-visible staging ring with non-blocking `try_acquire`, `release_now`, `release_on_retire`, `reclaim`, and `reclaim_from_semaphore`. |
 | [`VulkanError`](error.rs) | Load, Vulkan API call, missing device, unsupported capability, and invalid argument errors, plus `classify` and `is_device_lost`. |
 

@@ -24,6 +24,8 @@
 //!   injection, and address/size checks on free.
 //! - [`io`]: [`IoMemory`] (caller-owned host-accessible memory with a stable pointer and length,
 //!   safe to leak on transport fault), [`HostSlotLease`], [`HostAllocation`], and [`IoLoanError`].
+//! - [`layout`]: backend-neutral 2D pitched plane and multi-plane buffer layout geometry
+//!   ([`PlaneLayout`], [`PitchedLayout`], [`LayoutError`]).
 //! - `cuda` (feature `cuda`): the CUDA driver backends: device memory (`cuMemAlloc`), the stream-ordered pool
 //!   (`cuMemAllocAsync`), VMM allocations exportable as POSIX file descriptors (`cuMemCreate`, imported by Vulkan as
 //!   external memory) and pinned host memory with a capacity cache.
@@ -58,6 +60,7 @@ pub mod deferred;
 pub mod fake;
 pub mod host;
 pub mod io;
+pub mod layout;
 pub mod planner;
 pub mod tiers;
 #[cfg(feature = "vulkan")]
@@ -69,6 +72,7 @@ pub use backend::{AllocError, Allocation, Backend, Block, Reaper, Retired};
 pub use deferred::{Bounds, Deferral, DeferredCalls, Place, PoolAttached, Ticket, WeakDeferral};
 pub use host::{HostMemory, probe_host_memory};
 pub use io::{HostAllocation, HostSlotLease, IoLoanError, IoMemory};
+pub use layout::{LayoutError, MAX_PLANES, PitchedLayout, PlaneLayout};
 pub use planner::{
     Claim, ClaimResult, DEFAULT_OWNERS, Elastic, GiveBack, GiveBackHandler, GiveBacks, Leak,
     LeakReport, LocationId, LocationKind, LocationSpec, LocationUse, MAX_LOCATIONS, OwnerId,

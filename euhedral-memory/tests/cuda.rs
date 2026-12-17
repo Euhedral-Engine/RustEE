@@ -365,3 +365,169 @@ fn pitched_copies_on_a_borrowed_stream_move_only_the_rows_and_leave_the_stream_a
         pinned.free(back);
     }
 }
+
+#[test]
+fn pitched_allocation_refuses_invalid_inputs_and_never_panics() {
+    use euhedral_memory::cuda::{CUDA_ERROR_INVALID_VALUE, PitchedAllocation};
+
+    let Some(dev) = device() else { return };
+
+    // Zero width_bytes is refused with CUDA_ERROR_INVALID_VALUE.
+    let err = PitchedAllocation::alloc(dev.clone(), 0, 16, 4).unwrap_err();
+    assert_eq!(err.code, CUDA_ERROR_INVALID_VALUE);
+    assert!(err.name.contains("width_bytes"));
+
+    // Zero height is refused with CUDA_ERROR_INVALID_VALUE.
+    let err = PitchedAllocation::alloc(dev.clone(), 64, 0, 4).unwrap_err();
+    assert_eq!(err.code, CUDA_ERROR_INVALID_VALUE);
+    assert!(err.name.contains("height"));
+
+    // Unsupported element_size_bytes (anything other than 4, 8, or 16) is refused.
+    for bad_elem in [0u32, 1, 2, 3, 5, 12, 32] {
+        let err = PitchedAllocation::alloc(dev.clone(), 64, 16, bad_elem).unwrap_err();
+        assert_eq!(err.code, CUDA_ERROR_INVALID_VALUE);
+        assert!(
+            err.name.contains(&bad_elem.to_string()),
+            "expected rejected element_size_bytes {bad_elem} in message: {}",
+            err.name
+        );
+    }
+
+    // Overflowing width_bytes * height is refused before calling the driver.
+    let err = PitchedAllocation::alloc(dev, (usize::MAX / 2) + 1, 2, 4).unwrap_err();
+    assert_eq!(err.code, CUDA_ERROR_INVALID_VALUE);
+}
+
+#[test]
+fn pitched_allocation_round_trips_2d_rows_and_defers_free() {
+    use euhedral_memory::cuda::{CuStream, Memcpy2D, PitchedAllocation, STREAM_NON_BLOCKING};
+    use euhedral_memory::{Bounds, DeferredCalls, PitchedCopy, Place, PlaneLayout};
+    use std::sync::Arc;
+
+    struct StreamGuard<'a> {
+        dev: &'a Device,
+        stream: CuStream,
+    }
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            if let Ok(_c) = self.dev.enter() {
+                // SAFETY: `self.stream` was created on `self.dev` and is unused after drop.
+                unsafe {
+                    (self.dev.driver.fns.stream_synchronize)(self.stream);
+                    (self.dev.driver.fns.stream_destroy)(self.stream);
+                }
+            }
+        }
+    }
+
+    let Some(dev) = device() else { return };
+
+    // Verify all valid element sizes allocate with pitch >= width_bytes.
+    for elem in [4u32, 8, 16] {
+        let probe = PitchedAllocation::alloc(dev.clone(), 137, 11, elem).unwrap();
+        assert_ne!(probe.ptr(), 0);
+        assert!(probe.pitch() >= 137);
+        assert_eq!(probe.width_bytes(), 137);
+        assert_eq!(probe.height(), 11);
+        assert_eq!(probe.bytes(), probe.pitch() * 11);
+        assert_eq!(
+            probe.plane_layout(),
+            PlaneLayout::new(0, probe.pitch() as u64, 137, 11).unwrap()
+        );
+        assert!(Arc::ptr_eq(probe.device(), &dev));
+        assert!(format!("{probe:?}").contains("PitchedAllocation"));
+    }
+
+    const ROW_BYTES: usize = 301;
+    const ROWS: usize = 19;
+    const HOST_PITCH: usize = 384;
+
+    let pitched = PitchedAllocation::alloc(dev.clone(), ROW_BYTES, ROWS, 4).unwrap();
+    let device_pitch = pitched.pitch();
+    let pitched_bytes = pitched.bytes();
+    assert!(device_pitch >= ROW_BYTES);
+
+    let mut src = vec![0xCCu8; HOST_PITCH * ROWS];
+    for row in 0..ROWS {
+        for col in 0..ROW_BYTES {
+            src[row * HOST_PITCH + col] = ((row * 37 + col * 13) % 251) as u8;
+        }
+    }
+    let mut dst = vec![0xEEu8; HOST_PITCH * ROWS];
+
+    let mut stream: CuStream = std::ptr::null_mut();
+    {
+        let _c = dev.enter().unwrap();
+        // SAFETY: out pointer; context is current.
+        dev.check("cuStreamCreate", unsafe {
+            (dev.driver.fns.stream_create)(&mut stream, STREAM_NON_BLOCKING)
+        })
+        .unwrap();
+    }
+    let guard = StreamGuard { dev: &dev, stream };
+
+    let htod = Memcpy2D::pitched(
+        false,
+        true,
+        &PitchedCopy {
+            src: src.as_ptr() as u64,
+            src_pitch: HOST_PITCH as u64,
+            dst: pitched.ptr(),
+            dst_pitch: device_pitch as u64,
+            row_bytes: ROW_BYTES as u64,
+            rows: ROWS as u64,
+        },
+    );
+    let dtoh = Memcpy2D::pitched(
+        true,
+        false,
+        &PitchedCopy {
+            src: pitched.ptr(),
+            src_pitch: device_pitch as u64,
+            dst: dst.as_mut_ptr() as u64,
+            dst_pitch: HOST_PITCH as u64,
+            row_bytes: ROW_BYTES as u64,
+            rows: ROWS as u64,
+        },
+    );
+    {
+        let _c = dev.enter().unwrap();
+        // SAFETY: `src`, `pitched`, and `dst` stay live until `cuStreamSynchronize` returns.
+        dev.check("cuMemcpy2DAsync(HtoD)", unsafe {
+            (dev.driver.fns.memcpy_2d_async)(&htod, guard.stream)
+        })
+        .unwrap();
+        // SAFETY: as above.
+        dev.check("cuMemcpy2DAsync(DtoH)", unsafe {
+            (dev.driver.fns.memcpy_2d_async)(&dtoh, guard.stream)
+        })
+        .unwrap();
+        // SAFETY: `guard.stream` is live on the current context.
+        dev.check("cuStreamSynchronize", unsafe {
+            (dev.driver.fns.stream_synchronize)(guard.stream)
+        })
+        .unwrap();
+    }
+    drop(guard);
+
+    for row in 0..ROWS {
+        let s = &src[row * HOST_PITCH..][..HOST_PITCH];
+        let d = &dst[row * HOST_PITCH..][..HOST_PITCH];
+        assert_eq!(&d[..ROW_BYTES], &s[..ROW_BYTES], "row {row} bytes match");
+        assert!(
+            d[ROW_BYTES..].iter().all(|&b| b == 0xEE),
+            "row {row} padding remained untouched"
+        );
+    }
+
+    // Attaching a deferral queues the `PitchedAllocation` free until drained.
+    let calls = DeferredCalls::new(Bounds::default());
+    dev.attach_deferral(calls.handle())
+        .expect("attach deferral to fresh device");
+    drop(pitched);
+    assert_eq!(calls.pending(), 1);
+    assert_eq!(calls.pending_bytes(Place::Device), pitched_bytes as u64);
+    assert_eq!(calls.drain(), 1);
+    assert_eq!(calls.pending(), 0);
+    assert_eq!(calls.pending_bytes(Place::Device), 0);
+}

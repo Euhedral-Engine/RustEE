@@ -7,8 +7,9 @@ use crate::vulkan::alloc::granted_bytes;
 use crate::vulkan::{
     BufferTable, DEFAULT_ALIGNMENT, DEFAULT_BUFFER_TABLE_CAPACITY, DEFAULT_MAX_CACHED_BYTES,
     DEFAULT_SLAB_BYTES, DEFAULT_STAGING_CHUNK_BYTES, DEFAULT_STAGING_CHUNK_COUNT,
-    ExternalVulkanBuffer, StagingChunk, StagingRing, StagingRingOptions, VulkanDevice,
-    VulkanDeviceMemory, VulkanError, VulkanMemoryOptions, VulkanPinnedHost, classify,
+    ExportableVulkanTimelineSemaphore, ExternalVulkanBuffer, StagingChunk, StagingRing,
+    StagingRingOptions, VulkanDevice, VulkanDeviceMemory, VulkanError, VulkanMemoryOptions,
+    VulkanPinnedHost, classify,
 };
 
 const _: fn() = || {
@@ -19,6 +20,7 @@ const _: fn() = || {
     assert_send_sync::<VulkanDeviceMemory>();
     assert_send_sync::<VulkanPinnedHost>();
     assert_send_sync::<ExternalVulkanBuffer>();
+    assert_send_sync::<ExportableVulkanTimelineSemaphore>();
     assert_send::<StagingRing>();
     assert_send::<StagingChunk>();
 };

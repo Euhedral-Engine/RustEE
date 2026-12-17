@@ -54,6 +54,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/admission.rs",
+            "tests/unit/cuda/abi.rs",
             "tests/unit/cuda/backends.rs",
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
@@ -91,6 +92,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/admission.rs",
+            "tests/unit/cuda/abi.rs",
             "tests/unit/cuda/backends.rs",
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
@@ -133,6 +135,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/admission.rs",
+            "tests/unit/cuda/abi.rs",
             "tests/unit/cuda/backends.rs",
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
@@ -181,6 +184,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/admission.rs",
+            "tests/unit/cuda/abi.rs",
             "tests/unit/cuda/backends.rs",
             "tests/unit/cuda/loader.rs",
             "tests/unit/deferred.rs",
@@ -340,6 +344,52 @@ rust_test(
     srcs = glob(
         [
             "tests/fake_pinned.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "layout_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+        "vulkan",
+    ],
+    crate_name = "layout",
+    crate_root = "tests/layout.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_memory_testing",
+        "@crates//:ash",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": [],
+        "@platforms//os:android": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/layout.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -841,6 +891,57 @@ rust_test(
     srcs = glob(
         [
             "tests/fake_pinned.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "layout_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "cuda",
+        "default",
+        "fake",
+        "vulkan",
+    ],
+    crate_name = "layout",
+    crate_root = "tests/layout.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-hardware-utils:euhedral_hardware_utils",
+        "//euhedral-hashing:euhedral_hashing",
+        ":euhedral_memory_cuda_testing",
+        "@crates//:ash",
+    ] + select({
+        "@platforms//os:linux": ["@crates//:libc"],
+        "@platforms//os:windows": ["@crates//:windows-sys"],
+        "@platforms//os:android": ["@crates//:libc"],
+        "//conditions:default": [],
+    }),
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/layout.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

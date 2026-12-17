@@ -149,8 +149,8 @@ impl VulkanDevice {
     ///
     /// Required features: `bufferDeviceAddress`, `timelineSemaphore`, `scalarBlockLayout`, and
     /// `synchronization2` (core on Vulkan 1.3 or via `VK_KHR_synchronization2` on Vulkan 1.2).
-    /// Enables platform external memory and `maintenance4` automatically when supported, plus any
-    /// caller-requested extensions in `options`.
+    /// Enables platform external memory, platform external semaphore, and `maintenance4`
+    /// automatically when supported, plus any caller-requested extensions in `options`.
     ///
     /// Default opens (empty `extra_instance_extensions`) reuse the process-wide Vulkan instance;
     /// `options.application_name` applies only when first initializing that shared instance and is
@@ -643,7 +643,7 @@ unsafe fn probe_and_collect_features<'a>(
     available_exts: &[vk::ExtensionProperties],
     extra_device_extensions: &'a [CString],
 ) -> Result<(VulkanFeatureSupport, Vec<&'a CStr>), VulkanError> {
-    let mut enabled_exts: Vec<&'a CStr> = Vec::with_capacity(extra_device_extensions.len() + 4);
+    let mut enabled_exts: Vec<&'a CStr> = Vec::with_capacity(extra_device_extensions.len() + 6);
 
     #[cfg(unix)]
     let external_memory_fd = has_extension(available_exts, ash::khr::external_memory_fd::NAME);
@@ -656,11 +656,29 @@ unsafe fn probe_and_collect_features<'a>(
     #[cfg(not(windows))]
     let external_memory_win32 = false;
 
+    #[cfg(unix)]
+    let external_semaphore_fd =
+        has_extension(available_exts, ash::khr::external_semaphore_fd::NAME);
+    #[cfg(not(unix))]
+    let external_semaphore_fd = false;
+
+    #[cfg(windows)]
+    let external_semaphore_win32 =
+        has_extension(available_exts, ash::khr::external_semaphore_win32::NAME);
+    #[cfg(not(windows))]
+    let external_semaphore_win32 = false;
+
     if external_memory_fd {
         push_unique_ext(&mut enabled_exts, ash::khr::external_memory_fd::NAME);
     }
     if external_memory_win32 {
         push_unique_ext(&mut enabled_exts, ash::khr::external_memory_win32::NAME);
+    }
+    if external_semaphore_fd {
+        push_unique_ext(&mut enabled_exts, ash::khr::external_semaphore_fd::NAME);
+    }
+    if external_semaphore_win32 {
+        push_unique_ext(&mut enabled_exts, ash::khr::external_semaphore_win32::NAME);
     }
 
     let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -723,6 +741,8 @@ unsafe fn probe_and_collect_features<'a>(
         VulkanFeatureSupport {
             external_memory_fd,
             external_memory_win32,
+            external_semaphore_fd,
+            external_semaphore_win32,
             maintenance4,
             synchronization2_core,
         },

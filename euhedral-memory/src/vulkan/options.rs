@@ -126,6 +126,10 @@ pub struct VulkanFeatureSupport {
     pub external_memory_fd: bool,
     /// `VK_KHR_external_memory_win32` is enabled (Windows).
     pub external_memory_win32: bool,
+    /// `VK_KHR_external_semaphore_fd` is enabled (Unix).
+    pub external_semaphore_fd: bool,
+    /// `VK_KHR_external_semaphore_win32` is enabled (Windows).
+    pub external_semaphore_win32: bool,
     /// `maintenance4` is enabled (core in Vulkan 1.3 or via `VK_KHR_maintenance4` on Vulkan 1.2).
     pub maintenance4: bool,
     /// `synchronization2` comes from Vulkan 1.3 core (`true`) rather than `VK_KHR_synchronization2` (`false`).
