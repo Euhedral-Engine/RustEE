@@ -164,8 +164,10 @@ impl NvencSessionInner {
         }
         let (codec_guid, nvenc_buffer_fmt) =
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
-        if matches!(config.pixel_format, PixelFormat::Nv12 | PixelFormat::P010)
-            && (!config.width.is_multiple_of(2) || !config.height.is_multiple_of(2))
+        if matches!(
+            config.pixel_format,
+            PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Iyuv
+        ) && (!config.width.is_multiple_of(2) || !config.height.is_multiple_of(2))
         {
             return Err(MediaError::InvalidConfig(format!(
                 "nvenc 4:2:0 format {:?} requires even dimensions, got {}x{}",
@@ -896,8 +898,14 @@ fn configure_codec_specific(codec_config: &mut NvencConfigRaw, config: &EncodeCo
             av1.matrix_coefficients = u32::from(config.color.matrix);
             av1.color_range = u32::from(config.color.full_range);
         }
-        VideoCodec::Vp9 => {
-            unreachable!("VP9 refused upfront by validate_codec_pixel_format")
+        VideoCodec::Vp9
+        | VideoCodec::Mpeg1
+        | VideoCodec::Mpeg2
+        | VideoCodec::Mpeg4
+        | VideoCodec::Vc1
+        | VideoCodec::Vp8
+        | VideoCodec::Jpeg => {
+            unreachable!("unsupported encode codec refused upfront by validate_codec_pixel_format")
         }
     }
 }
@@ -924,9 +932,16 @@ fn staging_dimensions(
             let rows = h.checked_add(h.div_ceil(2));
             (y_row.zip(uv_row).map(|(y, uv)| y.max(uv)), rows)
         }
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => (w.checked_mul(4), Some(h)),
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgba10 | PixelFormat::Bgra10 => {
+            (w.checked_mul(4), Some(h))
+        }
         PixelFormat::Yuv444P8 => (Some(w), h.checked_mul(3)),
         PixelFormat::Yuv444P10 => (w.checked_mul(2), h.checked_mul(3)),
+        PixelFormat::Iyuv => {
+            let aligned_w = w.div_ceil(2).checked_mul(2);
+            let rows = h.checked_add(h.div_ceil(2));
+            (aligned_w, rows)
+        }
     };
     let Some(width_bytes) = width_bytes else {
         return Err(MediaError::InvalidConfig(format!(

@@ -718,9 +718,16 @@ fn allocation_dimensions(spec: SurfacePoolSpec) -> Result<(usize, usize), MediaE
             let rows = h.checked_add(h.div_ceil(2));
             (y_row.zip(uv_row).map(|(y, uv)| y.max(uv)), rows)
         }
-        PixelFormat::Rgba8 | PixelFormat::Bgra8 => (w.checked_mul(4), Some(h)),
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 | PixelFormat::Rgba10 | PixelFormat::Bgra10 => {
+            (w.checked_mul(4), Some(h))
+        }
         PixelFormat::Yuv444P8 => (Some(w), h.checked_mul(3)),
         PixelFormat::Yuv444P10 => (w.checked_mul(2), h.checked_mul(3)),
+        PixelFormat::Iyuv => {
+            let aligned_w = w.div_ceil(2).checked_mul(2);
+            let rows = h.checked_add(h.div_ceil(2));
+            (aligned_w, rows)
+        }
     };
     let Some(width_bytes) = width_bytes else {
         return Err(MediaError::InvalidConfig(format!(

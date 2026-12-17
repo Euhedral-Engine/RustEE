@@ -118,17 +118,36 @@ fn cuda_surface_pool_config_validates_alignment_and_element_size() {
 
 #[test]
 fn public_codec_and_pixel_format_helpers_match_expected_discriminants() {
+    assert_eq!(codec_to_cuda(VideoCodec::Mpeg1), Ok(0));
+    assert_eq!(codec_to_cuda(VideoCodec::Mpeg2), Ok(1));
+    assert_eq!(codec_to_cuda(VideoCodec::Mpeg4), Ok(2));
+    assert_eq!(codec_to_cuda(VideoCodec::Vc1), Ok(3));
     assert_eq!(codec_to_cuda(VideoCodec::H264), Ok(4));
+    assert_eq!(codec_to_cuda(VideoCodec::Jpeg), Ok(5));
     assert_eq!(codec_to_cuda(VideoCodec::Hevc), Ok(8));
+    assert_eq!(codec_to_cuda(VideoCodec::Vp8), Ok(9));
     assert_eq!(codec_to_cuda(VideoCodec::Vp9), Ok(10));
     assert_eq!(codec_to_cuda(VideoCodec::Av1), Ok(11));
 
     assert_eq!(pixel_format_to_cuda(PixelFormat::Nv12), Ok(0));
     assert_eq!(pixel_format_to_cuda(PixelFormat::P010), Ok(1));
-    assert!(matches!(
-        pixel_format_to_cuda(PixelFormat::Rgba8),
-        Err(MediaError::Unsupported(_))
-    ));
+    assert_eq!(pixel_format_to_cuda(PixelFormat::Yuv444P8), Ok(2));
+    assert_eq!(pixel_format_to_cuda(PixelFormat::Yuv444P10), Ok(3));
+    for unsupported in [
+        PixelFormat::Rgba8,
+        PixelFormat::Bgra8,
+        PixelFormat::Rgba10,
+        PixelFormat::Bgra10,
+        PixelFormat::Iyuv,
+    ] {
+        assert!(
+            matches!(
+                pixel_format_to_cuda(unsupported),
+                Err(MediaError::Unsupported(_))
+            ),
+            "expected Unsupported for {unsupported:?}"
+        );
+    }
 }
 
 #[test]
@@ -163,5 +182,61 @@ fn surface_layout_with_pitch_handles_aligned_and_odd_dimensions() {
     assert!(matches!(
         SurfaceLayout::with_pitch(0, 47, PixelFormat::Nv12, 512),
         Err(MediaError::InvalidConfig(_))
+    ));
+
+    // Rgba10 and Bgra10 share the 1-plane 4 bytes/pixel packed layout.
+    for fmt in [PixelFormat::Rgba10, PixelFormat::Bgra10] {
+        let tight = SurfaceLayout::tight(64, 32, fmt).expect("tight 10-bit RGB");
+        assert_eq!(tight.pitched.planes().len(), 1);
+        let p0 = tight.pitched.plane(0).expect("plane 0");
+        assert_eq!(p0.row_bytes(), 256);
+        assert_eq!(p0.pitch(), 256);
+        assert_eq!(p0.rows(), 32);
+
+        let pitched = SurfaceLayout::with_pitch(64, 32, fmt, 512).expect("pitched 10-bit RGB");
+        let p0 = pitched.pitched.plane(0).expect("plane 0");
+        assert_eq!(p0.pitch(), 512);
+        assert_eq!(p0.row_bytes(), 256);
+        assert_eq!(pitched.pitched.total_bytes(), 512 * 32);
+    }
+
+    // Iyuv uses 3 planes with U/V pitch equal to half the luma pitch.
+    let iyuv_tight = SurfaceLayout::tight(64, 48, PixelFormat::Iyuv).expect("tight Iyuv");
+    assert_eq!(iyuv_tight.pitched.planes().len(), 3);
+    assert_eq!(iyuv_tight.pitched.plane(0).unwrap().row_bytes(), 64);
+    assert_eq!(iyuv_tight.pitched.plane(0).unwrap().rows(), 48);
+    assert_eq!(iyuv_tight.pitched.plane(1).unwrap().offset(), 64 * 48);
+    assert_eq!(iyuv_tight.pitched.plane(1).unwrap().pitch(), 32);
+    assert_eq!(iyuv_tight.pitched.plane(1).unwrap().row_bytes(), 32);
+    assert_eq!(iyuv_tight.pitched.plane(1).unwrap().rows(), 24);
+    assert_eq!(
+        iyuv_tight.pitched.plane(2).unwrap().offset(),
+        64 * 48 + 32 * 24
+    );
+    assert_eq!(iyuv_tight.pitched.total_bytes(), 64 * 48 + 2 * 32 * 24);
+
+    let iyuv_pitched =
+        SurfaceLayout::with_pitch(63, 47, PixelFormat::Iyuv, 512).expect("pitched Iyuv");
+    let y = iyuv_pitched.pitched.plane(0).unwrap();
+    let u = iyuv_pitched.pitched.plane(1).unwrap();
+    let v = iyuv_pitched.pitched.plane(2).unwrap();
+    assert_eq!(
+        (y.offset(), y.pitch(), y.row_bytes(), y.rows()),
+        (0, 512, 63, 47)
+    );
+    assert_eq!(
+        (u.offset(), u.pitch(), u.row_bytes(), u.rows()),
+        (512 * 47, 256, 32, 24)
+    );
+    assert_eq!(
+        (v.offset(), v.pitch(), v.row_bytes(), v.rows()),
+        (512 * 47 + 256 * 24, 256, 32, 24)
+    );
+    assert_eq!(iyuv_pitched.pitched.total_bytes(), 512 * (47 + 24));
+
+    // Odd luma pitch for Iyuv is refused cleanly.
+    assert!(matches!(
+        SurfaceLayout::with_pitch(64, 48, PixelFormat::Iyuv, 65),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains("65")
     ));
 }

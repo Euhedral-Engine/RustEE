@@ -40,17 +40,26 @@ pub(crate) const CUDA_SUCCESS: CuResult = 0;
 pub(crate) const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 
 // `cudaVideoCodec` discriminants from NVIDIA `cuviddec.h`.
+pub(crate) const CUDA_VIDEO_CODEC_MPEG1: CudaVideoCodec = 0;
+pub(crate) const CUDA_VIDEO_CODEC_MPEG2: CudaVideoCodec = 1;
+pub(crate) const CUDA_VIDEO_CODEC_MPEG4: CudaVideoCodec = 2;
+pub(crate) const CUDA_VIDEO_CODEC_VC1: CudaVideoCodec = 3;
 pub(crate) const CUDA_VIDEO_CODEC_H264: CudaVideoCodec = 4;
+pub(crate) const CUDA_VIDEO_CODEC_JPEG: CudaVideoCodec = 5;
 pub(crate) const CUDA_VIDEO_CODEC_HEVC: CudaVideoCodec = 8;
+pub(crate) const CUDA_VIDEO_CODEC_VP8: CudaVideoCodec = 9;
 pub(crate) const CUDA_VIDEO_CODEC_VP9: CudaVideoCodec = 10;
 pub(crate) const CUDA_VIDEO_CODEC_AV1: CudaVideoCodec = 11;
 
 // `cudaVideoSurfaceFormat` discriminants.
 pub(crate) const CUDA_VIDEO_SURFACE_FORMAT_NV12: CudaVideoSurfaceFormat = 0;
 pub(crate) const CUDA_VIDEO_SURFACE_FORMAT_P016: CudaVideoSurfaceFormat = 1;
+pub(crate) const CUDA_VIDEO_SURFACE_FORMAT_YUV444: CudaVideoSurfaceFormat = 2;
+pub(crate) const CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT: CudaVideoSurfaceFormat = 3;
 
 // `cudaVideoChromaFormat` discriminants.
 pub(crate) const CUDA_VIDEO_CHROMA_FORMAT_420: CudaVideoChromaFormat = 1;
+pub(crate) const CUDA_VIDEO_CHROMA_FORMAT_444: CudaVideoChromaFormat = 3;
 
 // `cudaVideoDeinterlaceMode` discriminants.
 pub(crate) const CUDA_VIDEO_DEINTERLACE_MODE_WEAVE: CudaVideoDeinterlaceMode = 0;
@@ -78,24 +87,34 @@ pub(crate) const CUVID_PKT_ENDOFPICTURE: CuVideoPacketFlags = 8;
 /// Returns [`MediaError::Unsupported`] for codecs without an NVDEC mapping.
 pub fn codec_to_cuda(codec: VideoCodec) -> Result<u32, MediaError> {
     match codec {
+        VideoCodec::Mpeg1 => Ok(CUDA_VIDEO_CODEC_MPEG1),
+        VideoCodec::Mpeg2 => Ok(CUDA_VIDEO_CODEC_MPEG2),
+        VideoCodec::Mpeg4 => Ok(CUDA_VIDEO_CODEC_MPEG4),
+        VideoCodec::Vc1 => Ok(CUDA_VIDEO_CODEC_VC1),
         VideoCodec::H264 => Ok(CUDA_VIDEO_CODEC_H264),
+        VideoCodec::Jpeg => Ok(CUDA_VIDEO_CODEC_JPEG),
         VideoCodec::Hevc => Ok(CUDA_VIDEO_CODEC_HEVC),
+        VideoCodec::Vp8 => Ok(CUDA_VIDEO_CODEC_VP8),
         VideoCodec::Vp9 => Ok(CUDA_VIDEO_CODEC_VP9),
         VideoCodec::Av1 => Ok(CUDA_VIDEO_CODEC_AV1),
     }
 }
 
-/// Maps a [`PixelFormat`] to its NVIDIA `cudaVideoSurfaceFormat` discriminant for 4:2:0 decode.
+/// Maps a [`PixelFormat`] to its NVIDIA `cudaVideoSurfaceFormat` discriminant for 4:2:0 or 4:4:4
+/// decode.
 ///
 /// # Errors
 ///
-/// Returns [`MediaError::Unsupported`] for pixel formats other than `Nv12` and `P010`.
+/// Returns [`MediaError::Unsupported`] for pixel formats other than `Nv12`, `P010`, `Yuv444P8`,
+/// and `Yuv444P10`.
 pub fn pixel_format_to_cuda(pixel_format: PixelFormat) -> Result<u32, MediaError> {
     match pixel_format {
         PixelFormat::Nv12 => Ok(CUDA_VIDEO_SURFACE_FORMAT_NV12),
         PixelFormat::P010 => Ok(CUDA_VIDEO_SURFACE_FORMAT_P016),
+        PixelFormat::Yuv444P8 => Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444),
+        PixelFormat::Yuv444P10 => Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT),
         other => Err(MediaError::Unsupported(format!(
-            "nvdec 4:2:0 output does not support pixel format {other:?}; expected Nv12 or P010"
+            "nvdec output does not support pixel format {other:?}; expected Nv12, P010, Yuv444P8, or Yuv444P10"
         ))),
     }
 }

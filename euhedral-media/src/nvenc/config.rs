@@ -62,7 +62,8 @@ pub struct NvencSurfaceRegistration {
     pub slot: u32,
     /// Non-zero CUDA device pointer (`CUdeviceptr`) to the start of plane 0.
     pub device_ptr: u64,
-    /// Validated multi-plane surface layout sharing a uniform 4-byte-aligned row pitch.
+    /// Validated multi-plane surface layout whose luma/packed pitch is a multiple of 4 (`Iyuv`
+    /// uses half the luma pitch for U and V planes).
     pub layout: SurfaceLayout,
 }
 
@@ -72,8 +73,9 @@ impl NvencSurfaceRegistration {
     /// # Errors
     ///
     /// Returns [`MediaError::InvalidConfig`] if `device_ptr == 0`, dimensions are zero, plane
-    /// pitches are non-uniform, non-contiguous, not a multiple of 4, or overflow `u32`; returns
-    /// [`MediaError::Unsupported`] if the pixel format has no NVENC mapping.
+    /// pitches or offsets do not match [`SurfaceLayout::with_pitch`], pitch is not a multiple of
+    /// 4, or pitch overflows `u32`; returns [`MediaError::Unsupported`] if the pixel format has
+    /// no NVENC mapping.
     pub fn validate(&self) -> Result<u32, MediaError> {
         if self.device_ptr == 0 {
             return Err(MediaError::InvalidConfig(format!(

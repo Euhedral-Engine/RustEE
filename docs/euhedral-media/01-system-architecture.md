@@ -64,7 +64,7 @@ flowchart LR
 
 | Module | Main public types | Responsibility |
 |---|---|---|
-| `types.rs` | `VideoCodec`, `PixelFormat`, `ColorInfo`, `Rational`, `Timestamp`, `VideoFormat`, `EncodedPacket`, `AccessUnit` | Codec/format descriptors, explicit discriminant conversions, validated dimensions/rates, and packet wrappers. |
+| `types.rs` | `VideoCodec`, `PixelFormat`, `ColorInfo`, `Rational`, `Timestamp`, `VideoFormat`, `EncodedPacket`, `AccessUnit` | Codec/format descriptors (H.264, HEVC, AV1, VP9, MPEG-1/2/4, VC-1, VP8, JPEG; NV12, P010, RGBA/BGRA 8-bit and 10-bit, YUV 4:4:4 8-bit and 10-bit, IYUV), explicit discriminant conversions, validated dimensions/rates, and packet wrappers. |
 | `audio.rs` | `ChannelRole`, `AudioLayout`, `SampleFormat`, `AudioFormat`, `PcmBlock`, `AudioDecoder`, `AudioEncoder` | Channel layouts, PCM descriptors, and synchronous single-owner audio codec seams. |
 | `error.rs` | `MediaError` | Unified value error enum covering config validation, refusal (`Busy`), bitstream corruption, driver faults, missing libraries (`BackendUnavailable`), GPU errors, and layout errors. |
 | `buf.rs` | `MediaBufPool`, `MediaBuf`, `DEFAULT_MAX_RETAINED_CAPACITY` | Lock-free reusable byte buffer pool that returns capacity on `MediaBuf` drop and caps retained vector capacity. |

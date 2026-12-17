@@ -244,6 +244,26 @@ fn hvcc_and_av1c_and_passthrough_framing() {
     let vp9 = BitstreamFraming::new(VideoCodec::Vp9, &[]).expect("empty vp9");
     assert_eq!(vp9.length_size(), None);
     assert!(vp9.headers().is_empty());
+
+    // Legacy and MJPEG codecs pass codec_config and samples through unchanged.
+    for codec in [
+        VideoCodec::Mpeg1,
+        VideoCodec::Mpeg2,
+        VideoCodec::Mpeg4,
+        VideoCodec::Vc1,
+        VideoCodec::Vp8,
+        VideoCodec::Jpeg,
+    ] {
+        let cfg = [0x01, 0x02, 0x03, 0x04];
+        let framing = BitstreamFraming::new(codec, &cfg).expect("pass-through framing");
+        assert_eq!(framing.length_size(), None);
+        assert_eq!(framing.headers(), &cfg);
+        let mut buf = Vec::new();
+        framing
+            .sample(&[0xAA, 0xBB, 0xCC], &mut buf)
+            .expect("pass-through sample");
+        assert_eq!(buf, &[0xAA, 0xBB, 0xCC]);
+    }
 }
 
 #[test]
@@ -319,9 +339,20 @@ fn coded_size_parses_h264_and_hevc_sps_with_rbsp_unescaping() {
     );
     assert_eq!(coded_size(VideoCodec::Hevc, &hevc_4k), Some((3840, 2160)));
 
-    // AV1, VP9, and non-SPS headers return None.
+    // Non-H.264/HEVC codecs and non-SPS headers return None.
     assert_eq!(coded_size(VideoCodec::Av1, &hevc_4k), None);
     assert_eq!(coded_size(VideoCodec::Vp9, &sps_720), None);
+    for codec in [
+        VideoCodec::Mpeg1,
+        VideoCodec::Mpeg2,
+        VideoCodec::Mpeg4,
+        VideoCodec::Vc1,
+        VideoCodec::Vp8,
+        VideoCodec::Jpeg,
+    ] {
+        assert_eq!(coded_size(codec, &sps_720), None);
+        assert_eq!(coded_size(codec, &hevc_4k), None);
+    }
     assert_eq!(
         coded_size(VideoCodec::H264, &[0, 0, 0, 1, 0x68, 0xCE]),
         None

@@ -19,6 +19,12 @@ pub enum VideoCodec {
     Hevc = 2,
     Av1 = 3,
     Vp9 = 4,
+    Mpeg1 = 5,
+    Mpeg2 = 6,
+    Mpeg4 = 7,
+    Vc1 = 8,
+    Vp8 = 9,
+    Jpeg = 10,
 }
 
 impl VideoCodec {
@@ -36,6 +42,12 @@ impl VideoCodec {
             2 => Some(Self::Hevc),
             3 => Some(Self::Av1),
             4 => Some(Self::Vp9),
+            5 => Some(Self::Mpeg1),
+            6 => Some(Self::Mpeg2),
+            7 => Some(Self::Mpeg4),
+            8 => Some(Self::Vc1),
+            9 => Some(Self::Vp8),
+            10 => Some(Self::Jpeg),
             _ => None,
         }
     }
@@ -61,6 +73,12 @@ pub enum PixelFormat {
     Yuv444P8 = 5,
     /// 10-bit (16-bit word per sample) 4:4:4 planar Y, U, V (3 planes).
     Yuv444P10 = 6,
+    /// 10-bit packed 2:10:10:10 RGBA (A2B10G10R10 word-ordered, 4 bytes per pixel, 1 plane).
+    Rgba10 = 7,
+    /// 10-bit packed 2:10:10:10 BGRA (A2R10G10B10 word-ordered, 4 bytes per pixel, 1 plane).
+    Bgra10 = 8,
+    /// 8-bit 4:2:0 planar Y, U, V (3 planes, half-width and half-height U and V).
+    Iyuv = 9,
 }
 
 impl PixelFormat {
@@ -80,6 +98,9 @@ impl PixelFormat {
             4 => Some(Self::Bgra8),
             5 => Some(Self::Yuv444P8),
             6 => Some(Self::Yuv444P10),
+            7 => Some(Self::Rgba10),
+            8 => Some(Self::Bgra10),
+            9 => Some(Self::Iyuv),
             _ => None,
         }
     }
@@ -88,18 +109,20 @@ impl PixelFormat {
     #[inline]
     pub const fn plane_count(self) -> usize {
         match self {
-            Self::Rgba8 | Self::Bgra8 => 1,
+            Self::Rgba8 | Self::Bgra8 | Self::Rgba10 | Self::Bgra10 => 1,
             Self::Nv12 | Self::P010 => 2,
-            Self::Yuv444P8 | Self::Yuv444P10 => 3,
+            Self::Yuv444P8 | Self::Yuv444P10 | Self::Iyuv => 3,
         }
     }
 
-    /// Byte storage width of one component sample (`1` for 8-bit formats, `2` for 10-bit formats).
+    /// Byte storage width needed for one component sample (`1` for 8-bit formats, `2` for 10-bit
+    /// formats; packed 2:10:10:10 formats [`Rgba10`](Self::Rgba10) and [`Bgra10`](Self::Bgra10)
+    /// occupy 4 bytes per pixel).
     #[inline]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
-            Self::Nv12 | Self::Rgba8 | Self::Bgra8 | Self::Yuv444P8 => 1,
-            Self::P010 | Self::Yuv444P10 => 2,
+            Self::Nv12 | Self::Rgba8 | Self::Bgra8 | Self::Yuv444P8 | Self::Iyuv => 1,
+            Self::P010 | Self::Yuv444P10 | Self::Rgba10 | Self::Bgra10 => 2,
         }
     }
 }

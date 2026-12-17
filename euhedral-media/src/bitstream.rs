@@ -20,8 +20,9 @@ pub struct BitstreamFraming {
 impl BitstreamFraming {
     /// Parses `codec_config` for `codec`.
     ///
-    /// Empty configurations, VP9 configurations, and H.264/HEVC Annex-B parameter sets (starting
-    /// with `0x000001` or `0x00000001`) pass samples through unchanged.
+    /// Empty configurations, pass-through codecs (`Vp9`, `Mpeg1`, `Mpeg2`, `Mpeg4`, `Vc1`, `Vp8`,
+    /// `Jpeg`), and H.264/HEVC Annex-B parameter sets (starting with `0x000001` or `0x00000001`)
+    /// pass samples through unchanged.
     ///
     /// # Errors
     ///
@@ -57,7 +58,13 @@ impl BitstreamFraming {
                 }
             }
             VideoCodec::Av1 => parse_av1c(codec_config),
-            VideoCodec::Vp9 => Ok(Self {
+            VideoCodec::Vp9
+            | VideoCodec::Mpeg1
+            | VideoCodec::Mpeg2
+            | VideoCodec::Mpeg4
+            | VideoCodec::Vc1
+            | VideoCodec::Vp8
+            | VideoCodec::Jpeg => Ok(Self {
                 length_size: None,
                 headers: codec_config.to_vec(),
             }),
@@ -65,7 +72,7 @@ impl BitstreamFraming {
     }
 
     /// NAL unit length-prefix size in bytes (`Some(1 | 2 | 4)`), or `None` for pass-through
-    /// streams (Annex-B, AV1, VP9, or empty config).
+    /// streams (Annex-B, AV1, VP9, legacy/MJPEG codecs, or empty config).
     #[inline]
     pub const fn length_size(&self) -> Option<usize> {
         self.length_size
@@ -309,8 +316,8 @@ fn read_be_len(bytes: &[u8]) -> usize {
 
 /// Parses the coded luma dimensions `(width, height)` from Annex-B H.264 or HEVC SPS headers.
 ///
-/// Returns `None` for codecs without Annex-B SPS parsing (AV1, VP9) or if no valid SPS NAL unit
-/// is found.
+/// Returns `None` for codecs without Annex-B SPS parsing (AV1, VP9, MPEG-1/2/4, VC-1, VP8, JPEG)
+/// or if no valid SPS NAL unit is found.
 pub fn coded_size(codec: VideoCodec, annex_b_headers: &[u8]) -> Option<(u32, u32)> {
     match codec {
         VideoCodec::H264 => {
@@ -335,7 +342,14 @@ pub fn coded_size(codec: VideoCodec, annex_b_headers: &[u8]) -> Option<(u32, u32
             }
             None
         }
-        VideoCodec::Av1 | VideoCodec::Vp9 => None,
+        VideoCodec::Av1
+        | VideoCodec::Vp9
+        | VideoCodec::Mpeg1
+        | VideoCodec::Mpeg2
+        | VideoCodec::Mpeg4
+        | VideoCodec::Vc1
+        | VideoCodec::Vp8
+        | VideoCodec::Jpeg => None,
     }
 }
 

@@ -5,16 +5,20 @@
 use std::mem::{align_of, offset_of, size_of};
 
 use super::{
-    CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_FORMAT_420, CUDA_VIDEO_CODEC_AV1,
-    CUDA_VIDEO_CODEC_H264, CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CODEC_VP9,
+    CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS, CUDA_VIDEO_CHROMA_FORMAT_420,
+    CUDA_VIDEO_CHROMA_FORMAT_444, CUDA_VIDEO_CODEC_AV1, CUDA_VIDEO_CODEC_H264,
+    CUDA_VIDEO_CODEC_HEVC, CUDA_VIDEO_CODEC_JPEG, CUDA_VIDEO_CODEC_MPEG1, CUDA_VIDEO_CODEC_MPEG2,
+    CUDA_VIDEO_CODEC_MPEG4, CUDA_VIDEO_CODEC_VC1, CUDA_VIDEO_CODEC_VP8, CUDA_VIDEO_CODEC_VP9,
     CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_MODE_WEAVE,
-    CUDA_VIDEO_SURFACE_FORMAT_NV12, CUDA_VIDEO_SURFACE_FORMAT_P016, CUVID_DECODE_STATUS_ERROR,
-    CUVID_DECODE_STATUS_ERROR_CONCEALED, CUVID_DECODE_STATUS_IN_PROGRESS,
-    CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS, CUVID_PKT_DISCONTINUITY,
-    CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP, CuVideoFormat,
-    CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidGetDecodeStatus, CuvidParserDispInfo,
-    CuvidParserParams, CuvidPicParams, CuvidProcParams, CuvidReconfigureDecoderInfo,
-    CuvidSourceDataPacket, NVCUVID_LIBRARY, NvcuvidLib, codec_to_cuda, pixel_format_to_cuda,
+    CUDA_VIDEO_SURFACE_FORMAT_NV12, CUDA_VIDEO_SURFACE_FORMAT_P016,
+    CUDA_VIDEO_SURFACE_FORMAT_YUV444, CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT,
+    CUVID_DECODE_STATUS_ERROR, CUVID_DECODE_STATUS_ERROR_CONCEALED,
+    CUVID_DECODE_STATUS_IN_PROGRESS, CUVID_DECODE_STATUS_INVALID, CUVID_DECODE_STATUS_SUCCESS,
+    CUVID_PKT_DISCONTINUITY, CUVID_PKT_ENDOFPICTURE, CUVID_PKT_ENDOFSTREAM, CUVID_PKT_TIMESTAMP,
+    CuVideoFormat, CuvidDecodeCaps, CuvidDecodeCreateInfo, CuvidGetDecodeStatus,
+    CuvidParserDispInfo, CuvidParserParams, CuvidPicParams, CuvidProcParams,
+    CuvidReconfigureDecoderInfo, CuvidSourceDataPacket, NVCUVID_LIBRARY, NvcuvidLib, codec_to_cuda,
+    pixel_format_to_cuda,
 };
 use crate::error::MediaError;
 use crate::types::{PixelFormat, VideoCodec};
@@ -23,13 +27,22 @@ use crate::types::{PixelFormat, VideoCodec};
 fn nvcuvid_discriminants_and_constants_match_sdk() {
     assert_eq!(CUDA_SUCCESS, 0);
     assert_eq!(CUDA_ERROR_NOT_SUPPORTED, 801);
+    assert_eq!(CUDA_VIDEO_CODEC_MPEG1, 0);
+    assert_eq!(CUDA_VIDEO_CODEC_MPEG2, 1);
+    assert_eq!(CUDA_VIDEO_CODEC_MPEG4, 2);
+    assert_eq!(CUDA_VIDEO_CODEC_VC1, 3);
     assert_eq!(CUDA_VIDEO_CODEC_H264, 4);
+    assert_eq!(CUDA_VIDEO_CODEC_JPEG, 5);
     assert_eq!(CUDA_VIDEO_CODEC_HEVC, 8);
+    assert_eq!(CUDA_VIDEO_CODEC_VP8, 9);
     assert_eq!(CUDA_VIDEO_CODEC_VP9, 10);
     assert_eq!(CUDA_VIDEO_CODEC_AV1, 11);
     assert_eq!(CUDA_VIDEO_SURFACE_FORMAT_NV12, 0);
     assert_eq!(CUDA_VIDEO_SURFACE_FORMAT_P016, 1);
+    assert_eq!(CUDA_VIDEO_SURFACE_FORMAT_YUV444, 2);
+    assert_eq!(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT, 3);
     assert_eq!(CUDA_VIDEO_CHROMA_FORMAT_420, 1);
+    assert_eq!(CUDA_VIDEO_CHROMA_FORMAT_444, 3);
     assert_eq!(CUDA_VIDEO_DEINTERLACE_MODE_WEAVE, 0);
     assert_eq!(CUDA_VIDEO_CREATE_PREFER_CUVID, 4);
     assert_eq!(CUVID_DECODE_STATUS_INVALID, 0);
@@ -166,8 +179,14 @@ fn ulong_bearing_nvcuvid_structs_match_platform_abi() {
 
 #[test]
 fn codec_and_pixel_format_mappings_cover_all_supported_variants() {
+    assert_eq!(codec_to_cuda(VideoCodec::Mpeg1), Ok(CUDA_VIDEO_CODEC_MPEG1));
+    assert_eq!(codec_to_cuda(VideoCodec::Mpeg2), Ok(CUDA_VIDEO_CODEC_MPEG2));
+    assert_eq!(codec_to_cuda(VideoCodec::Mpeg4), Ok(CUDA_VIDEO_CODEC_MPEG4));
+    assert_eq!(codec_to_cuda(VideoCodec::Vc1), Ok(CUDA_VIDEO_CODEC_VC1));
     assert_eq!(codec_to_cuda(VideoCodec::H264), Ok(CUDA_VIDEO_CODEC_H264));
+    assert_eq!(codec_to_cuda(VideoCodec::Jpeg), Ok(CUDA_VIDEO_CODEC_JPEG));
     assert_eq!(codec_to_cuda(VideoCodec::Hevc), Ok(CUDA_VIDEO_CODEC_HEVC));
+    assert_eq!(codec_to_cuda(VideoCodec::Vp8), Ok(CUDA_VIDEO_CODEC_VP8));
     assert_eq!(codec_to_cuda(VideoCodec::Vp9), Ok(CUDA_VIDEO_CODEC_VP9));
     assert_eq!(codec_to_cuda(VideoCodec::Av1), Ok(CUDA_VIDEO_CODEC_AV1));
 
@@ -179,11 +198,20 @@ fn codec_and_pixel_format_mappings_cover_all_supported_variants() {
         pixel_format_to_cuda(PixelFormat::P010),
         Ok(CUDA_VIDEO_SURFACE_FORMAT_P016)
     );
+    assert_eq!(
+        pixel_format_to_cuda(PixelFormat::Yuv444P8),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444)
+    );
+    assert_eq!(
+        pixel_format_to_cuda(PixelFormat::Yuv444P10),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT)
+    );
     for unsupported in [
         PixelFormat::Rgba8,
         PixelFormat::Bgra8,
-        PixelFormat::Yuv444P8,
-        PixelFormat::Yuv444P10,
+        PixelFormat::Rgba10,
+        PixelFormat::Bgra10,
+        PixelFormat::Iyuv,
     ] {
         assert!(
             matches!(
