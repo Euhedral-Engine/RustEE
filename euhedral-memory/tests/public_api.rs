@@ -72,11 +72,15 @@ fn planner_room_reports_free_and_reclaimable_bytes_per_location() {
 #[cfg(feature = "cuda")]
 #[test]
 fn cuda_backends_and_copier_submodules_are_public() {
-    use euhedral_memory::cuda::Device;
     use euhedral_memory::cuda::backends::{
         DeviceMemory, PINNED_MIN_CLASS, PinnedHost, StreamPool, Vmm, VmmBlock,
     };
     use euhedral_memory::cuda::copier::StreamCopier;
+    use euhedral_memory::cuda::external_semaphore::ExternalSemaphore;
+    use euhedral_memory::cuda::pitched::PitchedAllocation;
+    use euhedral_memory::cuda::{
+        Device, ExternalSemaphore as ReExportedSemaphore, PitchedAllocation as ReExportedPitched,
+    };
 
     const {
         assert!(PINNED_MIN_CLASS == 64 << 10);
@@ -90,6 +94,10 @@ fn cuda_backends_and_copier_submodules_are_public() {
         std::any::type_name::<Vmm>(),
         std::any::type_name::<VmmBlock>(),
         std::any::type_name::<StreamCopier>(),
+        std::any::type_name::<PitchedAllocation>(),
+        std::any::type_name::<ReExportedPitched>(),
+        std::any::type_name::<ExternalSemaphore>(),
+        std::any::type_name::<ReExportedSemaphore>(),
     ];
     assert!(names.iter().all(|name| !name.is_empty()));
     let _reclaim: fn(&Device) -> bool = Device::reclaim_deferred;

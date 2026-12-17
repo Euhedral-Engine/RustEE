@@ -1,17 +1,19 @@
-//! External memory import into Vulkan (`VK_KHR_external_memory_fd` on Unix,
-//! `VK_KHR_external_memory_win32` on Windows).
+//! External memory import (`VK_KHR_external_memory_fd` on Unix, `VK_KHR_external_memory_win32` on
+//! Windows) and exportable timeline semaphores (`VK_KHR_external_semaphore_fd` on Unix,
+//! `VK_KHR_external_semaphore_win32` on Windows).
 //!
-//! Thread safety: [`ExternalVulkanBuffer`] is `Send + Sync` for reading metadata and handles.
-//! Callers retire all device work referencing the buffer before dropping it.
+//! Thread safety: [`ExternalVulkanBuffer`] and [`ExportableVulkanTimelineSemaphore`] are
+//! `Send + Sync`. Callers retire all device work referencing a buffer or semaphore before
+//! dropping it.
 
 use std::fmt;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 #[cfg(windows)]
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::Arc;
 
-use ash::vk;
+use ash::{khr, vk};
 
 use super::device::VulkanDevice;
 use super::error::VulkanError;
@@ -299,4 +301,172 @@ fn finalize_external_buffer(
         device_addr,
         bytes,
     })
+}
+
+/// A Vulkan timeline semaphore created with platform external-handle export enabled
+/// (`VK_KHR_external_semaphore_fd` on Unix, `VK_KHR_external_semaphore_win32` on Windows).
+///
+/// Thread safety: `Send + Sync` for querying, host signaling/waiting, and exporting handles.
+/// Callers retire all device work referencing the semaphore before dropping it.
+pub struct ExportableVulkanTimelineSemaphore {
+    device: Arc<VulkanDevice>,
+    semaphore: vk::Semaphore,
+}
+
+impl fmt::Debug for ExportableVulkanTimelineSemaphore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportableVulkanTimelineSemaphore")
+            .field("semaphore", &self.semaphore)
+            .finish()
+    }
+}
+
+impl ExportableVulkanTimelineSemaphore {
+    /// Creates an exportable Vulkan timeline semaphore initialized to `initial_value`.
+    ///
+    /// Returns [`VulkanError::Unsupported`] if the platform external semaphore extension
+    /// (`VK_KHR_external_semaphore_fd` on Unix, `VK_KHR_external_semaphore_win32` on Windows)
+    /// is not enabled on `device`.
+    pub fn new(device: &Arc<VulkanDevice>, initial_value: u64) -> Result<Self, VulkanError> {
+        #[cfg(unix)]
+        let handle_type = {
+            if !device.properties().features.external_semaphore_fd {
+                return Err(VulkanError::Unsupported(
+                    "device does not have VK_KHR_external_semaphore_fd enabled".into(),
+                ));
+            }
+            vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD
+        };
+        #[cfg(windows)]
+        let handle_type = {
+            if !device.properties().features.external_semaphore_win32 {
+                return Err(VulkanError::Unsupported(
+                    "device does not have VK_KHR_external_semaphore_win32 enabled".into(),
+                ));
+            }
+            vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_WIN32
+        };
+
+        let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(initial_value);
+        let mut export_info = vk::ExportSemaphoreCreateInfo::default().handle_types(handle_type);
+        let create_info = vk::SemaphoreCreateInfo::default()
+            .push_next(&mut type_info)
+            .push_next(&mut export_info);
+
+        // SAFETY: `device` is live with `timelineSemaphore` and the platform external semaphore
+        // extension enabled; all chained create-info structs stay valid across the call.
+        let semaphore = unsafe { device.raw_device().create_semaphore(&create_info, None) }
+            .map_err(|code| VulkanError::classify("vkCreateSemaphore", code))?;
+
+        Ok(Self {
+            device: Arc::clone(device),
+            semaphore,
+        })
+    }
+
+    /// Exports an owned platform handle (`OwnedFd` on Unix, `OwnedHandle` on Windows) referencing
+    /// this timeline semaphore for import into another API such as CUDA.
+    pub fn export_handle(&self) -> Result<ShareableHandle, VulkanError> {
+        #[cfg(unix)]
+        {
+            let ext = khr::external_semaphore_fd::Device::new(
+                self.device.raw_instance(),
+                self.device.raw_device(),
+            );
+            let info = vk::SemaphoreGetFdInfoKHR::default()
+                .semaphore(self.semaphore)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            // SAFETY: `self.semaphore` was created with `OPAQUE_FD` export enabled on `self.device`.
+            let raw_fd = unsafe { ext.get_semaphore_fd(&info) }
+                .map_err(|code| VulkanError::classify("vkGetSemaphoreFdKHR", code))?;
+            if raw_fd < 0 {
+                return Err(VulkanError::Invalid(format!(
+                    "vkGetSemaphoreFdKHR returned negative fd {raw_fd}"
+                )));
+            }
+            // SAFETY: `vkGetSemaphoreFdKHR` returned a fresh non-negative POSIX fd owned by the caller.
+            Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+        }
+        #[cfg(windows)]
+        {
+            let ext = khr::external_semaphore_win32::Device::new(
+                self.device.raw_instance(),
+                self.device.raw_device(),
+            );
+            let info = vk::SemaphoreGetWin32HandleInfoKHR::default()
+                .semaphore(self.semaphore)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_WIN32);
+            // SAFETY: `self.semaphore` was created with `OPAQUE_WIN32` export enabled on `self.device`.
+            let raw_handle = unsafe { ext.get_semaphore_win32_handle(&info) }
+                .map_err(|code| VulkanError::classify("vkGetSemaphoreWin32HandleKHR", code))?;
+            if raw_handle == 0 {
+                return Err(VulkanError::Invalid(
+                    "vkGetSemaphoreWin32HandleKHR returned null HANDLE".into(),
+                ));
+            }
+            // SAFETY: `vkGetSemaphoreWin32HandleKHR` returned a fresh NT HANDLE owned by the caller.
+            Ok(unsafe { OwnedHandle::from_raw_handle(raw_handle as RawHandle) })
+        }
+    }
+
+    /// Underlying `vk::Semaphore` handle.
+    pub fn raw_semaphore(&self) -> vk::Semaphore {
+        self.semaphore
+    }
+
+    /// Owning [`VulkanDevice`].
+    pub fn device(&self) -> &Arc<VulkanDevice> {
+        &self.device
+    }
+
+    /// Queries the current timeline semaphore counter value via `vkGetSemaphoreCounterValue`.
+    pub fn value(&self) -> Result<u64, VulkanError> {
+        // SAFETY: `self.semaphore` is a live timeline semaphore belonging to `self.device`.
+        unsafe {
+            self.device
+                .raw_device()
+                .get_semaphore_counter_value(self.semaphore)
+        }
+        .map_err(|code| VulkanError::classify("vkGetSemaphoreCounterValue", code))
+    }
+
+    /// Signals the timeline semaphore from the host to `value` via `vkSignalSemaphore`.
+    pub fn signal_host(&self, value: u64) -> Result<(), VulkanError> {
+        let info = vk::SemaphoreSignalInfo::default()
+            .semaphore(self.semaphore)
+            .value(value);
+        // SAFETY: `self.semaphore` is a live timeline semaphore belonging to `self.device`.
+        unsafe { self.device.raw_device().signal_semaphore(&info) }
+            .map_err(|code| VulkanError::classify("vkSignalSemaphore", code))
+    }
+
+    /// Waits on the host until the timeline semaphore reaches `value`, or until `timeout_ns`
+    /// elapses. Returns `Ok(true)` when reached and `Ok(false)` on `VK_TIMEOUT`.
+    pub fn wait_host(&self, value: u64, timeout_ns: u64) -> Result<bool, VulkanError> {
+        let semaphores = [self.semaphore];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: `self.semaphore` is a live timeline semaphore belonging to `self.device`, and
+        // `semaphores`/`values` stay valid across the call.
+        match unsafe { self.device.raw_device().wait_semaphores(&info, timeout_ns) } {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(code) => Err(VulkanError::classify("vkWaitSemaphores", code)),
+        }
+    }
+}
+
+impl Drop for ExportableVulkanTimelineSemaphore {
+    fn drop(&mut self) {
+        // SAFETY: callers retire all GPU work referencing this semaphore before dropping it.
+        unsafe {
+            self.device
+                .raw_device()
+                .destroy_semaphore(self.semaphore, None);
+        }
+    }
 }

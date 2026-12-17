@@ -12,8 +12,10 @@
 //!   with a lock-free, zero-atomic-write read path safe inside `HotScope`.
 //! - [`VulkanDeviceMemory`] / [`VulkanPinnedHost`] / [`VulkanMemoryOptions`]: [`Backend`](crate::Backend)
 //!   implementations backed by `VkBuffer` slabs and lock-free power-of-two size-class reuse.
-//! - [`ExternalVulkanBuffer`] / [`ShareableHandle`] / [`import_external_memory`]: cross-API opaque
-//!   handle import (`VK_KHR_external_memory_fd` on Unix, `VK_KHR_external_memory_win32` on Windows).
+//! - [`ExternalVulkanBuffer`] / [`ExportableVulkanTimelineSemaphore`] / [`ShareableHandle`] /
+//!   [`import_external_memory`]: cross-API opaque memory import (`VK_KHR_external_memory_fd` on
+//!   Unix, `VK_KHR_external_memory_win32` on Windows) and exportable timeline semaphores
+//!   (`VK_KHR_external_semaphore_fd` on Unix, `VK_KHR_external_semaphore_win32` on Windows).
 //! - [`StagingRing`] / [`StagingRingOptions`] / [`StagingChunk`]: single-owner persistently mapped
 //!   host staging ring backed by `PlainQueue` with non-blocking timeline semaphore reclamation.
 //! - [`VulkanDeviceOptions`], [`VulkanDeviceProperties`], [`VulkanFeatureSupport`],
@@ -39,7 +41,10 @@ pub use ash;
 pub use ash::vk;
 pub use device::VulkanDevice;
 pub use error::{VulkanError, classify};
-pub use external::{ExternalVulkanBuffer, ShareableHandle, import_external_memory};
+pub use external::{
+    ExportableVulkanTimelineSemaphore, ExternalVulkanBuffer, ShareableHandle,
+    import_external_memory,
+};
 pub use options::{
     DEFAULT_BUFFER_TABLE_CAPACITY, VulkanDeviceOptions, VulkanDeviceProperties,
     VulkanFeatureSupport, VulkanMemoryHeap, VulkanMemoryType, VulkanQueueFamily,
