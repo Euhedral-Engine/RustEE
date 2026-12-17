@@ -16,9 +16,9 @@ use euhedral_media::fake::{FakeVideoEncoder, FakeVideoEncoderConfig};
 use euhedral_media::{
     BitstreamLockRunner, ColorInfo, CompletionClock, CompletionClockConfig, EncodeConfig,
     EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
-    KeyFrameLockRunner, LockOutcome, LockRequest, MediaBuf, MediaBufPool, MediaError,
-    MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode, Timestamp, VideoCodec,
-    VideoEncoder,
+    IntraRefreshConfig, KeyFrameLockRunner, LockOutcome, LockRequest, MediaBuf, MediaBufPool,
+    MediaError, MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode, Timestamp,
+    VideoCodec, VideoEncoder,
 };
 
 fn test_encode_config(buffers: usize) -> EncodeConfig {
@@ -41,6 +41,7 @@ fn test_encode_config(buffers: usize) -> EncodeConfig {
         split_frame: SplitFrameMode::Auto,
         multipass: MultiPassMode::Disabled,
         bitstream_buffers: buffers,
+        intra_refresh: None,
     }
 }
 
@@ -985,4 +986,45 @@ fn key_frame_lock_runner_complete_cancels_staged_and_unwind_completes_gracefully
     );
     assert!(completed.load(Ordering::Acquire));
     assert!(receiver2.completed.load(Ordering::Acquire));
+}
+
+#[test]
+fn encode_config_validates_intra_refresh_bounds_and_b_frames() {
+    let ir = IntraRefreshConfig::new(20, 4);
+    assert_eq!(ir.period, 20);
+    assert_eq!(ir.count, 4);
+    assert!(ir.recovery_point_sei);
+    assert_eq!(ir.validate(), Ok(()));
+
+    let ir_no_sei = ir.with_recovery_point_sei(false);
+    assert!(!ir_no_sei.recovery_point_sei);
+    assert_eq!(ir_no_sei.validate(), Ok(()));
+
+    let valid = test_encode_config(2).with_intra_refresh(ir);
+    assert_eq!(valid.intra_refresh, Some(ir));
+    assert_eq!(valid.validate(), Ok(()));
+
+    // count == 0 is refused.
+    let zero_count = test_encode_config(2).with_intra_refresh(IntraRefreshConfig::new(20, 0));
+    assert!(matches!(
+        zero_count.validate(),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains('0')
+    ));
+
+    // period <= count is refused (equal and smaller).
+    for period in [0, 2, 4] {
+        let bad = test_encode_config(2).with_intra_refresh(IntraRefreshConfig::new(period, 4));
+        assert!(
+            matches!(bad.validate(), Err(MediaError::InvalidConfig(_))),
+            "expected InvalidConfig for period={period}, count=4"
+        );
+    }
+
+    // b_frames > 0 is refused when intra_refresh is set.
+    let mut with_b_frames = test_encode_config(2).with_intra_refresh(ir);
+    with_b_frames.b_frames = 2;
+    assert!(matches!(
+        with_b_frames.validate(),
+        Err(MediaError::InvalidConfig(ref msg)) if msg.contains('2')
+    ));
 }

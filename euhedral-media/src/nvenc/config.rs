@@ -3,6 +3,7 @@
 //! Thread safety: all value types in this module are `Send + Sync`.
 
 use crate::error::MediaError;
+use crate::stats::DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS;
 use crate::surface::SurfaceLayout;
 
 use super::ffi::pixel_format_to_nvenc;
@@ -23,6 +24,9 @@ pub struct NvencConfig {
     /// Element size in bytes (`4`, `8`, or `16`) passed to `cuMemAllocPitch_v2` when allocating
     /// host staging GPU surfaces.
     pub pitched_element_bytes: u32,
+    /// Threshold in nanoseconds at or above which an NVENC driver call is counted as slow
+    /// (`0` disables slow-call counting).
+    pub slow_driver_call_threshold_ns: u64,
 }
 
 impl Default for NvencConfig {
@@ -30,11 +34,19 @@ impl Default for NvencConfig {
         Self {
             host_staging_slots: DEFAULT_HOST_STAGING_SLOTS,
             pitched_element_bytes: DEFAULT_PITCHED_ELEMENT_BYTES,
+            slow_driver_call_threshold_ns: DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS,
         }
     }
 }
 
 impl NvencConfig {
+    /// Sets the slow-call threshold in nanoseconds for NVENC driver call timing statistics.
+    #[inline]
+    pub const fn with_slow_driver_call_threshold_ns(mut self, ns: u64) -> Self {
+        self.slow_driver_call_threshold_ns = ns;
+        self
+    }
+
     /// Validates NVENC backend configuration parameters.
     ///
     /// # Errors

@@ -61,6 +61,7 @@ pub struct FakeVideoDecoder {
     eos_received: bool,
     eos_emitted: bool,
     waiting_for_surface_slot: bool,
+    flush_generation: u64,
 }
 
 impl fmt::Debug for FakeVideoDecoder {
@@ -72,6 +73,7 @@ impl fmt::Debug for FakeVideoDecoder {
             .field("reorder_buf", &self.reorder_buf.len())
             .field("force_busy", &self.force_busy)
             .field("eos_received", &self.eos_received)
+            .field("flush_generation", &self.flush_generation)
             .finish()
     }
 }
@@ -104,7 +106,15 @@ impl FakeVideoDecoder {
             eos_received: false,
             eos_emitted: false,
             waiting_for_surface_slot: false,
+            flush_generation: 0,
         })
+    }
+
+    /// Returns the current flush generation, starting at `0` and advancing on each
+    /// [`VideoDecoder::flush`].
+    #[inline]
+    pub const fn flush_generation(&self) -> u64 {
+        self.flush_generation
     }
 
     /// Marks `pts` so the next completed decode with that PTS emits [`DecodeOutput::Corrupt`].
@@ -140,6 +150,7 @@ impl FakeVideoDecoder {
                 pts: pic.pts,
                 surface: pic.surface,
                 ready: None,
+                flush_generation: self.flush_generation,
             }));
         }
     }
@@ -187,12 +198,19 @@ impl FakeVideoDecoder {
             out.push(DecodeOutput::EndOfStream);
         }
     }
+    fn clear_pipeline_state(&mut self) {
+        self.in_flight.clear();
+        self.reorder_buf.clear();
+        self.eos_received = false;
+        self.eos_emitted = false;
+        self.waiting_for_surface_slot = false;
+    }
 }
 
 impl VideoDecoder for FakeVideoDecoder {
     fn configure(&mut self, format: &VideoFormat) -> Result<(), MediaError> {
         format.validate()?;
-        self.flush();
+        self.clear_pipeline_state();
         self.format = Some(format.clone());
         Ok(())
     }
@@ -276,10 +294,7 @@ impl VideoDecoder for FakeVideoDecoder {
     }
 
     fn flush(&mut self) {
-        self.in_flight.clear();
-        self.reorder_buf.clear();
-        self.eos_received = false;
-        self.eos_emitted = false;
-        self.waiting_for_surface_slot = false;
+        self.flush_generation = self.flush_generation.wrapping_add(1);
+        self.clear_pipeline_state();
     }
 }

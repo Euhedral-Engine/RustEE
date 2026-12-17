@@ -18,7 +18,7 @@ pub use config::{
     DEFAULT_EXTRA_DECODE_SURFACES, DEFAULT_MAX_QUEUED_DECODES, DEFAULT_OUTPUT_SURFACES,
     DEFAULT_PARSE_SLICE_BYTES, MAX_DECODE_SURFACES, NvdecConfig,
 };
-pub use decoder::NvdecDecoder;
+pub use decoder::{NvdecDecoder, choose_decode_surface_count, resolve_max_coded_size};
 pub use ffi::{NVCUVID_LIBRARY, codec_to_cuda, pixel_format_to_cuda};
 pub use surface_pool::{
     CudaSurfaceMemoryMode, CudaSurfacePool, CudaSurfacePoolConfig, DEFAULT_PITCHED_ELEMENT_BYTES,

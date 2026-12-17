@@ -13,6 +13,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use euhedral_data_structures::queues::{Multi, Producer};
 use euhedral_data_structures::sync::{HotScope, LifecycleMutex};
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue, is_fault};
 use euhedral_gpu::{Gpu, Lane, LaneStream};
@@ -24,6 +25,7 @@ use euhedral_memory::cuda::{CuStream, CudaError, PinnedHost, PitchedAllocation};
 use crate::encode::{EncodeConfig, EncodeTuning, MultiPassMode, RateControl};
 use crate::error::MediaError;
 use crate::lock_runner::BitstreamLocker;
+use crate::stats::duration_to_ns;
 use crate::surface::SurfaceLayout;
 use crate::types::{PixelFormat, VideoCodec};
 
@@ -48,6 +50,14 @@ use super::ffi::{
 };
 
 const SEQUENCE_PARAM_BUFFER_BYTES: usize = 4096;
+
+/// One lock/unlock driver timing sample handed off from [`NvencBitstreamLocker`] to
+/// [`NvencEncoder`](super::NvencEncoder).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BitstreamCallSample {
+    pub(crate) lock_ns: u64,
+    pub(crate) unlock_ns: Option<u64>,
+}
 
 /// One pre-allocated pinned-host + registered pitched-GPU staging buffer for `EncodeInput::Host`.
 pub(crate) struct HostStagingSlot {
@@ -86,6 +96,7 @@ pub(crate) struct NvencSessionInner {
     pinned_host: Option<ManuallyDrop<PinnedHost>>,
     // Cold-only list of detached external NVENC registrations unregistered on final session drop.
     retired_registrations: LifecycleMutex<Vec<*mut c_void>>,
+    lock_timings: Producer<BitstreamCallSample, Multi>,
     pub(crate) codec: VideoCodec,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -154,6 +165,7 @@ impl NvencSessionInner {
         lane: Arc<CudaQueue>,
         backend_cfg: NvencConfig,
         config: &EncodeConfig,
+        lock_timings: Producer<BitstreamCallSample, Multi>,
     ) -> Result<OpenedSession, MediaError> {
         config.validate()?;
         if config.b_frames > 0 {
@@ -161,6 +173,14 @@ impl NvencSessionInner {
                 "nvenc currently requires b_frames == 0 (no synchronous reorder drain), got {}",
                 config.b_frames
             )));
+        }
+        if config.codec == VideoCodec::Av1
+            && config.intra_refresh.is_some_and(|ir| ir.recovery_point_sei)
+        {
+            return Err(MediaError::Unsupported(
+                "nvenc AV1 does not support recovery-point SEI; set recovery_point_sei to false"
+                    .into(),
+            ));
         }
         let (codec_guid, nvenc_buffer_fmt) =
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
@@ -236,6 +256,7 @@ impl NvencSessionInner {
             host_staging: Vec::with_capacity(backend_cfg.host_staging_slots),
             pinned_host: None,
             retired_registrations: LifecycleMutex::new(Vec::new()),
+            lock_timings,
             codec: config.codec,
             width: config.width,
             height: config.height,
@@ -296,7 +317,7 @@ impl NvencSessionInner {
         codec_config.rc_params.lookahead_depth = 0;
         codec_config.rc_params.set_zero_reorder_delay(true);
 
-        configure_codec_specific(&mut codec_config, config, gop);
+        configure_codec_specific(&mut codec_config, config, gop)?;
 
         let mut init_params = Box::new(NvencInitializeParams {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
@@ -609,6 +630,7 @@ impl Drop for NvencSessionInner {
 struct BitstreamUnlockGuard<'a> {
     session: &'a NvencSessionInner,
     bitstream: *mut c_void,
+    lock_ns: u64,
     unlocked: bool,
 }
 
@@ -616,15 +638,25 @@ impl<'a> BitstreamUnlockGuard<'a> {
     fn unlock(mut self) -> Result<(), MediaError> {
         self.unlocked = true;
         if self.session.is_poisoned() {
+            let _ = self.session.lock_timings.offer(BitstreamCallSample {
+                lock_ns: self.lock_ns,
+                unlock_ns: None,
+            });
             return Err(MediaError::DeviceLost(
                 "NVENC GPU context poisoned during bitstream unlock".into(),
             ));
         }
+        let started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `self.bitstream` was just locked on `self.session.encoder` and context is current.
         let status = unsafe {
             (self.session.nvenc.fns.unlock_bitstream)(self.session.encoder, self.bitstream)
         };
+        let unlock_ns = duration_to_ns(started.elapsed());
+        let _ = self.session.lock_timings.offer(BitstreamCallSample {
+            lock_ns: self.lock_ns,
+            unlock_ns: Some(unlock_ns),
+        });
         check_nvenc(
             &self.session.nvenc,
             &self.session.gpu,
@@ -637,14 +669,27 @@ impl<'a> BitstreamUnlockGuard<'a> {
 
 impl Drop for BitstreamUnlockGuard<'_> {
     fn drop(&mut self) {
-        if self.unlocked || self.session.is_poisoned() {
+        if self.unlocked {
             return;
         }
+        if self.session.is_poisoned() {
+            let _ = self.session.lock_timings.offer(BitstreamCallSample {
+                lock_ns: self.lock_ns,
+                unlock_ns: None,
+            });
+            return;
+        }
+        let started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `self.bitstream` was locked on `self.session.encoder` and context is current.
         unsafe {
             (self.session.nvenc.fns.unlock_bitstream)(self.session.encoder, self.bitstream);
         }
+        let unlock_ns = duration_to_ns(started.elapsed());
+        let _ = self.session.lock_timings.offer(BitstreamCallSample {
+            lock_ns: self.lock_ns,
+            unlock_ns: Some(unlock_ns),
+        });
     }
 }
 
@@ -714,17 +759,25 @@ impl BitstreamLocker for NvencBitstreamLocker {
         // versioned, and the primary CUDA context is current.
         let status = unsafe { (session.nvenc.fns.lock_bitstream)(session.encoder, &mut *lock) };
         let waited = started.elapsed();
-        check_nvenc(
+        let lock_ns = duration_to_ns(waited);
+        if let Err(err) = check_nvenc(
             &session.nvenc,
             &session.gpu,
             session.encoder,
             "nvEncLockBitstream",
             status,
-        )?;
+        ) {
+            let _ = session.lock_timings.offer(BitstreamCallSample {
+                lock_ns,
+                unlock_ns: None,
+            });
+            return Err(err);
+        }
 
         let guard = BitstreamUnlockGuard {
             session,
             bitstream,
+            lock_ns,
             unlocked: false,
         };
 
@@ -840,7 +893,11 @@ fn fill_vui(vui: &mut NvencVuiParameters, color: crate::types::ColorInfo) {
     vui.chroma_sample_location_flag = 0;
 }
 
-fn configure_codec_specific(codec_config: &mut NvencConfigRaw, config: &EncodeConfig, gop: u32) {
+fn configure_codec_specific(
+    codec_config: &mut NvencConfigRaw,
+    config: &EncodeConfig,
+    gop: u32,
+) -> Result<(), MediaError> {
     let ten_bit = config.pixel_format.bytes_per_sample() == 2;
     let is_444 = matches!(
         config.pixel_format,
@@ -863,6 +920,17 @@ fn configure_codec_specific(codec_config: &mut NvencConfigRaw, config: &EncodeCo
             h264.set_repeat_spspps(config.repeat_headers_on_idr);
             h264.set_qp_prime_y_zero_transform_bypass(lossless);
             h264.chroma_format_idc = chroma_idc;
+            if let Some(ir) = config.intra_refresh {
+                h264.set_enable_intra_refresh(true);
+                h264.set_output_recovery_point_sei(ir.recovery_point_sei);
+                h264.intra_refresh_period = ir.period;
+                h264.intra_refresh_cnt = ir.count;
+            } else {
+                h264.set_enable_intra_refresh(false);
+                h264.set_output_recovery_point_sei(false);
+                h264.intra_refresh_period = 0;
+                h264.intra_refresh_cnt = 0;
+            }
             fill_vui(&mut h264.vui_parameters, config.color);
         }
         VideoCodec::Hevc => {
@@ -880,6 +948,17 @@ fn configure_codec_specific(codec_config: &mut NvencConfigRaw, config: &EncodeCo
             hevc.set_repeat_spspps(config.repeat_headers_on_idr);
             hevc.set_chroma_format_idc(chroma_idc);
             hevc.set_pixel_bit_depth_minus8(if ten_bit { 2 } else { 0 });
+            if let Some(ir) = config.intra_refresh {
+                hevc.set_enable_intra_refresh(true);
+                hevc.set_output_recovery_point_sei(ir.recovery_point_sei);
+                hevc.intra_refresh_period = ir.period;
+                hevc.intra_refresh_cnt = ir.count;
+            } else {
+                hevc.set_enable_intra_refresh(false);
+                hevc.set_output_recovery_point_sei(false);
+                hevc.intra_refresh_period = 0;
+                hevc.intra_refresh_cnt = 0;
+            }
             fill_vui(&mut hevc.vui_parameters, config.color);
         }
         VideoCodec::Av1 => {
@@ -893,6 +972,21 @@ fn configure_codec_specific(codec_config: &mut NvencConfigRaw, config: &EncodeCo
             let minus8 = if ten_bit { 2 } else { 0 };
             av1.set_input_pixel_bit_depth_minus8(minus8);
             av1.set_pixel_bit_depth_minus8(minus8);
+            if let Some(ir) = config.intra_refresh {
+                if ir.recovery_point_sei {
+                    return Err(MediaError::Unsupported(
+                        "nvenc AV1 does not support recovery-point SEI; set recovery_point_sei to false"
+                            .into(),
+                    ));
+                }
+                av1.set_enable_intra_refresh(true);
+                av1.intra_refresh_period = ir.period;
+                av1.intra_refresh_cnt = ir.count;
+            } else {
+                av1.set_enable_intra_refresh(false);
+                av1.intra_refresh_period = 0;
+                av1.intra_refresh_cnt = 0;
+            }
             av1.color_primaries = u32::from(config.color.primaries);
             av1.transfer_characteristics = u32::from(config.color.transfer);
             av1.matrix_coefficients = u32::from(config.color.matrix);
@@ -908,6 +1002,7 @@ fn configure_codec_specific(codec_config: &mut NvencConfigRaw, config: &EncodeCo
             unreachable!("unsupported encode codec refused upfront by validate_codec_pixel_format")
         }
     }
+    Ok(())
 }
 
 fn staging_dimensions(

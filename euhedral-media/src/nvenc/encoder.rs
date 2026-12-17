@@ -15,6 +15,7 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use euhedral_data_structures::queues::{Consumer, MpscQueue, Multi, Producer, Single};
 use euhedral_gpu::cuda::{CudaGpu, CudaQueue, is_fault};
 use euhedral_gpu::{Gpu, GpuError, Lane, LaneStream};
 use euhedral_graph::{LaneId, LanePool, Marker};
@@ -28,6 +29,7 @@ use crate::error::MediaError;
 use crate::lock_runner::BitstreamLocker;
 #[cfg(feature = "nvdec")]
 use crate::nvdec::CudaSurfacePool;
+use crate::stats::{NvencDriverStats, duration_to_ns};
 use crate::surface::SurfaceLayout;
 #[cfg(feature = "nvdec")]
 use crate::surface::SurfacePool;
@@ -41,8 +43,8 @@ use super::ffi::{
     NvencMapInputResource, NvencPicParams, NvencReconfigureParams, NvencRegisterResource,
 };
 use super::session::{
-    NvencBitstreamLocker, NvencSessionInner, apply_rate_control, check_nvenc, cuda_error_to_media,
-    gpu_error_to_media,
+    BitstreamCallSample, NvencBitstreamLocker, NvencSessionInner, apply_rate_control, check_nvenc,
+    cuda_error_to_media, gpu_error_to_media,
 };
 
 struct RegisteredSlot {
@@ -95,10 +97,18 @@ impl Drop for RegisteredSlot {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct EncodeCallTimings {
+    map_ns: Option<u64>,
+    encode_ns: Option<u64>,
+    unmap_ns: Option<u64>,
+}
+
 /// RAII guard guaranteeing `nvEncUnmapInputResource` runs after `nvEncMapInputResource`.
 struct InputUnmapGuard<'a> {
     session: &'a NvencSessionInner,
     mapped: *mut c_void,
+    unmap_ns: &'a mut Option<u64>,
     unmapped: bool,
 }
 
@@ -108,12 +118,14 @@ impl<'a> InputUnmapGuard<'a> {
         if self.mapped.is_null() || self.session.is_poisoned() {
             return Ok(());
         }
+        let started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `self.mapped` came from `nvEncMapInputResource` on `self.session.encoder` and
         // the primary CUDA context is current.
         let status = unsafe {
             (self.session.nvenc.fns.unmap_input_resource)(self.session.encoder, self.mapped)
         };
+        *self.unmap_ns = Some(duration_to_ns(started.elapsed()));
         check_nvenc(
             &self.session.nvenc,
             &self.session.gpu,
@@ -129,12 +141,14 @@ impl Drop for InputUnmapGuard<'_> {
         if self.unmapped || self.mapped.is_null() || self.session.is_poisoned() {
             return;
         }
+        let started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `self.mapped` came from `nvEncMapInputResource` on `self.session.encoder` and
         // the primary CUDA context is current.
         unsafe {
             (self.session.nvenc.fns.unmap_input_resource)(self.session.encoder, self.mapped);
         }
+        *self.unmap_ns = Some(duration_to_ns(started.elapsed()));
     }
 }
 
@@ -164,6 +178,9 @@ pub struct NvencEncoder {
     pending_inputs: VecDeque<(u64, Marker)>,
     last_lane_marker: Option<Marker>,
     frame_seq: u32,
+    driver_stats: NvencDriverStats,
+    lock_timings_tx: Producer<BitstreamCallSample, Multi>,
+    lock_timings_rx: Consumer<BitstreamCallSample, Single>,
 }
 
 #[allow(unsafe_code)]
@@ -209,6 +226,9 @@ impl NvencEncoder {
         }
         let nvenc = NvencLib::shared()?;
         let lanes_query = lanes.as_queues();
+        let lock_timings_queue = MpscQueue::with_pool(64, 2);
+        let lock_timings_tx = lock_timings_queue.producer();
+        let lock_timings_rx = lock_timings_queue.consumer();
 
         Ok(Self {
             nvenc,
@@ -228,7 +248,60 @@ impl NvencEncoder {
             pending_inputs: VecDeque::with_capacity(16),
             last_lane_marker: None,
             frame_seq: 0,
+            driver_stats: NvencDriverStats::default(),
+            lock_timings_tx,
+            lock_timings_rx,
         })
+    }
+
+    /// Drains any completed `nvEncLockBitstream` and `nvEncUnlockBitstream` timing samples handed
+    /// off from [`NvencBitstreamLocker`] and borrows the accumulated NVENC driver call timing
+    /// statistics.
+    #[inline]
+    pub fn driver_stats(&mut self) -> &NvencDriverStats {
+        self.drain_lock_timings();
+        &self.driver_stats
+    }
+
+    /// Drains pending bitstream-lock timing samples, returns a copy of the accumulated NVENC
+    /// driver call timing statistics, and resets all counters to zero.
+    #[inline]
+    pub fn take_driver_stats(&mut self) -> NvencDriverStats {
+        self.drain_lock_timings();
+        std::mem::take(&mut self.driver_stats)
+    }
+
+    /// Discards pending bitstream-lock timing samples and resets all NVENC driver call timing
+    /// statistics to zero.
+    #[inline]
+    pub fn reset_driver_stats(&mut self) {
+        self.lock_timings_rx.clear();
+        self.driver_stats.reset();
+    }
+
+    fn drain_lock_timings(&mut self) {
+        let threshold = self.config.slow_driver_call_threshold_ns;
+        let stats = &mut self.driver_stats;
+        self.lock_timings_rx.drain_all(|sample| {
+            stats.lock_bitstream.record(sample.lock_ns, threshold);
+            if let Some(unlock_ns) = sample.unlock_ns {
+                stats.unlock_bitstream.record(unlock_ns, threshold);
+            }
+        });
+    }
+
+    #[inline]
+    fn record_encode_timings(&mut self, timings: EncodeCallTimings) {
+        let threshold = self.config.slow_driver_call_threshold_ns;
+        if let Some(ns) = timings.map_ns {
+            self.driver_stats.map_input.record(ns, threshold);
+        }
+        if let Some(ns) = timings.encode_ns {
+            self.driver_stats.encode.record(ns, threshold);
+        }
+        if let Some(ns) = timings.unmap_ns {
+            self.driver_stats.unmap_input.record(ns, threshold);
+        }
     }
 
     /// Returns the last committed [`EncodeConfig`], if configured.
@@ -462,6 +535,7 @@ impl NvencEncoder {
     /// Same as [`poll_input_consumed`](Self::poll_input_consumed) with a caller-supplied `now`
     /// instant for deterministic pacing.
     pub fn poll_input_consumed_at(&mut self, now: Instant, out: &mut Vec<(u64, Instant)>) -> usize {
+        self.drain_lock_timings();
         self.reap_host_staging();
         let poisoned = self.is_poisoned();
         let mut drained = 0usize;
@@ -555,16 +629,19 @@ impl NvencEncoder {
         buffer_index: usize,
         frame_idx: u32,
         meta: EncodeMeta,
+        timings: &mut EncodeCallTimings,
     ) -> Result<EncodeStatus, MediaError> {
         let mut map = Box::new(NvencMapInputResource {
             version: NV_ENC_MAP_INPUT_RESOURCE_VER,
             registered_resource: registered,
             ..NvencMapInputResource::default()
         });
+        let map_started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `registered` came from `nvEncRegisterResource` on `session.encoder`, `map` is
         // versioned, and the primary CUDA context is current.
         let status = unsafe { (session.nvenc.fns.map_input_resource)(session.encoder, &mut *map) };
+        timings.map_ns = Some(duration_to_ns(map_started.elapsed()));
         check_nvenc(
             &session.nvenc,
             &session.gpu,
@@ -576,6 +653,7 @@ impl NvencEncoder {
         let unmap_guard = InputUnmapGuard {
             session,
             mapped: map.mapped_resource,
+            unmap_ns: &mut timings.unmap_ns,
             unmapped: false,
         };
 
@@ -598,10 +676,12 @@ impl NvencEncoder {
             ..NvencPicParams::default()
         });
 
+        let encode_started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `map.mapped_resource` is mapped and alive until `unmap_guard` runs,
         // `output_bitstream` is a live bitstream buffer of `session`, and context is current.
         let status = unsafe { (session.nvenc.fns.encode_picture)(session.encoder, &mut *pic) };
+        timings.encode_ns = Some(duration_to_ns(encode_started.elapsed()));
         let encode_outcome = if status == NV_ENC_SUCCESS {
             Ok(EncodeStatus::Queued)
         } else if status == NV_ENC_ERR_NEED_MORE_INPUT {
@@ -626,6 +706,7 @@ impl NvencEncoder {
 
 impl VideoEncoder for NvencEncoder {
     fn configure(&mut self, config: &EncodeConfig) -> Result<Vec<u8>, MediaError> {
+        self.drain_lock_timings();
         // Stage the entire new session before touching existing state so any failure preserves a
         // prior working encoder session untouched.
         let opened = NvencSessionInner::open(
@@ -635,6 +716,7 @@ impl VideoEncoder for NvencEncoder {
             Arc::clone(&self.lane),
             self.config,
             config,
+            self.lock_timings_tx.clone(),
         )?;
 
         let descs_match = !self.surface_descs.is_empty()
@@ -690,6 +772,7 @@ impl VideoEncoder for NvencEncoder {
         meta: EncodeMeta,
         buffer_index: usize,
     ) -> Result<EncodeStatus, (EncodeInput, MediaError)> {
+        self.drain_lock_timings();
         let Some(session) = self.session.clone() else {
             return Err((
                 input,
@@ -730,6 +813,7 @@ impl VideoEncoder for NvencEncoder {
                 let frame_idx = self.frame_seq;
                 let waits = wait_marker.as_slice();
                 let mut nvenc_err: Option<MediaError> = None;
+                let mut call_timings = EncodeCallTimings::default();
 
                 let submitted = self.lane.submit_marked_after(waits, |q| {
                     let raw = q.raw_stream().ok_or_else(|| {
@@ -743,6 +827,7 @@ impl VideoEncoder for NvencEncoder {
                         buffer_index,
                         frame_idx,
                         meta,
+                        &mut call_timings,
                     ) {
                         Ok(status) => Ok(status),
                         Err(err) => {
@@ -751,6 +836,7 @@ impl VideoEncoder for NvencEncoder {
                         }
                     }
                 });
+                self.record_encode_timings(call_timings);
 
                 match submitted {
                     Ok((status, marker)) => {
@@ -827,6 +913,7 @@ impl VideoEncoder for NvencEncoder {
 
                 let frame_idx = self.frame_seq;
                 let mut nvenc_err: Option<MediaError> = None;
+                let mut call_timings = EncodeCallTimings::default();
 
                 let submitted = self.lane.submit_marked_after(&[], |q| {
                     let raw = q.raw_stream().ok_or_else(|| {
@@ -858,6 +945,7 @@ impl VideoEncoder for NvencEncoder {
                         buffer_index,
                         frame_idx,
                         meta,
+                        &mut call_timings,
                     ) {
                         Ok(status) => Ok(Ok(status)),
                         Err(err) => {
@@ -869,6 +957,7 @@ impl VideoEncoder for NvencEncoder {
                         }
                     }
                 });
+                self.record_encode_timings(call_timings);
 
                 match submitted {
                     Ok((Ok(status), marker)) => {
@@ -894,6 +983,7 @@ impl VideoEncoder for NvencEncoder {
     }
 
     fn reconfigure_bitrate(&mut self, rate_control: RateControl) -> Result<(), MediaError> {
+        self.drain_lock_timings();
         rate_control.validate()?;
         self.check_alive()?;
         let (Some(session), Some(init), Some(codec_cfg), Some(enc_cfg)) = (
@@ -929,18 +1019,24 @@ impl VideoEncoder for NvencEncoder {
             re_init_encode_params: *next_init,
             flags: 0,
         });
+        let started = Instant::now();
         #[allow(unsafe_code)]
         // SAFETY: `session.encoder` is live, `reconf` is versioned, `encode_config` points to
         // `next_codec_cfg`, and the primary CUDA context is current.
         let status =
             unsafe { (session.nvenc.fns.reconfigure_encoder)(session.encoder, &mut *reconf) };
-        check_nvenc(
+        let elapsed = started.elapsed();
+        let check_res = check_nvenc(
             &session.nvenc,
             &session.gpu,
             session.encoder,
             "nvEncReconfigureEncoder",
             status,
-        )?;
+        );
+        self.driver_stats
+            .reconfigure
+            .record_duration(elapsed, self.config.slow_driver_call_threshold_ns);
+        check_res?;
 
         next_init.encode_config = ptr::null_mut();
         self.init_params = Some(next_init);
@@ -952,6 +1048,7 @@ impl VideoEncoder for NvencEncoder {
     }
 
     fn flush(&mut self) {
+        self.drain_lock_timings();
         self.pending_inputs.clear();
         self.reap_host_staging();
         let Some(session) = self.session.clone() else {
@@ -962,6 +1059,7 @@ impl VideoEncoder for NvencEncoder {
             self.last_lane_marker = None;
             return;
         }
+        let mut eos_encode_ns: Option<u64> = None;
         let flushed = self.lane.submit_marked_after(&[], |q| {
             let raw = q.raw_stream().ok_or_else(|| {
                 GpuError::Invalid("CUDA lane did not provide a raw stream".into())
@@ -972,10 +1070,12 @@ impl VideoEncoder for NvencEncoder {
                 encode_pic_flags: NV_ENC_PIC_FLAG_EOS,
                 ..NvencPicParams::default()
             });
+            let started = Instant::now();
             #[allow(unsafe_code)]
             // SAFETY: `session.encoder` is live and healthy under `SubmitGate`; EOS picture carries
             // no input/output.
             let status = unsafe { (session.nvenc.fns.encode_picture)(session.encoder, &mut *eos) };
+            eos_encode_ns = Some(duration_to_ns(started.elapsed()));
             let _ = check_nvenc(
                 &session.nvenc,
                 &session.gpu,
@@ -985,6 +1085,11 @@ impl VideoEncoder for NvencEncoder {
             );
             Ok(())
         });
+        if let Some(ns) = eos_encode_ns {
+            self.driver_stats
+                .encode
+                .record(ns, self.config.slow_driver_call_threshold_ns);
+        }
         if let Ok(((), marker)) = flushed {
             self.last_lane_marker = Some(marker);
         }

@@ -43,7 +43,8 @@ flowchart LR
     Clock["completion_clock.rs (CompletionClock)"]
     Surface["surface.rs (SurfacePool, VideoSurface, SurfaceGuard)"]
     Decode["decode.rs (VideoDecoder, DecodeSession)"]
-    Encode["encode.rs (VideoEncoder, EncodeSession)"]
+    Encode["encode.rs (VideoEncoder, EncodeSession, IntraRefreshConfig)"]
+    Stats["stats.rs (DriverCallStat, NvdecDriverStats, NvencDriverStats)"]
     Runner["lock_runner.rs (BitstreamLocker, BitstreamLockRunner, KeyFrameLockRunner)"]
     Fake["fake/ (FakeSurfacePool, fake codecs, FakeBitstreamLocker)"]
     Nvdec["nvdec/ (CudaSurfacePool, NvdecDecoder, NvdecConfig)"]
@@ -56,6 +57,7 @@ flowchart LR
     Lib --> Surface
     Lib --> Decode
     Lib --> Encode
+    Lib --> Stats
     Lib --> Runner
     Lib -.->|"feature = fake"| Fake
     Lib -.->|"feature = nvdec"| Nvdec
@@ -71,11 +73,12 @@ flowchart LR
 | `bitstream.rs` | `BitstreamFraming`, `coded_size`, `OpenGopFilter` | `avcC`, `hvcC`, `av1C`, and Annex-B framing; H.264/HEVC SPS coded dimensions; open-GOP leading-picture dropping. |
 | `completion_clock.rs` | `CompletionClock`, `CompletionClockConfig` | Deterministic EWMA predictor for hardware decode and encode completion deadlines driven by caller-supplied `Instant` values. |
 | `surface.rs` | `SurfacePool`, `SurfacePoolSpec`, `SurfaceLayout`, `SurfaceMemory`, `SurfaceGuard`, `VideoSurface`, `WakeDoorbell` | Fixed-capacity video surface pool trait, `PitchedLayout` geometry builders, zero-allocation slot release guard, and wake doorbell seam. |
-| `decode.rs` | `VideoDecoder`, `DecodeSession`, `DecodedPicture`, `DecodeOutput`, `DecodeProbe`, `DecodeWaits` | Single-owner asynchronous video decoder trait and session wrapper managing open-GOP filtering and parked `Busy` packets. |
-| `encode.rs` | `VideoEncoder`, `EncodeSession`, `EncodeConfig`, `EncodeInput`, `EncodeMeta`, `EncodeStatus`, `RateControl`, `EncodePreset`, `EncodeTuning`, `SplitFrameMode`, `MultiPassMode` | Single-owner asynchronous video encoder trait and two-key session coordinating frame submits, input consumption, and due bitstream locks. |
+| `decode.rs` | `VideoDecoder`, `DecodeSession`, `DecodedPicture`, `DecodeOutput`, `DecodeProbe`, `DecodeWaits` | Single-owner asynchronous video decoder trait and session wrapper managing open-GOP filtering, flush-generation stamping, and parked `Busy` packets. |
+| `encode.rs` | `VideoEncoder`, `EncodeSession`, `EncodeConfig`, `IntraRefreshConfig`, `EncodeInput`, `EncodeMeta`, `EncodeStatus`, `RateControl`, `EncodePreset`, `EncodeTuning`, `SplitFrameMode`, `MultiPassMode` | Single-owner asynchronous video encoder trait, gradual intra-refresh configuration, and two-key session coordinating frame submits, input consumption, and due bitstream locks. |
+| `stats.rs` | `DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS`, `DriverCallStat`, `NvdecDriverStats`, `NvencDriverStats` | Plain non-atomic per-owner timing counters for NVDEC and NVENC driver calls with configurable slow-call thresholds. |
 | `lock_runner.rs` | `BitstreamLocker`, `BitstreamLockRunner`, `KeyFrameLockRunner`, `LockRequest`, `LockOutcome`, `LockCallback` | Off-path bitstream lock seam and built-in ordered key-frame `LatticeSource`. |
 | `fake/` | `FakeSurfacePool`, `FakeVideoDecoder`, `FakeVideoEncoder`, `FakeBitstreamLocker`, `FakeAudioDecoder`, `FakeAudioEncoder` | Deterministic, wall-clock-free test doubles (`feature = "fake"`). |
-| `nvdec/` | `CudaSurfacePool`, `CudaSurfacePoolConfig`, `CudaSurfaceMemoryMode`, `NvdecDecoder`, `NvdecConfig`, `NVCUVID_LIBRARY`, `codec_to_cuda`, `pixel_format_to_cuda` | Runtime-loaded `libnvcuvid` hardware video decoder and CUDA pitched/VMM surface pool (`feature = "nvdec"`). |
+| `nvdec/` | `CudaSurfacePool`, `CudaSurfacePoolConfig`, `CudaSurfaceMemoryMode`, `NvdecDecoder`, `NvdecConfig`, `resolve_max_coded_size`, `choose_decode_surface_count`, `NVCUVID_LIBRARY`, `codec_to_cuda`, `pixel_format_to_cuda` | Runtime-loaded `libnvcuvid` hardware video decoder and CUDA pitched/VMM surface pool (`feature = "nvdec"`). |
 | `nvenc/` | `NvencEncoder`, `NvencBitstreamLocker`, `NvencConfig`, `NvencSurfaceRegistration`, `NVENCODE_LIBRARY`, `NvencGuid`, `codec_to_nvenc_guid`, `pixel_format_to_nvenc`, `validate_codec_pixel_format` | Runtime-loaded `libnvidia-encode` / `nvEncodeAPI64.dll` hardware video encoder and thread-safe bitstream locker (`feature = "nvenc"`). |
 
 ## Feature gates and unsafe boundary
@@ -113,7 +116,7 @@ Every higher-layer pipeline targets the traits rather than concrete NVIDIA types
 - [crate root](../../euhedral-media/src/lib.rs): feature gates, `#![forbid(unsafe_code)]` guard, public re-exports, and README doctest harness.
 - [types.rs](../../euhedral-media/src/types.rs), [audio.rs](../../euhedral-media/src/audio.rs), [error.rs](../../euhedral-media/src/error.rs), and [buf.rs](../../euhedral-media/src/buf.rs): core value types, audio seams, unified errors, and `MediaBufPool`.
 - [bitstream.rs](../../euhedral-media/src/bitstream.rs) and [completion_clock.rs](../../euhedral-media/src/completion_clock.rs): framing, SPS parsing, open-GOP filter, and adaptive completion pacing.
-- [surface.rs](../../euhedral-media/src/surface.rs), [decode.rs](../../euhedral-media/src/decode.rs), [encode.rs](../../euhedral-media/src/encode.rs), and [lock_runner.rs](../../euhedral-media/src/lock_runner.rs): core media seams and sessions.
+- [surface.rs](../../euhedral-media/src/surface.rs), [decode.rs](../../euhedral-media/src/decode.rs), [encode.rs](../../euhedral-media/src/encode.rs), [stats.rs](../../euhedral-media/src/stats.rs), and [lock_runner.rs](../../euhedral-media/src/lock_runner.rs): core media seams, sessions, and driver timing stats.
 - [fake/mod.rs](../../euhedral-media/src/fake/mod.rs), [nvdec/mod.rs](../../euhedral-media/src/nvdec/mod.rs), and [nvenc/mod.rs](../../euhedral-media/src/nvenc/mod.rs): backend roots.
 
 This page omits decode surface-pool mechanics, encode two-key locking flows, and fault/teardown protocols. See [decode and surface pools](02-decode-and-surface-pools.md), [encode and lock runner](03-encode-and-lock-runner.md), and [faults and teardown](04-faults-and-teardown.md).

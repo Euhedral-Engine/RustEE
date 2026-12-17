@@ -55,7 +55,9 @@ Keeping `Dispatched` slots checked out across `flush()` ensures post-flush submi
 - **Host staging path (`EncodeInput::Host`):** `configure()` pre-allocates `NvencConfig::host_staging_slots` (default `DEFAULT_HOST_STAGING_SLOTS`, set `0` for zero-copy-only pipelines) pairs of pinned host memory (`PinnedHost`) and registered pitched GPU memory (`PitchedAllocation`). `submit` selects a retired staging slot, copies rows into pinned host memory, enqueues an async 2D copy (`cuMemcpy2DAsync_v2`) onto the encoder's CUDA lane, encodes from the registered GPU slot, and records an input-consumed `Marker` gating reuse of that staging slot. If all staging slots are still busy, `submit` returns `Err((input, MediaError::Busy))` untouched.
 - **Non-blocking input retirement (`poll_input_consumed`):** Checks recorded lane markers (`lanes.reached(marker) || lanes.is_dead()`) and yields `(tag, Instant)` pairs for `EncodeSession::mark_input_consumed`.
 - **Dynamic bitrate reconfiguration (`reconfigure_bitrate`):** Calls `nvEncReconfigureEncoder` in place without resetting the GOP or breaking registered surfaces.
+- **Gradual intra refresh (`EncodeConfig::intra_refresh`):** `IntraRefreshConfig { period, count, recovery_point_sei }` configures periodic intra-refresh waves (`count > 0`, `period > count`, `b_frames == 0`; use `gop_length = 0` for infinite GOP so NVENC activates periodic refresh). On H.264 and HEVC, `recovery_point_sei: true` emits recovery-point SEI NAL units alongside refresh waves. AV1 has no recovery-point SEI, so `recovery_point_sei: true` is refused with `MediaError::Unsupported` while `recovery_point_sei: false` configures AV1 intra refresh cleanly.
 - **Concurrent bitstream locking (`NvencBitstreamLocker`):** Shares `Arc<NvencSessionInner>` with `NvencEncoder`. When a lattice worker runs `lock_bitstream(buffer_index, out)`, it enters the primary CUDA context, calls `nvEncLockBitstream`, copies the compressed bytes into `out`, unlocks with `nvEncUnlockBitstream`, and returns the measured pure wait duration inside `nvEncLockBitstream`.
+- **Driver call timing counters (`NvencDriverStats`):** `NvencEncoder` accumulates plain per-owner `DriverCallStat` counters (`encode`, `lock_bitstream`, `unlock_bitstream`, `map_input`, `unmap_input`, `reconfigure`) against `NvencConfig::slow_driver_call_threshold_ns` (default `DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS`). Worker-thread lock/unlock samples hand off through a lock-free `MpscQueue` and drain on owner calls (`driver_stats()`, `take_driver_stats()`, `reset_driver_stats()`, and steady-state operations).
 
 ```mermaid
 sequenceDiagram
@@ -84,7 +86,8 @@ sequenceDiagram
 ## Implementation anchors
 
 - [completion_clock.rs](../../euhedral-media/src/completion_clock.rs): `CompletionClock` and `CompletionClockConfig`.
-- [encode.rs](../../euhedral-media/src/encode.rs): `VideoEncoder`, `EncodeSession`, `EncodeConfig`, `EncodeInput`, `EncodeMeta`, `EncodeStatus`, and `RateControl`.
+- [encode.rs](../../euhedral-media/src/encode.rs): `VideoEncoder`, `EncodeSession`, `EncodeConfig`, `IntraRefreshConfig`, `EncodeInput`, `EncodeMeta`, `EncodeStatus`, and `RateControl`.
+- [stats.rs](../../euhedral-media/src/stats.rs): `DriverCallStat`, `NvencDriverStats`, and `DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS`.
 - [lock_runner.rs](../../euhedral-media/src/lock_runner.rs): `BitstreamLocker`, `BitstreamLockRunner`, `KeyFrameLockRunner`, `LockRequest`, and `LockOutcome`.
 - [nvenc/config.rs](../../euhedral-media/src/nvenc/config.rs), [nvenc/session.rs](../../euhedral-media/src/nvenc/session.rs), and [nvenc/encoder.rs](../../euhedral-media/src/nvenc/encoder.rs): `NvencConfig`, `NvencSurfaceRegistration`, `NvencBitstreamLocker`, and `NvencEncoder`.
 
