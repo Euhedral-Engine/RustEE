@@ -301,6 +301,15 @@ impl SurfacePoolHandle {
     }
 }
 
+/// Decode state of one surface between its decode and its display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceState {
+    Closed,
+    Open,
+    // Open with a picture built from part of a packet: it comes out as `Corrupt`.
+    OpenPartial,
+}
+
 /// State accessed by parser callbacks during `cuvidParseVideoData`.
 struct CallbackState {
     cuvid: Arc<NvcuvidLib>,
@@ -317,7 +326,9 @@ struct CallbackState {
     displayed: VecDeque<DisplayedPicture>,
     // Per decode surface: decoded into and not yet handed to display. Set again by a second
     // field; cleared by flush, a new decoder handle and the emitted end of stream.
-    open_surfaces: Vec<bool>,
+    surface_states: Vec<SurfaceState>,
+    // Set while `close_partial_picture` parses: a picture decoded then is partial.
+    closing_partial: bool,
     // Decode submissions so far; tells whether one parse started a decode.
     decodes_submitted: u64,
     status_unsupported: bool,
@@ -482,7 +493,8 @@ impl NvdecDecoder {
                 stream_format: None,
                 decoding: VecDeque::with_capacity(config.max_queued_decodes + 1),
                 displayed: VecDeque::with_capacity(8),
-                open_surfaces: Vec::new(),
+                surface_states: Vec::new(),
+                closing_partial: false,
                 decodes_submitted: 0,
                 status_unsupported: false,
                 callback_error: None,
@@ -658,9 +670,9 @@ impl NvdecDecoder {
             return 0;
         }
         self.state
-            .open_surfaces
+            .surface_states
             .iter()
-            .filter(|open| **open)
+            .filter(|state| **state != SurfaceState::Closed)
             .count()
             + self.state.displayed.len()
             + usize::from(self.pending_feed.is_some())
@@ -701,9 +713,10 @@ impl NvdecDecoder {
         }
         if let Err(err) = parsed {
             // A later slice failed after the packet was accepted: report it as corrupt unless its
-            // picture was already submitted. A pending end of stream is still sent.
+            // picture was submitted, by the slice or as a closed partial picture (which comes out
+            // as corrupt itself). A pending end of stream is still sent.
             if first_offset > 0 {
-                self.discard_partial_picture();
+                self.close_partial_picture();
                 if self.state.decodes_submitted == decodes_before {
                     out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
                 }
@@ -1147,9 +1160,10 @@ impl NvdecDecoder {
 
     /// Closes the picture the parser holds partially after abandoned slices or a failed parse: a
     /// DISCONTINUITY submits it for decode under its own pts (and does nothing when none is held),
-    /// so a later packet's parse can neither submit it nor be blamed for it. Callers read
-    /// `decodes_submitted` after this call. Best effort.
-    fn discard_partial_picture(&mut self) {
+    /// so a later packet's parse can neither submit it nor be blamed for it. The closed picture
+    /// counts as submitted and comes out as `Corrupt`. Callers read `decodes_submitted` after this
+    /// call. Best effort.
+    fn close_partial_picture(&mut self) {
         if self.parser.is_null() || self.is_poisoned() {
             return;
         }
@@ -1158,7 +1172,9 @@ impl NvdecDecoder {
             .as_ref()
             .map(|f| f.headers().to_vec())
             .unwrap_or_default();
+        self.state.closing_partial = true;
         let _ = self.parse_chunk(&headers, CUVID_PKT_DISCONTINUITY, 0);
+        self.state.closing_partial = false;
     }
 
     fn resync_parser(&mut self) -> bool {
@@ -1393,7 +1409,8 @@ impl VideoDecoder for NvdecDecoder {
             stream_format: None,
             decoding: VecDeque::with_capacity(self.state.config.max_queued_decodes + 1),
             displayed: VecDeque::with_capacity(8),
-            open_surfaces: Vec::new(),
+            surface_states: Vec::new(),
+            closing_partial: false,
             decodes_submitted: 0,
             status_unsupported: false,
             callback_error: None,
@@ -1558,7 +1575,7 @@ impl VideoDecoder for NvdecDecoder {
                 self.parse_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
             };
             if let Err(err) = result {
-                self.discard_partial_picture();
+                self.close_partial_picture();
                 let submitted = self.state.decodes_submitted != decodes_before;
                 if !submitted {
                     return Err((packet, err));
@@ -1580,7 +1597,7 @@ impl VideoDecoder for NvdecDecoder {
             pts: packet.pts.ticks(),
         });
         if let Err(err) = self.feed_pending_slice(out) {
-            self.discard_partial_picture();
+            self.close_partial_picture();
             let submitted = self.state.decodes_submitted != decodes_before;
             if !submitted {
                 return Err((packet, err));
@@ -1627,7 +1644,7 @@ impl VideoDecoder for NvdecDecoder {
             && self.state.decoding.is_empty()
         {
             self.eos_emitted = true;
-            self.state.open_surfaces.clear();
+            self.state.surface_states.clear();
             out.push(DecodeOutput::EndOfStream);
         }
         Ok(())
@@ -1665,7 +1682,7 @@ impl VideoDecoder for NvdecDecoder {
         // Discard any pre-flush frames pushed by synchronous display callbacks during
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
-        self.state.open_surfaces.clear();
+        self.state.surface_states.clear();
         self.state.callback_error = None;
         self.state.completion_clock.restart();
         self.pending_feed = None;
@@ -1908,10 +1925,15 @@ unsafe extern "system" fn decode_callback(
         });
         st.decodes_submitted += 1;
         if let Ok(slot) = usize::try_from(surface) {
-            if st.open_surfaces.len() <= slot {
-                st.open_surfaces.resize(slot + 1, false);
+            if st.surface_states.len() <= slot {
+                st.surface_states.resize(slot + 1, SurfaceState::Closed);
             }
-            st.open_surfaces[slot] = true;
+            // A new decode into the surface replaces whatever it held, partial or not.
+            st.surface_states[slot] = if st.closing_partial {
+                SurfaceState::OpenPartial
+            } else {
+                SurfaceState::Open
+            };
         }
         1
     })
@@ -1934,12 +1956,12 @@ unsafe extern "system" fn display_callback(
         };
         // SAFETY: the parser passes a valid `CUVIDPARSERDISPINFO` pointer for the callback.
         let disp = unsafe { &*info };
-        if let Some(open) = usize::try_from(disp.picture_index)
+        let partial = usize::try_from(disp.picture_index)
             .ok()
-            .and_then(|slot| st.open_surfaces.get_mut(slot))
-        {
-            *open = false;
-        }
+            .and_then(|slot| st.surface_states.get_mut(slot))
+            .is_some_and(|state| {
+                std::mem::replace(state, SurfaceState::Closed) == SurfaceState::OpenPartial
+            });
         st.displayed.push_back(DisplayedPicture {
             decoder,
             surface: disp.picture_index,
@@ -1950,7 +1972,7 @@ unsafe extern "system" fn display_callback(
             chroma_format: stream_fmt.chroma_format,
             progressive: disp.progressive_frame != 0,
             top_field_first: disp.top_field_first != 0,
-            overwritten: false,
+            overwritten: partial,
         });
         1
     })
@@ -2053,7 +2075,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         st.decoder = None;
         st.stream_format = None;
         st.decoding.clear();
-        st.open_surfaces.clear();
+        st.surface_states.clear();
     }
 
     let caps = query_decoder_caps(
