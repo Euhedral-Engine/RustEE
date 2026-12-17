@@ -46,7 +46,7 @@ pub use encode::{
 pub use error::MediaError;
 pub use lock_runner::{
     BitstreamLockRunner, BitstreamLocker, KeyFrameLockRunner, LockCallback, LockOutcome,
-    LockRequest,
+    LockRequest, LockedFrame,
 };
 pub use stats::{
     DEFAULT_SLOW_DRIVER_CALL_THRESHOLD_NS, DriverCallStat, NvdecDriverStats, NvencDriverStats,

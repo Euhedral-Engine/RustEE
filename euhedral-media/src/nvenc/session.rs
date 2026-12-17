@@ -24,14 +24,15 @@ use euhedral_memory::cuda::{CuStream, CudaError, PinnedHost, PitchedAllocation};
 
 use crate::encode::{EncodeConfig, EncodeTuning, MultiPassMode, RateControl};
 use crate::error::MediaError;
-use crate::lock_runner::BitstreamLocker;
+use crate::lock_runner::{BitstreamLocker, LockedFrame};
 use crate::stats::duration_to_ns;
 use crate::surface::SurfaceLayout;
-use crate::types::{PixelFormat, VideoCodec};
+use crate::types::{PixelFormat, Timestamp, VideoCodec};
 
 use super::config::NvencConfig;
 use super::ffi::{
     NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BIT_DEPTH_8, NV_ENC_BIT_DEPTH_10,
+    NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_SUPPORT_LOOKAHEAD,
     NV_ENC_CAPS_SUPPORT_YUV422_ENCODE, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
     NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_ENCODER_BUSY, NV_ENC_ERR_INVALID_PTR, NV_ENC_ERR_LOCK_BUSY,
     NV_ENC_ERR_OUT_OF_MEMORY, NV_ENC_ERR_UNIMPLEMENTED, NV_ENC_ERR_UNSUPPORTED_DEVICE,
@@ -41,7 +42,7 @@ use super::ffi::{
     NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_INPUT_IMAGE, NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
     NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
     NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME, NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_CONSTQP,
-    NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PRESET_CONFIG_VER,
+    NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_CONFIG_VER,
     NV_ENC_RC_PARAMS_VER, NV_ENC_REGISTER_RESOURCE_VER, NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER,
     NV_ENC_SUCCESS, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED, NVENC_INFINITE_GOPLENGTH,
     NVENCAPI_VERSION, NvencCapsParam, NvencConfigRaw, NvencCreateBitstreamBuffer,
@@ -171,12 +172,6 @@ impl NvencSessionInner {
         lock_timings: Producer<BitstreamCallSample, Multi>,
     ) -> Result<OpenedSession, MediaError> {
         config.validate()?;
-        if config.b_frames > 0 {
-            return Err(MediaError::Unsupported(format!(
-                "nvenc currently requires b_frames == 0 (no synchronous reorder drain), got {}",
-                config.b_frames
-            )));
-        }
         if config.codec == VideoCodec::Av1
             && config.intra_refresh.is_some_and(|ir| ir.recovery_point_sei)
         {
@@ -188,6 +183,7 @@ impl NvencSessionInner {
         let (codec_guid, nvenc_buffer_fmt) =
             validate_codec_pixel_format(config.codec, config.pixel_format)?;
         validate_422_config(config)?;
+        validate_reorder_config(config, backend_cfg.host_staging_slots)?;
         if matches!(
             config.pixel_format,
             PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Iyuv
@@ -297,6 +293,20 @@ impl NvencSessionInner {
             }
         }
 
+        if config.b_frames > 0 || config.lookahead_depth > 0 {
+            let max_bframes = if config.b_frames > 0 {
+                session.query_cap(codec_guid, NV_ENC_CAPS_NUM_MAX_BFRAMES)?
+            } else {
+                0
+            };
+            let lookahead = if config.lookahead_depth > 0 {
+                session.query_cap(codec_guid, NV_ENC_CAPS_SUPPORT_LOOKAHEAD)?
+            } else {
+                0
+            };
+            check_reorder_caps(config, max_bframes, lookahead != 0)?;
+        }
+
         let preset_guid = preset_to_guid(config.preset);
         let tuning = tuning_to_nvenc(config.tuning);
         let mut preset_config = Box::new(NvencPresetConfig {
@@ -334,7 +344,7 @@ impl NvencSessionInner {
             config.gop_length
         };
         codec_config.gop_length = gop;
-        codec_config.frame_interval_p = 1;
+        codec_config.frame_interval_p = i32::from(config.b_frames) + 1;
         codec_config.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
         apply_rate_control(
             &mut codec_config.rc_params,
@@ -343,11 +353,15 @@ impl NvencSessionInner {
             config.vbv_seconds,
             config.multipass,
         );
-        // Disable preset lookahead and reorder buffering so synchronous 1:1 submit/lock never
-        // stalls on `NV_ENC_ERR_NEED_MORE_INPUT`.
-        codec_config.rc_params.set_enable_lookahead(false);
-        codec_config.rc_params.lookahead_depth = 0;
-        codec_config.rc_params.set_zero_reorder_delay(true);
+        // The preset's own lookahead is replaced by the configured depth; without B-frames or
+        // lookahead the encoder emits one frame per submit.
+        codec_config
+            .rc_params
+            .set_enable_lookahead(config.lookahead_depth > 0);
+        codec_config.rc_params.lookahead_depth = u16::from(config.lookahead_depth);
+        codec_config
+            .rc_params
+            .set_zero_reorder_delay(config.b_frames == 0);
 
         configure_codec_specific(&mut codec_config, config, gop)?;
 
@@ -436,6 +450,25 @@ impl NvencSessionInner {
             codec_config,
             headers,
         })
+    }
+
+    /// Reads one `NV_ENC_CAPS` value for `codec_guid`.
+    fn query_cap(&self, codec_guid: NvencGuid, cap: u32) -> Result<i32, MediaError> {
+        let mut caps = NvencCapsParam::new(cap);
+        let mut value: c_int = 0;
+        #[allow(unsafe_code)]
+        // SAFETY: `self.encoder` is live, `caps` is versioned and `value` outlives the call.
+        let status = unsafe {
+            (self.nvenc.fns.get_encode_caps)(self.encoder, codec_guid, &mut caps, &mut value)
+        };
+        check_nvenc(
+            &self.nvenc,
+            &self.gpu,
+            self.encoder,
+            "nvEncGetEncodeCaps",
+            status,
+        )?;
+        Ok(value)
     }
 
     fn allocate_host_staging(&mut self, backend_cfg: NvencConfig) -> Result<(), MediaError> {
@@ -755,7 +788,7 @@ impl BitstreamLocker for NvencBitstreamLocker {
         &self,
         buffer_index: usize,
         out: &mut Vec<u8>,
-    ) -> Result<Duration, MediaError> {
+    ) -> Result<LockedFrame, MediaError> {
         let Some(session) = &self.session else {
             return Err(MediaError::InvalidConfig(
                 "NVENC encoder is not configured".into(),
@@ -831,8 +864,13 @@ impl BitstreamLocker for NvencBitstreamLocker {
             out.extend_from_slice(bytes);
         }
 
+        let (output_time_stamp, picture_type) = (lock.output_time_stamp, lock.picture_type);
         guard.unlock()?;
-        Ok(waited)
+        Ok(LockedFrame {
+            wait: waited,
+            pts: Timestamp::new(output_time_stamp as i64),
+            idr: picture_type == NV_ENC_PIC_TYPE_IDR,
+        })
     }
 }
 
@@ -941,6 +979,58 @@ fn validate_422_config(config: &EncodeConfig) -> Result<(), MediaError> {
         return Err(MediaError::Unsupported(format!(
             "nvenc H.264 lossless tuning does not support 4:2:2 format {:?}",
             config.pixel_format
+        )));
+    }
+    Ok(())
+}
+
+/// Largest `lookahead_depth + b_frames` the SDK accepts (`lookaheadDepth` range 0..=31-B-frames).
+const MAX_REORDER_DEPTH: u32 = 31;
+
+/// Refuses reorder and lookahead settings that no device can honor or that would stall the
+/// encoder: depth beyond the SDK range, or too few host staging slots to hold the inputs the
+/// encoder keeps until their frames are output.
+pub(crate) fn validate_reorder_config(
+    config: &EncodeConfig,
+    host_staging_slots: usize,
+) -> Result<(), MediaError> {
+    let depth = u32::from(config.b_frames) + u32::from(config.lookahead_depth);
+    if depth > MAX_REORDER_DEPTH {
+        return Err(MediaError::InvalidConfig(format!(
+            "nvenc lookahead_depth ({}) must be at most {MAX_REORDER_DEPTH} - b_frames ({}), got \
+             a sum of {depth}",
+            config.lookahead_depth, config.b_frames
+        )));
+    }
+    let needed = depth as usize + 1;
+    if depth > 0 && host_staging_slots > 0 && host_staging_slots < needed {
+        return Err(MediaError::InvalidConfig(format!(
+            "nvenc host_staging_slots must be at least b_frames ({}) + lookahead_depth ({}) + 1 \
+             = {needed} or 0, got {host_staging_slots}",
+            config.b_frames, config.lookahead_depth
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses B-frame and lookahead settings the device's caps for the codec do not allow.
+pub(crate) fn check_reorder_caps(
+    config: &EncodeConfig,
+    max_bframes: i32,
+    lookahead_supported: bool,
+) -> Result<(), MediaError> {
+    if i32::from(config.b_frames) > max_bframes.max(0) {
+        return Err(MediaError::Unsupported(format!(
+            "nvenc {:?} supports at most {} B-frames on this device, got {}",
+            config.codec,
+            max_bframes.max(0),
+            config.b_frames
+        )));
+    }
+    if config.lookahead_depth > 0 && !lookahead_supported {
+        return Err(MediaError::Unsupported(format!(
+            "nvenc {:?} does not support lookahead on this device, got lookahead_depth {}",
+            config.codec, config.lookahead_depth
         )));
     }
     Ok(())

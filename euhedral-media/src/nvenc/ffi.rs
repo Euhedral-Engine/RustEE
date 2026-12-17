@@ -133,7 +133,12 @@ pub(crate) const fn status_name(status: NvencStatus) -> &'static str {
 }
 
 // `NV_ENC_CAPS` discriminants.
+pub(crate) const NV_ENC_CAPS_NUM_MAX_BFRAMES: u32 = 0;
+pub(crate) const NV_ENC_CAPS_SUPPORT_LOOKAHEAD: u32 = 37;
 pub(crate) const NV_ENC_CAPS_SUPPORT_YUV422_ENCODE: u32 = 59;
+
+// `NV_ENC_PIC_TYPE` discriminants.
+pub(crate) const NV_ENC_PIC_TYPE_IDR: u32 = 3;
 
 // `NV_ENC_DEVICE_TYPE` discriminants.
 pub(crate) const NV_ENC_DEVICE_TYPE_CUDA: u32 = 1;

@@ -18,8 +18,22 @@ use crate::buf::MediaBufPool;
 use crate::error::MediaError;
 use crate::types::{AccessUnit, Timestamp};
 
+/// What the encoder reports for the frame it just locked.
+///
+/// With reordering, buffer `i` holds the `i`-th frame in coding order, not the frame submitted
+/// with it: `pts` and `idr` are the encoder's own report and replace the submit's values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockedFrame {
+    /// Pure wait duration spent waiting for hardware completion.
+    pub wait: Duration,
+    /// Timestamp the frame was submitted with ([`EncodeMeta::pts`](crate::EncodeMeta::pts)).
+    pub pts: Timestamp,
+    /// `true` when the encoder coded the frame as an IDR picture.
+    pub idr: bool,
+}
+
 /// Backend-provided handle that locks one encoder bitstream buffer and copies compressed bytes
-/// into `out`, returning the pure wait duration spent waiting for hardware completion.
+/// into `out`, returning what the encoder reports for the locked frame.
 ///
 /// Thread safety: `Send + Sync + 'static`.
 pub trait BitstreamLocker: Send + Sync + 'static {
@@ -27,10 +41,14 @@ pub trait BitstreamLocker: Send + Sync + 'static {
         &self,
         buffer_index: usize,
         out: &mut Vec<u8>,
-    ) -> Result<Duration, MediaError>;
+    ) -> Result<LockedFrame, MediaError>;
 }
 
 /// Result delivered to a [`LockRequest`]'s completion callback once a bitstream lock finishes.
+///
+/// On success `pts` and `idr` are what the encoder reported for the locked frame;
+/// [`EncodeSession::on_lock_done`](crate::EncodeSession::on_lock_done) resolves `tag` to the
+/// submitter's tag of that frame. On failure they repeat the request's values.
 #[derive(Debug)]
 pub struct LockOutcome {
     pub tag: u64,
@@ -45,6 +63,9 @@ pub struct LockOutcome {
 pub type LockCallback = Box<dyn FnOnce(LockOutcome) + Send>;
 
 /// One due bitstream-lock job submitted to a [`BitstreamLockRunner`].
+///
+/// `tag`, `pts` and `idr` identify the submission that supplied the buffer and are the identity
+/// of a failed lock; a successful lock reports the real frame.
 pub struct LockRequest {
     pub tag: u64,
     pub pts: Timestamp,
@@ -161,27 +182,34 @@ impl Frame for BitstreamLockFrame {
             return Ok(());
         };
         let mut buf = req.buf_pool.acquire();
-        let (result, lock_wait) = match req
+        let (result, locked) = match req
             .locker
             .lock_bitstream(req.buffer_index, buf.as_mut_vec())
         {
-            Ok(wait) => (
+            Ok(locked) => (
                 Ok(AccessUnit {
-                    pts: req.pts,
-                    key: req.idr,
+                    pts: locked.pts,
+                    key: locked.idr,
                     data: buf,
                 }),
-                wait,
+                locked,
             ),
-            Err(err) => (Err(err), Duration::ZERO),
+            Err(err) => (
+                Err(err),
+                LockedFrame {
+                    wait: Duration::ZERO,
+                    pts: req.pts,
+                    idr: req.idr,
+                },
+            ),
         };
         let outcome = LockOutcome {
             tag: req.tag,
-            pts: req.pts,
+            pts: locked.pts,
             buffer_index: req.buffer_index,
-            idr: req.idr,
+            idr: locked.idr,
             result,
-            lock_wait,
+            lock_wait: locked.wait,
         };
         self.completed = Some(CompletedLock {
             on_done: req.on_done,
