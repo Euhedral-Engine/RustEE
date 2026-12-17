@@ -489,7 +489,6 @@ fn surface_layout_with_pitch_handles_aligned_and_odd_dimensions() {
         assert_eq!(pitched.pitched.total_bytes(), 512 * 32);
     }
 
-    // Iyuv uses 3 planes with U/V pitch equal to half the luma pitch.
     for (twelve, ten) in [
         (PixelFormat::P012, PixelFormat::P010),
         (PixelFormat::Yuv444P12, PixelFormat::Yuv444P10),
@@ -500,6 +499,7 @@ fn surface_layout_with_pitch_handles_aligned_and_odd_dimensions() {
         assert_eq!(twelve_layout.pitched, ten_layout.pitched);
     }
 
+    // Iyuv uses 3 planes with U/V pitch equal to half the luma pitch.
     let iyuv_tight = SurfaceLayout::tight(64, 48, PixelFormat::Iyuv).expect("tight Iyuv");
     assert_eq!(iyuv_tight.pitched.planes().len(), 3);
     assert_eq!(iyuv_tight.pitched.plane(0).unwrap().row_bytes(), 64);

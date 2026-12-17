@@ -1866,7 +1866,7 @@ unsafe extern "system" fn display_callback(
 }
 
 fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, MediaError> {
-    let bit_depth = fmt.bit_depth_luma_minus8.saturating_add(8);
+    let bit_depth = stream_bit_depth(fmt.bit_depth_luma_minus8, fmt.bit_depth_chroma_minus8);
     let configured = st
         .format
         .as_ref()
@@ -2216,6 +2216,11 @@ fn decode_pixel_format_params(
             "nvdec output does not support pixel format {other:?}; expected Nv12, P010, P012, Yuv444P8, Yuv444P10, or Yuv444P12"
         ))),
     }
+}
+
+/// Stream bit depth: the larger of the luma and chroma depths.
+fn stream_bit_depth(luma_minus8: u8, chroma_minus8: u8) -> u8 {
+    luma_minus8.max(chroma_minus8).saturating_add(8)
 }
 
 /// Refuses a stream deeper than 12 bits with `Unsupported`, and a stream whose depth class

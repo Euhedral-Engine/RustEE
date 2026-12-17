@@ -5,7 +5,7 @@
 use super::{
     FrameCopyMeta, align_even_u32, build_plane_copy_plans, checked_display_rect,
     copy_row_bytes_420, copy_row_bytes_444, decode_pixel_format_params, has_spare_surface_for,
-    validate_stream_bit_depth, validate_stream_chroma,
+    stream_bit_depth, validate_stream_bit_depth, validate_stream_chroma,
 };
 use crate::error::MediaError;
 use crate::nvdec::ffi::{
@@ -275,7 +275,7 @@ fn build_plane_copy_plans_handles_420_and_444_and_rejects_short_surfaces() {
 }
 
 #[test]
-fn stream_bit_depth_must_match_configured_format_depth() {
+fn stream_bit_depth_must_fall_in_configured_format_depth_class() {
     let formats = [
         (PixelFormat::Nv12, 8),
         (PixelFormat::P010, 10),
@@ -297,8 +297,27 @@ fn stream_bit_depth_must_match_configured_format_depth() {
             }
         }
         assert!(matches!(
-            validate_stream_bit_depth(16, format),
+            validate_stream_bit_depth(13, format),
             Err(MediaError::Unsupported(_))
         ));
     }
+    // Class edges: 9 is in the 10-bit class, 11 in the 12-bit class.
+    assert_eq!(validate_stream_bit_depth(9, PixelFormat::P010), Ok(()));
+    assert_eq!(validate_stream_bit_depth(11, PixelFormat::P012), Ok(()));
+    assert!(matches!(
+        validate_stream_bit_depth(9, PixelFormat::P012),
+        Err(MediaError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn stream_bit_depth_is_the_larger_of_luma_and_chroma() {
+    assert_eq!(stream_bit_depth(0, 0), 8);
+    assert_eq!(stream_bit_depth(2, 4), 12);
+    assert_eq!(stream_bit_depth(4, 2), 12);
+    let mixed = stream_bit_depth(2, 4);
+    assert!(matches!(
+        validate_stream_bit_depth(mixed, PixelFormat::P010),
+        Err(MediaError::InvalidConfig(_))
+    ));
 }
