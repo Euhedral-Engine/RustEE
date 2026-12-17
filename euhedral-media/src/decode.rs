@@ -50,7 +50,7 @@ pub struct DecodeWaits {
     /// stream still holds and a packet still being parsed.
     ///
     /// A flush resets it to 0, and it is 0 once [`DecodeOutput::EndOfStream`] has been emitted or
-    /// the decoder has failed. A packet that carries no picture does not count. A picture the
+    /// the device is lost. A packet that carries no picture does not count once parsed. A picture the
     /// stream never shows may count for a short while.
     pub pending_decodes: usize,
 }

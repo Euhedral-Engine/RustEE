@@ -317,6 +317,8 @@ struct CallbackState {
     // Per decode surface: decoded into and not yet handed to display. Set again by a second
     // field; cleared by flush, a new decoder handle and the emitted end of stream.
     open_surfaces: Vec<bool>,
+    // Decode submissions so far; tells whether one parse started a decode.
+    decodes_submitted: u64,
     status_unsupported: bool,
     callback_error: Option<MediaError>,
     driver_stats: NvdecDriverStats,
@@ -480,6 +482,7 @@ impl NvdecDecoder {
                 decoding: VecDeque::with_capacity(config.max_queued_decodes + 1),
                 displayed: VecDeque::with_capacity(8),
                 open_surfaces: Vec::new(),
+                decodes_submitted: 0,
                 status_unsupported: false,
                 callback_error: None,
                 driver_stats: NvdecDriverStats::default(),
@@ -688,6 +691,7 @@ impl NvdecDecoder {
             flags |= CUVID_PKT_ENDOFPICTURE;
         }
         let first_offset = pending.offset;
+        let decodes_before = self.state.decodes_submitted;
         let parsed = self.parse_chunk(&pending.data[pending.offset..end], flags, pending.pts);
         pending.offset = end;
         if !is_last && parsed.is_ok() {
@@ -695,9 +699,18 @@ impl NvdecDecoder {
             return Ok(());
         }
         if let Err(err) = parsed {
-            // A later slice failed after the packet was accepted: report it as corrupt.
+            // A later slice failed after the packet was accepted: report it as corrupt unless its
+            // picture was already submitted. A pending end of stream is still sent.
             if first_offset > 0 {
-                out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
+                if self.state.decodes_submitted == decodes_before {
+                    out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
+                }
+                if self.eos_after_feed {
+                    self.eos_after_feed = false;
+                    if !self.eos_sent && self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0).is_ok() {
+                        self.eos_sent = true;
+                    }
+                }
             }
             return Err(err);
         }
@@ -1363,6 +1376,7 @@ impl VideoDecoder for NvdecDecoder {
             decoding: VecDeque::with_capacity(self.state.config.max_queued_decodes + 1),
             displayed: VecDeque::with_capacity(8),
             open_surfaces: Vec::new(),
+            decodes_submitted: 0,
             status_unsupported: false,
             callback_error: None,
             driver_stats: self.state.driver_stats,
@@ -1862,11 +1876,13 @@ unsafe extern "system" fn decode_callback(
             submitted_at: now,
             due_at,
         });
-        let slot = surface as usize;
-        if st.open_surfaces.len() <= slot {
-            st.open_surfaces.resize(slot + 1, false);
+        st.decodes_submitted += 1;
+        if let Ok(slot) = usize::try_from(surface) {
+            if st.open_surfaces.len() <= slot {
+                st.open_surfaces.resize(slot + 1, false);
+            }
+            st.open_surfaces[slot] = true;
         }
-        st.open_surfaces[slot] = true;
         1
     })
 }
@@ -1888,7 +1904,10 @@ unsafe extern "system" fn display_callback(
         };
         // SAFETY: the parser passes a valid `CUVIDPARSERDISPINFO` pointer for the callback.
         let disp = unsafe { &*info };
-        if let Some(open) = st.open_surfaces.get_mut(disp.picture_index as usize) {
+        if let Some(open) = usize::try_from(disp.picture_index)
+            .ok()
+            .and_then(|slot| st.open_surfaces.get_mut(slot))
+        {
             *open = false;
         }
         st.displayed.push_back(DisplayedPicture {
