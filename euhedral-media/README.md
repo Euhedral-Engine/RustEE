@@ -1,0 +1,53 @@
+# euhedral-media
+
+Backend-neutral video and audio media primitives for RustEE.
+
+## What is in this crate
+
+| Type / Trait | Role | Thread safety |
+|---|---|---|
+| `VideoCodec`, `PixelFormat`, `ColorInfo`, `Rational`, `Timestamp`, `VideoFormat`, `EncodedPacket`, `AccessUnit` | Video stream descriptors, timestamps, and compressed packet types. | `Send + Sync` |
+| `ChannelRole`, `AudioLayout`, `SampleFormat`, `AudioFormat`, `PcmBlock` | Audio layouts, PCM sample descriptors, and PCM blocks. | `Send + Sync` |
+| `MediaBufPool`, `MediaBuf` | Reusable byte buffer pool and owned buffer that returns capacity on drop. | `Send + Sync` |
+| `BitstreamFraming`, `coded_size`, `OpenGopFilter` | Codec configuration record parsing (`avcC`, `hvcC`, `av1C`, Annex-B), H.264/HEVC SPS coded-size parsing, and open-GOP leading-picture filtering. | `BitstreamFraming`: `Send + Sync`; `OpenGopFilter`: `Send + Sync` (`&mut self`) |
+| `CompletionClock`, `CompletionClockConfig` | Deterministic predictor for hardware encode/decode completion deadlines using caller-supplied instants. | `Send + Sync` (`&mut self`) |
+| `SurfacePool`, `SurfacePoolSpec`, `SurfaceLayout`, `SurfaceMemory`, `SurfaceGuard`, `VideoSurface` | Fixed-capacity video surface pool seam built on `euhedral-memory`'s `PitchedLayout`. | `Send + Sync` |
+| `VideoDecoder`, `DecodeSession`, `AudioDecoder`, `AudioEncoder` | Single-owner decoder and audio codec traits and session driver. | `Send` (`&mut self`) |
+| `VideoEncoder`, `EncodeSession`, `EncodeConfig`, `RateControl` | Single-owner video encoder trait and session coordinating submission and bitstream locks independently. | `Send` (`&mut self`) |
+| `BitstreamLocker`, `BitstreamLockRunner`, `KeyFrameLockRunner` | Pluggable bitstream lock execution seam and built-in `euhedral_core::generics::LatticeSource` runner. | `Send + Sync` |
+| `fake::*` (feature `fake`) | Deterministic, wall-clock-free fake surface pool, video decoder/encoder, and audio decoder/encoder for tests. | `FakeSurfacePool`, `FakeBitstreamLocker`: `Send + Sync`; fake codecs: `Send` (`&mut self`) |
+
+## Features
+
+- `default = []`: core types, bitstream utilities, completion clock, surface seam, codec traits, sessions, and lock runners with no GPU driver dependency.
+- `fake`: deterministic fake surface pool and video/audio codecs for testing.
+- `nvdec`, `nvenc`, `nvidia`: NVIDIA hardware backend feature gates (depend on `euhedral-memory/cuda` and `euhedral-gpu/cuda`).
+
+## Example
+
+```rust
+use std::time::Duration;
+use euhedral_media::{
+    BitstreamFraming, CompletionClock, CompletionClockConfig, OpenGopFilter, Timestamp, VideoCodec,
+};
+
+// Parse an H.264 Annex-B header pass-through framing.
+let framing = BitstreamFraming::new(VideoCodec::H264, &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E])
+    .expect("valid Annex-B header");
+assert_eq!(framing.length_size(), None);
+
+// Filter open-GOP leading pictures before the first key picture's PTS.
+let mut gop = OpenGopFilter::new();
+assert!(!gop.should_drop(true, Timestamp(100)));
+assert!(gop.should_drop(false, Timestamp(90)));
+assert!(!gop.should_drop(false, Timestamp(110)));
+
+// Predict completion deadlines from caller-supplied instants.
+let mut clock = CompletionClock::new(CompletionClockConfig {
+    seed: Duration::from_millis(4),
+    margin: Duration::from_micros(500),
+    ..CompletionClockConfig::default()
+})
+.expect("valid clock config");
+assert_eq!(clock.estimate(), Duration::from_millis(4));
+```

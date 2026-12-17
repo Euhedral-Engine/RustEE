@@ -1,0 +1,988 @@
+#![allow(
+    clippy::disallowed_types,
+    reason = "test fixtures record pushed frames and lock outcomes"
+)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use euhedral_core::frames::{Failure, FrameBox};
+use euhedral_core::generics::{AbstractExecutor, LatticeReceiver, LatticeSource, LatticeTerminal};
+use euhedral_core::impls::DefaultExecutor;
+use euhedral_graph::Clock;
+use euhedral_graph::testing::StepClock;
+use euhedral_media::fake::{FakeVideoEncoder, FakeVideoEncoderConfig};
+use euhedral_media::{
+    BitstreamLockRunner, ColorInfo, CompletionClock, CompletionClockConfig, EncodeConfig,
+    EncodeInput, EncodeMeta, EncodePreset, EncodeSession, EncodeStatus, EncodeTuning,
+    KeyFrameLockRunner, LockOutcome, LockRequest, MediaBuf, MediaBufPool, MediaError,
+    MultiPassMode, PixelFormat, RateControl, Rational, SplitFrameMode, Timestamp, VideoCodec,
+    VideoEncoder,
+};
+
+fn test_encode_config(buffers: usize) -> EncodeConfig {
+    EncodeConfig {
+        codec: VideoCodec::H264,
+        width: 1920,
+        height: 1080,
+        pixel_format: PixelFormat::Nv12,
+        rate: Rational::new(60, 1),
+        color: ColorInfo::BT709,
+        preset: EncodePreset::P4,
+        tuning: EncodeTuning::LowLatency,
+        rate_control: RateControl::Cbr {
+            bitrate_kbps: 8_000,
+        },
+        vbv_seconds: 0.5,
+        gop_length: 60,
+        b_frames: 0,
+        repeat_headers_on_idr: true,
+        split_frame: SplitFrameMode::Auto,
+        multipass: MultiPassMode::Disabled,
+        bitstream_buffers: buffers,
+    }
+}
+
+fn host_input(tag: u8) -> EncodeInput {
+    EncodeInput::Host {
+        width: 16,
+        height: 16,
+        stride: 16,
+        pixel_format: PixelFormat::Nv12,
+        data: MediaBuf::from_vec(vec![tag; 16]),
+    }
+}
+
+/// Minimal inline test runner that accepts one request at a time and runs it on demand.
+struct RecordingRunner {
+    accept: AtomicBool,
+    pending: Mutex<Option<LockRequest>>,
+}
+
+impl RecordingRunner {
+    fn new(accept: bool) -> Self {
+        Self {
+            accept: AtomicBool::new(accept),
+            pending: Mutex::new(None),
+        }
+    }
+
+    fn set_accept(&self, accept: bool) {
+        self.accept.store(accept, Ordering::Release);
+    }
+
+    fn run_pending(&self) -> bool {
+        let req = self.pending.lock().expect("lock").take();
+        let Some(req) = req else {
+            return false;
+        };
+        let mut buf = req.buf_pool.acquire();
+        let (result, lock_wait) = match req
+            .locker
+            .lock_bitstream(req.buffer_index, buf.as_mut_vec())
+        {
+            Ok(wait) => (
+                Ok(euhedral_media::AccessUnit {
+                    pts: req.pts,
+                    key: req.idr,
+                    data: buf,
+                }),
+                wait,
+            ),
+            Err(err) => (Err(err), Duration::ZERO),
+        };
+        (req.on_done)(LockOutcome {
+            tag: req.tag,
+            pts: req.pts,
+            buffer_index: req.buffer_index,
+            idr: req.idr,
+            result,
+            lock_wait,
+        });
+        true
+    }
+}
+
+impl BitstreamLockRunner for RecordingRunner {
+    fn try_submit(&self, req: LockRequest) -> Result<(), LockRequest> {
+        if !self.accept.load(Ordering::Acquire) {
+            return Err(req);
+        }
+        let mut slot = self.pending.lock().expect("lock");
+        if slot.is_some() {
+            return Err(req);
+        }
+        *slot = Some(req);
+        Ok(())
+    }
+
+    fn is_idle(&self) -> bool {
+        self.pending.lock().expect("lock").is_none()
+    }
+}
+
+/// Captures frames pushed by a `LatticeSource` for deterministic execution through `DefaultExecutor`.
+struct CaptureReceiver {
+    pushed: Mutex<Vec<FrameBox>>,
+    completed: AtomicBool,
+    errors: AtomicUsize,
+}
+
+impl CaptureReceiver {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pushed: Mutex::new(Vec::new()),
+            completed: AtomicBool::new(false),
+            errors: AtomicUsize::new(0),
+        })
+    }
+
+    fn pop_frame(&self) -> Option<FrameBox> {
+        let mut list = self.pushed.lock().expect("lock");
+        if list.is_empty() {
+            None
+        } else {
+            Some(list.remove(0))
+        }
+    }
+
+    fn pushed_len(&self) -> usize {
+        self.pushed.lock().expect("lock").len()
+    }
+}
+
+impl LatticeTerminal for CaptureReceiver {
+    fn add_upstream(&self, _upstream: Arc<dyn LatticeSource>) {}
+}
+
+impl LatticeReceiver for CaptureReceiver {
+    fn push(&self, frame: FrameBox) {
+        self.pushed.lock().expect("lock").push(frame);
+    }
+
+    fn on_complete(&self) {
+        self.completed.store(true, Ordering::Release);
+    }
+
+    fn on_error(&self, _error: Failure) {
+        self.errors.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn encode_config_validation_refuses_invalid_values() {
+    let base = test_encode_config(2);
+    assert!(base.validate().is_ok());
+
+    let mut bad = base.clone();
+    bad.width = 0;
+    assert!(matches!(bad.validate(), Err(MediaError::InvalidConfig(_))));
+
+    let mut bad = base.clone();
+    bad.rate = Rational::new(0, 1);
+    assert!(matches!(bad.validate(), Err(MediaError::InvalidConfig(_))));
+
+    let mut bad = base.clone();
+    bad.rate_control = RateControl::Cbr { bitrate_kbps: 0 };
+    assert!(matches!(bad.validate(), Err(MediaError::InvalidConfig(_))));
+
+    let mut bad = base.clone();
+    bad.rate_control = RateControl::Vbr {
+        average_kbps: 5000,
+        max_kbps: 4000,
+        target_quality: 20,
+        max_qp: 40,
+    };
+    assert!(matches!(bad.validate(), Err(MediaError::InvalidConfig(_))));
+
+    let mut bad = base.clone();
+    bad.vbv_seconds = f32::NAN;
+    assert!(matches!(bad.validate(), Err(MediaError::InvalidConfig(_))));
+
+    let mut bad = base.clone();
+    bad.bitstream_buffers = 0;
+    assert!(matches!(bad.validate(), Err(MediaError::InvalidConfig(_))));
+}
+
+#[test]
+fn encode_session_two_key_discipline_avoids_deadlock_when_buffers_fill() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step.clone());
+    let buf_pool = Arc::new(MediaBufPool::new(8, 256).expect("pool"));
+
+    let idr_clock = CompletionClock::new(CompletionClockConfig {
+        seed: Duration::from_millis(6),
+        margin: Duration::from_millis(1),
+        floor: Duration::from_millis(1),
+        slow_threshold: Duration::from_micros(300),
+        fall_alpha: 0.25,
+        interval: None,
+    })
+    .expect("idr clock");
+    let p_clock = CompletionClock::new(CompletionClockConfig {
+        seed: Duration::from_millis(2),
+        margin: Duration::from_micros(500),
+        floor: Duration::from_micros(500),
+        slow_threshold: Duration::from_micros(300),
+        fall_alpha: 0.25,
+        interval: None,
+    })
+    .expect("p clock");
+
+    let encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig {
+        idr_lock_wait: Duration::from_millis(1),
+        p_lock_wait: Duration::from_micros(50),
+        headers: vec![0, 0, 0, 1, 0x67, 0x64],
+    });
+    let mut session = EncodeSession::new(encoder, buf_pool, idr_clock, p_clock);
+    let headers = session
+        .configure(&test_encode_config(2))
+        .expect("configure")
+        .to_vec();
+    assert_eq!(headers, vec![0, 0, 0, 1, 0x67, 0x64]);
+    assert_eq!(session.free_buffer_count(), 2);
+
+    let t0 = clock.now();
+    // Fill all 2 bitstream buffers: frame 0 (IDR) and frame 1 (P).
+    assert_eq!(
+        session
+            .submit(
+                host_input(1),
+                EncodeMeta {
+                    tag: 1,
+                    pts: Timestamp(0),
+                    force_idr: false,
+                },
+                t0,
+            )
+            .expect("submit 0"),
+        EncodeStatus::Queued
+    );
+    assert_eq!(
+        session
+            .submit(
+                host_input(2),
+                EncodeMeta {
+                    tag: 2,
+                    pts: Timestamp(1),
+                    force_idr: false,
+                },
+                t0,
+            )
+            .expect("submit 1"),
+        EncodeStatus::Queued
+    );
+    assert_eq!(session.free_buffer_count(), 0);
+    assert_eq!(session.pending_lock_count(), 2);
+
+    // 3rd submit refuses with Busy and returns EncodeInput untouched.
+    let (returned, err) = session
+        .submit(
+            host_input(3),
+            EncodeMeta {
+                tag: 3,
+                pts: Timestamp(2),
+                force_idr: false,
+            },
+            t0,
+        )
+        .unwrap_err();
+    assert_eq!(err, MediaError::Busy);
+    match returned {
+        EncodeInput::Host { ref data, .. } => assert_eq!(data.as_slice(), &[3u8; 16]),
+        _ => panic!("expected Host input returned untouched"),
+    }
+
+    // Locks still proceed independently via pump_locks!
+    let runner = RecordingRunner::new(false);
+    // Before due_at (t0 + 7ms), pump_locks does not dispatch.
+    assert!(!session.pump_locks(t0 + Duration::from_millis(5), &runner, |_| {}));
+
+    // At due_at, a refusing custom runner leaves the head pending.
+    let idr_due = session.next_lock_due().expect("idr due");
+    assert_eq!(idr_due.duration_since(t0), Duration::from_millis(7));
+    assert!(!session.pump_locks(idr_due, &runner, |_| {}));
+    assert_eq!(session.pending_lock_count(), 2);
+
+    // Allow runner to accept: dispatches IDR lock, completes it, frees buffer, and unblocks submit!
+    runner.set_accept(true);
+    let outcomes = Arc::new(Mutex::new(Vec::<LockOutcome>::new()));
+    let sink = Arc::clone(&outcomes);
+    assert!(session.pump_locks(idr_due, &runner, move |outcome| {
+        sink.lock().expect("lock").push(outcome);
+    }));
+    assert!(runner.run_pending());
+
+    let done0 = outcomes.lock().expect("lock").remove(0);
+    assert!(done0.idr);
+    assert_eq!(done0.tag, 1);
+    assert_eq!(done0.lock_wait, Duration::from_millis(1));
+    let done0 = session.on_lock_done(done0);
+    assert!(done0.result.is_ok());
+    assert_eq!(session.free_buffer_count(), 1);
+    // IDR overshoot (1ms >= 300us) raised idr_clock from 6ms to 7ms.
+    assert_eq!(session.idr_clock().estimate(), Duration::from_millis(7));
+    // P clock stayed untouched at 2ms.
+    assert_eq!(session.p_clock().estimate(), Duration::from_millis(2));
+
+    // Submit 3 now succeeds using the freed buffer!
+    assert_eq!(
+        session
+            .submit(
+                returned,
+                EncodeMeta {
+                    tag: 3,
+                    pts: Timestamp(2),
+                    force_idr: false,
+                },
+                idr_due,
+            )
+            .expect("submit 3 unblocked"),
+        EncodeStatus::Queued
+    );
+
+    // P frame chained behind IDR (t0 + 6ms + 2ms + 0.5ms = t0 + 8.5ms).
+    let p_due = session.next_lock_due().expect("p due");
+    assert_eq!(
+        p_due.duration_since(t0),
+        Duration::from_millis(8) + Duration::from_micros(500)
+    );
+    let sink = Arc::clone(&outcomes);
+    assert!(session.pump_locks(p_due, &runner, move |outcome| {
+        sink.lock().expect("lock").push(outcome);
+    }));
+    assert!(runner.run_pending());
+    let done1 = session.on_lock_done(outcomes.lock().expect("lock").remove(0));
+    assert!(!done1.idr);
+    assert_eq!(done1.tag, 2);
+    // Fast P lock (50us < 300us) decayed p_clock below 2ms toward 500us floor.
+    assert!(session.p_clock().estimate() < Duration::from_millis(2));
+
+    // Dynamic bitrate reconfiguration is validated and forwarded.
+    let new_rc = RateControl::Vbr {
+        average_kbps: 10_000,
+        max_kbps: 15_000,
+        target_quality: 22,
+        max_qp: 36,
+    };
+    session.reconfigure_bitrate(new_rc).expect("reconfigure ok");
+    assert_eq!(session.encoder().reconfigured_rate_controls(), &[new_rc]);
+}
+
+#[test]
+fn key_frame_lock_runner_lattice_source_pull_request_recycle_and_graceful_complete() {
+    let key_id: u64 = 0x5EED_CAFE_1234_5678;
+    let runner = KeyFrameLockRunner::new(key_id);
+    assert_eq!(runner.key_frame_id(), key_id);
+    assert!(runner.is_idle());
+
+    let receiver = CaptureReceiver::new();
+    Arc::clone(&runner).add_downstream(receiver.clone());
+
+    let buf_pool = Arc::new(MediaBufPool::new(4, 128).expect("pool"));
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder
+        .configure(&test_encode_config(2))
+        .expect("configure");
+    let locker = encoder.locker();
+
+    // Submit two frames to the fake encoder so buffers 0 and 1 hold payloads.
+    encoder
+        .submit(
+            host_input(0xAA),
+            EncodeMeta {
+                tag: 101,
+                pts: Timestamp(1000),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("enc 0");
+    encoder
+        .submit(
+            host_input(0xBB),
+            EncodeMeta {
+                tag: 102,
+                pts: Timestamp(2000),
+                force_idr: false,
+            },
+            1,
+        )
+        .expect("enc 1");
+
+    let step = StepClock::new();
+    let now = Clock::stepped(step).now();
+    let outcomes = Arc::new(Mutex::new(Vec::<LockOutcome>::new()));
+
+    // First try_submit takes the key frame from KeySlot and stages it.
+    let sink = Arc::clone(&outcomes);
+    let req0 = LockRequest {
+        tag: 101,
+        pts: Timestamp(1000),
+        buffer_index: 0,
+        idr: true,
+        due_at: now,
+        locker: Arc::clone(&locker),
+        buf_pool: Arc::clone(&buf_pool),
+        on_done: Box::new(move |o| sink.lock().expect("lock").push(o)),
+    };
+    runner.try_submit(req0).expect("first submit accepted");
+    assert!(!runner.is_idle());
+
+    // While key is away, a second try_submit is refused untouched.
+    let req1 = LockRequest {
+        tag: 102,
+        pts: Timestamp(2000),
+        buffer_index: 1,
+        idr: false,
+        due_at: now,
+        locker: Arc::clone(&locker),
+        buf_pool: Arc::clone(&buf_pool),
+        on_done: Box::new(|_| {}),
+    };
+    let returned = runner.try_submit(req1).unwrap_err();
+    assert_eq!(returned.tag, 102);
+    assert_eq!(returned.buffer_index, 1);
+
+    // LatticeSource::pull stops at the ordered key frame and hands out 0 frames.
+    let mut pulled = Vec::new();
+    let count = runner.pull(&mut |f| pulled.push(f), &mut |f| f.header().is_ordered(), 8);
+    assert_eq!(count, 0);
+    assert!(pulled.is_empty());
+
+    // LatticeSource::request pushes the ordered key frame to downstream.
+    runner.request(1);
+    assert_eq!(receiver.pushed_len(), 1);
+    let frame0 = receiver.pop_frame().expect("pushed key frame");
+    assert!(frame0.header().is_ordered(), "key frame must stay ordered");
+    assert_eq!(frame0.header().id_hash(), key_id);
+    assert_eq!(frame0.header().routing_hash(), key_id);
+
+    // DefaultExecutor runs execute + do_finally and recycles the frame back into KeySlot.
+    let executor = DefaultExecutor::new();
+    executor.run(frame0);
+    assert!(runner.is_idle(), "key frame must recycle back to KeySlot");
+    {
+        let mut done = outcomes.lock().expect("lock");
+        assert_eq!(done.len(), 1);
+        let o = done.remove(0);
+        assert_eq!(o.tag, 101);
+        assert!(o.idr);
+        let au = o.result.expect("access unit");
+        assert_eq!(au.pts, Timestamp(1000));
+        assert!(au.key);
+        assert!(!au.data.is_empty());
+    }
+
+    // Register on_complete and test complete_gracefully while a second request is in flight.
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let ev_complete = Arc::clone(&events);
+    assert!(
+        runner
+            .on_complete(Box::new(move || {
+                ev_complete.lock().expect("lock").push("complete");
+            }))
+            .is_ok(),
+        "on_complete registered"
+    );
+    // Second on_complete registration is refused untouched.
+    assert!(runner.on_complete(Box::new(|| {})).is_err());
+
+    let ev_done = Arc::clone(&events);
+    let sink = Arc::clone(&outcomes);
+    let req2 = LockRequest {
+        tag: 102,
+        pts: Timestamp(2000),
+        buffer_index: 1,
+        idr: false,
+        due_at: now,
+        locker: Arc::clone(&locker),
+        buf_pool: Arc::clone(&buf_pool),
+        on_done: Box::new(move |o| {
+            ev_done.lock().expect("lock").push("on_done");
+            sink.lock().expect("lock").push(o);
+        }),
+    };
+    runner.try_submit(req2).expect("recycled key accepts req2");
+
+    // Graceful completion waits for the in-flight lock to finish, while refusing new submits.
+    runner.complete_gracefully();
+    assert!(!runner.is_complete());
+    assert!(!receiver.completed.load(Ordering::Acquire));
+
+    let refused_after_drain = LockRequest {
+        tag: 103,
+        pts: Timestamp(3000),
+        buffer_index: 0,
+        idr: false,
+        due_at: now,
+        locker,
+        buf_pool,
+        on_done: Box::new(|_| {}),
+    };
+    assert!(runner.try_submit(refused_after_drain).is_err());
+
+    // Push and execute the in-flight frame; on_done fires before source completion.
+    runner.request(1);
+    let frame1 = receiver.pop_frame().expect("in-flight frame pushed");
+    assert!(frame1.header().is_ordered());
+    assert_eq!(frame1.header().routing_hash(), key_id);
+    executor.run(frame1);
+
+    assert!(runner.is_complete());
+    assert!(receiver.completed.load(Ordering::Acquire));
+    assert_eq!(*events.lock().expect("lock"), vec!["on_done", "complete"]);
+    assert_eq!(outcomes.lock().expect("lock").len(), 1);
+}
+
+#[test]
+fn key_frame_lock_runner_handles_killed_and_dropped_frames_without_losing_slot() {
+    let key_id: u64 = 0x1122_3344_5566_7788;
+    let runner = KeyFrameLockRunner::new(key_id);
+    let receiver = CaptureReceiver::new();
+    Arc::clone(&runner).add_downstream(receiver.clone());
+
+    let buf_pool = Arc::new(MediaBufPool::new(4, 128).expect("pool"));
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder
+        .configure(&test_encode_config(2))
+        .expect("configure");
+    let locker = encoder.locker();
+    let now = Clock::stepped(StepClock::new()).now();
+
+    // 1. Frame whose kill_switch fires before execute delivers an error outcome and recycles.
+    let killed_outcome = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&killed_outcome);
+    runner
+        .try_submit(LockRequest {
+            tag: 201,
+            pts: Timestamp(10),
+            buffer_index: 0,
+            idr: true,
+            due_at: now,
+            locker: Arc::clone(&locker),
+            buf_pool: Arc::clone(&buf_pool),
+            on_done: Box::new(move |o| *sink.lock().expect("lock") = Some(o)),
+        })
+        .expect("submit killed");
+    runner.request(1);
+    let mut frame = receiver.pop_frame().expect("frame pushed");
+    let ks = Arc::new(AtomicBool::new(true));
+    assert!(frame.header_mut().lend_kill_switch(ks));
+    DefaultExecutor::new().run(frame);
+
+    assert!(runner.is_idle(), "killed frame must recycle key");
+    let outcome = killed_outcome
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("on_done called for killed frame");
+    assert_eq!(outcome.tag, 201);
+    assert!(matches!(outcome.result, Err(MediaError::DeviceLost(_))));
+
+    // 2. Frame dropped without executing replaces the key via KeySlot::home_replacement.
+    runner
+        .try_submit(LockRequest {
+            tag: 202,
+            pts: Timestamp(20),
+            buffer_index: 0,
+            idr: false,
+            due_at: now,
+            locker: Arc::clone(&locker),
+            buf_pool: Arc::clone(&buf_pool),
+            on_done: Box::new(|_| {}),
+        })
+        .expect("submit dropped");
+    runner.request(1);
+    let dropped_frame = receiver.pop_frame().expect("frame pushed");
+    drop(dropped_frame);
+
+    assert!(
+        runner.is_idle(),
+        "dropped frame must replace key in KeySlot"
+    );
+    // A follow-up submit succeeds using the replacement key.
+    encoder
+        .submit(
+            host_input(0xCC),
+            EncodeMeta {
+                tag: 203,
+                pts: Timestamp(30),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("enc");
+    let recovered = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&recovered);
+    runner
+        .try_submit(LockRequest {
+            tag: 203,
+            pts: Timestamp(30),
+            buffer_index: 0,
+            idr: true,
+            due_at: now,
+            locker,
+            buf_pool,
+            on_done: Box::new(move |o| {
+                assert!(o.result.is_ok());
+                flag.store(true, Ordering::Release);
+            }),
+        })
+        .expect("replacement key accepts submit");
+    runner.request(1);
+    DefaultExecutor::new().run(receiver.pop_frame().expect("recovered frame"));
+    assert!(recovered.load(Ordering::Acquire));
+}
+
+#[test]
+fn encode_session_mark_input_consumed_reanchors_due_at() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step.clone());
+    let buf_pool = Arc::new(MediaBufPool::new(4, 128).expect("pool"));
+    let idr_clock = CompletionClock::new(CompletionClockConfig {
+        seed: Duration::from_millis(5),
+        margin: Duration::from_millis(1),
+        floor: Duration::from_millis(1),
+        slow_threshold: Duration::from_millis(1),
+        fall_alpha: 0.25,
+        interval: None,
+    })
+    .expect("idr");
+    let p_clock = CompletionClock::new(CompletionClockConfig::default()).expect("p");
+    let mut session = EncodeSession::new(
+        FakeVideoEncoder::new(FakeVideoEncoderConfig::default()),
+        buf_pool,
+        idr_clock,
+        p_clock,
+    );
+    session
+        .configure(&test_encode_config(2))
+        .expect("configure");
+
+    let t0 = clock.now();
+    session
+        .submit(
+            host_input(7),
+            EncodeMeta {
+                tag: 55,
+                pts: Timestamp(0),
+                force_idr: true,
+            },
+            t0,
+        )
+        .expect("submit");
+    let initial_due = session.next_lock_due().expect("initial due");
+    assert_eq!(initial_due.duration_since(t0), Duration::from_millis(6));
+
+    // Input consumed 10ms later -> due_at shifts forward to t0 + 10ms + 5ms + 1ms = t0 + 16ms.
+    assert!(session.mark_input_consumed(55, t0 + Duration::from_millis(10)));
+    assert!(!session.mark_input_consumed(999, t0 + Duration::from_millis(10)));
+    let updated_due = session.next_lock_due().expect("updated due");
+    assert_eq!(updated_due.duration_since(t0), Duration::from_millis(16));
+}
+
+#[test]
+fn encode_session_mark_input_consumed_is_idempotent_and_preserves_fifo() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step);
+    let buf_pool = Arc::new(MediaBufPool::new(4, 128).expect("pool"));
+    let idr_clock = CompletionClock::new(CompletionClockConfig {
+        seed: Duration::from_millis(6),
+        margin: Duration::from_millis(1),
+        floor: Duration::from_millis(1),
+        slow_threshold: Duration::from_millis(1),
+        fall_alpha: 0.25,
+        interval: None,
+    })
+    .expect("idr");
+    let p_clock = CompletionClock::new(CompletionClockConfig {
+        seed: Duration::from_millis(2),
+        margin: Duration::from_micros(500),
+        floor: Duration::from_micros(500),
+        slow_threshold: Duration::from_millis(1),
+        fall_alpha: 0.25,
+        interval: None,
+    })
+    .expect("p");
+    let mut session = EncodeSession::new(
+        FakeVideoEncoder::new(FakeVideoEncoderConfig::default()),
+        buf_pool,
+        idr_clock,
+        p_clock,
+    );
+    session
+        .configure(&test_encode_config(3))
+        .expect("configure");
+
+    let t0 = clock.now();
+    // Submit Frame 1 (IDR: finish t0+6ms, due t0+7ms) and Frame 2 (P: finish t0+8ms, due t0+8.5ms).
+    session
+        .submit(
+            host_input(1),
+            EncodeMeta {
+                tag: 1,
+                pts: Timestamp(0),
+                force_idr: true,
+            },
+            t0,
+        )
+        .expect("submit 1");
+    session
+        .submit(
+            host_input(2),
+            EncodeMeta {
+                tag: 2,
+                pts: Timestamp(1),
+                force_idr: false,
+            },
+            t0,
+        )
+        .expect("submit 2");
+
+    // Calling mark_input_consumed(1, t0) when t0 < device_free must NOT double-count Frame 1.
+    assert!(session.mark_input_consumed(1, t0));
+    assert_eq!(
+        session.next_lock_due().expect("due 1").duration_since(t0),
+        Duration::from_millis(7)
+    );
+    // Repeated call with same (tag, now) is idempotent.
+    assert!(session.mark_input_consumed(1, t0));
+    assert_eq!(
+        session
+            .next_lock_due()
+            .expect("due 1 repeat")
+            .duration_since(t0),
+        Duration::from_millis(7)
+    );
+
+    // Shifting Frame 1 forward to t0 + 10ms re-chains Frame 2 behind it (FIFO preserved).
+    assert!(session.mark_input_consumed(1, t0 + Duration::from_millis(10)));
+    let due1 = session.next_lock_due().expect("due 1 shifted");
+    assert_eq!(due1.duration_since(t0), Duration::from_millis(17));
+
+    // Dispatch Frame 1 at due1 and check Frame 2's due_at is >= due1 (t0 + 18.5ms).
+    let runner = RecordingRunner::new(true);
+    assert!(session.pump_locks(due1, &runner, |_| {}));
+    let due2 = session.next_lock_due().expect("due 2 rechained");
+    assert!(due2 >= due1, "FIFO order violated: {due2:?} < {due1:?}");
+    assert_eq!(
+        due2.duration_since(t0),
+        Duration::from_millis(18) + Duration::from_micros(500)
+    );
+}
+
+#[test]
+fn encode_session_flush_and_duplicate_on_lock_done_preserve_buffer_ownership() {
+    let step = StepClock::new();
+    let clock = Clock::stepped(step);
+    let buf_pool = Arc::new(MediaBufPool::new(8, 128).expect("pool"));
+    let idr_clock = CompletionClock::new(CompletionClockConfig {
+        seed: Duration::from_millis(4),
+        margin: Duration::from_millis(1),
+        floor: Duration::from_millis(1),
+        slow_threshold: Duration::from_micros(200),
+        fall_alpha: 0.25,
+        interval: None,
+    })
+    .expect("idr");
+    let p_clock = CompletionClock::new(CompletionClockConfig::default()).expect("p");
+    let encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig {
+        idr_lock_wait: Duration::from_millis(10),
+        p_lock_wait: Duration::from_micros(50),
+        headers: vec![0, 0, 0, 1, 0x67],
+    });
+    let mut session = EncodeSession::new(encoder, buf_pool, idr_clock, p_clock);
+    session
+        .configure(&test_encode_config(2))
+        .expect("configure");
+
+    let t0 = clock.now();
+    // Submit tag 1 (buf 0) and tag 2 (buf 1).
+    session
+        .submit(
+            host_input(1),
+            EncodeMeta {
+                tag: 1,
+                pts: Timestamp(0),
+                force_idr: true,
+            },
+            t0,
+        )
+        .expect("submit 1");
+    session
+        .submit(
+            host_input(2),
+            EncodeMeta {
+                tag: 2,
+                pts: Timestamp(1),
+                force_idr: false,
+            },
+            t0,
+        )
+        .expect("submit 2");
+    assert_eq!(session.free_buffer_count(), 0);
+
+    // Dispatch tag 1 (buf 0) to runner while tag 2 (buf 1) stays queued.
+    let runner = RecordingRunner::new(true);
+    let outcomes = Arc::new(Mutex::new(Vec::<LockOutcome>::new()));
+    let sink = Arc::clone(&outcomes);
+    let due1 = session.next_lock_due().expect("due 1");
+    assert!(session.pump_locks(due1, &runner, move |o| {
+        sink.lock().expect("lock").push(o);
+    }));
+    // Run the worker lock now so the stale outcome is ready, BEFORE calling on_lock_done.
+    assert!(runner.run_pending());
+    let stale_outcome = outcomes.lock().expect("lock").remove(0);
+    assert_eq!(stale_outcome.buffer_index, 0);
+    assert_eq!(stale_outcome.tag, 1);
+
+    // Flush while buf 0 is still Dispatched: only Queued buf 1 returns to free_buffers!
+    session.flush();
+    assert_eq!(session.free_buffer_count(), 1);
+    assert_eq!(session.pending_lock_count(), 0);
+
+    // Post-flush submit takes buf 1 (never overwriting dispatched buf 0).
+    session
+        .submit(
+            host_input(3),
+            EncodeMeta {
+                tag: 3,
+                pts: Timestamp(10),
+                force_idr: true,
+            },
+            t0 + Duration::from_millis(20),
+        )
+        .expect("post-flush submit");
+    assert_eq!(session.free_buffer_count(), 0);
+
+    // Delivering stale_outcome returns buf 0 cleanly WITHOUT perturbing reset idr_clock (4ms).
+    let stale_buf = stale_outcome.buffer_index;
+    let stale_tag = stale_outcome.tag;
+    let _ = session.on_lock_done(stale_outcome);
+    assert_eq!(session.free_buffer_count(), 1);
+    assert_eq!(
+        session.idr_clock().estimate(),
+        Duration::from_millis(4),
+        "stale post-flush outcome must not perturb reset completion clock"
+    );
+
+    // Duplicate on_lock_done for (buf 0, tag 1) is ignored and must not duplicate free_buffers.
+    let dup = LockOutcome {
+        tag: stale_tag,
+        pts: Timestamp(0),
+        buffer_index: stale_buf,
+        idr: true,
+        result: Ok(euhedral_media::AccessUnit {
+            pts: Timestamp(0),
+            key: true,
+            data: MediaBuf::from_slice(&[1, 2]),
+        }),
+        lock_wait: Duration::from_millis(50),
+    };
+    let _ = session.on_lock_done(dup);
+    assert_eq!(session.free_buffer_count(), 1);
+    assert_eq!(session.idr_clock().estimate(), Duration::from_millis(4));
+}
+
+#[test]
+fn key_frame_lock_runner_complete_cancels_staged_and_unwind_completes_gracefully() {
+    let key_id: u64 = 0xAABB_CCDD_EEFF_0011;
+    let runner = KeyFrameLockRunner::new(key_id);
+    let receiver = CaptureReceiver::new();
+    Arc::clone(&runner).add_downstream(receiver.clone());
+
+    let buf_pool = Arc::new(MediaBufPool::new(4, 128).expect("pool"));
+    let mut encoder = FakeVideoEncoder::new(FakeVideoEncoderConfig::default());
+    encoder
+        .configure(&test_encode_config(2))
+        .expect("configure");
+    let locker = encoder.locker();
+    let now = Clock::stepped(StepClock::new()).now();
+
+    // 1. Calling complete() with a staged request must invoke on_done(Err(DeviceLost)) and return key.
+    let canceled = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&canceled);
+    runner
+        .try_submit(LockRequest {
+            tag: 301,
+            pts: Timestamp(100),
+            buffer_index: 0,
+            idr: true,
+            due_at: now,
+            locker: Arc::clone(&locker),
+            buf_pool: Arc::clone(&buf_pool),
+            on_done: Box::new(move |o| *sink.lock().expect("lock") = Some(o)),
+        })
+        .expect("staged");
+    assert!(!runner.is_idle());
+
+    runner.complete();
+    assert!(runner.is_complete());
+    assert!(runner.is_idle());
+    let outcome = canceled
+        .lock()
+        .expect("lock")
+        .take()
+        .expect("staged request must receive on_done on complete()");
+    assert_eq!(outcome.tag, 301);
+    assert!(matches!(outcome.result, Err(MediaError::DeviceLost(_))));
+
+    // 2. If on_done panics during graceful completion, FinishGuard still completes the runner.
+    let runner2 = KeyFrameLockRunner::new(key_id + 1);
+    let receiver2 = CaptureReceiver::new();
+    Arc::clone(&runner2).add_downstream(receiver2.clone());
+    let completed = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&completed);
+    assert!(
+        runner2
+            .on_complete(Box::new(move || {
+                flag.store(true, Ordering::Release);
+            }))
+            .is_ok()
+    );
+    encoder
+        .submit(
+            host_input(0x55),
+            EncodeMeta {
+                tag: 302,
+                pts: Timestamp(200),
+                force_idr: true,
+            },
+            0,
+        )
+        .expect("enc");
+    let on_done_called = Arc::new(AtomicBool::new(false));
+    let called_flag = Arc::clone(&on_done_called);
+    runner2
+        .try_submit(LockRequest {
+            tag: 302,
+            pts: Timestamp(200),
+            buffer_index: 0,
+            idr: true,
+            due_at: now,
+            locker,
+            buf_pool,
+            on_done: Box::new(move |_| {
+                called_flag.store(true, Ordering::Release);
+                panic!("simulated callback panic");
+            }),
+        })
+        .expect("submit 302");
+    runner2.complete_gracefully();
+    assert!(!runner2.is_complete());
+    runner2.request(1);
+    let frame = receiver2.pop_frame().expect("frame pushed");
+    // DefaultExecutor contains the panic from `do_finally`; `FinishGuard` runs during unwinding
+    // so graceful shutdown still completes and the key stays homed.
+    DefaultExecutor::new().run(frame);
+    assert!(on_done_called.load(Ordering::Acquire));
+    assert!(runner2.is_idle(), "key must be homed before on_done panics");
+    assert!(
+        runner2.is_complete(),
+        "graceful shutdown must complete even if on_done unwinds"
+    );
+    assert!(completed.load(Ordering::Acquire));
+    assert!(receiver2.completed.load(Ordering::Acquire));
+}

@@ -17,6 +17,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("euhedral-io", 6),
     ("euhedral-gpu", 6),
     ("euhedral-net", 7),
+    ("euhedral-media", 7),
     ("euhedral-benchmarks", 8),
 ];
 

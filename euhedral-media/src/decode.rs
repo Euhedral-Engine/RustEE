@@ -1,0 +1,300 @@
+//! Backend-neutral video decoder trait and plain single-owner [`DecodeSession`].
+//!
+//! Thread safety: [`VideoDecoder`] and [`DecodeSession`] are `Send` and driven by one owner at a
+//! time via `&mut self`, with no internal locks or background threads.
+
+use std::time::Instant;
+
+use euhedral_graph::{Clock, Marker};
+
+use crate::bitstream::OpenGopFilter;
+use crate::error::MediaError;
+use crate::surface::VideoSurface;
+use crate::types::{EncodedPacket, Timestamp, VideoFormat};
+
+/// One decoded video picture paired with its surface and optional device readiness [`Marker`].
+#[derive(Debug)]
+pub struct DecodedPicture {
+    pub pts: Timestamp,
+    pub surface: VideoSurface,
+    pub ready: Option<Marker>,
+}
+
+/// Output event produced by [`VideoDecoder::feed`], [`VideoDecoder::advance`], or
+/// [`VideoDecoder::end_of_stream`].
+#[derive(Debug)]
+pub enum DecodeOutput {
+    /// A decoded picture ready for presentation or downstream consumption.
+    Picture(DecodedPicture),
+    /// A packet or decoded picture with the given PTS was corrupt and skipped.
+    Corrupt(Timestamp),
+    /// All pictures preceding end-of-stream have been emitted.
+    EndOfStream,
+    /// Unrecoverable decoder error.
+    Failed(MediaError),
+}
+
+/// Snapshot of asynchronous work and resource waits currently open inside a [`VideoDecoder`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeWaits {
+    /// Instant the oldest unretired decode job was submitted, if any.
+    pub decode_submitted_at: Option<Instant>,
+    /// `true` when device copies or hardware decode jobs are still in flight.
+    pub copies_in_flight: bool,
+    /// `true` when the decoder is blocked waiting for a surface slot to become free.
+    pub waiting_for_surface_slot: bool,
+}
+
+/// Non-blocking readiness snapshot returned by [`VideoDecoder::probe`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeProbe {
+    /// `true` when at least one hardware job has completed and can be retired by `advance`.
+    pub hardware_ready: bool,
+    /// `true` when the decoder currently has queue room to accept another packet.
+    pub room: bool,
+}
+
+/// Backend-neutral asynchronous video decoder driven by one owner via `&mut self`.
+///
+/// Refusal contract: if [`feed`](Self::feed) returns `Err((packet, err))` (including
+/// [`MediaError::Busy`]), `packet` is returned untouched and no decoder state was consumed for it.
+pub trait VideoDecoder: Send {
+    fn configure(&mut self, format: &VideoFormat) -> Result<(), MediaError>;
+
+    fn probe(&mut self) -> DecodeProbe;
+
+    fn feed(
+        &mut self,
+        packet: EncodedPacket,
+        out: &mut Vec<DecodeOutput>,
+    ) -> Result<(), (EncodedPacket, MediaError)>;
+
+    fn end_of_stream(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError>;
+
+    fn advance(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError>;
+
+    fn waits(&self) -> DecodeWaits;
+
+    /// Returns the number of currently free output surface slots.
+    fn available_surface_slots(&self) -> usize;
+
+    /// Returns `true` when at least one output surface slot is currently available.
+    #[inline]
+    fn has_free_surface_slot(&self) -> bool {
+        self.available_surface_slots() > 0
+    }
+
+    /// Arms a one-shot wake notification on the decoder's output surface pool.
+    #[inline]
+    fn arm_slot_wake(&mut self) -> bool {
+        false
+    }
+
+    fn flush(&mut self);
+}
+
+/// Plain single-owner session wrapping a [`VideoDecoder`], [`OpenGopFilter`], and [`Clock`].
+///
+/// Handles open-GOP leading-picture dropping without violating the refusal contract on
+/// [`MediaError::Busy`], and optionally holds a caller-parked packet across [`advance`](Self::advance)
+/// calls with zero locks or threads.
+#[derive(Debug)]
+pub struct DecodeSession<D: VideoDecoder> {
+    decoder: D,
+    open_gop: OpenGopFilter,
+    clock: Clock,
+    held: Option<EncodedPacket>,
+}
+
+impl<D: VideoDecoder> DecodeSession<D> {
+    /// Creates a new decode session wrapping `decoder` and `clock`.
+    pub fn new(decoder: D, clock: Clock) -> Self {
+        Self {
+            decoder,
+            open_gop: OpenGopFilter::new(),
+            clock,
+            held: None,
+        }
+    }
+
+    /// Configures the underlying decoder, clearing any held packet and resetting the open-GOP
+    /// filter only if configuration succeeds.
+    pub fn configure(&mut self, format: &VideoFormat) -> Result<(), MediaError> {
+        format.validate()?;
+        self.decoder.configure(format)?;
+        self.held = None;
+        self.open_gop.reset();
+        Ok(())
+    }
+
+    /// Feeds `packet` through the open-GOP filter and into the decoder.
+    ///
+    /// Refusal contract: if a held packet is still pending or fails, or if the decoder returns
+    /// `Err((packet, err))` (such as [`MediaError::Busy`]), `packet` is returned untouched and the
+    /// open-GOP filter state is not advanced.
+    pub fn feed(
+        &mut self,
+        packet: EncodedPacket,
+        out: &mut Vec<DecodeOutput>,
+    ) -> Result<(), (EncodedPacket, MediaError)> {
+        if self.held.is_some() {
+            match self.try_feed_held(out) {
+                Ok(true) => {}
+                Ok(false) => return Err((packet, MediaError::Busy)),
+                Err(err) => return Err((packet, err)),
+            }
+        }
+        if self.open_gop.would_drop(packet.key, packet.pts) {
+            return Ok(());
+        }
+        let key = packet.key;
+        let pts = packet.pts;
+        match self.decoder.feed(packet, out) {
+            Ok(()) => {
+                self.open_gop.observe_accepted(key, pts);
+                Ok(())
+            }
+            Err((packet, err)) => Err((packet, err)),
+        }
+    }
+
+    /// Parks a packet previously refused with [`MediaError::Busy`] so future [`advance`](Self::advance)
+    /// calls retry submitting it once room opens.
+    ///
+    /// Returns `Err(packet)` untouched if a packet is already held.
+    pub fn hold_packet(&mut self, packet: EncodedPacket) -> Result<(), EncodedPacket> {
+        if self.held.is_some() {
+            return Err(packet);
+        }
+        self.held = Some(packet);
+        Ok(())
+    }
+
+    /// Returns `true` when a previously refused packet is currently held.
+    #[inline]
+    pub fn has_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Removes and returns the currently held packet, if any.
+    #[inline]
+    pub fn take_held(&mut self) -> Option<EncodedPacket> {
+        self.held.take()
+    }
+
+    /// Attempts to feed a currently held packet into the decoder.
+    ///
+    /// Returns `Ok(true)` if no held packet remains (either none was held or it was accepted or
+    /// dropped by open-GOP filtering), `Ok(false)` if the decoder is still [`MediaError::Busy`],
+    /// or `Err(err)` on a non-`Busy` decoder error (keeping the packet held).
+    pub fn try_feed_held(&mut self, out: &mut Vec<DecodeOutput>) -> Result<bool, MediaError> {
+        let Some(packet) = self.held.take() else {
+            return Ok(true);
+        };
+        if self.open_gop.would_drop(packet.key, packet.pts) {
+            return Ok(true);
+        }
+        let key = packet.key;
+        let pts = packet.pts;
+        match self.decoder.feed(packet, out) {
+            Ok(()) => {
+                self.open_gop.observe_accepted(key, pts);
+                Ok(true)
+            }
+            Err((packet, MediaError::Busy)) => {
+                self.held = Some(packet);
+                Ok(false)
+            }
+            Err((packet, err)) => {
+                self.held = Some(packet);
+                Err(err)
+            }
+        }
+    }
+
+    /// Signals end-of-stream to the decoder.
+    ///
+    /// Returns [`MediaError::Busy`] if a held packet has not yet been accepted by the decoder.
+    pub fn end_of_stream(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
+        if self.held.is_some() && !self.try_feed_held(out)? {
+            return Err(MediaError::Busy);
+        }
+        self.decoder.end_of_stream(out)
+    }
+
+    /// Advances the decoder to retire completed work and retries any held packet.
+    pub fn advance(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
+        self.decoder.advance(out)?;
+        if self.held.is_some() {
+            let _ = self.try_feed_held(out)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the decoder, drops any held packet, and resets open-GOP filtering.
+    pub fn flush(&mut self) {
+        self.held = None;
+        self.open_gop.reset();
+        self.decoder.flush();
+    }
+
+    /// Returns the decoder's current wait snapshot.
+    #[inline]
+    pub fn waits(&self) -> DecodeWaits {
+        self.decoder.waits()
+    }
+
+    /// Probes decoder readiness and queue room.
+    #[inline]
+    pub fn probe(&mut self) -> DecodeProbe {
+        self.decoder.probe()
+    }
+
+    /// Returns the number of currently free output surface slots.
+    #[inline]
+    pub fn available_surface_slots(&self) -> usize {
+        self.decoder.available_surface_slots()
+    }
+
+    /// Returns `true` when at least one output surface slot is currently available.
+    #[inline]
+    pub fn has_free_surface_slot(&self) -> bool {
+        self.decoder.has_free_surface_slot()
+    }
+
+    /// Arms a one-shot wake notification on the underlying decoder's surface pool.
+    #[inline]
+    pub fn arm_slot_wake(&mut self) -> bool {
+        self.decoder.arm_slot_wake()
+    }
+
+    /// Returns the current instant from this session's [`Clock`].
+    #[inline]
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    /// Borrows this session's [`Clock`].
+    #[inline]
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    /// Borrows the underlying decoder.
+    #[inline]
+    pub fn decoder(&self) -> &D {
+        &self.decoder
+    }
+
+    /// Mutably borrows the underlying decoder.
+    #[inline]
+    pub fn decoder_mut(&mut self) -> &mut D {
+        &mut self.decoder
+    }
+
+    /// Borrows the session's [`OpenGopFilter`].
+    #[inline]
+    pub fn open_gop_filter(&self) -> &OpenGopFilter {
+        &self.open_gop
+    }
+}
