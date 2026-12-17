@@ -347,6 +347,32 @@ impl ExportableVulkanTimelineSemaphore {
             vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_WIN32
         };
 
+        let mut query_type_info =
+            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+        let ext_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+            .handle_type(handle_type)
+            .push_next(&mut query_type_info);
+        let mut ext_props = vk::ExternalSemaphoreProperties::default();
+        // SAFETY: `device` holds a live Vulkan 1.2+ `VkInstance` and `VkPhysicalDevice`, and
+        // `query_type_info`, `ext_info`, and `ext_props` stay valid across the call.
+        unsafe {
+            device
+                .raw_instance()
+                .get_physical_device_external_semaphore_properties(
+                    device.raw_physical_device(),
+                    &ext_info,
+                    &mut ext_props,
+                );
+        }
+        if !ext_props
+            .external_semaphore_features
+            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+        {
+            return Err(VulkanError::Unsupported(format!(
+                "physical device does not support exporting timeline semaphores as {handle_type:?}"
+            )));
+        }
+
         let mut type_info = vk::SemaphoreTypeCreateInfo::default()
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(initial_value);
@@ -401,10 +427,10 @@ impl ExportableVulkanTimelineSemaphore {
             // SAFETY: `self.semaphore` was created with `OPAQUE_WIN32` export enabled on `self.device`.
             let raw_handle = unsafe { ext.get_semaphore_win32_handle(&info) }
                 .map_err(|code| VulkanError::classify("vkGetSemaphoreWin32HandleKHR", code))?;
-            if raw_handle == 0 {
-                return Err(VulkanError::Invalid(
-                    "vkGetSemaphoreWin32HandleKHR returned null HANDLE".into(),
-                ));
+            if raw_handle == 0 || raw_handle == -1 {
+                return Err(VulkanError::Invalid(format!(
+                    "vkGetSemaphoreWin32HandleKHR returned invalid HANDLE ({raw_handle})"
+                )));
             }
             // SAFETY: `vkGetSemaphoreWin32HandleKHR` returned a fresh NT HANDLE owned by the caller.
             Ok(unsafe { OwnedHandle::from_raw_handle(raw_handle as RawHandle) })
@@ -444,6 +470,9 @@ impl ExportableVulkanTimelineSemaphore {
 
     /// Waits on the host until the timeline semaphore reaches `value`, or until `timeout_ns`
     /// elapses. Returns `Ok(true)` when reached and `Ok(false)` on `VK_TIMEOUT`.
+    ///
+    /// Passing `timeout_ns > 0` blocks the calling host thread and is intended only for cold,
+    /// shutdown, or drain paths; use [`Self::value`] or `timeout_ns == 0` for non-blocking checks.
     pub fn wait_host(&self, value: u64, timeout_ns: u64) -> Result<bool, VulkanError> {
         let semaphores = [self.semaphore];
         let values = [value];
