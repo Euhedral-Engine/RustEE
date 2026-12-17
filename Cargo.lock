@@ -197,6 +197,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "euhedral-media"
+version = "0.1.0"
+dependencies = [
+ "euhedral-core",
+ "euhedral-data-structures",
+ "euhedral-gpu",
+ "euhedral-graph",
+ "euhedral-media",
+ "euhedral-memory",
+]
+
+[[package]]
 name = "euhedral-memory"
 version = "0.1.0"
 dependencies = [

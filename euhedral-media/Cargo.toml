@@ -1,0 +1,37 @@
+[package]
+name = "euhedral-media"
+version = "0.1.0"
+edition = "2024"
+description = "Backend-neutral video and audio media primitives on the Euhedral control plane: bitstream framing, adaptive completion pacing, surface pools, codec sessions, and lock runners"
+readme = "README.md"
+license = "Apache-2.0"
+
+[features]
+default = []
+# `fake`: deterministic, wall-clock-free fake codecs and surface pool for tests.
+fake = []
+# `nvdec`: NVIDIA hardware video decoder backend feature gate.
+nvdec = ["euhedral-memory/cuda", "euhedral-gpu/cuda"]
+# `nvenc`: NVIDIA hardware video encoder backend feature gate.
+nvenc = ["euhedral-memory/cuda", "euhedral-gpu/cuda"]
+# `nvidia`: enables both NVIDIA hardware video decode and encode backends.
+nvidia = ["nvdec", "nvenc"]
+
+[dependencies]
+euhedral-core = { path = "../euhedral-core" }
+euhedral-data-structures = { path = "../euhedral-data-structures" }
+euhedral-graph = { path = "../euhedral-graph", default-features = false }
+euhedral-memory = { path = "../euhedral-memory", default-features = false }
+euhedral-gpu = { path = "../euhedral-gpu", default-features = false }
+
+[dev-dependencies]
+euhedral-media = { path = ".", default-features = false, features = ["fake"] }
+euhedral-graph = { path = "../euhedral-graph", default-features = false, features = ["testing"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

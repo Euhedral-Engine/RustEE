@@ -1,5 +1,5 @@
 {
-  "checksum": "064816d078a0b54cceb2b12c3c2f700a6e07cebc4195d35594598ec58ca13209",
+  "checksum": "f2b7525820426a32538557fe8e7e0a0e8521816b2bf36a5cc6e9207c5b4e809f",
   "conditions": {
     "aarch64-linux-android": [
       "aarch64-linux-android"
@@ -921,6 +921,31 @@
         {
           "Library": {
             "crate_name": "euhedral_io",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "euhedral-media 0.1.0": {
+      "common_attrs": {
+        "crate_features": [
+          "default",
+          "fake"
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "euhedral_media",
+      "license": "Apache-2.0",
+      "license_ids": [
+        "Apache-2.0"
+      ],
+      "name": "euhedral-media",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "euhedral_media",
             "crate_root": "src/lib.rs"
           }
         }
@@ -4249,6 +4274,7 @@
     "euhedral-hardware-utils 0.1.0": "euhedral-hardware-utils",
     "euhedral-hashing 0.1.0": "euhedral-hashing",
     "euhedral-io 0.1.0": "euhedral-io",
+    "euhedral-media 0.1.0": "euhedral-media",
     "euhedral-memory 0.1.0": "euhedral-memory",
     "euhedral-net 0.1.0": "euhedral-net"
   }

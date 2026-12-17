@@ -41,6 +41,7 @@ filegroup(
         "//euhedral-hardware-utils:sources",
         "//euhedral-hashing:sources",
         "//euhedral-io:sources",
+        "//euhedral-media:sources",
         "//euhedral-memory:sources",
         "//euhedral-net:sources",
         "clippy.toml",

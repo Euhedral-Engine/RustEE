@@ -1,0 +1,600 @@
+//! Backend-neutral video encoder configuration, trait, and two-key [`EncodeSession`].
+//!
+//! [`EncodeSession`] separates submission (`submit`) from bitstream locking (`pump_locks` /
+//! `on_lock_done`) so filling all bitstream buffers never deadlocks the submission path.
+//!
+//! Thread safety: config and metadata value types are `Send + Sync`. [`VideoEncoder`] and
+//! [`EncodeSession`] are `Send` and driven by one owner at a time via `&mut self`.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
+
+use euhedral_data_structures::queues::PlainQueue;
+use euhedral_graph::Marker;
+
+use crate::buf::{MediaBuf, MediaBufPool};
+use crate::completion_clock::CompletionClock;
+use crate::error::MediaError;
+use crate::lock_runner::{BitstreamLockRunner, BitstreamLocker, LockOutcome, LockRequest};
+use crate::types::{ColorInfo, PixelFormat, Rational, Timestamp, VideoCodec};
+
+/// Encoder rate-control mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateControl {
+    /// Constant bitrate in kilobits per second.
+    Cbr { bitrate_kbps: u32 },
+    /// Variable bitrate with target average/peak kilobits per second and quality bounds.
+    Vbr {
+        average_kbps: u32,
+        max_kbps: u32,
+        target_quality: u8,
+        max_qp: u8,
+    },
+    /// Constant quantization parameters for I, P, and B pictures.
+    ConstQp { qp_i: u8, qp_p: u8, qp_b: u8 },
+}
+
+impl RateControl {
+    /// Validates bitrate bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::InvalidConfig`] when required bitrates are zero or `max_kbps < average_kbps`.
+    pub fn validate(&self) -> Result<(), MediaError> {
+        match *self {
+            Self::Cbr { bitrate_kbps } => {
+                if bitrate_kbps == 0 {
+                    return Err(MediaError::InvalidConfig(
+                        "CBR bitrate_kbps must be non-zero, got 0".into(),
+                    ));
+                }
+            }
+            Self::Vbr {
+                average_kbps,
+                max_kbps,
+                ..
+            } => {
+                if average_kbps == 0 {
+                    return Err(MediaError::InvalidConfig(
+                        "VBR average_kbps must be non-zero, got 0".into(),
+                    ));
+                }
+                if max_kbps < average_kbps {
+                    return Err(MediaError::InvalidConfig(format!(
+                        "VBR max_kbps ({max_kbps}) must be >= average_kbps ({average_kbps})"
+                    )));
+                }
+            }
+            Self::ConstQp { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+/// Speed-versus-quality encoder preset (`P1` fastest to `P7` highest quality).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EncodePreset {
+    P1 = 1,
+    P2 = 2,
+    P3 = 3,
+    P4 = 4,
+    P5 = 5,
+    P6 = 6,
+    P7 = 7,
+}
+
+impl EncodePreset {
+    /// Returns the explicit `u8` discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes an [`EncodePreset`] from its explicit `u8` discriminant.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::P1),
+            2 => Some(Self::P2),
+            3 => Some(Self::P3),
+            4 => Some(Self::P4),
+            5 => Some(Self::P5),
+            6 => Some(Self::P6),
+            7 => Some(Self::P7),
+            _ => None,
+        }
+    }
+}
+
+/// Encoder latency and quality tuning profile.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EncodeTuning {
+    HighQuality = 1,
+    LowLatency = 2,
+    UltraLowLatency = 3,
+    Lossless = 4,
+}
+
+impl EncodeTuning {
+    /// Returns the explicit `u8` discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes an [`EncodeTuning`] from its explicit `u8` discriminant.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::HighQuality),
+            2 => Some(Self::LowLatency),
+            3 => Some(Self::UltraLowLatency),
+            4 => Some(Self::Lossless),
+            _ => None,
+        }
+    }
+}
+
+/// Multi-engine split-frame encoding policy.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitFrameMode {
+    Auto = 0,
+    Disabled = 1,
+    ForcedTwo = 2,
+}
+
+impl SplitFrameMode {
+    /// Returns the explicit `u8` discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a [`SplitFrameMode`] from its explicit `u8` discriminant.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Auto),
+            1 => Some(Self::Disabled),
+            2 => Some(Self::ForcedTwo),
+            _ => None,
+        }
+    }
+}
+
+/// Multi-pass rate-control analysis mode.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MultiPassMode {
+    Disabled = 0,
+    QuarterResolution = 1,
+    FullResolution = 2,
+}
+
+impl MultiPassMode {
+    /// Returns the explicit `u8` discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a [`MultiPassMode`] from its explicit `u8` discriminant.
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Disabled),
+            1 => Some(Self::QuarterResolution),
+            2 => Some(Self::FullResolution),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for opening a [`VideoEncoder`] session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodeConfig {
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub pixel_format: PixelFormat,
+    pub rate: Rational,
+    pub color: ColorInfo,
+    pub preset: EncodePreset,
+    pub tuning: EncodeTuning,
+    pub rate_control: RateControl,
+    pub vbv_seconds: f32,
+    pub gop_length: u32,
+    pub b_frames: u8,
+    pub repeat_headers_on_idr: bool,
+    pub split_frame: SplitFrameMode,
+    pub multipass: MultiPassMode,
+    pub bitstream_buffers: usize,
+}
+
+impl EncodeConfig {
+    /// Validates dimensions, frame rate, rate control, VBV duration, and bitstream buffer count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaError::InvalidConfig`] naming the rejected field and value.
+    pub fn validate(&self) -> Result<(), MediaError> {
+        if self.width == 0 || self.height == 0 {
+            return Err(MediaError::InvalidConfig(format!(
+                "encode dimensions must be non-zero, got {}x{}",
+                self.width, self.height
+            )));
+        }
+        if self.rate.num == 0 || self.rate.den == 0 {
+            return Err(MediaError::InvalidConfig(format!(
+                "encode frame rate must have non-zero num and den, got {}/{}",
+                self.rate.num, self.rate.den
+            )));
+        }
+        self.rate_control.validate()?;
+        if !self.vbv_seconds.is_finite() || self.vbv_seconds < 0.0 {
+            return Err(MediaError::InvalidConfig(format!(
+                "encode vbv_seconds must be finite and >= 0.0, got {}",
+                self.vbv_seconds
+            )));
+        }
+        if self.bitstream_buffers == 0 {
+            return Err(MediaError::InvalidConfig(
+                "encode bitstream_buffers must be non-zero, got 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Per-frame metadata accompanying an [`EncodeInput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodeMeta {
+    pub tag: u64,
+    pub pts: Timestamp,
+    pub force_idr: bool,
+}
+
+/// Uncompressed picture input handed to a [`VideoEncoder`].
+#[derive(Debug)]
+pub enum EncodeInput {
+    /// Pre-registered surface pool slot, optionally ordered behind a GPU [`Marker`].
+    RegisteredSurface {
+        slot: u32,
+        wait_marker: Option<Marker>,
+    },
+    /// Host memory picture buffer.
+    Host {
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixel_format: PixelFormat,
+        data: MediaBuf,
+    },
+}
+
+/// Outcome of an accepted [`VideoEncoder::submit`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeStatus {
+    /// Frame was queued into the provided bitstream buffer index.
+    Queued,
+    /// Frame was accepted into encoder lookahead/reorder state and did not consume the bitstream
+    /// buffer yet.
+    Busy,
+}
+
+/// Backend-neutral asynchronous video encoder driven by one owner via `&mut self`.
+///
+/// Refusal contract: if [`submit`](Self::submit) returns `Err((input, err))`, `input` is returned
+/// untouched and `buffer_index` was not consumed.
+pub trait VideoEncoder: Send {
+    fn configure(&mut self, config: &EncodeConfig) -> Result<Vec<u8>, MediaError>;
+
+    fn bitstream_buffer_count(&self) -> usize;
+
+    fn locker(&self) -> Arc<dyn BitstreamLocker>;
+
+    fn submit(
+        &mut self,
+        input: EncodeInput,
+        meta: EncodeMeta,
+        buffer_index: usize,
+    ) -> Result<EncodeStatus, (EncodeInput, MediaError)>;
+
+    fn reconfigure_bitrate(&mut self, rate_control: RateControl) -> Result<(), MediaError>;
+
+    fn flush(&mut self);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingLock {
+    tag: u64,
+    pts: Timestamp,
+    buffer_index: usize,
+    idr: bool,
+    due_at: Instant,
+}
+
+/// Plain single-owner encode session implementing two-key discipline: frame submission and
+/// bitstream locking progress independently so full bitstream buffers never deadlock submits.
+pub struct EncodeSession<E: VideoEncoder> {
+    encoder: E,
+    free_buffers: PlainQueue<usize>,
+    pending_locks: VecDeque<PendingLock>,
+    idr_clock: CompletionClock,
+    p_clock: CompletionClock,
+    device_free: Option<Instant>,
+    buf_pool: Arc<MediaBufPool>,
+    headers: Vec<u8>,
+    gop_length: u32,
+    frames_since_idr: u32,
+    configured: bool,
+}
+
+impl<E: VideoEncoder> fmt::Debug for EncodeSession<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncodeSession")
+            .field("configured", &self.configured)
+            .field("free_buffers", &self.free_buffer_count())
+            .field("pending_locks", &self.pending_locks.len())
+            .field("idr_estimate", &self.idr_clock.estimate())
+            .field("p_estimate", &self.p_clock.estimate())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E: VideoEncoder> EncodeSession<E> {
+    /// Creates an unconfigured encode session with separate IDR and P [`CompletionClock`]s.
+    pub fn new(
+        encoder: E,
+        buf_pool: Arc<MediaBufPool>,
+        idr_clock: CompletionClock,
+        p_clock: CompletionClock,
+    ) -> Self {
+        Self {
+            encoder,
+            free_buffers: PlainQueue::new(8),
+            pending_locks: VecDeque::new(),
+            idr_clock,
+            p_clock,
+            device_free: None,
+            buf_pool,
+            headers: Vec::new(),
+            gop_length: 0,
+            frames_since_idr: 0,
+            configured: false,
+        }
+    }
+
+    /// Validates `config`, configures the underlying encoder, initializes the free bitstream
+    /// buffer queue, and returns the encoder's out-of-band headers.
+    pub fn configure(&mut self, config: &EncodeConfig) -> Result<&[u8], MediaError> {
+        config.validate()?;
+        let headers = self.encoder.configure(config)?;
+        let count = self.encoder.bitstream_buffer_count();
+        if count == 0 {
+            return Err(MediaError::InvalidConfig(
+                "encoder reported 0 bitstream buffers after configure".into(),
+            ));
+        }
+
+        self.free_buffers = PlainQueue::bounded(count);
+        for index in 0..count {
+            let _ = self.free_buffers.offer(index);
+        }
+        self.pending_locks.clear();
+        self.device_free = None;
+        self.idr_clock.restart();
+        self.p_clock.restart();
+        if let Some(interval) = config.rate.frame_interval() {
+            self.idr_clock.set_interval(interval);
+            self.p_clock.set_interval(interval);
+        }
+        self.headers = headers;
+        self.gop_length = config.gop_length;
+        self.frames_since_idr = 0;
+        self.configured = true;
+        Ok(&self.headers)
+    }
+
+    /// Submits `input` at `now` using the next free bitstream buffer.
+    ///
+    /// Refusal contract: if the session is unconfigured, no bitstream buffer is free, or the
+    /// encoder refuses the input, returns `Err((input, err))` untouched without leaking a buffer.
+    pub fn submit(
+        &mut self,
+        input: EncodeInput,
+        meta: EncodeMeta,
+        now: Instant,
+    ) -> Result<EncodeStatus, (EncodeInput, MediaError)> {
+        if !self.configured {
+            return Err((
+                input,
+                MediaError::InvalidConfig("encode session is not configured".into()),
+            ));
+        }
+        let Some(buffer_index) = self.free_buffers.poll() else {
+            return Err((input, MediaError::Busy));
+        };
+        match self.encoder.submit(input, meta, buffer_index) {
+            Ok(EncodeStatus::Queued) => {
+                let idr = meta.force_idr
+                    || self.frames_since_idr == 0
+                    || (self.gop_length > 0 && self.frames_since_idr >= self.gop_length);
+                self.frames_since_idr = if idr {
+                    1
+                } else {
+                    self.frames_since_idr.saturating_add(1)
+                };
+                let (due_at, new_free) = if idr {
+                    self.idr_clock.submitted_after(now, self.device_free)
+                } else {
+                    self.p_clock.submitted_after(now, self.device_free)
+                };
+                self.device_free = Some(new_free);
+                self.pending_locks.push_back(PendingLock {
+                    tag: meta.tag,
+                    pts: meta.pts,
+                    buffer_index,
+                    idr,
+                    due_at,
+                });
+                Ok(EncodeStatus::Queued)
+            }
+            Ok(EncodeStatus::Busy) => {
+                let _ = self.free_buffers.offer(buffer_index);
+                Ok(EncodeStatus::Busy)
+            }
+            Err((input, err)) => {
+                let _ = self.free_buffers.offer(buffer_index);
+                Err((input, err))
+            }
+        }
+    }
+
+    /// Re-anchors the predicted lock deadline for pending submission `tag` once its input has been
+    /// consumed by the device at `now`.
+    ///
+    /// Returns `true` if `tag` was still pending and updated.
+    pub fn mark_input_consumed(&mut self, tag: u64, now: Instant) -> bool {
+        let Some(entry) = self.pending_locks.iter_mut().find(|item| item.tag == tag) else {
+            return false;
+        };
+        let (due_at, new_free) = if entry.idr {
+            self.idr_clock.submitted_after(now, self.device_free)
+        } else {
+            self.p_clock.submitted_after(now, self.device_free)
+        };
+        self.device_free = Some(new_free);
+        entry.due_at = due_at;
+        true
+    }
+
+    /// Dispatches the head pending bitstream lock to `runner` if it is due at `now` and `runner`
+    /// accepts it.
+    ///
+    /// Returns `true` if a lock request was accepted by `runner`.
+    pub fn pump_locks<R, F>(&mut self, now: Instant, runner: &R, on_done: F) -> bool
+    where
+        R: BitstreamLockRunner + ?Sized,
+        F: FnOnce(LockOutcome) + Send + 'static,
+    {
+        let Some(&head) = self.pending_locks.front() else {
+            return false;
+        };
+        if now < head.due_at || !runner.is_idle() {
+            return false;
+        }
+        let head = self
+            .pending_locks
+            .pop_front()
+            .expect("front pending lock was just checked");
+        let req = LockRequest {
+            tag: head.tag,
+            pts: head.pts,
+            buffer_index: head.buffer_index,
+            idr: head.idr,
+            due_at: head.due_at,
+            locker: self.encoder.locker(),
+            buf_pool: Arc::clone(&self.buf_pool),
+            on_done: Box::new(on_done),
+        };
+        match runner.try_submit(req) {
+            Ok(()) => true,
+            Err(_refused) => {
+                self.pending_locks.push_front(head);
+                false
+            }
+        }
+    }
+
+    /// Releases `outcome.buffer_index` back to the free buffer pool, updates the matching IDR or P
+    /// [`CompletionClock`] with `outcome.lock_wait`, and returns `outcome`.
+    pub fn on_lock_done(&mut self, outcome: LockOutcome) -> LockOutcome {
+        let _ = self.free_buffers.offer(outcome.buffer_index);
+        if outcome.result.is_ok() {
+            if outcome.idr {
+                self.idr_clock.observed(outcome.lock_wait);
+            } else {
+                self.p_clock.observed(outcome.lock_wait);
+            }
+        }
+        outcome
+    }
+
+    /// Dynamically updates encoder rate control.
+    pub fn reconfigure_bitrate(&mut self, rate_control: RateControl) -> Result<(), MediaError> {
+        rate_control.validate()?;
+        self.encoder.reconfigure_bitrate(rate_control)
+    }
+
+    /// Flushes encoder state, returns all configured bitstream buffers to the free pool, clears
+    /// pending locks, and restarts both completion clocks.
+    pub fn flush(&mut self) {
+        self.encoder.flush();
+        self.pending_locks.clear();
+        self.device_free = None;
+        self.idr_clock.restart();
+        self.p_clock.restart();
+        self.frames_since_idr = 0;
+        if self.configured {
+            let count = self.encoder.bitstream_buffer_count();
+            self.free_buffers = PlainQueue::bounded(count);
+            for index in 0..count {
+                let _ = self.free_buffers.offer(index);
+            }
+        }
+    }
+
+    /// Returns the due instant of the next pending bitstream lock, if any.
+    #[inline]
+    pub fn next_lock_due(&self) -> Option<Instant> {
+        self.pending_locks.front().map(|item| item.due_at)
+    }
+
+    /// Number of bitstream buffers currently available for submission.
+    #[inline]
+    pub fn free_buffer_count(&self) -> usize {
+        self.free_buffers.size_long() as usize
+    }
+
+    /// Number of submitted frames still waiting to be dispatched for bitstream locking.
+    #[inline]
+    pub fn pending_lock_count(&self) -> usize {
+        self.pending_locks.len()
+    }
+
+    /// Out-of-band codec headers returned by the last [`configure`](Self::configure) call.
+    #[inline]
+    pub fn headers(&self) -> &[u8] {
+        &self.headers
+    }
+
+    /// Borrows the IDR [`CompletionClock`].
+    #[inline]
+    pub fn idr_clock(&self) -> &CompletionClock {
+        &self.idr_clock
+    }
+
+    /// Borrows the non-IDR (P/B) [`CompletionClock`].
+    #[inline]
+    pub fn p_clock(&self) -> &CompletionClock {
+        &self.p_clock
+    }
+
+    /// Borrows the underlying encoder.
+    #[inline]
+    pub fn encoder(&self) -> &E {
+        &self.encoder
+    }
+
+    /// Mutably borrows the underlying encoder.
+    #[inline]
+    pub fn encoder_mut(&mut self) -> &mut E {
+        &mut self.encoder
+    }
+}
