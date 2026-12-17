@@ -206,6 +206,14 @@ fn codec_and_pixel_format_mappings_cover_all_supported_variants() {
         pixel_format_to_cuda(PixelFormat::Yuv444P10),
         Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT)
     );
+    assert_eq!(
+        pixel_format_to_cuda(PixelFormat::P012),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_P016)
+    );
+    assert_eq!(
+        pixel_format_to_cuda(PixelFormat::Yuv444P12),
+        Ok(CUDA_VIDEO_SURFACE_FORMAT_YUV444_16BIT)
+    );
     for unsupported in [
         PixelFormat::Rgba8,
         PixelFormat::Bgra8,

@@ -194,6 +194,16 @@ fn nvenc_public_codec_and_pixel_format_mappings_refuse_unsupported_combinations(
         validate_codec_pixel_format(VideoCodec::Av1, PixelFormat::Yuv444P10),
         Err(MediaError::Unsupported(_))
     ));
+    for twelve_bit in [PixelFormat::P012, PixelFormat::Yuv444P12] {
+        assert!(matches!(
+            pixel_format_to_nvenc(twelve_bit),
+            Err(MediaError::Unsupported(_))
+        ));
+        assert!(matches!(
+            validate_codec_pixel_format(VideoCodec::Hevc, twelve_bit),
+            Err(MediaError::Unsupported(_))
+        ));
+    }
     assert!(!NVENCODE_LIBRARY.is_empty());
 }
 

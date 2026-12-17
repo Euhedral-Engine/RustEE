@@ -976,3 +976,187 @@ fn nvdec_surface_memory_budget_caps_active_decode_surfaces_and_decodes_cleanly()
     );
     drop(budgeted);
 }
+
+/// 144x144 lossless HEVC range-extension IDR access units, one 12-bit frame each, with
+/// Y = 2400, U = 1500, V = 3000 in 12-bit sample values.
+const HEVC12_420_FRAME: &[u8] = include_bytes!("fixtures/hevc12_420_144x144.hevc");
+const HEVC12_444_FRAME: &[u8] = include_bytes!("fixtures/hevc12_444_144x144.hevc");
+const HEVC12_Y: u16 = 2400;
+const HEVC12_U: u16 = 1500;
+const HEVC12_V: u16 = 3000;
+
+/// Copies the first `words` 16-bit samples of row 0 of `plane` after `ready` retires.
+fn read_plane_row0_words(
+    lanes: &Arc<LanePool>,
+    lane: &Arc<CudaQueue>,
+    surface: &euhedral_media::VideoSurface,
+    plane: usize,
+    words: usize,
+    ready: Marker,
+) -> Vec<u16> {
+    let SurfaceMemory::DevicePtr(base) = surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let plane_layout = surface.layout.pitched.plane(plane).expect("plane");
+    let mut host = vec![0u16; words];
+    let ((), copied) = lane
+        .submit_marked_after(&[ready], |q| {
+            #[allow(unsafe_code)]
+            // SAFETY: `host` stays alive until `copied` retires and `base + offset` is a live
+            // surface row holding at least `words` 16-bit samples.
+            unsafe {
+                q.copy_to_host(
+                    host.as_mut_ptr().cast::<u8>(),
+                    base + plane_layout.offset(),
+                    words * 2,
+                )
+            }
+        })
+        .expect("enqueue plane readback");
+    wait_for("plane copy_to_host marker retirement", || {
+        lanes.reached(copied)
+    });
+    host
+}
+
+/// Decodes one 144x144 12-bit HEVC frame into `pixel_format` and checks the top 12 bits of every
+/// sampled word against the known pattern. Skips when the card lacks 12-bit HEVC decode.
+fn decode_hevc_12bit_pattern(pixel_format: PixelFormat, bitstream: &[u8]) {
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(&gpu, &[("nvdec", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let lane = lanes.pool.lane(LaneId(0)).expect("lane 0").clone();
+    let pool_spec = SurfacePoolSpec {
+        width: 144,
+        height: 144,
+        pixel_format,
+        slots: 2,
+    };
+    let pool = CudaSurfacePool::new(Arc::clone(&gpu), pool_spec, CudaSurfaceMemoryMode::Pitched)
+        .expect("allocate 12-bit decode surface pool");
+    let decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        Arc::clone(&pool),
+        Clock::wall(),
+        NvdecConfig::default(),
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+    let mut session = DecodeSession::new(decoder, Clock::wall());
+    let fmt = VideoFormat {
+        codec: VideoCodec::Hevc,
+        width: 144,
+        height: 144,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        pixel_format,
+        codec_config: Vec::new(),
+    };
+    match session.configure(&fmt) {
+        Ok(()) => {}
+        Err(MediaError::Unsupported(reason)) => {
+            skip(format_args!(
+                "GPU lacks 12-bit HEVC {pixel_format:?}: {reason}"
+            ));
+            return;
+        }
+        Err(err) => panic!("configure HEVC {pixel_format:?}: {err}"),
+    }
+
+    let mut out = Vec::new();
+    session
+        .feed(packet(bitstream, 1000, true), &mut out)
+        .expect("feed 12-bit HEVC frame");
+    let mut picture = None;
+    wait_for("12-bit HEVC picture emission", || {
+        session.advance(&mut out).expect("advance 12-bit decode");
+        if out.is_empty() {
+            return false;
+        }
+        match out.remove(0) {
+            DecodeOutput::Picture(pic) => picture = Some(pic),
+            other => panic!("unexpected 12-bit decode output: {other:?}"),
+        }
+        true
+    });
+    let pic = picture.expect("12-bit picture");
+    assert_eq!(pic.surface.layout.pixel_format, pixel_format);
+    let ready = pic.ready.expect("12-bit ready marker");
+    let top12 = |words: Vec<u16>| words.into_iter().map(|w| w >> 4).collect::<Vec<_>>();
+
+    let y = top12(read_plane_row0_words(
+        &lanes.queues,
+        &lane,
+        &pic.surface,
+        0,
+        64,
+        ready,
+    ));
+    assert!(
+        y.iter().all(|&s| s == HEVC12_Y),
+        "12-bit Y row: {:?}",
+        &y[..8]
+    );
+    if pixel_format == PixelFormat::P012 {
+        let uv = top12(read_plane_row0_words(
+            &lanes.queues,
+            &lane,
+            &pic.surface,
+            1,
+            64,
+            ready,
+        ));
+        assert!(
+            uv.as_chunks::<2>()
+                .0
+                .iter()
+                .all(|p| p[0] == HEVC12_U && p[1] == HEVC12_V),
+            "12-bit interleaved UV row: {:?}",
+            &uv[..8]
+        );
+    } else {
+        let u = top12(read_plane_row0_words(
+            &lanes.queues,
+            &lane,
+            &pic.surface,
+            1,
+            64,
+            ready,
+        ));
+        let v = top12(read_plane_row0_words(
+            &lanes.queues,
+            &lane,
+            &pic.surface,
+            2,
+            64,
+            ready,
+        ));
+        assert!(
+            u.iter().all(|&s| s == HEVC12_U),
+            "12-bit U row: {:?}",
+            &u[..8]
+        );
+        assert!(
+            v.iter().all(|&s| s == HEVC12_V),
+            "12-bit V row: {:?}",
+            &v[..8]
+        );
+    }
+}
+
+#[test]
+fn nvdec_decodes_12bit_hevc_420_into_p012() {
+    decode_hevc_12bit_pattern(PixelFormat::P012, HEVC12_420_FRAME);
+}
+
+#[test]
+fn nvdec_decodes_12bit_hevc_444_into_yuv444p12() {
+    decode_hevc_12bit_pattern(PixelFormat::Yuv444P12, HEVC12_444_FRAME);
+}

@@ -108,7 +108,7 @@ impl SurfaceLayout {
                 let uv = PlaneLayout::new(y.end_offset(), plane_pitch(uv_row), uv_row, uv_rows)?;
                 PitchedLayout::from_planes(&[y, uv])?
             }
-            PixelFormat::P010 => {
+            PixelFormat::P010 | PixelFormat::P012 => {
                 let y_row = w * 2;
                 let y = PlaneLayout::new(0, plane_pitch(y_row), y_row, h)?;
                 let uv_row = w.div_ceil(2) * 4;
@@ -128,7 +128,7 @@ impl SurfaceLayout {
                 let v = PlaneLayout::new(u.end_offset(), p, w, h)?;
                 PitchedLayout::from_planes(&[y, u, v])?
             }
-            PixelFormat::Yuv444P10 => {
+            PixelFormat::Yuv444P10 | PixelFormat::Yuv444P12 => {
                 let row = w * 2;
                 let p = plane_pitch(row);
                 let y = PlaneLayout::new(0, p, row, h)?;
