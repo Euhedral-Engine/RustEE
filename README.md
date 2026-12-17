@@ -21,6 +21,7 @@ arm64 (Linux, macOS and Windows back ends) and is untested on mobile.
 | [`euhedral-io`](euhedral-io/README.md) | Asynchronous file, directory, and socket I/O whose completions are frames: `AsyncIo`, `IoFrame`, `VectoredBuf`, UDP offloads, and Linux kTLS. |
 | [`euhedral-net`](euhedral-net/README.md) | Unified HTTP/1.1, HTTP/2, and HTTP/3 transport on the lattice: `Piece`/`PieceChain`, sans-IO codecs, TLS 1.2/1.3 + kTLS, `AsyncDnsResolver`, `EuhedralHttpServer`, and `EuhedralHttpClient` across all four streaming shapes. |
 | [`euhedral-gpu`](euhedral-gpu/README.md) | Asynchronous, backend-neutral GPU access: streams as device lanes, markers, retirement as frames, kernels loaded at run time, graph record and replay (CUDA backend, feature `cuda`). |
+| [`euhedral-media`](euhedral-media/README.md) | Backend-neutral video and audio media primitives on the control plane: bitstream framing, completion pacing, surface pools, codec sessions, lock runners, and optional NVIDIA NVDEC/NVENC backends (features `nvdec`, `nvenc`, `nvidia`, `cuda`). |
 | [`euhedral-benchmarks`](euhedral-benchmarks/README.md) | End-to-end benchmarks of the control plane: the high-contention throughput benchmark. |
 
 The crates form layers, and a crate builds only on lower ones. No cycles: nothing may depend on a crate in its own or a higher layer,
@@ -33,7 +34,7 @@ not even through a dev-dependency or a feature (`tests/layering.rs` checks every
 4. `euhedral-graph`, on `euhedral-core` (and the utilities it uses).
 5. `euhedral-memory`, on `euhedral-core`, `euhedral-graph` and the utilities it uses.
 6. `euhedral-io`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and the utilities it uses; and `euhedral-gpu`, on `euhedral-core`, `euhedral-graph`, `euhedral-memory` and the utilities it uses.
-7. `euhedral-net`, on `euhedral-io`, `euhedral-graph`, `euhedral-core` and the utilities it uses.
+7. `euhedral-net`, on `euhedral-io`, `euhedral-graph`, `euhedral-core` and the utilities it uses; and `euhedral-media`, on `euhedral-gpu`, `euhedral-memory`, `euhedral-graph`, `euhedral-core` and the utilities it uses.
 8. `euhedral-benchmarks`, on `euhedral-core` and the utilities.
 
 The numbers are the layers `tests/layering.rs` enforces. Execution-model and API history is tracked in [`CHANGELOG.md`](CHANGELOG.md), newest first.
@@ -45,6 +46,7 @@ The [`wiki/`](wiki/INDEX.md) organizes RustEE's architecture, contracts, and tun
 - [`wiki/using/`](wiki/using/INDEX.md): building applications on RustEE (runtime guarantees, frames and sources, dataflow, async I/O, HTTP, memory planning, GPU streams, and teardown).
 - [`wiki/optimizing/`](wiki/optimizing/INDEX.md): workload tuning by trade-off (locality, batching, offloads, GPU pipelining, worker idling, observability, and PGO/BOLT builds).
 - [`wiki/internals/`](wiki/internals/INDEX.md): contributor reference (layering, per-crate architecture, test harnesses, and build rules).
+- Per-crate architecture docs: [`docs/euhedral-core/`](docs/euhedral-core/README.md), [`docs/euhedral-graph/`](docs/euhedral-graph/README.md), [`docs/euhedral-memory/`](docs/euhedral-memory/README.md), [`docs/euhedral-net/`](docs/euhedral-net/README.md), [`docs/euhedral-gpu/`](docs/euhedral-gpu/README.md), and [`docs/euhedral-media/`](docs/euhedral-media/README.md).
 - [`benchmarks/`](benchmarks/README.md): recorded benchmark campaigns with full hardware, OS, driver, toolchain, and reproduction details.
 
 For symbol-level API reference, build and open workspace `rustdoc`:

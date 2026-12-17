@@ -1,9 +1,9 @@
 //! Live GPU integration tests for `NvencEncoder` and `NvencBitstreamLocker` (`feature = "nvenc"`).
 //!
-//! When CUDA or `libnvidia-encode` / `nvEncodeAPI64.dll` is unavailable and
-//! `EUHEDRAL_DEVICE_REQUIRED` is not set, tests print a skip line and return cleanly. When
-//! `EUHEDRAL_DEVICE_REQUIRED` is set (as under `bazel test --config=gpu`), any skip panics so GPU
-//! CI fails closed.
+//! When CUDA or `libnvidia-encode` / `nvEncodeAPI64.dll` is unavailable and neither
+//! `EUHEDRAL_DEVICE_REQUIRED` nor `EUHEDRAL_NVENC_REQUIRED` is set, tests print a skip line and
+//! return cleanly. When either variable is set (as under `bazel test --config=gpu`), any skip
+//! panics so GPU CI fails closed.
 
 #![cfg(feature = "nvenc")]
 #![allow(
@@ -52,8 +52,20 @@ const HANG_GUARD: Duration = Duration::from_secs(10);
 fn skip(reason: impl Display) {
     eprintln!("DEVICE-TEST-SKIPPED: {reason}");
     assert!(
-        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
-        "EUHEDRAL_DEVICE_REQUIRED is set and the test would have skipped: {reason}"
+        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none()
+            && std::env::var_os("EUHEDRAL_NVENC_REQUIRED").is_none(),
+        "EUHEDRAL_DEVICE_REQUIRED or EUHEDRAL_NVENC_REQUIRED is set and the test would have skipped: {reason}"
+    );
+}
+
+#[cfg(feature = "nvdec")]
+fn skip_nvdec(reason: impl Display) {
+    eprintln!("DEVICE-TEST-SKIPPED: {reason}");
+    assert!(
+        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none()
+            && std::env::var_os("EUHEDRAL_NVDEC_REQUIRED").is_none()
+            && std::env::var_os("EUHEDRAL_NVENC_REQUIRED").is_none(),
+        "EUHEDRAL_DEVICE_REQUIRED, EUHEDRAL_NVDEC_REQUIRED, or EUHEDRAL_NVENC_REQUIRED is set and the test would have skipped: {reason}"
     );
 }
 
@@ -82,7 +94,7 @@ fn solid_nv12_frame(width: u32, height: u32, y_val: u8, u_val: u8, v_val: u8) ->
     let y_bytes = (width * height) as usize;
     let uv_bytes = (width * height / 2) as usize;
     let mut buf = vec![y_val; y_bytes + uv_bytes];
-    for chunk in buf[y_bytes..].chunks_exact_mut(2) {
+    for chunk in buf[y_bytes..].as_chunks_mut::<2>().0 {
         chunk[0] = u_val;
         chunk[1] = v_val;
     }
@@ -634,7 +646,7 @@ fn upload_solid_nv12_to_surface(
     for row in 0..uv_rows {
         let row_slice =
             &mut uv_host[row * uv_pitch..row * uv_pitch + uv_plane.row_bytes() as usize];
-        for pair in row_slice.chunks_exact_mut(2) {
+        for pair in row_slice.as_chunks_mut::<2>().0 {
             pair[0] = u_val;
             pair[1] = v_val;
         }
@@ -872,7 +884,7 @@ fn nvenc_to_nvdec_live_gpu_round_trip_preserves_luma_values() {
     ) {
         Ok(dec) => dec,
         Err(MediaError::BackendUnavailable(reason)) => {
-            skip(format_args!("NVDEC unavailable: {reason}"));
+            skip_nvdec(format_args!("NVDEC unavailable: {reason}"));
             return;
         }
         Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),

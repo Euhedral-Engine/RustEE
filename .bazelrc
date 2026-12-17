@@ -33,6 +33,8 @@ test:gpu --test_env=CUDA_PATH
 test:gpu --test_env=LD_LIBRARY_PATH
 test:gpu --test_env=EUHEDRAL_DEVICE_REQUIRED=1
 test:gpu --test_env=EUHEDRAL_VULKAN_REQUIRED=1
+test:gpu --test_env=EUHEDRAL_NVDEC_REQUIRED=1
+test:gpu --test_env=EUHEDRAL_NVENC_REQUIRED=1
 test:gpu --test_env=VK_ICD_FILENAMES
 test:gpu --test_env=VK_DRIVER_FILES
 test:gpu --test_arg=--nocapture

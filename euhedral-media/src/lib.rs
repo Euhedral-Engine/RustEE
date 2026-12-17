@@ -7,7 +7,7 @@
 //!
 //! Features:
 //! - `fake`: deterministic, wall-clock-free fake surface pool and video/audio codecs for tests.
-//! - `nvdec`, `nvenc`, `nvidia`: NVIDIA hardware backend feature gates.
+//! - `nvdec`, `nvenc`, `nvidia`, `cuda`: NVIDIA hardware backend feature gates.
 
 #![cfg_attr(not(any(feature = "nvdec", feature = "nvenc")), forbid(unsafe_code))]
 #![deny(unsafe_code)]

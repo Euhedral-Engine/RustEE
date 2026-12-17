@@ -16,6 +16,8 @@ nvdec = ["euhedral-memory/cuda", "euhedral-gpu/cuda"]
 nvenc = ["euhedral-memory/cuda", "euhedral-gpu/cuda"]
 # `nvidia`: enables both NVIDIA hardware video decode and encode backends.
 nvidia = ["nvdec", "nvenc"]
+# `cuda`: workspace CUDA device feature alias enabling both `nvdec` and `nvenc`.
+cuda = ["nvidia"]
 
 [dependencies]
 euhedral-core = { path = "../euhedral-core" }

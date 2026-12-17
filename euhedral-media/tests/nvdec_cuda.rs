@@ -1,8 +1,8 @@
 //! Live GPU integration tests for `CudaSurfacePool` and `NvdecDecoder` (`feature = "nvdec"`).
 //!
-//! When CUDA or `libnvcuvid` is unavailable and `EUHEDRAL_DEVICE_REQUIRED` is not set, tests print
-//! a skip line and return cleanly. When `EUHEDRAL_DEVICE_REQUIRED` is set (as under
-//! `bazel test --config=gpu`), any skip panics so GPU CI fails closed.
+//! When CUDA or `libnvcuvid` is unavailable and neither `EUHEDRAL_DEVICE_REQUIRED` nor
+//! `EUHEDRAL_NVDEC_REQUIRED` is set, tests print a skip line and return cleanly. When either
+//! variable is set (as under `bazel test --config=gpu`), any skip panics so GPU CI fails closed.
 
 #![cfg(feature = "nvdec")]
 #![allow(
@@ -67,8 +67,9 @@ const HANG_GUARD: Duration = Duration::from_secs(10);
 fn skip(reason: impl Display) {
     eprintln!("DEVICE-TEST-SKIPPED: {reason}");
     assert!(
-        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none(),
-        "EUHEDRAL_DEVICE_REQUIRED is set and the test would have skipped: {reason}"
+        std::env::var_os("EUHEDRAL_DEVICE_REQUIRED").is_none()
+            && std::env::var_os("EUHEDRAL_NVDEC_REQUIRED").is_none(),
+        "EUHEDRAL_DEVICE_REQUIRED or EUHEDRAL_NVDEC_REQUIRED is set and the test would have skipped: {reason}"
     );
 }
 
@@ -390,7 +391,7 @@ fn nvdec_decode_session_end_to_end_pixels_backpressure_slot_wait_eos_and_flush()
     let mut pic0 = None;
     wait_for("NVDEC frame 0 emission", || {
         session.advance(&mut out).expect("advance for frame 0");
-        for item in out.drain(..) {
+        if let Some(item) = out.drain(..).next() {
             match item {
                 DecodeOutput::Picture(pic) => {
                     pic0 = Some(pic);
@@ -416,7 +417,7 @@ fn nvdec_decode_session_end_to_end_pixels_backpressure_slot_wait_eos_and_flush()
     let mut pic1 = None;
     wait_for("NVDEC frame 1 emission", || {
         session.advance(&mut out).expect("advance for frame 1");
-        for item in out.drain(..) {
+        if let Some(item) = out.drain(..).next() {
             match item {
                 DecodeOutput::Picture(pic) => {
                     pic1 = Some(pic);
@@ -458,7 +459,7 @@ fn nvdec_decode_session_end_to_end_pixels_backpressure_slot_wait_eos_and_flush()
     let mut pic2 = None;
     wait_for("NVDEC frame 2 emission after slot release", || {
         session.advance(&mut out).expect("advance for frame 2");
-        for item in out.drain(..) {
+        if let Some(item) = out.drain(..).next() {
             match item {
                 DecodeOutput::Picture(pic) => {
                     pic2 = Some(pic);
