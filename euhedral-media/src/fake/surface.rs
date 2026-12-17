@@ -12,6 +12,7 @@ use crate::buf::MediaBufPool;
 use crate::error::MediaError;
 use crate::surface::{
     SurfaceGuard, SurfaceLayout, SurfaceMemory, SurfacePool, SurfacePoolSpec, VideoSurface,
+    WakeDoorbell,
 };
 
 /// Deterministic lock-free [`SurfacePool`] backed by host [`MediaBuf`](crate::buf::MediaBuf) allocations.
@@ -25,7 +26,7 @@ pub struct FakeSurfacePool {
     free_count: AtomicI64,
     buf_pool: MediaBufPool,
     wake_armed: AtomicBool,
-    doorbell: ClaimCell<Option<Arc<dyn Fn() + Send + Sync>>>,
+    doorbell: ClaimCell<Option<WakeDoorbell>>,
     me: Weak<Self>,
 }
 
@@ -125,8 +126,8 @@ impl SurfacePool for FakeSurfacePool {
 
     fn set_wake_doorbell(
         &self,
-        doorbell: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), Option<Arc<dyn Fn() + Send + Sync>>> {
+        doorbell: Option<WakeDoorbell>,
+    ) -> Result<(), Option<WakeDoorbell>> {
         let Some(mut slot) = self.doorbell.try_claim() else {
             return Err(doorbell);
         };

@@ -39,10 +39,12 @@ pub use encode::{
 };
 pub use error::MediaError;
 pub use lock_runner::{
-    BitstreamLockRunner, BitstreamLocker, KeyFrameLockRunner, LockOutcome, LockRequest,
+    BitstreamLockRunner, BitstreamLocker, KeyFrameLockRunner, LockCallback, LockOutcome,
+    LockRequest,
 };
 pub use surface::{
     SurfaceGuard, SurfaceLayout, SurfaceMemory, SurfacePool, SurfacePoolSpec, VideoSurface,
+    WakeDoorbell,
 };
 pub use types::{
     AccessUnit, ColorInfo, EncodedPacket, PixelFormat, Rational, Timestamp, VideoCodec, VideoFormat,

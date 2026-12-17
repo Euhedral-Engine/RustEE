@@ -41,6 +41,9 @@ pub struct LockOutcome {
     pub lock_wait: Duration,
 }
 
+/// Completion callback invoked once a bitstream lock finishes.
+pub type LockCallback = Box<dyn FnOnce(LockOutcome) + Send>;
+
 /// One due bitstream-lock job submitted to a [`BitstreamLockRunner`].
 pub struct LockRequest {
     pub tag: u64,
@@ -50,7 +53,7 @@ pub struct LockRequest {
     pub due_at: Instant,
     pub locker: Arc<dyn BitstreamLocker>,
     pub buf_pool: Arc<MediaBufPool>,
-    pub on_done: Box<dyn FnOnce(LockOutcome) + Send>,
+    pub on_done: LockCallback,
 }
 
 impl fmt::Debug for LockRequest {
@@ -85,11 +88,16 @@ impl Drop for FinishGuard<'_> {
     }
 }
 
+struct CompletedLock {
+    on_done: LockCallback,
+    outcome: LockOutcome,
+}
+
 /// Recycled ordered key frame executed by the lattice to lock one encoder bitstream buffer.
 struct BitstreamLockFrame {
     owner: Weak<KeyFrameLockRunner>,
     pending: Option<LockRequest>,
-    completed: Option<(Box<dyn FnOnce(LockOutcome) + Send>, LockOutcome)>,
+    completed: Option<CompletedLock>,
 }
 
 impl BitstreamLockFrame {
@@ -115,21 +123,21 @@ impl BitstreamLockFrame {
             frame.pending = None;
             Some(done)
         } else {
-            frame.pending.take().map(|req| {
-                let outcome = LockOutcome {
+            frame.pending.take().map(|req| CompletedLock {
+                on_done: req.on_done,
+                outcome: LockOutcome {
                     tag: req.tag,
                     pts: req.pts,
                     buffer_index: req.buffer_index,
                     idr: req.idr,
                     result: Err(fallback_err),
                     lock_wait: Duration::ZERO,
-                };
-                (req.on_done, outcome)
+                },
             })
         };
         let owner = Self::home_frame(frame);
         let _finish = owner.as_deref().map(FinishGuard);
-        if let Some((on_done, outcome)) = delivery {
+        if let Some(CompletedLock { on_done, outcome }) = delivery {
             on_done(outcome);
         }
     }
@@ -175,7 +183,10 @@ impl Frame for BitstreamLockFrame {
             result,
             lock_wait,
         };
-        self.completed = Some((req.on_done, outcome));
+        self.completed = Some(CompletedLock {
+            on_done: req.on_done,
+            outcome,
+        });
         Ok(())
     }
 

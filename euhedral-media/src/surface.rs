@@ -168,6 +168,9 @@ pub struct VideoSurface {
     pub guard: SurfaceGuard,
 }
 
+/// Reusable wake callback installed once on a [`SurfacePool`] for external-wake notifications.
+pub type WakeDoorbell = Arc<dyn Fn() + Send + Sync>;
+
 /// Thread-safe fixed-capacity pool of reusable [`VideoSurface`] slots.
 ///
 /// Implementations must be non-blocking: [`try_acquire`](Self::try_acquire) returns `None` at once
@@ -199,8 +202,8 @@ pub trait SurfacePool: Send + Sync {
     /// Refusal contract: returns `Err(doorbell)` untouched if unsupported or contended.
     fn set_wake_doorbell(
         &self,
-        doorbell: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), Option<Arc<dyn Fn() + Send + Sync>>> {
+        doorbell: Option<WakeDoorbell>,
+    ) -> Result<(), Option<WakeDoorbell>> {
         Err(doorbell)
     }
 

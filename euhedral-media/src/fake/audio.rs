@@ -55,11 +55,7 @@ impl AudioDecoder for FakeAudioDecoder {
             self.output_layout.roles.len() as u8
         };
         let frame_bytes = usize::from(channels) * fmt.format.bytes_per_sample();
-        let frames = if frame_bytes == 0 {
-            0
-        } else {
-            (packet.data.len() / frame_bytes) as u32
-        };
+        let frames = packet.data.len().checked_div(frame_bytes).unwrap_or(0) as u32;
         out.push(PcmBlock {
             pts: packet.pts,
             sample_rate: fmt.sample_rate,

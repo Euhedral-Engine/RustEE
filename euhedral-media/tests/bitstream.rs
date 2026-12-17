@@ -167,18 +167,18 @@ fn avcc_4byte_headers_and_in_place_conversion() {
     assert_eq!(framing.headers(), expected_headers.as_slice());
 
     // Sample with two NAL units.
-    let sample_bytes = vec![
+    let sample_bytes = [
         0, 0, 0, 3, 0x65, 0xAA, 0xBB, // IDR slice
         0, 0, 0, 2, 0x06, 0xCC, // SEI
     ];
-    let expected_annex_b = vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB, 0, 0, 0, 1, 0x06, 0xCC];
+    let expected_annex_b = [0, 0, 0, 1, 0x65, 0xAA, 0xBB, 0, 0, 0, 1, 0x06, 0xCC];
 
     let mut out = Vec::new();
     framing.sample(&sample_bytes, &mut out).expect("sample ok");
     assert_eq!(out, expected_annex_b);
 
     // 4-byte in-place conversion overwrites prefixes without touching scratch or reallocating.
-    let mut in_place = sample_bytes.clone();
+    let mut in_place = sample_bytes.to_vec();
     let orig_ptr = in_place.as_ptr();
     let mut scratch = vec![0xDE, 0xAD];
     framing
@@ -276,8 +276,8 @@ fn malformed_configs_and_samples_are_refused_untouched() {
     let framing = BitstreamFraming::new(VideoCodec::H264, &avcc).expect("valid avcC");
 
     // First NAL valid, second NAL truncated -> first NAL's prefix must NOT be overwritten!
-    let original = vec![0, 0, 0, 2, 0x65, 0x11, 0, 0, 0, 5, 0x41, 0x22];
-    let mut data = original.clone();
+    let original = [0, 0, 0, 2, 0x65, 0x11, 0, 0, 0, 5, 0x41, 0x22];
+    let mut data = original.to_vec();
     let mut scratch = Vec::new();
     let err = framing
         .sample_in_place(&mut data, &mut scratch)
