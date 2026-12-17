@@ -24,7 +24,7 @@ Every bounded or validating boundary in `euhedral-media` obeys the refusal contr
 
 `MediaError` (`euhedral-media/src/error.rs`) separates recoverable backpressure, bad input, missing runtime libraries, and fatal device faults:
 
-- **`MediaError::BackendUnavailable(String)`:** Returned when `libnvcuvid` (`nvcuvid.dll`) or `libnvidia-encode` (`nvEncodeAPI64.dll`) cannot be loaded or lacks a required symbol, or when the installed NVENC driver version is older than the required API 12.1 floor. Callers can fall back cleanly without panicking.
+- **`MediaError::BackendUnavailable(String)`:** Returned when `libnvcuvid` (`nvcuvid.dll`) or `libnvidia-encode` (`nvEncodeAPI64.dll`) cannot be loaded or lacks a required symbol, Callers can fall back cleanly without panicking. A driver whose maximum NVENC API version is below the required 13.0 is refused with `MediaError::Unsupported` instead.
 - **`MediaError::Busy`:** Transient capacity exhaustion (full decode queue, slice drain in progress, exhausted surface slots, full bitstream buffer ring, or busy host staging slots).
 - **`MediaError::Driver { call, code, message }`:** Non-fatal native NVDEC or NVENC status error naming the failing call and driver code.
 - **`MediaError::Gpu(GpuError)` and `MediaError::DeviceLost(String)`:** Fatal device, lane, or runner loss.
