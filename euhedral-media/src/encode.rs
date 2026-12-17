@@ -503,7 +503,7 @@ pub struct EncodeSession<E: VideoEncoder> {
     configured: bool,
     reorders: bool,
     draining: bool,
-    failed: bool,
+    failed: Option<&'static str>,
 }
 
 impl<E: VideoEncoder> fmt::Debug for EncodeSession<E> {
@@ -549,7 +549,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
             configured: false,
             reorders: false,
             draining: false,
-            failed: false,
+            failed: None,
         }
     }
 
@@ -595,7 +595,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.frames_since_idr = 0;
         self.reorders = config.b_frames > 0 || config.lookahead_depth > 0;
         self.draining = false;
-        self.failed = false;
+        self.failed = None;
         self.configured = true;
         Ok(&self.headers)
     }
@@ -623,8 +623,8 @@ impl<E: VideoEncoder> EncodeSession<E> {
                 MediaError::InvalidConfig("encode session is not configured".into()),
             ));
         }
-        if self.failed {
-            return Err((input, Self::failed_error()));
+        if let Some(cause) = self.failed {
+            return Err((input, Self::failed_error(cause)));
         }
         if self.draining {
             return Err((input, MediaError::EndOfStream));
@@ -693,8 +693,8 @@ impl<E: VideoEncoder> EncodeSession<E> {
                 "encode session is not configured".into(),
             ));
         }
-        if self.failed {
-            return Err(Self::failed_error());
+        if let Some(cause) = self.failed {
+            return Err(Self::failed_error(cause));
         }
         if self.draining {
             return Ok(());
@@ -705,10 +705,10 @@ impl<E: VideoEncoder> EncodeSession<E> {
         Ok(())
     }
 
-    fn failed_error() -> MediaError {
-        MediaError::Corrupt(
-            "encode session failed after a lost frame; flush or configure to restart".into(),
-        )
+    fn failed_error(cause: &str) -> MediaError {
+        MediaError::Corrupt(format!(
+            "encode session failed ({cause}); flush or configure to restart"
+        ))
     }
 
     /// Queues the locks of every retained buffer, oldest first.
@@ -850,7 +850,8 @@ impl<E: VideoEncoder> EncodeSession<E> {
     /// frame the encoder reported (matched by pts), and the encoder is told that frame's input is
     /// no longer needed.
     ///
-    /// When the encoder reorders, a failed lock, or a successful one whose pts is not in flight
+    /// When the encoder reorders, a failed outcome names the buffer's submitter in `tag` and `pts`,
+    /// not the frame that was lost. A failed lock, or a successful one whose pts is not in flight
     /// (returned as an error outcome), keeps its buffer out of the free pool, leaves the in-flight
     /// table alone, and makes every later submit fail with [`MediaError::Corrupt`] until a
     /// successful [`flush`](Self::flush) or [`configure`](Self::configure).
@@ -890,7 +891,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
                     )));
                 }
                 *state = BufferState::Retained;
-                self.failed = true;
+                self.failed = Some("a frame was lost or misidentified");
                 return outcome;
             };
             let (pts, frame_tag) = self.in_flight.swap_remove(at);
@@ -932,7 +933,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
     pub fn flush(&mut self) -> Result<(), MediaError> {
         if let Err(err) = self.encoder.flush() {
             // The encoder may still own held frames and buffers: change nothing, refuse submits.
-            self.failed = true;
+            self.failed = Some("the encoder could not confirm a flush");
             return Err(err);
         }
         self.epoch = self.epoch.wrapping_add(1);
@@ -944,7 +945,7 @@ impl<E: VideoEncoder> EncodeSession<E> {
         self.p_clock.restart();
         self.frames_since_idr = 0;
         self.draining = false;
-        self.failed = false;
+        self.failed = None;
         for (index, state) in self.buffer_states.iter_mut().enumerate() {
             let discard = matches!(*state, BufferState::Queued { .. } | BufferState::Retained);
             if discard {

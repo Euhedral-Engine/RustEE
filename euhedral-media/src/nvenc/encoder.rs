@@ -388,9 +388,9 @@ impl NvencEncoder {
     /// # Errors
     ///
     /// Returns [`MediaError::InvalidConfig`] on invalid descriptors, duplicate slot IDs, or
-    /// dimension/format mismatch with the active configuration, or when removing or renumbering a
-    /// registration while the encoder still reads a mapped input from a surface;
-    /// [`MediaError::DeviceLost`] if the
+    /// dimension/format mismatch with the active configuration; [`MediaError::Busy`] when removing or
+    /// renumbering a registration while the encoder still reads a mapped input from a surface
+    /// (retry after the held frames are locked); [`MediaError::DeviceLost`] if the
     /// device is poisoned; or [`MediaError::Driver`] if `nvEncRegisterResource` fails.
     pub fn register_surfaces(
         &mut self,
@@ -465,11 +465,8 @@ impl NvencEncoder {
                 .iter()
                 .any(|entry| entry.mapped.is_some() && entry.surface_slot.is_some())
         {
-            return Err(MediaError::InvalidConfig(
-                "cannot remove or re-register surfaces while the encoder still reads mapped inputs; \
-                 drain or flush first"
-                    .into(),
-            ));
+            // Clears once the held frames are locked and their inputs retire.
+            return Err(MediaError::Busy);
         }
         let to_register: Vec<(NvencSurfaceRegistration, u32)> = validated
             .iter()

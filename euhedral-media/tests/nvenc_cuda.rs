@@ -1693,7 +1693,7 @@ fn nvenc_held_surface_inputs_block_slot_reuse_and_re_registration() {
     ));
     assert!(matches!(
         encoder.register_surfaces(&[]),
-        Err(MediaError::InvalidConfig(_))
+        Err(MediaError::Busy)
     ));
     assert_eq!(encoder.registered_surface_count(), 3);
 

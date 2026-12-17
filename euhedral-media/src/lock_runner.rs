@@ -48,7 +48,8 @@ pub trait BitstreamLocker: Send + Sync + 'static {
 ///
 /// On success `pts` and `idr` are what the encoder reported for the locked frame;
 /// [`EncodeSession::on_lock_done`](crate::EncodeSession::on_lock_done) resolves `tag` to the
-/// submitter's tag of that frame. On failure they repeat the request's values.
+/// submitter's tag of that frame. On failure they repeat the request's values; with a
+/// reordering encoder those name the buffer's submitter, not the frame that was lost.
 #[derive(Debug)]
 pub struct LockOutcome {
     pub tag: u64,
