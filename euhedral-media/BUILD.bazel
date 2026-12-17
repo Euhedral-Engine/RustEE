@@ -54,6 +54,7 @@ rust_library(
             "src/**",
             "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
+            "tests/unit/nvenc/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -84,6 +85,7 @@ rust_library(
             "src/**",
             "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
+            "tests/unit/nvenc/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -117,6 +119,7 @@ rust_library(
             "src/**",
             "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
+            "tests/unit/nvenc/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -150,6 +153,7 @@ rust_library(
             "src/**",
             "tests/unit/nvdec/decoder.rs",
             "tests/unit/nvdec/ffi.rs",
+            "tests/unit/nvenc/ffi.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,
@@ -460,6 +464,84 @@ rust_test(
     srcs = glob(
         [
             "tests/nvdec_unit.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "nvenc_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+    ],
+    crate_name = "nvenc_cuda",
+    crate_root = "tests/nvenc_cuda.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-gpu:euhedral_gpu_testing",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-memory:euhedral_memory_testing",
+        ":euhedral_media_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/nvenc_cuda.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "nvenc_unit_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+    ],
+    crate_name = "nvenc_unit",
+    crate_root = "tests/nvenc_unit.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-gpu:euhedral_gpu_testing",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-memory:euhedral_memory_testing",
+        ":euhedral_media_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/nvenc_unit.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,
@@ -788,6 +870,92 @@ rust_test(
     srcs = glob(
         [
             "tests/nvdec_unit.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "nvenc_cuda_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+    ],
+    crate_name = "nvenc_cuda",
+    crate_root = "tests/nvenc_cuda.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-gpu:euhedral_gpu_cuda_testing",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-memory:euhedral_memory_cuda_testing",
+        ":euhedral_media_cuda_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/nvenc_cuda.rs",
+            "tests/*/**/*.rs",
+        ],
+        allow_empty = True,
+    ),
+    tags = [
+        "external",
+        "gpu",
+    ],
+    version = "0.1.0",
+)
+
+rust_test(
+    name = "nvenc_unit_cuda_test",
+    compile_data = glob(
+        [
+            "README.md",
+            "tests/**",
+        ],
+        exclude = ["tests/**/*.rs"],
+        allow_empty = True,
+    ),
+    crate_features = [
+        "default",
+        "fake",
+    ],
+    crate_name = "nvenc_unit",
+    crate_root = "tests/nvenc_unit.rs",
+    deps = [
+        "//euhedral-core:euhedral_core",
+        "//euhedral-data-structures:euhedral_data_structures",
+        "//euhedral-gpu:euhedral_gpu_cuda_testing",
+        "//euhedral-graph:euhedral_graph_testing",
+        "//euhedral-memory:euhedral_memory_cuda_testing",
+        ":euhedral_media_cuda_testing",
+    ],
+    edition = "2024",
+    lint_config = ":lints",
+    rustc_env = {
+        "CARGO_TARGET_TMPDIR": "unused-under-bazel",
+    },
+    srcs = glob(
+        [
+            "tests/nvenc_unit.rs",
             "tests/*/**/*.rs",
         ],
         allow_empty = True,

@@ -24,6 +24,8 @@ pub mod fake;
 pub mod lock_runner;
 #[cfg(feature = "nvdec")]
 pub mod nvdec;
+#[cfg(feature = "nvenc")]
+pub mod nvenc;
 pub mod surface;
 pub mod types;
 

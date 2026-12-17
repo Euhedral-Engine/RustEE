@@ -470,6 +470,12 @@ impl CudaSurfacePool {
         self.backing.slots.get(slot as usize).map(|s| s.layout)
     }
 
+    /// Returns the CUDA device pointer of `slot`, or `None` if `slot >= capacity()`.
+    #[inline]
+    pub fn slot_device_ptr(&self, slot: u32) -> Option<CuDevicePtr> {
+        self.backing.slots.get(slot as usize).map(|s| s.ptr)
+    }
+
     /// Returns the allocated device byte size of `slot` (including VMM granularity rounding in
     /// `VmmExportable` mode), or `None` if `slot >= capacity()`.
     #[inline]
