@@ -28,11 +28,11 @@ use crate::decode::{DecodeOutput, DecodeProbe, DecodeWaits, DecodedPicture, Vide
 use crate::error::MediaError;
 use crate::stats::NvdecDriverStats;
 use crate::surface::{SurfaceGuard, SurfaceMemory, SurfacePool, SurfacePoolSpec, VideoSurface};
-use crate::types::{EncodedPacket, PixelFormat, Timestamp, VideoFormat};
+use crate::types::{EncodedPacket, PixelFormat, Timestamp, VideoCodec, VideoFormat};
 
 use super::config::{MAX_DECODE_SURFACES, NvdecConfig};
 use super::ffi::{
-    CUDA_ERROR_INVALID_HANDLE, CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS,
+    CUDA_ERROR_INVALID_HANDLE, CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_UNKNOWN, CUDA_SUCCESS,
     CUDA_VIDEO_CHROMA_FORMAT_420, CUDA_VIDEO_CHROMA_FORMAT_422, CUDA_VIDEO_CHROMA_FORMAT_444,
     CUDA_VIDEO_CREATE_PREFER_CUVID, CUDA_VIDEO_DEINTERLACE_MODE_WEAVE,
     CUDA_VIDEO_SURFACE_FORMAT_NV12, CUDA_VIDEO_SURFACE_FORMAT_NV16, CUDA_VIDEO_SURFACE_FORMAT_P016,
@@ -1564,7 +1564,13 @@ impl VideoDecoder for NvdecDecoder {
             packet.data.len()
         };
 
-        if payload_len <= self.state.config.parse_slice_bytes {
+        // The AV1 parser fails on a temporal unit cut short, so AV1 packets are parsed whole.
+        let whole = self
+            .state
+            .format
+            .as_ref()
+            .is_some_and(|format| format.codec == VideoCodec::Av1);
+        if whole || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
             let result = if use_scratch {
                 let bytes = std::mem::take(&mut self.framing_scratch);
@@ -1797,6 +1803,12 @@ fn parse_chunk_on(
 
     if let Some(err) = state.callback_error.take() {
         return Err(err);
+    }
+    // The parser returns CUDA_ERROR_UNKNOWN for a bitstream it cannot parse: not a device fault.
+    if code == CUDA_ERROR_UNKNOWN {
+        return Err(MediaError::Corrupt(format!(
+            "cuvidParseVideoData failed: CUDA_ERROR_UNKNOWN ({code})"
+        )));
     }
     if code != CUDA_SUCCESS {
         return Err(classify_parse_error(

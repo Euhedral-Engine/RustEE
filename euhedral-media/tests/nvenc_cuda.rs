@@ -1595,6 +1595,256 @@ fn nvenc_hevc_b_frames_with_lookahead_round_trip_drains_every_frame_once() {
     reordering_round_trip(VideoCodec::Hevc, 2, 4, 7, 7, 12);
 }
 
+/// Encodes `frames` textured frames (two B-frames where the codec has them), then decodes the
+/// access units once per entry of `slice_sizes` with that `parse_slice_bytes`, and checks that
+/// every pts comes out exactly once as a `Picture`, with no `Corrupt`, `Failed` or error.
+#[cfg(feature = "nvdec")]
+fn sliced_round_trip(codec: VideoCodec, frames: usize, slice_sizes: &[usize]) {
+    // NVDEC's HEVC and AV1 minimum frame sizes are larger than the H.264 test size.
+    let (width, height) = if codec == VideoCodec::H264 {
+        (TEST_WIDTH, TEST_HEIGHT)
+    } else {
+        (320, 192)
+    };
+    let Some(gpu) = open_gpu() else { return };
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("slice-nvenc", StreamOptions::default()),
+            ("slice-nvdec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig {
+            host_staging_slots: 3,
+            ..NvencConfig::default()
+        },
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let (lattice, runner) = start_lock_lattice("nvenc-slice-rt", 0xB0B0_F00E);
+    let buf_pool = Arc::new(MediaBufPool::new(8, 64 * 1024).expect("buf pool"));
+    let mut session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+    let cfg = EncodeConfig {
+        codec,
+        width,
+        height,
+        pixel_format: PixelFormat::Nv12,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        preset: EncodePreset::P4,
+        tuning: EncodeTuning::HighQuality,
+        rate_control: RateControl::ConstQp {
+            qp_i: 18,
+            qp_p: 18,
+            qp_b: 18,
+        },
+        vbv_seconds: 0.0,
+        gop_length: 30,
+        b_frames: 2,
+        repeat_headers_on_idr: true,
+        split_frame: SplitFrameMode::Disabled,
+        multipass: MultiPassMode::Disabled,
+        bitstream_buffers: 3,
+        lookahead_depth: 0,
+        extra_output_delay: 0,
+        intra_refresh: None,
+    };
+    let headers = session.configure(&cfg).expect("configure encoder").to_vec();
+    // A texture that changes with the index keeps every packet well above a small slice size.
+    let frame = |idx: usize| {
+        let mut data = solid_nv12_frame(width, height, 0, 128, 128);
+        let w = width as usize;
+        for (pos, luma) in data[..w * height as usize].iter_mut().enumerate() {
+            let (x, y) = (pos % w, pos / w);
+            *luma = ((x * 7 + y * 13 + idx * 29) ^ (x * y + idx)) as u8;
+        }
+        data
+    };
+    let pts_of = |idx: usize| Timestamp((idx as i64 + 1) * 1000);
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let mut units: Vec<AccessUnit> = Vec::with_capacity(frames);
+    for idx in 0..frames {
+        let meta = EncodeMeta {
+            tag: idx as u64 + 1,
+            pts: pts_of(idx),
+            force_idr: idx == 0,
+        };
+        let mut pending = Some(EncodeInput::Host {
+            width,
+            height,
+            stride: width,
+            pixel_format: PixelFormat::Nv12,
+            data: MediaBuf::from_vec(frame(idx)),
+        });
+        wait_for("submit textured frame", || {
+            let inp = pending.take().expect("pending host input");
+            match session.submit(inp, meta, Instant::now()) {
+                Ok(_) => true,
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    pump_step(&mut session, &runner, &inbox, &mut units);
+                    false
+                }
+                Err((_, err)) => panic!("submit textured frame: {err}"),
+            }
+        });
+    }
+    session
+        .drain(Instant::now())
+        .expect("drain at end of stream");
+    wait_for("every frame to come out after drain", || {
+        pump_step(&mut session, &runner, &inbox, &mut units);
+        units.len() >= frames
+    });
+    assert_eq!(units.len(), frames, "every frame exactly once");
+    // The AV1 decoder takes its sequence header from the stream (its config is an `av1C` box).
+    let codec_config = if codec == VideoCodec::Av1 {
+        Vec::new()
+    } else {
+        headers
+    };
+    let expected: Vec<i64> = (0..frames).map(|i| pts_of(i).0).collect();
+
+    for &slice in slice_sizes {
+        let dec_pool = CudaSurfacePool::new(
+            Arc::clone(&gpu),
+            SurfacePoolSpec {
+                width,
+                height,
+                pixel_format: PixelFormat::Nv12,
+                slots: 4,
+            },
+            CudaSurfaceMemoryMode::Pitched,
+        )
+        .expect("allocate decode surface pool");
+        let decoder = match NvdecDecoder::new(
+            Arc::clone(&gpu),
+            Arc::clone(&lanes.pool),
+            LaneId(1),
+            dec_pool,
+            Clock::wall(),
+            NvdecConfig {
+                parse_slice_bytes: slice,
+                ..NvdecConfig::default()
+            },
+        ) {
+            Ok(dec) => dec,
+            Err(MediaError::BackendUnavailable(reason)) => {
+                skip_nvdec(format_args!("NVDEC unavailable: {reason}"));
+                return;
+            }
+            Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+        };
+        let mut dec_session = DecodeSession::new(decoder, Clock::wall());
+        dec_session
+            .configure(&VideoFormat {
+                codec,
+                width,
+                height,
+                rate: Rational::new(30, 1),
+                color: ColorInfo::BT709,
+                pixel_format: PixelFormat::Nv12,
+                codec_config: codec_config.clone(),
+            })
+            .expect("configure NVDEC");
+        let mut dec_out = Vec::new();
+        let mut shown: Vec<i64> = Vec::new();
+        let mut ended = false;
+        let collect = |dec_out: &mut Vec<DecodeOutput>, shown: &mut Vec<i64>, ended: &mut bool| {
+            for item in dec_out.drain(..) {
+                match item {
+                    DecodeOutput::Picture(pic) => shown.push(pic.pts.0),
+                    DecodeOutput::EndOfStream => *ended = true,
+                    other => panic!("slice {slice}: unexpected decode output {other:?}"),
+                }
+            }
+        };
+        for (idx, au) in units.iter().enumerate() {
+            let mut pending = Some(EncodedPacket {
+                pts: au.pts,
+                dts: Timestamp(idx as i64),
+                key: au.key,
+                data: MediaBuf::from_vec(au.data.as_slice().to_vec()),
+            });
+            wait_for("NVDEC to accept a packet", || {
+                let pkt = pending.take().expect("pending packet");
+                match dec_session.feed(pkt, &mut dec_out) {
+                    Ok(()) => true,
+                    Err((returned, MediaError::Busy)) => {
+                        pending = Some(returned);
+                        dec_session.advance(&mut dec_out).expect("advance NVDEC");
+                        false
+                    }
+                    Err((_, err)) => panic!("slice {slice}: feed packet {idx}: {err}"),
+                }
+            });
+            collect(&mut dec_out, &mut shown, &mut ended);
+        }
+        dec_session
+            .end_of_stream(&mut dec_out)
+            .expect("end of decode stream");
+        wait_for("the decoder's end of stream", || {
+            dec_session.advance(&mut dec_out).expect("advance NVDEC");
+            collect(&mut dec_out, &mut shown, &mut ended);
+            ended
+        });
+        shown.sort_unstable();
+        assert_eq!(
+            shown, expected,
+            "slice {slice}: every pts must come out once as a picture"
+        );
+    }
+    assert!(
+        units.iter().any(|u| u.data.len() > slice_sizes[0]),
+        "the stream must have packets larger than the small slice size"
+    );
+
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(session);
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_h264_round_trip_decodes_every_frame_once_with_sliced_and_whole_packets() {
+    sliced_round_trip(
+        VideoCodec::H264,
+        9,
+        &[1024, NvdecConfig::default().parse_slice_bytes],
+    );
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_hevc_round_trip_decodes_every_frame_once_with_sliced_and_whole_packets() {
+    sliced_round_trip(
+        VideoCodec::Hevc,
+        9,
+        &[1024, NvdecConfig::default().parse_slice_bytes],
+    );
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_av1_round_trip_decodes_every_frame_once_at_any_slice_size() {
+    sliced_round_trip(
+        VideoCodec::Av1,
+        9,
+        &[1024, NvdecConfig::default().parse_slice_bytes],
+    );
+}
+
 #[test]
 fn nvenc_refuses_reordering_settings_the_device_cannot_do() {
     let Some(gpu) = open_gpu() else { return };

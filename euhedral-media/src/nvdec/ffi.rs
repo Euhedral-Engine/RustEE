@@ -39,6 +39,7 @@ pub(crate) type CuVideoPacketFlags = c_uint;
 pub(crate) const CUDA_SUCCESS: CuResult = 0;
 pub(crate) const CUDA_ERROR_INVALID_HANDLE: CuResult = 400;
 pub(crate) const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
+pub(crate) const CUDA_ERROR_UNKNOWN: CuResult = 999;
 
 // `cudaVideoCodec` discriminants from NVIDIA `cuviddec.h`.
 pub(crate) const CUDA_VIDEO_CODEC_MPEG1: CudaVideoCodec = 0;
