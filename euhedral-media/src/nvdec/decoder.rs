@@ -1634,11 +1634,14 @@ impl VideoDecoder for NvdecDecoder {
     /// and its pts comes out once, as `Picture` or `Corrupt`. An H.264 or HEVC packet holding
     /// several pictures gives the first of them to be displayed as `Picture`, then one `Corrupt`
     /// for each further picture, all under the packet's pts, whatever the decode order; a further
-    /// picture that was itself damaged can come out before the `Picture`. The two fields of one
-    /// H.264 frame are one picture; HEVC codes each field as a picture of its own. An AV1 or VP9 packet that shows several frames gives the
-    /// first, then one `Corrupt` under its pts for each further one. A VP9 packet that shows an
-    /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone; in a
-    /// superframe, a frame shown again counts as one of the packet's shown frames, in packet order.
+    /// picture that was itself damaged can come out before the `Picture`, and when the picture
+    /// that comes out first is damaged (its decode failed, or its surface was decoded over while
+    /// it was queued) the packet gives no `Picture`. The two fields of one H.264 frame are one
+    /// picture; HEVC codes each field as a picture of its own. An AV1 or VP9 packet that shows
+    /// several frames gives the first, then one `Corrupt` under its pts for each further one. A
+    /// VP9 packet that shows an earlier frame again gives that frame under its pts, or `Corrupt`
+    /// when the frame is gone; in a superframe, a frame shown again counts as one of the packet's
+    /// shown frames, in packet order.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -2183,12 +2186,6 @@ unsafe extern "system" fn decode_callback(
             // frame keeps the frame's state.
             let previous = st.surface_states[slot];
             let kept = second_field && previous != SurfaceState::Closed;
-            if let SurfaceState::OpenMulti(pts, first) = previous
-                && !kept
-                && first == slot
-            {
-                demote_multi_pictures(&mut st.surface_states, pts, first);
-            }
             let next = if st.closing_partial {
                 // A partial further picture of a packet is reported under the packet's pts.
                 match st.parsing_packet {
@@ -2213,6 +2210,12 @@ unsafe extern "system" fn decode_callback(
                     _ => SurfaceState::Open,
                 }
             };
+            if let SurfaceState::OpenMulti(pts, first) = previous
+                && first == slot
+                && next != previous
+            {
+                demote_multi_pictures(&mut st.surface_states, pts, first);
+            }
             st.surface_states[slot] = next;
         }
         1
