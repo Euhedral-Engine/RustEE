@@ -2027,7 +2027,7 @@ fn run_busy_promise(
 /// pending after each call (also right after a flush), and a caller that calls `advance` only
 /// while `pending_decodes > 0` gets `EndOfStream`. Runs H.264 whole and in 16-byte slices, the
 /// VP9 alt-ref and show-again streams, and a VP9 superframe of two shown frames (the second comes
-/// out as `Corrupt`), each with one queued decode and with the default queue, and with `advance`
+/// out as `Corrupt`), each with one and four queued decodes, and with `advance`
 /// on `Busy` only or also after each packet.
 #[test]
 fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
@@ -2048,13 +2048,14 @@ fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
     };
     let show_existing = ivf_packets(VP9_SHOW_EXISTING_IVF);
     assert!(
-        vp9_superframe_sizes(&show_existing[1].1).is_none()
-            && vp9_superframe_sizes(&show_existing[2].1).is_none(),
-        "packets 1 and 2 of the show-again fixture are single frames"
+        vp9_superframe_sizes(&show_existing[2].1).is_none()
+            && vp9_superframe_sizes(&show_existing[4].1).is_none(),
+        "packets 2 and 4 of the show-again fixture are single frames"
     );
+    // Packet 3 only shows a frame again, so packet 4 decodes the same after packet 2.
     let mut two_shown = show_existing.clone();
-    two_shown[1].1 = vp9_superframe_of(&[&show_existing[1].1, &show_existing[2].1]);
-    two_shown.remove(2);
+    two_shown[2].1 = vp9_superframe_of(&[&show_existing[2].1, &show_existing[4].1]);
+    two_shown.drain(3..5);
     let streams = [
         ("H.264", &h264_format_64x64(), &h264, 1 << 20),
         ("H.264 in slices", &h264_format_64x64(), &h264, 16),
@@ -2069,7 +2070,7 @@ fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
     ];
     let mut refusals = 0;
     for (name, fmt, packets, parse_slice_bytes) in streams {
-        for max_queued_decodes in [1, NvdecConfig::default().max_queued_decodes] {
+        for max_queued_decodes in [1, 4] {
             for advance_after_feed in [false, true] {
                 let run = PromiseRun {
                     max_queued_decodes,
