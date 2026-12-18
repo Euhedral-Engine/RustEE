@@ -4,12 +4,12 @@ RustEE builds and tests identically under Cargo and Bazel (`9.3.3`). Bazel drive
 
 ## Toolchain Pinning
 
-Rust `1.99.1` (`edition = "2024"`, `resolver = "3"`, `profile = "default"`) is pinned in four places across three files, verified on every test run by [`euhedral-hashing/tests/toolchain_pin.rs`](../../../euhedral-hashing/tests/toolchain_pin.rs):
+Rust `1.100.1` (`edition = "2024"`, `resolver = "3"`, `profile = "default"`) is pinned in four places across three files, verified on every test run by [`euhedral-hashing/tests/toolchain_pin.rs`](../../../euhedral-hashing/tests/toolchain_pin.rs):
 
-1. [`mise.toml`](../../../mise.toml): `rust = { version = "1.99.1", profile = "default" }`
-2. [`rust-toolchain.toml`](../../../rust-toolchain.toml): `channel = "1.99.1"`, `profile = "default"`
-3. [`MODULE.bazel`](../../../MODULE.bazel): `rust.toolchain(versions = ["1.99.1"])`
-4. [`MODULE.bazel`](../../../MODULE.bazel): `rust_host_tools.host_tools(name = "rust_host_tools_pinned", version = "1.99.1")`, referenced by `crate.from_cargo(host_tools = "@rust_host_tools_pinned", ...)`
+1. [`mise.toml`](../../../mise.toml): `rust = { version = "1.100.1", profile = "default" }`
+2. [`rust-toolchain.toml`](../../../rust-toolchain.toml): `channel = "1.100.1"`, `profile = "default"`
+3. [`MODULE.bazel`](../../../MODULE.bazel): `rust.toolchain(versions = ["1.100.1"])`
+4. [`MODULE.bazel`](../../../MODULE.bazel): `rust_host_tools.host_tools(name = "rust_host_tools_pinned", version = "1.100.1")`, referenced by `crate.from_cargo(host_tools = "@rust_host_tools_pinned", ...)`
 
 Bumping the Rust toolchain requires updating all four locations and running `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`. Miri jobs override `rust-toolchain.toml` via the `RUSTUP_TOOLCHAIN` environment variable read from [`scripts/ci/miri-toolchain`](../../../scripts/ci/miri-toolchain).
 

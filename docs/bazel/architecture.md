@@ -266,7 +266,7 @@ C10 says rules_rust follows `rust-toolchain.toml`. RustEE adds one at the root:
 
 ```toml
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 profile = "default"
 ```
 
@@ -611,7 +611,7 @@ Three things follow from how Bazel loads a non-root module:
 - Targets are named with underscores: `@euhedral_rustee//euhedral-core:euhedral_core`. The consumer's build resolves the
   third-party crates from this repository's `cargo-bazel-lock.json`; it does not run crate_universe's repin.
 - rules_rust takes the Rust toolchain from the root module only: the consumer's build uses the toolchain its own
-  `MODULE.bazel` registers, not RustEE's pin (1.99.1). A consumer that needs RustEE's compiler registers the same version.
+  `MODULE.bazel` registers, not RustEE's pin (1.100.1). A consumer that needs RustEE's compiler registers the same version.
 
 ## Proposed changes to forge's CONTRACTS.md
 

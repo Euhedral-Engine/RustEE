@@ -57,7 +57,7 @@ mise exec -- cargo doc --no-deps --workspace --open
 
 ## Build and test
 
-The toolchain is pinned in [`mise.toml`](mise.toml) (Rust 1.99.1 with rustfmt and Clippy). With
+The toolchain is pinned in [`mise.toml`](mise.toml) (Rust 1.100.1 with rustfmt and Clippy). With
 [mise](https://mise.jdx.dev) installed:
 
 ```sh
