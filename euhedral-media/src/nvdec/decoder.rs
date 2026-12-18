@@ -143,6 +143,8 @@ struct PendingFeed {
     data: Vec<u8>,
     offset: usize,
     pts: i64,
+    // `decodes_submitted` when the packet was fed.
+    decodes_before: u64,
 }
 
 /// Guard wrapper used only when [`NvdecDecoder`] is paired with a custom `Arc<dyn SurfacePool>`
@@ -704,7 +706,6 @@ impl NvdecDecoder {
             flags |= CUVID_PKT_ENDOFPICTURE;
         }
         let first_offset = pending.offset;
-        let decodes_before = self.state.decodes_submitted;
         let parsed = self.parse_chunk(&pending.data[pending.offset..end], flags, pending.pts);
         pending.offset = end;
         if !is_last && parsed.is_ok() {
@@ -712,12 +713,11 @@ impl NvdecDecoder {
             return Ok(());
         }
         if let Err(err) = parsed {
-            // A later slice failed after the packet was accepted: report it as corrupt unless its
-            // picture was submitted, by the slice or as a closed partial picture (which comes out
-            // as corrupt itself). A pending end of stream is still sent.
+            // A later slice of an accepted packet failed: it is corrupt unless a picture of it was
+            // submitted. A pending end of stream is still sent.
             if first_offset > 0 {
                 self.close_partial_picture();
-                if self.state.decodes_submitted == decodes_before {
+                if self.state.decodes_submitted == pending.decodes_before {
                     out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
                 }
                 if self.eos_after_feed {
@@ -725,6 +725,9 @@ impl NvdecDecoder {
                     if !self.eos_sent && self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0).is_ok() {
                         self.eos_sent = true;
                     }
+                }
+                if !is_terminal(&err) {
+                    return Ok(());
                 }
             }
             return Err(err);
@@ -1158,11 +1161,7 @@ impl NvdecDecoder {
         }
     }
 
-    /// Closes the picture the parser holds partially after abandoned slices or a failed parse: a
-    /// DISCONTINUITY submits it for decode under its own pts (and does nothing when none is held),
-    /// so a later packet's parse can neither submit it nor be blamed for it. The closed picture
-    /// counts as submitted and comes out as `Corrupt`. Callers read `decodes_submitted` after this
-    /// call. Best effort.
+    /// Submits a picture the parser holds from part of a packet, so it comes out as `Corrupt`.
     fn close_partial_picture(&mut self) {
         if self.parser.is_null() || self.is_poisoned() {
             return;
@@ -1558,6 +1557,7 @@ impl VideoDecoder for NvdecDecoder {
         }
 
         let decodes_before = self.state.decodes_submitted;
+        let displayed_before = self.state.displayed.len();
         let payload_len = if use_scratch {
             self.framing_scratch.len()
         } else {
@@ -1565,12 +1565,12 @@ impl VideoDecoder for NvdecDecoder {
         };
 
         // The AV1 parser fails on a temporal unit cut short, so AV1 packets are parsed whole.
-        let whole = self
+        let av1 = self
             .state
             .format
             .as_ref()
             .is_some_and(|format| format.codec == VideoCodec::Av1);
-        if whole || payload_len <= self.state.config.parse_slice_bytes {
+        if av1 || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
             let result = if use_scratch {
                 let bytes = std::mem::take(&mut self.framing_scratch);
@@ -1582,9 +1582,19 @@ impl VideoDecoder for NvdecDecoder {
             };
             if let Err(err) = result {
                 self.close_partial_picture();
-                let submitted = self.state.decodes_submitted != decodes_before;
-                if !submitted {
+                if self.state.decodes_submitted == decodes_before {
                     return Err((packet, err));
+                }
+                // An AV1 frame is shown in the parse that decodes it, so a decode without a
+                // display of this pts was a hidden frame and the packet's own picture is lost.
+                let shown = self
+                    .state
+                    .displayed
+                    .iter()
+                    .skip(displayed_before)
+                    .any(|d| d.pts == packet.pts.ticks());
+                if av1 && !shown {
+                    out.push(DecodeOutput::Corrupt(packet.pts));
                 }
                 report_accepted_error(err, out);
             }
@@ -1601,6 +1611,7 @@ impl VideoDecoder for NvdecDecoder {
             data,
             offset: 0,
             pts: packet.pts.ticks(),
+            decodes_before,
         });
         if let Err(err) = self.feed_pending_slice(out) {
             self.close_partial_picture();
@@ -2632,12 +2643,17 @@ fn classify_parse_error(gpu: &CudaGpu, call: &'static str, code: CuResult) -> Me
 /// Reports an error of a packet that was accepted. Only a terminal error reaches the caller as
 /// `Failed`; any other error is covered by the packet's own picture output.
 fn report_accepted_error(err: MediaError, out: &mut Vec<DecodeOutput>) {
-    if matches!(
-        err,
-        MediaError::DeviceLost(_) | MediaError::Unsupported(_) | MediaError::InvalidConfig(_)
-    ) {
+    if is_terminal(&err) {
         out.push(DecodeOutput::Failed(err));
     }
+}
+
+/// Whether `err` ends the stream rather than one packet.
+fn is_terminal(err: &MediaError) -> bool {
+    matches!(
+        err,
+        MediaError::DeviceLost(_) | MediaError::Unsupported(_) | MediaError::InvalidConfig(_)
+    )
 }
 
 fn cuda_error_to_media(gpu: &CudaGpu, err: CudaError) -> MediaError {
