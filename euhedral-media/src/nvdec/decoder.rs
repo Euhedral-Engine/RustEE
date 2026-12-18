@@ -312,9 +312,22 @@ enum SurfaceState {
     Open,
     // Open with a picture built from part of a packet: it comes out as `Corrupt`.
     OpenPartial,
-    // Open with a further picture of the H.264 or HEVC packet with this pts: it comes out as
-    // `Corrupt` under that pts.
+    // Open with a partial further picture of the H.264 or HEVC packet with this pts: it comes out
+    // as `Corrupt` under that pts.
     OpenExtra(i64),
+    // Open with one of several pictures of the H.264 or HEVC packet with this pts, tracked in
+    // `MultiPacket`: the first of them to be displayed is the packet's `Picture`, the others
+    // come out as `Corrupt` under that pts.
+    OpenMulti(i64),
+}
+
+/// The pictures of one H.264 or HEVC packet that holds several and are not displayed yet.
+#[derive(Clone, Copy, Debug)]
+struct MultiPacket {
+    pts: i64,
+    pending: u32,
+    // A picture of the packet is already displayed, so the others are `Corrupt`.
+    shown: bool,
 }
 
 /// The H.264 or HEVC packet being parsed and how many pictures it has started.
@@ -322,6 +335,7 @@ enum SurfaceState {
 struct ParsingPacket {
     pts: i64,
     pictures: u32,
+    first_surface: Option<c_int>,
 }
 
 /// State accessed by parser callbacks during `cuvidParseVideoData`.
@@ -345,6 +359,9 @@ struct CallbackState {
     closing_partial: bool,
     // Set while an H.264 or HEVC packet is parsed, over all its slices.
     parsing_packet: Option<ParsingPacket>,
+    // The packets with several pictures, until each picture is displayed; cleared with
+    // `surface_states`.
+    multi_packets: Vec<MultiPacket>,
     // The decode surface in each VP9 reference slot, for frames shown again; `None` when unknown.
     vp9_slots: [Option<c_int>; 8],
     // Decode submissions so far; tells whether one parse started a decode.
@@ -514,6 +531,7 @@ impl NvdecDecoder {
                 surface_states: Vec::new(),
                 closing_partial: false,
                 parsing_packet: None,
+                multi_packets: Vec::new(),
                 vp9_slots: [None; 8],
                 decodes_submitted: 0,
                 status_unsupported: false,
@@ -1519,6 +1537,7 @@ impl VideoDecoder for NvdecDecoder {
             surface_states: Vec::new(),
             closing_partial: false,
             parsing_packet: None,
+            multi_packets: Vec::new(),
             vp9_slots: [None; 8],
             decodes_submitted: 0,
             status_unsupported: false,
@@ -1625,8 +1644,8 @@ impl VideoDecoder for NvdecDecoder {
 
     /// An error after a picture was submitted for decode is not a refusal: the packet is accepted
     /// and its pts comes out once, as `Picture` or `Corrupt`. An H.264 or HEVC packet holding
-    /// several pictures gives its first picture, then one `Corrupt` for each further picture, all
-    /// under the packet's pts. The two fields of one H.264 frame are one picture; HEVC codes each
+    /// several pictures gives the first of them to be displayed as `Picture`, then one `Corrupt`
+    /// for each further picture, all under the packet's pts, whatever the decode order. The two fields of one H.264 frame are one picture; HEVC codes each
     /// field as a picture of its own. An AV1 or VP9 packet that shows several frames gives the
     /// first, then one `Corrupt` under its pts for each further one. A VP9 packet that shows an
     /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone; in a
@@ -1716,6 +1735,7 @@ impl VideoDecoder for NvdecDecoder {
             .then_some(ParsingPacket {
                 pts: packet.pts.ticks(),
                 pictures: 0,
+                first_surface: None,
             });
         if shows_in_parse || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
@@ -1864,6 +1884,7 @@ impl VideoDecoder for NvdecDecoder {
         {
             self.eos_emitted = true;
             self.state.surface_states.clear();
+            self.state.multi_packets.clear();
             out.push(DecodeOutput::EndOfStream);
         }
         Ok(())
@@ -1901,6 +1922,7 @@ impl VideoDecoder for NvdecDecoder {
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
         self.state.surface_states.clear();
+        self.state.multi_packets.clear();
         // Jobs still decoding keep filling the queue, and `pending_decodes` counts them, until
         // `advance` retires them.
         self.state.parsing_packet = None;
@@ -2173,30 +2195,96 @@ unsafe extern "system" fn decode_callback(
             // A new picture into the surface replaces whatever it held; the second field of a
             // frame keeps the frame's state.
             let previous = st.surface_states[slot];
-            st.surface_states[slot] = if st.closing_partial {
+            let kept = second_field && previous != SurfaceState::Closed;
+            if !kept {
+                release_multi_picture(&mut st.multi_packets, previous);
+            }
+            let next = if st.closing_partial {
                 // A partial further picture of a packet is reported under the packet's pts.
                 match st.parsing_packet {
                     Some(packet) if packet.pictures > 0 => SurfaceState::OpenExtra(packet.pts),
                     _ => SurfaceState::OpenPartial,
                 }
-            } else if second_field && previous != SurfaceState::Closed {
+            } else if kept {
                 previous
             } else {
                 match st.parsing_packet.as_mut() {
                     Some(packet) if !second_field => {
                         packet.pictures += 1;
-                        if packet.pictures > 1 {
-                            SurfaceState::OpenExtra(packet.pts)
-                        } else {
+                        let (pts, pictures) = (packet.pts, packet.pictures);
+                        if pictures == 1 {
+                            packet.first_surface = Some(surface);
                             SurfaceState::Open
+                        } else {
+                            let first = packet.first_surface;
+                            join_multi_picture(st, pts, pictures == 2, first)
                         }
                     }
                     _ => SurfaceState::Open,
                 }
             };
+            st.surface_states[slot] = next;
         }
         1
     })
+}
+
+/// Adds a further picture to the packet with `pts`. When it is the second picture and the first is
+/// still waiting for display, the first is tracked as part of the packet too; otherwise a picture
+/// of the packet is already displayed.
+fn join_multi_picture(
+    st: &mut CallbackState,
+    pts: i64,
+    second_picture: bool,
+    first_surface: Option<c_int>,
+) -> SurfaceState {
+    let first = first_surface
+        .and_then(|surface| usize::try_from(surface).ok())
+        .and_then(|index| st.surface_states.get_mut(index))
+        .filter(|state| second_picture && **state == SurfaceState::Open);
+    let first_waits = first.is_some();
+    if let Some(first) = first {
+        *first = SurfaceState::OpenMulti(pts);
+    }
+    let index = st
+        .multi_packets
+        .iter()
+        .position(|packet| packet.pts == pts)
+        .unwrap_or_else(|| {
+            st.multi_packets.push(MultiPacket {
+                pts,
+                pending: 0,
+                shown: !first_waits,
+            });
+            st.multi_packets.len() - 1
+        });
+    st.multi_packets[index].pending += 1 + u32::from(first_waits);
+    SurfaceState::OpenMulti(pts)
+}
+
+/// Takes one waiting picture off its packet; returns whether a picture of the packet was displayed
+/// before it, and forgets the packet with its last picture.
+fn display_multi_picture(packets: &mut Vec<MultiPacket>, pts: i64) -> bool {
+    let Some(index) = packets.iter().position(|packet| packet.pts == pts) else {
+        return true;
+    };
+    let shown = std::mem::replace(&mut packets[index].shown, true);
+    release_multi_picture(packets, SurfaceState::OpenMulti(pts));
+    shown
+}
+
+/// Forgets a waiting picture of a packet that is replaced without being displayed.
+fn release_multi_picture(packets: &mut Vec<MultiPacket>, state: SurfaceState) {
+    let SurfaceState::OpenMulti(pts) = state else {
+        return;
+    };
+    let Some(index) = packets.iter().position(|packet| packet.pts == pts) else {
+        return;
+    };
+    packets[index].pending -= 1;
+    if packets[index].pending == 0 {
+        packets.swap_remove(index);
+    }
 }
 
 /// The bitstream of the picture the parser submits.
@@ -2259,6 +2347,9 @@ unsafe extern "system" fn display_callback(
         let (pts, overwritten) = match surface_state {
             SurfaceState::OpenPartial => (disp.timestamp, true),
             SurfaceState::OpenExtra(pts) => (pts, true),
+            SurfaceState::OpenMulti(pts) => {
+                (pts, display_multi_picture(&mut st.multi_packets, pts))
+            }
             SurfaceState::Closed | SurfaceState::Open => (disp.timestamp, false),
         };
         st.displayed.push_back(DisplayedPicture {
@@ -2377,6 +2468,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         st.stream_format = None;
         st.decoding.clear();
         st.surface_states.clear();
+        st.multi_packets.clear();
     }
 
     let caps = query_decoder_caps(

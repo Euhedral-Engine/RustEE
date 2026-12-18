@@ -85,6 +85,11 @@ pub trait VideoDecoder: Send {
     /// Refuses with [`MediaError::Busy`] only while [`DecodeWaits::pending_decodes`] is above 0,
     /// so calling `advance` until room opens never stalls while the caller releases its output
     /// surfaces.
+    ///
+    /// A packet that holds several pictures gives `Picture(pts)` first and then one
+    /// `Corrupt(pts)` for each further picture, on every codec: for one packet, `Picture` comes
+    /// out before every `Corrupt`. The outputs of different packets can interleave in display
+    /// order, and a packet whose only picture is damaged gives `Corrupt(pts)` with no `Picture`.
     fn feed(
         &mut self,
         packet: EncodedPacket,

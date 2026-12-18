@@ -2125,3 +2125,126 @@ fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
         }
     }
 }
+
+const H264_BFRAMES: &[u8] = include_bytes!("fixtures/h264_bframes_64x64.h264");
+const HEVC_BFRAMES: &[u8] = include_bytes!("fixtures/hevc_bframes_144x144.hevc");
+
+/// The access units of an Annex-B stream, each starting at its access unit delimiter (`is_aud`
+/// reads the NAL header byte).
+fn access_units(stream: &[u8], is_aud: impl Fn(u8) -> bool) -> Vec<Vec<u8>> {
+    let mut starts: Vec<usize> = stream
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| w[..3] == [0, 0, 1] && is_aud(w[3]))
+        .map(|(at, _)| {
+            if at > 0 && stream[at - 1] == 0 {
+                at - 1
+            } else {
+                at
+            }
+        })
+        .collect();
+    starts.push(stream.len());
+    starts
+        .windows(2)
+        .map(|w| stream[w[0]..w[1]].to_vec())
+        .collect()
+}
+
+/// The pictures of `stream` (fixture streams of 7 pictures, `I B P B P B P` in display order, so
+/// `I P B P B P B` in decode order) are fed as the first access unit alone, then each P with the
+/// B that displays before it: packet pts `1000 * (n + 1)`. Every packet after the first holds two
+/// pictures and the second one decoded displays first.
+fn decode_joined_pairs(
+    fmt: &VideoFormat,
+    stream: &[u8],
+    is_aud: impl Fn(u8) -> bool,
+) -> Option<Vec<Shown>> {
+    let units = access_units(stream, is_aud);
+    assert_eq!(units.len(), 7, "the fixture has 7 access units");
+    let mut packets = vec![(1000, units[0].clone())];
+    for (n, pair) in units[1..].chunks(2).enumerate() {
+        packets.push((1000 * (n as i64 + 2), pair.concat()));
+    }
+    let Vp9Session { mut session, .. } = open_session(fmt, NvdecConfig::default(), 4)?;
+    let mut out = Vec::new();
+    let mut shown = Vec::new();
+    let mut ended = false;
+    let mut collect = |out: &mut Vec<DecodeOutput>| {
+        for item in out.drain(..) {
+            match item {
+                DecodeOutput::Picture(pic) => shown.push(Shown::Picture(pic.pts.0)),
+                DecodeOutput::Corrupt(pts) => shown.push(Shown::Corrupt(pts.0)),
+                DecodeOutput::EndOfStream => ended = true,
+                other => panic!("unexpected decode output {other:?}"),
+            }
+        }
+        ended
+    };
+    for (index, (pts, data)) in packets.iter().enumerate() {
+        let mut pending = Some(packet(data, *pts, index == 0));
+        wait_for("NVDEC to take a packet", || {
+            match session.feed(pending.take().expect("pending packet"), &mut out) {
+                Ok(()) => true,
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    session.advance(&mut out).expect("advance after Busy");
+                    collect(&mut out);
+                    false
+                }
+                Err((_, err)) => panic!("feed packet {pts}: {err}"),
+            }
+        });
+        collect(&mut out);
+    }
+    session.end_of_stream(&mut out).expect("end of stream");
+    collect(&mut out);
+    wait_for("the end of stream", || {
+        session.advance(&mut out).expect("advance");
+        collect(&mut out)
+    });
+    Some(shown)
+}
+
+/// A packet that holds a P picture and the B picture displayed before it gives `Picture(pts)`, then
+/// `Corrupt(pts)`: the first picture to come out is the `Picture`, not the first one decoded.
+#[test]
+fn nvdec_packet_with_a_picture_displayed_before_its_first_decoded_picture_gives_picture_first() {
+    let hevc = VideoFormat {
+        codec: VideoCodec::Hevc,
+        width: 144,
+        height: 144,
+        ..h264_format_64x64()
+    };
+    let streams = [
+        (
+            h264_format_64x64(),
+            H264_BFRAMES,
+            (|b| b & 31 == 9) as fn(u8) -> bool,
+        ),
+        (hevc, HEVC_BFRAMES, |b| (b >> 1) & 63 == 35),
+    ];
+    for (fmt, stream, is_aud) in streams {
+        let codec = fmt.codec;
+        let Some(shown) = decode_joined_pairs(&fmt, stream, is_aud) else {
+            return;
+        };
+        for pts in [1000, 2000, 3000, 4000] {
+            let own: Vec<Shown> = shown
+                .iter()
+                .copied()
+                .filter(|s| matches!(s, Shown::Picture(p) | Shown::Corrupt(p) if *p == pts))
+                .collect();
+            let expected: &[Shown] = if pts == 1000 {
+                &[Shown::Picture(pts)]
+            } else {
+                &[Shown::Picture(pts), Shown::Corrupt(pts)]
+            };
+            assert_eq!(
+                own, expected,
+                "{codec:?} outputs of packet {pts}: {shown:?}"
+            );
+        }
+        assert_eq!(shown.len(), 7, "{codec:?} outputs: {shown:?}");
+    }
+}
