@@ -165,10 +165,12 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-The closable count (`ClosableCount` and `Leaving`) is proven with [Verus](https://github.com/verus-lang/verus): once closed it stays closed, the count never includes entries that left, `close_if_empty` closes only an empty open count, a guard gives back exactly what it holds, and a verified caller cannot leave more than it entered (other callers keep the debug-build check). The proof assumes fewer than 2^63 entries, that `CachePadded` hands back its value, and that a dropped guard runs `drop` once, also on a panic. To check it, install the Verus release named in `scripts/ci/verus-version` and run:
+The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus). Proven: once closed it stays closed and later `enter` calls return `false`; an `enter` that returns `false` still counts; `close_if_empty` closes only an open count with no entry in and reports truthfully; `leave` takes off exactly what it is given; `count` is at least the entries the caller holds and below 2^63; a guard leaves exactly the entries it holds. Tests check, and the proof does not state, that `count` leaves out entries that left, and that `Leaving::keep` keeps the entries it held.
+
+The proof assumes: callers leave at most what they entered (debug builds check it) and add to a guard only what they entered; fewer than 2^63 entries are in at once; `CachePadded` hands back the value it wraps; the atomics are sequentially consistent; and a dropped guard runs `drop` once, also on a panic. To check it, install the Verus release named in `scripts/ci/verus-version` and run:
 
 ```sh
-cargo verus verify -p euhedral-data-structures --features verus
+cargo verus verify --locked -p euhedral-data-structures --features verus
 ```
 
 ## Build and test

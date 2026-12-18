@@ -438,7 +438,7 @@ jobs:
 
       # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crate.
       - name: Verify euhedral-data-structures
-        run: cargo verus verify -p euhedral-data-structures --features verus
+        run: cargo verus verify --locked -p euhedral-data-structures --features verus
 
       - name: Cancel the run (github)
         if: failure()

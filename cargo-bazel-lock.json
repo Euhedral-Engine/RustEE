@@ -1,5 +1,5 @@
 {
-  "checksum": "981c952dd91211e904c8f0c6c9ac65684fdd8b6c557d7904b7d1ac8f2957326c",
+  "checksum": "c831c5b1f3a3d47dde0250c108c6840b59efa898a9c750ef20e1985b3a86357c",
   "conditions": {
     "aarch64-linux-android": [
       "aarch64-linux-android"
@@ -741,15 +741,8 @@
     },
     "euhedral-data-structures 0.1.0": {
       "common_attrs": {
-        "crate_features": [
-          "default"
-        ],
         "deps": {
           "common": [
-            {
-              "id": "verus_builtin 0.0.0-2026-12-13-1030",
-              "target": "verus_builtin"
-            },
             {
               "id": "vstd 0.0.0-2026-12-13-1030",
               "target": "vstd"
@@ -4802,7 +4795,6 @@
     "rustls 0.23.46",
     "rustls-pki-types 1.16.0",
     "rustls-webpki 0.103.17",
-    "verus_builtin 0.0.0-2026-12-13-1030",
     "vstd 0.0.0-2026-12-13-1030",
     "windows-sys 0.61.2"
   ],
