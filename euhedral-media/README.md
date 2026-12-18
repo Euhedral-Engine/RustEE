@@ -12,7 +12,7 @@ Backend-neutral video and audio media primitives for RustEE.
 | `BitstreamFraming`, `coded_size`, `OpenGopFilter` | Codec configuration record parsing (`avcC`, `hvcC`, `av1C`, Annex-B), H.264/HEVC SPS coded-size parsing, and open-GOP leading-picture filtering. | `BitstreamFraming`: `Send + Sync`; `OpenGopFilter`: `Send + Sync` (`&mut self`) |
 | `Vp9FrameSlots`, `vp9_frame_slots` | Reads which reference slots a VP9 frame header refreshes, or which slot it shows again. | `Vp9FrameSlots`: `Send + Sync` (`Copy`); `vp9_frame_slots`: free function |
 | `vp9_superframe_sizes` | Reads the sizes of the frames in a VP9 superframe from its index. | free function |
-| `vp9_drop_show_existing` | Rewrites a VP9 superframe without its frames that show a slot again. | free function |
+| `vp9_superframe_frames` | Splits a VP9 superframe into its frames. | free function |
 | `BitReader`, `unescape_rbsp` (`bitstream`) | `unescape_rbsp` removes the emulation prevention bytes of an H.264 or HEVC NAL unit payload; `BitReader` reads its bits most significant first, with Exp-Golomb codes, and `bit_position()` gives the bits read so far. | `BitReader`: plain value, one owner through `&mut self`; `unescape_rbsp`: free function |
 | `CompletionClock`, `CompletionClockConfig` | Deterministic predictor for hardware encode/decode completion deadlines using caller-supplied instants. | `Send + Sync` (`&mut self`) |
 | `SurfacePool`, `SurfacePoolSpec`, `SurfaceLayout`, `SurfaceMemory`, `SurfaceGuard`, `VideoSurface` | Fixed-capacity video surface pool seam built on `euhedral-memory`'s `PitchedLayout`. | `Send + Sync` |

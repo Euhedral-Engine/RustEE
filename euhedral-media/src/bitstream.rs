@@ -494,7 +494,8 @@ impl<'a> BitReader<'a> {
     }
 }
 
-/// What a VP9 frame header does with the eight reference slots.
+/// What a VP9 frame header does with the eight reference slots. A plain value, safe to share
+/// between threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vp9FrameSlots {
     /// Shows the frame held in this slot (0 to 7) again and decodes nothing.
@@ -505,7 +506,7 @@ pub enum Vp9FrameSlots {
 
 /// Reads the reference slot use from the uncompressed header at the start of one VP9 frame (not a
 /// superframe index). Returns `None` when `frame` is not a VP9 frame header or ends inside the part
-/// read.
+/// read. A pure function, safe to call from any thread.
 #[must_use]
 pub fn vp9_frame_slots(frame: &[u8]) -> Option<Vp9FrameSlots> {
     const SYNC_CODE: u32 = 0x49_83_42;
@@ -555,7 +556,7 @@ pub fn vp9_frame_slots(frame: &[u8]) -> Option<Vp9FrameSlots> {
 }
 
 /// The sizes of the frames in a VP9 superframe, read from the index at its end; `None` when
-/// `packet` ends in no superframe index.
+/// `packet` ends in no superframe index. A pure function, safe to call from any thread.
 #[must_use]
 pub fn vp9_superframe_sizes(packet: &[u8]) -> Option<impl Iterator<Item = usize> + '_> {
     let marker = *packet.last()?;
@@ -579,51 +580,19 @@ pub fn vp9_superframe_sizes(packet: &[u8]) -> Option<impl Iterator<Item = usize>
     )
 }
 
-/// Writes the VP9 superframe `packet` to `out` without its frames that show a slot again: as a
-/// superframe when several frames are left, as one frame when one is, and empty when none is.
-/// Returns the slot the last frame shows again, or `Some(None)` when the last frame decodes one.
-/// Returns `None` and leaves `out` alone when `packet` has no superframe index, its frames overrun
-/// it, or none of them shows a slot again.
+/// The frames of a VP9 superframe, in order; `None` when `packet` ends in no superframe index or
+/// its frames overrun the bytes before the index. A pure function, safe to call from any thread.
 #[must_use]
-pub fn vp9_drop_show_existing(packet: &[u8], out: &mut Vec<u8>) -> Option<Option<u8>> {
-    let sizes = vp9_superframe_sizes(packet)?;
-    let marker = packet[packet.len() - 1];
-    let bytes = usize::from((marker >> 3) & 0x03) + 1;
-    let frames = usize::from(marker & 0x07) + 1;
-    let body = &packet[..packet.len() - 2 - bytes * frames];
-    let mut kept = [(0, 0); 8];
-    let mut kept_count = 0;
-    let mut last_slot = None;
-    let mut start = 0_usize;
-    for size in sizes {
-        let frame = body.get(start..start.checked_add(size)?)?;
-        last_slot = match vp9_frame_slots(frame) {
-            Some(Vp9FrameSlots::ShowExisting(slot)) => Some(slot),
-            _ => {
-                kept[kept_count] = (start, size);
-                kept_count += 1;
-                None
-            }
-        };
-        start += size;
-    }
-    if kept_count == frames {
-        return None;
-    }
-    out.clear();
-    for &(start, size) in &kept[..kept_count] {
-        out.extend_from_slice(&body[start..start + size]);
-    }
-    if kept_count > 1 {
-        // `kept_count` is 2 to 7 here, so the frame count fits the marker's three bits.
-        let new_marker = (marker & 0xF8) | (kept_count - 1) as u8;
-        out.push(new_marker);
-        for &(_, size) in &kept[..kept_count] {
-            out.extend_from_slice(&size.to_le_bytes()[..bytes]);
-        }
-        out.push(new_marker);
-    }
-    Some(last_slot)
+pub fn vp9_superframe_frames(packet: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    let marker = *packet.last()?;
+    let index_len = 2 + (usize::from((marker >> 3) & 0x03) + 1) * (usize::from(marker & 0x07) + 1);
+    let total = vp9_superframe_sizes(packet)?.try_fold(0_usize, usize::checked_add)?;
+    let mut rest = packet[..packet.len() - index_len].get(..total)?;
+    Some(vp9_superframe_sizes(packet)?.map(move |size| {
+        let (frame, tail) = rest.split_at(size);
+        rest = tail;
+        frame
+    }))
 }
 
 fn parse_h264_sps_coded_size(rbsp: &[u8]) -> Option<(u32, u32)> {

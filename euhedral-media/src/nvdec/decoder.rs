@@ -23,7 +23,7 @@ use euhedral_memory::backend::Reaper;
 use euhedral_memory::cuda::{CUDA_ERROR_OUT_OF_MEMORY, CuResult, CudaError};
 
 use crate::bitstream::{
-    BitstreamFraming, Vp9FrameSlots, vp9_drop_show_existing, vp9_frame_slots, vp9_superframe_sizes,
+    BitstreamFraming, Vp9FrameSlots, vp9_frame_slots, vp9_superframe_frames, vp9_superframe_sizes,
 };
 use crate::completion_clock::CompletionClock;
 use crate::decode::{DecodeOutput, DecodeProbe, DecodeWaits, DecodedPicture, VideoDecoder};
@@ -378,8 +378,6 @@ pub struct NvdecDecoder {
     pool: SurfacePoolHandle,
     framing: Option<BitstreamFraming>,
     framing_scratch: Vec<u8>,
-    /// A VP9 superframe without its frames that show a slot again.
-    vp9_scratch: Vec<u8>,
     parser: CuVideoParser,
     state: CallbackState,
     // Heap-allocated stable address passed as `CUVIDPARSERPARAMS::pUserData`.
@@ -499,7 +497,6 @@ impl NvdecDecoder {
             pool,
             framing: None,
             framing_scratch: Vec::new(),
-            vp9_scratch: Vec::new(),
             parser: std::ptr::null_mut(),
             state: CallbackState {
                 cuvid,
@@ -1222,11 +1219,12 @@ impl NvdecDecoder {
 
     /// Queues the surface in VP9 reference `slot` for display under `pts`; it comes out as `Corrupt`
     /// when the slot holds no known frame or the surface is decoded into again before its copy.
-    fn show_vp9_slot(&mut self, slot: u8, pts: i64, out: &mut Vec<DecodeOutput>) {
+    /// Returns `false` when there is no decoder yet and `Corrupt(pts)` went to `out` instead.
+    fn show_vp9_slot(&mut self, slot: u8, pts: i64, out: &mut Vec<DecodeOutput>) -> bool {
         let st = &mut self.state;
         let (Some(decoder), Some(format)) = (st.decoder.clone(), st.stream_format) else {
             out.push(DecodeOutput::Corrupt(Timestamp(pts)));
-            return;
+            return false;
         };
         let surface = st.vp9_slots[usize::from(slot)];
         // A hidden frame shown here is closed like one the parser displays.
@@ -1252,6 +1250,7 @@ impl NvdecDecoder {
                     SurfaceState::OpenPartial | SurfaceState::OpenExtra(_)
                 ),
         });
+        true
     }
 
     fn resync_parser(&mut self) -> bool {
@@ -1599,8 +1598,8 @@ impl VideoDecoder for NvdecDecoder {
     /// under the packet's pts. The two fields of one H.264 frame are one picture; HEVC codes each
     /// field as a picture of its own. An AV1 or VP9 packet that shows several frames gives the
     /// first, then one `Corrupt` under its pts for each further one. A VP9 packet that shows an
-    /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone. A
-    /// VP9 superframe holding such a frame shows its last frame, as libvpx does.
+    /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone; in a
+    /// superframe, a frame shown again counts as one of the packet's shown frames, in packet order.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1656,7 +1655,7 @@ impl VideoDecoder for NvdecDecoder {
         let codec = self.state.format.as_ref().map(|format| format.codec);
         let vp9 = codec == Some(VideoCodec::Vp9);
         let shows_in_parse = vp9 || codec == Some(VideoCodec::Av1);
-        let mut dropped_show_existing = None;
+        let mut split_superframe = false;
         if vp9 {
             let payload = if use_scratch {
                 self.framing_scratch.as_slice()
@@ -1670,9 +1669,13 @@ impl VideoDecoder for NvdecDecoder {
                 self.show_vp9_slot(slot, packet.pts.ticks(), out);
                 return Ok(());
             }
-            // Nor does it handle one inside a superframe: such frames are taken out, and a packet
-            // shows its last frame.
-            dropped_show_existing = vp9_drop_show_existing(payload, &mut self.vp9_scratch);
+            // Nor for one inside a superframe: such a packet is parsed a frame at a time, and each
+            // frame shown again is taken from its slot in packet order.
+            split_superframe = vp9_superframe_frames(payload).is_some_and(|mut frames| {
+                frames.any(|frame| {
+                    matches!(vp9_frame_slots(frame), Some(Vp9FrameSlots::ShowExisting(_)))
+                })
+            });
         }
         // H.264 and HEVC pictures are counted per packet: each one after the first is reported
         // damaged under the packet's pts.
@@ -1683,14 +1686,34 @@ impl VideoDecoder for NvdecDecoder {
             });
         if shows_in_parse || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
-            let result = if dropped_show_existing.is_some() {
-                let bytes = std::mem::take(&mut self.vp9_scratch);
-                let res = if bytes.is_empty() {
-                    Ok(())
+            let pts = packet.pts.ticks();
+            let mut shown_again = 0;
+            // Frames shown again before the decoder exists come out as `Corrupt` at once.
+            let mut corrupt_at_once = 0;
+            let result = if split_superframe {
+                let scratch = if use_scratch {
+                    std::mem::take(&mut self.framing_scratch)
                 } else {
-                    self.parse_packet_chunk(&bytes, flags, packet.pts.ticks())
+                    Vec::new()
                 };
-                self.vp9_scratch = bytes;
+                let payload = if use_scratch {
+                    scratch.as_slice()
+                } else {
+                    packet.data.as_slice()
+                };
+                let mut res = Ok(());
+                for frame in vp9_superframe_frames(payload).into_iter().flatten() {
+                    if let Some(Vp9FrameSlots::ShowExisting(slot)) = vp9_frame_slots(frame) {
+                        shown_again += 1;
+                        corrupt_at_once += usize::from(!self.show_vp9_slot(slot, pts, out));
+                    } else if let Err(err) = self.parse_packet_chunk(frame, flags, pts) {
+                        res = Err(err);
+                        break;
+                    }
+                }
+                if use_scratch {
+                    self.framing_scratch = scratch;
+                }
                 res
             } else if use_scratch {
                 let bytes = std::mem::take(&mut self.framing_scratch);
@@ -1704,7 +1727,7 @@ impl VideoDecoder for NvdecDecoder {
                 Ok(()) => None,
                 Err(err) => {
                     self.close_partial_picture();
-                    if self.state.decodes_submitted == decodes_before {
+                    if self.state.decodes_submitted == decodes_before && shown_again == 0 {
                         return Err((packet, err));
                     }
                     Some(err)
@@ -1717,22 +1740,15 @@ impl VideoDecoder for NvdecDecoder {
                 let shown_here = self.state.displayed.iter_mut().skip(displayed_before);
                 for (index, shown) in shown_here.enumerate() {
                     if vp9 || index > 0 {
-                        shown.pts = packet.pts.ticks();
+                        shown.pts = pts;
                     }
-                    shown.overwritten |= index > 0;
+                    shown.overwritten |= index + corrupt_at_once > 0;
                 }
-            }
-            // A superframe shows its last frame: when that one shows a slot again, the frames the
-            // parser showed are damaged.
-            if let Some(Some(slot)) = dropped_show_existing {
-                for shown in self.state.displayed.iter_mut().skip(displayed_before) {
-                    shown.overwritten = true;
-                }
-                self.show_vp9_slot(slot, packet.pts.ticks(), out);
             }
             // A packet that shows nothing under its pts lost its picture: it had no shown frame, was
             // cut short after a hidden frame, or the parser does not show it.
             if shows_in_parse
+                && corrupt_at_once == 0
                 && !self
                     .state
                     .displayed
@@ -2269,6 +2285,8 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
             });
             return Ok(existing.surfaces);
         }
+        // A frame decoded before the format change cannot be shown after it.
+        st.vp9_slots = [None; 8];
         if fits && !has_active_refs {
             let decoder = st
                 .decoder
@@ -2283,8 +2301,6 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
                 display_area: display_rect,
                 ..CuvidReconfigureDecoderInfo::default()
             };
-            // A frame decoded before the size change cannot be shown at the new size.
-            st.vp9_slots = [None; 8];
             let reconfig_started = Instant::now();
             #[allow(unsafe_code)]
             // SAFETY: `decoder.handle` is live with zero active mappings/displayed pictures,
@@ -2319,7 +2335,6 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         st.stream_format = None;
         st.decoding.clear();
         st.surface_states.clear();
-        st.vp9_slots = [None; 8];
     }
 
     let caps = query_decoder_caps(
