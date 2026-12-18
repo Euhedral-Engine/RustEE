@@ -1826,9 +1826,11 @@ impl VideoDecoder for NvdecDecoder {
         self.check_alive()?;
         self.reap_mapped()?;
         self.retire_decodes()?;
-        self.feed_pending_slice(out)?;
+        // Pictures already decoded still come out while a slice or a held end of stream fails.
+        let fed = self.feed_pending_slice(out);
         self.retire_decodes()?;
         self.emit_ready(out)?;
+        fed?;
 
         if self.eos_received
             && self.eos_sent
