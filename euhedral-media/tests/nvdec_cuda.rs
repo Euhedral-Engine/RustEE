@@ -2151,21 +2151,9 @@ fn access_units(stream: &[u8], is_aud: impl Fn(u8) -> bool) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The pictures of `stream` (fixture streams of 7 pictures, `I B P B P B P` in display order, so
-/// `I P B P B P B` in decode order) are fed as the first access unit alone, then each P with the
-/// B that displays before it: packet pts `1000 * (n + 1)`. Every packet after the first holds two
-/// pictures and the second one decoded displays first.
-fn decode_joined_pairs(
-    fmt: &VideoFormat,
-    stream: &[u8],
-    is_aud: impl Fn(u8) -> bool,
-) -> Option<Vec<Shown>> {
-    let units = access_units(stream, is_aud);
-    assert_eq!(units.len(), 7, "the fixture has 7 access units");
-    let mut packets = vec![(1000, units[0].clone())];
-    for (n, pair) in units[1..].chunks(2).enumerate() {
-        packets.push((1000 * (n as i64 + 2), pair.concat()));
-    }
+/// Feeds `packets` (the first one a key frame), ends the stream and returns every output in the
+/// order it came out; `None` when the device cannot decode `fmt`.
+fn decode_in_order(fmt: &VideoFormat, packets: &[(i64, Vec<u8>)]) -> Option<Vec<Shown>> {
     let Vp9Session { mut session, .. } = open_session(fmt, NvdecConfig::default(), 4)?;
     let mut out = Vec::new();
     let mut shown = Vec::new();
@@ -2206,10 +2194,26 @@ fn decode_joined_pairs(
     Some(shown)
 }
 
-/// A packet that holds a P picture and the B picture displayed before it gives `Picture(pts)`, then
-/// `Corrupt(pts)`: the first picture to come out is the `Picture`, not the first one decoded.
+/// The fixture streams hold 7 access units, `I P B P B P B` in decode order (`I B P B P B P` in
+/// display order). Each case lists the access units joined into each packet; packet `n` has pts
+/// `1000 * (n + 1)`, or `1000` for all of them when `constant_pts`.
+const JOINED_CASES: [(&str, &[&[usize]], bool); 4] = [
+    // Each P joins the B that displays before it.
+    ("pairs", &[&[0], &[1, 2], &[3, 4], &[5, 6]], false),
+    // Three pictures in a packet.
+    ("triples", &[&[0], &[1, 2, 3], &[4, 5, 6]], false),
+    // Each B joins the P decoded before it and the next picture: the picture that displays first
+    // is decoded last in some packets and first in others.
+    ("shifted pairs", &[&[0, 1], &[2, 3], &[4, 5], &[6]], false),
+    // Packets with several pictures that share one pts.
+    ("constant pts", &[&[0], &[1, 2], &[3, 4], &[5, 6]], true),
+];
+
+/// For one packet, `Picture(pts)` comes out before the `Corrupt(pts)` of each further picture. The
+/// first picture to display is the `Picture` even when it is decoded after another picture of the
+/// packet.
 #[test]
-fn nvdec_packet_with_a_picture_displayed_before_its_first_decoded_picture_gives_picture_first() {
+fn nvdec_packet_with_several_pictures_gives_picture_before_corrupt_in_any_decode_order() {
     let hevc = VideoFormat {
         codec: VideoCodec::Hevc,
         width: 144,
@@ -2225,26 +2229,46 @@ fn nvdec_packet_with_a_picture_displayed_before_its_first_decoded_picture_gives_
         (hevc, HEVC_BFRAMES, |b| (b >> 1) & 63 == 35),
     ];
     for (fmt, stream, is_aud) in streams {
-        let codec = fmt.codec;
-        let Some(shown) = decode_joined_pairs(&fmt, stream, is_aud) else {
-            return;
-        };
-        for pts in [1000, 2000, 3000, 4000] {
-            let own: Vec<Shown> = shown
+        let units = access_units(stream, is_aud);
+        assert_eq!(units.len(), 7, "the fixture has 7 access units");
+        for (name, joins, constant_pts) in JOINED_CASES {
+            let packets: Vec<(i64, Vec<u8>)> = joins
                 .iter()
-                .copied()
-                .filter(|s| matches!(s, Shown::Picture(p) | Shown::Corrupt(p) if *p == pts))
+                .enumerate()
+                .map(|(n, join)| {
+                    let pts = if constant_pts {
+                        1000
+                    } else {
+                        1000 * (n as i64 + 1)
+                    };
+                    (pts, join.iter().flat_map(|&i| units[i].clone()).collect())
+                })
                 .collect();
-            let expected: &[Shown] = if pts == 1000 {
-                &[Shown::Picture(pts)]
-            } else {
-                &[Shown::Picture(pts), Shown::Corrupt(pts)]
+            let Some(shown) = decode_in_order(&fmt, &packets) else {
+                return;
             };
-            assert_eq!(
-                own, expected,
-                "{codec:?} outputs of packet {pts}: {shown:?}"
-            );
+            let context = format!("{:?} {name}: {shown:?}", fmt.codec);
+            if constant_pts {
+                let pictures = shown
+                    .iter()
+                    .filter(|s| matches!(s, Shown::Picture(_)))
+                    .count();
+                assert_eq!(pictures, joins.len(), "one Picture per packet, {context}");
+                assert_eq!(shown.len(), 7, "{context}");
+                continue;
+            }
+            for (n, join) in joins.iter().enumerate() {
+                let pts = 1000 * (n as i64 + 1);
+                let own: Vec<Shown> = shown
+                    .iter()
+                    .copied()
+                    .filter(|s| matches!(s, Shown::Picture(p) | Shown::Corrupt(p) if *p == pts))
+                    .collect();
+                let mut expected = vec![Shown::Picture(pts)];
+                expected.resize(join.len(), Shown::Corrupt(pts));
+                assert_eq!(own, expected, "packet {pts}, {context}");
+            }
+            assert_eq!(shown.len(), 7, "{context}");
         }
-        assert_eq!(shown.len(), 7, "{codec:?} outputs: {shown:?}");
     }
 }

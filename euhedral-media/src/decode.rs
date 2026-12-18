@@ -87,8 +87,9 @@ pub trait VideoDecoder: Send {
     /// surfaces.
     ///
     /// A packet that holds several pictures gives `Picture(pts)` first and then one
-    /// `Corrupt(pts)` for each further picture, on every codec: for one packet, `Picture` comes
-    /// out before every `Corrupt`. The outputs of different packets can interleave in display
+    /// `Corrupt(pts)` for each further picture, on every codec: for one packet, `Picture(pts)`
+    /// comes out before the `Corrupt(pts)` of each further picture that decoded whole; a further
+    /// picture that was itself damaged can come out first. The outputs of different packets can interleave in display
     /// order, and a packet whose only picture is damaged gives `Corrupt(pts)` with no `Picture`.
     fn feed(
         &mut self,
