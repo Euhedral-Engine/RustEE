@@ -310,6 +310,16 @@ enum SurfaceState {
     Open,
     // Open with a picture built from part of a packet: it comes out as `Corrupt`.
     OpenPartial,
+    // Open with a further picture of the H.264 or HEVC packet with this pts: it comes out as
+    // `Corrupt` under that pts.
+    OpenExtra(i64),
+}
+
+/// The H.264 or HEVC packet being parsed and how many pictures it has started.
+#[derive(Clone, Copy, Debug)]
+struct ParsingPacket {
+    pts: i64,
+    pictures: u32,
 }
 
 /// State accessed by parser callbacks during `cuvidParseVideoData`.
@@ -326,11 +336,13 @@ struct CallbackState {
     stream_format: Option<StreamFormat>,
     decoding: VecDeque<PendingDecode>,
     displayed: VecDeque<DisplayedPicture>,
-    // Per decode surface: decoded into and not yet handed to display. Set again by a second
-    // field; cleared by flush, a new decoder handle and the emitted end of stream.
+    // Per decode surface: decoded into and not yet handed to display. A second field keeps its
+    // frame's state; cleared by flush, a new decoder handle and the emitted end of stream.
     surface_states: Vec<SurfaceState>,
     // Set while `close_partial_picture` parses: a picture decoded then is partial.
     closing_partial: bool,
+    // Set while an H.264 or HEVC packet is parsed, over all its slices.
+    parsing_packet: Option<ParsingPacket>,
     // Decode submissions so far; tells whether one parse started a decode.
     decodes_submitted: u64,
     status_unsupported: bool,
@@ -497,6 +509,7 @@ impl NvdecDecoder {
                 displayed: VecDeque::with_capacity(8),
                 surface_states: Vec::new(),
                 closing_partial: false,
+                parsing_packet: None,
                 decodes_submitted: 0,
                 status_unsupported: false,
                 callback_error: None,
@@ -665,6 +678,21 @@ impl NvdecDecoder {
         )
     }
 
+    /// Parses part of a packet. The H.264 and HEVC parsers decode only the first picture of data
+    /// sent with `CUVID_PKT_ENDOFPICTURE`, so the end of their packet is a parse of its own.
+    fn parse_packet_chunk(
+        &mut self,
+        payload: &[u8],
+        flags: CuVideoPacketFlags,
+        pts: i64,
+    ) -> Result<(), MediaError> {
+        if flags & CUVID_PKT_ENDOFPICTURE == 0 || self.state.parsing_packet.is_none() {
+            return self.parse_chunk(payload, flags, pts);
+        }
+        self.parse_chunk(payload, flags & !CUVID_PKT_ENDOFPICTURE, pts)?;
+        self.parse_chunk(&[], CUVID_PKT_ENDOFPICTURE, pts)
+    }
+
     /// Decoded-not-displayed surfaces, plus pictures queued for output, plus a packet still being
     /// parsed in slices; 0 once the context is poisoned.
     fn pending_decodes(&self) -> usize {
@@ -706,12 +734,14 @@ impl NvdecDecoder {
             flags |= CUVID_PKT_ENDOFPICTURE;
         }
         let first_offset = pending.offset;
-        let parsed = self.parse_chunk(&pending.data[pending.offset..end], flags, pending.pts);
+        let parsed =
+            self.parse_packet_chunk(&pending.data[pending.offset..end], flags, pending.pts);
         pending.offset = end;
         if !is_last && parsed.is_ok() {
             self.pending_feed = Some(pending);
             return Ok(());
         }
+        self.state.parsing_packet = None;
         if let Err(err) = parsed {
             // A later slice of an accepted packet failed: it is corrupt unless a picture of it was
             // submitted. A pending end of stream is still sent.
@@ -1411,6 +1441,7 @@ impl VideoDecoder for NvdecDecoder {
             displayed: VecDeque::with_capacity(8),
             surface_states: Vec::new(),
             closing_partial: false,
+            parsing_packet: None,
             decodes_submitted: 0,
             status_unsupported: false,
             callback_error: None,
@@ -1515,7 +1546,9 @@ impl VideoDecoder for NvdecDecoder {
     }
 
     /// An error after a picture was submitted for decode is not a refusal: the packet is accepted
-    /// and its pts comes out once, as `Picture` or `Corrupt`.
+    /// and its pts comes out once, as `Picture` or `Corrupt`. An H.264 or HEVC packet holding
+    /// several pictures gives its first picture, then one `Corrupt` for each further picture, all
+    /// under the packet's pts; the two fields of one frame are one picture.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1571,16 +1604,24 @@ impl VideoDecoder for NvdecDecoder {
         let codec = self.state.format.as_ref().map(|format| format.codec);
         let vp9 = codec == Some(VideoCodec::Vp9);
         let shows_in_parse = vp9 || codec == Some(VideoCodec::Av1);
+        // H.264 and HEVC pictures are counted per packet: each one after the first is reported
+        // damaged under the packet's pts.
+        self.state.parsing_packet = matches!(codec, Some(VideoCodec::H264 | VideoCodec::Hevc))
+            .then_some(ParsingPacket {
+                pts: packet.pts.ticks(),
+                pictures: 0,
+            });
         if shows_in_parse || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
             let result = if use_scratch {
                 let bytes = std::mem::take(&mut self.framing_scratch);
-                let res = self.parse_chunk(&bytes, flags, packet.pts.ticks());
+                let res = self.parse_packet_chunk(&bytes, flags, packet.pts.ticks());
                 self.framing_scratch = bytes;
                 res
             } else {
-                self.parse_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
+                self.parse_packet_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
             };
+            self.state.parsing_packet = None;
             let failed = match result {
                 Ok(()) => None,
                 Err(err) => {
@@ -1715,6 +1756,7 @@ impl VideoDecoder for NvdecDecoder {
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
         self.state.surface_states.clear();
+        self.state.parsing_packet = None;
         self.state.callback_error = None;
         self.state.completion_clock.restart();
         self.pending_feed = None;
@@ -1934,6 +1976,9 @@ unsafe extern "system" fn decode_callback(
         // SAFETY: the parser passes a valid `CUVIDPICPARAMS` pointer whose `CurrPicIdx` field is
         // at offset 8.
         let surface = unsafe { (*picture).curr_pic_idx };
+        // SAFETY: as above; the field flags precede the codec-specific union.
+        let second_field =
+            unsafe { (*picture).field_pic_flag != 0 && (*picture).second_field != 0 };
         let decode_started = Instant::now();
         // SAFETY: `decoder.handle` is live, `picture` is valid for the callback, and the primary
         // CUDA context is current (`parse_chunk_on` entered it).
@@ -1966,11 +2011,25 @@ unsafe extern "system" fn decode_callback(
             if st.surface_states.len() <= slot {
                 st.surface_states.resize(slot + 1, SurfaceState::Closed);
             }
-            // A new decode into the surface replaces whatever it held, partial or not.
+            // A new picture into the surface replaces whatever it held; the second field of a
+            // frame keeps the frame's state.
+            let previous = st.surface_states[slot];
             st.surface_states[slot] = if st.closing_partial {
                 SurfaceState::OpenPartial
+            } else if second_field && previous != SurfaceState::Closed {
+                previous
             } else {
-                SurfaceState::Open
+                match st.parsing_packet.as_mut() {
+                    Some(packet) if !second_field => {
+                        packet.pictures += 1;
+                        if packet.pictures > 1 {
+                            SurfaceState::OpenExtra(packet.pts)
+                        } else {
+                            SurfaceState::Open
+                        }
+                    }
+                    _ => SurfaceState::Open,
+                }
             };
         }
         1
@@ -1994,23 +2053,29 @@ unsafe extern "system" fn display_callback(
         };
         // SAFETY: the parser passes a valid `CUVIDPARSERDISPINFO` pointer for the callback.
         let disp = unsafe { &*info };
-        let partial = usize::try_from(disp.picture_index)
+        let surface_state = usize::try_from(disp.picture_index)
             .ok()
             .and_then(|slot| st.surface_states.get_mut(slot))
-            .is_some_and(|state| {
-                std::mem::replace(state, SurfaceState::Closed) == SurfaceState::OpenPartial
+            .map_or(SurfaceState::Closed, |state| {
+                std::mem::replace(state, SurfaceState::Closed)
             });
+        // The parser invents a timestamp for a further picture of a packet.
+        let (pts, overwritten) = match surface_state {
+            SurfaceState::OpenPartial => (disp.timestamp, true),
+            SurfaceState::OpenExtra(pts) => (pts, true),
+            SurfaceState::Closed | SurfaceState::Open => (disp.timestamp, false),
+        };
         st.displayed.push_back(DisplayedPicture {
             decoder,
             surface: disp.picture_index,
-            pts: disp.timestamp,
+            pts,
             width: stream_fmt.width,
             height: stream_fmt.height,
             bytes_per_sample: stream_fmt.bytes_per_sample,
             chroma_format: stream_fmt.chroma_format,
             progressive: disp.progressive_frame != 0,
             top_field_first: disp.top_field_first != 0,
-            overwritten: partial,
+            overwritten,
         });
         1
     })

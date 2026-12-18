@@ -2509,3 +2509,53 @@ fn nvdec_reports_a_later_slice_error_once_after_the_packet_picture_decoded_and_k
         "the failed packet's pts comes out once as its picture, and every pts after it once"
     );
 }
+
+/// A packet holding two H.264 or HEVC access units gives its first picture under its pts, then
+/// one `Corrupt` for the second picture under the same pts; the stream after it decodes as before.
+/// NVENC encodes whole frames only, so no field-coded input covers a field pair, which counts as one
+/// picture.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_a_further_picture_of_a_packet_once_as_corrupt_under_its_pts() {
+    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+        let Some(stream) = encode_textured_stream(codec, 5, 0) else {
+            return;
+        };
+        let (first, second) = (&stream.units[1], &stream.units[2]);
+        let mut doubled = first.data.as_slice().to_vec();
+        doubled.extend_from_slice(second.data.as_slice());
+        let mut expected: Vec<Shown> = stream
+            .units
+            .iter()
+            .filter(|au| au.pts != second.pts)
+            .map(|au| Shown::Picture(au.pts.0))
+            .collect();
+        expected.insert(2, Shown::Corrupt(first.pts.0));
+        for slice in [1024, NvdecConfig::default().parse_slice_bytes] {
+            let Some(mut session) = open_stream_decoder(&stream, slice) else {
+                return;
+            };
+            let mut shown = Vec::new();
+            for (idx, au) in stream.units.iter().enumerate() {
+                let pkt = match idx {
+                    1 => packet_of(first.pts, first.key, &doubled),
+                    2 => continue,
+                    _ => packet_of(au.pts, au.key, au.data.as_slice()),
+                };
+                if let Err((_, err)) = feed_when_room(&mut session, pkt, &mut shown) {
+                    panic!("{codec:?} slice {slice}: feed packet {idx}: {err}");
+                }
+            }
+            decode_to_end(&mut session, &mut shown);
+            assert_eq!(
+                shown, expected,
+                "{codec:?} slice {slice}: the packet's first picture comes out under its pts, \
+                 then its second picture once as corrupt under the same pts"
+            );
+        }
+        assert!(
+            doubled.len() > 1024,
+            "{codec:?}: the doubled packet must be larger than the small slice size"
+        );
+    }
+}
