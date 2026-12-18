@@ -554,6 +554,31 @@ pub fn vp9_frame_slots(frame: &[u8]) -> Option<Vp9FrameSlots> {
     u8::try_from(refresh).ok().map(Vp9FrameSlots::Refresh)
 }
 
+/// The sizes of the frames in a VP9 superframe, read from the index at its end; `None` when
+/// `packet` ends in no superframe index.
+#[must_use]
+pub fn vp9_superframe_sizes(packet: &[u8]) -> Option<impl Iterator<Item = usize> + '_> {
+    let marker = *packet.last()?;
+    if marker & 0xE0 != 0xC0 {
+        return None;
+    }
+    let frames = usize::from(marker & 0x07) + 1;
+    let bytes = usize::from((marker >> 3) & 0x03) + 1;
+    let index = packet.len().checked_sub(2 + bytes * frames)?;
+    if packet[index] != marker {
+        return None;
+    }
+    Some(
+        packet[index + 1..packet.len() - 1]
+            .chunks_exact(bytes)
+            .map(|size| {
+                size.iter()
+                    .rev()
+                    .fold(0, |acc, &byte| (acc << 8) | usize::from(byte))
+            }),
+    )
+}
+
 fn parse_h264_sps_coded_size(rbsp: &[u8]) -> Option<(u32, u32)> {
     let mut bits = BitReader::new(rbsp);
     let profile_idc = bits.read_bits(8)?;

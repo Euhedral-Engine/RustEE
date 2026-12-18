@@ -1,6 +1,6 @@
 use euhedral_media::{
     BitstreamFraming, MediaError, OpenGopFilter, Timestamp, VideoCodec, Vp9FrameSlots, coded_size,
-    vp9_frame_slots,
+    vp9_frame_slots, vp9_superframe_sizes,
 };
 
 /// Helper for assembling exact bitstreams for SPS unit tests.
@@ -542,5 +542,54 @@ fn vp9_frame_slots_returns_none_for_a_short_or_foreign_header() {
         vp9_frame_slots(&no_sync),
         None,
         "key frame without its sync code"
+    );
+}
+
+/// A VP9 superframe of `sizes.len()` frames of those sizes, each size written in `bytes` bytes.
+fn vp9_superframe(sizes: &[usize], bytes: usize) -> Vec<u8> {
+    let marker = 0xC0 | u8::try_from(((bytes - 1) << 3) | (sizes.len() - 1)).expect("marker");
+    let mut packet: Vec<u8> = sizes.iter().flat_map(|&size| vec![0x82; size]).collect();
+    packet.push(marker);
+    for &size in sizes {
+        packet.extend_from_slice(&size.to_le_bytes()[..bytes]);
+    }
+    packet.push(marker);
+    packet
+}
+
+#[test]
+fn vp9_superframe_sizes_reads_every_size_width_and_frame_count() {
+    for bytes in 1..=4 {
+        for sizes in [vec![1], vec![200, 3], vec![5, 1, 7, 2, 9, 4, 6, 3]] {
+            let packet = vp9_superframe(&sizes, bytes);
+            assert_eq!(
+                vp9_superframe_sizes(&packet).map(Iterator::collect::<Vec<_>>),
+                Some(sizes.clone()),
+                "{} frames with {bytes}-byte sizes",
+                sizes.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn vp9_superframe_sizes_returns_none_without_a_whole_index() {
+    assert!(vp9_superframe_sizes(&[]).is_none(), "empty packet");
+    assert!(
+        vp9_superframe_sizes(&[0x88]).is_none(),
+        "a one-byte frame shown again"
+    );
+    let packet = vp9_superframe(&[200, 3], 2);
+    // The index alone is 6 bytes: cut into it, its first marker is lost or out of place.
+    assert!(
+        vp9_superframe_sizes(&packet[packet.len() - 5..]).is_none(),
+        "index cut short"
+    );
+    let mut broken = packet.clone();
+    let first_marker = broken.len() - 6;
+    broken[first_marker] ^= 0x01;
+    assert!(
+        vp9_superframe_sizes(&broken).is_none(),
+        "markers that differ"
     );
 }

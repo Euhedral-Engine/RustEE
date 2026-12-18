@@ -41,7 +41,10 @@ pub use aac::{AacConfig, AacDecoder, AacStream, AdtsHeader, AudioSpecificConfig}
 pub use audio::{
     AudioDecoder, AudioEncoder, AudioFormat, AudioLayout, ChannelRole, PcmBlock, SampleFormat,
 };
-pub use bitstream::{BitstreamFraming, OpenGopFilter, Vp9FrameSlots, coded_size, vp9_frame_slots};
+pub use bitstream::{
+    BitstreamFraming, OpenGopFilter, Vp9FrameSlots, coded_size, vp9_frame_slots,
+    vp9_superframe_sizes,
+};
 pub use buf::{DEFAULT_MAX_RETAINED_CAPACITY, MediaBuf, MediaBufPool};
 pub use completion_clock::{CompletionClock, CompletionClockConfig};
 pub use decode::{

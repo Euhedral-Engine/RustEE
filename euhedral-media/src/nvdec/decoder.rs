@@ -22,7 +22,7 @@ use euhedral_graph::{Clock, LaneId, LanePool, Marker};
 use euhedral_memory::backend::Reaper;
 use euhedral_memory::cuda::{CUDA_ERROR_OUT_OF_MEMORY, CuResult, CudaError};
 
-use crate::bitstream::{BitstreamFraming, Vp9FrameSlots, vp9_frame_slots};
+use crate::bitstream::{BitstreamFraming, Vp9FrameSlots, vp9_frame_slots, vp9_superframe_sizes};
 use crate::completion_clock::CompletionClock;
 use crate::decode::{DecodeOutput, DecodeProbe, DecodeWaits, DecodedPicture, VideoDecoder};
 use crate::error::MediaError;
@@ -1656,8 +1656,10 @@ impl VideoDecoder for NvdecDecoder {
             } else {
                 packet.data.as_slice()
             };
-            // The parser decodes and shows nothing for a frame shown again.
-            if let Some(Vp9FrameSlots::ShowExisting(slot)) = vp9_frame_slots(payload) {
+            // The parser decodes and shows nothing for a frame shown again in a packet of its own.
+            if let Some(Vp9FrameSlots::ShowExisting(slot)) = vp9_frame_slots(payload)
+                && vp9_superframe_sizes(payload).is_none()
+            {
                 self.show_vp9_slot(slot, packet.pts.ticks(), out);
                 return Ok(());
             }
@@ -2052,6 +2054,8 @@ unsafe extern "system" fn decode_callback(
         );
         if code != CUDA_SUCCESS {
             st.callback_error = Some(classify_parse_error(&st.gpu, "cuvidDecodePicture", code));
+            // The parser has moved its references to the frame that failed.
+            st.vp9_slots = [None; 8];
             return 0;
         }
         decoder.decodes.fetch_add(1, Ordering::Relaxed);
@@ -2252,6 +2256,8 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
                 display_area: display_rect,
                 ..CuvidReconfigureDecoderInfo::default()
             };
+            // A frame decoded before the size change cannot be shown at the new size.
+            st.vp9_slots = [None; 8];
             let reconfig_started = Instant::now();
             #[allow(unsafe_code)]
             // SAFETY: `decoder.handle` is live with zero active mappings/displayed pictures,
