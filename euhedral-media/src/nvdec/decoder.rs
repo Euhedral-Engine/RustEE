@@ -726,7 +726,8 @@ impl NvdecDecoder {
                         self.eos_sent = true;
                     }
                 }
-                if !is_terminal(&err) {
+                // Corrupt data is covered by the packet's output; any other cause reaches the caller.
+                if matches!(err, MediaError::Corrupt(_)) {
                     return Ok(());
                 }
             }
