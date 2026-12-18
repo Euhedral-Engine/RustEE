@@ -1528,6 +1528,8 @@ fn vp9_superframe_of(frames: &[&[u8]]) -> Vec<u8> {
 ///   a frame shown again that follows a hidden one;
 /// - P5 = [slot 0 shown again, H6], P6 = S6: a picture of slot 0's frame from before H6, which
 ///   refreshes slot 0;
+/// - P6 = [H6, S6, P7 (slot 0 shown again), P8], P7 and P8 dropped: a picture of S6, then
+///   `Corrupt` for the frame shown again and for P8;
 /// - a one-frame superframe showing slot 0 again before the first packet: one `Corrupt`.
 ///
 /// The expected planes are fixture lines: libvpx (`ffmpeg -c:v libvpx-vp9`) decodes each stream
@@ -1589,6 +1591,13 @@ fn nvdec_vp9_superframe_with_a_frame_shown_again_shows_its_first_shown_frame() {
     // Slot 0 holds packet 2's frame until packet 6's hidden frame.
     before_refresh_planes[5] = fixture_planes[2];
 
+    let mut shown_again_between = fixture.clone();
+    shown_again_between[6].1 =
+        vp9_superframe_of(&[hidden, shown_frame, &fixture[7].1, &fixture[8].1]);
+    shown_again_between.drain(7..9);
+    let mut shown_again_between_shown = pictures(&shown_again_between);
+    shown_again_between_shown.extend([Shown::Corrupt(fixture[6].0); 2]);
+
     let mut no_decoder_yet = fixture.clone();
     no_decoder_yet.insert(0, (500, vp9_superframe_of(&[slot_0_again])));
     let mut no_decoder_yet_shown = pictures(&fixture);
@@ -1630,6 +1639,12 @@ fn nvdec_vp9_superframe_with_a_frame_shown_again_shows_its_first_shown_frame() {
             before_refresh_planes,
         ),
         (
+            "shown, shown again, then shown",
+            shown_again_between_shown,
+            shown_again_between,
+            fixture_planes.clone(),
+        ),
+        (
             "shown again before any decode",
             no_decoder_yet_shown,
             no_decoder_yet,
@@ -1660,6 +1675,88 @@ fn nvdec_vp9_superframe_with_a_frame_shown_again_shows_its_first_shown_frame() {
             assert_libvpx_pixels(&planes, &expected_planes);
         }
     }
+}
+
+/// The `width` bits of `bytes` from bit `start` on, most significant first.
+fn read_bits(bytes: &[u8], start: usize, width: usize) -> u32 {
+    (start..start + width).fold(0, |value, bit| {
+        (value << 1) | u32::from(bytes[bit / 8] >> (7 - bit % 8) & 1)
+    })
+}
+
+/// `bytes` with the `width` bits from bit `start` on set to `value`, most significant first.
+fn write_bits(bytes: &mut [u8], start: usize, width: usize, value: u32) {
+    for (offset, bit) in (start..start + width).enumerate() {
+        let mask = 0x80 >> (bit % 8);
+        if value >> (width - 1 - offset) & 1 == 1 {
+            bytes[bit / 8] |= mask;
+        } else {
+            bytes[bit / 8] &= !mask;
+        }
+    }
+}
+
+/// A frame shown again comes out as `Corrupt` after a key frame whose format the decoder refuses:
+/// the refused key frame ends the frames decoded before it, even though the decoder keeps its
+/// old format.
+///
+/// The stream is the show-existing fixture's packets 0 to 2, the fixture's key frame with its
+/// size raised past the 320x192 surface pool, then packet 3, which shows slot 5 again.
+#[test]
+fn nvdec_vp9_frame_shown_again_after_a_refused_key_frame_comes_out_as_corrupt() {
+    // Profile 0 key frame header: 8 bits of frame type and flags, a 24-bit sync code, a 3-bit
+    // color space and a color range bit, then width - 1 and height - 1 in 16 bits each.
+    const WIDTH_BIT: usize = 36;
+    const HEIGHT_BIT: usize = 52;
+    let fixture = ivf_packets(VP9_SHOW_EXISTING_IVF);
+    let key_frame = &fixture[0].1;
+    assert!(
+        vp9_superframe_sizes(key_frame).is_none(),
+        "packet 0 is a lone frame"
+    );
+    assert_eq!(
+        (
+            read_bits(key_frame, WIDTH_BIT, 16),
+            read_bits(key_frame, HEIGHT_BIT, 16)
+        ),
+        (319, 191),
+        "packet 0 is a 320x192 profile 0 key frame"
+    );
+    assert_eq!(
+        vp9_frame_slots(&fixture[3].1),
+        Some(Vp9FrameSlots::ShowExisting(5)),
+        "packet 3 shows slot 5 again"
+    );
+    let mut too_big = key_frame.clone();
+    write_bits(&mut too_big, WIDTH_BIT, 16, 639);
+    write_bits(&mut too_big, HEIGHT_BIT, 16, 383);
+    let packets = vec![
+        fixture[0].clone(),
+        fixture[1].clone(),
+        fixture[2].clone(),
+        (3500, too_big),
+        fixture[3].clone(),
+    ];
+    let Some(Vp9Decode {
+        shown,
+        planes,
+        refused,
+    }) = decode_vp9(&packets, NvdecConfig::default().parse_slice_bytes)
+    else {
+        return;
+    };
+    assert_eq!(refused, vec![3500], "the decoder refuses the key frame");
+    assert_eq!(
+        shown,
+        vec![
+            Shown::Picture(fixture[0].0),
+            Shown::Picture(fixture[1].0),
+            Shown::Picture(fixture[2].0),
+            Shown::Corrupt(fixture[3].0),
+        ],
+        "the frame shown again after the refused key frame comes out as `Corrupt`"
+    );
+    assert_libvpx_pixels(&planes, &expected_planes(VP9_SHOW_EXISTING_PLANES));
 }
 
 /// A frame shown again whose decode surface is decoded into again before the frame is copied out

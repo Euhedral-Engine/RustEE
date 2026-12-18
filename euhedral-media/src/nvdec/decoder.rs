@@ -2059,6 +2059,8 @@ unsafe extern "system" fn sequence_callback(
         match on_sequence(st, fmt) {
             Ok(surfaces) => surfaces as c_int,
             Err(err) => {
+                // A refused format still ends the frames decoded before it.
+                st.vp9_slots = [None; 8];
                 st.callback_error = Some(err);
                 0
             }
