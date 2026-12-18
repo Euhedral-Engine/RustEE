@@ -698,18 +698,45 @@ impl NvdecDecoder {
         self.parse_chunk(&[], CUVID_PKT_ENDOFPICTURE, pts)
     }
 
-    /// Decoded-not-displayed surfaces, plus pictures queued for output, plus a packet still being
-    /// parsed in slices or an end of stream not yet parsed after it; 0 once the context is poisoned.
+    /// Decoded-not-displayed surfaces, plus pictures queued for output, plus decode jobs whose
+    /// surface neither counts (those from before a flush), plus a packet still being parsed in
+    /// slices or an end of stream not yet parsed after it; 0 once the context is poisoned.
+    ///
+    /// Every queued decode job is covered, so `feed` refuses for a full queue only while this is
+    /// above 0.
     fn pending_decodes(&self) -> usize {
         if self.is_poisoned() {
             return 0;
         }
+        let open = |surface: c_int| {
+            usize::try_from(surface)
+                .ok()
+                .and_then(|index| self.state.surface_states.get(index))
+                .is_some_and(|state| *state != SurfaceState::Closed)
+        };
+        let displayed = |surface: c_int| {
+            self.state.displayed.iter().any(|picture| {
+                picture.surface == surface
+                    && self
+                        .state
+                        .decoder
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &picture.decoder))
+            })
+        };
+        let uncounted_jobs = self
+            .state
+            .decoding
+            .iter()
+            .filter(|job| !open(job.surface) && !displayed(job.surface))
+            .count();
         self.state
             .surface_states
             .iter()
             .filter(|state| **state != SurfaceState::Closed)
             .count()
             + self.state.displayed.len()
+            + uncounted_jobs
             + usize::from(self.pending_feed.is_some() || self.eos_after_feed)
     }
 
@@ -923,8 +950,7 @@ impl NvdecDecoder {
             if status == CUVID_DECODE_STATUS_IN_PROGRESS {
                 break;
             }
-            // A `decoding` entry only outlives its picture while `pending_decodes` counts it, so
-            // `feed` refuses for a full queue only while something is pending.
+            // The picture's job is done: it no longer fills the queue.
             if current {
                 self.state
                     .decoding
@@ -1567,17 +1593,30 @@ impl VideoDecoder for NvdecDecoder {
         };
 
         let emit_ready = if let Some(head) = self.state.displayed.front() {
-            if head.overwritten {
+            let head_decoder = Arc::clone(&head.decoder);
+            let head_surface = head.surface;
+            let head_overwritten = head.overwritten;
+            // As in `emit_ready`: an overwritten head waits for a job still decoding its surface.
+            let tracked = self
+                .state
+                .decoder
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &head_decoder))
+                && self
+                    .state
+                    .decoding
+                    .iter()
+                    .any(|entry| entry.surface == head_surface);
+            if head_overwritten && !tracked {
                 true
             } else {
-                let head_decoder = Arc::clone(&head.decoder);
-                let head_surface = head.surface;
                 let status_done =
                     Self::poll_surface_status(&mut self.state, &head_decoder, head_surface)
                         .is_ok_and(|status| status != CUVID_DECODE_STATUS_IN_PROGRESS);
                 status_done
-                    && self.mapped.len() < self.state.config.output_surfaces as usize
-                    && self.pool.has_free_slot()
+                    && (head_overwritten
+                        || (self.mapped.len() < self.state.config.output_surfaces as usize
+                            && self.pool.has_free_slot()))
             }
         } else {
             false
@@ -1828,6 +1867,10 @@ impl VideoDecoder for NvdecDecoder {
         self.retire_decodes()?;
         // Pictures already decoded still come out while a slice or a held end of stream fails.
         let fed = self.feed_pending_slice(out);
+        if self.is_poisoned() {
+            // The parse's device fault, not a later driver call's error, reaches the caller.
+            return fed.and_then(|()| self.check_alive());
+        }
         self.retire_decodes()?;
         self.emit_ready(out)?;
         fed?;
@@ -1878,8 +1921,8 @@ impl VideoDecoder for NvdecDecoder {
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
         self.state.surface_states.clear();
-        // Jobs still decoding are no longer pending, so they must not fill the queue either.
-        self.state.decoding.clear();
+        // Jobs still decoding keep filling the queue, and `pending_decodes` counts them, until
+        // `advance` retires them.
         self.state.parsing_packet = None;
         self.state.vp9_slots = [None; 8];
         self.state.callback_error = None;

@@ -1917,6 +1917,8 @@ struct PromiseRun {
     parse_slice_bytes: usize,
     output_slots: u32,
     advance_after_feed: bool,
+    /// The last packet submits a decode job that nothing retires before the flush.
+    job_queued_at_flush: bool,
 }
 
 /// A decode job outlives every pending packet: `feed` would refuse for a full queue, or end of
@@ -2012,12 +2014,19 @@ fn run_busy_promise(
     let Vp9Session { mut session, .. } = open_session(fmt, config, run.output_slots)?;
     let mut refusals = feed_checking_busy(&mut session, packets, run.advance_after_feed);
     session.flush();
+    // A flush keeps the jobs still decoding: they fill the queue and are the only thing pending.
+    let waits = session.waits();
     assert_eq!(
-        session.waits().pending_decodes,
-        0,
-        "a flush leaves nothing pending"
+        waits.pending_decodes > 0,
+        waits.decode_submitted_at.is_some(),
+        "after a flush exactly the decode jobs from before it are pending: {waits:?}"
     );
-    assert_jobs_are_pending(&session, "flush");
+    if run.job_queued_at_flush {
+        assert!(
+            waits.decode_submitted_at.is_some(),
+            "the last packet's decode job is still queued right after the flush: {waits:?}"
+        );
+    }
     refusals += feed_checking_busy(&mut session, packets, run.advance_after_feed);
     end_polling_pending(&mut session);
     Some(refusals)
@@ -2027,8 +2036,8 @@ fn run_busy_promise(
 /// pending after each call (also right after a flush), and a caller that calls `advance` only
 /// while `pending_decodes > 0` gets `EndOfStream`. Runs H.264 whole and in 16-byte slices, the
 /// VP9 alt-ref and show-again streams, and a VP9 superframe of two shown frames (the second comes
-/// out as `Corrupt`), each with one and four queued decodes, and with `advance`
-/// on `Busy` only or also after each packet.
+/// out as `Corrupt`), and H.264 packets of two pictures, each with one and four queued decodes,
+/// and with `advance` on `Busy` only or also after each packet.
 #[test]
 fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
     let h264: Vec<(i64, Vec<u8>)> = (0..24)
@@ -2056,20 +2065,44 @@ fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
     let mut two_shown = show_existing.clone();
     two_shown[2].1 = vp9_superframe_of(&[&show_existing[2].1, &show_existing[4].1]);
     two_shown.drain(3..5);
+    // Each packet holds two pictures; the second comes out as `Corrupt`.
+    let h264_two_pictures: Vec<(i64, Vec<u8>)> = (0..12)
+        .map(|i| (1000 * (i + 1), [H264_FRAME_0, H264_FRAME_1].concat()))
+        .collect();
+    // The last flag: every packet of the stream submits a decode job as it is fed whole.
     let streams = [
-        ("H.264", &h264_format_64x64(), &h264, 1 << 20),
-        ("H.264 in slices", &h264_format_64x64(), &h264, 16),
+        ("H.264", &h264_format_64x64(), &h264, 1 << 20, true),
+        (
+            "H.264 two pictures per packet",
+            &h264_format_64x64(),
+            &h264_two_pictures,
+            1 << 20,
+            true,
+        ),
+        ("H.264 in slices", &h264_format_64x64(), &h264, 16, false),
         (
             "VP9 alt-ref",
             &vp9_format,
             &ivf_packets(VP9_ALTREF_IVF),
             1 << 20,
+            false,
         ),
-        ("VP9 show-again", &vp9_format, &show_existing, 1 << 20),
-        ("VP9 two shown frames", &vp9_format, &two_shown, 1 << 20),
+        (
+            "VP9 show-again",
+            &vp9_format,
+            &show_existing,
+            1 << 20,
+            false,
+        ),
+        (
+            "VP9 two shown frames",
+            &vp9_format,
+            &two_shown,
+            1 << 20,
+            false,
+        ),
     ];
-    let mut refusals = 0;
-    for (name, fmt, packets, parse_slice_bytes) in streams {
+    for (name, fmt, packets, parse_slice_bytes, every_packet_decodes) in streams {
         for max_queued_decodes in [1, 4] {
             for advance_after_feed in [false, true] {
                 let run = PromiseRun {
@@ -2077,14 +2110,18 @@ fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
                     parse_slice_bytes,
                     output_slots: 2,
                     advance_after_feed,
+                    job_queued_at_flush: every_packet_decodes && !advance_after_feed,
                 };
-                let Some(count) = run_busy_promise(fmt, packets, run) else {
+                let Some(refusals) = run_busy_promise(fmt, packets, run) else {
                     return;
                 };
-                eprintln!("{name} {run:?}: {count} Busy refusals");
-                refusals += count;
+                eprintln!("{name} {run:?}: {refusals} Busy refusals");
+                // Without `advance` between feeds nothing retires, so the queue fills.
+                assert!(
+                    advance_after_feed || refusals > 0,
+                    "{name} {run:?} met a full queue"
+                );
             }
         }
     }
-    assert!(refusals > 0, "the runs saw at least one Busy refusal");
 }

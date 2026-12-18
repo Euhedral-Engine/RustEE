@@ -49,13 +49,16 @@ pub struct DecodeWaits {
     /// `feed`, `advance`, `try_feed_held` or `end_of_stream`, including pictures a reordering
     /// stream still holds and a packet still being parsed.
     ///
-    /// A flush resets it to 0, and it is 0 once [`DecodeOutput::EndOfStream`] has been emitted or
+    /// After a flush it counts only the decode jobs still running from before it, and reaches 0
+    /// once `advance` retires them. It is 0 once [`DecodeOutput::EndOfStream`] has been emitted or
     /// the device is lost. A packet that carries no picture does not count once parsed. A picture the
     /// stream never shows may count for a short while.
     ///
     /// `feed` refuses with [`MediaError::Busy`] only while this is above 0, and it stays above 0
     /// until [`DecodeOutput::EndOfStream`] comes out after `end_of_stream`, so a caller that keeps
-    /// calling `advance` while it is above 0 gets every output.
+    /// calling `advance` while it is above 0 gets every output. The promise assumes the caller
+    /// releases the output surfaces it is given: a caller that holds every output slot stalls
+    /// while this is above 0.
     pub pending_decodes: usize,
 }
 
@@ -80,7 +83,8 @@ pub trait VideoDecoder: Send {
     /// Submits `packet`; its outputs come out of this call or later ones.
     ///
     /// Refuses with [`MediaError::Busy`] only while [`DecodeWaits::pending_decodes`] is above 0,
-    /// so calling `advance` until room opens never stalls.
+    /// so calling `advance` until room opens never stalls while the caller releases its output
+    /// surfaces.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -89,6 +93,7 @@ pub trait VideoDecoder: Send {
 
     fn end_of_stream(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError>;
 
+    /// Retires finished work into `out`. Outputs may be pushed even when it returns `Err`.
     fn advance(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError>;
 
     fn waits(&self) -> DecodeWaits;
@@ -284,7 +289,8 @@ impl<D: VideoDecoder> DecodeSession<D> {
         res
     }
 
-    /// Advances the decoder to retire completed work and retries any held packet.
+    /// Advances the decoder to retire completed work and retries any held packet. Outputs may be
+    /// pushed even when it returns `Err`.
     pub fn advance(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
         let out_start = out.len();
         let res = self.decoder.advance(out);
