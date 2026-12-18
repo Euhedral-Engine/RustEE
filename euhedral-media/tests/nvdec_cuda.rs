@@ -1503,6 +1503,113 @@ fn nvdec_vp9_frames_shown_again_come_out_once_under_their_own_pts() {
     }
 }
 
+/// A VP9 superframe of `frames` with two-byte sizes in its index.
+fn vp9_superframe_of(frames: &[&[u8]]) -> Vec<u8> {
+    let marker = 0xC0 | (1 << 3) | u8::try_from(frames.len() - 1).expect("at most 8 frames");
+    let mut packet = frames.concat();
+    packet.push(marker);
+    for frame in frames {
+        let size = u16::try_from(frame.len()).expect("frame under 64 KiB");
+        packet.extend_from_slice(&size.to_le_bytes());
+    }
+    packet.push(marker);
+    packet
+}
+
+/// A superframe holding a frame shown again shows its last frame, as libvpx does, and every later
+/// frame keeps libvpx's pixels. Two streams are built from the show-existing fixture:
+/// - packet 5 (slot 4 shown again) joined with packet 6's hidden frame, packet 6 keeping its shown
+///   frame: libvpx shows nothing for the joined packet, so its pts comes out as `Corrupt`;
+/// - packet 4 joined with packet 5, which is dropped: libvpx shows slot 4's frame (the fixture's
+///   frame 5) under packet 4's pts, so that pts gives the frame the parser showed as `Corrupt`
+///   and slot 4's frame as a picture.
+///
+/// libvpx (`ffmpeg -c:v libvpx-vp9`) decodes every other frame of both streams as in the fixture.
+/// Parsed whole and in slices of 1024 bytes.
+#[test]
+fn nvdec_vp9_superframe_with_a_frame_shown_again_shows_its_last_frame() {
+    let fixture = ivf_packets(VP9_SHOW_EXISTING_IVF);
+    let fixture_planes = expected_planes(VP9_SHOW_EXISTING_PLANES);
+    assert_eq!(
+        vp9_frame_slots(&fixture[5].1),
+        Some(Vp9FrameSlots::ShowExisting(4)),
+        "packet 5 shows slot 4 again"
+    );
+    let sizes: Vec<usize> = vp9_superframe_sizes(&fixture[6].1)
+        .expect("packet 6 is a superframe")
+        .collect();
+    let [hidden_len, shown_len] = sizes[..] else {
+        panic!("packet 6 holds a hidden and a shown frame: {sizes:?}");
+    };
+    let (hidden, shown_frame) = fixture[6].1[..hidden_len + shown_len].split_at(hidden_len);
+
+    let mut ends_hidden = fixture.clone();
+    ends_hidden[5].1 = vp9_superframe_of(&[&fixture[5].1, hidden]);
+    ends_hidden[6].1 = shown_frame.to_vec();
+    let hidden_pts = fixture[5].0;
+    let ends_hidden_shown: Vec<Shown> = fixture
+        .iter()
+        .map(|&(pts, _)| match pts == hidden_pts {
+            true => Shown::Corrupt(pts),
+            false => Shown::Picture(pts),
+        })
+        .collect();
+
+    let mut ends_shown_again = fixture.clone();
+    ends_shown_again[4].1 = vp9_superframe_of(&[&fixture[4].1, &fixture[5].1]);
+    ends_shown_again.remove(5);
+    let mut ends_shown_again_shown: Vec<Shown> = ends_shown_again
+        .iter()
+        .map(|&(pts, _)| Shown::Picture(pts))
+        .collect();
+    ends_shown_again_shown.push(Shown::Corrupt(fixture[4].0));
+    let mut ends_shown_again_planes = fixture_planes.clone();
+    ends_shown_again_planes[4] = fixture_planes[5];
+
+    let order = |shown: &Shown| match *shown {
+        Shown::Picture(pts) => (pts, false),
+        Shown::Corrupt(pts) => (pts, true),
+    };
+    let streams = [
+        (
+            "ends with a hidden frame",
+            ends_hidden,
+            ends_hidden_shown,
+            fixture_planes,
+        ),
+        (
+            "ends with a frame shown again",
+            ends_shown_again,
+            ends_shown_again_shown,
+            ends_shown_again_planes,
+        ),
+    ];
+    for (stream, packets, mut expected, expected_planes) in streams {
+        expected.sort_unstable_by_key(order);
+        for slice in [NvdecConfig::default().parse_slice_bytes, 1024] {
+            let Some(Vp9Decode {
+                mut shown,
+                planes,
+                refused,
+            }) = decode_vp9(&packets, slice)
+            else {
+                return;
+            };
+            assert_eq!(
+                refused,
+                Vec::<i64>::new(),
+                "{stream}, slice {slice}: no packet is refused"
+            );
+            shown.sort_unstable_by_key(order);
+            assert_eq!(
+                shown, expected,
+                "{stream}, slice {slice}: every pts comes out once, the superframe's as its last frame"
+            );
+            assert_libvpx_pixels(&planes, &expected_planes);
+        }
+    }
+}
+
 /// A frame shown again whose decode surface is decoded into again before the frame is copied out
 /// comes out as `Corrupt` under its pts; every other pts comes out once as a picture.
 ///

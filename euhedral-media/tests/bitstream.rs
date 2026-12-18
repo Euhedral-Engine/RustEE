@@ -1,6 +1,8 @@
+use std::array::from_fn;
+
 use euhedral_media::{
     BitstreamFraming, MediaError, OpenGopFilter, Timestamp, VideoCodec, Vp9FrameSlots, coded_size,
-    vp9_frame_slots, vp9_superframe_sizes,
+    vp9_drop_show_existing, vp9_frame_slots, vp9_superframe_sizes,
 };
 
 /// Helper for assembling exact bitstreams for SPS unit tests.
@@ -592,4 +594,85 @@ fn vp9_superframe_sizes_returns_none_without_a_whole_index() {
         vp9_superframe_sizes(&broken).is_none(),
         "markers that differ"
     );
+}
+
+/// A VP9 superframe of `frames`, with `bytes`-byte sizes in its index.
+fn vp9_superframe_of(frames: &[&[u8]], bytes: usize) -> Vec<u8> {
+    let marker = 0xC0 | u8::try_from(((bytes - 1) << 3) | (frames.len() - 1)).expect("marker");
+    let mut packet = frames.concat();
+    packet.push(marker);
+    for frame in frames {
+        packet.extend_from_slice(&frame.len().to_le_bytes()[..bytes]);
+    }
+    packet.push(marker);
+    packet
+}
+
+/// The frames of a superframe, what is left of it, and the slot its last frame shows again.
+type DropCase<'a> = (Vec<&'a [u8]>, Vec<u8>, Option<u8>);
+
+#[test]
+fn vp9_drop_show_existing_keeps_every_other_frame_in_order() {
+    let first = vp9_frame(0, "inter", 0x01);
+    let second = vp9_frame(0, "intra", 0x02);
+    let mut third = vp9_frame(0, "inter", 0x04);
+    third.resize(300, 0x5A);
+    let (first, second, third) = (first.as_slice(), second.as_slice(), third.as_slice());
+    let shown_again: [[u8; 1]; 8] = from_fn(|slot| [0x88 | u8::try_from(slot).expect("slot")]);
+    for bytes in 2..=4 {
+        let cases: [DropCase; 5] = [
+            (
+                vec![first, &shown_again[3], second, third],
+                vp9_superframe_of(&[first, second, third], bytes),
+                None,
+            ),
+            (vec![&shown_again[5], second], second.to_vec(), None),
+            (vec![second, &shown_again[2]], second.to_vec(), Some(2)),
+            (
+                vec![third, &shown_again[0], first, &shown_again[7]],
+                vp9_superframe_of(&[third, first], bytes),
+                Some(7),
+            ),
+            (vec![&shown_again[1], &shown_again[4]], Vec::new(), Some(4)),
+        ];
+        for (frames, expected, last_slot) in cases {
+            let mut out = vec![0xEE; 3];
+            assert_eq!(
+                vp9_drop_show_existing(&vp9_superframe_of(&frames, bytes), &mut out),
+                Some(last_slot),
+                "{} frames with {bytes}-byte sizes",
+                frames.len()
+            );
+            assert_eq!(
+                out,
+                expected,
+                "{} frames with {bytes}-byte sizes",
+                frames.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn vp9_drop_show_existing_leaves_out_alone_without_a_frame_to_drop() {
+    let inter = vp9_frame(0, "inter", 0x01);
+    let key = vp9_frame(0, "key", 0);
+    let shown_again = [0x8B];
+    let mut overrun = vp9_superframe_of(&[&inter, &shown_again], 1);
+    let first_size = overrun.len() - 3;
+    overrun[first_size] = 0xFF;
+    let packets: [(&str, Vec<u8>); 4] = [
+        ("a lone frame shown again", shown_again.to_vec()),
+        ("a lone frame", inter.clone()),
+        (
+            "no frame shown again",
+            vp9_superframe_of(&[&inter, &key], 1),
+        ),
+        ("sizes that overrun the packet", overrun),
+    ];
+    for (case, packet) in packets {
+        let mut out = vec![0xEE; 3];
+        assert_eq!(vp9_drop_show_existing(&packet, &mut out), None, "{case}");
+        assert_eq!(out, [0xEE; 3], "{case}: out is left alone");
+    }
 }

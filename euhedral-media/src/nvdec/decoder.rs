@@ -22,7 +22,9 @@ use euhedral_graph::{Clock, LaneId, LanePool, Marker};
 use euhedral_memory::backend::Reaper;
 use euhedral_memory::cuda::{CUDA_ERROR_OUT_OF_MEMORY, CuResult, CudaError};
 
-use crate::bitstream::{BitstreamFraming, Vp9FrameSlots, vp9_frame_slots, vp9_superframe_sizes};
+use crate::bitstream::{
+    BitstreamFraming, Vp9FrameSlots, vp9_drop_show_existing, vp9_frame_slots, vp9_superframe_sizes,
+};
 use crate::completion_clock::CompletionClock;
 use crate::decode::{DecodeOutput, DecodeProbe, DecodeWaits, DecodedPicture, VideoDecoder};
 use crate::error::MediaError;
@@ -376,6 +378,8 @@ pub struct NvdecDecoder {
     pool: SurfacePoolHandle,
     framing: Option<BitstreamFraming>,
     framing_scratch: Vec<u8>,
+    /// A VP9 superframe without its frames that show a slot again.
+    vp9_scratch: Vec<u8>,
     parser: CuVideoParser,
     state: CallbackState,
     // Heap-allocated stable address passed as `CUVIDPARSERPARAMS::pUserData`.
@@ -495,6 +499,7 @@ impl NvdecDecoder {
             pool,
             framing: None,
             framing_scratch: Vec::new(),
+            vp9_scratch: Vec::new(),
             parser: std::ptr::null_mut(),
             state: CallbackState {
                 cuvid,
@@ -1594,7 +1599,8 @@ impl VideoDecoder for NvdecDecoder {
     /// under the packet's pts. The two fields of one H.264 frame are one picture; HEVC codes each
     /// field as a picture of its own. An AV1 or VP9 packet that shows several frames gives the
     /// first, then one `Corrupt` under its pts for each further one. A VP9 packet that shows an
-    /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone.
+    /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone. A
+    /// VP9 superframe holding such a frame shows its last frame, as libvpx does.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1650,6 +1656,7 @@ impl VideoDecoder for NvdecDecoder {
         let codec = self.state.format.as_ref().map(|format| format.codec);
         let vp9 = codec == Some(VideoCodec::Vp9);
         let shows_in_parse = vp9 || codec == Some(VideoCodec::Av1);
+        let mut dropped_show_existing = None;
         if vp9 {
             let payload = if use_scratch {
                 self.framing_scratch.as_slice()
@@ -1663,6 +1670,9 @@ impl VideoDecoder for NvdecDecoder {
                 self.show_vp9_slot(slot, packet.pts.ticks(), out);
                 return Ok(());
             }
+            // Nor does it handle one inside a superframe: such frames are taken out, and a packet
+            // shows its last frame.
+            dropped_show_existing = vp9_drop_show_existing(payload, &mut self.vp9_scratch);
         }
         // H.264 and HEVC pictures are counted per packet: each one after the first is reported
         // damaged under the packet's pts.
@@ -1673,7 +1683,16 @@ impl VideoDecoder for NvdecDecoder {
             });
         if shows_in_parse || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
-            let result = if use_scratch {
+            let result = if dropped_show_existing.is_some() {
+                let bytes = std::mem::take(&mut self.vp9_scratch);
+                let res = if bytes.is_empty() {
+                    Ok(())
+                } else {
+                    self.parse_packet_chunk(&bytes, flags, packet.pts.ticks())
+                };
+                self.vp9_scratch = bytes;
+                res
+            } else if use_scratch {
                 let bytes = std::mem::take(&mut self.framing_scratch);
                 let res = self.parse_packet_chunk(&bytes, flags, packet.pts.ticks());
                 self.framing_scratch = bytes;
@@ -1702,6 +1721,14 @@ impl VideoDecoder for NvdecDecoder {
                     }
                     shown.overwritten |= index > 0;
                 }
+            }
+            // A superframe shows its last frame: when that one shows a slot again, the frames the
+            // parser showed are damaged.
+            if let Some(Some(slot)) = dropped_show_existing {
+                for shown in self.state.displayed.iter_mut().skip(displayed_before) {
+                    shown.overwritten = true;
+                }
+                self.show_vp9_slot(slot, packet.pts.ticks(), out);
             }
             // A packet that shows nothing under its pts lost its picture: it had no shown frame, was
             // cut short after a hidden frame, or the parser does not show it.
