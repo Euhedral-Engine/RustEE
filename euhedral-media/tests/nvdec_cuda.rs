@@ -1521,6 +1521,7 @@ fn vp9_superframe_of(frames: &[&[u8]]) -> Vec<u8> {
 /// packet's picture, and each further one as `Corrupt`; every other packet keeps libvpx's pixels.
 /// Each stream is the show-existing fixture with one change (`Pn` is packet n, `Hn` and `Sn` the
 /// hidden and shown frames of superframe P6):
+/// - P4 = [P4, H6], P6 = S6: a picture of P4's frame, with no frame shown again in the superframe;
 /// - P5 = [P5 (slot 4 shown again), H6], P6 = S6: a picture of slot 4's frame from before H6;
 /// - P4 = [P4, P5], P5 dropped: P4's frame as the picture, slot 4 shown again as `Corrupt`;
 /// - P6 = [H6, P7 (slot 0 shown again)], P7 = S6: a picture of H6, then an inter frame right after
@@ -1561,6 +1562,10 @@ fn nvdec_vp9_superframe_with_a_frame_shown_again_shows_its_first_shown_frame() {
             .collect()
     };
 
+    let mut shown_then_hidden = fixture.clone();
+    shown_then_hidden[4].1 = vp9_superframe_of(&[&fixture[4].1, hidden]);
+    shown_then_hidden[6].1 = shown_frame.to_vec();
+
     let mut shown_again_first = fixture.clone();
     shown_again_first[5].1 = vp9_superframe_of(&[&fixture[5].1, hidden]);
     shown_again_first[6].1 = shown_frame.to_vec();
@@ -1594,6 +1599,12 @@ fn nvdec_vp9_superframe_with_a_frame_shown_again_shows_its_first_shown_frame() {
         Shown::Corrupt(pts) => (pts, true),
     };
     let streams = [
+        (
+            "shown, then hidden",
+            pictures(&shown_then_hidden),
+            shown_then_hidden,
+            fixture_planes.clone(),
+        ),
         (
             "shown again, then hidden",
             pictures(&shown_again_first),
