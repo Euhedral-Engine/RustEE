@@ -2264,3 +2264,230 @@ fn nvenc_held_surface_inputs_block_slot_reuse_and_re_registration() {
     });
     submit(&mut encoder, 1, 40, 2).unwrap_or_else(|(_, e)| panic!("submit freed slot: {e}"));
 }
+
+/// The byte ranges of the NAL units of an Annex B stream, without their start codes.
+#[cfg(feature = "nvdec")]
+fn annex_b_nals(data: &[u8]) -> Vec<Range<usize>> {
+    let starts: Vec<usize> = (0..data.len().saturating_sub(2))
+        .filter(|&i| data[i..i + 3] == [0, 0, 1])
+        .map(|i| i + 3)
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(idx, &start)| {
+            let mut end = starts.get(idx + 1).map_or(data.len(), |next| next - 3);
+            while end > start && data[end - 1] == 0 {
+                end -= 1;
+            }
+            start..end
+        })
+        .collect()
+}
+
+/// Reads the bits of an RBSP, most significant first.
+#[cfg(feature = "nvdec")]
+struct RbspReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+#[cfg(feature = "nvdec")]
+impl RbspReader<'_> {
+    fn bit(&mut self) -> u32 {
+        let bit = (self.data[self.pos / 8] >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        u32::from(bit)
+    }
+
+    fn bits(&mut self, count: u32) -> u32 {
+        (0..count).fold(0, |acc, _| (acc << 1) | self.bit())
+    }
+
+    fn ue(&mut self) -> u32 {
+        let mut zeros = 0;
+        while self.bit() == 0 {
+            zeros += 1;
+        }
+        (1 << zeros) - 1 + self.bits(zeros)
+    }
+}
+
+/// Writes the bits of an RBSP, most significant first.
+#[cfg(feature = "nvdec")]
+#[derive(Default)]
+struct RbspWriter {
+    data: Vec<u8>,
+    bits: usize,
+}
+
+#[cfg(feature = "nvdec")]
+impl RbspWriter {
+    fn bits(&mut self, count: u32, value: u32) {
+        for shift in (0..count).rev() {
+            if self.bits.is_multiple_of(8) {
+                self.data.push(0);
+            }
+            let last = self.data.len() - 1;
+            self.data[last] |= (((value >> shift) & 1) as u8) << (7 - self.bits % 8);
+            self.bits += 1;
+        }
+    }
+
+    fn ue(&mut self, value: u32) {
+        let coded = value + 1;
+        let len = 32 - coded.leading_zeros();
+        self.bits(len - 1, 0);
+        self.bits(len, coded);
+    }
+}
+
+/// The RBSP of a NAL unit payload, with its emulation prevention bytes removed.
+#[cfg(feature = "nvdec")]
+fn nal_to_rbsp(nal: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(nal.len());
+    for &byte in nal {
+        if byte == 3 && rbsp.ends_with(&[0, 0]) {
+            continue;
+        }
+        rbsp.push(byte);
+    }
+    rbsp
+}
+
+/// A NAL unit payload for `rbsp`, with emulation prevention bytes inserted.
+#[cfg(feature = "nvdec")]
+fn rbsp_to_nal(rbsp: &[u8]) -> Vec<u8> {
+    let mut nal = Vec::with_capacity(rbsp.len() + 8);
+    for &byte in rbsp {
+        if byte <= 3 && nal.ends_with(&[0, 0]) {
+            nal.push(3);
+        }
+        nal.push(byte);
+    }
+    nal
+}
+
+/// Rewrites an H.264 SPS NAL unit (header byte included) with a new picture width in macroblocks;
+/// every other field is kept.
+#[cfg(feature = "nvdec")]
+fn rewrite_h264_sps_width(sps: &[u8], width_mbs: u32) -> Vec<u8> {
+    let rbsp = nal_to_rbsp(sps);
+    let mut src = RbspReader {
+        data: &rbsp,
+        pos: 0,
+    };
+    let mut dst = RbspWriter::default();
+    let header_and_profile = src.bits(32);
+    dst.bits(32, header_and_profile);
+    let profile = header_and_profile >> 16 & 0xFF;
+    let ue = |src: &mut RbspReader<'_>, dst: &mut RbspWriter| {
+        let value = src.ue();
+        dst.ue(value);
+        value
+    };
+    ue(&mut src, &mut dst); // seq_parameter_set_id
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma = ue(&mut src, &mut dst);
+        if chroma == 3 {
+            dst.bits(1, src.bit());
+        }
+        ue(&mut src, &mut dst); // bit_depth_luma_minus8
+        ue(&mut src, &mut dst); // bit_depth_chroma_minus8
+        dst.bits(1, src.bit()); // qpprime_y_zero_transform_bypass_flag
+        let scaling = src.bit();
+        assert_eq!(scaling, 0, "NVENC writes no SPS scaling matrix");
+        dst.bits(1, scaling);
+    }
+    ue(&mut src, &mut dst); // log2_max_frame_num_minus4
+    let poc_type = ue(&mut src, &mut dst);
+    assert_ne!(poc_type, 1, "NVENC writes no picture order count type 1");
+    if poc_type == 0 {
+        ue(&mut src, &mut dst); // log2_max_pic_order_cnt_lsb_minus4
+    }
+    ue(&mut src, &mut dst); // max_num_ref_frames
+    dst.bits(1, src.bit()); // gaps_in_frame_num_value_allowed_flag
+    src.ue();
+    dst.ue(width_mbs - 1);
+    // Copy the rest up to the stop bit, then end with a new stop bit.
+    let stop = (0..rbsp.len() * 8)
+        .rev()
+        .find(|&pos| (rbsp[pos / 8] >> (7 - pos % 8)) & 1 == 1)
+        .expect("an RBSP stop bit");
+    while src.pos < stop {
+        dst.bits(1, src.bit());
+    }
+    dst.bits(1, 1);
+    rbsp_to_nal(&dst.data)
+}
+
+/// A sliced H.264 packet whose picture is submitted for decode in an earlier slice and whose last
+/// slice then fails on a stream change the decoder cannot take: the packet is accepted, its pts
+/// comes out once as a picture, `advance` returns the error once, and the session decodes on.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_a_later_slice_error_once_after_the_packet_picture_decoded_and_keeps_decoding() {
+    let Some(stream) = encode_textured_stream(VideoCodec::H264, 4, 0) else {
+        return;
+    };
+    let slice = 1024;
+    let Some(mut session) = open_stream_decoder(&stream, slice) else {
+        return;
+    };
+    // The key unit, then a sequence header twice as wide as the surface pool and a picture that
+    // activates it: the key picture is submitted when the parser reaches the new header.
+    let key = stream.units[0].data.as_slice();
+    let nals = annex_b_nals(key);
+    let nal = |kind: u8| {
+        let range = nals
+            .iter()
+            .find(|range| key[range.start] & 0x1F == kind)
+            .expect("NVENC's key unit carries its SPS, PPS and IDR slice");
+        &key[range.clone()]
+    };
+    let mut data = key.to_vec();
+    let wide_sps = rewrite_h264_sps_width(nal(7), TEST_WIDTH / 16 * 2);
+    for unit in [wide_sps.as_slice(), nal(8), nal(5)] {
+        data.extend_from_slice(&[0, 0, 0, 1]);
+        data.extend_from_slice(unit);
+    }
+    assert!(
+        key.len() > slice,
+        "the key picture must span several slices"
+    );
+    let pts = Timestamp(500);
+    let mut shown = Vec::new();
+    if let Err((_, err)) = feed_when_room(&mut session, packet_of(pts, true, &data), &mut shown) {
+        panic!("a sliced packet is taken before its slices are parsed, was refused: {err}");
+    }
+    let mut out = Vec::new();
+    let mut failed = None;
+    wait_for("advance to return the failed later slice's error", || {
+        let res = session.advance(&mut out);
+        collect_shown(&mut out, &mut shown);
+        failed = res.err();
+        failed.is_some()
+    });
+    assert!(
+        matches!(failed, Some(MediaError::InvalidConfig(_))),
+        "the stream change is reported as it is, got {failed:?}"
+    );
+    for (idx, au) in stream.units.iter().enumerate() {
+        let pkt = packet_of(au.pts, au.key, au.data.as_slice());
+        if let Err((_, err)) = feed_when_room(&mut session, pkt, &mut shown) {
+            panic!("feed packet {idx} after the failed slice: {err}");
+        }
+    }
+    decode_to_end(&mut session, &mut shown);
+    let expected: Vec<Shown> = std::iter::once(pts)
+        .chain(stream.units.iter().map(|u| u.pts))
+        .map(|pts| Shown::Picture(pts.0))
+        .collect();
+    assert_eq!(
+        shown, expected,
+        "the failed packet's pts comes out once as its picture, and every pts after it once"
+    );
+}
