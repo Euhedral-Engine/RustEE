@@ -494,6 +494,66 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// What a VP9 frame header does with the eight reference slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vp9FrameSlots {
+    /// Shows the frame held in this slot (0 to 7) again and decodes nothing.
+    ShowExisting(u8),
+    /// Decodes a frame and stores it in each slot whose bit is set (bit `i` is slot `i`).
+    Refresh(u8),
+}
+
+/// Reads the reference slot use from the uncompressed header at the start of one VP9 frame (not a
+/// superframe index). Returns `None` when `frame` is not a VP9 frame header or ends inside the part
+/// read.
+#[must_use]
+pub fn vp9_frame_slots(frame: &[u8]) -> Option<Vp9FrameSlots> {
+    const SYNC_CODE: u32 = 0x49_83_42;
+    const CS_RGB: u32 = 7;
+    let mut bits = BitReader::new(frame);
+    if bits.read_bits(2)? != 2 {
+        return None;
+    }
+    let profile = bits.read_bit()? | bits.read_bit()? << 1;
+    if profile == 3 && bits.read_bit()? != 0 {
+        return None;
+    }
+    if bits.read_bit()? == 1 {
+        let slot = bits.read_bits(3)?;
+        return u8::try_from(slot).ok().map(Vp9FrameSlots::ShowExisting);
+    }
+    let key_frame = bits.read_bit()? == 0;
+    let show_frame = bits.read_bit()? == 1;
+    let error_resilient = bits.read_bit()? == 1;
+    if key_frame {
+        return (bits.read_bits(24)? == SYNC_CODE).then_some(Vp9FrameSlots::Refresh(0xFF));
+    }
+    let intra_only = !show_frame && bits.read_bit()? == 1;
+    if !error_resilient {
+        bits.skip_bits(2)?; // reset_frame_context
+    }
+    if intra_only {
+        if bits.read_bits(24)? != SYNC_CODE {
+            return None;
+        }
+        if profile > 0 {
+            if profile >= 2 {
+                bits.skip_bits(1)?; // ten_or_twelve_bit
+            }
+            let color_space = bits.read_bits(3)?;
+            let odd_profile = profile == 1 || profile == 3;
+            if color_space != CS_RGB {
+                // color_range, then subsampling_x, subsampling_y and a reserved bit.
+                bits.skip_bits(if odd_profile { 4 } else { 1 })?;
+            } else if odd_profile {
+                bits.skip_bits(1)?; // reserved_zero
+            }
+        }
+    }
+    let refresh = bits.read_bits(8)?;
+    u8::try_from(refresh).ok().map(Vp9FrameSlots::Refresh)
+}
+
 fn parse_h264_sps_coded_size(rbsp: &[u8]) -> Option<(u32, u32)> {
     let mut bits = BitReader::new(rbsp);
     let profile_idc = bits.read_bits(8)?;

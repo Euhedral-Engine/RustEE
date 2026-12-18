@@ -1,5 +1,6 @@
 use euhedral_media::{
-    BitstreamFraming, MediaError, OpenGopFilter, Timestamp, VideoCodec, coded_size,
+    BitstreamFraming, MediaError, OpenGopFilter, Timestamp, VideoCodec, Vp9FrameSlots, coded_size,
+    vp9_frame_slots,
 };
 
 /// Helper for assembling exact bitstreams for SPS unit tests.
@@ -439,4 +440,107 @@ fn h264_sps_malformed_scaling_list_deltas_return_none_without_panicking() {
     // Out-of-range delta_scale = -129 (se code = 258).
     let under_neg = build_h264_high_sps_with_scaling_delta(258);
     assert_eq!(coded_size(VideoCodec::H264, &under_neg), None);
+}
+
+/// The start of a VP9 uncompressed header: frame marker, profile and its reserved bit.
+fn vp9_header_start(w: &mut BitWriter, profile: u32) {
+    w.write_bits(2, 2); // frame_marker
+    w.write_bit(profile & 1);
+    w.write_bit(profile >> 1);
+    if profile == 3 {
+        w.write_bit(0); // reserved_zero
+    }
+}
+
+/// A VP9 frame header up to its refresh flags, padded with header bytes that are not read.
+fn vp9_frame(profile: u32, kind: &str, refresh: u32) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    vp9_header_start(&mut w, profile);
+    w.write_bit(0); // show_existing_frame
+    w.write_bit(u32::from(kind != "key")); // frame_type
+    w.write_bit(u32::from(kind != "intra")); // show_frame
+    w.write_bit(0); // error_resilient_mode
+    match kind {
+        "key" => w.write_bits(0x49_83_42, 24),
+        "intra" => {
+            w.write_bit(1); // intra_only
+            w.write_bits(0, 2); // reset_frame_context
+            w.write_bits(0x49_83_42, 24);
+            if profile >= 2 {
+                w.write_bit(0); // ten_or_twelve_bit
+            }
+            if profile > 0 {
+                w.write_bits(1, 3); // color_space: BT.601
+                w.write_bit(0); // color_range
+                if profile == 1 || profile == 3 {
+                    w.write_bits(0, 3); // subsampling_x, subsampling_y, reserved_zero
+                }
+            }
+            w.write_bits(refresh, 8);
+        }
+        _ => {
+            w.write_bits(0, 2); // reset_frame_context
+            w.write_bits(refresh, 8);
+        }
+    }
+    w.write_bits(0xA5, 8);
+    w.finish()
+}
+
+#[test]
+fn vp9_frame_slots_reads_each_frame_kind_in_every_profile() {
+    for profile in 0..4 {
+        assert_eq!(
+            vp9_frame_slots(&vp9_frame(profile, "key", 0)),
+            Some(Vp9FrameSlots::Refresh(0xFF)),
+            "profile {profile} key frame"
+        );
+        assert_eq!(
+            vp9_frame_slots(&vp9_frame(profile, "inter", 0b0100_0001)),
+            Some(Vp9FrameSlots::Refresh(0b0100_0001)),
+            "profile {profile} inter frame"
+        );
+        assert_eq!(
+            vp9_frame_slots(&vp9_frame(profile, "intra", 0b1000_0010)),
+            Some(Vp9FrameSlots::Refresh(0b1000_0010)),
+            "profile {profile} intra-only frame"
+        );
+        let mut w = BitWriter::new();
+        vp9_header_start(&mut w, profile);
+        w.write_bit(1); // show_existing_frame
+        w.write_bits(5, 3); // frame_to_show_map_idx
+        assert_eq!(
+            vp9_frame_slots(&w.finish()),
+            Some(Vp9FrameSlots::ShowExisting(5)),
+            "profile {profile} frame shown again"
+        );
+    }
+}
+
+#[test]
+fn vp9_frame_slots_returns_none_for_a_short_or_foreign_header() {
+    let inter = vp9_frame(1, "inter", 0x0F);
+    for len in 0..3 {
+        assert_eq!(
+            vp9_frame_slots(&inter[..len]),
+            None,
+            "header cut to {len} bytes"
+        );
+    }
+    let intra = vp9_frame(1, "intra", 0x0F);
+    assert_eq!(
+        vp9_frame_slots(&intra[..5]),
+        None,
+        "intra-only header cut before its flags"
+    );
+    let mut foreign = inter.clone();
+    foreign[0] &= 0x3F; // frame_marker 0
+    assert_eq!(vp9_frame_slots(&foreign), None, "no frame marker");
+    let mut no_sync = vp9_frame(0, "key", 0);
+    no_sync[2] ^= 0xFF;
+    assert_eq!(
+        vp9_frame_slots(&no_sync),
+        None,
+        "key frame without its sync code"
+    );
 }

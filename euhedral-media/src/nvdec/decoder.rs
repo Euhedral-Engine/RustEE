@@ -22,7 +22,7 @@ use euhedral_graph::{Clock, LaneId, LanePool, Marker};
 use euhedral_memory::backend::Reaper;
 use euhedral_memory::cuda::{CUDA_ERROR_OUT_OF_MEMORY, CuResult, CudaError};
 
-use crate::bitstream::BitstreamFraming;
+use crate::bitstream::{BitstreamFraming, Vp9FrameSlots, vp9_frame_slots};
 use crate::completion_clock::CompletionClock;
 use crate::decode::{DecodeOutput, DecodeProbe, DecodeWaits, DecodedPicture, VideoDecoder};
 use crate::error::MediaError;
@@ -343,6 +343,8 @@ struct CallbackState {
     closing_partial: bool,
     // Set while an H.264 or HEVC packet is parsed, over all its slices.
     parsing_packet: Option<ParsingPacket>,
+    // The decode surface in each VP9 reference slot, for frames shown again; `None` when unknown.
+    vp9_slots: [Option<c_int>; 8],
     // Decode submissions so far; tells whether one parse started a decode.
     decodes_submitted: u64,
     status_unsupported: bool,
@@ -510,6 +512,7 @@ impl NvdecDecoder {
                 surface_states: Vec::new(),
                 closing_partial: false,
                 parsing_packet: None,
+                vp9_slots: [None; 8],
                 decodes_submitted: 0,
                 status_unsupported: false,
                 callback_error: None,
@@ -1212,6 +1215,40 @@ impl NvdecDecoder {
         self.state.parsing_packet = None;
     }
 
+    /// Queues the surface in VP9 reference `slot` for display under `pts`; it comes out as `Corrupt`
+    /// when the slot holds no known frame or the surface is decoded into again before its copy.
+    fn show_vp9_slot(&mut self, slot: u8, pts: i64, out: &mut Vec<DecodeOutput>) {
+        let st = &mut self.state;
+        let (Some(decoder), Some(format)) = (st.decoder.clone(), st.stream_format) else {
+            out.push(DecodeOutput::Corrupt(Timestamp(pts)));
+            return;
+        };
+        let surface = st.vp9_slots[usize::from(slot)];
+        // A hidden frame shown here is closed like one the parser displays.
+        let state = surface
+            .and_then(|surface| usize::try_from(surface).ok())
+            .and_then(|index| st.surface_states.get_mut(index))
+            .map_or(SurfaceState::Closed, |state| {
+                std::mem::replace(state, SurfaceState::Closed)
+            });
+        st.displayed.push_back(DisplayedPicture {
+            decoder,
+            surface: surface.unwrap_or(-1),
+            pts,
+            width: format.width,
+            height: format.height,
+            bytes_per_sample: format.bytes_per_sample,
+            chroma_format: format.chroma_format,
+            progressive: true,
+            top_field_first: false,
+            overwritten: surface.is_none()
+                || matches!(
+                    state,
+                    SurfaceState::OpenPartial | SurfaceState::OpenExtra(_)
+                ),
+        });
+    }
+
     fn resync_parser(&mut self) -> bool {
         if self.parser.is_null()
             || self.is_poisoned()
@@ -1447,6 +1484,7 @@ impl VideoDecoder for NvdecDecoder {
             surface_states: Vec::new(),
             closing_partial: false,
             parsing_packet: None,
+            vp9_slots: [None; 8],
             decodes_submitted: 0,
             status_unsupported: false,
             callback_error: None,
@@ -1555,7 +1593,8 @@ impl VideoDecoder for NvdecDecoder {
     /// several pictures gives its first picture, then one `Corrupt` for each further picture, all
     /// under the packet's pts. The two fields of one H.264 frame are one picture; HEVC codes each
     /// field as a picture of its own. An AV1 or VP9 packet that shows several frames gives the
-    /// first, then one `Corrupt` under its pts for each further one.
+    /// first, then one `Corrupt` under its pts for each further one. A VP9 packet that shows an
+    /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1611,6 +1650,18 @@ impl VideoDecoder for NvdecDecoder {
         let codec = self.state.format.as_ref().map(|format| format.codec);
         let vp9 = codec == Some(VideoCodec::Vp9);
         let shows_in_parse = vp9 || codec == Some(VideoCodec::Av1);
+        if vp9 {
+            let payload = if use_scratch {
+                self.framing_scratch.as_slice()
+            } else {
+                packet.data.as_slice()
+            };
+            // The parser decodes and shows nothing for a frame shown again.
+            if let Some(Vp9FrameSlots::ShowExisting(slot)) = vp9_frame_slots(payload) {
+                self.show_vp9_slot(slot, packet.pts.ticks(), out);
+                return Ok(());
+            }
+        }
         // H.264 and HEVC pictures are counted per packet: each one after the first is reported
         // damaged under the packet's pts.
         self.state.parsing_packet = matches!(codec, Some(VideoCodec::H264 | VideoCodec::Hevc))
@@ -1768,6 +1819,7 @@ impl VideoDecoder for NvdecDecoder {
         self.state.displayed.clear();
         self.state.surface_states.clear();
         self.state.parsing_packet = None;
+        self.state.vp9_slots = [None; 8];
         self.state.callback_error = None;
         self.state.completion_clock.restart();
         self.pending_feed = None;
@@ -2003,12 +2055,19 @@ unsafe extern "system" fn decode_callback(
             return 0;
         }
         decoder.decodes.fetch_add(1, Ordering::Relaxed);
-        if let Some(waiting) = st
-            .displayed
+        // A VP9 frame can be shown again, so several waiting pictures may hold the surface.
+        st.displayed
             .iter_mut()
-            .find(|d| Arc::ptr_eq(&d.decoder, &decoder) && d.surface == surface && !d.overwritten)
+            .filter(|d| Arc::ptr_eq(&d.decoder, &decoder) && d.surface == surface)
+            .for_each(|d| d.overwritten = true);
+        if st
+            .format
+            .as_ref()
+            .is_some_and(|f| f.codec == VideoCodec::Vp9)
         {
-            waiting.overwritten = true;
+            // SAFETY: the parser passes the picture's bitstream, valid for the callback.
+            let frame = unsafe { picture_bitstream(&*picture) };
+            update_vp9_slots(&mut st.vp9_slots, surface, vp9_frame_slots(frame));
         }
         let now = st.clock.now();
         let due_at = st.completion_clock.submitted(now);
@@ -2049,6 +2108,39 @@ unsafe extern "system" fn decode_callback(
         }
         1
     })
+}
+
+/// The bitstream of the picture the parser submits.
+///
+/// # Safety
+///
+/// `picture` comes from the parser's decode callback, which owns its bitstream until it returns.
+#[allow(unsafe_code)]
+unsafe fn picture_bitstream(picture: &CuvidPicParams) -> &[u8] {
+    if picture.bitstream_data.is_null() {
+        return &[];
+    }
+    // SAFETY: the parser's bitstream holds `bitstream_data_len` bytes (see above).
+    unsafe {
+        std::slice::from_raw_parts(picture.bitstream_data, picture.bitstream_data_len as usize)
+    }
+}
+
+/// Records which reference slots a VP9 frame decoded into `surface` refreshes. A surface decoded
+/// into again no longer holds what any other slot pointed to; an unreadable header leaves every
+/// slot unknown.
+fn update_vp9_slots(slots: &mut [Option<c_int>; 8], surface: c_int, header: Option<Vp9FrameSlots>) {
+    let Some(Vp9FrameSlots::Refresh(refresh)) = header else {
+        *slots = [None; 8];
+        return;
+    };
+    for (index, slot) in slots.iter_mut().enumerate() {
+        if refresh >> index & 1 == 1 {
+            *slot = Some(surface);
+        } else if *slot == Some(surface) {
+            *slot = None;
+        }
+    }
 }
 
 #[allow(unsafe_code)]
@@ -2194,6 +2286,7 @@ fn on_sequence(st: &mut CallbackState, fmt: &CuVideoFormat) -> Result<u32, Media
         st.stream_format = None;
         st.decoding.clear();
         st.surface_states.clear();
+        st.vp9_slots = [None; 8];
     }
 
     let caps = query_decoder_caps(
