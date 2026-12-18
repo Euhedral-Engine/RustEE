@@ -6,6 +6,7 @@
 
 pub mod atomic_double;
 pub mod closable_count;
+mod closable_count_machine;
 pub mod padded_atomic_double;
 pub mod padded_atomic_double_array;
 pub mod padded_atomic_long;

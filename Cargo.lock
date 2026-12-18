@@ -151,7 +151,6 @@ version = "0.1.0"
 dependencies = [
  "euhedral-hashing",
  "loom",
- "verus_builtin",
  "verus_state_machines_macros",
  "vstd",
 ]
