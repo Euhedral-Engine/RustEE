@@ -1548,7 +1548,8 @@ impl VideoDecoder for NvdecDecoder {
     /// An error after a picture was submitted for decode is not a refusal: the packet is accepted
     /// and its pts comes out once, as `Picture` or `Corrupt`. An H.264 or HEVC packet holding
     /// several pictures gives its first picture, then one `Corrupt` for each further picture, all
-    /// under the packet's pts; the two fields of one frame are one picture.
+    /// under the packet's pts. The two fields of one H.264 frame are one picture; HEVC codes each
+    /// field as a picture of its own.
     fn feed(
         &mut self,
         packet: EncodedPacket,

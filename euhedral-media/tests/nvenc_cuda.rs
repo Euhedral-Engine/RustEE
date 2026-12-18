@@ -2512,8 +2512,8 @@ fn nvdec_reports_a_later_slice_error_once_after_the_packet_picture_decoded_and_k
 
 /// A packet holding two H.264 or HEVC access units gives its first picture under its pts, then
 /// one `Corrupt` for the second picture under the same pts; the stream after it decodes as before.
-/// NVENC encodes whole frames only, so no field-coded input covers a field pair, which counts as one
-/// picture.
+/// NVENC encodes whole frames only, so no field-coded input covers an H.264 field pair, which
+/// counts as one picture.
 #[cfg(feature = "nvdec")]
 #[test]
 fn nvdec_reports_a_further_picture_of_a_packet_once_as_corrupt_under_its_pts() {
