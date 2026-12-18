@@ -518,6 +518,65 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: bash -ex -c "$COMMANDS"
 
+  # The proofs of euhedral-data-structures (the closable count so far), checked by Verus. It runs when that crate is affected,
+  # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
+  verus:
+    needs: changes
+    if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
+    runs-on: arbiter-docker
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARBITER_ARGS: "--threads 8 --mem 4G"
+      ARBITER_EST: "600"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # mise installs the toolchain; the later steps get its environment (rustup's directories, its toolchain) and its
+      # directories on PATH through the files the runner reads between steps.
+      - name: Install the toolchain pinned in mise.toml (gitea)
+        run: |
+          mise install rust >/dev/null
+          mise env --json | /usr/bin/python3 -I -c '
+          import json, os, sys
+          env = json.load(sys.stdin)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"):
+                  if key in env:
+                      f.write(key + "=" + env[key] + "\n")
+          have = os.environ["PATH"].split(":")
+          with open(os.environ["GITHUB_PATH"], "a") as f:
+              for entry in env.get("PATH", "").split(":"):
+                  if entry and entry not in have:
+                      f.write(entry + "\n")
+          '
+          eval "$(mise env -s bash)"
+          rustc --version
+          cargo --version
+
+      # Verus's own release, from scripts/ci/verus-version (the release, the SHA-256 of its Linux archive, and where to
+      # fetch it). The release names the Rust toolchain it needs; the step before installed the
+      # one RustEE pins, so a Verus release whose pin differs fails here and the pins move together.
+      - name: Install Verus
+        run: |
+          version=$(sed -n 1p scripts/ci/verus-version)
+          sha=$(sed -n 2p scripts/ci/verus-version)
+          url=$(sed -n 3p scripts/ci/verus-version)
+          dir="$RUNNER_TEMP/verus"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/verus.zip" "${url//@VERSION@/$version}"
+          echo "$sha  $dir/verus.zip" | sha256sum -c -
+          /usr/bin/python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$dir/verus.zip" "$dir"
+          chmod +x "$dir/verus-x86-linux/verus" "$dir/verus-x86-linux/cargo-verus" "$dir/verus-x86-linux/rust_verify" "$dir/verus-x86-linux/z3"
+          echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
+
+      # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crate.
+      - name: Verify euhedral-data-structures
+        run: cargo verus verify -p euhedral-data-structures --features verus
+
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,
   # fetches forge and runs every check but C7 (the gpu/external tags need Bazel); the `bazel` job runs C7. That includes
@@ -869,7 +928,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers was affected
   # counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, workflows, cargo-checks, check-repo, bazel, bazel-release, device-bazel, miri-build, miri, windows-bazel]
+    needs: [changes, workflows, cargo-checks, check-repo, bazel, bazel-release, device-bazel, miri-build, miri, verus, windows-bazel]
     if: always()
     runs-on: arbiter-docker
     env:

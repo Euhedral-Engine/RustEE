@@ -44,7 +44,7 @@ def load(path):
 GITEA = load(".gitea/workflows/ci.yml")
 GITHUB = load(".github/workflows/ci.yml")
 CACHE_WARM = load(".github/workflows/cache-warm.yml")
-TWIN_JOBS = ["changes", "cargo-checks", "bazel", "bazel-release", "miri-build", "miri", "ci-ok"]
+TWIN_JOBS = ["changes", "cargo-checks", "bazel", "bazel-release", "miri-build", "miri", "verus", "ci-ok"]
 DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu-bazel"}
 WINDOWS_LABEL = "arbiter-windows"
 ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
@@ -919,6 +919,7 @@ class Gitea(unittest.TestCase):
             "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
+            "verus": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
@@ -932,6 +933,7 @@ class Gitea(unittest.TestCase):
             "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
+            "verus": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'",
             "windows-bazel": ANY_OR_LINT,
             "ci-ok": "always()",
         }
@@ -1116,7 +1118,7 @@ class Gitea(unittest.TestCase):
             "changes": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
             "cargo-checks": "arbiter-docker",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined",
-            "device-bazel": "arbiter-gpu-bazel",
+            "verus": "arbiter-docker", "device-bazel": "arbiter-gpu-bazel",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
             "bazel-release": "arbiter-docker-bazel",
             "windows-bazel": WINDOWS_LABEL,
@@ -1147,6 +1149,15 @@ class Gitea(unittest.TestCase):
         for job, body in local_jobs(GITEA).items():
             self.assertIn("steps", body, job)
             self.assertIn("runs-on", body, job)
+
+    def test_a_failed_proof_fails_the_run(self):
+        # The `verus` job's step has no `continue-on-error` (`test_no_job_or_step_may_fail_without_failing_the_run`), and
+        # `ci-ok` waits for the job on both forges, so a proof Verus rejects reds the check that is required.
+        for doc in (GITEA, GITHUB):
+            verify = [s for s in steps(doc, "verus") if "cargo verus verify" in s.get("run", "")]
+            self.assertEqual(len(verify), 1)
+            self.assertIn("-p euhedral-data-structures", verify[0]["run"])
+            self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
 
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
         self.assertNotIn("windows-workspace", GITEA["jobs"])
@@ -1428,7 +1439,7 @@ class Gitea(unittest.TestCase):
         self.assertLessEqual(used, allowed)
 
     def test_the_toolchain_steps_export_mise_to_the_later_steps(self):
-        for job in ("cargo-checks", "miri-build", "miri"):
+        for job in ("cargo-checks", "miri-build", "miri", "verus"):
             step = next(s for s in steps(GITEA, job) if s.get("name") == "Install the toolchain pinned in mise.toml (gitea)")
             for needle in ("mise install rust", "GITHUB_ENV", "GITHUB_PATH", "RUSTUP_TOOLCHAIN", "CARGO_HOME"):
                 self.assertIn(needle, step["run"], job)

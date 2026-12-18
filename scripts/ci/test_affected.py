@@ -100,10 +100,20 @@ class Affected(unittest.TestCase):
     def test_a_change_to_the_ci_scripts_or_workflows_runs_the_workspace_jobs_in_full(self):
         for f in [
             "scripts/ci/affected.py", "scripts/ci/test_affected.py", "scripts/ci/publish_wiki.py", "scripts/ci/miri_build.py",
-            "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain", "scripts/ci/merge_push.py",
+            "scripts/ci/miri-shards.json", "scripts/ci/miri-toolchain", "scripts/ci/verus-version", "scripts/ci/merge_push.py",
             ".github/workflows/cache-warm.yml", ".github/workflows/wiki-sync.yml", ".gitea/workflows/wiki-sync.yml",
         ]:
             self.assertEqual(run(f), (sorted(NAMES), True), f)
+
+    def test_a_verus_version_change_selects_the_crate_the_proofs_cover(self):
+        # The `verus` job runs when the data-structures crate is affected, so a new Verus release reruns the proofs.
+        crates, everything = run("scripts/ci/verus-version")
+        self.assertIn("ds", crates)
+        self.assertTrue(everything)
+
+    def test_a_change_to_a_crate_above_the_proven_one_leaves_the_proofs_alone(self):
+        self.assertNotIn("ds", run("euhedral-gpu/src/a.rs")[0])
+        self.assertIn("ds", run("euhedral-ds/src/a.rs")[0])
 
     def test_the_vendored_build_module_and_its_check_run_the_workspace_jobs(self):
         for f in ["build/module/bazel-gen/README.md", "build/module/tags.bzl", "scripts/ci/check_vendored_module.py"]:

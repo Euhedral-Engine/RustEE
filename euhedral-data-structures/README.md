@@ -163,6 +163,14 @@ assert_eq!(classes.pop(0), Some(42));
 
 The padded atomics follow Java's access modes: `get`/`set` are sequentially consistent, `*_acquire`/`*_release` match, and `*_opaque`/`*_plain` are relaxed. Integer arithmetic wraps. `AtomicDouble` compares raw bits, so `NaN` matches itself and `0.0` does not match `-0.0`. An adder's read is not a snapshot.
 
+## Proofs
+
+The closable count (`ClosableCount` and `Leaving`) is proven with [Verus](https://github.com/verus-lang/verus): once closed it stays closed, the count never includes entries that left, `close_if_empty` closes only an empty open count, and a guard gives back exactly what it holds. The proof assumes fewer than 2^63 entries, that `CachePadded` hands back its value, and that a dropped guard runs `drop` once, also on a panic. To check it, install the Verus release named in `scripts/ci/verus-version` and run:
+
+```sh
+cargo verus verify -p euhedral-data-structures --features verus
+```
+
 ## Build and test
 
 ```sh
