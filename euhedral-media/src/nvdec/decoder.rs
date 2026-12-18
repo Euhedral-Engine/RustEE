@@ -1514,7 +1514,7 @@ impl VideoDecoder for NvdecDecoder {
     }
 
     /// An error after a picture was submitted for decode is not a refusal: the packet is accepted
-    /// and that picture comes out through `advance` as `Picture` or `Corrupt`.
+    /// and its pts comes out once, as `Picture` or `Corrupt`.
     fn feed(
         &mut self,
         packet: EncodedPacket,
