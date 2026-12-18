@@ -1207,9 +1207,15 @@ enum Shown {
     Corrupt(i64),
 }
 
-/// Decodes `packets` as a 320x192 VP9 stream with `parse_slice_bytes` and returns every output
-/// sorted by pts; `None` when the device has no VP9 decode.
-fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Vec<Shown>> {
+/// What a VP9 stream decoded to: every output sorted by pts, and the pts of each refused packet.
+struct Vp9Decode {
+    shown: Vec<Shown>,
+    refused: Vec<i64>,
+}
+
+/// Decodes `packets` as a 320x192 VP9 stream with `parse_slice_bytes`; `None` when the device has
+/// no VP9 decode. A refused packet must come back untouched.
+fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Vp9Decode> {
     let gpu = open_gpu()?;
     let lanes = open_shared_lanes(&gpu, &[("nvdec", StreamOptions::default())])
         .expect("open shared CUDA lane");
@@ -1259,6 +1265,7 @@ fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Ve
     }
     let mut out = Vec::new();
     let mut shown = Vec::new();
+    let mut refused = Vec::new();
     let collect = |out: &mut Vec<DecodeOutput>, shown: &mut Vec<Shown>| {
         let mut ended = false;
         for item in out.drain(..) {
@@ -1281,7 +1288,14 @@ fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Ve
                     session.advance(&mut out).expect("advance VP9 decode");
                     false
                 }
-                Err((_, err)) => panic!("VP9 packet {pts} refused: {err}"),
+                Err((returned, err)) => {
+                    assert!(
+                        returned.pts == Timestamp(*pts) && returned.data.as_slice() == data,
+                        "refused VP9 packet {pts} ({err}) comes back untouched"
+                    );
+                    refused.push(*pts);
+                    true
+                }
             }
         });
         collect(&mut out, &mut shown);
@@ -1296,7 +1310,7 @@ fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Ve
     shown.sort_unstable_by_key(|s| match s {
         Shown::Picture(pts) | Shown::Corrupt(pts) => *pts,
     });
-    Some(shown)
+    Some(Vp9Decode { shown, refused })
 }
 
 /// Every packet of a VP9 stream with an alt-ref superframe comes out once as a picture under
@@ -1309,9 +1323,14 @@ fn vp9_round_trip_shows_every_packet_once(slice: usize) {
             .any(|(_, data)| vp9_superframe_sizes(data).len() == 2),
         "the fixture has an alt-ref superframe"
     );
-    let Some(shown) = decode_vp9(&packets, slice) else {
+    let Some(Vp9Decode { shown, refused }) = decode_vp9(&packets, slice) else {
         return;
     };
+    assert_eq!(
+        refused,
+        Vec::<i64>::new(),
+        "no packet of the stream is refused"
+    );
     let expected: Vec<Shown> = packets
         .iter()
         .map(|(pts, _)| Shown::Picture(*pts))
@@ -1340,8 +1359,9 @@ fn nvdec_vp9_packets_larger_than_the_slice_size_are_parsed_whole() {
 }
 
 /// A VP9 superframe cut after its hidden frame, at the end of the hidden frame and in the middle
-/// of the shown one, is accepted and comes out once as `Corrupt`; every other pts comes out once
-/// as a picture.
+/// of the shown one, is either refused untouched, leaving no output for its pts, or accepted and
+/// comes out once as `Corrupt`; every other pts comes out once as a picture. The cut also drops
+/// the superframe index, so a driver may refuse it.
 #[test]
 fn nvdec_vp9_superframe_cut_after_its_hidden_frame_comes_out_once_as_corrupt() {
     let packets = ivf_packets(VP9_ALTREF_IVF);
@@ -1353,18 +1373,25 @@ fn nvdec_vp9_superframe_cut_after_its_hidden_frame_comes_out_once_as_corrupt() {
     for keep in [sizes[0], sizes[0] + sizes[1] / 2] {
         let mut damaged = packets.clone();
         damaged[cut].1.truncate(keep);
-        let Some(shown) = decode_vp9(&damaged, NvdecConfig::default().parse_slice_bytes) else {
+        let Some(Vp9Decode { shown, refused }) =
+            decode_vp9(&damaged, NvdecConfig::default().parse_slice_bytes)
+        else {
             return;
+        };
+        let cut_pts = packets[cut].0;
+        let was_refused = match refused.as_slice() {
+            [] => false,
+            [pts] if *pts == cut_pts => true,
+            other => {
+                panic!("cut after {keep} bytes: only the cut packet may be refused: {other:?}")
+            }
         };
         let expected: Vec<Shown> = packets
             .iter()
-            .enumerate()
-            .map(|(idx, (pts, _))| {
-                if idx == cut {
-                    Shown::Corrupt(*pts)
-                } else {
-                    Shown::Picture(*pts)
-                }
+            .filter_map(|(pts, _)| match *pts == cut_pts {
+                false => Some(Shown::Picture(*pts)),
+                true if was_refused => None,
+                true => Some(Shown::Corrupt(*pts)),
             })
             .collect();
         assert_eq!(

@@ -390,7 +390,10 @@ fn iter_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
-fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
+/// Returns the RBSP of an H.264 or HEVC NAL unit payload: `data` with its emulation prevention
+/// bytes (a `0x03` after two zero bytes) removed.
+#[must_use]
+pub fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zero_run = 0usize;
     for &byte in data {
@@ -408,17 +411,31 @@ fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     out
 }
 
-struct BitReader<'a> {
+/// Reads the bits of a byte slice, most significant bit first, with the Exp-Golomb codes of H.264
+/// and HEVC. Every read returns `None` past the end of the data.
+///
+/// A plain value with no shared state: one owner reads it through `&mut self`.
+#[derive(Clone, Debug)]
+pub struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    /// Starts reading at the first bit of `data`.
+    #[must_use]
+    pub const fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
-    fn read_bit(&mut self) -> Option<u32> {
+    /// The number of bits read or skipped so far.
+    #[must_use]
+    pub const fn bit_position(&self) -> usize {
+        self.bit_pos
+    }
+
+    /// Reads one bit.
+    pub fn read_bit(&mut self) -> Option<u32> {
         let byte_idx = self.bit_pos >> 3;
         let bit_idx = 7 - (self.bit_pos & 7);
         let byte = *self.data.get(byte_idx)?;
@@ -426,7 +443,8 @@ impl<'a> BitReader<'a> {
         Some(u32::from((byte >> bit_idx) & 1))
     }
 
-    fn read_bits(&mut self, count: usize) -> Option<u32> {
+    /// Reads `count` bits, at most 32, as an unsigned value.
+    pub fn read_bits(&mut self, count: usize) -> Option<u32> {
         if count > 32 {
             return None;
         }
@@ -437,7 +455,8 @@ impl<'a> BitReader<'a> {
         Some(value)
     }
 
-    fn skip_bits(&mut self, count: usize) -> Option<()> {
+    /// Skips `count` bits.
+    pub fn skip_bits(&mut self, count: usize) -> Option<()> {
         let end = self.bit_pos.checked_add(count)?;
         if end > self.data.len().checked_mul(8)? {
             return None;
@@ -446,7 +465,8 @@ impl<'a> BitReader<'a> {
         Some(())
     }
 
-    fn read_ue(&mut self) -> Option<u32> {
+    /// Reads an unsigned Exp-Golomb code (`ue(v)`).
+    pub fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0usize;
         while self.read_bit()? == 0 {
             leading_zeros += 1;
@@ -462,7 +482,8 @@ impl<'a> BitReader<'a> {
         base.checked_add(suffix)
     }
 
-    fn read_se(&mut self) -> Option<i32> {
+    /// Reads a signed Exp-Golomb code (`se(v)`).
+    pub fn read_se(&mut self) -> Option<i32> {
         let code = self.read_ue()?;
         let mag = i32::try_from(code.div_ceil(2)).ok()?;
         if (code & 1) == 1 {

@@ -741,7 +741,9 @@ impl NvdecDecoder {
             self.pending_feed = Some(pending);
             return Ok(());
         }
-        self.state.parsing_packet = None;
+        if parsed.is_ok() {
+            self.state.parsing_packet = None;
+        }
         if let Err(err) = parsed {
             // A later slice of an accepted packet failed: it is corrupt unless a picture of it was
             // submitted. A pending end of stream is still sent.
@@ -1193,8 +1195,10 @@ impl NvdecDecoder {
     }
 
     /// Submits a picture the parser holds from part of a packet, so it comes out as `Corrupt`.
+    /// The packet's parse ends here.
     fn close_partial_picture(&mut self) {
         if self.parser.is_null() || self.is_poisoned() {
+            self.state.parsing_packet = None;
             return;
         }
         let headers = self
@@ -1205,6 +1209,7 @@ impl NvdecDecoder {
         self.state.closing_partial = true;
         let _ = self.parse_chunk(&headers, CUVID_PKT_DISCONTINUITY, 0);
         self.state.closing_partial = false;
+        self.state.parsing_packet = None;
     }
 
     fn resync_parser(&mut self) -> bool {
@@ -1549,7 +1554,8 @@ impl VideoDecoder for NvdecDecoder {
     /// and its pts comes out once, as `Picture` or `Corrupt`. An H.264 or HEVC packet holding
     /// several pictures gives its first picture, then one `Corrupt` for each further picture, all
     /// under the packet's pts. The two fields of one H.264 frame are one picture; HEVC codes each
-    /// field as a picture of its own.
+    /// field as a picture of its own. An AV1 or VP9 packet that shows several frames gives the
+    /// first, then one `Corrupt` under its pts for each further one.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1622,7 +1628,6 @@ impl VideoDecoder for NvdecDecoder {
             } else {
                 self.parse_packet_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
             };
-            self.state.parsing_packet = None;
             let failed = match result {
                 Ok(()) => None,
                 Err(err) => {
@@ -1633,11 +1638,16 @@ impl VideoDecoder for NvdecDecoder {
                     Some(err)
                 }
             };
-            if vp9 {
+            self.state.parsing_packet = None;
+            if shows_in_parse {
                 // Once a hidden frame is decoded, the VP9 parser labels each shown frame with an
-                // earlier packet's timestamp.
-                for shown in self.state.displayed.iter_mut().skip(displayed_before) {
-                    shown.pts = packet.pts.ticks();
+                // earlier packet's timestamp. A packet shows one frame: any further one is damaged.
+                let shown_here = self.state.displayed.iter_mut().skip(displayed_before);
+                for (index, shown) in shown_here.enumerate() {
+                    if vp9 || index > 0 {
+                        shown.pts = packet.pts.ticks();
+                    }
+                    shown.overwritten |= index > 0;
                 }
             }
             // A packet that shows nothing under its pts lost its picture: it had no shown frame, was
@@ -2016,7 +2026,11 @@ unsafe extern "system" fn decode_callback(
             // frame keeps the frame's state.
             let previous = st.surface_states[slot];
             st.surface_states[slot] = if st.closing_partial {
-                SurfaceState::OpenPartial
+                // A partial further picture of a packet is reported under the packet's pts.
+                match st.parsing_packet {
+                    Some(packet) if packet.pictures > 0 => SurfaceState::OpenExtra(packet.pts),
+                    _ => SurfaceState::OpenPartial,
+                }
             } else if second_field && previous != SurfaceState::Closed {
                 previous
             } else {

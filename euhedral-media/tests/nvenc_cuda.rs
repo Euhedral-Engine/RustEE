@@ -44,6 +44,8 @@ use euhedral_gpu::{Lane, LaneEnqueue};
 #[cfg(feature = "nvdec")]
 use euhedral_graph::{Clock, LanePool, Marker};
 #[cfg(feature = "nvdec")]
+use euhedral_media::bitstream::{BitReader, unescape_rbsp};
+#[cfg(feature = "nvdec")]
 use euhedral_media::nvdec::{CudaSurfaceMemoryMode, CudaSurfacePool, NvdecConfig, NvdecDecoder};
 #[cfg(feature = "nvdec")]
 use euhedral_media::{
@@ -2303,34 +2305,6 @@ fn annex_b_nals(data: &[u8]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Reads the bits of an RBSP, most significant first.
-#[cfg(feature = "nvdec")]
-struct RbspReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-#[cfg(feature = "nvdec")]
-impl RbspReader<'_> {
-    fn bit(&mut self) -> u32 {
-        let bit = (self.data[self.pos / 8] >> (7 - self.pos % 8)) & 1;
-        self.pos += 1;
-        u32::from(bit)
-    }
-
-    fn bits(&mut self, count: u32) -> u32 {
-        (0..count).fold(0, |acc, _| (acc << 1) | self.bit())
-    }
-
-    fn ue(&mut self) -> u32 {
-        let mut zeros = 0;
-        while self.bit() == 0 {
-            zeros += 1;
-        }
-        (1 << zeros) - 1 + self.bits(zeros)
-    }
-}
-
 /// Writes the bits of an RBSP, most significant first.
 #[cfg(feature = "nvdec")]
 #[derive(Default)]
@@ -2360,19 +2334,6 @@ impl RbspWriter {
     }
 }
 
-/// The RBSP of a NAL unit payload, with its emulation prevention bytes removed.
-#[cfg(feature = "nvdec")]
-fn nal_to_rbsp(nal: &[u8]) -> Vec<u8> {
-    let mut rbsp = Vec::with_capacity(nal.len());
-    for &byte in nal {
-        if byte == 3 && rbsp.ends_with(&[0, 0]) {
-            continue;
-        }
-        rbsp.push(byte);
-    }
-    rbsp
-}
-
 /// A NAL unit payload for `rbsp`, with emulation prevention bytes inserted.
 #[cfg(feature = "nvdec")]
 fn rbsp_to_nal(rbsp: &[u8]) -> Vec<u8> {
@@ -2390,17 +2351,15 @@ fn rbsp_to_nal(rbsp: &[u8]) -> Vec<u8> {
 /// every other field is kept.
 #[cfg(feature = "nvdec")]
 fn rewrite_h264_sps_width(sps: &[u8], width_mbs: u32) -> Vec<u8> {
-    let rbsp = nal_to_rbsp(sps);
-    let mut src = RbspReader {
-        data: &rbsp,
-        pos: 0,
-    };
+    let rbsp = unescape_rbsp(sps);
+    let mut src = BitReader::new(&rbsp);
+    let bit = |src: &mut BitReader<'_>| src.read_bit().expect("an SPS bit");
     let mut dst = RbspWriter::default();
-    let header_and_profile = src.bits(32);
+    let header_and_profile = src.read_bits(32).expect("the SPS header and profile");
     dst.bits(32, header_and_profile);
     let profile = header_and_profile >> 16 & 0xFF;
-    let ue = |src: &mut RbspReader<'_>, dst: &mut RbspWriter| {
-        let value = src.ue();
+    let ue = |src: &mut BitReader<'_>, dst: &mut RbspWriter| {
+        let value = src.read_ue().expect("an SPS Exp-Golomb code");
         dst.ue(value);
         value
     };
@@ -2411,12 +2370,12 @@ fn rewrite_h264_sps_width(sps: &[u8], width_mbs: u32) -> Vec<u8> {
     ) {
         let chroma = ue(&mut src, &mut dst);
         if chroma == 3 {
-            dst.bits(1, src.bit());
+            dst.bits(1, bit(&mut src));
         }
         ue(&mut src, &mut dst); // bit_depth_luma_minus8
         ue(&mut src, &mut dst); // bit_depth_chroma_minus8
-        dst.bits(1, src.bit()); // qpprime_y_zero_transform_bypass_flag
-        let scaling = src.bit();
+        dst.bits(1, bit(&mut src)); // qpprime_y_zero_transform_bypass_flag
+        let scaling = bit(&mut src);
         assert_eq!(scaling, 0, "NVENC writes no SPS scaling matrix");
         dst.bits(1, scaling);
     }
@@ -2427,16 +2386,16 @@ fn rewrite_h264_sps_width(sps: &[u8], width_mbs: u32) -> Vec<u8> {
         ue(&mut src, &mut dst); // log2_max_pic_order_cnt_lsb_minus4
     }
     ue(&mut src, &mut dst); // max_num_ref_frames
-    dst.bits(1, src.bit()); // gaps_in_frame_num_value_allowed_flag
-    src.ue();
+    dst.bits(1, bit(&mut src)); // gaps_in_frame_num_value_allowed_flag
+    src.read_ue().expect("the SPS width");
     dst.ue(width_mbs - 1);
     // Copy the rest up to the stop bit, then end with a new stop bit.
     let stop = (0..rbsp.len() * 8)
         .rev()
         .find(|&pos| (rbsp[pos / 8] >> (7 - pos % 8)) & 1 == 1)
         .expect("an RBSP stop bit");
-    while src.pos < stop {
-        dst.bits(1, src.bit());
+    while src.bit_position() < stop {
+        dst.bits(1, bit(&mut src));
     }
     dst.bits(1, 1);
     rbsp_to_nal(&dst.data)
