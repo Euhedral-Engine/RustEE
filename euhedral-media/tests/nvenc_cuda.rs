@@ -17,6 +17,8 @@
 
 use std::collections::VecDeque;
 use std::fmt::Display;
+#[cfg(feature = "nvdec")]
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,8 @@ use euhedral_media::{
     Rational, SplitFrameMode, SurfaceLayout, Timestamp, VideoCodec, VideoEncoder,
 };
 
+#[cfg(feature = "nvdec")]
+use euhedral_gpu::cuda::CudaQueue;
 #[cfg(feature = "nvdec")]
 use euhedral_gpu::{Lane, LaneEnqueue};
 #[cfg(feature = "nvdec")]
@@ -1593,6 +1597,527 @@ fn nvenc_h264_b_frames_round_trip_drains_every_frame_once() {
 #[test]
 fn nvenc_hevc_b_frames_with_lookahead_round_trip_drains_every_frame_once() {
     reordering_round_trip(VideoCodec::Hevc, 2, 4, 7, 7, 12);
+}
+
+/// An NVENC stream of textured frames, its pts are `1000 * (index + 1)`.
+#[cfg(feature = "nvdec")]
+struct TexturedStream {
+    gpu: Arc<CudaGpu>,
+    lanes: Arc<LanePool<CudaQueue>>,
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    codec_config: Vec<u8>,
+    units: Vec<AccessUnit>,
+}
+
+/// One decode output, by kind and pts.
+#[cfg(feature = "nvdec")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Picture(i64),
+    Corrupt(i64),
+}
+
+#[cfg(feature = "nvdec")]
+impl Shown {
+    fn pts(self) -> i64 {
+        match self {
+            Self::Picture(pts) | Self::Corrupt(pts) => pts,
+        }
+    }
+}
+
+/// Encodes `frames` textured frames with `b_frames` B-frames and drains the stream; `None` when
+/// the device has no NVENC.
+#[cfg(feature = "nvdec")]
+fn encode_textured_stream(
+    codec: VideoCodec,
+    frames: usize,
+    b_frames: u8,
+) -> Option<TexturedStream> {
+    // NVDEC's HEVC and AV1 minimum frame sizes are larger than the H.264 test size.
+    let (width, height) = if codec == VideoCodec::H264 {
+        (TEST_WIDTH, TEST_HEIGHT)
+    } else {
+        (320, 192)
+    };
+    let gpu = open_gpu()?;
+    let lanes = open_shared_lanes(
+        &gpu,
+        &[
+            ("textured-nvenc", StreamOptions::default()),
+            ("textured-nvdec", StreamOptions::default()),
+        ],
+    )
+    .expect("open shared CUDA lanes");
+    let encoder = match NvencEncoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        NvencConfig {
+            host_staging_slots: 3,
+            ..NvencConfig::default()
+        },
+    ) {
+        Ok(enc) => enc,
+        Err(MediaError::BackendUnavailable(reason) | MediaError::Unsupported(reason)) => {
+            skip(format_args!("NVENC unavailable: {reason}"));
+            return None;
+        }
+        Err(err) => panic!("unexpected NvencEncoder::new error: {err}"),
+    };
+
+    let (lattice, runner) = start_lock_lattice("nvenc-textured", 0xB0B0_F00E);
+    let buf_pool = Arc::new(MediaBufPool::new(8, 64 * 1024).expect("buf pool"));
+    let mut session = EncodeSession::new(encoder, buf_pool, fast_clock(), fast_clock());
+    let cfg = EncodeConfig {
+        codec,
+        width,
+        height,
+        pixel_format: PixelFormat::Nv12,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        preset: EncodePreset::P4,
+        tuning: EncodeTuning::HighQuality,
+        rate_control: RateControl::ConstQp {
+            qp_i: 18,
+            qp_p: 18,
+            qp_b: 18,
+        },
+        vbv_seconds: 0.0,
+        gop_length: 30,
+        b_frames,
+        repeat_headers_on_idr: true,
+        split_frame: SplitFrameMode::Disabled,
+        multipass: MultiPassMode::Disabled,
+        bitstream_buffers: 3,
+        lookahead_depth: 0,
+        extra_output_delay: 0,
+        intra_refresh: None,
+    };
+    let headers = session.configure(&cfg).expect("configure encoder").to_vec();
+    // A texture that changes with the index keeps every packet well above a small slice size.
+    let frame = |idx: usize| {
+        let mut data = solid_nv12_frame(width, height, 0, 128, 128);
+        let w = width as usize;
+        for (pos, luma) in data[..w * height as usize].iter_mut().enumerate() {
+            let (x, y) = (pos % w, pos / w);
+            *luma = ((x * 7 + y * 13 + idx * 29) ^ (x * y + idx)) as u8;
+        }
+        data
+    };
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let mut units: Vec<AccessUnit> = Vec::with_capacity(frames);
+    for idx in 0..frames {
+        let meta = EncodeMeta {
+            tag: idx as u64 + 1,
+            pts: Timestamp((idx as i64 + 1) * 1000),
+            force_idr: idx == 0,
+        };
+        let mut pending = Some(EncodeInput::Host {
+            width,
+            height,
+            stride: width,
+            pixel_format: PixelFormat::Nv12,
+            data: MediaBuf::from_vec(frame(idx)),
+        });
+        wait_for("submit textured frame", || {
+            let inp = pending.take().expect("pending host input");
+            match session.submit(inp, meta, Instant::now()) {
+                Ok(_) => true,
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    pump_step(&mut session, &runner, &inbox, &mut units);
+                    false
+                }
+                Err((_, err)) => panic!("submit textured frame: {err}"),
+            }
+        });
+    }
+    session
+        .drain(Instant::now())
+        .expect("drain at end of stream");
+    wait_for("every frame to come out after drain", || {
+        pump_step(&mut session, &runner, &inbox, &mut units);
+        units.len() >= frames
+    });
+    assert_eq!(units.len(), frames, "every frame exactly once");
+    runner.complete_gracefully();
+    lattice.close_gracefully(Duration::from_secs(5)).wait();
+    drop(session);
+    // The AV1 decoder takes its sequence header from the stream (its config is an `av1C` box).
+    let codec_config = if codec == VideoCodec::Av1 {
+        Vec::new()
+    } else {
+        headers
+    };
+    Some(TexturedStream {
+        gpu,
+        lanes: lanes.pool,
+        codec,
+        width,
+        height,
+        codec_config,
+        units,
+    })
+}
+
+/// Opens a configured NVDEC session for `stream`; `None` when the device has no NVDEC.
+#[cfg(feature = "nvdec")]
+fn open_stream_decoder(
+    stream: &TexturedStream,
+    parse_slice_bytes: usize,
+) -> Option<DecodeSession<NvdecDecoder>> {
+    let dec_pool = CudaSurfacePool::new(
+        Arc::clone(&stream.gpu),
+        SurfacePoolSpec {
+            width: stream.width,
+            height: stream.height,
+            pixel_format: PixelFormat::Nv12,
+            slots: 4,
+        },
+        CudaSurfaceMemoryMode::Pitched,
+    )
+    .expect("allocate decode surface pool");
+    let decoder = match NvdecDecoder::new(
+        Arc::clone(&stream.gpu),
+        Arc::clone(&stream.lanes),
+        LaneId(1),
+        dec_pool,
+        Clock::wall(),
+        NvdecConfig {
+            parse_slice_bytes,
+            ..NvdecConfig::default()
+        },
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip_nvdec(format_args!("NVDEC unavailable: {reason}"));
+            return None;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+    let mut session = DecodeSession::new(decoder, Clock::wall());
+    session
+        .configure(&VideoFormat {
+            codec: stream.codec,
+            width: stream.width,
+            height: stream.height,
+            rate: Rational::new(30, 1),
+            color: ColorInfo::BT709,
+            pixel_format: PixelFormat::Nv12,
+            codec_config: stream.codec_config.clone(),
+        })
+        .expect("configure NVDEC");
+    Some(session)
+}
+
+#[cfg(feature = "nvdec")]
+fn packet_of(pts: Timestamp, key: bool, data: &[u8]) -> EncodedPacket {
+    EncodedPacket {
+        pts,
+        dts: pts,
+        key,
+        data: MediaBuf::from_vec(data.to_vec()),
+    }
+}
+
+/// Feeds `packet`, advancing while the decoder is busy, and moves the outputs into `shown`.
+/// Returns any other refusal.
+#[cfg(feature = "nvdec")]
+fn feed_when_room(
+    session: &mut DecodeSession<NvdecDecoder>,
+    packet: EncodedPacket,
+    shown: &mut Vec<Shown>,
+) -> Result<(), (EncodedPacket, MediaError)> {
+    let mut out = Vec::new();
+    let mut pending = Some(packet);
+    let mut refused = None;
+    wait_for("NVDEC to take or refuse a packet", || {
+        let pkt = pending.take().expect("pending packet");
+        match session.feed(pkt, &mut out) {
+            Ok(()) => true,
+            Err((returned, MediaError::Busy)) => {
+                pending = Some(returned);
+                session.advance(&mut out).expect("advance NVDEC");
+                collect_shown(&mut out, shown);
+                false
+            }
+            Err(refusal) => {
+                refused = Some(refusal);
+                true
+            }
+        }
+    });
+    collect_shown(&mut out, shown);
+    refused.map_or(Ok(()), Err)
+}
+
+/// Ends the stream and moves every remaining output into `shown`.
+#[cfg(feature = "nvdec")]
+fn decode_to_end(session: &mut DecodeSession<NvdecDecoder>, shown: &mut Vec<Shown>) {
+    let mut out = Vec::new();
+    session
+        .end_of_stream(&mut out)
+        .expect("end of decode stream");
+    let mut ended = collect_shown(&mut out, shown);
+    wait_for("the decoder's end of stream", || {
+        session.advance(&mut out).expect("advance NVDEC");
+        ended |= collect_shown(&mut out, shown);
+        ended
+    });
+}
+
+/// Moves the decode outputs into `shown`, releasing their surfaces; returns whether the end of
+/// stream came out.
+#[cfg(feature = "nvdec")]
+fn collect_shown(out: &mut Vec<DecodeOutput>, shown: &mut Vec<Shown>) -> bool {
+    let mut ended = false;
+    for item in out.drain(..) {
+        match item {
+            DecodeOutput::Picture(pic) => shown.push(Shown::Picture(pic.pts.0)),
+            DecodeOutput::Corrupt(pts) => shown.push(Shown::Corrupt(pts.0)),
+            DecodeOutput::EndOfStream => ended = true,
+            other => panic!("unexpected decode output {other:?}"),
+        }
+    }
+    ended
+}
+
+/// Decodes an NVENC stream of textured frames (two B-frames where the codec has them) once per
+/// entry of `slice_sizes` with that `parse_slice_bytes`, and checks that every pts comes out
+/// exactly once as a `Picture`, with no `Corrupt`, `Failed` or error.
+#[cfg(feature = "nvdec")]
+fn sliced_round_trip(codec: VideoCodec, frames: usize, slice_sizes: &[usize]) {
+    let Some(stream) = encode_textured_stream(codec, frames, 2) else {
+        return;
+    };
+    let mut expected: Vec<Shown> = stream
+        .units
+        .iter()
+        .map(|u| Shown::Picture(u.pts.0))
+        .collect();
+    expected.sort_unstable_by_key(|s| s.pts());
+    for &slice in slice_sizes {
+        let Some(mut session) = open_stream_decoder(&stream, slice) else {
+            return;
+        };
+        let mut shown = Vec::new();
+        for (idx, au) in stream.units.iter().enumerate() {
+            let pkt = packet_of(au.pts, au.key, au.data.as_slice());
+            if let Err((_, err)) = feed_when_room(&mut session, pkt, &mut shown) {
+                panic!("slice {slice}: feed packet {idx}: {err}");
+            }
+        }
+        decode_to_end(&mut session, &mut shown);
+        shown.sort_unstable_by_key(|s| s.pts());
+        assert_eq!(
+            shown, expected,
+            "slice {slice}: every pts must come out once as a picture"
+        );
+    }
+    assert!(
+        stream.units.iter().any(|u| u.data.len() > slice_sizes[0]),
+        "the stream must have packets larger than the small slice size"
+    );
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_h264_round_trip_decodes_every_frame_once_with_sliced_and_whole_packets() {
+    sliced_round_trip(
+        VideoCodec::H264,
+        9,
+        &[1024, NvdecConfig::default().parse_slice_bytes],
+    );
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_hevc_round_trip_decodes_every_frame_once_with_sliced_and_whole_packets() {
+    sliced_round_trip(
+        VideoCodec::Hevc,
+        9,
+        &[1024, NvdecConfig::default().parse_slice_bytes],
+    );
+}
+
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_av1_round_trip_decodes_every_frame_once_at_any_slice_size() {
+    sliced_round_trip(
+        VideoCodec::Av1,
+        9,
+        &[1024, NvdecConfig::default().parse_slice_bytes],
+    );
+}
+
+/// The type and byte range of each OBU of an AV1 temporal unit whose OBUs carry their size.
+#[cfg(feature = "nvdec")]
+fn av1_obus(data: &[u8]) -> Vec<(u8, Range<usize>)> {
+    let mut obus = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let header = data[pos];
+        assert!(header & 0x02 != 0, "NVENC writes OBUs with their size");
+        let mut cursor = pos + 1 + usize::from(header & 0x04 != 0);
+        let mut size = 0;
+        for shift in (0..8).map(|i| i * 7) {
+            let byte = data[cursor];
+            cursor += 1;
+            size |= usize::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        obus.push(((header >> 3) & 0x0F, pos..cursor + size));
+        pos = cursor + size;
+    }
+    obus
+}
+
+/// A packet of one whole AV1 temporal unit and a truncated copy of the next: the first picture is
+/// decoded before the parse fails, so the packet is accepted and its pts comes out once.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_accepts_an_av1_packet_whose_tail_fails_after_its_picture_decoded() {
+    let Some(stream) = encode_textured_stream(VideoCodec::Av1, 3, 0) else {
+        return;
+    };
+    let Some(mut session) = open_stream_decoder(&stream, NvdecConfig::default().parse_slice_bytes)
+    else {
+        return;
+    };
+    let (first, next) = (&stream.units[0], stream.units[1].data.as_slice());
+    let mut data = first.data.as_slice().to_vec();
+    data.extend_from_slice(&next[..next.len() / 2]);
+    let mut shown = Vec::new();
+    if let Err((_, err)) =
+        feed_when_room(&mut session, packet_of(first.pts, true, &data), &mut shown)
+    {
+        panic!("a packet whose picture was decoded must be accepted, was refused: {err}");
+    }
+    decode_to_end(&mut session, &mut shown);
+    assert_eq!(
+        shown,
+        [Shown::Picture(first.pts.0)],
+        "the accepted packet's pts must come out exactly once"
+    );
+}
+
+/// A truncated AV1 key temporal unit is refused with nothing decoded: the packet comes back
+/// untouched, and the stream decodes after it as if it had never been fed.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_refuses_a_truncated_av1_key_unit_untouched_and_decodes_the_stream_after() {
+    let Some(stream) = encode_textured_stream(VideoCodec::Av1, 3, 0) else {
+        return;
+    };
+    let Some(mut session) = open_stream_decoder(&stream, NvdecConfig::default().parse_slice_bytes)
+    else {
+        return;
+    };
+    let key = &stream.units[0];
+    let truncated = &key.data.as_slice()[..key.data.len() / 2];
+    let mut shown = Vec::new();
+    for attempt in 0..2 {
+        match feed_when_room(
+            &mut session,
+            packet_of(key.pts, true, truncated),
+            &mut shown,
+        ) {
+            Ok(()) => panic!("attempt {attempt}: a truncated key unit must be refused"),
+            Err((returned, err)) => {
+                assert!(
+                    matches!(err, MediaError::Corrupt(_)),
+                    "attempt {attempt}: refused as corrupt data, got {err}"
+                );
+                assert_eq!(
+                    (returned.pts, returned.key, returned.data.as_slice()),
+                    (key.pts, true, truncated),
+                    "attempt {attempt}: the refused packet comes back untouched"
+                );
+            }
+        }
+    }
+    assert_eq!(shown, [], "a refused packet produces no output");
+    for (idx, au) in stream.units.iter().enumerate() {
+        let pkt = packet_of(au.pts, au.key, au.data.as_slice());
+        if let Err((_, err)) = feed_when_room(&mut session, pkt, &mut shown) {
+            panic!("feed packet {idx} after the refusal: {err}");
+        }
+    }
+    decode_to_end(&mut session, &mut shown);
+    let expected: Vec<Shown> = stream
+        .units
+        .iter()
+        .map(|u| Shown::Picture(u.pts.0))
+        .collect();
+    assert_eq!(
+        shown, expected,
+        "every pts comes out once as a picture after the refusal"
+    );
+}
+
+/// An AV1 temporal unit whose hidden frame decodes before its shown frame is cut short is
+/// accepted and comes out once as `Corrupt`; every other pts still comes out once as a picture.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
+    let Some(stream) = encode_textured_stream(VideoCodec::Av1, 9, 2) else {
+        return;
+    };
+    let Some(mut session) = open_stream_decoder(&stream, NvdecConfig::default().parse_slice_bytes)
+    else {
+        return;
+    };
+    // OBU type 6 is a frame: a unit with two carries a hidden frame before its shown one.
+    let two_frames = |au: &AccessUnit| {
+        av1_obus(au.data.as_slice())
+            .iter()
+            .filter(|(kind, _)| *kind == 6)
+            .count()
+            == 2
+    };
+    let cut = stream
+        .units
+        .iter()
+        .position(two_frames)
+        .expect("an AV1 stream with B-frames has a unit with a hidden frame");
+    let mut shown = Vec::new();
+    for (idx, au) in stream.units.iter().enumerate() {
+        let data = au.data.as_slice();
+        let bytes = if idx == cut {
+            let (_, shown_frame) = av1_obus(data).pop().expect("the unit's shown frame");
+            &data[..shown_frame.start + shown_frame.len() / 2]
+        } else {
+            data
+        };
+        if let Err((_, err)) =
+            feed_when_room(&mut session, packet_of(au.pts, au.key, bytes), &mut shown)
+        {
+            panic!(
+                "feed packet {idx}: a packet whose hidden frame decoded must be accepted: {err}"
+            );
+        }
+    }
+    decode_to_end(&mut session, &mut shown);
+    shown.sort_unstable_by_key(|s| s.pts());
+    let mut expected: Vec<Shown> = stream
+        .units
+        .iter()
+        .enumerate()
+        .map(|(idx, au)| {
+            if idx == cut {
+                Shown::Corrupt(au.pts.0)
+            } else {
+                Shown::Picture(au.pts.0)
+            }
+        })
+        .collect();
+    expected.sort_unstable_by_key(|s| s.pts());
+    assert_eq!(shown, expected, "every pts comes out exactly once");
 }
 
 #[test]
