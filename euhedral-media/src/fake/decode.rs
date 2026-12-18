@@ -9,7 +9,7 @@ use euhedral_graph::Clock;
 
 use crate::decode::{DecodeOutput, DecodeProbe, DecodeWaits, DecodedPicture, VideoDecoder};
 use crate::error::MediaError;
-use crate::surface::{SurfaceMemory, SurfacePool, VideoSurface};
+use crate::surface::{SurfaceMemory, SurfacePool};
 use crate::types::{EncodedPacket, Timestamp, VideoFormat};
 
 /// Configuration for [`FakeVideoDecoder`].
@@ -42,7 +42,7 @@ struct InFlightDecode {
 
 struct ReadyPicture {
     pts: Timestamp,
-    surface: VideoSurface,
+    payload: Vec<u8>,
 }
 
 /// Deterministic wall-clock-free [`VideoDecoder`] supporting configurable queue depth, B-frame
@@ -123,7 +123,8 @@ impl FakeVideoDecoder {
     }
 
     /// Forces subsequent [`VideoDecoder::feed`] calls to refuse with [`MediaError::Busy`] when
-    /// `busy` is `true`.
+    /// `busy` is `true`, even with nothing pending: a forced refusal is outside the `Busy` promise
+    /// of [`VideoDecoder::feed`].
     pub fn set_busy(&mut self, busy: bool) {
         self.force_busy = busy;
     }
@@ -134,10 +135,16 @@ impl FakeVideoDecoder {
         self.format.as_ref()
     }
 
+    /// Emits the lowest-pts held picture while more than `reorder_depth` are held, or all of them
+    /// when `drain_all`; each takes an output slot only as it comes out.
     fn drain_reorder(&mut self, out: &mut Vec<DecodeOutput>, drain_all: bool) {
         while !self.reorder_buf.is_empty()
             && (drain_all || self.reorder_buf.len() > self.config.reorder_depth)
         {
+            let Some(mut surface) = self.pool.try_acquire() else {
+                self.waiting_for_surface_slot = true;
+                return;
+            };
             let min_idx = self
                 .reorder_buf
                 .iter()
@@ -146,9 +153,14 @@ impl FakeVideoDecoder {
                 .map(|(idx, _)| idx)
                 .expect("reorder buffer is non-empty");
             let pic = self.reorder_buf.remove(min_idx);
+            if let SurfaceMemory::Host(ref mut buf) = surface.memory {
+                let slice = buf.as_mut_vec();
+                let copy_len = slice.len().min(pic.payload.len());
+                slice[..copy_len].copy_from_slice(&pic.payload[..copy_len]);
+            }
             out.push(DecodeOutput::Picture(DecodedPicture {
                 pts: pic.pts,
-                surface: pic.surface,
+                surface,
                 ready: None,
                 flush_generation: self.flush_generation,
             }));
@@ -158,37 +170,28 @@ impl FakeVideoDecoder {
     fn retire_ready(&mut self, out: &mut Vec<DecodeOutput>) {
         let now = self.clock.now();
         self.waiting_for_surface_slot = false;
-
-        while let Some(front) = self.in_flight.front() {
+        loop {
+            self.drain_reorder(out, self.eos_received && self.in_flight.is_empty());
+            // A full reorder buffer waits for an output slot.
+            if self.reorder_buf.len() > self.config.reorder_depth {
+                break;
+            }
+            let Some(front) = self.in_flight.front() else {
+                break;
+            };
             if front.ready_at > now {
                 break;
             }
-            if self.corrupt_pts.remove(&front.pts) {
-                let job = self.in_flight.pop_front().expect("front was checked");
+            let job = self.in_flight.pop_front().expect("front was checked");
+            if self.corrupt_pts.remove(&job.pts) {
                 out.push(DecodeOutput::Corrupt(job.pts));
                 continue;
             }
-            let Some(mut surface) = self.pool.try_acquire() else {
-                self.waiting_for_surface_slot = true;
-                break;
-            };
-            let job = self.in_flight.pop_front().expect("front was checked");
-            if let SurfaceMemory::Host(ref mut buf) = surface.memory {
-                let slice = buf.as_mut_vec();
-                let copy_len = slice.len().min(job.payload.len());
-                slice[..copy_len].copy_from_slice(&job.payload[..copy_len]);
-            }
             self.reorder_buf.push(ReadyPicture {
                 pts: job.pts,
-                surface,
+                payload: job.payload,
             });
-            self.drain_reorder(out, false);
         }
-
-        if self.eos_received && self.in_flight.is_empty() {
-            self.drain_reorder(out, true);
-        }
-
         if self.eos_received
             && !self.eos_emitted
             && self.in_flight.is_empty()
@@ -198,6 +201,7 @@ impl FakeVideoDecoder {
             out.push(DecodeOutput::EndOfStream);
         }
     }
+
     fn clear_pipeline_state(&mut self) {
         self.in_flight.clear();
         self.reorder_buf.clear();

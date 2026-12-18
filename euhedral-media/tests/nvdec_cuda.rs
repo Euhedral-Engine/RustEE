@@ -1284,18 +1284,33 @@ fn nv12_plane_hashes(
 /// A configured 320x192 VP9 decode session with `config` and an output pool of `output_slots`;
 /// `None` when the device has no VP9 decode.
 fn open_vp9_session(config: NvdecConfig, output_slots: u32) -> Option<Vp9Session> {
+    let fmt = VideoFormat {
+        codec: VideoCodec::Vp9,
+        width: 320,
+        height: 192,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        pixel_format: PixelFormat::Nv12,
+        codec_config: Vec::new(),
+    };
+    open_session(&fmt, config, output_slots)
+}
+
+/// A decode session configured for `fmt` with `config` and an output pool of `output_slots`;
+/// `None` when the device cannot decode `fmt`.
+fn open_session(fmt: &VideoFormat, config: NvdecConfig, output_slots: u32) -> Option<Vp9Session> {
     let gpu = open_gpu()?;
     let lanes = open_shared_lanes(&gpu, &[("nvdec", StreamOptions::default())])
         .expect("open shared CUDA lane");
     let lane = lanes.pool.lane(LaneId(0)).expect("lane 0").clone();
     let pool_spec = SurfacePoolSpec {
-        width: 320,
-        height: 192,
-        pixel_format: PixelFormat::Nv12,
+        width: fmt.width,
+        height: fmt.height,
+        pixel_format: fmt.pixel_format,
         slots: output_slots,
     };
     let pool = CudaSurfacePool::new(Arc::clone(&gpu), pool_spec, CudaSurfaceMemoryMode::Pitched)
-        .expect("allocate VP9 decode surface pool");
+        .expect("allocate decode surface pool");
     let decoder = match NvdecDecoder::new(
         Arc::clone(&gpu),
         Arc::clone(&lanes.pool),
@@ -1312,22 +1327,13 @@ fn open_vp9_session(config: NvdecConfig, output_slots: u32) -> Option<Vp9Session
         Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
     };
     let mut session = DecodeSession::new(decoder, Clock::wall());
-    let fmt = VideoFormat {
-        codec: VideoCodec::Vp9,
-        width: 320,
-        height: 192,
-        rate: Rational::new(30, 1),
-        color: ColorInfo::BT709,
-        pixel_format: PixelFormat::Nv12,
-        codec_config: Vec::new(),
-    };
-    match session.configure(&fmt) {
+    match session.configure(fmt) {
         Ok(()) => {}
         Err(MediaError::Unsupported(reason)) => {
-            skip(format_args!("GPU lacks VP9 decode: {reason}"));
+            skip(format_args!("GPU lacks {:?} decode: {reason}", fmt.codec));
             return None;
         }
-        Err(err) => panic!("configure VP9: {err}"),
+        Err(err) => panic!("configure {:?}: {err}", fmt.codec),
     }
     Some(Vp9Session {
         session,
@@ -1901,5 +1907,221 @@ fn nvdec_vp9_superframe_cut_after_its_hidden_frame_comes_out_once_as_corrupt() {
             shown, expected,
             "cut after {keep} bytes: every pts comes out exactly once"
         );
+    }
+}
+
+/// How one stream is driven through the `Busy` promise check.
+#[derive(Clone, Copy, Debug)]
+struct PromiseRun {
+    max_queued_decodes: usize,
+    parse_slice_bytes: usize,
+    output_slots: u32,
+    advance_after_feed: bool,
+    /// The last packet submits a decode job that nothing retires before the flush.
+    job_queued_at_flush: bool,
+}
+
+/// A decode job outlives every pending packet: `feed` would refuse for a full queue, or end of
+/// stream would wait for the job, while `pending_decodes` reads 0.
+fn assert_jobs_are_pending(session: &DecodeSession<NvdecDecoder>, after: &str) {
+    let waits = session.waits();
+    assert!(
+        waits.decode_submitted_at.is_none() || waits.pending_decodes > 0,
+        "a decode job is queued with nothing pending after {after}: {waits:?}"
+    );
+}
+
+/// Feeds `packets` (the first one a key frame) calling `advance` only after a `Busy` refusal, or
+/// also after each accepted packet; checks that each refusal comes while `pending_decodes > 0`
+/// and that every queued decode job is pending after each call. Returns the refusals.
+fn feed_checking_busy(
+    session: &mut DecodeSession<NvdecDecoder>,
+    packets: &[(i64, Vec<u8>)],
+    advance_after_feed: bool,
+) -> usize {
+    let mut out = Vec::new();
+    let mut refusals = 0;
+    for (index, (pts, data)) in packets.iter().enumerate() {
+        let mut pending = Some(packet(data, *pts, index == 0));
+        wait_for(
+            "NVDEC to take a packet while advancing on Busy",
+            || match session.feed(pending.take().expect("pending packet"), &mut out) {
+                Ok(()) => {
+                    assert_jobs_are_pending(session, "an accepted feed");
+                    true
+                }
+                Err((returned, MediaError::Busy)) => {
+                    refusals += 1;
+                    assert!(
+                        session.waits().pending_decodes > 0,
+                        "feed refused packet {pts} with Busy while nothing is pending"
+                    );
+                    pending = Some(returned);
+                    session.advance(&mut out).expect("advance after Busy");
+                    assert_jobs_are_pending(session, "advance");
+                    out.clear();
+                    false
+                }
+                Err((_, err)) => panic!("feed packet {pts}: {err}"),
+            },
+        );
+        if advance_after_feed {
+            session.advance(&mut out).expect("advance after feed");
+            assert_jobs_are_pending(session, "advance");
+        }
+        assert!(
+            !out.iter().any(|o| matches!(o, DecodeOutput::Failed(_))),
+            "no decode fails: {out:?}"
+        );
+        out.clear();
+    }
+    refusals
+}
+
+/// Ends the stream and calls `advance` only while `pending_decodes > 0`; `EndOfStream` must have
+/// come out by the time it reads 0.
+fn end_polling_pending(session: &mut DecodeSession<NvdecDecoder>) {
+    let mut out = Vec::new();
+    session.end_of_stream(&mut out).expect("end of stream");
+    assert_jobs_are_pending(session, "end_of_stream");
+    let mut ended = false;
+    wait_for("pending_decodes to read 0 after end of stream", || {
+        ended |= out
+            .drain(..)
+            .any(|o| matches!(o, DecodeOutput::EndOfStream));
+        if session.waits().pending_decodes == 0 {
+            return true;
+        }
+        session.advance(&mut out).expect("advance to end of stream");
+        assert_jobs_are_pending(session, "advance after end of stream");
+        false
+    });
+    assert!(ended, "EndOfStream came out before pending_decodes read 0");
+}
+
+/// Feeds the stream, flushes, feeds it again and ends it, checking the promise at every call.
+/// Returns the `Busy` refusals.
+fn run_busy_promise(
+    fmt: &VideoFormat,
+    packets: &[(i64, Vec<u8>)],
+    run: PromiseRun,
+) -> Option<usize> {
+    let config = NvdecConfig {
+        max_queued_decodes: run.max_queued_decodes,
+        parse_slice_bytes: run.parse_slice_bytes,
+        ..NvdecConfig::default()
+    };
+    let Vp9Session { mut session, .. } = open_session(fmt, config, run.output_slots)?;
+    let mut refusals = feed_checking_busy(&mut session, packets, run.advance_after_feed);
+    session.flush();
+    // A flush keeps the jobs still decoding: they fill the queue and are the only thing pending.
+    let waits = session.waits();
+    assert_eq!(
+        waits.pending_decodes > 0,
+        waits.decode_submitted_at.is_some(),
+        "after a flush exactly the decode jobs from before it are pending: {waits:?}"
+    );
+    if run.job_queued_at_flush {
+        assert!(
+            waits.decode_submitted_at.is_some(),
+            "the last packet's decode job is still queued right after the flush: {waits:?}"
+        );
+    }
+    refusals += feed_checking_busy(&mut session, packets, run.advance_after_feed);
+    end_polling_pending(&mut session);
+    Some(refusals)
+}
+
+/// `feed` refuses with `Busy` only while `pending_decodes > 0`, every queued decode job counts as
+/// pending after each call (also right after a flush), and a caller that calls `advance` only
+/// while `pending_decodes > 0` gets `EndOfStream`. Runs H.264 whole and in 16-byte slices, the
+/// VP9 alt-ref and show-again streams, and a VP9 superframe of two shown frames (the second comes
+/// out as `Corrupt`), and H.264 packets of two pictures, each with one and four queued decodes,
+/// and with `advance` on `Busy` only or also after each packet.
+#[test]
+fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
+    let h264: Vec<(i64, Vec<u8>)> = (0..24)
+        .map(|i| {
+            let frame = [H264_FRAME_0, H264_FRAME_1, H264_FRAME_2][i % 3];
+            (1000 * (i as i64 + 1), frame.to_vec())
+        })
+        .collect();
+    let vp9_format = VideoFormat {
+        codec: VideoCodec::Vp9,
+        width: 320,
+        height: 192,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        pixel_format: PixelFormat::Nv12,
+        codec_config: Vec::new(),
+    };
+    let show_existing = ivf_packets(VP9_SHOW_EXISTING_IVF);
+    assert!(
+        vp9_superframe_sizes(&show_existing[2].1).is_none()
+            && vp9_superframe_sizes(&show_existing[4].1).is_none(),
+        "packets 2 and 4 of the show-again fixture are single frames"
+    );
+    // Packet 3 only shows a frame again, so packet 4 decodes the same after packet 2.
+    let mut two_shown = show_existing.clone();
+    two_shown[2].1 = vp9_superframe_of(&[&show_existing[2].1, &show_existing[4].1]);
+    two_shown.drain(3..5);
+    // Each packet holds two pictures; the second comes out as `Corrupt`.
+    let h264_two_pictures: Vec<(i64, Vec<u8>)> = (0..12)
+        .map(|i| (1000 * (i + 1), [H264_FRAME_0, H264_FRAME_1].concat()))
+        .collect();
+    // The last flag: every packet of the stream submits a decode job as it is fed whole.
+    let streams = [
+        ("H.264", &h264_format_64x64(), &h264, 1 << 20, true),
+        (
+            "H.264 two pictures per packet",
+            &h264_format_64x64(),
+            &h264_two_pictures,
+            1 << 20,
+            true,
+        ),
+        ("H.264 in slices", &h264_format_64x64(), &h264, 16, false),
+        (
+            "VP9 alt-ref",
+            &vp9_format,
+            &ivf_packets(VP9_ALTREF_IVF),
+            1 << 20,
+            false,
+        ),
+        (
+            "VP9 show-again",
+            &vp9_format,
+            &show_existing,
+            1 << 20,
+            false,
+        ),
+        (
+            "VP9 two shown frames",
+            &vp9_format,
+            &two_shown,
+            1 << 20,
+            false,
+        ),
+    ];
+    for (name, fmt, packets, parse_slice_bytes, every_packet_decodes) in streams {
+        for max_queued_decodes in [1, 4] {
+            for advance_after_feed in [false, true] {
+                let run = PromiseRun {
+                    max_queued_decodes,
+                    parse_slice_bytes,
+                    output_slots: 2,
+                    advance_after_feed,
+                    job_queued_at_flush: every_packet_decodes && !advance_after_feed,
+                };
+                let Some(refusals) = run_busy_promise(fmt, packets, run) else {
+                    return;
+                };
+                eprintln!("{name} {run:?}: {refusals} Busy refusals");
+                // Without `advance` between feeds nothing retires, so the queue fills.
+                assert!(
+                    advance_after_feed || refusals > 0,
+                    "{name} {run:?} met a full queue"
+                );
+            }
+        }
     }
 }

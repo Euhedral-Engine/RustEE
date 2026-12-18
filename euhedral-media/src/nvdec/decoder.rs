@@ -698,24 +698,65 @@ impl NvdecDecoder {
         self.parse_chunk(&[], CUVID_PKT_ENDOFPICTURE, pts)
     }
 
-    /// Decoded-not-displayed surfaces, plus pictures queued for output, plus a packet still being
-    /// parsed in slices; 0 once the context is poisoned.
+    /// Decoded-not-displayed surfaces, plus pictures queued for output, plus decode jobs whose
+    /// surface neither counts (those from before a flush), plus a packet still being parsed in
+    /// slices or an end of stream not yet parsed after it; 0 once the context is poisoned.
+    ///
+    /// Every queued decode job is covered, so `feed` refuses for a full queue only while this is
+    /// above 0.
     fn pending_decodes(&self) -> usize {
         if self.is_poisoned() {
             return 0;
         }
+        let open = |surface: c_int| {
+            usize::try_from(surface)
+                .ok()
+                .and_then(|index| self.state.surface_states.get(index))
+                .is_some_and(|state| *state != SurfaceState::Closed)
+        };
+        let displayed = |surface: c_int| {
+            self.state.displayed.iter().any(|picture| {
+                picture.surface == surface
+                    && self
+                        .state
+                        .decoder
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &picture.decoder))
+            })
+        };
+        let uncounted_jobs = self
+            .state
+            .decoding
+            .iter()
+            .filter(|job| !open(job.surface) && !displayed(job.surface))
+            .count();
         self.state
             .surface_states
             .iter()
             .filter(|state| **state != SurfaceState::Closed)
             .count()
             + self.state.displayed.len()
-            + usize::from(self.pending_feed.is_some())
+            + uncounted_jobs
+            + usize::from(self.pending_feed.is_some() || self.eos_after_feed)
+    }
+
+    /// Parses the end of stream that waited for a packet parsed in slices. It stays owed, and is
+    /// retried on the next `advance`, until the parse succeeds.
+    fn send_eos_after_feed(&mut self) -> Result<(), MediaError> {
+        if !self.eos_after_feed {
+            return Ok(());
+        }
+        if !self.eos_sent {
+            self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0)?;
+            self.eos_sent = true;
+        }
+        self.eos_after_feed = false;
+        Ok(())
     }
 
     fn feed_pending_slice(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
         let Some(mut pending) = self.pending_feed.take() else {
-            return Ok(());
+            return self.send_eos_after_feed();
         };
         let remaining = pending.data.len().saturating_sub(pending.offset);
         let is_last = remaining <= self.state.config.parse_slice_bytes;
@@ -757,12 +798,8 @@ impl NvdecDecoder {
                 if self.state.decodes_submitted == pending.decodes_before {
                     out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
                 }
-                if self.eos_after_feed {
-                    self.eos_after_feed = false;
-                    if !self.eos_sent && self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0).is_ok() {
-                        self.eos_sent = true;
-                    }
-                }
+                // A failed end of stream stays owed for the next `advance`.
+                let _ = self.send_eos_after_feed();
                 // Corrupt data is covered by the packet's output; any other cause reaches the caller.
                 if matches!(err, MediaError::Corrupt(_)) {
                     return Ok(());
@@ -770,14 +807,7 @@ impl NvdecDecoder {
             }
             return Err(err);
         }
-        if self.eos_after_feed {
-            self.eos_after_feed = false;
-            if !self.eos_sent {
-                self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0)?;
-                self.eos_sent = true;
-            }
-        }
-        Ok(())
+        self.send_eos_after_feed()
     }
 
     fn poll_surface_status(
@@ -900,6 +930,7 @@ impl NvdecDecoder {
             let head_progressive = head.progressive;
             let head_tff = head.top_field_first;
 
+            // A job still decoding the surface stays queued, and `pending_decodes` counts it.
             if head_overwritten {
                 self.state.displayed.pop_front();
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
@@ -1577,7 +1608,7 @@ impl VideoDecoder for NvdecDecoder {
             !is_last
                 || pending.offset == 0
                 || self.state.decoding.len() < self.state.config.max_queued_decodes
-        });
+        }) || (self.pending_feed.is_none() && self.eos_after_feed);
 
         let eos_ready = self.eos_received
             && self.eos_sent
@@ -1618,7 +1649,9 @@ impl VideoDecoder for NvdecDecoder {
             return Err((packet, MediaError::EndOfStream));
         }
         if !self.can_accept_packet() {
-            return Err((packet, MediaError::Busy));
+            // A device lost since `check_alive` is never reported as `Busy`.
+            let err = self.check_alive().err().unwrap_or(MediaError::Busy);
+            return Err((packet, err));
         }
 
         // Convert container framing (if length-prefixed) before touching parser state so any
@@ -1812,9 +1845,15 @@ impl VideoDecoder for NvdecDecoder {
         self.check_alive()?;
         self.reap_mapped()?;
         self.retire_decodes()?;
-        self.feed_pending_slice(out)?;
+        // Pictures already decoded still come out while a slice or a held end of stream fails.
+        let fed = self.feed_pending_slice(out);
+        if self.is_poisoned() {
+            // The parse's device fault, not a later driver call's error, reaches the caller.
+            return fed.and_then(|()| self.check_alive());
+        }
         self.retire_decodes()?;
         self.emit_ready(out)?;
+        fed?;
 
         if self.eos_received
             && self.eos_sent
@@ -1854,7 +1893,6 @@ impl VideoDecoder for NvdecDecoder {
     fn flush(&mut self) {
         self.flush_generation = self.flush_generation.wrapping_add(1);
         let _ = self.reap_mapped();
-        let _ = self.retire_decodes();
 
         if !self.resync_parser() {
             self.destroy_parser();
@@ -1863,6 +1901,8 @@ impl VideoDecoder for NvdecDecoder {
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
         self.state.surface_states.clear();
+        // Jobs still decoding keep filling the queue, and `pending_decodes` counts them, until
+        // `advance` retires them.
         self.state.parsing_packet = None;
         self.state.vp9_slots = [None; 8];
         self.state.callback_error = None;
