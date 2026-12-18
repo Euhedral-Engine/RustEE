@@ -312,9 +312,15 @@ enum SurfaceState {
     Open,
     // Open with a picture built from part of a packet: it comes out as `Corrupt`.
     OpenPartial,
-    // Open with a further picture of the H.264 or HEVC packet with this pts: it comes out as
-    // `Corrupt` under that pts.
+    // Open with a partial further picture of the H.264 or HEVC packet with this pts: it comes out
+    // as `Corrupt` under that pts.
     OpenExtra(i64),
+    // Open with one of several pictures of the H.264 or HEVC packet with this pts, tagged with the
+    // surface of the packet's first picture. The first of them to be displayed is the packet's
+    // `Picture`; the others then become `OpenExtra`. A tag is live on one packet only: the
+    // surface it names is `Open` or `OpenMulti` while any picture carries it, because displaying
+    // or decoding over that surface turns the others into `OpenExtra` at once.
+    OpenMulti(i64, usize),
 }
 
 /// The H.264 or HEVC packet being parsed and how many pictures it has started.
@@ -322,6 +328,7 @@ enum SurfaceState {
 struct ParsingPacket {
     pts: i64,
     pictures: u32,
+    first_surface: Option<c_int>,
 }
 
 /// State accessed by parser callbacks during `cuvidParseVideoData`.
@@ -1625,12 +1632,16 @@ impl VideoDecoder for NvdecDecoder {
 
     /// An error after a picture was submitted for decode is not a refusal: the packet is accepted
     /// and its pts comes out once, as `Picture` or `Corrupt`. An H.264 or HEVC packet holding
-    /// several pictures gives its first picture, then one `Corrupt` for each further picture, all
-    /// under the packet's pts. The two fields of one H.264 frame are one picture; HEVC codes each
-    /// field as a picture of its own. An AV1 or VP9 packet that shows several frames gives the
-    /// first, then one `Corrupt` under its pts for each further one. A VP9 packet that shows an
-    /// earlier frame again gives that frame under its pts, or `Corrupt` when the frame is gone; in a
-    /// superframe, a frame shown again counts as one of the packet's shown frames, in packet order.
+    /// several pictures gives the first of them to be displayed as `Picture`, then one `Corrupt`
+    /// for each further picture, all under the packet's pts, whatever the decode order; a further
+    /// picture that was itself damaged can come out before the `Picture`, and when the picture
+    /// that comes out first is damaged (its decode failed, or its surface was decoded over while
+    /// it was queued) the packet gives no `Picture`. The two fields of one H.264 frame are one
+    /// picture; HEVC codes each field as a picture of its own. An AV1 or VP9 packet that shows
+    /// several frames gives the first, then one `Corrupt` under its pts for each further one. A
+    /// VP9 packet that shows an earlier frame again gives that frame under its pts, or `Corrupt`
+    /// when the frame is gone; in a superframe, a frame shown again counts as one of the packet's
+    /// shown frames, in packet order.
     fn feed(
         &mut self,
         packet: EncodedPacket,
@@ -1716,6 +1727,7 @@ impl VideoDecoder for NvdecDecoder {
             .then_some(ParsingPacket {
                 pts: packet.pts.ticks(),
                 pictures: 0,
+                first_surface: None,
             });
         if shows_in_parse || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
@@ -2173,30 +2185,74 @@ unsafe extern "system" fn decode_callback(
             // A new picture into the surface replaces whatever it held; the second field of a
             // frame keeps the frame's state.
             let previous = st.surface_states[slot];
-            st.surface_states[slot] = if st.closing_partial {
+            let kept = second_field && previous != SurfaceState::Closed;
+            let next = if st.closing_partial {
                 // A partial further picture of a packet is reported under the packet's pts.
                 match st.parsing_packet {
                     Some(packet) if packet.pictures > 0 => SurfaceState::OpenExtra(packet.pts),
                     _ => SurfaceState::OpenPartial,
                 }
-            } else if second_field && previous != SurfaceState::Closed {
+            } else if kept {
                 previous
             } else {
                 match st.parsing_packet.as_mut() {
                     Some(packet) if !second_field => {
                         packet.pictures += 1;
-                        if packet.pictures > 1 {
-                            SurfaceState::OpenExtra(packet.pts)
-                        } else {
+                        let (pts, pictures) = (packet.pts, packet.pictures);
+                        if pictures == 1 {
+                            packet.first_surface = Some(surface);
                             SurfaceState::Open
+                        } else {
+                            let first = packet.first_surface;
+                            join_multi_picture(&mut st.surface_states, pts, first, surface)
                         }
                     }
                     _ => SurfaceState::Open,
                 }
             };
+            if let SurfaceState::OpenMulti(pts, first) = previous
+                && first == slot
+                && next != previous
+            {
+                demote_multi_pictures(&mut st.surface_states, pts, first);
+            }
+            st.surface_states[slot] = next;
         }
         1
     })
+}
+
+/// The state of a further picture of the packet with `pts` whose first picture is in
+/// `first_surface`: it joins the first picture as `OpenMulti` while that is still waiting for
+/// display, otherwise a picture of the packet is already out and this one is `OpenExtra`.
+fn join_multi_picture(
+    states: &mut [SurfaceState],
+    pts: i64,
+    first_surface: Option<c_int>,
+    surface: c_int,
+) -> SurfaceState {
+    let first = first_surface
+        .filter(|first| *first != surface)
+        .and_then(|first| usize::try_from(first).ok());
+    let Some((first, state)) = first.and_then(|first| Some((first, states.get_mut(first)?))) else {
+        return SurfaceState::OpenExtra(pts);
+    };
+    match *state {
+        SurfaceState::Open => *state = SurfaceState::OpenMulti(pts, first),
+        SurfaceState::OpenMulti(_, tag) if tag == first => {}
+        _ => return SurfaceState::OpenExtra(pts),
+    }
+    SurfaceState::OpenMulti(pts, first)
+}
+
+/// Turns the pictures still waiting with the tag `first` into `OpenExtra` under `pts`: one of
+/// them was displayed, or the surface of the packet's first picture was decoded over.
+fn demote_multi_pictures(states: &mut [SurfaceState], pts: i64, first: usize) {
+    for state in states {
+        if matches!(*state, SurfaceState::OpenMulti(_, tag) if tag == first) {
+            *state = SurfaceState::OpenExtra(pts);
+        }
+    }
 }
 
 /// The bitstream of the picture the parser submits.
@@ -2259,6 +2315,10 @@ unsafe extern "system" fn display_callback(
         let (pts, overwritten) = match surface_state {
             SurfaceState::OpenPartial => (disp.timestamp, true),
             SurfaceState::OpenExtra(pts) => (pts, true),
+            SurfaceState::OpenMulti(pts, first) => {
+                demote_multi_pictures(&mut st.surface_states, pts, first);
+                (pts, false)
+            }
             SurfaceState::Closed | SurfaceState::Open => (disp.timestamp, false),
         };
         st.displayed.push_back(DisplayedPicture {

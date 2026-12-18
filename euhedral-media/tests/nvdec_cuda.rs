@@ -2125,3 +2125,150 @@ fn nvdec_refuses_with_busy_only_while_decodes_are_pending() {
         }
     }
 }
+
+const H264_BFRAMES: &[u8] = include_bytes!("fixtures/h264_bframes_64x64.h264");
+const HEVC_BFRAMES: &[u8] = include_bytes!("fixtures/hevc_bframes_144x144.hevc");
+
+/// The access units of an Annex-B stream, each starting at its access unit delimiter (`is_aud`
+/// reads the NAL header byte).
+fn access_units(stream: &[u8], is_aud: impl Fn(u8) -> bool) -> Vec<Vec<u8>> {
+    let mut starts: Vec<usize> = stream
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| w[..3] == [0, 0, 1] && is_aud(w[3]))
+        .map(|(at, _)| {
+            if at > 0 && stream[at - 1] == 0 {
+                at - 1
+            } else {
+                at
+            }
+        })
+        .collect();
+    starts.push(stream.len());
+    starts
+        .windows(2)
+        .map(|w| stream[w[0]..w[1]].to_vec())
+        .collect()
+}
+
+/// Feeds `packets` (the first one a key frame), ends the stream and returns every output in the
+/// order it came out; `None` when the device cannot decode `fmt`.
+fn decode_in_order(fmt: &VideoFormat, packets: &[(i64, Vec<u8>)]) -> Option<Vec<Shown>> {
+    let Vp9Session { mut session, .. } = open_session(fmt, NvdecConfig::default(), 4)?;
+    let mut out = Vec::new();
+    let mut shown = Vec::new();
+    let mut ended = false;
+    let mut collect = |out: &mut Vec<DecodeOutput>| {
+        for item in out.drain(..) {
+            match item {
+                DecodeOutput::Picture(pic) => shown.push(Shown::Picture(pic.pts.0)),
+                DecodeOutput::Corrupt(pts) => shown.push(Shown::Corrupt(pts.0)),
+                DecodeOutput::EndOfStream => ended = true,
+                other => panic!("unexpected decode output {other:?}"),
+            }
+        }
+        ended
+    };
+    for (index, (pts, data)) in packets.iter().enumerate() {
+        let mut pending = Some(packet(data, *pts, index == 0));
+        wait_for("NVDEC to take a packet", || {
+            match session.feed(pending.take().expect("pending packet"), &mut out) {
+                Ok(()) => true,
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    session.advance(&mut out).expect("advance after Busy");
+                    collect(&mut out);
+                    false
+                }
+                Err((_, err)) => panic!("feed packet {pts}: {err}"),
+            }
+        });
+        collect(&mut out);
+    }
+    session.end_of_stream(&mut out).expect("end of stream");
+    collect(&mut out);
+    wait_for("the end of stream", || {
+        session.advance(&mut out).expect("advance");
+        collect(&mut out)
+    });
+    Some(shown)
+}
+
+/// The fixture streams hold 7 access units, `I P B P B P B` in decode order (`I B P B P B P` in
+/// display order). Each case lists the access units joined into each packet; packet `n` has pts
+/// `1000 * (n + 1)`, or `1000` for all of them when `constant_pts`.
+const JOINED_CASES: [(&str, &[&[usize]], bool); 4] = [
+    // Each P joins the B that displays before it.
+    ("pairs", &[&[0], &[1, 2], &[3, 4], &[5, 6]], false),
+    // Three pictures in a packet.
+    ("triples", &[&[0], &[1, 2, 3], &[4, 5, 6]], false),
+    // Each B joins the P decoded before it and the next picture: the picture that displays first
+    // is decoded last in some packets and first in others.
+    ("shifted pairs", &[&[0, 1], &[2, 3], &[4, 5], &[6]], false),
+    // Packets with several pictures that share one pts.
+    ("constant pts", &[&[0], &[1, 2], &[3, 4], &[5, 6]], true),
+];
+
+/// For one packet, `Picture(pts)` comes out before the `Corrupt(pts)` of each further picture. The
+/// first picture to display is the `Picture` even when it is decoded after another picture of the
+/// packet.
+#[test]
+fn nvdec_packet_with_several_pictures_gives_picture_before_corrupt_in_any_decode_order() {
+    let hevc = VideoFormat {
+        codec: VideoCodec::Hevc,
+        width: 144,
+        height: 144,
+        ..h264_format_64x64()
+    };
+    let streams = [
+        (
+            h264_format_64x64(),
+            H264_BFRAMES,
+            (|b| b & 31 == 9) as fn(u8) -> bool,
+        ),
+        (hevc, HEVC_BFRAMES, |b| (b >> 1) & 63 == 35),
+    ];
+    for (fmt, stream, is_aud) in streams {
+        let units = access_units(stream, is_aud);
+        assert_eq!(units.len(), 7, "the fixture has 7 access units");
+        for (name, joins, constant_pts) in JOINED_CASES {
+            let packets: Vec<(i64, Vec<u8>)> = joins
+                .iter()
+                .enumerate()
+                .map(|(n, join)| {
+                    let pts = if constant_pts {
+                        1000
+                    } else {
+                        1000 * (n as i64 + 1)
+                    };
+                    (pts, join.iter().flat_map(|&i| units[i].clone()).collect())
+                })
+                .collect();
+            let Some(shown) = decode_in_order(&fmt, &packets) else {
+                return;
+            };
+            let context = format!("{:?} {name}: {shown:?}", fmt.codec);
+            if constant_pts {
+                let pictures = shown
+                    .iter()
+                    .filter(|s| matches!(s, Shown::Picture(_)))
+                    .count();
+                assert_eq!(pictures, joins.len(), "one Picture per packet, {context}");
+                assert_eq!(shown.len(), 7, "{context}");
+                continue;
+            }
+            for (n, join) in joins.iter().enumerate() {
+                let pts = 1000 * (n as i64 + 1);
+                let own: Vec<Shown> = shown
+                    .iter()
+                    .copied()
+                    .filter(|s| matches!(s, Shown::Picture(p) | Shown::Corrupt(p) if *p == pts))
+                    .collect();
+                let mut expected = vec![Shown::Picture(pts)];
+                expected.resize(join.len(), Shown::Corrupt(pts));
+                assert_eq!(own, expected, "packet {pts}, {context}");
+            }
+            assert_eq!(shown.len(), 7, "{context}");
+        }
+    }
+}
