@@ -900,7 +900,18 @@ impl NvdecDecoder {
             let head_progressive = head.progressive;
             let head_tff = head.top_field_first;
 
-            if head_overwritten {
+            let current = self
+                .state
+                .decoder
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &head_decoder));
+            let tracked = current
+                && self
+                    .state
+                    .decoding
+                    .iter()
+                    .any(|entry| entry.surface == head_surface);
+            if head_overwritten && !tracked {
                 self.state.displayed.pop_front();
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
@@ -909,19 +920,17 @@ impl NvdecDecoder {
             if status == CUVID_DECODE_STATUS_IN_PROGRESS {
                 break;
             }
-            // Keep `decoding` consistent if the surface finished between `retire_decodes` and this
-            // poll so emitting a picture never leaves its completed decode blocking `feed()`.
-            if self
-                .state
-                .decoder
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &head_decoder))
-            {
+            // A `decoding` entry only outlives its picture while `pending_decodes` counts it, so
+            // `feed` refuses for a full queue only while something is pending.
+            if current {
                 self.state
                     .decoding
                     .retain(|entry| entry.surface != head_surface);
             }
-            if status == CUVID_DECODE_STATUS_ERROR || status == CUVID_DECODE_STATUS_INVALID {
+            if head_overwritten
+                || status == CUVID_DECODE_STATUS_ERROR
+                || status == CUVID_DECODE_STATUS_INVALID
+            {
                 self.state.displayed.pop_front();
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
@@ -1854,7 +1863,6 @@ impl VideoDecoder for NvdecDecoder {
     fn flush(&mut self) {
         self.flush_generation = self.flush_generation.wrapping_add(1);
         let _ = self.reap_mapped();
-        let _ = self.retire_decodes();
 
         if !self.resync_parser() {
             self.destroy_parser();
@@ -1863,6 +1871,8 @@ impl VideoDecoder for NvdecDecoder {
         // EOS/discontinuity parsing so they never leak into subsequent `advance()` calls.
         self.state.displayed.clear();
         self.state.surface_states.clear();
+        // Jobs still decoding are no longer pending, so they must not fill the queue either.
+        self.state.decoding.clear();
         self.state.parsing_packet = None;
         self.state.vp9_slots = [None; 8];
         self.state.callback_error = None;

@@ -52,6 +52,10 @@ pub struct DecodeWaits {
     /// A flush resets it to 0, and it is 0 once [`DecodeOutput::EndOfStream`] has been emitted or
     /// the device is lost. A packet that carries no picture does not count once parsed. A picture the
     /// stream never shows may count for a short while.
+    ///
+    /// `feed` refuses with [`MediaError::Busy`] only while this is above 0, and it stays above 0
+    /// until [`DecodeOutput::EndOfStream`] comes out after `end_of_stream`, so a caller that keeps
+    /// calling `advance` while it is above 0 gets every output.
     pub pending_decodes: usize,
 }
 
@@ -73,6 +77,10 @@ pub trait VideoDecoder: Send {
 
     fn probe(&mut self) -> DecodeProbe;
 
+    /// Submits `packet`; its outputs come out of this call or later ones.
+    ///
+    /// Refuses with [`MediaError::Busy`] only while [`DecodeWaits::pending_decodes`] is above 0,
+    /// so calling `advance` until room opens never stalls.
     fn feed(
         &mut self,
         packet: EncodedPacket,

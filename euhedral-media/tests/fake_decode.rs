@@ -779,3 +779,81 @@ fn pending_decodes_rises_with_feeds_falls_with_pictures_and_resets_on_flush_and_
     assert!(matches!(out.last(), Some(DecodeOutput::EndOfStream)));
     assert_eq!(session.waits().pending_decodes, 0);
 }
+
+/// The fake keeps the `Busy` promise: `feed` refuses only while `pending_decodes > 0`, and a
+/// caller that calls `advance` only while `pending_decodes > 0` gets `EndOfStream`. Runs a full
+/// queue, B-frame reordering, a corrupt packet and output slots the caller holds.
+#[test]
+fn fake_decoder_refuses_with_busy_only_while_decodes_are_pending() {
+    const STEPS: usize = 1000;
+    for queue_depth in [1, 2] {
+        let step = StepClock::new();
+        let clock = Clock::stepped(step.clone());
+        let pool = FakeSurfacePool::new(SurfacePoolSpec {
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Nv12,
+            // One more than the reorder depth: the fake holds reordered pictures in output slots.
+            slots: 3,
+        })
+        .expect("pool");
+        let decoder = FakeVideoDecoder::new(
+            FakeVideoDecoderConfig {
+                queue_depth,
+                reorder_depth: 2,
+                decode_latency: Duration::from_millis(2),
+            },
+            pool,
+            clock.clone(),
+        )
+        .expect("decoder");
+        let mut session = DecodeSession::new(decoder, clock);
+        session.configure(&test_video_format()).expect("configure");
+        session.decoder_mut().inject_corrupt_pts(Timestamp(4));
+
+        let mut out = Vec::new();
+        let mut refusals = 0;
+        for pts in 1..=12 {
+            let mut pending = Some(packet(pts, pts == 1, 1));
+            let taken = (0..STEPS).any(|_| {
+                match session.feed(pending.take().expect("pending packet"), &mut out) {
+                    Ok(()) => true,
+                    Err((returned, MediaError::Busy)) => {
+                        refusals += 1;
+                        assert!(
+                            session.waits().pending_decodes > 0,
+                            "feed refused packet {pts} with Busy while nothing is pending"
+                        );
+                        pending = Some(returned);
+                        step.advance_by(Duration::from_millis(1));
+                        session.advance(&mut out).expect("advance");
+                        out.clear();
+                        false
+                    }
+                    Err((_, err)) => panic!("feed packet {pts}: {err}"),
+                }
+            });
+            assert!(
+                taken,
+                "the fake never took packet {pts} while advancing on Busy"
+            );
+        }
+        assert!(refusals > 0, "queue depth {queue_depth} refused a packet");
+
+        session.end_of_stream(&mut out).expect("end of stream");
+        let mut ended = false;
+        let drained = (0..STEPS).any(|_| {
+            ended |= out
+                .drain(..)
+                .any(|o| matches!(o, DecodeOutput::EndOfStream));
+            if session.waits().pending_decodes == 0 {
+                return true;
+            }
+            step.advance_by(Duration::from_millis(1));
+            session.advance(&mut out).expect("advance");
+            false
+        });
+        assert!(drained, "pending_decodes never read 0 after end of stream");
+        assert!(ended, "EndOfStream came out before pending_decodes read 0");
+    }
+}

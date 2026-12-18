@@ -123,7 +123,8 @@ impl FakeVideoDecoder {
     }
 
     /// Forces subsequent [`VideoDecoder::feed`] calls to refuse with [`MediaError::Busy`] when
-    /// `busy` is `true`.
+    /// `busy` is `true`, even with nothing pending: a forced refusal is outside the `Busy` promise
+    /// of [`VideoDecoder::feed`].
     pub fn set_busy(&mut self, busy: bool) {
         self.force_busy = busy;
     }
