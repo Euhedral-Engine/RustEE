@@ -1,5 +1,6 @@
 use euhedral_media::{
-    BitstreamFraming, MediaError, OpenGopFilter, Timestamp, VideoCodec, coded_size,
+    BitstreamFraming, MediaError, OpenGopFilter, Timestamp, VideoCodec, Vp9FrameSlots, coded_size,
+    vp9_frame_slots, vp9_superframe_frames, vp9_superframe_sizes,
 };
 
 /// Helper for assembling exact bitstreams for SPS unit tests.
@@ -439,4 +440,216 @@ fn h264_sps_malformed_scaling_list_deltas_return_none_without_panicking() {
     // Out-of-range delta_scale = -129 (se code = 258).
     let under_neg = build_h264_high_sps_with_scaling_delta(258);
     assert_eq!(coded_size(VideoCodec::H264, &under_neg), None);
+}
+
+/// The start of a VP9 uncompressed header: frame marker, profile and its reserved bit.
+fn vp9_header_start(w: &mut BitWriter, profile: u32) {
+    w.write_bits(2, 2); // frame_marker
+    w.write_bit(profile & 1);
+    w.write_bit(profile >> 1);
+    if profile == 3 {
+        w.write_bit(0); // reserved_zero
+    }
+}
+
+/// A VP9 frame header up to its refresh flags, padded with header bytes that are not read.
+fn vp9_frame(profile: u32, kind: &str, refresh: u32) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    vp9_header_start(&mut w, profile);
+    w.write_bit(0); // show_existing_frame
+    w.write_bit(u32::from(kind != "key")); // frame_type
+    w.write_bit(u32::from(kind != "intra")); // show_frame
+    w.write_bit(0); // error_resilient_mode
+    match kind {
+        "key" => w.write_bits(0x49_83_42, 24),
+        "intra" => {
+            w.write_bit(1); // intra_only
+            w.write_bits(0, 2); // reset_frame_context
+            w.write_bits(0x49_83_42, 24);
+            if profile >= 2 {
+                w.write_bit(0); // ten_or_twelve_bit
+            }
+            if profile > 0 {
+                w.write_bits(1, 3); // color_space: BT.601
+                w.write_bit(0); // color_range
+                if profile == 1 || profile == 3 {
+                    w.write_bits(0, 3); // subsampling_x, subsampling_y, reserved_zero
+                }
+            }
+            w.write_bits(refresh, 8);
+        }
+        _ => {
+            w.write_bits(0, 2); // reset_frame_context
+            w.write_bits(refresh, 8);
+        }
+    }
+    w.write_bits(0xA5, 8);
+    w.finish()
+}
+
+#[test]
+fn vp9_frame_slots_reads_each_frame_kind_in_every_profile() {
+    for profile in 0..4 {
+        assert_eq!(
+            vp9_frame_slots(&vp9_frame(profile, "key", 0)),
+            Some(Vp9FrameSlots::Refresh(0xFF)),
+            "profile {profile} key frame"
+        );
+        assert_eq!(
+            vp9_frame_slots(&vp9_frame(profile, "inter", 0b0100_0001)),
+            Some(Vp9FrameSlots::Refresh(0b0100_0001)),
+            "profile {profile} inter frame"
+        );
+        assert_eq!(
+            vp9_frame_slots(&vp9_frame(profile, "intra", 0b1000_0010)),
+            Some(Vp9FrameSlots::Refresh(0b1000_0010)),
+            "profile {profile} intra-only frame"
+        );
+        let mut w = BitWriter::new();
+        vp9_header_start(&mut w, profile);
+        w.write_bit(1); // show_existing_frame
+        w.write_bits(5, 3); // frame_to_show_map_idx
+        assert_eq!(
+            vp9_frame_slots(&w.finish()),
+            Some(Vp9FrameSlots::ShowExisting(5)),
+            "profile {profile} frame shown again"
+        );
+    }
+}
+
+#[test]
+fn vp9_frame_slots_returns_none_for_a_short_or_foreign_header() {
+    let inter = vp9_frame(1, "inter", 0x0F);
+    for len in 0..3 {
+        assert_eq!(
+            vp9_frame_slots(&inter[..len]),
+            None,
+            "header cut to {len} bytes"
+        );
+    }
+    let intra = vp9_frame(1, "intra", 0x0F);
+    assert_eq!(
+        vp9_frame_slots(&intra[..5]),
+        None,
+        "intra-only header cut before its flags"
+    );
+    let mut foreign = inter.clone();
+    foreign[0] &= 0x3F; // frame_marker 0
+    assert_eq!(vp9_frame_slots(&foreign), None, "no frame marker");
+    let mut no_sync = vp9_frame(0, "key", 0);
+    no_sync[2] ^= 0xFF;
+    assert_eq!(
+        vp9_frame_slots(&no_sync),
+        None,
+        "key frame without its sync code"
+    );
+}
+
+/// A VP9 superframe of `sizes.len()` frames of those sizes, each size written in `bytes` bytes.
+fn vp9_superframe(sizes: &[usize], bytes: usize) -> Vec<u8> {
+    let marker = 0xC0 | u8::try_from(((bytes - 1) << 3) | (sizes.len() - 1)).expect("marker");
+    let mut packet: Vec<u8> = sizes.iter().flat_map(|&size| vec![0x82; size]).collect();
+    packet.push(marker);
+    for &size in sizes {
+        packet.extend_from_slice(&size.to_le_bytes()[..bytes]);
+    }
+    packet.push(marker);
+    packet
+}
+
+#[test]
+fn vp9_superframe_sizes_reads_every_size_width_and_frame_count() {
+    for bytes in 1..=4 {
+        for sizes in [vec![1], vec![200, 3], vec![5, 1, 7, 2, 9, 4, 6, 3]] {
+            let packet = vp9_superframe(&sizes, bytes);
+            assert_eq!(
+                vp9_superframe_sizes(&packet).map(Iterator::collect::<Vec<_>>),
+                Some(sizes.clone()),
+                "{} frames with {bytes}-byte sizes",
+                sizes.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn vp9_superframe_sizes_returns_none_without_a_whole_index() {
+    assert!(vp9_superframe_sizes(&[]).is_none(), "empty packet");
+    assert!(
+        vp9_superframe_sizes(&[0x88]).is_none(),
+        "a one-byte frame shown again"
+    );
+    let packet = vp9_superframe(&[200, 3], 2);
+    // The index alone is 6 bytes: cut into it, its first marker is lost or out of place.
+    assert!(
+        vp9_superframe_sizes(&packet[packet.len() - 5..]).is_none(),
+        "index cut short"
+    );
+    let mut broken = packet.clone();
+    let first_marker = broken.len() - 6;
+    broken[first_marker] ^= 0x01;
+    assert!(
+        vp9_superframe_sizes(&broken).is_none(),
+        "markers that differ"
+    );
+}
+
+/// A VP9 superframe of `frames`, with `bytes`-byte sizes in its index.
+fn vp9_superframe_of(frames: &[&[u8]], bytes: usize) -> Vec<u8> {
+    let marker = 0xC0 | u8::try_from(((bytes - 1) << 3) | (frames.len() - 1)).expect("marker");
+    let mut packet = frames.concat();
+    packet.push(marker);
+    for frame in frames {
+        packet.extend_from_slice(&frame.len().to_le_bytes()[..bytes]);
+    }
+    packet.push(marker);
+    packet
+}
+
+#[test]
+fn vp9_superframe_frames_splits_every_frame_in_order() {
+    let inter = vp9_frame(0, "inter", 0x01);
+    let intra = vp9_frame(0, "intra", 0x02);
+    let shown_again = [0x8B];
+    let mut long = vp9_frame(0, "inter", 0x04);
+    long.resize(255, 0x5A);
+    for bytes in 1..=4 {
+        for frames in [
+            vec![shown_again.as_slice()],
+            vec![&inter, &shown_again, &intra],
+            vec![
+                &long,
+                &intra,
+                &shown_again,
+                &inter,
+                &long,
+                &shown_again,
+                &intra,
+                &inter,
+            ],
+        ] {
+            let packet = vp9_superframe_of(&frames, bytes);
+            assert_eq!(
+                vp9_superframe_frames(&packet).map(Iterator::collect::<Vec<_>>),
+                Some(frames.clone()),
+                "{} frames with {bytes}-byte sizes",
+                frames.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn vp9_superframe_frames_returns_none_without_a_whole_superframe() {
+    let inter = vp9_frame(0, "inter", 0x01);
+    let mut overrun = vp9_superframe_of(&[&inter, &[0x8B]], 1);
+    let first_size = overrun.len() - 3;
+    overrun[first_size] = 0xFF;
+    for (case, packet) in [
+        ("a lone frame shown again", vec![0x8B]),
+        ("a lone frame", inter.clone()),
+        ("sizes that overrun the packet", overrun),
+    ] {
+        assert!(vp9_superframe_frames(&packet).is_none(), "{case}");
+    }
 }

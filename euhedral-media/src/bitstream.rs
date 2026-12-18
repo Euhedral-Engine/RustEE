@@ -390,7 +390,10 @@ fn iter_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
     nalus
 }
 
-fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
+/// Returns the RBSP of an H.264 or HEVC NAL unit payload: `data` with its emulation prevention
+/// bytes (a `0x03` after two zero bytes) removed.
+#[must_use]
+pub fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut zero_run = 0usize;
     for &byte in data {
@@ -408,17 +411,31 @@ fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     out
 }
 
-struct BitReader<'a> {
+/// Reads the bits of a byte slice, most significant bit first, with the Exp-Golomb codes of H.264
+/// and HEVC. Every read returns `None` past the end of the data.
+///
+/// A plain value with no shared state: one owner reads it through `&mut self`.
+#[derive(Clone, Debug)]
+pub struct BitReader<'a> {
     data: &'a [u8],
     bit_pos: usize,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    /// Starts reading at the first bit of `data`.
+    #[must_use]
+    pub const fn new(data: &'a [u8]) -> Self {
         Self { data, bit_pos: 0 }
     }
 
-    fn read_bit(&mut self) -> Option<u32> {
+    /// The number of bits read or skipped so far.
+    #[must_use]
+    pub const fn bit_position(&self) -> usize {
+        self.bit_pos
+    }
+
+    /// Reads one bit.
+    pub fn read_bit(&mut self) -> Option<u32> {
         let byte_idx = self.bit_pos >> 3;
         let bit_idx = 7 - (self.bit_pos & 7);
         let byte = *self.data.get(byte_idx)?;
@@ -426,7 +443,8 @@ impl<'a> BitReader<'a> {
         Some(u32::from((byte >> bit_idx) & 1))
     }
 
-    fn read_bits(&mut self, count: usize) -> Option<u32> {
+    /// Reads `count` bits, at most 32, as an unsigned value.
+    pub fn read_bits(&mut self, count: usize) -> Option<u32> {
         if count > 32 {
             return None;
         }
@@ -437,7 +455,8 @@ impl<'a> BitReader<'a> {
         Some(value)
     }
 
-    fn skip_bits(&mut self, count: usize) -> Option<()> {
+    /// Skips `count` bits.
+    pub fn skip_bits(&mut self, count: usize) -> Option<()> {
         let end = self.bit_pos.checked_add(count)?;
         if end > self.data.len().checked_mul(8)? {
             return None;
@@ -446,7 +465,8 @@ impl<'a> BitReader<'a> {
         Some(())
     }
 
-    fn read_ue(&mut self) -> Option<u32> {
+    /// Reads an unsigned Exp-Golomb code (`ue(v)`).
+    pub fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0usize;
         while self.read_bit()? == 0 {
             leading_zeros += 1;
@@ -462,7 +482,8 @@ impl<'a> BitReader<'a> {
         base.checked_add(suffix)
     }
 
-    fn read_se(&mut self) -> Option<i32> {
+    /// Reads a signed Exp-Golomb code (`se(v)`).
+    pub fn read_se(&mut self) -> Option<i32> {
         let code = self.read_ue()?;
         let mag = i32::try_from(code.div_ceil(2)).ok()?;
         if (code & 1) == 1 {
@@ -471,6 +492,107 @@ impl<'a> BitReader<'a> {
             Some(-mag)
         }
     }
+}
+
+/// What a VP9 frame header does with the eight reference slots. A plain value, safe to share
+/// between threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vp9FrameSlots {
+    /// Shows the frame held in this slot (0 to 7) again and decodes nothing.
+    ShowExisting(u8),
+    /// Decodes a frame and stores it in each slot whose bit is set (bit `i` is slot `i`).
+    Refresh(u8),
+}
+
+/// Reads the reference slot use from the uncompressed header at the start of one VP9 frame (not a
+/// superframe index). Returns `None` when `frame` is not a VP9 frame header or ends inside the part
+/// read. A pure function, safe to call from any thread.
+#[must_use]
+pub fn vp9_frame_slots(frame: &[u8]) -> Option<Vp9FrameSlots> {
+    const SYNC_CODE: u32 = 0x49_83_42;
+    const CS_RGB: u32 = 7;
+    let mut bits = BitReader::new(frame);
+    if bits.read_bits(2)? != 2 {
+        return None;
+    }
+    let profile = bits.read_bit()? | bits.read_bit()? << 1;
+    if profile == 3 && bits.read_bit()? != 0 {
+        return None;
+    }
+    if bits.read_bit()? == 1 {
+        let slot = bits.read_bits(3)?;
+        return u8::try_from(slot).ok().map(Vp9FrameSlots::ShowExisting);
+    }
+    let key_frame = bits.read_bit()? == 0;
+    let show_frame = bits.read_bit()? == 1;
+    let error_resilient = bits.read_bit()? == 1;
+    if key_frame {
+        return (bits.read_bits(24)? == SYNC_CODE).then_some(Vp9FrameSlots::Refresh(0xFF));
+    }
+    let intra_only = !show_frame && bits.read_bit()? == 1;
+    if !error_resilient {
+        bits.skip_bits(2)?; // reset_frame_context
+    }
+    if intra_only {
+        if bits.read_bits(24)? != SYNC_CODE {
+            return None;
+        }
+        if profile > 0 {
+            if profile >= 2 {
+                bits.skip_bits(1)?; // ten_or_twelve_bit
+            }
+            let color_space = bits.read_bits(3)?;
+            let odd_profile = profile == 1 || profile == 3;
+            if color_space != CS_RGB {
+                // color_range, then subsampling_x, subsampling_y and a reserved bit.
+                bits.skip_bits(if odd_profile { 4 } else { 1 })?;
+            } else if odd_profile {
+                bits.skip_bits(1)?; // reserved_zero
+            }
+        }
+    }
+    let refresh = bits.read_bits(8)?;
+    u8::try_from(refresh).ok().map(Vp9FrameSlots::Refresh)
+}
+
+/// The sizes of the frames in a VP9 superframe, read from the index at its end; `None` when
+/// `packet` ends in no superframe index. A pure function, safe to call from any thread.
+#[must_use]
+pub fn vp9_superframe_sizes(packet: &[u8]) -> Option<impl Iterator<Item = usize> + '_> {
+    let marker = *packet.last()?;
+    if marker & 0xE0 != 0xC0 {
+        return None;
+    }
+    let frames = usize::from(marker & 0x07) + 1;
+    let bytes = usize::from((marker >> 3) & 0x03) + 1;
+    let index = packet.len().checked_sub(2 + bytes * frames)?;
+    if packet[index] != marker {
+        return None;
+    }
+    Some(
+        packet[index + 1..packet.len() - 1]
+            .chunks_exact(bytes)
+            .map(|size| {
+                size.iter()
+                    .rev()
+                    .fold(0, |acc, &byte| (acc << 8) | usize::from(byte))
+            }),
+    )
+}
+
+/// The frames of a VP9 superframe, in order; `None` when `packet` ends in no superframe index or
+/// its frames overrun the bytes before the index. A pure function, safe to call from any thread.
+#[must_use]
+pub fn vp9_superframe_frames(packet: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    let marker = *packet.last()?;
+    let index_len = 2 + (usize::from((marker >> 3) & 0x03) + 1) * (usize::from(marker & 0x07) + 1);
+    let total = vp9_superframe_sizes(packet)?.try_fold(0_usize, usize::checked_add)?;
+    let mut rest = packet[..packet.len() - index_len].get(..total)?;
+    Some(vp9_superframe_sizes(packet)?.map(move |size| {
+        let (frame, tail) = rest.split_at(size);
+        rest = tail;
+        frame
+    }))
 }
 
 fn parse_h264_sps_coded_size(rbsp: &[u8]) -> Option<(u32, u32)> {

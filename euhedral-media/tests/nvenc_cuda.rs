@@ -44,6 +44,8 @@ use euhedral_gpu::{Lane, LaneEnqueue};
 #[cfg(feature = "nvdec")]
 use euhedral_graph::{Clock, LanePool, Marker};
 #[cfg(feature = "nvdec")]
+use euhedral_media::bitstream::{BitReader, unescape_rbsp};
+#[cfg(feature = "nvdec")]
 use euhedral_media::nvdec::{CudaSurfaceMemoryMode, CudaSurfacePool, NvdecConfig, NvdecDecoder};
 #[cfg(feature = "nvdec")]
 use euhedral_media::{
@@ -2060,11 +2062,11 @@ fn nvdec_refuses_a_truncated_av1_key_unit_untouched_and_decodes_the_stream_after
     );
 }
 
-/// An AV1 temporal unit whose hidden frame decodes before its shown frame is cut short is
-/// accepted and comes out once as `Corrupt`; every other pts still comes out once as a picture.
+/// Decodes a 9-frame AV1 stream with B-frames whose first unit with a hidden frame keeps only
+/// `keep(shown_frame)` bytes, and checks that this unit comes out once as `Corrupt` while every
+/// other pts comes out once as a picture.
 #[cfg(feature = "nvdec")]
-#[test]
-fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
+fn av1_unit_without_its_shown_frame_comes_out_once_as_corrupt(keep: fn(&Range<usize>) -> usize) {
     let Some(stream) = encode_textured_stream(VideoCodec::Av1, 9, 2) else {
         return;
     };
@@ -2090,7 +2092,7 @@ fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
         let data = au.data.as_slice();
         let bytes = if idx == cut {
             let (_, shown_frame) = av1_obus(data).pop().expect("the unit's shown frame");
-            &data[..shown_frame.start + shown_frame.len() / 2]
+            &data[..keep(&shown_frame)]
         } else {
             data
         };
@@ -2118,6 +2120,24 @@ fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
         .collect();
     expected.sort_unstable_by_key(|s| s.pts());
     assert_eq!(shown, expected, "every pts comes out exactly once");
+}
+
+/// An AV1 temporal unit whose hidden frame decodes before its shown frame is cut short is
+/// accepted and comes out once as `Corrupt`; every other pts still comes out once as a picture.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
+    av1_unit_without_its_shown_frame_comes_out_once_as_corrupt(|shown_frame| {
+        shown_frame.start + shown_frame.len() / 2
+    });
+}
+
+/// An AV1 temporal unit that carries a hidden frame and no shown frame parses cleanly and comes
+/// out once as `Corrupt`; its hidden frame still comes out under the unit that shows it.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_an_av1_unit_with_no_shown_frame_once_as_corrupt() {
+    av1_unit_without_its_shown_frame_comes_out_once_as_corrupt(|shown_frame| shown_frame.start);
 }
 
 #[test]
@@ -2263,4 +2283,238 @@ fn nvenc_held_surface_inputs_block_slot_reuse_and_re_registration() {
         consumed.len() == 2
     });
     submit(&mut encoder, 1, 40, 2).unwrap_or_else(|(_, e)| panic!("submit freed slot: {e}"));
+}
+
+/// The byte ranges of the NAL units of an Annex B stream, without their start codes.
+#[cfg(feature = "nvdec")]
+fn annex_b_nals(data: &[u8]) -> Vec<Range<usize>> {
+    let starts: Vec<usize> = (0..data.len().saturating_sub(2))
+        .filter(|&i| data[i..i + 3] == [0, 0, 1])
+        .map(|i| i + 3)
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(idx, &start)| {
+            let mut end = starts.get(idx + 1).map_or(data.len(), |next| next - 3);
+            while end > start && data[end - 1] == 0 {
+                end -= 1;
+            }
+            start..end
+        })
+        .collect()
+}
+
+/// Writes the bits of an RBSP, most significant first.
+#[cfg(feature = "nvdec")]
+#[derive(Default)]
+struct RbspWriter {
+    data: Vec<u8>,
+    bits: usize,
+}
+
+#[cfg(feature = "nvdec")]
+impl RbspWriter {
+    fn bits(&mut self, count: u32, value: u32) {
+        for shift in (0..count).rev() {
+            if self.bits.is_multiple_of(8) {
+                self.data.push(0);
+            }
+            let last = self.data.len() - 1;
+            self.data[last] |= (((value >> shift) & 1) as u8) << (7 - self.bits % 8);
+            self.bits += 1;
+        }
+    }
+
+    fn ue(&mut self, value: u32) {
+        let coded = value + 1;
+        let len = 32 - coded.leading_zeros();
+        self.bits(len - 1, 0);
+        self.bits(len, coded);
+    }
+}
+
+/// A NAL unit payload for `rbsp`, with emulation prevention bytes inserted.
+#[cfg(feature = "nvdec")]
+fn rbsp_to_nal(rbsp: &[u8]) -> Vec<u8> {
+    let mut nal = Vec::with_capacity(rbsp.len() + 8);
+    for &byte in rbsp {
+        if byte <= 3 && nal.ends_with(&[0, 0]) {
+            nal.push(3);
+        }
+        nal.push(byte);
+    }
+    nal
+}
+
+/// Rewrites an H.264 SPS NAL unit (header byte included) with a new picture width in macroblocks;
+/// every other field is kept.
+#[cfg(feature = "nvdec")]
+fn rewrite_h264_sps_width(sps: &[u8], width_mbs: u32) -> Vec<u8> {
+    let rbsp = unescape_rbsp(sps);
+    let mut src = BitReader::new(&rbsp);
+    let bit = |src: &mut BitReader<'_>| src.read_bit().expect("an SPS bit");
+    let mut dst = RbspWriter::default();
+    let header_and_profile = src.read_bits(32).expect("the SPS header and profile");
+    dst.bits(32, header_and_profile);
+    let profile = header_and_profile >> 16 & 0xFF;
+    let ue = |src: &mut BitReader<'_>, dst: &mut RbspWriter| {
+        let value = src.read_ue().expect("an SPS Exp-Golomb code");
+        dst.ue(value);
+        value
+    };
+    ue(&mut src, &mut dst); // seq_parameter_set_id
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma = ue(&mut src, &mut dst);
+        if chroma == 3 {
+            dst.bits(1, bit(&mut src));
+        }
+        ue(&mut src, &mut dst); // bit_depth_luma_minus8
+        ue(&mut src, &mut dst); // bit_depth_chroma_minus8
+        dst.bits(1, bit(&mut src)); // qpprime_y_zero_transform_bypass_flag
+        let scaling = bit(&mut src);
+        assert_eq!(scaling, 0, "NVENC writes no SPS scaling matrix");
+        dst.bits(1, scaling);
+    }
+    ue(&mut src, &mut dst); // log2_max_frame_num_minus4
+    let poc_type = ue(&mut src, &mut dst);
+    assert_ne!(poc_type, 1, "NVENC writes no picture order count type 1");
+    if poc_type == 0 {
+        ue(&mut src, &mut dst); // log2_max_pic_order_cnt_lsb_minus4
+    }
+    ue(&mut src, &mut dst); // max_num_ref_frames
+    dst.bits(1, bit(&mut src)); // gaps_in_frame_num_value_allowed_flag
+    src.read_ue().expect("the SPS width");
+    dst.ue(width_mbs - 1);
+    // Copy the rest up to the stop bit, then end with a new stop bit.
+    let stop = (0..rbsp.len() * 8)
+        .rev()
+        .find(|&pos| (rbsp[pos / 8] >> (7 - pos % 8)) & 1 == 1)
+        .expect("an RBSP stop bit");
+    while src.bit_position() < stop {
+        dst.bits(1, bit(&mut src));
+    }
+    dst.bits(1, 1);
+    rbsp_to_nal(&dst.data)
+}
+
+/// A sliced H.264 packet whose picture is submitted for decode in an earlier slice and whose last
+/// slice then fails on a stream change the decoder cannot take: the packet is accepted, its pts
+/// comes out once as a picture, `advance` returns the error once, and the session decodes on.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_a_later_slice_error_once_after_the_packet_picture_decoded_and_keeps_decoding() {
+    let Some(stream) = encode_textured_stream(VideoCodec::H264, 4, 0) else {
+        return;
+    };
+    let slice = 1024;
+    let Some(mut session) = open_stream_decoder(&stream, slice) else {
+        return;
+    };
+    // The key unit, then a sequence header twice as wide as the surface pool and a picture that
+    // activates it: the key picture is submitted when the parser reaches the new header.
+    let key = stream.units[0].data.as_slice();
+    let nals = annex_b_nals(key);
+    let nal = |kind: u8| {
+        let range = nals
+            .iter()
+            .find(|range| key[range.start] & 0x1F == kind)
+            .expect("NVENC's key unit carries its SPS, PPS and IDR slice");
+        &key[range.clone()]
+    };
+    let mut data = key.to_vec();
+    let wide_sps = rewrite_h264_sps_width(nal(7), TEST_WIDTH / 16 * 2);
+    for unit in [wide_sps.as_slice(), nal(8), nal(5)] {
+        data.extend_from_slice(&[0, 0, 0, 1]);
+        data.extend_from_slice(unit);
+    }
+    assert!(
+        key.len() > slice,
+        "the key picture must span several slices"
+    );
+    let pts = Timestamp(500);
+    let mut shown = Vec::new();
+    if let Err((_, err)) = feed_when_room(&mut session, packet_of(pts, true, &data), &mut shown) {
+        panic!("a sliced packet is taken before its slices are parsed, was refused: {err}");
+    }
+    let mut out = Vec::new();
+    let mut failed = None;
+    wait_for("advance to return the failed later slice's error", || {
+        let res = session.advance(&mut out);
+        collect_shown(&mut out, &mut shown);
+        failed = res.err();
+        failed.is_some()
+    });
+    assert!(
+        matches!(failed, Some(MediaError::InvalidConfig(_))),
+        "the stream change is reported as it is, got {failed:?}"
+    );
+    for (idx, au) in stream.units.iter().enumerate() {
+        let pkt = packet_of(au.pts, au.key, au.data.as_slice());
+        if let Err((_, err)) = feed_when_room(&mut session, pkt, &mut shown) {
+            panic!("feed packet {idx} after the failed slice: {err}");
+        }
+    }
+    decode_to_end(&mut session, &mut shown);
+    let expected: Vec<Shown> = std::iter::once(pts)
+        .chain(stream.units.iter().map(|u| u.pts))
+        .map(|pts| Shown::Picture(pts.0))
+        .collect();
+    assert_eq!(
+        shown, expected,
+        "the failed packet's pts comes out once as its picture, and every pts after it once"
+    );
+}
+
+/// A packet holding two H.264 or HEVC access units gives its first picture under its pts, then
+/// one `Corrupt` for the second picture under the same pts; the stream after it decodes as before.
+/// NVENC encodes whole frames only, so no field-coded input covers an H.264 field pair, which
+/// counts as one picture.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_a_further_picture_of_a_packet_once_as_corrupt_under_its_pts() {
+    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+        let Some(stream) = encode_textured_stream(codec, 5, 0) else {
+            return;
+        };
+        let (first, second) = (&stream.units[1], &stream.units[2]);
+        let mut doubled = first.data.as_slice().to_vec();
+        doubled.extend_from_slice(second.data.as_slice());
+        let mut expected: Vec<Shown> = stream
+            .units
+            .iter()
+            .filter(|au| au.pts != second.pts)
+            .map(|au| Shown::Picture(au.pts.0))
+            .collect();
+        expected.insert(2, Shown::Corrupt(first.pts.0));
+        for slice in [1024, NvdecConfig::default().parse_slice_bytes] {
+            let Some(mut session) = open_stream_decoder(&stream, slice) else {
+                return;
+            };
+            let mut shown = Vec::new();
+            for (idx, au) in stream.units.iter().enumerate() {
+                let pkt = match idx {
+                    1 => packet_of(first.pts, first.key, &doubled),
+                    2 => continue,
+                    _ => packet_of(au.pts, au.key, au.data.as_slice()),
+                };
+                if let Err((_, err)) = feed_when_room(&mut session, pkt, &mut shown) {
+                    panic!("{codec:?} slice {slice}: feed packet {idx}: {err}");
+                }
+            }
+            decode_to_end(&mut session, &mut shown);
+            assert_eq!(
+                shown, expected,
+                "{codec:?} slice {slice}: the packet's first picture comes out under its pts, \
+                 then its second picture once as corrupt under the same pts"
+            );
+        }
+        assert!(
+            doubled.len() > 1024,
+            "{codec:?}: the doubled packet must be larger than the small slice size"
+        );
+    }
 }

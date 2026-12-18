@@ -29,6 +29,7 @@ euhedral-gpu = { path = "../euhedral-gpu", default-features = false }
 [dev-dependencies]
 euhedral-media = { path = ".", default-features = false, features = ["fake"] }
 euhedral-graph = { path = "../euhedral-graph", default-features = false, features = ["testing"] }
+euhedral-hashing = { path = "../euhedral-hashing" }
 
 [lints.rust]
 unsafe_code = "deny"

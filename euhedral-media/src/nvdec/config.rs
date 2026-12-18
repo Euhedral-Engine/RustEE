@@ -21,7 +21,7 @@ pub const MAX_DECODE_SURFACES: u32 = 32;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NvdecConfig {
     /// Maximum bytes passed to one `cuvidParseVideoData` call so large packets split across visits.
-    /// AV1 packets are always parsed whole.
+    /// AV1 and VP9 packets are always parsed whole.
     pub parse_slice_bytes: usize,
     /// Maximum hardware decode jobs queued before `feed` refuses with [`MediaError::Busy`].
     pub max_queued_decodes: usize,
