@@ -152,7 +152,6 @@ dependencies = [
  "euhedral-hashing",
  "loom",
  "verus_builtin",
- "verus_builtin_macros",
  "verus_state_machines_macros",
  "vstd",
 ]

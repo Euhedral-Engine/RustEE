@@ -10,9 +10,11 @@ rust_lint_config(
     },
     rustc_check_cfg = {
         "docsrs": [],
-        "feature": [],
+        "feature": ["verus"],
         "loom": [],
         "test": [],
+        "verus_keep_ghost": [],
+        "verus_keep_ghost_body": [],
     },
 )
 
@@ -67,7 +69,11 @@ rust_library(
     ),
     crate_name = "euhedral_data_structures",
     crate_root = "src/lib.rs",
-    deps = ["//euhedral-hashing:euhedral_hashing"],
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
+    ],
     edition = "2024",
     lint_config = ":lints",
     srcs = glob(["src/**/*.rs"]),
@@ -126,6 +132,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -157,6 +165,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -188,6 +198,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -219,6 +231,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -250,6 +264,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -281,6 +297,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -312,6 +330,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -343,6 +363,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -374,6 +396,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -405,6 +429,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -436,6 +462,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -467,6 +495,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -498,6 +528,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -529,6 +561,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -560,6 +594,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -591,6 +627,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -622,6 +660,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -653,6 +693,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -684,6 +726,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -715,6 +759,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -746,6 +792,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -777,6 +825,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -808,6 +858,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -839,6 +891,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -870,6 +924,8 @@ rust_test(
     deps = [
         "//euhedral-hashing:euhedral_hashing",
         ":euhedral_data_structures",
+        "@crates//:verus_builtin",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",

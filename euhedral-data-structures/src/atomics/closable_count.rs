@@ -270,6 +270,7 @@ impl ClosableCount {
         self.instance@.id()
     }
 
+    #[inline]
     pub(crate) fn new_proved() -> (count: Self)
         ensures
             count.wf(),
@@ -286,6 +287,7 @@ impl ClosableCount {
 
     /// Counts one entry in; `false` when closed, and that entry still counts. Given a proof that the
     /// count was closed, it returns `false`. A `false` returns a proof that the count was closed.
+    #[inline]
     pub(crate) fn enter_proved(
         &self,
         Tracked(seen): Tracked<Option<&CountMachine::closed_seen>>,
@@ -322,6 +324,7 @@ impl ClosableCount {
 
     /// Takes off the entries the `held` tokens stand for. Returns the value before, for the caller's
     /// debug check.
+    #[inline]
     pub(crate) fn leave_proved(&self, entries: u64, Tracked(held): Tracked<CountMachine::entries>)
         -> (before: i64)
         requires
@@ -342,6 +345,7 @@ impl ClosableCount {
         )
     }
 
+    #[inline]
     pub(crate) fn close_proved(&self) -> (seen: Tracked<CountMachine::closed_seen>)
         requires
             self.wf(),
@@ -361,6 +365,7 @@ impl ClosableCount {
     }
 
     /// A `true` closed the count, which was open with no entry in, and returns a proof of it.
+    #[inline]
     pub(crate) fn close_if_empty_proved(&self)
         -> (closed: (bool, Tracked<Option<CountMachine::closed_seen>>))
         requires
@@ -382,6 +387,7 @@ impl ClosableCount {
         (result.is_ok(), Tracked(witness))
     }
 
+    #[inline]
     pub(crate) fn is_closed_proved(&self)
         -> (closed: (bool, Tracked<Option<CountMachine::closed_seen>>))
         requires
@@ -402,6 +408,7 @@ impl ClosableCount {
     }
 
     /// The count includes every entry the `held` tokens stand for.
+    #[inline]
     pub(crate) fn count_proved(&self, Tracked(held): Tracked<Option<&CountMachine::entries>>)
         -> (count: u64)
         requires
@@ -457,6 +464,7 @@ impl<'a> Leaving<'a> {
         &&& self.held.predicate() == HeldPred { id: self.count.id() }
     }
 
+    #[inline]
     pub(crate) fn new_proved(count: &'a ClosableCount) -> (leaving: Self)
         requires
             count.wf(),
@@ -473,6 +481,7 @@ impl<'a> Leaving<'a> {
     }
 
     /// Holds `entries` more, with the tokens that stand for them.
+    #[inline]
     pub(crate) fn add_proved(&self, entries: u64, Tracked(more): Tracked<CountMachine::entries>)
         requires
             self.wf(),
@@ -489,6 +498,7 @@ impl<'a> Leaving<'a> {
         self.held.set(HeldEntries { n: n + entries, tokens: Tracked(tokens) });
     }
 
+    #[inline]
     pub(crate) fn held_proved(&self) -> (entries: u64)
         requires
             self.wf(),
@@ -502,6 +512,7 @@ impl<'a> Leaving<'a> {
 
     /// Leaves exactly the entries held, with their tokens, and holds none. Returns the entries left and
     /// the count's value before, for the caller's debug check.
+    #[inline]
     pub(crate) fn leave_now_proved(&self) -> (left: (u64, i64))
         requires
             self.wf(),
@@ -514,6 +525,7 @@ impl<'a> Leaving<'a> {
     }
 
     /// Holds none and hands the tokens of the entries held to the caller: they are not left.
+    #[inline]
     pub(crate) fn keep_proved(&self) -> (kept: Tracked<CountMachine::entries>)
         requires
             self.wf(),

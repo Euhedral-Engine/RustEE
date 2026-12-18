@@ -10,8 +10,12 @@ license = "Apache-2.0"
 euhedral-hashing = { path = "../euhedral-hashing" }
 vstd = "=0.0.0-2026-12-13-1030"
 verus_builtin = "=0.0.0-2026-12-13-1030"
-verus_builtin_macros = "=0.0.0-2026-12-13-1030"
-verus_state_machines_macros = "=0.0.0-2026-12-06-0432"
+# The state machine macro is a proc macro that only Verus runs it for, and the Bazel generator does not model proc-macro
+# dependencies, so it is behind the `verus` feature, which `cargo verus verify --features verus` turns on.
+verus_state_machines_macros = { version = "=0.0.0-2026-12-06-0432", optional = true }
+
+[features]
+verus = ["dep:verus_state_machines_macros"]
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
