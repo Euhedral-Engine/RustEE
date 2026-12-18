@@ -165,7 +165,7 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-The closable count (`ClosableCount` and `Leaving`) is proven with [Verus](https://github.com/verus-lang/verus): once closed it stays closed, the count never includes entries that left, `close_if_empty` closes only an empty open count, and a guard gives back exactly what it holds. The proof assumes fewer than 2^63 entries, that `CachePadded` hands back its value, and that a dropped guard runs `drop` once, also on a panic. To check it, install the Verus release named in `scripts/ci/verus-version` and run:
+The closable count (`ClosableCount` and `Leaving`) is proven with [Verus](https://github.com/verus-lang/verus): once closed it stays closed, the count never includes entries that left, `close_if_empty` closes only an empty open count, a guard gives back exactly what it holds, and a verified caller cannot leave more than it entered (other callers keep the debug-build check). The proof assumes fewer than 2^63 entries, that `CachePadded` hands back its value, and that a dropped guard runs `drop` once, also on a panic. To check it, install the Verus release named in `scripts/ci/verus-version` and run:
 
 ```sh
 cargo verus verify -p euhedral-data-structures --features verus

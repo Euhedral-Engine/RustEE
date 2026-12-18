@@ -1,6 +1,6 @@
 # Builds and tests the crates a change affects, on Linux and Windows: Bazel drives Clippy with warnings as errors,
 # unit/integration/doc tests (`bazel` and `bazel-windows`), and release stress and replay tests (`bazel-release`); Cargo
-# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, loom models, and Miri shards).
+# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, loom models, and Miri shards), and Verus checks the proofs of euhedral-data-structures (`verus`).
 # The toolchain is the one pinned in mise.toml; Miri's is the dated nightly in scripts/ci/miri-toolchain (bump the date
 # there, and the caches rebuild once).
 #
