@@ -699,7 +699,7 @@ impl NvdecDecoder {
     }
 
     /// Decoded-not-displayed surfaces, plus pictures queued for output, plus a packet still being
-    /// parsed in slices; 0 once the context is poisoned.
+    /// parsed in slices or an end of stream not yet parsed after it; 0 once the context is poisoned.
     fn pending_decodes(&self) -> usize {
         if self.is_poisoned() {
             return 0;
@@ -710,12 +710,26 @@ impl NvdecDecoder {
             .filter(|state| **state != SurfaceState::Closed)
             .count()
             + self.state.displayed.len()
-            + usize::from(self.pending_feed.is_some())
+            + usize::from(self.pending_feed.is_some() || self.eos_after_feed)
+    }
+
+    /// Parses the end of stream that waited for a packet parsed in slices. It stays owed, and is
+    /// retried on the next `advance`, until the parse succeeds.
+    fn send_eos_after_feed(&mut self) -> Result<(), MediaError> {
+        if !self.eos_after_feed {
+            return Ok(());
+        }
+        if !self.eos_sent {
+            self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0)?;
+            self.eos_sent = true;
+        }
+        self.eos_after_feed = false;
+        Ok(())
     }
 
     fn feed_pending_slice(&mut self, out: &mut Vec<DecodeOutput>) -> Result<(), MediaError> {
         let Some(mut pending) = self.pending_feed.take() else {
-            return Ok(());
+            return self.send_eos_after_feed();
         };
         let remaining = pending.data.len().saturating_sub(pending.offset);
         let is_last = remaining <= self.state.config.parse_slice_bytes;
@@ -757,12 +771,8 @@ impl NvdecDecoder {
                 if self.state.decodes_submitted == pending.decodes_before {
                     out.push(DecodeOutput::Corrupt(Timestamp(pending.pts)));
                 }
-                if self.eos_after_feed {
-                    self.eos_after_feed = false;
-                    if !self.eos_sent && self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0).is_ok() {
-                        self.eos_sent = true;
-                    }
-                }
+                // A failed end of stream stays owed for the next `advance`.
+                let _ = self.send_eos_after_feed();
                 // Corrupt data is covered by the packet's output; any other cause reaches the caller.
                 if matches!(err, MediaError::Corrupt(_)) {
                     return Ok(());
@@ -770,14 +780,7 @@ impl NvdecDecoder {
             }
             return Err(err);
         }
-        if self.eos_after_feed {
-            self.eos_after_feed = false;
-            if !self.eos_sent {
-                self.parse_chunk(&[], CUVID_PKT_ENDOFSTREAM, 0)?;
-                self.eos_sent = true;
-            }
-        }
-        Ok(())
+        self.send_eos_after_feed()
     }
 
     fn poll_surface_status(
@@ -1586,7 +1589,7 @@ impl VideoDecoder for NvdecDecoder {
             !is_last
                 || pending.offset == 0
                 || self.state.decoding.len() < self.state.config.max_queued_decodes
-        });
+        }) || (self.pending_feed.is_none() && self.eos_after_feed);
 
         let eos_ready = self.eos_received
             && self.eos_sent
@@ -1627,7 +1630,9 @@ impl VideoDecoder for NvdecDecoder {
             return Err((packet, MediaError::EndOfStream));
         }
         if !self.can_accept_packet() {
-            return Err((packet, MediaError::Busy));
+            // A device lost since `check_alive` is never reported as `Busy`.
+            let err = self.check_alive().err().unwrap_or(MediaError::Busy);
+            return Err((packet, err));
         }
 
         // Convert container framing (if length-prefixed) before touching parser state so any

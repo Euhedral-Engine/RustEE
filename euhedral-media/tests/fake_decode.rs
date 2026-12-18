@@ -782,7 +782,8 @@ fn pending_decodes_rises_with_feeds_falls_with_pictures_and_resets_on_flush_and_
 
 /// The fake keeps the `Busy` promise: `feed` refuses only while `pending_decodes > 0`, and a
 /// caller that calls `advance` only while `pending_decodes > 0` gets `EndOfStream`. Runs a full
-/// queue, B-frame reordering, a corrupt packet and output slots the caller holds.
+/// queue, B-frame reordering, a corrupt packet and an output pool no larger than the reorder
+/// depth.
 #[test]
 fn fake_decoder_refuses_with_busy_only_while_decodes_are_pending() {
     const STEPS: usize = 1000;
@@ -793,8 +794,8 @@ fn fake_decoder_refuses_with_busy_only_while_decodes_are_pending() {
             width: 64,
             height: 64,
             pixel_format: PixelFormat::Nv12,
-            // One more than the reorder depth: the fake holds reordered pictures in output slots.
-            slots: 3,
+            // No more slots than the reorder depth: held pictures take no output slot.
+            slots: 2,
         })
         .expect("pool");
         let decoder = FakeVideoDecoder::new(
