@@ -19,13 +19,14 @@ use euhedral_gpu::cuda::{CudaGpu, CudaQueue};
 use euhedral_gpu::{Lane, LaneEnqueue, StreamOptions, open_shared_lanes};
 use euhedral_graph::testing::{FakeTimeline, StepClock};
 use euhedral_graph::{Clock, LaneId, LanePool, Marker};
+use euhedral_hashing::byte_hasher::get_hash_with_seed;
 use euhedral_media::nvdec::{
     CudaSurfaceMemoryMode, CudaSurfacePool, DEFAULT_VMM_PITCH_ALIGNMENT, NvdecConfig, NvdecDecoder,
 };
 use euhedral_media::{
     ColorInfo, DecodeOutput, DecodeSession, DecodedPicture, EncodedPacket, MediaBuf, MediaError,
     PixelFormat, Rational, SurfaceMemory, SurfacePool, SurfacePoolSpec, Timestamp, VideoCodec,
-    VideoDecoder, VideoFormat, Vp9FrameSlots, vp9_frame_slots,
+    VideoDecoder, VideoFormat, Vp9FrameSlots, vp9_frame_slots, vp9_superframe_sizes,
 };
 
 /// 64x64 Baseline H.264 Annex-B IDR frame with solid luma Y = 200 (U = V = 128).
@@ -1169,6 +1170,27 @@ const VP9_ALTREF_IVF: &[u8] = include_bytes!("fixtures/vp9_altref_320x192.ivf");
 /// one-byte `show_existing_frame` packets.
 const VP9_SHOW_EXISTING_IVF: &[u8] = include_bytes!("fixtures/vp9_show_existing_320x192.ivf");
 
+/// libvpx's decode of each fixture: per shown frame, in order, the XXH64 (seed 0) of the Y, U and V
+/// planes, one frame per line in hex.
+const VP9_ALTREF_PLANES: &str = include_str!("fixtures/vp9_altref_320x192.xxh64");
+const VP9_SHOW_EXISTING_PLANES: &str = include_str!("fixtures/vp9_show_existing_320x192.xxh64");
+
+const VP9_WIDTH: usize = 320;
+const VP9_HEIGHT: usize = 192;
+
+/// The plane hashes of a `.xxh64` fixture, one entry per shown frame.
+fn expected_planes(file: &str) -> Vec<[u64; 3]> {
+    file.lines()
+        .map(|line| {
+            let hashes: Vec<u64> = line
+                .split_whitespace()
+                .map(|hash| u64::from_str_radix(hash, 16).expect("hex plane hash"))
+                .collect();
+            hashes.try_into().expect("three plane hashes per frame")
+        })
+        .collect()
+}
+
 /// The frames of an IVF file, each with pts `1000 * (index + 1)`.
 fn ivf_packets(ivf: &[u8]) -> Vec<(i64, Vec<u8>)> {
     let mut pos = usize::from(u16::from_le_bytes([ivf[6], ivf[7]]));
@@ -1184,24 +1206,9 @@ fn ivf_packets(ivf: &[u8]) -> Vec<(i64, Vec<u8>)> {
     packets
 }
 
-/// The sizes of the frames in a VP9 superframe, from its trailing index; empty for a single frame.
-fn vp9_superframe_sizes(packet: &[u8]) -> Vec<usize> {
-    let marker = packet[packet.len() - 1];
-    if marker & 0xE0 != 0xC0 {
-        return Vec::new();
-    }
-    let frames = usize::from(marker & 0x07) + 1;
-    let bytes = usize::from((marker >> 3) & 0x03) + 1;
-    let index = packet.len() - (2 + bytes * frames);
-    assert_eq!(packet[index], marker, "superframe index marker");
-    packet[index + 1..packet.len() - 1]
-        .chunks(bytes)
-        .map(|size| {
-            size.iter()
-                .rev()
-                .fold(0, |acc, &byte| (acc << 8) | usize::from(byte))
-        })
-        .collect()
+/// The number of frames in a VP9 packet: the superframe's, or one.
+fn vp9_frame_count(packet: &[u8]) -> usize {
+    vp9_superframe_sizes(packet).map_or(1, Iterator::count)
 }
 
 /// One decode output, by kind and pts.
@@ -1211,18 +1218,75 @@ enum Shown {
     Corrupt(i64),
 }
 
-/// What a VP9 stream decoded to: every output sorted by pts, and the pts of each refused packet.
+/// What a VP9 stream decoded to: every output sorted by pts, the plane hashes of each picture by
+/// pts, and the pts of each refused packet.
 struct Vp9Decode {
     shown: Vec<Shown>,
+    planes: Vec<(i64, [u64; 3])>,
     refused: Vec<i64>,
+}
+
+/// A VP9 decode session and the lane its pictures are read back on.
+struct Vp9Session {
+    session: DecodeSession<NvdecDecoder>,
+    queues: Arc<LanePool>,
+    lane: Arc<CudaQueue>,
+}
+
+/// The XXH64 (seed 0) of the Y, U and V planes of a decoded 320x192 NV12 picture.
+fn nv12_plane_hashes(
+    queues: &Arc<LanePool>,
+    lane: &Arc<CudaQueue>,
+    pic: &DecodedPicture,
+) -> [u64; 3] {
+    let SurfaceMemory::DevicePtr(base) = pic.surface.memory else {
+        panic!("expected SurfaceMemory::DevicePtr");
+    };
+    let ready = pic.ready.expect("VP9 picture ready marker");
+    let mut planes: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    for (index, (plane, rows)) in planes
+        .iter_mut()
+        .zip([VP9_HEIGHT, VP9_HEIGHT / 2])
+        .enumerate()
+    {
+        let layout = pic.surface.layout.pitched.plane(index).expect("NV12 plane");
+        let pitch = usize::try_from(layout.pitch()).expect("plane pitch");
+        assert!(
+            layout.row_bytes() >= VP9_WIDTH as u64 && layout.rows() >= rows as u64,
+            "the NV12 plane holds the picture"
+        );
+        let mut host = vec![0u8; pitch * (rows - 1) + VP9_WIDTH];
+        let ((), copied) = lane
+            .submit_marked_after(&[ready], |q| {
+                #[allow(unsafe_code)]
+                // SAFETY: `host` stays alive until `copied` retires and `base + offset` starts
+                // `rows` live surface rows of `pitch` bytes.
+                unsafe {
+                    q.copy_to_host(host.as_mut_ptr(), base + layout.offset(), host.len())
+                }
+            })
+            .expect("enqueue plane readback");
+        wait_for("plane copy_to_host marker retirement", || {
+            queues.reached(copied)
+        });
+        *plane = host
+            .chunks(pitch)
+            .flat_map(|row| &row[..VP9_WIDTH])
+            .copied()
+            .collect();
+    }
+    let [y, uv] = planes;
+    let (u, v): (Vec<u8>, Vec<u8>) = uv.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).unzip();
+    [y, u, v].map(|plane| get_hash_with_seed(&plane, 0))
 }
 
 /// A configured 320x192 VP9 decode session with `config` and an output pool of `output_slots`;
 /// `None` when the device has no VP9 decode.
-fn open_vp9_session(config: NvdecConfig, output_slots: u32) -> Option<DecodeSession<NvdecDecoder>> {
+fn open_vp9_session(config: NvdecConfig, output_slots: u32) -> Option<Vp9Session> {
     let gpu = open_gpu()?;
     let lanes = open_shared_lanes(&gpu, &[("nvdec", StreamOptions::default())])
         .expect("open shared CUDA lane");
+    let lane = lanes.pool.lane(LaneId(0)).expect("lane 0").clone();
     let pool_spec = SurfacePoolSpec {
         width: 320,
         height: 192,
@@ -1264,7 +1328,11 @@ fn open_vp9_session(config: NvdecConfig, output_slots: u32) -> Option<DecodeSess
         }
         Err(err) => panic!("configure VP9: {err}"),
     }
-    Some(session)
+    Some(Vp9Session {
+        session,
+        queues: lanes.queues,
+        lane,
+    })
 }
 
 /// Decodes `packets` as a 320x192 VP9 stream with `parse_slice_bytes`; `None` when the device has
@@ -1274,15 +1342,23 @@ fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Vp
         parse_slice_bytes,
         ..NvdecConfig::default()
     };
-    let mut session = open_vp9_session(config, 4)?;
+    let Vp9Session {
+        mut session,
+        queues,
+        lane,
+    } = open_vp9_session(config, 4)?;
     let mut out = Vec::new();
     let mut shown = Vec::new();
+    let mut planes = Vec::new();
     let mut refused = Vec::new();
-    let collect = |out: &mut Vec<DecodeOutput>, shown: &mut Vec<Shown>| {
+    let mut collect = |out: &mut Vec<DecodeOutput>, shown: &mut Vec<Shown>| {
         let mut ended = false;
         for item in out.drain(..) {
             match item {
-                DecodeOutput::Picture(pic) => shown.push(Shown::Picture(pic.pts.0)),
+                DecodeOutput::Picture(pic) => {
+                    shown.push(Shown::Picture(pic.pts.0));
+                    planes.push((pic.pts.0, nv12_plane_hashes(&queues, &lane, &pic)));
+                }
                 DecodeOutput::Corrupt(pts) => shown.push(Shown::Corrupt(pts.0)),
                 DecodeOutput::EndOfStream => ended = true,
                 other => panic!("unexpected VP9 decode output {other:?}"),
@@ -1323,20 +1399,52 @@ fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Vp
     shown.sort_unstable_by_key(|s| match s {
         Shown::Picture(pts) | Shown::Corrupt(pts) => *pts,
     });
-    Some(Vp9Decode { shown, refused })
+    planes.sort_unstable_by_key(|(pts, _)| *pts);
+    Some(Vp9Decode {
+        shown,
+        planes,
+        refused,
+    })
+}
+
+/// Each picture in `planes` has the pixels libvpx decodes for its packet; packet `i` has pts
+/// `1000 * (i + 1)`.
+fn assert_libvpx_pixels(planes: &[(i64, [u64; 3])], expected: &[[u64; 3]]) {
+    let differ: Vec<i64> = planes
+        .iter()
+        .filter(|(pts, hashes)| {
+            let index = usize::try_from(pts / 1000 - 1).expect("fixture pts");
+            *hashes != expected[index]
+        })
+        .map(|(pts, _)| *pts)
+        .collect();
+    assert_eq!(
+        differ,
+        Vec::<i64>::new(),
+        "every picture has libvpx's Y, U and V planes; these pts differ"
+    );
 }
 
 /// Every packet of the VP9 stream in `ivf` comes out once as a picture under its own pts, with
-/// `parse_slice_bytes` of `slice`.
-fn vp9_round_trip_shows_every_packet_once(ivf: &[u8], slice: usize) {
+/// the pixels libvpx decodes (`planes`), with `parse_slice_bytes` of `slice`.
+fn vp9_round_trip_shows_every_packet_once(ivf: &[u8], planes: &str, slice: usize) {
     let packets = ivf_packets(ivf);
     assert!(
-        packets
-            .iter()
-            .any(|(_, data)| vp9_superframe_sizes(data).len() >= 2),
+        packets.iter().any(|(_, data)| vp9_frame_count(data) >= 2),
         "the fixture has an alt-ref superframe"
     );
-    let Some(Vp9Decode { shown, refused }) = decode_vp9(&packets, slice) else {
+    let expected_planes = expected_planes(planes);
+    assert_eq!(
+        expected_planes.len(),
+        packets.len(),
+        "libvpx shows one frame per packet"
+    );
+    let Some(Vp9Decode {
+        shown,
+        planes,
+        refused,
+    }) = decode_vp9(&packets, slice)
+    else {
         return;
     };
     assert_eq!(
@@ -1352,12 +1460,14 @@ fn vp9_round_trip_shows_every_packet_once(ivf: &[u8], slice: usize) {
         shown, expected,
         "every pts comes out once as a picture under its own pts"
     );
+    assert_libvpx_pixels(&planes, &expected_planes);
 }
 
 #[test]
 fn nvdec_vp9_round_trip_shows_every_packet_once_under_its_own_pts() {
     vp9_round_trip_shows_every_packet_once(
         VP9_ALTREF_IVF,
+        VP9_ALTREF_PLANES,
         NvdecConfig::default().parse_slice_bytes,
     );
 }
@@ -1368,10 +1478,10 @@ fn nvdec_vp9_packets_larger_than_the_slice_size_are_parsed_whole() {
     assert!(
         ivf_packets(VP9_ALTREF_IVF)
             .iter()
-            .any(|(_, data)| vp9_superframe_sizes(data).len() == 2 && data.len() > slice),
+            .any(|(_, data)| vp9_frame_count(data) == 2 && data.len() > slice),
         "the fixture has an alt-ref superframe larger than the slice size"
     );
-    vp9_round_trip_shows_every_packet_once(VP9_ALTREF_IVF, slice);
+    vp9_round_trip_shows_every_packet_once(VP9_ALTREF_IVF, VP9_ALTREF_PLANES, slice);
 }
 
 /// A VP9 stream with one-byte packets that show an earlier frame again comes out with every pts
@@ -1385,7 +1495,11 @@ fn nvdec_vp9_frames_shown_again_come_out_once_under_their_own_pts() {
         .count();
     assert!(shown_again >= 2, "the fixture shows earlier frames again");
     for slice in [NvdecConfig::default().parse_slice_bytes, 1024] {
-        vp9_round_trip_shows_every_packet_once(VP9_SHOW_EXISTING_IVF, slice);
+        vp9_round_trip_shows_every_packet_once(
+            VP9_SHOW_EXISTING_IVF,
+            VP9_SHOW_EXISTING_PLANES,
+            slice,
+        );
     }
 }
 
@@ -1409,7 +1523,7 @@ fn nvdec_vp9_frame_shown_again_and_decoded_over_before_its_copy_comes_out_as_cor
         extra_decode_surfaces: 8,
         ..NvdecConfig::default()
     };
-    let Some(mut session) = open_vp9_session(config, 3) else {
+    let Some(Vp9Session { mut session, .. }) = open_vp9_session(config, 3) else {
         return;
     };
     let mut out = Vec::new();
@@ -1483,7 +1597,9 @@ fn nvdec_vp9_frame_shown_again_and_decoded_over_before_its_copy_comes_out_as_cor
         .collect();
     assert_eq!(
         shown, expected,
-        "only the frame decoded over comes out as corrupt"
+        "packet 3 should come out as corrupt and every other packet as a picture; this test \
+         assumes the driver decodes packet 6's hidden frame into packet 3's surface, so a \
+         driver that picks another surface also fails it"
     );
 }
 
@@ -1496,13 +1612,15 @@ fn nvdec_vp9_superframe_cut_after_its_hidden_frame_comes_out_once_as_corrupt() {
     let packets = ivf_packets(VP9_ALTREF_IVF);
     let cut = packets
         .iter()
-        .position(|(_, data)| vp9_superframe_sizes(data).len() == 2)
+        .position(|(_, data)| vp9_frame_count(data) == 2)
         .expect("the fixture has an alt-ref superframe");
-    let sizes = vp9_superframe_sizes(&packets[cut].1);
+    let sizes: Vec<usize> = vp9_superframe_sizes(&packets[cut].1)
+        .expect("superframe index")
+        .collect();
     for keep in [sizes[0], sizes[0] + sizes[1] / 2] {
         let mut damaged = packets.clone();
         damaged[cut].1.truncate(keep);
-        let Some(Vp9Decode { shown, refused }) =
+        let Some(Vp9Decode { shown, refused, .. }) =
             decode_vp9(&damaged, NvdecConfig::default().parse_slice_bytes)
         else {
             return;
