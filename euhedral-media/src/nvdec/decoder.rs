@@ -930,18 +930,8 @@ impl NvdecDecoder {
             let head_progressive = head.progressive;
             let head_tff = head.top_field_first;
 
-            let current = self
-                .state
-                .decoder
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &head_decoder));
-            let tracked = current
-                && self
-                    .state
-                    .decoding
-                    .iter()
-                    .any(|entry| entry.surface == head_surface);
-            if head_overwritten && !tracked {
+            // A job still decoding the surface stays queued, and `pending_decodes` counts it.
+            if head_overwritten {
                 self.state.displayed.pop_front();
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
@@ -950,16 +940,19 @@ impl NvdecDecoder {
             if status == CUVID_DECODE_STATUS_IN_PROGRESS {
                 break;
             }
-            // The picture's job is done: it no longer fills the queue.
-            if current {
+            // Keep `decoding` consistent if the surface finished between `retire_decodes` and this
+            // poll so emitting a picture never leaves its completed decode blocking `feed()`.
+            if self
+                .state
+                .decoder
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &head_decoder))
+            {
                 self.state
                     .decoding
                     .retain(|entry| entry.surface != head_surface);
             }
-            if head_overwritten
-                || status == CUVID_DECODE_STATUS_ERROR
-                || status == CUVID_DECODE_STATUS_INVALID
-            {
+            if status == CUVID_DECODE_STATUS_ERROR || status == CUVID_DECODE_STATUS_INVALID {
                 self.state.displayed.pop_front();
                 out.push(DecodeOutput::Corrupt(Timestamp(head_pts)));
                 continue;
@@ -1593,30 +1586,17 @@ impl VideoDecoder for NvdecDecoder {
         };
 
         let emit_ready = if let Some(head) = self.state.displayed.front() {
-            let head_decoder = Arc::clone(&head.decoder);
-            let head_surface = head.surface;
-            let head_overwritten = head.overwritten;
-            // As in `emit_ready`: an overwritten head waits for a job still decoding its surface.
-            let tracked = self
-                .state
-                .decoder
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &head_decoder))
-                && self
-                    .state
-                    .decoding
-                    .iter()
-                    .any(|entry| entry.surface == head_surface);
-            if head_overwritten && !tracked {
+            if head.overwritten {
                 true
             } else {
+                let head_decoder = Arc::clone(&head.decoder);
+                let head_surface = head.surface;
                 let status_done =
                     Self::poll_surface_status(&mut self.state, &head_decoder, head_surface)
                         .is_ok_and(|status| status != CUVID_DECODE_STATUS_IN_PROGRESS);
                 status_done
-                    && (head_overwritten
-                        || (self.mapped.len() < self.state.config.output_surfaces as usize
-                            && self.pool.has_free_slot()))
+                    && self.mapped.len() < self.state.config.output_surfaces as usize
+                    && self.pool.has_free_slot()
             }
         } else {
             false
