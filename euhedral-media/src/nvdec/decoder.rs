@@ -1565,13 +1565,13 @@ impl VideoDecoder for NvdecDecoder {
             packet.data.len()
         };
 
-        // The AV1 parser fails on a temporal unit cut short, so AV1 packets are parsed whole.
-        let av1 = self
-            .state
-            .format
-            .as_ref()
-            .is_some_and(|format| format.codec == VideoCodec::Av1);
-        if av1 || payload_len <= self.state.config.parse_slice_bytes {
+        // AV1 and VP9 show a frame in the parse that decodes it, so their packets are parsed whole:
+        // the AV1 parser fails on a temporal unit cut short, and the VP9 parser decodes a frame from
+        // its first slice.
+        let codec = self.state.format.as_ref().map(|format| format.codec);
+        let vp9 = codec == Some(VideoCodec::Vp9);
+        let shows_in_parse = vp9 || codec == Some(VideoCodec::Av1);
+        if shows_in_parse || payload_len <= self.state.config.parse_slice_bytes {
             let flags = CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE;
             let result = if use_scratch {
                 let bytes = std::mem::take(&mut self.framing_scratch);
@@ -1581,22 +1581,36 @@ impl VideoDecoder for NvdecDecoder {
             } else {
                 self.parse_chunk(packet.data.as_slice(), flags, packet.pts.ticks())
             };
-            if let Err(err) = result {
-                self.close_partial_picture();
-                if self.state.decodes_submitted == decodes_before {
-                    return Err((packet, err));
+            let failed = match result {
+                Ok(()) => None,
+                Err(err) => {
+                    self.close_partial_picture();
+                    if self.state.decodes_submitted == decodes_before {
+                        return Err((packet, err));
+                    }
+                    Some(err)
                 }
-                // An AV1 frame is shown in the parse that decodes it, so a decode without a
-                // display of this pts was a hidden frame and the packet's own picture is lost.
-                let shown = self
+            };
+            if vp9 {
+                // Once a hidden frame is decoded, the VP9 parser labels each shown frame with an
+                // earlier packet's timestamp.
+                for shown in self.state.displayed.iter_mut().skip(displayed_before) {
+                    shown.pts = packet.pts.ticks();
+                }
+            }
+            // A packet that shows nothing under its pts lost its picture: it had no shown frame, was
+            // cut short after a hidden frame, or the parser does not show it.
+            if shows_in_parse
+                && !self
                     .state
                     .displayed
                     .iter()
                     .skip(displayed_before)
-                    .any(|d| d.pts == packet.pts.ticks());
-                if av1 && !shown {
-                    out.push(DecodeOutput::Corrupt(packet.pts));
-                }
+                    .any(|d| d.pts == packet.pts.ticks())
+            {
+                out.push(DecodeOutput::Corrupt(packet.pts));
+            }
+            if let Some(err) = failed {
                 report_accepted_error(err, out);
             }
             return Ok(());

@@ -1160,3 +1160,216 @@ fn nvdec_decodes_12bit_hevc_420_into_p012() {
 fn nvdec_decodes_12bit_hevc_444_into_yuv444p12() {
     decode_hevc_12bit_pattern(PixelFormat::Yuv444P12, HEVC12_444_FRAME);
 }
+
+/// A 2-pass libvpx VP9 stream of six 320x192 frames whose second packet is a superframe of a
+/// hidden alt-ref frame and a shown frame.
+const VP9_ALTREF_IVF: &[u8] = include_bytes!("fixtures/vp9_altref_320x192.ivf");
+
+/// The frames of an IVF file, each with pts `1000 * (index + 1)`.
+fn ivf_packets(ivf: &[u8]) -> Vec<(i64, Vec<u8>)> {
+    let mut pos = usize::from(u16::from_le_bytes([ivf[6], ivf[7]]));
+    let mut packets = Vec::new();
+    while pos + 12 <= ivf.len() {
+        let size = u32::from_le_bytes(ivf[pos..pos + 4].try_into().expect("IVF frame size"));
+        pos += 12;
+        let end = pos + size as usize;
+        let pts = 1000 * (packets.len() as i64 + 1);
+        packets.push((pts, ivf[pos..end].to_vec()));
+        pos = end;
+    }
+    packets
+}
+
+/// The sizes of the frames in a VP9 superframe, from its trailing index; empty for a single frame.
+fn vp9_superframe_sizes(packet: &[u8]) -> Vec<usize> {
+    let marker = packet[packet.len() - 1];
+    if marker & 0xE0 != 0xC0 {
+        return Vec::new();
+    }
+    let frames = usize::from(marker & 0x07) + 1;
+    let bytes = usize::from((marker >> 3) & 0x03) + 1;
+    let index = packet.len() - (2 + bytes * frames);
+    assert_eq!(packet[index], marker, "superframe index marker");
+    packet[index + 1..packet.len() - 1]
+        .chunks(bytes)
+        .map(|size| {
+            size.iter()
+                .rev()
+                .fold(0, |acc, &byte| (acc << 8) | usize::from(byte))
+        })
+        .collect()
+}
+
+/// One decode output, by kind and pts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Picture(i64),
+    Corrupt(i64),
+}
+
+/// Decodes `packets` as a 320x192 VP9 stream with `parse_slice_bytes` and returns every output
+/// sorted by pts; `None` when the device has no VP9 decode.
+fn decode_vp9(packets: &[(i64, Vec<u8>)], parse_slice_bytes: usize) -> Option<Vec<Shown>> {
+    let gpu = open_gpu()?;
+    let lanes = open_shared_lanes(&gpu, &[("nvdec", StreamOptions::default())])
+        .expect("open shared CUDA lane");
+    let pool_spec = SurfacePoolSpec {
+        width: 320,
+        height: 192,
+        pixel_format: PixelFormat::Nv12,
+        slots: 4,
+    };
+    let pool = CudaSurfacePool::new(Arc::clone(&gpu), pool_spec, CudaSurfaceMemoryMode::Pitched)
+        .expect("allocate VP9 decode surface pool");
+    let decoder = match NvdecDecoder::new(
+        Arc::clone(&gpu),
+        Arc::clone(&lanes.pool),
+        LaneId(0),
+        pool,
+        Clock::wall(),
+        NvdecConfig {
+            parse_slice_bytes,
+            ..NvdecConfig::default()
+        },
+    ) {
+        Ok(dec) => dec,
+        Err(MediaError::BackendUnavailable(reason)) => {
+            skip(format_args!("libnvcuvid unavailable: {reason}"));
+            return None;
+        }
+        Err(err) => panic!("unexpected NvdecDecoder::new error: {err}"),
+    };
+    let mut session = DecodeSession::new(decoder, Clock::wall());
+    let fmt = VideoFormat {
+        codec: VideoCodec::Vp9,
+        width: 320,
+        height: 192,
+        rate: Rational::new(30, 1),
+        color: ColorInfo::BT709,
+        pixel_format: PixelFormat::Nv12,
+        codec_config: Vec::new(),
+    };
+    match session.configure(&fmt) {
+        Ok(()) => {}
+        Err(MediaError::Unsupported(reason)) => {
+            skip(format_args!("GPU lacks VP9 decode: {reason}"));
+            return None;
+        }
+        Err(err) => panic!("configure VP9: {err}"),
+    }
+    let mut out = Vec::new();
+    let mut shown = Vec::new();
+    let collect = |out: &mut Vec<DecodeOutput>, shown: &mut Vec<Shown>| {
+        let mut ended = false;
+        for item in out.drain(..) {
+            match item {
+                DecodeOutput::Picture(pic) => shown.push(Shown::Picture(pic.pts.0)),
+                DecodeOutput::Corrupt(pts) => shown.push(Shown::Corrupt(pts.0)),
+                DecodeOutput::EndOfStream => ended = true,
+                other => panic!("unexpected VP9 decode output {other:?}"),
+            }
+        }
+        ended
+    };
+    for (pts, data) in packets {
+        let mut pending = Some(packet(data, *pts, *pts == packets[0].0));
+        wait_for("NVDEC to take a VP9 packet", || {
+            match session.feed(pending.take().expect("pending packet"), &mut out) {
+                Ok(()) => true,
+                Err((returned, MediaError::Busy)) => {
+                    pending = Some(returned);
+                    session.advance(&mut out).expect("advance VP9 decode");
+                    false
+                }
+                Err((_, err)) => panic!("VP9 packet {pts} refused: {err}"),
+            }
+        });
+        collect(&mut out, &mut shown);
+    }
+    session.end_of_stream(&mut out).expect("end of VP9 stream");
+    let mut ended = collect(&mut out, &mut shown);
+    wait_for("the VP9 decoder's end of stream", || {
+        session.advance(&mut out).expect("advance VP9 decode");
+        ended |= collect(&mut out, &mut shown);
+        ended
+    });
+    shown.sort_unstable_by_key(|s| match s {
+        Shown::Picture(pts) | Shown::Corrupt(pts) => *pts,
+    });
+    Some(shown)
+}
+
+/// Every packet of a VP9 stream with an alt-ref superframe comes out once as a picture under
+/// its own pts, with `parse_slice_bytes` of `slice`.
+fn vp9_round_trip_shows_every_packet_once(slice: usize) {
+    let packets = ivf_packets(VP9_ALTREF_IVF);
+    assert!(
+        packets
+            .iter()
+            .any(|(_, data)| vp9_superframe_sizes(data).len() == 2),
+        "the fixture has an alt-ref superframe"
+    );
+    let Some(shown) = decode_vp9(&packets, slice) else {
+        return;
+    };
+    let expected: Vec<Shown> = packets
+        .iter()
+        .map(|(pts, _)| Shown::Picture(*pts))
+        .collect();
+    assert_eq!(
+        shown, expected,
+        "every pts comes out once as a picture under its own pts"
+    );
+}
+
+#[test]
+fn nvdec_vp9_round_trip_shows_every_packet_once_under_its_own_pts() {
+    vp9_round_trip_shows_every_packet_once(NvdecConfig::default().parse_slice_bytes);
+}
+
+#[test]
+fn nvdec_vp9_packets_larger_than_the_slice_size_are_parsed_whole() {
+    let slice = 1024;
+    assert!(
+        ivf_packets(VP9_ALTREF_IVF)
+            .iter()
+            .any(|(_, data)| vp9_superframe_sizes(data).len() == 2 && data.len() > slice),
+        "the fixture has an alt-ref superframe larger than the slice size"
+    );
+    vp9_round_trip_shows_every_packet_once(slice);
+}
+
+/// A VP9 superframe cut after its hidden frame, at the end of the hidden frame and in the middle
+/// of the shown one, is accepted and comes out once as `Corrupt`; every other pts comes out once
+/// as a picture.
+#[test]
+fn nvdec_vp9_superframe_cut_after_its_hidden_frame_comes_out_once_as_corrupt() {
+    let packets = ivf_packets(VP9_ALTREF_IVF);
+    let cut = packets
+        .iter()
+        .position(|(_, data)| vp9_superframe_sizes(data).len() == 2)
+        .expect("the fixture has an alt-ref superframe");
+    let sizes = vp9_superframe_sizes(&packets[cut].1);
+    for keep in [sizes[0], sizes[0] + sizes[1] / 2] {
+        let mut damaged = packets.clone();
+        damaged[cut].1.truncate(keep);
+        let Some(shown) = decode_vp9(&damaged, NvdecConfig::default().parse_slice_bytes) else {
+            return;
+        };
+        let expected: Vec<Shown> = packets
+            .iter()
+            .enumerate()
+            .map(|(idx, (pts, _))| {
+                if idx == cut {
+                    Shown::Corrupt(*pts)
+                } else {
+                    Shown::Picture(*pts)
+                }
+            })
+            .collect();
+        assert_eq!(
+            shown, expected,
+            "cut after {keep} bytes: every pts comes out exactly once"
+        );
+    }
+}

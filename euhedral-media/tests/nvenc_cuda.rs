@@ -2060,11 +2060,11 @@ fn nvdec_refuses_a_truncated_av1_key_unit_untouched_and_decodes_the_stream_after
     );
 }
 
-/// An AV1 temporal unit whose hidden frame decodes before its shown frame is cut short is
-/// accepted and comes out once as `Corrupt`; every other pts still comes out once as a picture.
+/// Decodes a 9-frame AV1 stream with B-frames whose first unit with a hidden frame keeps only
+/// `keep(shown_frame)` bytes, and checks that this unit comes out once as `Corrupt` while every
+/// other pts comes out once as a picture.
 #[cfg(feature = "nvdec")]
-#[test]
-fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
+fn av1_unit_without_its_shown_frame_comes_out_once_as_corrupt(keep: fn(&Range<usize>) -> usize) {
     let Some(stream) = encode_textured_stream(VideoCodec::Av1, 9, 2) else {
         return;
     };
@@ -2090,7 +2090,7 @@ fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
         let data = au.data.as_slice();
         let bytes = if idx == cut {
             let (_, shown_frame) = av1_obus(data).pop().expect("the unit's shown frame");
-            &data[..shown_frame.start + shown_frame.len() / 2]
+            &data[..keep(&shown_frame)]
         } else {
             data
         };
@@ -2118,6 +2118,24 @@ fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
         .collect();
     expected.sort_unstable_by_key(|s| s.pts());
     assert_eq!(shown, expected, "every pts comes out exactly once");
+}
+
+/// An AV1 temporal unit whose hidden frame decodes before its shown frame is cut short is
+/// accepted and comes out once as `Corrupt`; every other pts still comes out once as a picture.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_an_av1_unit_cut_after_its_hidden_frame_once_as_corrupt() {
+    av1_unit_without_its_shown_frame_comes_out_once_as_corrupt(|shown_frame| {
+        shown_frame.start + shown_frame.len() / 2
+    });
+}
+
+/// An AV1 temporal unit that carries a hidden frame and no shown frame parses cleanly and comes
+/// out once as `Corrupt`; its hidden frame still comes out under the unit that shows it.
+#[cfg(feature = "nvdec")]
+#[test]
+fn nvdec_reports_an_av1_unit_with_no_shown_frame_once_as_corrupt() {
+    av1_unit_without_its_shown_frame_comes_out_once_as_corrupt(|shown_frame| shown_frame.start);
 }
 
 #[test]
