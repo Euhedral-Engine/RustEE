@@ -8,9 +8,16 @@ license = "Apache-2.0"
 
 [dependencies]
 euhedral-hashing = { path = "../euhedral-hashing" }
+vstd = "=0.0.0-2026-12-13-1030"
+verus_builtin = "=0.0.0-2026-12-13-1030"
+verus_builtin_macros = "=0.0.0-2026-12-13-1030"
+verus_state_machines_macros = "=0.0.0-2026-12-06-0432"
 
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
+
+[package.metadata.verus]
+verify = true

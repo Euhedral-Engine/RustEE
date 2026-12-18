@@ -17,6 +17,13 @@
     )
 )]
 
+// Verus requires its prelude at the crate root.
+#[allow(
+    unused_imports,
+    reason = "cargo verus checks that the crate imports the prelude"
+)]
+use vstd::prelude::*;
+
 pub mod atomics;
 pub mod collections;
 pub mod pool;
