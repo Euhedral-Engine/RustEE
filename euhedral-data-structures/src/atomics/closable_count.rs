@@ -711,10 +711,19 @@ impl ClosableCount {
 
     /// The entries not yet left, whether or not the count is closed.
     #[verus_spec(count =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<&CountMachine::entries_multiset>>
+        with Tracked(vs): Tracked<&mut ViewSeen>,
+            Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
+            Tracked(w): Tracked<Option<&CountMachine::closed_at>>,
+            Tracked(held): Tracked<Option<&CountMachine::entries_multiset>>
             -> state: Tracked<(CountMachine::state_at, Option<CountMachine::closed_at>)>
         requires
             self.wf(),
+            seen is Some ==> {
+                &&& w is Some
+                &&& w->0.instance_id() == self.id()
+                &&& w->0.element() == seen->0
+                &&& old(vs)@.contains(seen.unwrap().1)
+            },
             held is Some ==> held->0.instance_id() == self.id()
                 && forall|e: Entry| #[trigger] held->0.multiset().count(e) > 0 ==> old(vs)@.contains(e.1),
         ensures
@@ -722,6 +731,7 @@ impl ClosableCount {
             state@.0.instance_id() == self.id(),
             count as nat == state@.0.element().2,
             held is Some ==> count >= held->0.multiset().len(),
+            seen is Some ==> state@.0.element().1,
             state@.0.element().2 <= MAX_COUNT,
             state@.0.element().1 ==> state@.1 is Some && state@.1->0.instance_id() == self.id()
                 && final(vs)@ == state@.1->0.element().1,
@@ -739,6 +749,12 @@ impl ClosableCount {
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
             let tracked (pt, (closed, (count, (mut log, slog)))) = g;
             let ghost old_vs = vs@;
+            proof {
+                if let Some(s) = seen {
+                    self.instance.borrow().witness_logged(s.0, s.1, &log, w.tracked_unwrap());
+                    pt.get_timestamp_monotonic(old_vs, s.1);
+                }
+            }
             let (x, Tracked(_acq), Ghost(ld)) = atomic.load(
                 Ordering::SeqCst,
                 Tracked(vs),
@@ -752,6 +768,12 @@ impl ClosableCount {
                     #[trigger] slog.value().contains((ld.timestamp, c, n)) && pt.hist().value(ld.timestamp) as int == encode(c, n)
                         && n <= MAX_COUNT;
                 lemma_decode(c, n, x);
+                if let Some(s) = seen {
+                    assert(pt.hist().contains_timestamp(s.0));
+                    assert(pt.hist().value(s.0) < 0);
+                    assert(s.0 <= ld.timestamp);
+                    assert(pt.hist().value(ld.timestamp) < 0);
+                }
                 if let Some(h) = held {
                     self.instance.borrow().entries_seen(h.multiset(), h);
                     assert forall|e: Entry| #[trigger] h.multiset().count(e) > 0 implies e.0 <= ld.timestamp by {

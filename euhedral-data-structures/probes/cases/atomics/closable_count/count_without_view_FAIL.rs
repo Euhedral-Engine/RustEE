@@ -46,7 +46,7 @@ fn reads_unseen(c: &ClosableCount) {
     };
     proof_decl! { let tracked one = first.0; }
     let _ = {
-        proof_with! { Tracked(&mut vb), Tracked(Some(&one)) => Tracked(state) }
+        proof_with! { Tracked(&mut vb), Ghost(None), Tracked(None), Tracked(Some(&one)) => Tracked(state) }
         c.count()
     };
 }

@@ -44,7 +44,7 @@ fn overclaims(c: &ClosableCount) {
     };
     proof_decl! { let tracked one = first.0; }
     let n = {
-        proof_with! { Tracked(&mut vs), Tracked(Some(&one)) => Tracked(state) }
+        proof_with! { Tracked(&mut vs), Ghost(None), Tracked(None), Tracked(Some(&one)) => Tracked(state) }
         c.count()
     };
     proof! { assert(n >= 2); }

@@ -109,7 +109,7 @@ fn use_all(c: &ClosableCount) {
                 leaving.keep()
             };
             let _ = {
-                proof_with! { Tracked(&mut vs), Tracked(Some(&kept)) => Tracked(state) }
+                proof_with! { Tracked(&mut vs), Ghost(None), Tracked(None), Tracked(Some(&kept)) => Tracked(state) }
                 c.count()
             };
             {
