@@ -18,7 +18,7 @@
 //! cases, and an unreadable one is an error. It is not a defence against someone who builds a name out of macro pieces;
 //! the owner's merge approval for these crates and the manifest diff stop that.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -233,14 +233,10 @@ const EXTERNAL_NAMES: &[&str] = &[
 ];
 
 /// Every use of a trust-adding construct in the tokens: (pattern, line).
-fn trust_uses(tokens: &[Token]) -> Vec<(&'static str, usize)> {
+/// `verus_names` are the names that reach `verus!` (see `verus_names`).
+fn trust_uses(tokens: &[Token], verus_names: &BTreeSet<String>) -> Vec<(&'static str, usize)> {
     let mut found = Vec::new();
-    let reads_verus = (0..tokens.len()).any(|i| is(tokens, i, "verus") && is(tokens, i + 1, "!"));
-    // Only code that can name vstd's items has them; another crate's `admit` is its own.
-    let reads_vstd = reads_verus
-        || tokens
-            .iter()
-            .any(|t| matches!(t.text.as_str(), "vstd" | "verus_verify" | "verifier"));
+    let reads_verus = tokens.iter().any(|t| verus_names.contains(&t.text));
     for (i, token) in tokens.iter().enumerate() {
         let line = token.line;
         let word = token.text.as_str();
@@ -282,15 +278,16 @@ fn trust_uses(tokens: &[Token]) -> Vec<(&'static str, usize)> {
             found.push(("relaxed_ordering", line));
         }
         // vstd's `assume`, `admit` and `Tracked::assume_new`, however they are written or called (`assume_(..)` is
-        // the prelude's export of `assume`), but not a method of the same name.
-        let method = i > 0 && is(tokens, i - 1, ".");
+        // the prelude's export of `assume`), but not a method or a definition of the same name. They count in every
+        // file: one that names neither vstd nor `verus!` still reaches the verifier through another file's macro.
+        let method = i > 0 && (is(tokens, i - 1, ".") || is(tokens, i - 1, "fn"));
         let pattern = match word {
             "assume" | "assume_" => Some("assume"),
             "admit" => Some("admit"),
             _ if word.starts_with("assume_new") => Some("assume_new"),
             _ => None,
         };
-        if let Some(pattern) = pattern.filter(|_| !method && reads_vstd) {
+        if let Some(pattern) = pattern.filter(|_| !method) {
             found.push((pattern, line));
         }
         // A call of a function that makes entry tokens from nothing: each call hands a proof entries it never counted in.
@@ -332,6 +329,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::cell::CellId",
     "vstd::cell::invcell::InvCell",
     "vstd::invariant::InvariantPredicate",
+    "vstd::multiset::Multiset",
     "vstd::open_atomic_invariant",
     "vstd::predicate::Predicate",
     "vstd::prelude::*",
@@ -893,22 +891,68 @@ fn source_problems(file: &str, tokens: &[Token], known: &[&str]) -> Vec<(String,
     found
 }
 
+/// The tokens from the bracket at `at` to its matching close; to the end when it has none, so an unbalanced body is
+/// read whole.
+fn group(tokens: &[Token], at: usize) -> &[Token] {
+    let mut depth = 0_i32;
+    for (k, t) in tokens.iter().enumerate().skip(at) {
+        match t.text.as_str() {
+            "{" | "(" | "[" => depth += 1,
+            "}" | ")" | "]" => depth -= 1,
+            _ => {}
+        }
+        if depth <= 0 {
+            return &tokens[at..=k];
+        }
+    }
+    &tokens[at.min(tokens.len())..]
+}
+
+/// The names that reach `verus!` in any of the files: `verus` itself, every `macro_rules!` whose body names one of
+/// them, and every `as` alias of one. A file that names one is read by the verifier, also when the macro that
+/// expands to `verus!` is defined in another file.
+fn verus_names(files: &[Vec<Token>]) -> BTreeSet<String> {
+    let mut names = BTreeSet::from(["verus".to_owned()]);
+    loop {
+        let before = names.len();
+        for tokens in files {
+            for i in 0..tokens.len() {
+                if is(tokens, i, "macro_rules") && is(tokens, i + 1, "!") {
+                    let body = group(tokens, i + 3);
+                    if body.iter().any(|t| names.contains(&t.text)) {
+                        names.insert(tokens[i + 2].text.clone());
+                    }
+                }
+                if names.contains(&tokens[i].text) && is(tokens, i + 1, "as") {
+                    if let Some(alias) = tokens.get(i + 2) {
+                        names.insert(alias.text.clone());
+                    }
+                }
+            }
+        }
+        if names.len() == before {
+            return names;
+        }
+    }
+}
+
 /// Everything the scan finds in `files`: the problems, and the count of each trusted use per (file, pattern).
 fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), usize>) {
     let mut problems = Vec::new();
     let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
     let known: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
-    for (path, text) in files {
-        let tokens = tokens(text);
-        for (what, line) in source_problems(path, &tokens, &known) {
+    let all: Vec<Vec<Token>> = files.iter().map(|(_, text)| tokens(text)).collect();
+    let verus = verus_names(&all);
+    for ((path, _), tokens) in files.iter().zip(&all) {
+        for (what, line) in source_problems(path, tokens, &known) {
             problems.push(format!("{path}:{line}: {what}"));
         }
         if !path.starts_with(LAYER) {
-            for (what, line) in outside_problems(&tokens) {
+            for (what, line) in outside_problems(tokens) {
                 problems.push(format!("{path}:{line}: {what}"));
             }
         }
-        for (pattern, _) in trust_uses(&tokens) {
+        for (pattern, _) in trust_uses(tokens, &verus) {
             *uses.entry((path.clone(), pattern.to_owned())).or_default() += 1;
         }
     }
@@ -1232,7 +1276,7 @@ fn every_spelling_that_hid_a_trusted_use_is_counted() {
     }
     let (_, harmless) = scan(&one(
         layer,
-        "#[verifier::ext_equal]\nstruct S;\nfn a(x: Foo) { x.assume(); }",
+        "#[verifier::ext_equal]\nstruct S;\nfn a(x: Foo) { x.assume(); }\nfn admit(&self) {}",
     ));
     assert!(harmless.is_empty(), "{harmless:?}");
 }
@@ -1268,4 +1312,44 @@ fn a_file_taken_in_by_path_or_include_must_be_a_source_file_the_scan_reads() {
         let (problems, _) = scan(&files);
         assert!(problems.is_empty(), "{text}: {problems:?}");
     }
+}
+
+#[test]
+fn a_macro_that_expands_to_verus_in_another_file_does_not_hide_a_trusted_use() {
+    let member = "euhedral-data-structures/src/";
+    let defines = (
+        format!("{member}a.rs"),
+        "macro_rules! quietly { ($($t:tt)*) => { ::vstd::prelude::verus! { $($t)* } }; }\n\
+         macro_rules! twice { ($($t:tt)*) => { quietly! { $($t)* } }; }\n\
+         use twice as again;\n"
+            .to_owned(),
+    );
+    for (text, pattern) in [
+        ("quietly! { proof fn a() { assume(false); } }", "assume"),
+        ("quietly! { proof fn a() { admit(); } }", "admit"),
+        (
+            "quietly! { fn a(x: &AtomicU8) { x.load(Ordering::Relaxed); } }",
+            "relaxed_ordering",
+        ),
+        (
+            "twice! { fn a(x: &AtomicU8) { x.load(Ordering::Relaxed); } }",
+            "relaxed_ordering",
+        ),
+        (
+            "again! { fn a(x: &AtomicU8) { x.load(Ordering::Relaxed); } }",
+            "relaxed_ordering",
+        ),
+    ] {
+        let path = format!("{member}b.rs");
+        let (_, uses) = scan(&[defines.clone(), (path.clone(), text.to_owned())]);
+        let n = uses.get(&(path, pattern.to_owned()));
+        assert_eq!(n, Some(&1), "{text}: {uses:?}");
+    }
+    let path = format!("{member}b.rs");
+    let plain = "fn a(x: &AtomicU8) { x.load(Ordering::Relaxed); }";
+    let (_, uses) = scan(&[defines, (path.clone(), plain.to_owned())]);
+    assert!(
+        !uses.contains_key(&(path, "relaxed_ordering".to_owned())),
+        "{uses:?}"
+    );
 }
