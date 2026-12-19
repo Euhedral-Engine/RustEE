@@ -1,9 +1,8 @@
 # euhedral-weak-memory
 
 Specifications that let [Verus](https://github.com/verus-lang/verus) prove code that keeps its release/acquire and
-relaxed atomic orderings. The proofs in `euhedral-data-structures` are written in this vocabulary. In a normal build
-the crate compiles to the standard library's atomics with the caller's ordering and nothing else: every proof
-object is erased.
+relaxed atomic orderings. In a normal build the crate compiles to the standard library's atomics with the caller's
+ordering and nothing else: every proof object is erased.
 
 It adds to the `vstd` crate and does not replace it:
 

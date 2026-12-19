@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks the trusted items Verus itself saw against euhedral-weak-memory/tests/verus-vir-trusted.toml.
+"""Checks the trusted items Verus itself saw against scripts/verus/verus-vir-trusted.toml.
 
 `cargo verus focus --locked -p <package> -- --log vir --log-dir <dir>/<crate>` verifies one crate and writes its VIR,
 its code after macro expansion and name resolution as Verus checks it, to `<dir>/<crate>/crate.vir` (Verus names the
@@ -39,7 +39,7 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-INVENTORY = ROOT / "euhedral-weak-memory" / "tests" / "verus-vir-trusted.toml"
+INVENTORY = ROOT / "scripts" / "verus" / "verus-vir-trusted.toml"
 PATTERNS = (
     "external_body",
     "fn_specification",

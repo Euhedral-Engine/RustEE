@@ -1,0 +1,33 @@
+# How the trust is checked
+
+- `tests/verus-trusted.toml` lists every trusted item by source file and spelling, with its reason, and pins the hash of
+  each file derived from Verus. The workspace test `verus_trust` (`tests/verus_trust.rs`, run by `cargo test -p euhedral-hashing --test verus_trust`)
+  scans every source of the workspace and fails on a use not listed, on a count that differs and on a listed use that
+  is gone, and on any use outside `euhedral-weak-memory` of the names only it may use. It also counts every `verus_keep_ghost` and
+  `feature = "verus"` cfg. Code only a plain build compiles is refused when it holds a `fn` (wherever its verified
+  twin is), when it is a module of more than `type X = ();` aliases, a whole file, a statement or any item but a `use`,
+  module, impl, trait or macro call, and in any `cfg_attr` or `cfg!` of Verus; each other such item is listed by its
+  header in a `[[plain_only]]` table, with its reason.
+- `scripts/verus/verus-vir-trusted.toml` lists the same trust by module, as Verus saw the code after macro expansion and name
+  resolution. The CI `verus` job verifies each crate with `--log vir` and runs `scripts/verus/vir_trust.py` on the logs
+  (of every crate the list names, every crate logged and every workspace crate whose manifest sets `verify = true`; one
+  with no row fails), which counts every external body, external specification (of another crate's function too, under
+  the crate that wrote it), `assume`, `Objective` impl, relaxed ordering and view made from nothing, per module and
+  per item that holds it (`Objective` impls per module only: the VIR names them by number), and fails on any
+  difference from the list or on a missing or empty log. A renamed import, a macro or an attribute-style function
+  cannot hide a use from it. Items are keyed by their path below the module (`impl&%2::enter`), so a new impl ahead
+  of others renumbers rows. What it cannot see, the text scan counts per file: a trusted spelling inside an external
+  body (every token of a file is counted, a relaxed ordering only in a file Verus reads, which a file with an external
+  body is), and the type of each `Objective` impl (an `[[objective_for]]` table per type, so swapping one type for
+  another fails).
+- `scripts/verus/objective_audit.py` checks that every vstd and workspace type that can hold a permission or a view is
+  classified in `scripts/verus/objective-audit.txt`, and that no crate but `euhedral-weak-memory` writes an `Objective` impl by hand, under any
+  imported name. It reads type declarations by pattern, so it is a review aid: the compiler's `Objective` bound is the
+  guard.
+- The Cargo manifests may tell cargo-verus only `verify = true` (`verus_trust` checks it): its `trusted_crates`
+  setting would build a crate without verifying it.
+
+This file is not read by Verus. Verus has no file that states what a crate proves or trusts: cargo-verus (the release
+pinned in `scripts/ci/verus-version`) reads only the `[package.metadata.verus]` and `[workspace.metadata.verus]` tables
+of the Cargo manifests (its `cargo-verus/src/metadata.rs`), whose settings say which crates to verify and which to
+trust unverified. What is trusted is what the checks above count.

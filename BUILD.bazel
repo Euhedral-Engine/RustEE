@@ -11,6 +11,7 @@ exports_files([
     "docs/euhedral-core/lock-free-hot-path-audit.md",
     "mise.toml",
     "rust-toolchain.toml",
+    "tests/verus-trusted.toml",
 ])
 
 # `bazel run //:gazelle` writes the BUILD files from the Cargo manifests (`-- -mode=diff` only checks).

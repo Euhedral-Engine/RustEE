@@ -4,7 +4,7 @@
 `Objective` is an auto trait: a type is objective unless it holds, or is declared to be, a permission or a view. The
 auto-trait rule only sees fields, so a type whose content is opaque (an `external_body` struct) or ghost state that
 vstd declares (a `tracked struct` or `tracked enum`) is objective unless a negative impl says otherwise. This audit
-lists those types in vstd and in every workspace crate and compares them with euhedral-weak-memory/objective-audit.txt,
+lists those types in vstd and in every workspace crate and compares them with scripts/verus/objective-audit.txt,
 one line per type: `<scope>/<file> <Name> <class>`, class `negative` (a negative impl in objective_auto.rs names
 it), `contains-negative` (holds a negative type, so is not objective through the auto-trait rule) or `objective`
 (reviewed: it holds nothing that depends on a thread's view). A type that is not listed, a listed type that is gone and a
@@ -22,7 +22,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-LIST = ROOT / "euhedral-weak-memory" / "objective-audit.txt"
+LIST = ROOT / "scripts" / "verus" / "objective-audit.txt"
 NEGATIVES = ROOT / "euhedral-weak-memory" / "src" / "objective_auto.rs"
 VSTD_VERSION = re.search(r'vstd = "=([^"]+)"', (ROOT / "euhedral-weak-memory" / "Cargo.toml").read_text()).group(1)
 ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(tracked|ghost)\s+)?(struct|enum)\s+(\w+)")

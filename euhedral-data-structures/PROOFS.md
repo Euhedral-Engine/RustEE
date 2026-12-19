@@ -57,8 +57,8 @@ the crate. For every thread interleaving:
 - `CachePadded` hands back the value it wraps, and a dropped guard runs `drop` once.
 - The code `tokenized_state_machine!` writes for the count's state machine, which Verus trusts by design.
 
-Every trusted item is listed with its reason in `euhedral-weak-memory/tests/verus-trusted.toml` (by source file) and
-`euhedral-weak-memory/tests/verus-vir-trusted.toml` (by module, as Verus checked the code).
+Every trusted item is listed with its reason in `tests/verus-trusted.toml` (by source file) and
+`scripts/verus/verus-vir-trusted.toml` (by module, as Verus checked the code).
 
 ## Kept as tests, not proven
 

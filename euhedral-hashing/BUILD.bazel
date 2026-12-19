@@ -268,7 +268,10 @@ rust_test(
     ),
     crate_name = "verus_trust",
     crate_root = "tests/verus_trust.rs",
-    data = ["//:workspace_sources"],
+    data = [
+        "//:tests/verus-trusted.toml",
+        "//:workspace_sources",
+    ],
     deps = [":euhedral_hashing"],
     edition = "2024",
     lint_config = ":lints",

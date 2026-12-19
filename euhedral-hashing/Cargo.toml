@@ -20,3 +20,4 @@ workspace_sources = true
 
 [package.metadata.bazel.test.verus_trust]
 workspace_sources = true
+data = ["//:tests/verus-trusted.toml"]

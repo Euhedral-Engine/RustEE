@@ -9,7 +9,7 @@
 //!    moves through function arguments only.
 //!
 //! In every member, including that crate, each use of a trust-adding construct (an `external` attribute, an assumption,
-//! an axiom, a made-up view or token, an `Ordering::Relaxed` in a file the verifier reads) is listed in `euhedral-weak-memory/tests/verus-trusted.toml` with its count, the items, the reason and the
+//! an axiom, a made-up view or token, an `Ordering::Relaxed` in a file the verifier reads) is listed in `tests/verus-trusted.toml` with its count, the items, the reason and the
 //! test that covers it, and every listed entry is still present. So a new trusted item shows up in the manifest diff,
 //! which the owner sees. The manifest also pins the hash of each vendored file, so an edit to a trusted specification
 //! shows in the manifest diff even when no count changes.
@@ -568,7 +568,7 @@ fn item_body(tokens: &[Token], at: usize) -> Option<&[Token]> {
     None
 }
 
-/// One entry of `euhedral-weak-memory/tests/verus-trusted.toml`.
+/// One entry of `tests/verus-trusted.toml`.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Entry {
     file: String,
@@ -851,7 +851,7 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
     for ((file, pattern), count) in uses {
         match listed.get(&(file.clone(), pattern.clone())) {
             None => problems.push(format!(
-                "{file}: {count} use(s) of `{pattern}` are not in euhedral-weak-memory/tests/verus-trusted.toml"
+                "{file}: {count} use(s) of `{pattern}` are not in tests/verus-trusted.toml"
             )),
             Some(n) if n != count => {
                 problems.push(format!(
@@ -1275,9 +1275,7 @@ fn nothing_outside_the_layer_breaks_the_rules() {
 
 #[test]
 fn the_manifest_lists_every_trusted_use_and_nothing_else() {
-    let manifest =
-        fs::read_to_string(workspace().join("euhedral-weak-memory/tests/verus-trusted.toml"))
-            .unwrap();
+    let manifest = fs::read_to_string(workspace().join("tests/verus-trusted.toml")).unwrap();
     let manifest = parse_manifest(&manifest).unwrap();
     let files = sources();
     let (_, uses) = scan(&files);

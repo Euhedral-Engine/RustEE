@@ -5,7 +5,7 @@ edition = "2024"
 description = "Verus specifications of weak-memory atomics, so proofs can keep release/acquire and relaxed orderings"
 readme = "README.md"
 license = "Apache-2.0 AND MIT"
-# The probe suite is a separate workspace that only Verus builds; the workspace-level scans live in `euhedral-hashing`.
+# The probe suite is a separate workspace that only Verus builds.
 exclude = ["probes"]
 
 [dependencies]
