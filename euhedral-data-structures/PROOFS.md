@@ -6,15 +6,14 @@ layer trusts, is in [`euhedral-weak-memory/PROOFS.md`](../euhedral-weak-memory/P
 
 The properties below do not depend on the strength of the orderings: they verify with every ordering relaxed, because
 the count carries no data. The orderings matter to callers that hang data on the count, which is outside the proof. The
-layer does tell the orderings apart (its probes accept an acquire load that reads a message view and reject a relaxed
-one), so a proof that needed them would fail without them.
+layer does tell the orderings apart (its probes check that the layer's rules grant an acquire load a message view and
+a relaxed one none), so a proof that needed them would fail without them.
 
 ## Proven
 
 Each public method has one specification. A verified caller passes the ghost arguments named after `with` and takes
 the ghost results with `proof_with!`; a plain caller calls the same method with no ghost arguments, which a plain
-build does not have. The probe `probes/cases/atomics/closable_count/verified_caller_PASS.rs` shows each call. For
-every thread interleaving:
+build does not have. For every thread interleaving:
 
 1. Once closed it stays closed. A caller that holds proof of the close (from `close`, `close_if_empty`, `is_closed` or
    `count`) reads `true` from `is_closed` and `false` from `enter`.
@@ -24,8 +23,7 @@ every thread interleaving:
 3. `count` returns the number of entries the count held at one point in its history, which is below 2^63. That point
    is no older than any entry the caller holds and has seen: given those entry tokens, `count` returns at least their
    number. Given proof of a close the caller has seen (from `is_closed`, say), that point is closed too, so a drain
-   that holds no entry and reads `is_closed()` and then `count() == 0` saw every entry gone after the close
-   (`drain_after_close_PASS.rs`; without the proof the claim fails, `drain_without_close_FAIL.rs`).
+   that holds no entry and reads `is_closed()` and then `count() == 0` saw every entry gone after the close.
 4. `close_if_empty` returns `true` exactly when this call closed the count, which it does only from open and empty; a
    `false` means this call closed nothing, and it hands the caller's right to close if empty back. It never closes
    while the caller holds an entry or a proof of the close.
@@ -37,8 +35,7 @@ every thread interleaving:
 
 Each method declares the invariants it may open and is `no_unwind`, except `ClosableCount::new`, whose trusted callees
 (`PAtomicWeakI64::new` of the weak-memory layer and `CachePadded::new`) do not claim it. A caller can call them while
-it holds an invariant of its own open, in another namespace (probes `nested_in_own_invariant_PASS.rs` and
-`nested_same_namespace_FAIL.rs`). A count's invariants are in the namespaces it is built with (three distinct ghost
+it holds an invariant of its own open, in another namespace. A count's invariants are in the namespaces it is built with (three distinct ghost
 arguments of `new`), and a guard's in the one `Leaving::new` takes. The count's methods open only its count namespace
 (and `close` also its authority namespace); `enter_right` and `close_if_empty_right` open only its issuer namespace; a
 guard's methods open only its own (and `leave_now` also the count's), through the verified `NamespacedCell` of
@@ -62,8 +59,7 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
   does not check it: it accepts only a `Drop` that opens no invariant ("a `Drop` implementation must be marked
   `opens_invariants none`"), and leaving opens the count's. `leave_now` is `no_unwind`, so the drop cannot unwind.
 - Verus refuses a `no_unwind` function of this crate that drops a `Leaving` ("this may drop a `Leaving`, whose `Drop`
-  impl is not verified, in a `no_unwind` function"), but accepts one in another crate. The probe
-  `drop_in_no_unwind_PASS.rs` pins that gap, so a Verus that closes it fails the probe.
+  impl is not verified, in a `no_unwind` function"), but accepts one in another crate.
 - `check_left` (`external_body`): the debug check that a plain caller left no more than it entered. Its specification
   requires what the proof already shows, so in verified code it never fires.
 - The caller's rules for plain callers, which pass no tokens: `leave` takes off at most what it entered (debug builds
@@ -102,9 +98,5 @@ cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-s
 python3 scripts/verus/probes.py
 ```
 
-The probes in `probes/cases/atomics/closable_count/` are verified callers in another crate, run with
-`--no-cheating`: the must-pass ones call every public method, also from inside an invariant of their own, and the
-must-fail ones try to forge entry tokens, leave without entering, give the count two equal namespaces, open the
-count's namespace around a call, read the count without a view, overclaim from `count`, claim a drain without a
-close, leave through a kept guard,
-or prove false from it.
+The probes of `euhedral-weak-memory` check that the hand-written rules of the weak-memory layer grant no more than the
+hardware does. The closable count is proven code and has none: its proof states what it keeps.

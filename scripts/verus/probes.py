@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs each probe case alone through Verus and checks its outcome against its first line.
 
-There are two suites: euhedral-weak-memory's, which tries to break the layer, and euhedral-data-structures', whose
-cases are verified callers of the closable count in another crate. Both run with `--no-cheating` on the probe crate
+There is one suite: euhedral-weak-memory's, which checks that the layer's hand-written rules grant no more than the
+hardware does. Proven code has no probes. It runs with `--no-cheating` on the probe crate
 alone, so a case that verifies used no assumption or external body of its own. The one exception is a case that
 defines a machine with `tokenized_state_machine!` and expects to verify: Verus refuses the external bodies and
 assumptions the macro emits under `--no-cheating`, so it runs without the flag and with `--log vir`, and the trusted
@@ -16,8 +16,8 @@ row, a row of no case run and a missing log fail. A suite whose manifest tells c
 A case's first line is `// expect: verified` or `// expect: error <text>`, where <text> is the whole first error line
 Verus or rustc reports, and the error must point into the case itself. The job fails when any outcome differs, so a
 must-fail case cannot pass for another reason.
-Cases sit in folders under each suite's `cases/` that mirror the module they probe, and are named by their path from
-there without `.rs` (`atomics/closable_count/plain_leave_FAIL`). A suite with no case fails: a moved folder must not
+Cases sit in folders under the suite's `cases/` that mirror the module they probe, and are named by their path from
+there without `.rs` (`atomic_weak/relaxed_load_does_not_see_message_view_FAIL`). A suite with no case fails: a moved folder must not
 pass by checking nothing.
 Usage: probes.py [case ...]   (a path as above or a file name without `.rs`; no names: every case). Needs `cargo verus`
 on PATH.
@@ -37,7 +37,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Each suite: its crate and the `cargo verus` arguments it runs with.
 SUITES = [
     (ROOT / "euhedral-weak-memory" / "probes", ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"]),
-    (ROOT / "euhedral-data-structures" / "probes", ["focus", "--locked", "--release", "--", "--no-cheating"]),
 ]
 
 

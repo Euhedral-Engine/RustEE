@@ -1191,7 +1191,7 @@ class Gitea(unittest.TestCase):
         sys.path.insert(0, os.path.join(ROOT, "scripts", "verus"))
         import probes
 
-        self.assertEqual(len(probes.SUITES), 2)
+        self.assertEqual(len(probes.SUITES), 1)
         for _, args in probes.SUITES:
             self.assertIn("--release", args[: args.index("--")])
 

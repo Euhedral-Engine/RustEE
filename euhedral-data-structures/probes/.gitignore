@@ -1,4 +1,0 @@
-# The case under test, which the runner copies here.
-src/case.rs
-# Cargo output, when the runner is not given a CARGO_TARGET_DIR.
-/target

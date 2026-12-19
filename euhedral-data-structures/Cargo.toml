@@ -5,8 +5,6 @@ edition = "2024"
 description = "Cache-line padded atomics and lock-free chunked queues for Euhedral"
 readme = "README.md"
 license = "Apache-2.0"
-# The verified-caller probes are a separate workspace that only Verus builds.
-exclude = ["probes"]
 
 [dependencies]
 euhedral-hashing = { path = "../euhedral-hashing" }

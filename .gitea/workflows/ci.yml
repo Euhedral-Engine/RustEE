@@ -522,7 +522,7 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: bash -ex -c "$COMMANDS"
 
-  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus. It runs when that crate is affected,
+  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus, and the probes that check the weak-memory layer's hand-written rules grant no more than the hardware does (proven code has none). It runs when that crate is affected,
   # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
   verus:
     needs: changes
@@ -612,7 +612,8 @@ jobs:
       - name: Check Verus verified every proven file
         run: /usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/vir"
 
-      # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason.
+      # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason. They check
+      # that the weak-memory layer's hand-written rules grant no more than the hardware does.
       - name: Run the must-fail probes
         run: /usr/bin/python3 -I scripts/verus/probes.py
 
