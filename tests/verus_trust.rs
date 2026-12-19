@@ -1185,8 +1185,8 @@ fn negates_verus(predicate: &[Token]) -> bool {
     })
 }
 
-/// Whether the tokens are only `type X = ();` aliases and modules of them.
-fn only_unit_aliases(body: &[Token]) -> bool {
+/// Whether the tokens are only `type X = ();` aliases, empty traits and impls, and modules of them.
+fn only_stand_ins(body: &[Token]) -> bool {
     let mut k = 0;
     while k < body.len() {
         while is(body, k, "#") {
@@ -1205,9 +1205,20 @@ fn only_unit_aliases(body: &[Token]) -> bool {
                 .all(|(d, t)| is(body, k + 2 + d, t))
         {
             k += 6;
+        } else if ["trait", "impl"]
+            .iter()
+            .any(|w| is(body, k, w) || (is(body, k, "unsafe") && is(body, k + 1, w)))
+        {
+            let open = (k..body.len())
+                .find(|e| matches!(body[*e].text.as_str(), "{" | ";"))
+                .unwrap_or(body.len());
+            if !(is(body, open, "{") && is(body, open + 1, "}")) {
+                return false;
+            }
+            k = open + 2;
         } else if is(body, k, "mod") && is(body, k + 2, "{") {
             let inner = group(body, k + 2);
-            if !only_unit_aliases(&inner[1..inner.len() - 1]) {
+            if !only_stand_ins(&inner[1..inner.len() - 1]) {
                 return false;
             }
             k += 2 + inner.len();
@@ -1225,9 +1236,9 @@ fn only_unit_aliases(body: &[Token]) -> bool {
 /// `cfg_attr` that applies only in a plain build, a whole file only a plain build compiles, a `fn` anywhere in an item
 /// under a negated Verus cfg (a plain-only function, method or closure has no proof whatever file holds its verified
 /// twin, so none is allowed rather than matching twins), a module under one that holds anything but `type X = ();`
-/// aliases, an impl or a trait under one whose body is not empty, and any item but a `use`, a module, an impl or a
-/// trait (a macro call too: what it writes is not in its header). So what such an item holds is fixed by these rules,
-/// and its manifest pin needs no hash.
+/// aliases and empty traits and impls, an impl or a trait under one whose body is not empty, and any item but a
+/// `use`, a module, an impl or a trait (a macro call too: what it writes is not in its header). So what such an item
+/// holds is fixed by these rules, and its manifest pin needs no hash.
 fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
     let mut found = Vec::new();
     let mut plain_only = Vec::new();
@@ -1297,11 +1308,9 @@ fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
             Some(format!(
                 "`{header}`, which defines a function: a plain build would run code Verus never checked"
             ))
-        } else if kind == "mod"
-            && !(is(item, 2, "{") && only_unit_aliases(&item[3..item.len() - 1]))
-        {
+        } else if kind == "mod" && !(is(item, 2, "{") && only_stand_ins(&item[3..item.len() - 1])) {
             Some(format!(
-                "`{header}`, a module that holds more than `type X = ();` aliases"
+                "`{header}`, a module that holds more than `type X = ();` aliases and empty traits and impls"
             ))
         } else if matches!(kind, "impl" | "trait")
             && !(is(tokens, end, "{") && is(tokens, end + 1, "}"))
@@ -1729,6 +1738,137 @@ const A4_PREDICATES: &[&str] = &[
     "not ( doc )",
     "target_has_atomic =",
     "target_has_atomic_primitive_alignment =",
+];
+
+/// What rustc finds without an import (A4): the std prelude of edition 2024 with its macros, and the primitive types.
+const PRELUDE_NAMES: &[&str] = &[
+    "Copy",
+    "Send",
+    "Sized",
+    "Sync",
+    "Unpin",
+    "Drop",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "AsyncFn",
+    "AsyncFnMut",
+    "AsyncFnOnce",
+    "drop",
+    "align_of",
+    "align_of_val",
+    "size_of",
+    "size_of_val",
+    "Clone",
+    "Eq",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+    "AsMut",
+    "AsRef",
+    "From",
+    "Into",
+    "Default",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Extend",
+    "IntoIterator",
+    "Iterator",
+    "Option",
+    "None",
+    "Some",
+    "Result",
+    "Err",
+    "Ok",
+    "Debug",
+    "Hash",
+    "ToOwned",
+    "Box",
+    "String",
+    "ToString",
+    "Vec",
+    "FromIterator",
+    "TryFrom",
+    "TryInto",
+    "Future",
+    "IntoFuture",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "compile_error",
+    "concat",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "file",
+    "format_args",
+    "include",
+    "include_bytes",
+    "include_str",
+    "line",
+    "matches",
+    "module_path",
+    "option_env",
+    "stringify",
+    "todo",
+    "try",
+    "unimplemented",
+    "unreachable",
+    "write",
+    "writeln",
+    "panic",
+    "cfg_select",
+    "concat_bytes",
+    "const_format_args",
+    "log_syntax",
+    "pattern_type",
+    "trace_macros",
+    "alloc_error_handler",
+    "bench",
+    "global_allocator",
+    "test",
+    "test_case",
+    "derive",
+    "derive_const",
+    "cfg_accessible",
+    "cfg_eval",
+    "type_ascribe",
+    "deref",
+    "define_opaque",
+    "eii",
+    "unsafe_eii",
+    "eii_declaration",
+    "dbg",
+    "eprint",
+    "eprintln",
+    "format",
+    "is_x86_feature_detected",
+    "print",
+    "println",
+    "thread_local",
+    "vec",
+    "bool",
+    "char",
+    "str",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "f16",
+    "f32",
+    "f64",
+    "f128",
 ];
 
 /// A5: the macros that read a file or the environment.
@@ -2412,6 +2552,166 @@ fn condition_problems(tokens: &[Token]) -> Lines {
     found
 }
 
+/// An item only one build compiles (`#[cfg(verus_keep_ghost)]` or its `not`): whether that build is Verus's, the
+/// token range from its cfg to its end, and the token after its attributes.
+type OneBuild = (bool, usize, usize, usize);
+
+/// The items of `tokens` that only one build compiles.
+fn one_build_items(tokens: &[Token]) -> Vec<OneBuild> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < tokens.len() {
+        let gate = if is(tokens, at, "#") && is(tokens, at + 1, "[") && is(tokens, at + 2, "cfg") {
+            let predicate = group(tokens, at + 3);
+            let inside = predicate
+                .get(1..predicate.len().saturating_sub(1))
+                .unwrap_or(&[]);
+            let text = inside
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            match text.as_str() {
+                "verus_keep_ghost" => Some(true),
+                "not ( verus_keep_ghost )" => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(verus) = gate else {
+            at += 1;
+            continue;
+        };
+        let last = item_last(tokens, at, tokens.len());
+        found.push((verus, at, last + 1, after_attributes(tokens, at)));
+        at = last + 1;
+    }
+    found
+}
+
+/// A4: the names an item only one build compiles could make the two builds resolve differently in a proven file. A
+/// `use` there must be a glob from `crate`, `self`, `super`, a proven crate or an inline module of the file (`roots`),
+/// so that a name it shares with another glob is an ambiguity rustc refuses, and `prelude_name_problems` keeps the
+/// names such a glob brings off the prelude's. A module, trait or function must be named, in the proven files of its
+/// crate (`neighbours`), only inside items of that same build, so no code both builds compile reaches it.
+fn one_build_problems(
+    tokens: &[Token],
+    items: &[OneBuild],
+    roots: &BTreeSet<String>,
+    neighbours: &[(&str, &[Token], &[OneBuild])],
+) -> Lines {
+    let mut found = Vec::new();
+    for &(verus, from, _, word) in items {
+        let line = tokens[from].line;
+        let build = if verus { "Verus" } else { "a plain build" };
+        let Some(kind) = (word..(word + 6).min(tokens.len())).find(|k| {
+            matches!(
+                tokens[*k].text.as_str(),
+                "use" | "mod" | "trait" | "fn" | "impl" | "const"
+            )
+        }) else {
+            continue;
+        };
+        if is(tokens, kind, "use") {
+            let mut bindings = Vec::new();
+            use_bindings(tokens, kind + 1, &[], &mut bindings);
+            for (path, bound) in bindings {
+                let root = path.first().map_or("", String::as_str);
+                if bound != "*" || !roots.contains(root) {
+                    found.push((
+                        format!("A4: `use {}` only {build} compiles, and it is not a glob from this crate, a proven crate or an inline module", path.join("::")),
+                        line,
+                    ));
+                }
+            }
+            continue;
+        }
+        if !matches!(tokens[kind].text.as_str(), "mod" | "trait" | "fn") {
+            continue;
+        }
+        let name = tokens.get(kind + 1).map_or("", |t| t.text.as_str());
+        for (file, other, gated) in neighbours {
+            for (k, token) in other.iter().enumerate() {
+                let inside = gated
+                    .iter()
+                    .any(|&(v, f, t, _)| v == verus && (f..t).contains(&k));
+                if token.text == name && !inside {
+                    found.push((
+                        format!("A4: `{name}`, which only {build} declares, is named at {file}:{} outside the items only that build compiles", token.line),
+                        line,
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A4: each name a proven or trusted file declares or imports outside an impl, trait or function body that rustc
+/// would also find without an import (`PRELUDE_NAMES`) or as a crate (`crates`): a glob only one build imports would
+/// shadow it there without a word.
+fn prelude_name_problems(tokens: &[Token], crates: &BTreeSet<String>) -> Lines {
+    let mut found = Vec::new();
+    let mut holds_items = vec![true];
+    let mut header = 0;
+    for at in 0..tokens.len() {
+        let text = tokens[at].text.as_str();
+        let items = holds_items.last().copied().unwrap_or(true);
+        if matches!(text, "{" | "}" | ";") {
+            if text == "{" {
+                let mut k = header;
+                let mut body = false;
+                while k < at {
+                    if is(tokens, k, "#") {
+                        k += 1 + usize::from(is(tokens, k + 1, "!"));
+                        k += group(tokens, k).len().max(1);
+                        continue;
+                    }
+                    body |= matches!(tokens[k].text.as_str(), "impl" | "trait" | "fn")
+                        || (is(tokens, k, "=") && !is(tokens, k + 1, ">"));
+                    k += 1;
+                }
+                holds_items.push(items && !body);
+            } else if text == "}" {
+                holds_items.pop();
+            }
+            header = at + 1;
+            continue;
+        }
+        if !items {
+            continue;
+        }
+        let mut names = Vec::new();
+        if matches!(
+            text,
+            "fn" | "struct" | "enum" | "union" | "trait" | "type" | "mod"
+        ) || (text == "!" && at > 0 && is(tokens, at - 1, "macro_rules"))
+        {
+            names.extend(tokens.get(at + 1).map(|t| t.text.clone()));
+        }
+        // `const X:` and `static mut X:`, not `*const T` or `'static`.
+        let named = at + 1 + usize::from(is(tokens, at + 1, "mut"));
+        if matches!(text, "const" | "static") && is(tokens, named + 1, ":") {
+            names.push(tokens[named].text.clone());
+        }
+        if text == "use" {
+            let mut bindings = Vec::new();
+            use_bindings(tokens, at + 1, &[], &mut bindings);
+            names.extend(bindings.into_iter().map(|(_, bound)| bound));
+        }
+        for name in names {
+            if PRELUDE_NAMES.contains(&name.as_str()) || crates.contains(&name) {
+                found.push((
+                    format!("A4: `{name}` is a name rustc finds without an import, which a glob only one build imports would shadow"),
+                    tokens[at].line,
+                ));
+            }
+        }
+    }
+    found
+}
+
 /// A5: what in a proven file reads another file or the environment.
 fn source_read_problems(tokens: &[Token]) -> Lines {
     let mut found = Vec::new();
@@ -2572,6 +2872,22 @@ fn axiom_scan(
                 .map(|k| t[k].text.clone())
         })
         .collect();
+    let mut glob_crates: BTreeSet<String> = ["crate", "self", "super"]
+        .iter()
+        .map(|r| (*r).to_owned())
+        .collect();
+    glob_crates.extend(
+        roots
+            .iter()
+            .filter(|r| !PATH_ROOTS.contains(&r.as_str()))
+            .cloned(),
+    );
+    let gated: BTreeMap<&str, Vec<OneBuild>> = classes
+        .proven
+        .iter()
+        .filter_map(|p| all.get_key_value(p.as_str()))
+        .map(|(p, t)| (*p, one_build_items(t)))
+        .collect();
     for (path, text) in files {
         let class = class_of(path);
         if !matches!(class, "proven" | "partly") {
@@ -2592,19 +2908,31 @@ fn axiom_scan(
                 ));
             }
         }
+        let manifest_text = manifests
+            .iter()
+            .find(|(p, _)| *p == format!("{}/Cargo.toml", member_of(path)));
+        let mut extern_names: BTreeSet<String> = SYSROOT.iter().map(|s| (*s).to_owned()).collect();
+        extern_names.extend(names.values().map(|n| underscored(n)));
+        extern_names.extend(
+            manifest_text
+                .into_iter()
+                .flat_map(|(_, t)| dependencies(t))
+                .map(|(n, _)| underscored(&n)),
+        );
         if proven {
-            let manifest_text = manifests
-                .iter()
-                .find(|(p, _)| *p == format!("{}/Cargo.toml", member_of(path)));
-            let mut extern_names: BTreeSet<String> =
-                SYSROOT.iter().map(|s| (*s).to_owned()).collect();
-            extern_names.extend(names.values().map(|n| underscored(n)));
-            extern_names.extend(
-                manifest_text
-                    .into_iter()
-                    .flat_map(|(_, t)| dependencies(t))
-                    .map(|(n, _)| underscored(&n)),
+            let mut glob_roots = glob_crates.clone();
+            glob_roots.extend(
+                (1..tokens.len())
+                    .filter(|k| is(tokens, k - 1, "mod") && is(tokens, k + 1, "{"))
+                    .map(|k| tokens[k].text.clone()),
             );
+            let neighbours: Vec<(&str, &[Token], &[OneBuild])> = gated
+                .iter()
+                .filter(|(p, _)| member_of(p) == member_of(path))
+                .map(|(p, g)| (*p, all[p].as_slice(), g.as_slice()))
+                .collect();
+            let items = gated.get(path.as_str()).map_or(&[][..], Vec::as_slice);
+            found.extend(one_build_problems(tokens, items, &glob_roots, &neighbours));
             found.extend(path_problems(&all, path, &classes, &extern_names, &roots));
             found.extend(name_problems(tokens, &proven_macros));
             found.extend(condition_problems(tokens));
@@ -2626,6 +2954,9 @@ fn axiom_scan(
                     *uses.entry((path.clone(), pin)).or_default() += 1;
                 }
             }
+        }
+        if proven || classes.trusted.contains_key(path) {
+            found.extend(prelude_name_problems(tokens, &extern_names));
         }
         for (what, line) in found {
             problems.push(format!("{path}:{line}: {what}"));
@@ -3567,10 +3898,62 @@ fn a_proven_file_names_only_listed_macros_attributes_and_derives() {
 }
 
 #[test]
+fn a_name_only_one_build_binds_cannot_change_what_code_both_builds_compile_calls() {
+    let file = "euhedral-data-structures/src/a.rs";
+    let other = "euhedral-data-structures/src/b.rs";
+    let check = |text: &str, beside: &str| {
+        axioms_of("partly", &[file, other], &[(file, text), (other, beside)]).0
+    };
+    let fine = "mod m {}\nmod n {}\n#[cfg(verus_keep_ghost)]\nuse m::*;\n#[cfg(not(verus_keep_ghost))]\nuse n::*;\n\
+                #[cfg(verus_keep_ghost)]\nfn ghost() {}\n#[cfg(verus_keep_ghost)]\nfn uses_ghost() { ghost() }\n\
+                #[cfg(not(verus_keep_ghost))]\nmod erased {\n    pub unsafe trait Objective {}\n    \
+                unsafe impl<T: ?Sized> Objective for T {}\n}\n#[cfg(not(verus_keep_ghost))]\npub use erased::*;\n\
+                impl Drop for S {\n    fn drop(&mut self) {}\n}\npub const P: *const u8 = core::ptr::null();\n\
+                static S: &'static str = \"\";\n";
+    assert_eq!(check(fine, ""), Vec::<String>::new());
+    for (bad, beside) in [
+        (
+            "mod m {\n    pub fn f() {}\n}\n#[cfg(verus_keep_ghost)]\nuse m::f;\n",
+            "",
+        ),
+        ("#[cfg(not(verus_keep_ghost))]\nuse crate::b::f as g;\n", ""),
+        ("#[cfg(verus_keep_ghost)]\nuse vstd::seq::*;\n", ""),
+        (
+            "#[cfg(verus_keep_ghost)]\nfn f() {}\nfn g() {\n    f()\n}\n",
+            "",
+        ),
+        (
+            "#[cfg(verus_keep_ghost)]\npub fn f() {}\n",
+            "fn g() {\n    crate::a::f()\n}\n",
+        ),
+        (
+            "#[cfg(not(verus_keep_ghost))]\nmod erased {}\nfn g() {\n    erased::x()\n}\n",
+            "",
+        ),
+        (
+            "#[cfg(not(verus_keep_ghost))]\nunsafe trait Objective {}\nfn f<T: Objective>() {}\n",
+            "",
+        ),
+        ("pub struct Option;\n", ""),
+        ("mod m {\n    pub fn drop() {}\n}\n", ""),
+        ("pub type u64 = u8;\n", ""),
+        ("pub const Some: u8 = 1;\n", ""),
+        ("mod core {}\n", ""),
+        ("pub use crate::b::f as Vec;\n", ""),
+    ] {
+        let problems = check(bad, beside);
+        assert!(
+            axioms_named(&problems).contains(&"A4"),
+            "{bad}: {problems:?}"
+        );
+    }
+}
+
+#[test]
 fn a_proven_file_tests_only_the_listed_build_conditions() {
     let file = "euhedral-data-structures/src/a.rs";
     let check = |text: &str| axioms_of("partly", &[file], &[(file, text)]).0;
-    let fine = "#[cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n#[cfg(verus_keep_ghost)]\npub trait T {}\n\
+    let fine = "mod m {}\n#[cfg(verus_keep_ghost)]\nuse m::*;\n#[cfg(verus_keep_ghost)]\npub trait T {}\n\
                 #[cfg(verus_keep_ghost)]\nconst _: () = ();\n#[cfg(verus_keep_ghost)]\nunsafe impl Objective for S {}\n\
                 #[cfg(not(verus_keep_ghost))]\nmod erased {}\n#[cfg_attr(not(doc), allow(unused))]\nfn f() {}\n\
                 #[cfg(target_has_atomic = \"64\")]\nconst A: u8 = 1;\n";

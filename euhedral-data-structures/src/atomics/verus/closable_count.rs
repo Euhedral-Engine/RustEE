@@ -9,9 +9,12 @@ use crate::atomics::closable_count::CLOSED;
 use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo};
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
-use vstd::invariant::InvariantPredicate;
-use vstd::multiset::Multiset;
+// Shared with `closable_count` through its Verus-only glob, the one way a single build may bind a name there.
+pub(crate) use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};
+pub(crate) use vstd::multiset::Multiset;
+pub(crate) use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
+pub(crate) use vstd::resource::Loc;
 use vstd::resource::ghost_var::GhostVar;
 
 verus! {

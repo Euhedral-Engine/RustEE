@@ -1,7 +1,7 @@
 // Derived from source/vstd/thread_view.rs in the Verus project (https://github.com/verus-lang/verus), branch `irc11`, commit d2b273e8.
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: paths point at the `vstd` crate; the `Objective` auto trait moved to `objective_auto.rs` (Verus builds only) and
-// a plain build gets a blanket `Objective`, hidden from the docs (`#[doc(hidden)]`); `Objective` impls for `GhostVar`,
+// a plain build gets a blanket `Objective` from a module of its own, hidden from the docs (`#[doc(hidden)]`); `Objective` impls for `GhostVar`,
 // `GhostVarAuth`, pairs and `Option` were added.
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -9,11 +9,10 @@ use vstd::resource::algebra;
 use vstd::resource::pcm;
 use vstd::view::*;
 
-/// A type that implements `Objective` cannot carry permissions that depend on a thread's subjective view of memory,
-/// as determined by Rust's weak memory model. This trait is only relevant in the weak memory setting.
-// todo - add tests to ensure the (non-)implementations of this marker trait are as expected
 #[cfg(verus_keep_ghost)]
-pub use crate::objective_auto::Objective;
+pub use crate::objective_auto::*;
+#[cfg(not(verus_keep_ghost))]
+pub use erased::*;
 
 verus! {
 
@@ -432,17 +431,18 @@ impl<T> ViewAt<T> {
 
 // ---- Layer additions (ours) ----
 // Plain builds: every type is trivially objective; the check only exists for Verus.
-/// Marks values that do not depend on one thread's view of memory; every type is, outside a Verus run.
-///
-/// # Safety
-///
-/// Only Verus's own checks give this trait a meaning, so a plain build asserts nothing.
-// Hidden from docs: in a plain build every type has it, so listing it says nothing.
 #[cfg(not(verus_keep_ghost))]
-#[doc(hidden)]
-pub unsafe trait Objective {}
-#[cfg(not(verus_keep_ghost))]
-unsafe impl<T: ?Sized> Objective for T {}
+mod erased {
+    /// Marks values that do not depend on one thread's view of memory; every type is, outside a Verus run.
+    ///
+    /// # Safety
+    ///
+    /// Only Verus's own checks give this trait a meaning, so a plain build asserts nothing.
+    // Hidden from docs: in a plain build every type has it, so listing it says nothing.
+    #[doc(hidden)]
+    pub unsafe trait Objective {}
+    unsafe impl<T: ?Sized> Objective for T {}
+}
 
 // Verus sees Objective only through explicit impls; ghost variables and pairs of objective things are objective.
 #[cfg(verus_keep_ghost)]

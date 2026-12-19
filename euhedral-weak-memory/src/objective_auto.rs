@@ -6,6 +6,9 @@
 //! Compiled only for Verus, so a plain build never parses the unstable syntax.
 use crate::thread_view::{AcquireViewSeen, ReleaseViewSeen, ViewSeen};
 
+/// A type that implements `Objective` cannot carry permissions that depend on a thread's subjective view of memory,
+/// as determined by Rust's weak memory model. This trait is only relevant in the weak memory setting.
+// todo - add tests to ensure the (non-)implementations of this marker trait are as expected
 pub unsafe auto trait Objective {}
 
 impl !Objective for ViewSeen {}

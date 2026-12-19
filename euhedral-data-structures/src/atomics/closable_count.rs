@@ -12,17 +12,9 @@ use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::{NamespacedCell, ObjectiveInvariant};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::*;
-#[cfg(verus_keep_ghost)]
-use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};
-#[cfg(verus_keep_ghost)]
-use vstd::multiset::Multiset;
 use vstd::open_atomic_invariant;
-#[cfg(verus_keep_ghost)]
-use vstd::open_atomic_invariant_in_proof;
 use vstd::predicate::Predicate;
 use vstd::prelude::*;
-#[cfg(verus_keep_ghost)]
-use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
 
 /// What the ghost fields and arguments name in the plain build, where the proofs and `verus/` are stripped: nothing.
