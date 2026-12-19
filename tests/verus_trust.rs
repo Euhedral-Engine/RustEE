@@ -51,6 +51,13 @@ fn raw_string_start(chars: &[char], at: usize) -> Option<(usize, usize)> {
     (chars.get(i + hashes) == Some(&'"')).then_some((hashes, i + hashes))
 }
 
+/// Whether the string that follows `out` names a source file: `path = ".."` or `include!(".."`.
+fn names_source_file(out: &[Token]) -> bool {
+    let at = |back: usize| out.len().checked_sub(back).map(|k| out[k].text.as_str());
+    (at(1) == Some("=") && at(2) == Some("path"))
+        || (at(1) == Some("(") && at(2) == Some("!") && at(3) == Some("include"))
+}
+
 fn tokens(text: &str) -> Vec<Token> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -85,6 +92,8 @@ fn tokens(text: &str) -> Vec<Token> {
             }
         } else if let Some((hashes, quote)) = raw_string_start(&chars, i) {
             i = quote + 1;
+            let (start, start_line) = (i, line);
+            let mut end = chars.len();
             while i < chars.len() {
                 let closes = chars[i] == '"'
                     && chars[i + 1..]
@@ -96,18 +105,35 @@ fn tokens(text: &str) -> Vec<Token> {
                 line += usize::from(chars[i] == '\n');
                 i += 1;
                 if closes {
+                    end = i - 1;
                     i += hashes;
                     break;
                 }
             }
+            if names_source_file(&out) {
+                let text: String = chars[start..end].iter().collect();
+                out.push(Token {
+                    text: format!("\"{text}"),
+                    line: start_line,
+                });
+            }
         } else if c == '"' || (c == 'b' && chars.get(i + 1) == Some(&'"')) {
             i += if c == 'b' { 2 } else { 1 };
+            let (start, start_line) = (i, line);
             while i < chars.len() && chars[i] != '"' {
                 if chars[i] == '\\' {
                     i += 1;
                 }
                 line += usize::from(chars.get(i) == Some(&'\n'));
                 i += 1;
+            }
+            // The one string the scan reads: where a file takes source from another file.
+            if names_source_file(&out) {
+                let text: String = chars[start..i.min(chars.len())].iter().collect();
+                out.push(Token {
+                    text: format!("\"{text}"),
+                    line: start_line,
+                });
             }
             i += 1;
         } else if c == '\'' {
@@ -173,6 +199,26 @@ const TRUST_PATTERNS: &[&str] = &[
     "objective_impl",
     "assume_specification",
     "relaxed_ordering",
+    "verifier_attribute",
+];
+
+/// The `verifier` attribute names that add no trust; every other name is counted as `verifier_attribute`, so an
+/// attribute the scan has not met shows in the manifest diff.
+const HARMLESS_NAMES: &[&str] = &[
+    "accept_recursive_types",
+    "atomic",
+    "bit_vector",
+    "ext_equal",
+    "inline",
+    "integer_ring",
+    "loop_isolation",
+    "nonlinear",
+    "opaque",
+    "rlimit",
+    "spinoff_prover",
+    "truncate",
+    "type_invariant",
+    "when_used_as_spec",
 ];
 
 /// The `verifier` attribute names that are counted as `external*` uses.
@@ -189,6 +235,11 @@ const EXTERNAL_NAMES: &[&str] = &[
 fn trust_uses(tokens: &[Token]) -> Vec<(&'static str, usize)> {
     let mut found = Vec::new();
     let reads_verus = (0..tokens.len()).any(|i| is(tokens, i, "verus") && is(tokens, i + 1, "!"));
+    // Only code that can name vstd's items has them; another crate's `admit` is its own.
+    let reads_vstd = reads_verus
+        || tokens
+            .iter()
+            .any(|t| matches!(t.text.as_str(), "vstd" | "verus_verify" | "verifier"));
     for (i, token) in tokens.iter().enumerate() {
         let line = token.line;
         let word = token.text.as_str();
@@ -197,16 +248,28 @@ fn trust_uses(tokens: &[Token]) -> Vec<(&'static str, usize)> {
             let name = tokens.get(i + 2).map_or("", |t| t.text.as_str());
             if let Some(pattern) = EXTERNAL_NAMES.iter().find(|p| **p == name) {
                 found.push((*pattern, line));
+            } else if !HARMLESS_NAMES.contains(&name) {
+                found.push(("verifier_attribute", line));
             }
         }
-        // `#[verus_verify(external_body)]`: the same attributes, spelled for code that Rust also compiles.
+        // `#[verus_verify(external_body)]`: the same attributes, spelled for code that Rust also compiles. It reads
+        // to the matching parenthesis, so a name after an argument list is found too.
         if word == "verus_verify" && is(tokens, i + 1, "(") {
-            let end = (i + 2..tokens.len())
-                .find(|k| is(tokens, *k, ")"))
-                .unwrap_or(tokens.len());
-            for token in &tokens[i + 2..end] {
-                if let Some(pattern) = EXTERNAL_NAMES.iter().find(|p| **p == token.text) {
-                    found.push((*pattern, line));
+            let mut depth = 0_usize;
+            for token in &tokens[i + 1..] {
+                match token.text.as_str() {
+                    "(" => depth += 1,
+                    ")" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    name => {
+                        if let Some(pattern) = EXTERNAL_NAMES.iter().find(|p| **p == name) {
+                            found.push((*pattern, line));
+                        }
+                    }
                 }
             }
         }
@@ -217,22 +280,17 @@ fn trust_uses(tokens: &[Token]) -> Vec<(&'static str, usize)> {
         if word == "Relaxed" && reads_verus {
             found.push(("relaxed_ordering", line));
         }
-        // vstd's `assume(..)`, `admit()` and `Tracked::assume_new()`, not a method of the same name.
+        // vstd's `assume`, `admit` and `Tracked::assume_new`, however they are written or called (`assume_(..)` is
+        // the prelude's export of `assume`), but not a method of the same name.
         let method = i > 0 && is(tokens, i - 1, ".");
-        let call = match word {
-            "assume" | "assume_new" => is(tokens, i + 1, "("),
-            "admit" => is(tokens, i + 1, "(") && is(tokens, i + 2, ")"),
-            _ => false,
+        let pattern = match word {
+            "assume" | "assume_" => Some("assume"),
+            "admit" => Some("admit"),
+            _ if word.starts_with("assume_new") => Some("assume_new"),
+            _ => None,
         };
-        if call && !method {
-            found.push((
-                TRUST_PATTERNS
-                    .iter()
-                    .find(|p| **p == word)
-                    .copied()
-                    .unwrap_or(""),
-                line,
-            ));
+        if let Some(pattern) = pattern.filter(|_| !method && reads_vstd) {
+            found.push((pattern, line));
         }
         if word == "axiom" && is(tokens, i + 1, "fn") {
             found.push(("axiom", line));
@@ -658,7 +716,8 @@ fn pin_problems(pins: &[Pin], files: &[(String, String)]) -> Vec<String> {
         match files.iter().find(|(path, _)| *path == pin.file) {
             None => problems.push(format!("{}: pinned but not found", pin.file)),
             Some((_, text)) => {
-                let actual = sha256(text.as_bytes());
+                // Line endings do not count: a checkout may turn them into CRLF.
+                let actual = sha256(text.replace("\r\n", "\n").as_bytes());
                 if actual != pin.sha256 {
                     problems.push(format!(
                         "{}: the hash is {actual} but the manifest pins {}; a vendored file changed, so a reviewer must read the change",
@@ -769,7 +828,10 @@ const LAYER: &str = "euhedral-weak-memory/src/";
 fn sources() -> Vec<(String, String)> {
     let root = workspace();
     let mut out = Vec::new();
-    for member in members() {
+    // The tests at the root of the workspace are read too: members include them.
+    let mut members = members();
+    members.push("tests".to_owned());
+    for member in members {
         let mut files = Vec::new();
         collect(&root.join(&member), &member, &mut files).unwrap();
         files.sort();
@@ -785,12 +847,54 @@ fn sources() -> Vec<(String, String)> {
     out
 }
 
+/// `target` joined to the directory of `file`, with `.` and `..` folded, as a path from the workspace root. `None` when
+/// it leaves the workspace.
+fn resolve(file: &str, target: &str) -> Option<String> {
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    let target = target.replace('\\', "/");
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Where a file takes source from another file (`#[path = ".."]`, `include!(".."`) and the target is not a source file
+/// the scan reads: the code in it would go unread.
+fn source_problems(file: &str, tokens: &[Token], known: &[&str]) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for token in tokens {
+        let Some(target) = token.text.strip_prefix('"') else {
+            continue;
+        };
+        let reads = resolve(file, target)
+            .is_some_and(|p| p.ends_with(".rs") && known.contains(&p.as_str()));
+        if !reads {
+            found.push((
+                format!("takes source from `{target}`, which the scan does not read"),
+                token.line,
+            ));
+        }
+    }
+    found
+}
+
 /// Everything the scan finds in `files`: the problems, and the count of each trusted use per (file, pattern).
 fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), usize>) {
     let mut problems = Vec::new();
     let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let known: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
     for (path, text) in files {
         let tokens = tokens(text);
+        for (what, line) in source_problems(path, &tokens, &known) {
+            problems.push(format!("{path}:{line}: {what}"));
+        }
         if !path.starts_with(LAYER) {
             for (what, line) in outside_problems(&tokens) {
                 problems.push(format!("{path}:{line}: {what}"));
@@ -1074,4 +1178,86 @@ fn the_pinned_hash_of_a_vendored_file_is_checked() {
         1,
         "a missing file"
     );
+}
+
+#[test]
+fn a_pinned_file_with_windows_line_endings_has_the_same_hash() {
+    let pin = Pin {
+        file: "a.rs".to_owned(),
+        sha256: sha256(b"a\nb\n"),
+    };
+    let files = one("a.rs", "a\r\nb\r\n");
+    assert!(pin_problems(&[pin], &files).is_empty());
+}
+
+#[test]
+fn every_spelling_that_hid_a_trusted_use_is_counted() {
+    let layer = "euhedral-weak-memory/src/x.rs";
+    for (text, pattern) in [
+        ("use vstd::prelude::*; fn a() { assume_(false); }", "assume"),
+        ("use vstd::prelude::*; fn a() { (admit)(); }", "admit"),
+        ("use vstd::prelude::*; fn a() { let f = admit; }", "admit"),
+        (
+            "use vstd::prelude::*; fn a() { assume_new::<u8>(); }",
+            "assume_new",
+        ),
+        (
+            "#[verus_verify(accept_recursive_types(T), external_body)]\nfn a() {}",
+            "external_body",
+        ),
+        (
+            "#[verus_verify(accept_recursive_types(T), external)]\nfn a() {}",
+            "external",
+        ),
+        (
+            "#[verifier::some_new_attribute]\nfn a() {}",
+            "verifier_attribute",
+        ),
+        (
+            "#[verifier(some_new_attribute)]\nfn a() {}",
+            "verifier_attribute",
+        ),
+    ] {
+        let (_, uses) = scan(&one(layer, text));
+        let n = uses.get(&(layer.to_owned(), pattern.to_owned()));
+        assert_eq!(n, Some(&1), "{text}: {uses:?}");
+    }
+    let (_, harmless) = scan(&one(
+        layer,
+        "#[verifier::ext_equal]\nstruct S;\nfn a(x: Foo) { x.assume(); }",
+    ));
+    assert!(harmless.is_empty(), "{harmless:?}");
+}
+
+#[test]
+fn a_file_taken_in_by_path_or_include_must_be_a_source_file_the_scan_reads() {
+    let member = "euhedral-data-structures/src/";
+    let known = |name: &str| (format!("{member}{name}"), String::new());
+    for text in [
+        "#[path = \"zz_hidden.inc\"] mod zz_hidden;",
+        "#[path = r#\"zz_hidden.inc\"#] mod zz_hidden;",
+        "#[path = \"missing.rs\"] mod missing;",
+        "#[path = \"../../euhedral-weak-memory/probes/case.rs\"] mod case;",
+        "#[path = \"../../../outside.rs\"] mod outside;",
+        "include!(\"zz_hidden.inc\");",
+        "include!(\"missing.rs\");",
+    ] {
+        let mut files = vec![known("a.rs")];
+        files.push((format!("{member}x.rs"), text.to_owned()));
+        let (problems, _) = scan(&files);
+        assert!(
+            problems.iter().any(|p| p.contains("takes source from")),
+            "{text}: {problems:?}"
+        );
+    }
+    for text in [
+        "#[path = \"a.rs\"] mod a;",
+        "#[path = \"../src/a.rs\"] mod a;",
+        "#[doc = include_str!(\"../README.md\")] mod a;",
+    ] {
+        let mut files = vec![known("a.rs")];
+        files.push((format!("{member}x.rs"), text.to_owned()));
+        let (problems, _) = scan(&files);
+        assert!(problems.is_empty(), "{text}: {problems:?}");
+    }
 }
