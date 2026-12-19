@@ -22,8 +22,8 @@ The crate holds specifications: Verus checks code against them but not the speci
 
 ## How the trust is checked
 
-The workspace's trust checks (the source scan, the VIR inventory, the objective audit and the build-divergence gate)
-are described in `docs/verus/trust-checks.md`; they hold the lists of this crate's trusted items too.
+The workspace's trust checks (the source scan with the axioms of proven code, the VIR inventory and the objective
+audit) are described in `docs/verus/trust-checks.md`; they hold the lists of this crate's trusted items too.
 
 ## Checked by the probes
 
