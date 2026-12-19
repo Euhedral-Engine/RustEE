@@ -450,8 +450,8 @@ jobs:
       - name: Log what Verus checked
         run: |
           rm -rf "$RUNNER_TEMP/vir"
-          cargo verus focus --locked -p euhedral-weak-memory -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_weak_memory"
-          cargo verus focus --locked -p euhedral-data-structures --features verus -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_data_structures"
+          cargo verus focus --locked --release -p euhedral-weak-memory -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_weak_memory"
+          cargo verus focus --locked --release -p euhedral-data-structures --features verus -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_data_structures"
 
       # Every trusted construct Verus saw (an external body, an assume, an Objective impl, a Relaxed ordering, a view made
       # from nothing) must be in scripts/verus/verus-vir-trusted.toml, at its count, and every listed one must

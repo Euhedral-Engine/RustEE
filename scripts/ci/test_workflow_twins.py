@@ -1162,6 +1162,26 @@ class Gitea(unittest.TestCase):
             self.assertIn("-p euhedral-data-structures", verify[0])
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
 
+    def test_every_verus_run_checks_the_release_build(self):
+        # Only the release build is proven, so every `cargo verus` line of the job, the logged runs and the probe suites
+        # included, builds with the release profile; a debug run would check other code than the one that ships.
+        for doc in (GITEA, GITHUB):
+            lines = [
+                line
+                for s in steps(doc, "verus")
+                for line in s.get("run", "").splitlines()
+                if "cargo verus" in line
+            ]
+            self.assertEqual(len(lines), 3)
+            for line in lines:
+                self.assertIn("--release", line.split(" -- ")[0], line)
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "verus"))
+        import probes
+
+        self.assertEqual(len(probes.SUITES), 2)
+        for _, args in probes.SUITES:
+            self.assertIn("--release", args[: args.index("--")])
+
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
         self.assertNotIn("windows-workspace", GITEA["jobs"])
         self.assertIn("windows-bazel", GITEA["jobs"]["ci-ok"]["needs"])
