@@ -436,7 +436,9 @@ impl<T> ViewAt<T> {
 /// # Safety
 ///
 /// Only Verus's own checks give this trait a meaning, so a plain build asserts nothing.
+// Hidden from docs: in a plain build every type has it, so listing it says nothing.
 #[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
 pub unsafe trait Objective {}
 #[cfg(not(verus_keep_ghost))]
 unsafe impl<T: ?Sized> Objective for T {}
