@@ -31,6 +31,10 @@ proof fn keep_rights(tracked t: CountMachine::close_if_empty_rights) -> (tracked
     ObjectiveInvariant::new((), t, 3)
 }
 
+proof fn keep_enter_rights(tracked t: CountMachine::enter_rights) -> (tracked i: ObjectiveInvariant<(), CountMachine::enter_rights, Any>) {
+    ObjectiveInvariant::new((), t, 3)
+}
+
 proof fn keep_joined(tracked t: CountMachine::joined) -> (tracked i: ObjectiveInvariant<(), CountMachine::joined, Any>) {
     ObjectiveInvariant::new((), t, 3)
 }

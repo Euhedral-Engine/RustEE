@@ -5,12 +5,10 @@ use vstd::prelude::*;
 
 verus! {
 
-fn add_unentered(c: &ClosableCount)
-    requires
-        c.wf(),
-{
+fn add_unentered() {
+    let c = ClosableCount::new();
     let tracked none = c.no_entries();
-    let leaving = Leaving::new_proved(c);
+    let leaving = Leaving::new_proved(&c, Ghost(3));
     leaving.add_proved(1, Tracked(none));
 }
 

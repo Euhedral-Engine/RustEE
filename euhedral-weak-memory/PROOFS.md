@@ -1,7 +1,12 @@
 # Proofs: euhedral-weak-memory
 
-The crate holds specifications: Verus checks code against them but not the specifications themselves. The proofs that
-rest on them are in [`euhedral-data-structures/PROOFS.md`](../euhedral-data-structures/PROOFS.md).
+The crate holds specifications: Verus checks code against them but not the specifications themselves.
+
+## Proved
+
+- `NamespacedCell` (`invariant.rs`) is a cell whose value keeps a predicate, kept in a local invariant at a namespace
+  its creator picks. `replace` opens only that namespace and does not unwind, so a caller with an invariant of its own
+  open in another namespace can call it. It is built from vstd's `PCell` and `LocalInvariant` with no trusted step.
 
 ## Trusted
 
@@ -20,11 +25,16 @@ rest on them are in [`euhedral-data-structures/PROOFS.md`](../euhedral-data-stru
 - `tests/verus-trusted.toml` lists every trusted item by source file and spelling, with its reason, and pins the hash of
   each file derived from Verus. The workspace test `verus_trust` (`cargo test -p euhedral-hashing --test verus_trust`)
   scans every source of the workspace and fails on a use not listed, on a count that differs and on a listed use that
-  is gone, and on any use outside this crate of the names only it may use.
+  is gone, and on any use outside this crate of the names only it may use. It also counts every `verus_keep_ghost` and
+  `feature = "verus"` cfg, and refuses code that only a plain build compiles where it could stand in for verified code:
+  a negated Verus cfg on a `fn` (or an impl or module holding one) whose name the file also defines elsewhere, on any
+  other item but a `use`, a macro call, an impl or trait, or a listed module of `type X = ();` aliases, on a whole file,
+  and any `cfg!` of Verus.
 - `tests/verus-vir-trusted.toml` lists the same trust by module, as Verus saw the code after macro expansion and name
-  resolution. The CI `verus` job verifies each crate with `--log vir` and runs `scripts/verus/vir_trust.py` on the logs,
-  which counts every external body, external specification, `assume`, `Objective` impl, relaxed ordering and view made
-  from nothing, and fails on any difference from the list or on a missing or empty log. A renamed import, a macro or an
+  resolution. The CI `verus` job verifies each crate with `--log vir` and runs `scripts/verus/vir_trust.py` on the logs
+  (of every crate the list names, every crate logged and every workspace crate whose manifest sets `verify = true`; one
+  with no row fails), which counts every external body, external specification (of another crate's function too, under
+  the crate that wrote it), `assume`, `Objective` impl, relaxed ordering and view made from nothing, and fails on any difference from the list or on a missing or empty log. A renamed import, a macro or an
   attribute-style function cannot hide a use from it. It cannot see the body of a function Verus does not check (an
   `assume` inside an external body), code Verus does not read at all, or which item of a module a use belongs to.
 - `scripts/verus/objective_audit.py` checks that every vstd and workspace type that can hold a permission or a view is
@@ -41,7 +51,8 @@ trust unverified. What is trusted is what the checks above count.
 
 ## Checked by the probes
 
-The cases in `probes/cases/` must verify or fail as their first line says (`python3 scripts/verus/probes.py`):
+The cases in `probes/cases/` must verify or fail as their first line says (`python3 scripts/verus/probes.py`, with
+`--no-cheating` except for a case that defines a machine, whose macro emits external bodies):
 
 - `atomic_weak/`: an acquire load has seen the view of the message it read and a relaxed one has not; a compare-exchange
   maps its failure ordering on its own; a stale read is not the latest; the "an RMW reads the newest write" lemma needs
@@ -50,6 +61,4 @@ The cases in `probes/cases/` must verify or fail as their first line says (`pyth
   private and opens only through `inner()`.
 - `state_machine/`: `objective_tokens!` accepts a machine that stores plain values or view-wrapped permissions and
   refuses one that stores a permission.
-- `atomics/closable_count/`: the closable count's specification does not prove `false` after a close, and a thread that
-  has not seen the close cannot conclude it.
 - `trust/`: vstd's own `AtomicInvariant` takes any value; only the trust scan keeps it out of code outside this crate.

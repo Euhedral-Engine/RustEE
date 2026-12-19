@@ -23,9 +23,10 @@ pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 // `closed_at` is a persistent proof that one such entry is in the log. `state_log` records the state
 // (timestamp, closed, count) that every modification left, in the order the atomic holds them, and
 // `state_at` is a persistent proof that one such entry is in the log. `joined` holds one token per entry, with the
-// state it left. A call to close if empty brings a right it may spend, and `closed_if_empty` holds one token per right
-// spent. `authority`, kept apart from the count, is needed to close whatever has entered, and `right_issuer`, kept
-// apart from both, to issue a right, so a call that may issue rights cannot close whatever has entered.
+// state it left. An entry spends a right to enter, and a call to close if empty brings a right it may spend;
+// `closed_if_empty` holds one token per such right spent. `authority`, kept apart from the count, is needed to close
+// whatever has entered, and `right_issuer`, kept apart from both, to issue a right, so a call that may issue rights
+// cannot close whatever has entered, and a call that may not cannot enter more than once per right it was given.
 // Every change of state is at a timestamp after every logged one, so it stands for a new message of the atomic.
 tokenized_state_machine!(CountMachine {
     fields {
@@ -67,6 +68,9 @@ tokenized_state_machine!(CountMachine {
 
         #[sharding(count)]
         pub closed_if_empty: nat,
+
+        #[sharding(count)]
+        pub enter_rights: nat,
     }
 
     // The count is exactly the entries that are in: it never includes one that left, and it is never
@@ -108,6 +112,7 @@ tokenized_state_machine!(CountMachine {
             init right_issuer = 0;
             init close_if_empty_rights = 0;
             init closed_if_empty = 0;
+            init enter_rights = 0;
         }
     }
 
@@ -116,6 +121,7 @@ tokenized_state_machine!(CountMachine {
         enter(t: nat) {
             require(after_all(pre.state_log, t));
             require(pre.count < 0x7fff_ffff_ffff_ffff);
+            remove enter_rights -= (1);
             add joined += { (t, pre.closed, (pre.count + 1) as nat) };
             update count = pre.count + 1;
             add entries += (1);
@@ -166,6 +172,13 @@ tokenized_state_machine!(CountMachine {
             add closed_if_empty += (1);
             update closed = true;
             update state_log = pre.state_log.insert((t, true, 0nat));
+        }
+    }
+
+    transition!{
+        issue_enter_right() {
+            update right_issuer = pre.right_issuer + 1;
+            add enter_rights += (1);
         }
     }
 
@@ -231,6 +244,9 @@ tokenized_state_machine!(CountMachine {
 
     #[inductive(close_if_empty)]
     fn close_if_empty_inductive(pre: Self, post: Self, t: nat) {}
+
+    #[inductive(issue_enter_right)]
+    fn issue_enter_right_inductive(pre: Self, post: Self) {}
 
     #[inductive(issue_close_if_empty_right)]
     fn issue_close_if_empty_right_inductive(pre: Self, post: Self) {}
@@ -628,5 +644,6 @@ euhedral_weak_memory::objective_tokens!(CountMachine {
     left,
     joined,
     close_if_empty_rights,
-    closed_if_empty
+    closed_if_empty,
+    enter_rights
 });

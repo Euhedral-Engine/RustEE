@@ -36,6 +36,7 @@ mod erased {
         pub type authority = ();
         pub type right_issuer = ();
         pub type close_if_empty_rights = ();
+        pub type enter_rights = ();
         pub type closed_if_empty = ();
     }
     pub(crate) type K = ();
@@ -156,6 +157,7 @@ impl ClosableCount {
             Tracked(issuer),
             _,
             _,
+            _,
         ) = CountMachine::Instance::initialize(t0);
         let ghost k: K = (atomic.loc(), instance.id(), t0);
         proof {
@@ -203,9 +205,12 @@ impl ClosableCount {
         Tracked(vs): Tracked<&mut ViewSeen>,
         Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
         Tracked(w): Tracked<Option<&CountMachine::closed_at>>,
+        Tracked(right): Tracked<CountMachine::enter_rights>,
     ) -> (entered: (bool, Tracked<CountMachine::entries>, Tracked<CountMachine::joined>))
         requires
             self.wf(),
+            right.instance_id() == self.id(),
+            right.count() == 1,
             seen is Some ==> w is Some && w->0.instance_id() == self.id() && w->0.element() == seen->0,
         ensures
             entered.1@.instance_id() == self.id(),
@@ -248,7 +253,7 @@ impl ClosableCount {
                     lemma_logged_means_closed(old_pt, log.value(), self.first(), tm, sw);
                 }
                 lemma_after_all(old_pt.hist(), old_slog, self.first(), tm);
-                let tracked (Tracked(e), Tracked(j)) = self.instance.borrow().enter((tm + 1) as nat, &closed, &mut count, &mut slog);
+                let tracked (Tracked(e), Tracked(j)) = self.instance.borrow().enter((tm + 1) as nat, &closed, &mut count, &mut slog, right);
                 entry = Some(e);
                 state = Some(j);
                 lemma_log_kept(old_pt, pt, log.value());
@@ -618,6 +623,28 @@ impl ClosableCount {
         (masked, Ghost(wt), Tracked(out), Tracked(state.tracked_unwrap()))
     }
 
+    /// A right to enter, for one call of `enter` or `enter_proved`: a call that cannot issue one cannot enter twice.
+    #[allow(dead_code, reason = "called by verified callers only")]
+    #[inline]
+    $($vis)* fn enter_right(&self) -> (right: Tracked<CountMachine::enter_rights>)
+        requires
+            self.wf(),
+        ensures
+            right@.instance_id() == self.id(),
+            right@.count() == 1,
+        opens_invariants [self.issuer_ns()]
+        no_unwind
+    {
+        let tracked mut right: Option<CountMachine::enter_rights> = None;
+        open_atomic_invariant!(self.issuer.borrow().inner() => issuer => {
+            proof {
+                let tracked r = self.instance.borrow().issue_enter_right(&mut issuer);
+                right = Some(r);
+            }
+        });
+        Tracked(right.tracked_unwrap())
+    }
+
     /// A right to close if empty, for one call of `close_if_empty` or `close_if_empty_proved`.
     #[allow(dead_code, reason = "called by verified callers only")]
     #[inline]
@@ -847,9 +874,12 @@ impl ClosableCount {
 
     /// Counts one entry in. `false` when the count is closed; that entry is not undone.
     #[verus_spec(entered =>
-        with Tracked(vs): Tracked<&mut ViewSeen> -> tokens: Tracked<(CountMachine::entries, CountMachine::joined)>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(right): Tracked<CountMachine::enter_rights>
+            -> tokens: Tracked<(CountMachine::entries, CountMachine::joined)>
         requires
             self.wf(),
+            right.instance_id() == self.id(),
+            right.count() == 1,
         ensures
             tokens@.0.instance_id() == self.id(),
             tokens@.0.count() == 1,
@@ -860,8 +890,7 @@ impl ClosableCount {
     )]
     #[inline]
     pub fn enter(&self) -> bool {
-        let entered =
-            verus_exec_expr! { self.enter_proved(Tracked(vs), Ghost(None), Tracked(None)) };
+        let entered = verus_exec_expr! { self.enter_proved(Tracked(vs), Ghost(None), Tracked(None), Tracked(right)) };
         proof_decl! { let tracked tokens = (entered.1.get(), entered.2.get()); }
         proof_with! { |= Tracked(tokens) }
         entered.0

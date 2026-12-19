@@ -14,24 +14,24 @@ test = "closable_count unit tests (enter and leave round trips); verus count_fit
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "external_body"
-count = 1
-items = "check_left"
-reason = "The debug check of the caller rule that a plain leave takes off at most what it entered. The plain leave and Leaving::add take entries on the caller's word: they require false, so verified code cannot call them, and build their entry tokens from that precondition."
-test = "closable_count unit tests (leave and guard round trips); asm parity with the unverified code; probes plain_leave_FAIL, forged_entry_closes_FAIL, forged_entry_leaves_FAIL"
+count = 2
+items = "padded_get; check_left"
+reason = "padded_get borrows the value a CachePadded wraps, which Verus cannot see into (specified with padded_inner); check_left is the debug assertion that a plain leave takes off at most what it entered, which a verified caller proves instead by passing its entry tokens. Both open no invariant."
+test = "closable_count unit tests (enter, leave and guard round trips) and the padded atomic tests, on the real CachePadded; asm parity with the unverified code; probes plain_leave_FAIL, forged_entry_closes_FAIL, forged_entry_leaves_FAIL"
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "view_new"
-count = 8
-items = "no_release: ReleaseViewSeen::new(); the public methods' ViewSeen::new()"
-reason = "A read-modify-write on the count publishes no view beyond its own, so it releases an empty view; a public method starts from the empty view, as it has no caller proof to take one from."
+count = 1
+items = "no_release: ReleaseViewSeen::new()"
+reason = "A read-modify-write on the count publishes no view beyond its own, so it releases an empty view. The public methods take the caller's view as a ghost argument and make none."
 test = "probe seqcst_cas_failure_relaxed_FAIL and the verified proofs of enter, leave and close"
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/verus/padding.rs"
 pattern = "external_body"
-count = 2
-items = "padded_get; the CachePadded view"
+count = 1
+items = "padded_inner, the CachePadded view (padded_get moved to closable_count.rs)"
 reason = "CachePadded is opaque to Verus; it is assumed to hand back the value it wraps."
 test = "the closable count and padded atomic unit tests, which run on the real CachePadded"
 
@@ -138,6 +138,54 @@ count = 25
 items = "the specification of the Relaxed orderings of the weak-memory atomics"
 reason = "A relaxed access is specified by the RC11 model, which forbids load buffering; rustc and LLVM do not promise that on AArch64. Any new Relaxed in a file the verifier reads must be listed, so a proof that starts to lean on it is seen."
 test = "probes acquire_load_sees_message_view_PASS and relaxed_load_does_not_see_message_view_FAIL show that the layer tells it from acquire"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+pattern = "verus_cfg"
+count = 7
+items = "the imports of the proof machine, the padding specs and vstd's InvariantPredicate; the plain build's erased module of unit aliases and its import; the two instances of the macro that holds the proved code"
+reason = "Code only one of the two builds compiles: imports of ghost items, and the reach of the proved methods (public under Verus, crate-private in the plain build, from the same macro body). The plain-only items are the erased module of `type X = ();` aliases, which the scan checks holds only those, its import and the crate-private macro instance."
+test = "trust scan a_plain_build_cannot_ship_other_code_beside_a_verified_twin; plain build, rustdoc JSON and asm parity against main"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/mod.rs"
+pattern = "verus_cfg"
+count = 2
+items = "mod verus; pub use verus::closable_count::CountMachine"
+reason = "The verus/ folder, which holds the proof machine and the specs of other types, is compiled only by Verus."
+test = "plain build and rustdoc JSON against main"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+pattern = "verus_cfg"
+count = 1
+items = "the Objective impl of AtomicPointsTo"
+reason = "Objective is an auto trait only under Verus; the plain build has the blanket impl in thread_view.rs."
+test = "objective audit"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/lib.rs"
+pattern = "verus_cfg"
+count = 2
+items = "the auto_traits and sized_hierarchy features; mod objective_auto"
+reason = "The vendored auto-trait definition of Objective needs nightly features, which only Verus's compiler enables."
+test = "plain build on the pinned toolchain"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/objective.rs"
+pattern = "verus_cfg"
+count = 3
+items = "assert_objective and the two cfgs objective_tokens! writes"
+reason = "The compile-time objectivity check and the token Objective impls exist only where Objective is an auto trait."
+test = "objective audit; probe objective_tokens_PASS"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+pattern = "verus_cfg"
+count = 13
+items = "the Verus-only imports, broadcast groups and Objective impls, and the plain build's Objective trait and blanket impl"
+reason = "The plain build's Objective is a trait every type has, so plain code compiles with the bound Verus checks; it defines no fn and so stands in for no verified one."
+test = "objective audit; trust scan (a negated cfg on a fn with a verified twin fails)"
 
 [[vendored]]
 file = "euhedral-weak-memory/src/thread_view.rs"

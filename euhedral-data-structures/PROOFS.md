@@ -11,45 +11,49 @@ one), so a proof that needed them would fail without them.
 
 ## Proven
 
-For a verified caller, which calls the methods that take and return proofs (`new_proved`, `enter_proved`,
-`leave_proved`, `close_proved`, `close_if_empty_proved` with a right from `close_if_empty_right`, `is_closed_proved`,
-`count_proved`, `Leaving::add_proved` and the rest named `*_proved`, public where Verus builds the crate), for every
-thread interleaving:
+The public methods of `ClosableCount` and `Leaving` carry their proved specifications: a verified caller passes the
+ghost arguments a method names after `with` and takes its ghost results with `proof_with!` (the probe
+`probes/cases/atomics/closable_count/verified_caller_PASS.rs` shows each call). The methods named `*_proved` are the
+same code with every ghost argument spelled out (a known view, a witness to take or return), public where Verus builds
+the crate. For every thread interleaving:
 
-- Once closed it stays closed. A caller that holds proof of the close reads `true` from `is_closed` and `false` from
-  `enter`.
-- An `enter` that returns `false` still counts until its `leave`; `enter` returns `true` exactly when the count it
-  joined was open.
+- Once closed it stays closed. A caller that holds proof of the close (from `close`, `close_if_empty`, `is_closed` or
+  `count`) reads `true` from `is_closed_proved` and `false` from `enter_proved`; the public `enter` and `is_closed` take
+  no such proof, so they state only what they saw.
+- `enter` returns `true` exactly when the count it joined was open, and an `enter` that returns `false` still counts
+  until its `leave`. Each `enter` spends one right to enter from `enter_right()`, and a method cannot make one for
+  itself (making one opens an invariant no count method may open), so a method that entered twice for one call does
+  not verify.
 - `count` returns the number of entries the count held at one point in its history, which is below 2^63, so it is never
   negative and does not include entries that had left by that point.
 - `close_if_empty` returns `true` exactly when this call closed the count, which it does only from open and empty; a
-  `false` means this call closed nothing. It never closes while the caller holds an entry or a proof of the close.
-- `leave` takes off exactly the entries its caller shows the tokens of, and only an `enter` makes those tokens, so
-  leaving more than entered is impossible. The plain `leave` and `Leaving::add` require `false` of verified code in any
-  crate, so no verified caller can reach them to leave entries it has no tokens for.
-- A count's invariants are in the namespaces it is built with (`new_proved` takes three distinct ones; `new()` uses 0,
-  1 and 2), so a caller that opens invariants of its own builds its count in other namespaces and calls it from inside
-  them.
-- The tokens a verified caller holds (entries, proofs of the close, states, receipts and rights to close if empty) are
-  objective, so they can be kept in an `ObjectiveInvariant`.
-
-The public methods are verified too: each calls its proved method and opens only the invariants that method opens, so
-`close_if_empty` cannot close a count that has entries in.
+  `false` means this call closed nothing, and it hands the caller's right to close if empty back. It never closes while
+  the caller holds an entry or a proof of the close, and it cannot take a second right for itself.
+- `leave`, `Leaving::add` and `Leaving::leave_now` take off exactly the entries whose tokens the caller hands over, and
+  only an `enter` makes those tokens, so leaving more than entered is impossible.
+- Each method declares the invariants it may open, and the proved ones (and the public ones except `leave` and
+  `Leaving::leave_now`) are `no_unwind`, so a caller can call them while it holds an invariant of its own open, in
+  another namespace (probes `nested_in_own_invariant_PASS.rs` and `nested_same_namespace_FAIL.rs`). A count's
+  invariants are in the namespaces it is built with (`new_proved` takes three distinct ones; `new()` uses 0, 1 and 2),
+  and a guard's in the one `Leaving::new` takes, distinct from the count's. The count's methods open only
+  `count_ns` (and `close` also `authority_ns`); `enter_right` and `close_if_empty_right` open only `issuer_ns`; a
+  guard's methods open only `held_ns` (and `leave_now` also `count_ns`), through the verified `NamespacedCell` of
+  `euhedral-weak-memory`. `leave` and `leave_now` are not `no_unwind`: the debug check that a plain caller left no more
+  than it entered can panic.
+- The tokens a verified caller holds (entries, rights to enter, proofs of the close, states, receipts and rights to
+  close if empty) are objective, so they can be kept in an `ObjectiveInvariant`.
 
 ## Trusted, not proven
 
-- The results of the public methods: `enter` and `close_if_empty` return a `bool`, `is_closed` a `bool` and `count` a
-  `u64` below 2^63 that no proof ties to the state the call read, as they return no token to name it. A verified caller
-  uses the proved methods instead. `enter` returning the opposite of what it saw, or `close_if_empty` returning the
-  opposite of what it did, still verifies; the tests `entries_count_in_and_out`, `close_if_empty_closes_only_at_zero`
-  and `a_refused_entry_is_not_undone_and_the_count_stays_closed` in `tests/closable_count.rs` cover them.
-- The caller's rules for the plain `leave` and `Leaving::add`: it leaves at most what it entered (debug builds check
-  it), and adds to a guard only entries it entered, once each.
+- The plain build compiles the bodies Verus verified, without their ghost code: `#[verus_spec]` hands a plain build its
+  function unchanged. Where Verus builds the crate it also writes, for each public method with a `verus_spec`, a copy
+  under the plain name marked `external_body` whose body is `requires(false); unimplemented!()`, for unverified code
+  that names the method; the verified body is renamed `_VERUS_VERIFIED_<name>` (Verus's `attr_rewrite.rs`,
+  `rewrite_unverified_func`). No verified caller can call such a copy, and no build runs it. They are the
+  `external_body` rows of `atomics::closable_count` in `verus-vir-trusted.toml`.
+- The caller's rules for plain callers, which pass no tokens: `leave` takes off at most what it entered (debug builds
+  check it), and a guard is given only entries its holder entered, once each.
 - Fewer than 2^63 entries are in at once.
-- A proved method's specification does not rule out an extra entry made inside it: the tokens of an entry can be
-  dropped unseen. The code has no such entry. Likewise `close_if_empty` may issue a right to close that it drops
-  unused; an unused right changes no state, so no test can see it.
-- The guard's methods name no invariants they open: the vstd cell that holds its entries declares none.
 - `CachePadded` hands back the value it wraps, and a dropped guard runs `drop` once.
 - The code `tokenized_state_machine!` writes for the count's state machine, which Verus trusts by design.
 
@@ -76,6 +80,7 @@ cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures 
 python3 scripts/verus/probes.py
 ```
 
-The probes in `probes/cases/` are verified callers in another crate, run with `--no-cheating`: the must-pass ones use
-the proved methods, and the must-fail ones try to forge entry tokens, leave without entering or give the count two
-equal namespaces.
+The probes in `probes/cases/atomics/closable_count/` are verified callers in another crate, run with
+`--no-cheating`: the must-pass ones call the public and proved methods, also from inside an invariant of their own, and
+the must-fail ones try to forge entry tokens, leave without entering, give the count two equal namespaces, open the
+count's namespace around a call, read the count without a view, or prove false from it.

@@ -36,7 +36,7 @@ fn use_count(c: &ClosableCount)
     opens_invariants [5int, 6int, 7int]
 {
     let tracked mut vs = ViewSeen::new();
-    let (_, Tracked(entry), _) = c.enter_proved(Tracked(&mut vs), Ghost(None), Tracked(None));
+    let (_, Tracked(entry), _) = c.enter_proved(Tracked(&mut vs), Ghost(None), Tracked(None), c.enter_right());
     let _ = c.leave_proved(1, Tracked(&mut vs), Tracked(entry));
     let right = c.close_if_empty_right();
     let _ = c.close_if_empty_proved(Tracked(&mut vs), Tracked(None), Ghost(None), Tracked(None), right);
