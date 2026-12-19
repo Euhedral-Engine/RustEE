@@ -34,9 +34,12 @@ The crate holds specifications: Verus checks code against them but not the speci
   resolution. The CI `verus` job verifies each crate with `--log vir` and runs `scripts/verus/vir_trust.py` on the logs
   (of every crate the list names, every crate logged and every workspace crate whose manifest sets `verify = true`; one
   with no row fails), which counts every external body, external specification (of another crate's function too, under
-  the crate that wrote it), `assume`, `Objective` impl, relaxed ordering and view made from nothing, and fails on any difference from the list or on a missing or empty log. A renamed import, a macro or an
-  attribute-style function cannot hide a use from it. It cannot see the body of a function Verus does not check (an
-  `assume` inside an external body), code Verus does not read at all, or which item of a module a use belongs to.
+  the crate that wrote it), `assume`, `Objective` impl, relaxed ordering and view made from nothing, per module and
+  per item that holds it (`Objective` impls per module only: the VIR names them by number), and fails on any
+  difference from the list or on a missing or empty log. A renamed import, a macro or an attribute-style function
+  cannot hide a use from it. What it cannot see, the text scan counts per file: a trusted spelling inside an external
+  body or in code Verus does not read (every token is counted, wherever it is), and the type of each `Objective` impl
+  (an `[[objective_for]]` table per type, so swapping one type for another fails).
 - `scripts/verus/objective_audit.py` checks that every vstd and workspace type that can hold a permission or a view is
   classified in `objective-audit.txt`, and that no crate but this one writes an `Objective` impl by hand, under any
   imported name. It reads type declarations by pattern, so it is a review aid: the compiler's `Objective` bound is the

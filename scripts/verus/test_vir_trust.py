@@ -84,11 +84,34 @@ class VirTrust(unittest.TestCase):
 
     def test_the_inventory_rejects_unknown_keys_and_patterns(self):
         entry = '[[trusted]]\ncrate = "c"\nmodule = "m"\npattern = "{}"\ncount = 1\nreason = "r"\n'
-        self.assertEqual(vir_trust.read_inventory(entry.format("assume")), {("c", "m", "assume"): 1})
-        with self.assertRaises(ValueError):
-            vir_trust.read_inventory(entry.format("bogus"))
-        with self.assertRaises(ValueError):
-            vir_trust.read_inventory(entry.format("assume") + 'items = "x"\n')
+        items = {}
+        self.assertEqual(
+            vir_trust.read_inventory(entry.format("assume") + "items = { f = 1 }\n", items), {("c", "m", "assume"): 1}
+        )
+        self.assertEqual(items, {("c", "m", "assume"): {"f": 1}})
+        self.assertEqual(vir_trust.read_inventory(entry.format("objective_impl")), {("c", "m", "objective_impl"): 1})
+        for bad in (
+            entry.format("bogus") + "items = { f = 1 }\n",
+            entry.format("assume"),
+            entry.format("assume") + 'items = "x"\n',
+            entry.format("assume") + "items = { f = 2 }\n",
+            entry.format("objective_impl") + "items = { f = 1 }\n",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                vir_trust.read_inventory(bad)
+
+    def test_a_use_moved_to_another_item_of_its_module_fails(self):
+        by_item = {}
+        found, _ = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE, by_item)
+        listed = {(CRATE, module, pattern): count for (module, pattern), count in found.items()}
+        items = {(CRATE, module, pattern): dict(names) for (module, pattern), names in by_item.items()}
+        self.assertEqual(vir_trust.check({CRATE: PLANTED}, listed, items=items), [])
+        key = (CRATE, MODULE, "external_body")
+        (name, count), = items[key].items()
+        items[key] = {"some_other_item": count}
+        problems = vir_trust.check({CRATE: PLANTED}, listed, items=items)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertTrue(all("external_body" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

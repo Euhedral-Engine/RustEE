@@ -2,6 +2,8 @@
 # external specification, an objective declaration) outside the Verus-checked code, one table per file and
 # pattern with the count of uses. tests/verus_trust.rs fails on a use that is not listed and on an entry that
 # lists more than exists, and checks the pinned hash of each vendored file. Change it only with a reason a reviewer can read.
+# A [[plain_only]] table lists an item only a plain build compiles, and an [[objective_for]] table the type of an
+# `Objective` impl, each by its header (its tokens joined by spaces).
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
@@ -216,6 +218,78 @@ file = "euhedral-weak-memory/src/thread_view.rs"
 item = "unsafe impl < T : ? Sized > Objective for T"
 count = 1
 reason = "Every type is objective in the plain build, where nothing is ghost; the bound is checked only by Verus."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "AtomicPointsTo < T >"
+count = 1
+reason = "The history of an atomic location holds values and views written into it, not a thread's view."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/objective.rs"
+item = "$ machine :: $ token"
+count = 1
+reason = "Each token of a machine given to objective_tokens!, which first checks with assert_objective that the machine's state holds no permission or view."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "$ a"
+count = 1
+reason = "Each primitive type that declare_primitive_is_objective! is called with in the same file (bool, char, (), the integers, int, nat, str): plain values."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "( A , B )"
+count = 1
+reason = "A pair of objective types."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "Option < T >"
+count = 1
+reason = "An option of an objective type."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "T"
+count = 1
+reason = "The plain build's blanket impl, where no permission or view exists (outside the Verus cfg)."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "ViewAt < T >"
+count = 1
+reason = "A value tied to the view it was seen at, which names that view rather than holding a thread's view."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "algebra :: Resource < RA >"
+count = 1
+reason = "A ghost resource of a resource algebra: shared ghost state, not a thread's view."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "pcm :: Resource < P >"
+count = 1
+reason = "A ghost resource of a PCM: shared ghost state, not a thread's view."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "proof_fn < a , F > ( tracked p : P , ) - > tracked Q"
+count = 1
+reason = "A proof function from an objective type to an objective type."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "vstd :: resource :: ghost_var :: GhostVar < T >"
+count = 1
+reason = "A ghost variable: shared ghost state, not a thread's view."
+
+[[objective_for]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "vstd :: resource :: ghost_var :: GhostVarAuth < T >"
+count = 1
+reason = "The authority of a ghost variable: shared ghost state, not a thread's view."
 
 [[vendored]]
 file = "euhedral-weak-memory/src/thread_view.rs"

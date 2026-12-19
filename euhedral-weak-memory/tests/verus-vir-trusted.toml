@@ -1,9 +1,10 @@
 # The trusted items of the Verus proofs as Verus itself sees them: per module of each verified crate, the uses of each
 # construct that adds trust, counted in the crate's VIR (its code after macro expansion and name resolution) by
 # scripts/verus/vir_trust.py, which the CI verus job runs on the log of the run that verified the crate. The check fails
-# on a use not listed, on a count that differs and on a listed use that is gone. tests/verus-trusted.toml lists the same
-# trust by source file and spelling; this list catches what a spelling hides. Change it only with a reason a reviewer
-# can read.
+# on a use not listed, on a count that differs, on a listed use that is gone and on a use that moved to another item
+# of its module (each entry's `items` table: the count held by each item, by name; not for `objective_impl`, which
+# the VIR names only by number). tests/verus-trusted.toml lists the same trust by source file and spelling; this list
+# catches what a spelling hides. Change it only with a reason a reviewer can read.
 
 [[trusted]]
 crate = "euhedral_weak_memory"
@@ -12,12 +13,56 @@ pattern = "external_body"
 count = 191
 reason = "The weak-memory atomics and their axioms (an axiom fn has no body Verus checks), written once per integer type by the layer's macro: the operations the hardware provides, specified by their ensures clauses (verus-trusted.toml lists them by file)."
 
+[trusted.items]
+"compare_exchange" = 11
+"compare_exchange_weak" = 11
+"disjoint" = 1
+"fence_acquire" = 1
+"fence_release" = 1
+"fetch_add_wrapping" = 10
+"fetch_and" = 11
+"fetch_max" = 10
+"fetch_min" = 10
+"fetch_nand" = 11
+"fetch_or" = 11
+"fetch_sub_wrapping" = 10
+"fetch_xor" = 11
+"get_timestamp" = 1
+"get_timestamp_loc" = 1
+"get_timestamp_monotonic" = 1
+"hist" = 1
+"load" = 11
+"loc" = 12
+"new" = 11
+"new_incl" = 11
+"store" = 11
+"store_mut" = 11
+"swap" = 11
+
 [[trusted]]
 crate = "euhedral_weak_memory"
 module = "euhedral_weak_memory::atomic_weak::weak_atomic_types"
 pattern = "relaxed"
 count = 207
 reason = "The atomics' specifications say what each ordering gives, Relaxed included, once per integer type and operation; they follow RC11, which forbids load buffering (README of euhedral-weak-memory)."
+
+[trusted.items]
+"compare_exchange" = 22
+"compare_exchange_weak" = 22
+"fetch_add_wrapping" = 10
+"fetch_and" = 11
+"fetch_max" = 10
+"fetch_min" = 10
+"fetch_nand" = 11
+"fetch_or" = 11
+"fetch_sub_wrapping" = 10
+"fetch_xor" = 11
+"load" = 22
+"store" = 22
+"store_mut" = 22
+"swap" = 11
+"update_fail" = 1
+"update_success" = 1
 
 [[trusted]]
 crate = "euhedral_weak_memory"
@@ -33,6 +78,28 @@ pattern = "external_body"
 count = 32
 reason = "The views and their axioms: the thread's view is a fact of the model, not of the code (vendored, pinned in verus-trusted.toml)."
 
+[trusted.items]
+"apply_fn_inner" = 1
+"clone" = 1
+"contains" = 1
+"contains_anti_sym" = 1
+"contains_refl" = 1
+"contains_strict" = 1
+"contains_strict_contains" = 1
+"contains_trans" = 1
+"empty" = 1
+"into_inner" = 1
+"join" = 4
+"join_assoc" = 1
+"join_comm" = 1
+"join_contains" = 1
+"join_identity" = 1
+"join_tup_inner" = 1
+"new" = 4
+"thread_view" = 4
+"value" = 1
+"weaken" = 4
+
 [[trusted]]
 crate = "euhedral_weak_memory"
 module = "euhedral_weak_memory::thread_view"
@@ -47,12 +114,19 @@ pattern = "view_new"
 count = 2
 reason = "The view constructors' own uses inside the layer."
 
+[trusted.items]
+"apply_fn" = 1
+"new_incl" = 1
+
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::closable_count"
 pattern = "assume"
 count = 1
 reason = "enter_proved: fewer than 2^63 entries are in at once (a caller rule in PROOFS.md)."
+
+[trusted.items]
+"enter_proved" = 1
 
 [[trusted]]
 crate = "euhedral_data_structures"
@@ -61,12 +135,30 @@ pattern = "external_body"
 count = 12
 reason = "check_left, the debug check that a plain leave takes off at most what it entered; padded_get, which borrows the value a CachePadded wraps; and the ten plain-name copies #[verus_spec] writes for the public methods with ghost arguments (ClosableCount::enter, leave, close, close_if_empty, is_closed, count; Leaving::new, add, leave_now, keep): each copy's body is requires(false); unimplemented!(), so no verified caller can call it, and the plain build compiles the verified body instead (see PROOFS.md)."
 
+[trusted.items]
+"add" = 1
+"check_left" = 1
+"close" = 1
+"close_if_empty" = 1
+"count" = 1
+"enter" = 1
+"is_closed" = 1
+"keep" = 1
+"leave" = 1
+"leave_now" = 1
+"new" = 1
+"padded_get" = 1
+
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::closable_count"
 pattern = "view_new"
 count = 2
 reason = "new_proved takes the view PAtomicWeakI64::new returns for the new atomic, and a read-modify-write releases the empty view (no_release). The public methods take the caller's view as a ghost argument."
+
+[trusted.items]
+"new_proved" = 1
+"no_release" = 1
 
 [[trusted]]
 crate = "euhedral_data_structures"
@@ -82,12 +174,49 @@ pattern = "assume"
 count = 6
 reason = "Written by tokenized_state_machine! in the property checks it generates (entries_bounded, count_covers, witness_logged): Verus trusts the macro to state each transition's effect."
 
+[trusted.items]
+"count_covers_asserts" = 2
+"entries_bounded_asserts" = 2
+"witness_logged_asserts" = 2
+
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::closable_count::CountMachine"
 pattern = "external_body"
 count = 94
 reason = "The token methods tokenized_state_machine! writes; Verus trusts the macro, which proves each transition preserves the machine's invariant."
+
+[trusted.items]
+"agree" = 6
+"arbitrary" = 14
+"clone" = 6
+"close" = 1
+"close_if_empty" = 1
+"count" = 5
+"count_covers" = 1
+"element" = 3
+"enter" = 1
+"entries_bounded" = 1
+"id" = 1
+"initialize" = 1
+"instance_id" = 14
+"issue_close_if_empty_right" = 1
+"issue_enter_right" = 1
+"join" = 5
+"leave" = 1
+"lemma_msg_count_fits" = 1
+"lemma_msg_count_is_the_entries" = 1
+"lemma_msg_states_are_logged" = 1
+"lemma_msg_witnesses_are_logged" = 1
+"no_entries" = 1
+"no_left" = 1
+"record_closed" = 1
+"split" = 5
+"unique" = 6
+"value" = 6
+"weaken_shared" = 5
+"witness_logged" = 1
+"witness_state" = 1
 
 [[trusted]]
 crate = "euhedral_data_structures"
@@ -96,12 +225,38 @@ pattern = "external_body"
 count = 11
 reason = "Generated by tokenized_state_machine! (one per transition and the initializer)."
 
+[trusted.items]
+"close" = 1
+"close_if_empty" = 1
+"enter" = 1
+"initialize" = 1
+"issue_close_if_empty_right" = 1
+"issue_enter_right" = 1
+"leave" = 1
+"no_entries" = 1
+"no_left" = 1
+"record_closed" = 1
+"witness_state" = 1
+
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::closable_count::CountMachine::take_step"
 pattern = "external_body"
 count = 11
 reason = "Generated by tokenized_state_machine! (one per transition and the initializer)."
+
+[trusted.items]
+"close" = 1
+"close_if_empty" = 1
+"enter" = 1
+"initialize" = 1
+"issue_close_if_empty_right" = 1
+"issue_enter_right" = 1
+"leave" = 1
+"no_entries" = 1
+"no_left" = 1
+"record_closed" = 1
+"witness_state" = 1
 
 [[trusted]]
 crate = "euhedral_data_structures"
@@ -110,6 +265,9 @@ pattern = "external_body"
 count = 1
 reason = "CachePadded is opaque to Verus: its view, padded_inner, is assumed to be the value it wraps (padded_get, which reads it, is in closable_count)."
 
+[trusted.items]
+"padded_inner" = 1
+
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::padding"
@@ -117,9 +275,15 @@ pattern = "fn_specification"
 count = 1
 reason = "ex_cache_padded_new specifies CachePadded::new as wrapping its argument."
 
+[trusted.items]
+"new" = 1
+
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::padding"
 pattern = "type_specification"
 count = 1
 reason = "ExCachePadded lets Verus name CachePadded."
+
+[trusted.items]
+"CachePadded" = 1

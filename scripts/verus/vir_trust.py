@@ -19,14 +19,15 @@ named in the inventory and counts, per module of that crate, each use of a const
 
 Spelling does not matter here: a renamed import, a path in angle brackets, a call through a reference or a macro all
 reach the VIR as the item they resolve to. The inventory lists `crate`, `module`, `pattern` and `count` (and a
-`reason`) for every pair with a use, and the check fails on a use it does not list, on a listed count that differs and
-on a listed pair with no use. It fails closed: the crates it checks are those the inventory names, those with a
+`reason`) for every pair with a use, and `items`, the count held by each item of the module (by its name), for every
+pattern but `objective_impl`, whose impls the VIR names only by number. The check fails on a use it does not list, on
+a listed count that differs, on a listed pair with no use and on a use moved from one item of a module to another. It fails closed: the crates it checks are those the inventory names, those with a
 directory in the log directory and every workspace member whose manifest sets `[package.metadata.verus] verify = true`;
 a crate whose log is missing or holds none of the crate's own functions fails, and so does a crate with no row in the
 inventory, so neither a run that did not write a log nor a newly verified crate can pass unseen.
 
 What VIR does not show stays with the text scan (tests/verus_trust.rs): code marked `#[verifier::external]`, which
-Verus skips, and the source a vendored file pins.
+Verus skips, the source a vendored file pins, what an external body holds, and which type each `Objective` impl is for.
 
 Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as in the inventory)
 """
@@ -175,15 +176,25 @@ def uses_in_body(function, views):
     return found
 
 
-def crate_uses(items, crate):
-    """(module, pattern) -> count for the crate's own items, and how many of its functions the log holds."""
+def last(path):
+    """The last segment of a VIR path: the name of the item it holds."""
+    return module_name(path).rsplit("::", 1)[-1]
+
+
+def crate_uses(items, crate, by_item=None):
+    """(module, pattern) -> count for the crate's own items, and how many of its functions the log holds. `by_item`, a
+    dict, gets (module, pattern) -> {item name: count} for every pattern but `objective_impl` (the VIR names an
+    `Objective` impl only by its number in the module)."""
     views = view_constructors(items)
     counts = {}
     functions = 0
 
-    def add(module, pattern, count=1):
+    def add(module, pattern, count=1, item=None):
         key = (module_name(module), pattern)
         counts[key] = counts.get(key, 0) + count
+        if by_item is not None and item is not None:
+            names = by_item.setdefault(key, {})
+            names[item] = names.get(item, 0) + count
 
     own = crate + "::"
     for item in items:
@@ -196,24 +207,24 @@ def crate_uses(items, crate):
                 proxy = field(function, ":proxy")
                 if isinstance(proxy, list) and len(proxy) == 3 and proxy[0] == "@" and isinstance(proxy[2], str):
                     if proxy[2].startswith(own):
-                        add(proxy[2].rsplit("::", 1)[0], "fn_specification")
+                        add(proxy[2].rsplit("::", 1)[0], "fn_specification", item=last(path))
                 continue
             if path is None:
                 continue
             functions += 1
             module = field(function, ":owning_module")
             if field(field(function, ":attrs") or [], ":is_external_body") == "true":
-                add(module, "external_body")
+                add(module, "external_body", item=last(path))
             if field(function, ":proxy") not in (None, "None"):
-                add(module, "fn_specification")
+                add(module, "fn_specification", item=last(path))
             for pattern, count in uses_in_body(function, views).items():
-                add(module, pattern, count)
+                add(module, pattern, count, item=last(path))
             continue
         datatype = spanned(item, "Datatype")
         if datatype is not None:
             module = field(datatype, ":owning_module")
             if isinstance(module, str) and module.startswith(own) and field(datatype, ":proxy") not in (None, "None"):
-                add(module, "type_specification")
+                add(module, "type_specification", item=last(field(datatype, ":name")[2]))
             continue
         if isinstance(item, list) and len(item) == 3 and item[0] == "trait_impl" and item[2] == OBJECTIVE:
             if item[1].startswith(own):
@@ -221,19 +232,29 @@ def crate_uses(items, crate):
     return counts, functions
 
 
-def read_inventory(text):
-    """(crate, module, pattern) -> count from the inventory, checking each entry's keys."""
+def read_inventory(text, items=None):
+    """(crate, module, pattern) -> count from the inventory, checking each entry's keys. `items`, a dict, gets
+    (crate, module, pattern) -> {item name: count}: every entry but an `objective_impl` one names the items that hold
+    its uses, as a table of counts that add up to its count."""
     listed = {}
     for at, entry in enumerate(tomllib.loads(text).get("trusted", [])):
         keys = set(entry)
-        if keys != {"crate", "module", "pattern", "count", "reason"}:
-            raise ValueError(f"entry {at + 1}: keys must be crate, module, pattern, count and reason, not {sorted(keys)}")
+        named = entry.get("pattern") != "objective_impl"
+        want = {"crate", "module", "pattern", "count", "reason"} | ({"items"} if named else set())
+        if keys != want:
+            raise ValueError(f"entry {at + 1}: keys must be {', '.join(sorted(want))}, not {sorted(keys)}")
         if entry["pattern"] not in PATTERNS:
             raise ValueError(f"entry {at + 1}: unknown pattern `{entry['pattern']}`")
         key = (entry["crate"], entry["module"], entry["pattern"])
         if key in listed:
             raise ValueError(f"entry {at + 1}: {key} is listed twice")
         listed[key] = entry["count"]
+        if named:
+            table = entry["items"]
+            if not isinstance(table, dict) or sum(table.values()) != entry["count"]:
+                raise ValueError(f"entry {at + 1}: `items` must be a table of counts that add up to `count`")
+            if items is not None:
+                items[key] = table
     return listed
 
 
@@ -249,9 +270,10 @@ def verified_members(root):
     return found
 
 
-def check(logs, listed, crates=()):
+def check(logs, listed, crates=(), items=None):
     """The problems found comparing each crate's log with the inventory (logs: crate -> log text or None), for the
-    crates the inventory names, the crates with a log and `crates`."""
+    crates the inventory names, the crates with a log and `crates`; with `items` (as `read_inventory` fills it), also
+    which item holds each use."""
     problems = []
     named = {crate for crate, _, _ in listed}
     for crate in sorted(named | set(logs) | set(crates)):
@@ -262,7 +284,8 @@ def check(logs, listed, crates=()):
         if not text:
             problems.append(f"{crate}: no VIR log, or an empty one: the check cannot see what Verus checked")
             continue
-        found, functions = crate_uses(parse(text), crate)
+        by_item = {}
+        found, functions = crate_uses(parse(text), crate, by_item)
         if functions == 0:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
             continue
@@ -275,6 +298,16 @@ def check(logs, listed, crates=()):
         for (listed_crate, module, pattern), want in sorted(listed.items()):
             if listed_crate == crate and (module, pattern) not in found:
                 problems.append(f"{module}: {INVENTORY.name} lists {want} use(s) of `{pattern}`, but there are none")
+        for (module, pattern), names in sorted(by_item.items()):
+            if items is None or (module, pattern) not in found or (crate, module, pattern) not in listed:
+                continue
+            want = items.get((crate, module, pattern), {})
+            for item in sorted(set(names) | set(want)):
+                if names.get(item, 0) != want.get(item, 0):
+                    problems.append(
+                        f"{module}: `{item}` holds {names.get(item, 0)} use(s) of `{pattern}`, "
+                        f"but {INVENTORY.name} lists {want.get(item, 0)}"
+                    )
     return problems
 
 
@@ -282,14 +315,15 @@ def main(argv):
     if len(argv) != 1:
         raise SystemExit(__doc__)
     directory = pathlib.Path(argv[0])
-    listed = read_inventory(INVENTORY.read_text())
+    items = {}
+    listed = read_inventory(INVENTORY.read_text(), items)
     crates = verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
     logs = {}
     for crate in {crate for crate, _, _ in listed} | logged | crates:
         log = directory / crate / "crate.vir"
         logs[crate] = log.read_text() if log.is_file() else None
-    problems = check(logs, listed, crates)
+    problems = check(logs, listed, crates, items)
     for problem in problems:
         print(f"FAIL {problem}")
     if not problems:

@@ -255,16 +255,7 @@ fn trust_uses(tokens: &[Token], verus_names: &BTreeSet<String>) -> Vec<(&'static
     let reads_verus = tokens.iter().any(|t| {
         verus_names.contains(&t.text) || t.text == "verus_verify" || t.text == "verus_spec"
     });
-    // `Objective` and the names a `use ... as` gives it, so a renamed impl is still counted.
-    let mut objective = BTreeSet::from(["Objective"]);
-    for i in 0..tokens.len() {
-        if is(tokens, i, "Objective")
-            && is(tokens, i + 1, "as")
-            && let Some(alias) = tokens.get(i + 2)
-        {
-            objective.insert(alias.text.as_str());
-        }
-    }
+    let objective = objective_names(tokens);
     for (i, token) in tokens.iter().enumerate() {
         let line = token.line;
         let word = token.text.as_str();
@@ -343,14 +334,52 @@ fn trust_uses(tokens: &[Token], verus_names: &BTreeSet<String>) -> Vec<(&'static
         {
             found.push(("view_new", line));
         }
-        if objective.contains(word)
-            && is(tokens, i + 1, "for")
-            && !(i > 0 && is(tokens, i - 1, "!"))
-        {
+        if is_objective_impl(tokens, i, &objective) {
             found.push(("objective_impl", line));
         }
     }
     found
+}
+
+/// `Objective` and the names a `use ... as` gives it, so a renamed impl is still counted.
+fn objective_names(tokens: &[Token]) -> BTreeSet<&str> {
+    let mut names = BTreeSet::from(["Objective"]);
+    for i in 0..tokens.len() {
+        if is(tokens, i, "Objective")
+            && is(tokens, i + 1, "as")
+            && let Some(alias) = tokens.get(i + 2)
+        {
+            names.insert(alias.text.as_str());
+        }
+    }
+    names
+}
+
+/// Whether token `i` is the trait of a positive `Objective` impl (`Objective for`, not `!Objective for`).
+fn is_objective_impl(tokens: &[Token], i: usize, names: &BTreeSet<&str>) -> bool {
+    names.contains(tokens[i].text.as_str())
+        && is(tokens, i + 1, "for")
+        && !(i > 0 && is(tokens, i - 1, "!"))
+}
+
+/// The pattern under which the scan counts each `Objective` impl by the type it is for, so that swapping the type of
+/// an impl for another (the count per file unchanged) still fails.
+const OBJECTIVE_FOR: &str = "objective_for";
+
+/// The type of each `Objective` impl in a file: its tokens joined by spaces, from after `for` to `{` or `where`.
+fn objective_types(tokens: &[Token]) -> Vec<String> {
+    let names = objective_names(tokens);
+    (0..tokens.len())
+        .filter(|&i| is_objective_impl(tokens, i, &names))
+        .map(|i| {
+            tokens[i + 2..]
+                .iter()
+                .take_while(|t| t.text != "{" && t.text != "where")
+                .map(|t| t.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
 }
 
 /// The names that only `euhedral-weak-memory` may use or write. (`vstd::atomic` has the sequentially consistent atomics.)
@@ -563,20 +592,25 @@ struct Manifest {
     vendored: Vec<Pin>,
 }
 
-/// Reads the manifest: `[[trusted]]`, `[[plain_only]]` and `[[vendored]]` tables of `key = "text"` and `count = N`
-/// lines, and nothing else. A `[[plain_only]]` table (`file`, `item`, `count`, `reason`) lists an item only a plain build
-/// compiles by its header, as the entry of pattern `plain_only <header>`.
+/// Reads the manifest: `[[trusted]]`, `[[plain_only]]`, `[[objective_for]]` and `[[vendored]]` tables of
+/// `key = "text"` and `count = N` lines, and nothing else. A `[[plain_only]]` or `[[objective_for]]` table (`file`,
+/// `item`, `count`, `reason`) lists an item by its header (an item only a plain build compiles; the type of an
+/// `Objective` impl), as the entry of pattern `plain_only <header>` or `objective_for <header>`.
 fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
     let mut in_pin = false;
-    let mut plain = false;
+    let mut header: Option<&str> = None;
     for (number, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line == "[[trusted]]" || line == "[[plain_only]]" {
-            plain = line == "[[plain_only]]";
+        if line == "[[trusted]]" || line == "[[plain_only]]" || line == "[[objective_for]]" {
+            header = match line {
+                "[[plain_only]]" => Some(PLAIN_ONLY),
+                "[[objective_for]]" => Some(OBJECTIVE_FOR),
+                _ => None,
+            };
             manifest.trusted.push(Entry::default());
             in_pin = false;
             continue;
@@ -618,10 +652,13 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
             .ok_or(format!("{at}: `{key}` is not a quoted string"))?;
-        if plain && key == "item" {
-            entry.pattern = format!("{PLAIN_ONLY} {text}");
+        if let Some(kind) = header
+            && key == "item"
+        {
+            entry.pattern = format!("{kind} {text}");
             continue;
         }
+        let plain = header.is_some();
         let field = match key {
             "file" => &mut entry.file,
             "pattern" if !plain => &mut entry.pattern,
@@ -789,7 +826,9 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
     let mut listed: BTreeMap<(String, String), usize> = BTreeMap::new();
     for e in entries {
         let key = (e.file.clone(), e.pattern.clone());
-        let plain = e.pattern.starts_with(PLAIN_ONLY);
+        let plain = [PLAIN_ONLY, OBJECTIVE_FOR]
+            .iter()
+            .any(|kind| e.pattern.starts_with(&format!("{kind} ")));
         if !plain && !TRUST_PATTERNS.contains(&e.pattern.as_str()) {
             problems.push(format!("{}: unknown pattern `{}`", e.file, e.pattern));
         }
@@ -1211,6 +1250,11 @@ fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), 
         for (header, _) in plain_only {
             *uses
                 .entry((path.clone(), format!("{PLAIN_ONLY} {header}")))
+                .or_default() += 1;
+        }
+        for header in objective_types(tokens) {
+            *uses
+                .entry((path.clone(), format!("{OBJECTIVE_FOR} {header}")))
                 .or_default() += 1;
         }
         for (pattern, _) in trust_uses(tokens, &verus) {
@@ -1761,5 +1805,34 @@ fn each_item_only_a_plain_build_compiles_is_counted_by_its_header() {
         problems.iter().filter(|p| p.contains(PLAIN_ONLY)).count(),
         3,
         "each unlisted header is reported, the listed one is not: {problems:?}"
+    );
+}
+
+#[test]
+fn each_objective_impl_is_counted_by_the_type_it_is_for() {
+    let file = "euhedral-weak-memory/src/x.rs";
+    let listed = "unsafe impl<T> Objective for Plain<T> {}\nimpl !Objective for View {}\n";
+    let manifest = "[[objective_for]]\nfile = \"euhedral-weak-memory/src/x.rs\"\nitem = \"Plain < T >\"\ncount = 1\n\
+                    reason = \"r\"\n[[trusted]]\nfile = \"euhedral-weak-memory/src/x.rs\"\npattern = \"objective_impl\"\n\
+                    count = 1\nitems = \"i\"\nreason = \"r\"\ntest = \"t\"\n";
+    let entries = parse_manifest(manifest).unwrap().trusted;
+    let (_, uses) = scan(&one(file, listed));
+    assert_eq!(manifest_problems(&entries, &uses), Vec::<String>::new());
+    // The same count of impls in the file, for another type: only the type tells them apart.
+    let swapped = "use a::Objective as Obj;\nunsafe impl<T> Obj for Holds<T> where T: Sized {}\nimpl !Objective for View {}\n";
+    let (_, uses) = scan(&one(file, swapped));
+    let problems = manifest_problems(&entries, &uses);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("objective_for Holds < T >")),
+        "{problems:?}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("objective_for Plain < T >")),
+        "{problems:?}"
     );
 }
