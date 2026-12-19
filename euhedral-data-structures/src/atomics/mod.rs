@@ -19,6 +19,10 @@ pub mod thread_random;
 
 pub use atomic_double::AtomicDouble;
 pub use closable_count::{ClosableCount, Leaving};
+/// The ghost state machine whose tokens the closable count's proved methods take and return, for verified callers;
+/// only where Verus builds the crate.
+#[cfg(verus_keep_ghost)]
+pub use closable_count_machine::{AUTHORITY_NS, COUNT_NS, CountMachine};
 pub use padded_atomic_double::PaddedAtomicDouble;
 pub use padded_atomic_double_array::PaddedAtomicDoubleArray;
 pub use padded_atomic_long::PaddedAtomicLong;

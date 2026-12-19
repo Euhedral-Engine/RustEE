@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Runs each probe case of euhedral-weak-memory alone through Verus and checks its outcome against its first line.
+"""Runs each probe case alone through Verus and checks its outcome against its first line.
+
+There are two suites: euhedral-weak-memory's, which tries to break the layer and the closable count compiled from its
+own files, and euhedral-data-structures', whose cases are verified callers of the count in another crate. The second
+runs with `--no-cheating`, so a case that verifies used no assumption or external body of its own.
 
 A case's first line is `// expect: verified` or `// expect: error <text>`, where <text> is the whole first error line
 Verus or rustc reports, and the error must point into the case itself. The job fails when any outcome differs, so a must-fail case cannot pass for another reason.
@@ -11,8 +15,12 @@ import re
 import subprocess
 import sys
 
-PROBES = pathlib.Path(__file__).resolve().parents[2] / "euhedral-weak-memory" / "probes"
-SLOT = PROBES / "src" / "case.rs"
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+# Each suite: its crate and the `cargo verus` arguments it runs with.
+SUITES = [
+    (ROOT / "euhedral-weak-memory" / "probes", ["verify", "--locked", "--features", "verus"]),
+    (ROOT / "euhedral-data-structures" / "probes", ["focus", "--locked", "--", "--no-cheating"]),
+]
 
 
 def expectation(source):
@@ -40,14 +48,11 @@ def outcome(output):
     return "error", "no verification result in the output"
 
 
-def run(case):
+def run(probes, args, case):
     source = case.read_text()
     want, text = expectation(source)
-    SLOT.write_text(source)
-    done = subprocess.run(
-        ["cargo", "verus", "verify", "--locked", "--features", "verus"],
-        cwd=PROBES, capture_output=True, text=True, check=False,
-    )
+    (probes / "src" / "case.rs").write_text(source)
+    done = subprocess.run(["cargo", "verus", *args], cwd=probes, capture_output=True, text=True, check=False)
     got, line = outcome(done.stdout + done.stderr)
     ok = got == want and (want == "verified" or text == line)
     print(f"{'ok  ' if ok else 'FAIL'} {case.stem}: wanted {want} {text}; got {got} {line}".rstrip())
@@ -55,12 +60,20 @@ def run(case):
 
 
 def main(names):
-    cases = [PROBES / "cases" / f"{n}.rs" for n in names] or sorted((PROBES / "cases").glob("*.rs"))
-    try:
-        results = [run(c) for c in cases]
-    finally:
-        SLOT.unlink(missing_ok=True)
-    return 0 if all(results) else 1
+    results = []
+    found = set()
+    for probes, args in SUITES:
+        cases = sorted((probes / "cases").glob("*.rs"))
+        cases = [c for c in cases if not names or c.stem in names]
+        found.update(c.stem for c in cases)
+        try:
+            results += [run(probes, args, c) for c in cases]
+        finally:
+            (probes / "src" / "case.rs").unlink(missing_ok=True)
+    missing = set(names) - found
+    for name in sorted(missing):
+        print(f"FAIL {name}: no such case")
+    return 0 if all(results) and not missing else 1
 
 
 if __name__ == "__main__":

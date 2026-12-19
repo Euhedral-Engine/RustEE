@@ -40,6 +40,8 @@ use vstd::prelude::*;
 
 verus! {
 
+// Specifications only, so they exist only where Verus builds the crate.
+#[cfg(verus_keep_ghost)]
 #[verifier::external_type_specification]
 #[verifier::external_body]
 #[verifier::accept_recursive_types(T)]
@@ -48,6 +50,7 @@ pub struct ExCachePadded<T>(CachePadded<T>);
 /// The value a `CachePadded` wraps.
 pub uninterp spec fn padded_inner<T>(padded: CachePadded<T>) -> T;
 
+#[cfg(verus_keep_ghost)]
 #[verifier::external_fn_specification]
 pub const fn ex_cache_padded_new<T>(value: T) -> (padded: CachePadded<T>)
     ensures

@@ -14,6 +14,10 @@ use vstd::predicate::Predicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
+// The proved methods are public where Verus builds the crate, so verified callers in other crates can use them, and
+// crate-private in the plain build, whose public API they would otherwise change.
+macro_rules! closable_count {
+    ($($vis:tt)*) => {
 verus! {
 
 broadcast use group_view_history;
@@ -45,7 +49,7 @@ impl ClosableCount {
         &&& self.authority@.namespace() == AUTHORITY_NS
     }
 
-    pub(crate) closed spec fn id(&self) -> InstanceId {
+    $($vis)* closed spec fn id(&self) -> InstanceId {
         self.instance@.id()
     }
 
@@ -55,7 +59,7 @@ impl ClosableCount {
     }
 
     #[inline]
-    pub(crate) fn new_proved() -> (count: Self)
+    $($vis)* fn new_proved() -> (count: Self)
         ensures
             count.wf(),
     {
@@ -110,7 +114,7 @@ impl ClosableCount {
     /// call's increment left, which only that increment makes: the result says whether it is closed. A caller whose
     /// view holds a proof that the count was closed gets `false`, because the read-modify-write reads the newest value.
     #[inline]
-    pub(crate) fn enter_proved(
+    $($vis)* fn enter_proved(
         &self,
         Tracked(vs): Tracked<&mut ViewSeen>,
         Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
@@ -177,7 +181,7 @@ impl ClosableCount {
     /// Takes off the entries the `held` tokens stand for. Returns the value before, for the caller's
     /// debug check, and a receipt for the entries left, which only a leave makes.
     #[inline]
-    pub(crate) fn leave_proved(
+    $($vis)* fn leave_proved(
         &self,
         entries: u64,
         Tracked(vs): Tracked<&mut ViewSeen>,
@@ -239,7 +243,7 @@ impl ClosableCount {
     /// Closes the count whatever has entered. Returns a proof that the count was closed, with the timestamp
     /// and the caller's view then: a thread whose view has reached it reads closed.
     #[inline]
-    pub(crate) fn close_proved(&self, Tracked(vs): Tracked<&mut ViewSeen>)
+    $($vis)* fn close_proved(&self, Tracked(vs): Tracked<&mut ViewSeen>)
         -> (closed: (Ghost<(nat, ThreadView)>, Tracked<CountMachine::closed_at>))
         requires
             self.wf(),
@@ -298,7 +302,7 @@ impl ClosableCount {
     /// entry that is in, or when `seen` is a proof that the count was closed.
     #[allow(clippy::type_complexity, reason = "the result carries the proof pieces of the specification")]
     #[inline]
-    pub(crate) fn close_if_empty_proved(
+    $($vis)* fn close_if_empty_proved(
         &self,
         Tracked(vs): Tracked<&mut ViewSeen>,
         Tracked(held): Tracked<Option<&CountMachine::entries>>,
@@ -416,7 +420,7 @@ impl ClosableCount {
     /// A `true` returns a proof that the count was closed, with the caller's view then. A caller whose view has
     /// reached a proof that the count was closed gets `true`.
     #[inline]
-    pub(crate) fn is_closed_proved(
+    $($vis)* fn is_closed_proved(
         &self,
         Tracked(vs): Tracked<&mut ViewSeen>,
         Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
@@ -478,7 +482,7 @@ impl ClosableCount {
     /// below 2^63, and a closed state hands out a proof that the count was closed, with the caller's view then.
     #[allow(clippy::type_complexity, reason = "the result carries the proof pieces of the specification")]
     #[inline]
-    pub(crate) fn count_proved(&self, Tracked(vs): Tracked<&mut ViewSeen>)
+    $($vis)* fn count_proved(&self, Tracked(vs): Tracked<&mut ViewSeen>)
         -> (count: (u64, Ghost<(nat, ThreadView)>, Tracked<Option<CountMachine::closed_at>>, Tracked<CountMachine::state_at>))
         requires
             self.wf(),
@@ -526,7 +530,7 @@ impl ClosableCount {
 
     /// A right to close if empty, for one call of `close_if_empty_proved`.
     #[inline]
-    pub(crate) fn close_if_empty_right(&self) -> (right: Tracked<CountMachine::close_if_empty_rights>)
+    $($vis)* fn close_if_empty_right(&self) -> (right: Tracked<CountMachine::close_if_empty_rights>)
         requires
             self.wf(),
         ensures
@@ -544,7 +548,7 @@ impl ClosableCount {
         Tracked(right.tracked_unwrap())
     }
 
-    pub(crate) proof fn no_entries(tracked &self) -> (tracked entries: CountMachine::entries)
+    $($vis)* proof fn no_entries(tracked &self) -> (tracked entries: CountMachine::entries)
         ensures
             entries.instance_id() == self.id(),
             entries.count() == 0,
@@ -579,7 +583,7 @@ pub struct Leaving<'a> {
 }
 
 impl<'a> Leaving<'a> {
-    pub(crate) closed spec fn id(&self) -> InstanceId {
+    $($vis)* closed spec fn id(&self) -> InstanceId {
         self.count.id()
     }
 
@@ -589,7 +593,7 @@ impl<'a> Leaving<'a> {
     }
 
     #[inline]
-    pub(crate) fn new_proved(count: &'a ClosableCount) -> (leaving: Self)
+    $($vis)* fn new_proved(count: &'a ClosableCount) -> (leaving: Self)
         requires
             count.wf(),
         ensures
@@ -610,7 +614,7 @@ impl<'a> Leaving<'a> {
         non_shorthand_field_patterns,
         reason = "the verus macro writes struct patterns out in full"
     )]
-    pub(crate) fn add_proved(&self, entries: u64, Tracked(more): Tracked<CountMachine::entries>)
+    $($vis)* fn add_proved(&self, entries: u64, Tracked(more): Tracked<CountMachine::entries>)
         requires
             self.wf(),
             more.instance_id() == self.id(),
@@ -629,7 +633,7 @@ impl<'a> Leaving<'a> {
     }
 
     #[inline]
-    pub(crate) fn held_proved(&self) -> (entries: u64)
+    $($vis)* fn held_proved(&self) -> (entries: u64)
         requires
             self.wf(),
     {
@@ -647,7 +651,7 @@ impl<'a> Leaving<'a> {
         non_shorthand_field_patterns,
         reason = "the verus macro writes struct patterns out in full"
     )]
-    pub(crate) fn leave_now_proved(&self, Tracked(vs): Tracked<&mut ViewSeen>)
+    $($vis)* fn leave_now_proved(&self, Tracked(vs): Tracked<&mut ViewSeen>)
         -> (left: (u64, i64, Tracked<CountMachine::left>))
         requires
             self.wf(),
@@ -668,7 +672,7 @@ impl<'a> Leaving<'a> {
         non_shorthand_field_patterns,
         reason = "the verus macro writes struct patterns out in full"
     )]
-    pub(crate) fn keep_proved(&self) -> (kept: (u64, Tracked<CountMachine::entries>))
+    $($vis)* fn keep_proved(&self) -> (kept: (u64, Tracked<CountMachine::entries>))
         requires
             self.wf(),
         ensures
@@ -840,6 +844,13 @@ impl<'a> Leaving<'a> {
 }
 
 } // verus!
+    };
+}
+
+#[cfg(verus_keep_ghost)]
+closable_count!(pub);
+#[cfg(not(verus_keep_ghost))]
+closable_count!(pub(crate));
 
 impl Default for ClosableCount {
     fn default() -> Self {

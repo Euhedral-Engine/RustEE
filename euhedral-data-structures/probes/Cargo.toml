@@ -1,0 +1,21 @@
+# Verified callers of the closable count in another crate: Verus accepts or rejects each case in `cases/` as its first
+# line says (`scripts/verus/probes.py` runs them, with `--no-cheating`, so a case that passes used no trusted step of its
+# own). It is a workspace of its own, which only Verus builds, so the root workspace and Bazel never see it.
+[package]
+name = "data-structures-probes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+euhedral-data-structures = { path = "..", features = ["verus"] }
+euhedral-weak-memory = { path = "../../euhedral-weak-memory" }
+vstd = "=0.0.0-2026-12-13-1030"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+[package.metadata.verus]
+verify = true

@@ -799,9 +799,13 @@ fn members() -> Vec<String> {
         .collect()
 }
 
-/// The directories the scan does not read, by path from the workspace root: the probe cases, which Verus must reject.
+/// The directories the scan does not read, by path from the workspace root: the probe cases, which Verus must reject or
+/// checks with `--no-cheating`.
 /// Nothing else is skipped, whatever its name.
-const SKIPPED_DIRS: &[&str] = &["euhedral-weak-memory/probes"];
+const SKIPPED_DIRS: &[&str] = &[
+    "euhedral-weak-memory/probes",
+    "euhedral-data-structures/probes",
+];
 
 fn is_skipped(relative: &str) -> bool {
     SKIPPED_DIRS.contains(&relative)
