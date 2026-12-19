@@ -8,17 +8,14 @@ use crate::thread_view::{AcquireViewSeen, ReleaseViewSeen, ViewSeen};
 
 pub unsafe auto trait Objective {}
 
-impl !Objective for ViewSeen {
-
-}
-impl !Objective for AcquireViewSeen {
-
-}
-impl !Objective for ReleaseViewSeen {
-
-}
+impl !Objective for ViewSeen {}
+impl !Objective for AcquireViewSeen {}
+impl !Objective for ReleaseViewSeen {}
 impl<T: ?Sized> !Objective for vstd::cell::pcell::PointsTo<T> {}
 impl<T> !Objective for vstd::cell::pcell_maybe_uninit::PointsTo<T> {}
 impl<T> !Objective for vstd::raw_ptr::PointsTo<T> {}
 impl<V> !Objective for vstd::cell::PointsTo<V> {}
 impl !Objective for vstd::raw_ptr::PointsToRaw {}
+impl !Objective for vstd::thread::IsThread {}
+impl !Objective for vstd::raw_ptr::Dealloc {}
+impl<K, V, Pred> !Objective for vstd::invariant::LocalInvariant<K, V, Pred> {}

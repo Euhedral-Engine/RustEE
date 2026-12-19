@@ -11,12 +11,12 @@ It adds to the `vstd` crate and does not replace it:
   A `SeqCst` access is specified as the matching release/acquire ordering, so it proves only what that ordering
   proves.
 - `invariant`: `ObjectiveInvariant`, an atomic invariant that only values that do not depend on one thread's view can
-  enter, opened with `open_objective_invariant!`.
+  enter, opened with vstd's `open_atomic_invariant!` on its `inner()`.
 - `objective`: `objective_tokens!` marks the tokens of a tokenized state machine as such values, after checking that
   the machine's state holds no permission or view.
 
 The specifications are trusted: Verus checks code against them but not the specifications themselves. The workspace
-test `verus_trust` lists every other trusted item in `verus-trusted.toml`, and the probes in `probes/` hold cases that
+test `verus_trust` lists every other trusted item in `euhedral-weak-memory/tests/verus-trusted.toml`, and the probes in `probes/` hold cases that
 Verus must accept or reject.
 
 ## Thread safety

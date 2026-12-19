@@ -9,11 +9,8 @@ pub fn assert_objective<T: crate::thread_view::Objective + ?Sized>() {}
 macro_rules! objective_tokens {
     ($machine:ident { $($token:ident),* $(,)? }) => {
         #[cfg(verus_keep_ghost)]
-        const _: () = {
-            #[verifier::external]
-            fn machine_state_is_objective() {
-                $crate::objective::assert_objective::<$machine::State>();
-            }
+        const _: fn() = || {
+            $crate::objective::assert_objective::<$machine::State>();
         };
         $(
             #[cfg(verus_keep_ghost)]

@@ -1,0 +1,23 @@
+# The probe suite: Verus accepts or rejects each case in `cases/` as its first line says (`scripts/verus/probes.py`
+# runs them). It is a workspace of its own, which only Verus builds, so the root workspace and Bazel never see it.
+[package]
+name = "probes"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+euhedral-weak-memory = { path = ".." }
+vstd = "=0.0.0-2026-12-13-1030"
+verus_state_machines_macros = { version = "=0.0.0-2026-12-06-0432", optional = true }
+
+[features]
+verus = ["dep:verus_state_machines_macros"]
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+[package.metadata.verus]
+verify = true

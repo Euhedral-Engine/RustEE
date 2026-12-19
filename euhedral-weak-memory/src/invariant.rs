@@ -6,8 +6,8 @@ use vstd::prelude::*;
 
 verus! {
 
-/// An atomic invariant whose contents are objective: they hold the same for every thread's view. Open it with
-/// [`open_objective_invariant!`](crate::open_objective_invariant).
+/// An atomic invariant whose contents are objective: they hold the same for every thread's view. Open it with vstd's
+/// `open_atomic_invariant!` on [`inner`](Self::inner): `open_atomic_invariant!(x.inner() => g => { .. })`.
 #[allow(dead_code, reason = "read only by the proofs")]
 pub tracked struct ObjectiveInvariant<K, V: Objective, Pred> {
     inv: AtomicInvariant<K, V, Pred>,
@@ -32,7 +32,8 @@ impl<K, V: Objective, Pred: InvariantPredicate<K, V>> ObjectiveInvariant<K, V, P
         ObjectiveInvariant { inv: AtomicInvariant::new(k, v, ns) }
     }
 
-    /// The vstd invariant, for [`open_objective_invariant!`](crate::open_objective_invariant) only.
+    /// The vstd invariant, to open it. This is the only way out, so the invariant is opened only through an objective
+    /// one. (A macro of our own cannot do it: `verus!` rewrites the body of `open_atomic_invariant!` by its name only.)
     #[doc(hidden)]
     pub proof fn inner(tracked &self) -> (tracked inv: &AtomicInvariant<K, V, Pred>)
         ensures
@@ -44,12 +45,3 @@ impl<K, V: Objective, Pred: InvariantPredicate<K, V>> ObjectiveInvariant<K, V, P
 }
 
 } // verus!
-
-/// Opens an [`ObjectiveInvariant`](crate::invariant::ObjectiveInvariant) for the length of the block, as vstd's
-/// `open_atomic_invariant!` does for an `AtomicInvariant`.
-#[macro_export]
-macro_rules! open_objective_invariant {
-    ($e:expr => $g:ident => $body:block) => {
-        ::vstd::invariant::open_atomic_invariant!($e.inner() => $g => $body)
-    };
-}

@@ -1,0 +1,132 @@
+# The trusted base of the Verus proofs: every use of a construct that adds trust (an assumption, an axiom, an
+# external specification, an objective declaration) outside the Verus-checked code, one table per file and
+# pattern with the count of uses. tests/verus_trust.rs fails on a use that is not listed and on an entry that
+# lists more than exists. Change it only with a reason a reviewer can read.
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+pattern = "assume"
+count = 1
+items = "enter_proved: count.value() < MAX_COUNT"
+reason = "Fewer than 2^63 entries are in at once; the count cannot be bounded from the sign bit alone. Stated as a caller rule in the README."
+test = "closable_count unit tests (enter and leave round trips); verus count_fits invariant bounds every other path"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+pattern = "assume_new"
+count = 16
+items = "public wrappers: Tracked::assume_new and Ghost::assume_new"
+reason = "The public methods call the proved functions with proof arguments that exist only in the proof, never at run time; the values are zero-sized."
+test = "closable_count unit tests; asm parity with the unverified code"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+pattern = "view_new"
+count = 1
+items = "no_release: ReleaseViewSeen::new()"
+reason = "A read-modify-write on the count publishes no view beyond its own, so it releases an empty view."
+test = "probe seqcst_cas_failure_relaxed_FAIL and the verified proofs of enter, leave and close"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/padding.rs"
+pattern = "external_body"
+count = 2
+items = "padded_get; the CachePadded view"
+reason = "CachePadded is opaque to Verus; it is assumed to hand back the value it wraps."
+test = "the closable count and padded atomic unit tests, which run on the real CachePadded"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/padding.rs"
+pattern = "external_fn_specification"
+count = 1
+items = "ex_cache_padded_new"
+reason = "Specifies CachePadded::new as wrapping its argument."
+test = "same as padded_get"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/padding.rs"
+pattern = "external_type_specification"
+count = 1
+items = "ExCachePadded"
+reason = "Lets Verus name CachePadded."
+test = "same as padded_get"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+pattern = "assume_new"
+count = 49
+items = "the PAtomicWeak operations: the tracked results of each load, store and read-modify-write"
+reason = "The weak-memory operations return permissions and views that the hardware provides; each result is specified by its ensures clause."
+test = "probes: stale_read_FAIL, vacuity_FAIL, vacuity_seqcst_FAIL, rmw_newest_with_store_FAIL, seqcst_cas_failure_relaxed_FAIL"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+pattern = "axiom"
+count = 4
+items = "axioms about histories of atomic values"
+reason = "Facts of the memory model about message histories (RC11)."
+test = "probes: stale_read_FAIL, vacuity_FAIL"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+pattern = "external_body"
+count = 27
+items = "PAtomicWeak types and their operations"
+reason = "Each operation is the real atomic instruction; its specification is the model."
+test = "the verified closable count; probes above"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+pattern = "objective_impl"
+count = 1
+items = "the atomic points-to history"
+reason = "Declares that a history, which holds no thread view, is objective."
+test = "objective_audit.py classification"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/objective.rs"
+pattern = "external"
+count = 1
+items = "assert_objective"
+reason = "A check that a type is objective, run only by the verifier."
+test = "probes: pointsto_inv_FAIL, viewseen_inv_FAIL, sm_storage_macro_FAIL"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/objective.rs"
+pattern = "objective_impl"
+count = 1
+items = "the tokens of a tokenized state machine, by objective_tokens!"
+reason = "Declares the tokens of a machine objective, after the machine's own state is checked."
+test = "probes: sm_ghost_storage_macro_PASS, sm_nostorage_macro_PASS, sm_viewat_storage_macro_PASS"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+pattern = "axiom"
+count = 22
+items = "axioms about thread views: join, order and release/acquire"
+reason = "Facts of the memory model about views."
+test = "probes: stale_read_FAIL, vacuity_FAIL"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+pattern = "external_body"
+count = 6
+items = "the view types and fences"
+reason = "The view types are ghost; the fences are the real instructions."
+test = "the verified closable count"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+pattern = "external_trait_specification"
+count = 1
+items = "the Objective trait"
+reason = "Lets Verus name the auto trait."
+test = "probes: pointsto_inv_FAIL, viewseen_inv_FAIL"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+pattern = "objective_impl"
+count = 10
+items = "views and times that hold no thread-local state"
+reason = "Declares plain data (times, view-at values) objective."
+test = "objective_audit.py classification"

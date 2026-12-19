@@ -16,8 +16,5 @@ pub mod invariant;
 pub mod objective;
 #[cfg(verus_keep_ghost)]
 mod objective_auto;
-#[allow(
-    unused_imports,
-    reason = "vendored code, kept as upstream wrote it"
-)]
+#[allow(unused_imports, reason = "vendored code, kept as upstream wrote it")]
 pub mod thread_view;
