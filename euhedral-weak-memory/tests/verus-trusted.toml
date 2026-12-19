@@ -149,7 +149,7 @@ test = "probes acquire_load_sees_message_view_PASS and relaxed_load_does_not_see
 
 [[vendored]]
 file = "euhedral-weak-memory/src/thread_view.rs"
-sha256 = "dc45b9d77bde09b70f4f11c946e924798b45be7324156d331d669d7811a30912"
+sha256 = "ec2a4c427565eaaef3e09be53b6f40b269ced20f43d60864a1f188a67047714c"
 
 [[vendored]]
 file = "euhedral-weak-memory/src/atomic_weak.rs"

@@ -927,10 +927,11 @@ fn verus_names(files: &[Vec<Token>]) -> BTreeSet<String> {
                         names.insert(tokens[i + 2].text.clone());
                     }
                 }
-                if names.contains(&tokens[i].text) && is(tokens, i + 1, "as") {
-                    if let Some(alias) = tokens.get(i + 2) {
-                        names.insert(alias.text.clone());
-                    }
+                if names.contains(&tokens[i].text)
+                    && is(tokens, i + 1, "as")
+                    && let Some(alias) = tokens.get(i + 2)
+                {
+                    names.insert(alias.text.clone());
                 }
             }
         }
