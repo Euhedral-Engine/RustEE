@@ -15,6 +15,10 @@ It adds to the `vstd` crate and does not replace it:
 - `objective`: `objective_tokens!` marks the tokens of a tokenized state machine as such values, after checking that
   the machine's state holds no permission or view.
 
+A value can enter an `ObjectiveInvariant` only if it implements the `Objective` auto trait, so the compiler rejects a
+type that holds a permission or a view. The listing in `objective-audit.txt` (made by `scripts/verus/objective_audit.py`) is a
+review aid, not the guard: it reads type declarations by pattern and cannot see types declared by a macro.
+
 The specifications are trusted: Verus checks code against them but not the specifications themselves. The workspace
 test `verus_trust` lists every other trusted item in `euhedral-weak-memory/tests/verus-trusted.toml`, and the probes in `probes/` hold cases that
 Verus must accept or reject.

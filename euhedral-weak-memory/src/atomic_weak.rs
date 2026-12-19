@@ -2,7 +2,8 @@
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: paths point at the `vstd` crate; the method blocks are wrapped in `verus! { }`; a failed compare-exchange reports the
 // value it read; a SeqCst access is specified as the matching release/acquire ordering (`seqcst_as_*`); the success
-// and failure orderings of a compare-exchange are mapped on their own.
+// and failure orderings of a compare-exchange are mapped on their own; `from_mut`, `get_mut`, `into_inner` and
+// `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
 pub use weak_atomic_types::*;
 
 mod weak_atomic_types {
@@ -767,41 +768,6 @@ mod weak_atomic_types {
 
             #[inline(always)]
             #[verifier::external_body]
-            pub fn from_mut<'a>(v: &'a mut $value_ty) -> ((ato, pt, vs, ts): (
-                &'a mut Self,
-                Tracked<&'a mut AtomicPointsTo<$value_ty>>,
-                Tracked<ViewSeen>,
-                Ghost<nat>,
-            ))
-                ensures
-                    ato.loc() == (pt@).loc(),
-                    (pt@).hist().is_singleton(ts@, (*old(v), vs@@)),
-                    (pt@).get_timestamp(vs@@) == Some(ts@),
-                    forall |ts| final(pt@).hist().is_max_timestamp(ts) ==>  final(ato).loc() == final(pt@).loc() ==>  final(pt@).hist().value(ts) == *final(v),
-            {
-                // can't use $rust_ty::from_mut, so I'll inline it:
-                let p = unsafe { &mut *(v as *mut $value_ty as *mut Self) };
-                (p, Tracked::assume_new(), Tracked::assume_new(), Ghost::assume_new())
-            }
-
-            #[inline(always)]
-            #[verifier::external_body]
-            pub fn get_mut<'a>(&'a mut self, Tracked(pt) : Tracked<&'a mut AtomicPointsTo<$value_ty>>) -> ((val, vs, ts) : (&'a mut $value_ty, Tracked<ViewSeen>, Ghost<nat>))
-                requires
-                    old(self).loc() == old(pt).loc()
-                ensures
-                    *final(self) == *old(self),
-                    final(self).loc() == final(pt).loc(),
-                    old(pt).hist().is_max_timestamp(ts@),
-                    *val == old(pt).hist().value(ts@),
-                    vs@@ == old(pt).hist().thread_view(ts@),
-                    final(pt).hist().value(ts@) == *final(val),
-            {
-                (self.ato.get_mut(), Tracked::assume_new(), Ghost::assume_new())
-            }
-
-            #[inline(always)]
-            #[verifier::external_body]
             #[verifier::atomic]
             pub fn load(
                 &self,
@@ -964,38 +930,6 @@ mod weak_atomic_types {
                 no_unwind
             {
                 return (self.ato.swap(v, order), Tracked::assume_new(), Ghost::assume_new());
-            }
-
-            #[inline(always)]
-            pub axiom fn truncate_history(tracked &mut self, tracked pt: &mut AtomicPointsTo<$value_ty>, tracked vs: &mut ViewSeen) -> (ts: nat)
-                requires
-                    old(self).loc() == old(pt).loc()
-                ensures
-                    *final(self) == *old(self),
-                    final(pt).loc() == old(pt).loc(),
-                    old(pt).hist().is_max_timestamp(ts),
-                    final(pt).hist().is_singleton(ts, old(pt).hist().get(ts).unwrap()),
-                    final(vs)@.contains(old(vs)@),
-                    final(pt).get_timestamp(final(vs)@) == Some(ts),
-                    forall |t| #[trigger] old(pt).hist().contains_timestamp(t) ==> final(vs)@.contains(old(pt).hist().thread_view(t))
-
-                opens_invariants none
-            ;
-
-            #[inline(always)]
-            #[verifier::external_body]
-            pub const fn into_inner(self, Tracked(pt): Tracked<AtomicPointsTo<$value_ty>>) -> ((val, vs, ts): ($value_ty, Tracked<ViewSeen>, Ghost<nat>))
-                requires
-                    self.loc() == pt.loc(),
-                ensures
-                    pt.hist().is_max_timestamp(ts@),
-                    val == pt.hist().value(ts@),
-                    pt.get_timestamp(vs@@) == Some(ts@),
-                    forall |t| #[trigger] pt.hist().contains_timestamp(t) ==> vs@@.contains(pt.hist().thread_view(t))
-                opens_invariants none
-                no_unwind
-            {
-                (self.ato.into_inner(), Tracked::assume_new(), Ghost::assume_new())
             }
 
             }

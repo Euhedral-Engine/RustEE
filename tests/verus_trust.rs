@@ -2,18 +2,21 @@
 //! workspace member as tokens (comments and strings dropped) and checks, outside `euhedral-weak-memory/src`, that
 //!
 //! 1. no `Objective` impl is written by hand (the `objective_tokens!` macro checks one before it writes it),
-//! 2. nothing names vstd's sequentially consistent atomics or its unbounded `AtomicInvariant` (the weak-memory atomics
-//!    and `ObjectiveInvariant` are the way in),
+//! 2. the only `vstd` paths named are on a short list (`ALLOWED_VSTD`), so vstd's sequentially consistent atomics, its
+//!    unbounded `AtomicInvariant` and its other invariants are out of reach (the weak-memory atomics and
+//!    `ObjectiveInvariant` are the way in), and no `inner` function is written that could open one by another route,
 //! 3. no struct, enum or type alias holds a thread's view (`ViewSeen`, `ReleaseViewSeen`, `AcquireViewSeen`): a view
 //!    moves through function arguments only.
 //!
 //! In every member, including that crate, each use of a trust-adding construct (an `external` attribute, an assumption,
-//! an axiom, a made-up view or token) is listed in `euhedral-weak-memory/tests/verus-trusted.toml` with its count, the items, the reason and the
+//! an axiom, a made-up view or token, an `Ordering::Relaxed` in a file the verifier reads) is listed in `euhedral-weak-memory/tests/verus-trusted.toml` with its count, the items, the reason and the
 //! test that covers it, and every listed entry is still present. So a new trusted item shows up in the manifest diff,
-//! which the owner sees.
+//! which the owner sees. The manifest also pins the hash of each vendored file, so an edit to a trusted specification
+//! shows in the manifest diff even when no count changes.
 //!
-//! The scan reads unexpanded source: it catches mistakes and is not a defence against someone who hides a use behind a
-//! macro or a rename. The checks that stop that are the owner's merge approval for these crates and the manifest diff.
+//! The scan reads unexpanded source and fails closed: it reads every directory of every member except the probe
+//! cases, and an unreadable one is an error. It is not a defence against someone who builds a name out of macro pieces;
+//! the owner's merge approval for these crates and the manifest diff stop that.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -168,20 +171,51 @@ const TRUST_PATTERNS: &[&str] = &[
     "axiom",
     "view_new",
     "objective_impl",
+    "assume_specification",
+    "relaxed_ordering",
+];
+
+/// The `verifier` attribute names that are counted as `external*` uses.
+const EXTERNAL_NAMES: &[&str] = &[
+    "external",
+    "external_body",
+    "external_type_specification",
+    "external_fn_specification",
+    "external_trait_specification",
+    "exec_allows_no_decreases_clause",
 ];
 
 /// Every use of a trust-adding construct in the tokens: (pattern, line).
 fn trust_uses(tokens: &[Token]) -> Vec<(&'static str, usize)> {
     let mut found = Vec::new();
+    let reads_verus = (0..tokens.len()).any(|i| is(tokens, i, "verus") && is(tokens, i + 1, "!"));
     for (i, token) in tokens.iter().enumerate() {
         let line = token.line;
         let word = token.text.as_str();
         // `verifier::name` and `verifier(name)`, whichever attribute wraps them.
         if word == "verifier" && (is(tokens, i + 1, "::") || is(tokens, i + 1, "(")) {
             let name = tokens.get(i + 2).map_or("", |t| t.text.as_str());
-            if let Some(pattern) = TRUST_PATTERNS[..6].iter().find(|p| **p == name) {
+            if let Some(pattern) = EXTERNAL_NAMES.iter().find(|p| **p == name) {
                 found.push((*pattern, line));
             }
+        }
+        // `#[verus_verify(external_body)]`: the same attributes, spelled for code that Rust also compiles.
+        if word == "verus_verify" && is(tokens, i + 1, "(") {
+            let end = (i + 2..tokens.len())
+                .find(|k| is(tokens, *k, ")"))
+                .unwrap_or(tokens.len());
+            for token in &tokens[i + 2..end] {
+                if let Some(pattern) = EXTERNAL_NAMES.iter().find(|p| **p == token.text) {
+                    found.push((*pattern, line));
+                }
+            }
+        }
+        if word == "assume_specification" {
+            found.push(("assume_specification", line));
+        }
+        // A relaxed ordering in a file the verifier reads leans on the model's ban of load buffering.
+        if word == "Relaxed" && reads_verus {
+            found.push(("relaxed_ordering", line));
         }
         // vstd's `assume(..)`, `admit()` and `Tracked::assume_new()`, not a method of the same name.
         let method = i > 0 && is(tokens, i - 1, ".");
@@ -222,7 +256,68 @@ const BANNED_NAMES: &[&str] = &[
     "atomic_ghost",
     "atomic_with_ghost",
     "struct_with_invariants",
+    "LocalInvariant",
+    "open_local_invariant",
 ];
+
+/// The `vstd` paths that code outside the layer may name; any other path (also by a brace group, a glob, an `as` or a
+/// bare `vstd`) is a problem, so a new vstd name stays out until the list gains it.
+const ALLOWED_VSTD: &[&str] = &[
+    "vstd::cell::CellId",
+    "vstd::cell::invcell::InvCell",
+    "vstd::invariant::InvariantPredicate",
+    "vstd::open_atomic_invariant",
+    "vstd::predicate::Predicate",
+    "vstd::prelude::*",
+    "vstd::tokens::InstanceId",
+    "vstd::wrapping::i64_specs::wrapping_add",
+    "vstd::wrapping::i64_specs::wrapping_sub",
+];
+
+/// Reads the path tree that follows `prefix::` from `at` (an identifier, a `*` or a `{..}` group), pushing every full
+/// path it names. Returns the index after it.
+fn path_tree(tokens: &[Token], at: usize, prefix: &str, out: &mut Vec<String>) -> usize {
+    if is(tokens, at, "{") {
+        let mut i = at + 1;
+        while i < tokens.len() && !is(tokens, i, "}") {
+            i = path_tree(tokens, i, prefix, out);
+            if is(tokens, i, ",") {
+                i += 1;
+            }
+        }
+        return i + 1;
+    }
+    if is(tokens, at, "*") {
+        out.push(format!("{prefix}::*"));
+        return at + 1;
+    }
+    let Some(name) = tokens
+        .get(at)
+        .filter(|t| t.text.chars().next().is_some_and(is_ident_start))
+    else {
+        out.push(prefix.to_owned());
+        return at;
+    };
+    let path = format!("{prefix}::{}", name.text);
+    if is(tokens, at + 1, "::") {
+        return path_tree(tokens, at + 2, &path, out);
+    }
+    out.push(path);
+    at + 1
+}
+
+/// The `vstd` paths named at `at` (empty when the token is not `vstd`).
+fn vstd_paths(tokens: &[Token], at: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if is(tokens, at, "vstd") && !(at > 0 && is(tokens, at - 1, ".")) {
+        if is(tokens, at + 1, "::") {
+            path_tree(tokens, at + 2, "vstd", &mut out);
+        } else {
+            out.push("vstd".to_owned());
+        }
+    }
+    out
+}
 
 /// vstd's macros that open an invariant. Outside the weak-memory crate they may open only an objective one, whose
 /// invariant is reached through `inner()`.
@@ -245,20 +340,28 @@ fn opens_through_inner(tokens: &[Token], at: usize) -> bool {
         && is(tokens, arrow - 4, ".")
 }
 
-fn is_vstd_atomic_path(tokens: &[Token], at: usize) -> bool {
-    is(tokens, at, "vstd")
-        && is(tokens, at + 1, "::")
-        && (is(tokens, at + 2, "atomic") || is(tokens, at + 2, "rwlock"))
-}
-
 /// A problem found outside the weak-memory crate: (what, line).
 fn outside_problems(tokens: &[Token]) -> Vec<(String, usize)> {
     let mut found = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
         let word = token.text.as_str();
         let line = token.line;
-        if BANNED_NAMES.contains(&word) || is_vstd_atomic_path(tokens, i) {
+        if BANNED_NAMES.contains(&word) {
             found.push((format!("uses the banned name `{word}`"), line));
+        }
+        for path in vstd_paths(tokens, i) {
+            if !ALLOWED_VSTD.contains(&path.as_str()) {
+                found.push((
+                    format!("names the vstd path `{path}`, which is not allowed"),
+                    line,
+                ));
+            }
+        }
+        if word == "inner" && i > 0 && is(tokens, i - 1, "fn") {
+            found.push((
+                "writes an `inner` function, which only the layer may".to_owned(),
+                line,
+            ));
         }
         if word.starts_with("PAtomicU") || word.starts_with("PAtomicI") || word == "PAtomicBool" {
             found.push((
@@ -344,26 +447,60 @@ struct Entry {
     test: String,
 }
 
-/// Reads the manifest: `[[trusted]]` tables of `key = "text"` and `count = N` lines, and nothing else.
-fn parse_manifest(text: &str) -> Result<Vec<Entry>, String> {
-    let mut entries: Vec<Entry> = Vec::new();
+/// The hash pinned for a vendored file.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Pin {
+    file: String,
+    sha256: String,
+}
+
+#[derive(Debug, Default)]
+struct Manifest {
+    trusted: Vec<Entry>,
+    vendored: Vec<Pin>,
+}
+
+/// Reads the manifest: `[[trusted]]` and `[[vendored]]` tables of `key = "text"` and `count = N` lines, and nothing else.
+fn parse_manifest(text: &str) -> Result<Manifest, String> {
+    let mut manifest = Manifest::default();
+    let mut in_pin = false;
     for (number, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if line == "[[trusted]]" {
-            entries.push(Entry::default());
+            manifest.trusted.push(Entry::default());
+            in_pin = false;
+            continue;
+        }
+        if line == "[[vendored]]" {
+            manifest.vendored.push(Pin::default());
+            in_pin = true;
             continue;
         }
         let at = format!("verus-trusted.toml:{}", number + 1);
-        let entry = entries
-            .last_mut()
-            .ok_or(format!("{at}: a line before the first `[[trusted]]`"))?;
         let (key, value) = line
             .split_once('=')
             .ok_or(format!("{at}: not `key = value`"))?;
         let (key, value) = (key.trim(), value.trim());
+        if in_pin {
+            let pin = manifest.vendored.last_mut().unwrap();
+            let text = value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .ok_or(format!("{at}: `{key}` is not a quoted string"))?;
+            match key {
+                "file" => pin.file = text.to_owned(),
+                "sha256" => pin.sha256 = text.to_owned(),
+                _ => return Err(format!("{at}: unknown key `{key}`")),
+            }
+            continue;
+        }
+        let entry = manifest
+            .trusted
+            .last_mut()
+            .ok_or(format!("{at}: a line before the first table"))?;
         if key == "count" {
             entry.count = value
                 .parse()
@@ -384,7 +521,154 @@ fn parse_manifest(text: &str) -> Result<Vec<Entry>, String> {
         };
         *field = text.to_owned();
     }
-    Ok(entries)
+    Ok(manifest)
+}
+
+/// SHA-256 of `data`, as lowercase hex.
+fn sha256(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in padded.chunks(64) {
+        let mut w = [0_u32; 64];
+        for (i, word) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7]
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [
+                t1.wrapping_add(t2),
+                v[0],
+                v[1],
+                v[2],
+                v[3].wrapping_add(t1),
+                v[4],
+                v[5],
+                v[6],
+            ];
+        }
+        for (a, b) in h.iter_mut().zip(v) {
+            *a = a.wrapping_add(b);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+/// What is wrong with the pinned hashes against the files: (path, text).
+fn pin_problems(pins: &[Pin], files: &[(String, String)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for pin in pins {
+        match files.iter().find(|(path, _)| *path == pin.file) {
+            None => problems.push(format!("{}: pinned but not found", pin.file)),
+            Some((_, text)) => {
+                let actual = sha256(text.as_bytes());
+                if actual != pin.sha256 {
+                    problems.push(format!(
+                        "{}: the hash is {actual} but the manifest pins {}; a vendored file changed, so a reviewer must read the change",
+                        pin.file, pin.sha256
+                    ));
+                }
+            }
+        }
+    }
+    problems
 }
 
 /// What is wrong with the manifest against the uses found: (file, pattern) -> count.
@@ -450,24 +734,33 @@ fn members() -> Vec<String> {
         .collect()
 }
 
-fn collect(dir: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+/// The directories the scan does not read, by path from the workspace root: the probe cases, which Verus must reject.
+/// Nothing else is skipped, whatever its name.
+const SKIPPED_DIRS: &[&str] = &["euhedral-weak-memory/probes"];
+
+fn is_skipped(relative: &str) -> bool {
+    SKIPPED_DIRS.contains(&relative)
+}
+
+/// Every `.rs` file under `dir`, whose path from the workspace root is `relative`. A directory that cannot be read is an
+/// error, so the scan never passes by missing a place.
+fn collect(dir: &Path, relative: &str, found: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {relative}: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read an entry of {relative}: {e}"))?;
         let path = entry.path();
-        if path.is_dir() {
-            // The probes are cases Verus must reject, and `target` holds build output.
-            if !matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some("probes" | "target")
-            ) {
-                collect(&path, found);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = format!("{relative}/{name}");
+        let metadata = fs::metadata(&path).map_err(|e| format!("cannot read {child}: {e}"))?;
+        if metadata.is_dir() {
+            if !is_skipped(&child) {
+                collect(&path, &child, found)?;
             }
         } else if path.extension().is_some_and(|e| e == "rs") {
             found.push(path);
         }
     }
+    Ok(())
 }
 
 const LAYER: &str = "euhedral-weak-memory/src/";
@@ -478,7 +771,7 @@ fn sources() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for member in members() {
         let mut files = Vec::new();
-        collect(&root.join(&member), &mut files);
+        collect(&root.join(&member), &member, &mut files).unwrap();
         files.sort();
         for file in files {
             let name = format!(
@@ -521,9 +814,11 @@ fn the_manifest_lists_every_trusted_use_and_nothing_else() {
     let manifest =
         fs::read_to_string(workspace().join("euhedral-weak-memory/tests/verus-trusted.toml"))
             .unwrap();
-    let entries = parse_manifest(&manifest).unwrap();
-    let (_, uses) = scan(&sources());
-    let problems = manifest_problems(&entries, &uses);
+    let manifest = parse_manifest(&manifest).unwrap();
+    let files = sources();
+    let (_, uses) = scan(&files);
+    let mut problems = manifest_problems(&manifest.trusted, &uses);
+    problems.extend(pin_problems(&manifest.vendored, &files));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -551,6 +846,12 @@ fn each_banned_name_is_found_outside_the_layer_and_allowed_inside_it() {
         "atomic_with_ghost!(x => load());",
         "use vstd::atomic_ghost::*;",
         "use vstd::atomic::PermissionU64;",
+        "use vstd::{rwlock::RwLock, atomic::PermissionPtr};",
+        "use vstd::invariant as inv;",
+        "let n = vstd::open_local_invariant!(i => g => {});",
+        "use vstd;",
+        "use vstd::prelude::*; use vstd::cell::invcell::*;",
+        "pub struct Mine; impl Mine { pub proof fn inner(&self) {} }",
         "struct_with_invariants!{ struct S {} }",
         "open_atomic_invariant!(&i => g => {});",
         "let a: PAtomicU64;",
@@ -560,7 +861,7 @@ fn each_banned_name_is_found_outside_the_layer_and_allowed_inside_it() {
         "unsafe impl Objective for T {}",
     ] {
         let (outside, _) = scan(&one("euhedral-data-structures/src/x.rs", text));
-        assert_eq!(outside.len(), 1, "{text}: {outside:?}");
+        assert!(!outside.is_empty(), "{text}: {outside:?}");
         let (inside, _) = scan(&one("euhedral-weak-memory/src/x.rs", text));
         assert!(inside.is_empty(), "{text}: {inside:?}");
     }
@@ -671,11 +972,106 @@ fn the_manifest_check_works_in_both_directions() {
 #[test]
 fn the_manifest_parser_reads_its_format_and_refuses_the_rest() {
     let text = "# c\n[[trusted]]\nfile = \"a.rs\"\npattern = \"assume\"\ncount = 2\nitems = \"x\"\nreason = \"y\"\ntest = \"z\"\n";
-    let entries = parse_manifest(text).unwrap();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].count, 2);
+    let manifest = parse_manifest(text).unwrap();
+    assert_eq!(manifest.trusted.len(), 1);
+    assert_eq!(manifest.trusted[0].count, 2);
+    let pins = parse_manifest("[[vendored]]\nfile = \"a.rs\"\nsha256 = \"ab\"\n").unwrap();
+    assert_eq!(
+        pins.vendored,
+        vec![Pin {
+            file: "a.rs".to_owned(),
+            sha256: "ab".to_owned()
+        }]
+    );
+    assert!(parse_manifest("[[vendored]]\ncount = 1\n").is_err());
     assert!(parse_manifest("file = \"a\"\n").is_err());
     assert!(parse_manifest("[[trusted]]\nfile = a\n").is_err());
     assert!(parse_manifest("[[trusted]]\nbogus = \"a\"\n").is_err());
     assert!(parse_manifest("[[trusted]]\ncount = many\n").is_err());
+}
+
+#[test]
+fn only_the_probe_cases_are_skipped_and_an_unreadable_directory_is_an_error() {
+    assert!(is_skipped("euhedral-weak-memory/probes"));
+    for dir in [
+        "euhedral-data-structures/src/probes",
+        "euhedral-data-structures/target",
+        "euhedral-weak-memory/src/probes",
+        "euhedral-weak-memory/probes2",
+        "probes",
+    ] {
+        assert!(!is_skipped(dir), "{dir}");
+    }
+    let mut found = Vec::new();
+    let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("no-such-directory");
+    assert!(collect(&missing, "no-such-directory", &mut found).is_err());
+}
+
+#[test]
+fn a_source_hidden_in_a_directory_named_probes_or_target_is_still_scanned() {
+    for dir in ["probes", "target"] {
+        let text = "use vstd::invariant::AtomicInvariant;\nfn f() { assume(false); admit(); }\n#[verifier::external_body] fn g() {}\n";
+        let path = format!("euhedral-data-structures/src/{dir}/hidden.rs");
+        let (problems, uses) = scan(&one(&path, text));
+        assert!(!problems.is_empty(), "{dir}");
+        assert_eq!(uses.len(), 3, "{dir}: {uses:?}");
+    }
+}
+
+#[test]
+fn the_other_trust_spellings_are_counted() {
+    let text = "pub assume_specification[ core::mem::swap::<u8> ](a: &mut u8, b: &mut u8) ensures false;\n\
+                #[verus_verify(external_body)]\nfn a() {}\n#[verus_verify(external)]\nfn b() {}\n\
+                verus! { fn c(o: Ordering) -> bool { o == Ordering::Relaxed } }\n";
+    let (_, uses) = scan(&one("euhedral-weak-memory/src/x.rs", text));
+    let count = |p: &str| {
+        uses.get(&("euhedral-weak-memory/src/x.rs".to_owned(), p.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    };
+    for p in [
+        "assume_specification",
+        "external_body",
+        "external",
+        "relaxed_ordering",
+    ] {
+        assert_eq!(count(p), 1, "{p}: {uses:?}");
+    }
+    let (_, plain) = scan(&one(
+        "euhedral-data-structures/src/x.rs",
+        "fn c() { Ordering::Relaxed; }",
+    ));
+    assert!(
+        plain.is_empty(),
+        "a relaxed ordering in code the verifier does not read is not counted: {plain:?}"
+    );
+}
+
+#[test]
+fn the_pinned_hash_of_a_vendored_file_is_checked() {
+    assert_eq!(
+        sha256(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256(&[b'a'; 1000]),
+        "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+    );
+    let files = one("a.rs", "abc");
+    let pin = |file: &str, sha256: &str| Pin {
+        file: file.to_owned(),
+        sha256: sha256.to_owned(),
+    };
+    let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(pin_problems(&[pin("a.rs", good)], &files).is_empty());
+    assert_eq!(
+        pin_problems(&[pin("a.rs", "00")], &files).len(),
+        1,
+        "a changed file"
+    );
+    assert_eq!(
+        pin_problems(&[pin("b.rs", good)], &files).len(),
+        1,
+        "a missing file"
+    );
 }

@@ -441,8 +441,6 @@ pub unsafe trait Objective {}
 #[cfg(not(verus_keep_ghost))]
 unsafe impl<T: ?Sized> Objective for T {}
 
-// Soundness fix 2: the legacy cell permission and raw byte permission are non-atomic permissions.
-
 // Verus sees Objective only through explicit impls; ghost variables and pairs of objective things are objective.
 #[cfg(verus_keep_ghost)]
 unsafe impl<T> Objective for vstd::resource::ghost_var::GhostVar<T> {}

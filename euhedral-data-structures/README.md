@@ -165,27 +165,25 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus), on the orderings the code uses: `enter` and `leave` are acquire-release, `close`, `close_if_empty` and `count` are sequentially consistent, `is_closed` is an acquire load. The proof is stated on the `euhedral-weak-memory` crate, which specifies those orderings, so it does not assume the atomics are sequentially consistent.
+The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus) on the orderings the code uses, not on sequentially consistent atomics. The public methods are verified too.
 
-The proofs publish no view through the count, so they do not depend on the `is_closed` load being acquire: weakening only that load to relaxed still verifies. They do rely on the read-modify-write orderings, since weakening every ordering to relaxed fails to verify. The orderings also protect callers that hang data on the count, which is outside the proof. Where it matters, the layer's own probes show the difference between an acquire and a relaxed load (`acquire_load_sees_message_view_PASS` and `relaxed_load_does_not_see_message_view_FAIL`).
+Proven, for every thread interleaving:
+- Once closed it stays closed. A caller that holds proof of the close reads `true` from `is_closed` and `false` from `enter`.
+- An `enter` that returns `false` still counts until its `leave`; `enter` returns `true` exactly when the count it joined was open.
+- `count` returns the number of entries the count held at one point in its history, which is below 2^63, so it is never negative and does not include entries that had left by that point.
+- `close_if_empty` returns `true` exactly when it found the count open and empty, and then closes it; it never closes while the caller holds an entry or a proof of the close.
+- `leave` takes off exactly the entries its caller can show it entered, so leaving more than entered is impossible for verified callers.
 
-Proven:
-- Once closed it stays closed. A caller that holds a proof of the close (its view has reached it) reads `true` from `is_closed` and `false` from `enter`.
-- An `enter` that returns `false` still counts until its `leave`.
-- `count` is never negative: it is below 2^63.
-- `close_if_empty` returning `true` closed a count that was open and empty at that point, and never does so while the caller holds an entry or a proof of the close; its `false` says only that some visible value was not zero.
-- `leave` takes off exactly the entries it is given tokens for, so leaving more than entered is impossible for a caller that proves its tokens.
-- A guard leaves exactly the entries it holds, once; after `keep` it holds none.
+Trusted, not proven:
+- The caller's rules: it leaves at most what it entered (debug builds check it), adds to a guard only entries it entered, once each, and fewer than 2^63 entries are in at once. The unverified public methods give the proof what it asks of a caller by assumption.
+- `CachePadded` hands back the value it wraps, and a dropped guard runs `drop` once.
+- The specifications of the atomics, listed in `euhedral-weak-memory/tests/verus-trusted.toml` and checked by `cargo test -p euhedral-hashing --test verus_trust`. They follow the RC11 memory model, which forbids load buffering; rustc and LLVM do not promise that on AArch64, so a proof that relied on it would not be covered, and the scan counts every `Ordering::Relaxed` in the verified files.
 
-Kept as tests, not stated by the proof: `count` includes every entry that has not left (a lower bound by a concurrent load needs a timestamp per entry, which the proof does not carry), and `count` leaves out entries that left (an upper bound a concurrent load cannot promise); `Leaving::keep` keeps the entries it held in the count; a guard's `drop` runs once, also on a panic, which is Rust's guarantee.
+Kept as tests, not proven:
+- `count` includes every entry still in (`tests/closable_count.rs`: `entries_count_in_and_out`, and `close_keeps_the_entries_and_leaving_them_stays_closed`, which are single-threaded; a concurrent read of the count can be older than what the caller has seen, and the proof does not rule that out. Callers that drain with `is_closed() && count() == 0` rest on this part.
+- A guard leaves exactly the entries it holds, once, also when its holder unwinds, and none after `keep` (`a_guard_leaves_what_it_holds_once_when_dropped`, `a_guard_leaves_when_it_unwinds`, `a_guard_leaves_early_once_and_a_kept_guard_leaves_nothing`). The proof checks only that what a guard hands back for its entries is what it returns; it does not tie that to the entries added.
 
-The proof assumes these rules of its callers, which the tests and the debug check can test:
-- A caller leaves at most what it entered (`leave` and `Leaving::leave_now` debug-check it) and adds to a guard only entries it entered, once each.
-- Fewer than 2^63 entries are in at once.
-- `CachePadded` hands back the value it wraps.
-- The unverified public methods stand in for the proof's tokens and views (it takes no token from a caller outside the proof); those lines are listed in `euhedral-weak-memory/tests/verus-trusted.toml`.
-
-The weak-memory specification is trusted, as vstd's atomic specifications are; the trusted items are listed in `euhedral-weak-memory/tests/verus-trusted.toml` at the workspace root and checked by `cargo test -p euhedral-hashing --test verus_trust`. The specification follows the RC11 memory model, which forbids load buffering (two threads each load, then store, and each load reads the other's later store). Rustc and LLVM's AArch64 code generation does not promise that, so this is a known mismatch between the model and the compiler, not a quirk of the specification; a proof that relies on it is not covered. To check the proofs, install the Verus release named in `scripts/ci/verus-version` and run:
+To check the proofs, install the Verus release named in `scripts/ci/verus-version` and run:
 
 ```sh
 cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus

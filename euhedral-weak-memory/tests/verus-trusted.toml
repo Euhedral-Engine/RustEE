@@ -1,7 +1,7 @@
 # The trusted base of the Verus proofs: every use of a construct that adds trust (an assumption, an axiom, an
 # external specification, an objective declaration) outside the Verus-checked code, one table per file and
 # pattern with the count of uses. tests/verus_trust.rs fails on a use that is not listed and on an entry that
-# lists more than exists. Change it only with a reason a reviewer can read.
+# lists more than exists, and checks the pinned hash of each vendored file. Change it only with a reason a reviewer can read.
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
@@ -13,18 +13,18 @@ test = "closable_count unit tests (enter and leave round trips); verus count_fit
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
-pattern = "assume_new"
-count = 16
-items = "public wrappers: Tracked::assume_new and Ghost::assume_new"
-reason = "The public methods call the proved functions with proof arguments that exist only in the proof, never at run time; the values are zero-sized."
-test = "closable_count unit tests; asm parity with the unverified code"
+pattern = "external_body"
+count = 3
+items = "conjure_entries; check_left; add_overflow"
+reason = "conjure_entries stands in for the entry tokens a caller outside the proof does not have (the caller rule in the README); check_left is the debug check of that rule; add_overflow panics where the held count would overflow."
+test = "closable_count unit tests (leave and guard round trips); asm parity with the unverified code"
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "view_new"
-count = 1
-items = "no_release: ReleaseViewSeen::new()"
-reason = "A read-modify-write on the count publishes no view beyond its own, so it releases an empty view."
+count = 8
+items = "no_release: ReleaseViewSeen::new(); the public methods' ViewSeen::new()"
+reason = "A read-modify-write on the count publishes no view beyond its own, so it releases an empty view; a public method starts from the empty view, as it has no caller proof to take one from."
 test = "probe seqcst_cas_failure_relaxed_FAIL and the verified proofs of enter, leave and close"
 
 [[trusted]]
@@ -54,7 +54,7 @@ test = "same as padded_get"
 [[trusted]]
 file = "euhedral-weak-memory/src/atomic_weak.rs"
 pattern = "assume_new"
-count = 49
+count = 42
 items = "the PAtomicWeak operations: the tracked results of each load, store and read-modify-write"
 reason = "The weak-memory operations return permissions and views that the hardware provides; each result is specified by its ensures clause."
 test = "probes: stale_read_FAIL, vacuity_FAIL, vacuity_seqcst_FAIL, rmw_newest_with_store_FAIL, seqcst_cas_failure_relaxed_FAIL"
@@ -62,7 +62,7 @@ test = "probes: stale_read_FAIL, vacuity_FAIL, vacuity_seqcst_FAIL, rmw_newest_w
 [[trusted]]
 file = "euhedral-weak-memory/src/atomic_weak.rs"
 pattern = "axiom"
-count = 4
+count = 3
 items = "axioms about histories of atomic values"
 reason = "Facts of the memory model about message histories (RC11)."
 test = "probes: stale_read_FAIL, vacuity_FAIL"
@@ -70,7 +70,7 @@ test = "probes: stale_read_FAIL, vacuity_FAIL"
 [[trusted]]
 file = "euhedral-weak-memory/src/atomic_weak.rs"
 pattern = "external_body"
-count = 27
+count = 24
 items = "PAtomicWeak types and their operations"
 reason = "Each operation is the real atomic instruction; its specification is the model."
 test = "the verified closable count; probes above"
@@ -130,3 +130,23 @@ count = 10
 items = "views and times that hold no thread-local state"
 reason = "Declares plain data (times, view-at values) objective."
 test = "objective_audit.py classification"
+
+[[trusted]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+pattern = "relaxed_ordering"
+count = 25
+items = "the specification of the Relaxed orderings of the weak-memory atomics"
+reason = "A relaxed access is specified by the RC11 model, which forbids load buffering; rustc and LLVM do not promise that on AArch64. Any new Relaxed in a file the verifier reads must be listed, so a proof that starts to lean on it is seen."
+test = "probes acquire_load_sees_message_view_PASS and relaxed_load_does_not_see_message_view_FAIL show that the layer tells it from acquire"
+
+[[vendored]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+sha256 = "dc45b9d77bde09b70f4f11c946e924798b45be7324156d331d669d7811a30912"
+
+[[vendored]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+sha256 = "7e7595554135ac34d87ba8668f3f40f50059f4895f1e2ad93b0482b8227dccd2"
+
+[[vendored]]
+file = "euhedral-weak-memory/src/objective_auto.rs"
+sha256 = "1b25a684846d04cdf498d14b2d89d7ff2d06a4fd3e9624cc19b18fb91ea701ca"
