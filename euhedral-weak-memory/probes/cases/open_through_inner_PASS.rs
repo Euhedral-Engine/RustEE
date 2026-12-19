@@ -2,6 +2,7 @@
 // An objective invariant opens through `inner()` from client code, with the proof statements in its body checked.
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::invariant::InvariantPredicate;
+use vstd::open_atomic_invariant;
 use vstd::prelude::*;
 
 verus! {

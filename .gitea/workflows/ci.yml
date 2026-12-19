@@ -579,11 +579,11 @@ jobs:
 
       # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason.
       - name: Run the must-fail probes
-        run: python3 scripts/verus/probes.py
+        run: /usr/bin/python3 -I scripts/verus/probes.py
 
       # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
       - name: Audit the Objective classification
-        run: python3 scripts/verus/objective_audit.py
+        run: /usr/bin/python3 -I scripts/verus/objective_audit.py
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,

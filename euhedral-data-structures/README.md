@@ -167,6 +167,8 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus), on the orderings the code uses: `enter` and `leave` are acquire-release, `close`, `close_if_empty` and `count` are sequentially consistent, `is_closed` is an acquire load. The proof is stated on the `euhedral-weak-memory` crate, which specifies those orderings, so it does not assume the atomics are sequentially consistent.
 
+The proven statements hold for weaker orderings too: the count carries no data, so the proofs publish no view through it, and the orderings protect callers that hang data on the count, which is outside the proof. Weakening `is_closed` to a relaxed load still verifies, whereas the layer's own probes show the difference between an acquire and a relaxed load (`acquire_load_sees_message_view_PASS` and `relaxed_load_does_not_see_message_view_FAIL`).
+
 Proven:
 - Once closed it stays closed. A caller that holds a proof of the close (its view has reached it) reads `true` from `is_closed` and `false` from `enter`.
 - An `enter` that returns `false` still counts until its `leave`.
