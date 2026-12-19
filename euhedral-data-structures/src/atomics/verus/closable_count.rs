@@ -18,7 +18,8 @@ verus! {
 pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 
 // The abstract count. `closed` and `count` are the atomic's two parts; `entries` holds one token per
-// entry that is in; `left` holds one token per entry that left, and only a leave makes one;
+// entry that is in, with the timestamp of its entry and the view of the thread that entered, a view that has
+// reached that entry's message of the atomic `atomic`; `left` holds one token per entry that left, and only a leave makes one;
 // `closed_log` records every (timestamp, view) at which some thread read the count closed, and
 // `closed_at` is a persistent proof that one such entry is in the log. `state_log` records the state
 // (timestamp, closed, count) that every modification left, in the order the atomic holds them, and
@@ -36,8 +37,11 @@ tokenized_state_machine!(CountMachine {
         #[sharding(variable)]
         pub count: nat,
 
-        #[sharding(count)]
-        pub entries: nat,
+        #[sharding(multiset)]
+        pub entries: Multiset<Entry>,
+
+        #[sharding(constant)]
+        pub atomic: AtomicPointsTo<i64>,
 
         #[sharding(variable)]
         pub closed_log: Set<(nat, ThreadView)>,
@@ -77,7 +81,18 @@ tokenized_state_machine!(CountMachine {
     // negative.
     #[invariant]
     pub fn count_is_the_entries(&self) -> bool {
-        self.entries == self.count
+        self.entries.len() == self.count
+    }
+
+    #[invariant]
+    pub fn entries_are_seen(&self) -> bool {
+        forall|e: Entry| #[trigger] self.entries.count(e) > 0 ==> seen_by(self.atomic, e)
+    }
+
+    // Every logged state counts at least the entries still in that entered by its timestamp.
+    #[invariant]
+    pub fn states_count_entries(&self) -> bool {
+        forall|s: (nat, bool, nat)| #[trigger] self.state_log.contains(s) ==> s.2 >= upto(self.entries, s.0).len()
     }
 
     #[invariant]
@@ -98,10 +113,11 @@ tokenized_state_machine!(CountMachine {
     }
 
     init!{
-        initialize(t0: nat) {
+        initialize(t0: nat, atomic: AtomicPointsTo<i64>) {
             init closed = false;
             init count = 0;
-            init entries = 0;
+            init entries = Multiset::empty();
+            init atomic = atomic;
             init closed_log = Set::empty();
             init closed_at = Set::empty();
             init left = 0;
@@ -118,13 +134,14 @@ tokenized_state_machine!(CountMachine {
 
     // An entry counts whether or not the count is closed.
     transition!{
-        enter(t: nat) {
+        enter(t: nat, v: ThreadView) {
             require(after_all(pre.state_log, t));
             require(pre.count < 0x7fff_ffff_ffff_ffff);
             remove enter_rights -= (1);
             add joined += { (t, pre.closed, (pre.count + 1) as nat) };
             update count = pre.count + 1;
-            add entries += (1);
+            require(seen_by(pre.atomic, (t, v)));
+            add entries += { (t, v) };
             update state_log = pre.state_log.insert((t, pre.closed, (pre.count + 1) as nat));
         }
     }
@@ -132,18 +149,12 @@ tokenized_state_machine!(CountMachine {
     // Leaving needs the tokens of the entries left, so it cannot take off more than entered, and it
     // gives the receipt that only a leave makes.
     transition!{
-        leave(n: nat, t: nat) {
+        leave(held: Multiset<Entry>, t: nat) {
             require(after_all(pre.state_log, t));
-            remove entries -= (n);
-            update count = (pre.count - n) as nat;
-            add left += (n);
-            update state_log = pre.state_log.insert((t, pre.closed, (pre.count - n) as nat));
-        }
-    }
-
-    transition!{
-        no_entries() {
-            add entries += (0);
+            remove entries -= (held);
+            update count = (pre.count - held.len()) as nat;
+            add left += (held.len());
+            update state_log = pre.state_log.insert((t, pre.closed, (pre.count - held.len()) as nat));
         }
     }
 
@@ -204,16 +215,41 @@ tokenized_state_machine!(CountMachine {
     }
 
     property!{
-        entries_bounded(n: nat) {
-            have entries >= (n);
-            assert(n <= 0x7fff_ffff_ffff_ffff);
+        entries_bounded(held: Multiset<Entry>) {
+            have entries >= (held);
+            assert(held.len() <= 0x7fff_ffff_ffff_ffff) by {
+                lemma_sub_len(held, pre.entries);
+            };
         }
     }
 
     property!{
-        count_covers(n: nat) {
-            have entries >= (n);
-            assert(pre.count >= n);
+        count_covers(held: Multiset<Entry>) {
+            have entries >= (held);
+            assert(pre.count >= held.len()) by {
+                lemma_sub_len(held, pre.entries);
+            };
+        }
+    }
+
+    // A logged state counts every held entry that entered by its timestamp.
+    property!{
+        count_sees(held: Multiset<Entry>, s: (nat, bool, nat)) {
+            have entries >= (held);
+            require(pre.state_log.contains(s));
+            require(forall|e: Entry| #[trigger] held.count(e) > 0 ==> e.0 <= s.0);
+            assert(s.2 >= held.len()) by {
+                broadcast use vstd::multiset::group_multiset_axioms;
+                assert(held.subset_of(upto(pre.entries, s.0)));
+                lemma_sub_len(held, upto(pre.entries, s.0));
+            };
+        }
+    }
+
+    property!{
+        entries_seen(held: Multiset<Entry>) {
+            have entries >= (held);
+            assert(forall|e: Entry| #[trigger] held.count(e) > 0 ==> seen_by(pre.atomic, e));
         }
     }
 
@@ -225,25 +261,79 @@ tokenized_state_machine!(CountMachine {
     }
 
     #[inductive(initialize)]
-    fn initialize_inductive(post: Self, t0: nat) {}
+    fn initialize_inductive(post: Self, t0: nat, atomic: AtomicPointsTo<i64>) {
+        broadcast use vstd::multiset::group_multiset_axioms;
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
+            post.entries,
+            s.0,
+        ).len() by {
+            lemma_upto_len(post.entries, s.0);
+        }
+    }
 
     #[inductive(enter)]
-    fn enter_inductive(pre: Self, post: Self, t: nat) {}
+    fn enter_inductive(pre: Self, post: Self, t: nat, v: ThreadView) {
+        broadcast use vstd::multiset::group_multiset_axioms;
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
+            post.entries,
+            s.0,
+        ).len() by {
+            if s == (t, pre.closed, (pre.count + 1) as nat) {
+                lemma_upto_len(post.entries, s.0);
+            } else {
+                assert(pre.state_log.contains(s));
+                lemma_upto_insert_later(pre.entries, (t, v), s.0);
+            }
+        }
+    }
 
     #[inductive(leave)]
-    fn leave_inductive(pre: Self, post: Self, n: nat, t: nat) {}
-
-    #[inductive(no_entries)]
-    fn no_entries_inductive(pre: Self, post: Self) {}
+    fn leave_inductive(pre: Self, post: Self, held: Multiset<Entry>, t: nat) {
+        broadcast use vstd::multiset::group_multiset_axioms;
+        assert(pre.entries =~= post.entries.add(held));
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
+            post.entries,
+            s.0,
+        ).len() by {
+            if s == (t, pre.closed, (pre.count - held.len()) as nat) {
+                lemma_upto_len(post.entries, s.0);
+            } else {
+                assert(pre.state_log.contains(s));
+                lemma_upto_sub(post.entries, pre.entries, s.0);
+            }
+        }
+    }
 
     #[inductive(no_left)]
     fn no_left_inductive(pre: Self, post: Self) {}
 
     #[inductive(close)]
-    fn close_inductive(pre: Self, post: Self, t: nat) {}
+    fn close_inductive(pre: Self, post: Self, t: nat) {
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
+            post.entries,
+            s.0,
+        ).len() by {
+            if s == (t, true, pre.count) {
+                lemma_upto_len(post.entries, s.0);
+            } else {
+                assert(pre.state_log.contains(s));
+            }
+        }
+    }
 
     #[inductive(close_if_empty)]
-    fn close_if_empty_inductive(pre: Self, post: Self, t: nat) {}
+    fn close_if_empty_inductive(pre: Self, post: Self, t: nat) {
+        assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
+            post.entries,
+            s.0,
+        ).len() by {
+            if s == (t, true, 0nat) {
+                lemma_upto_len(post.entries, s.0);
+            } else {
+                assert(pre.state_log.contains(s));
+            }
+        }
+    }
 
     #[inductive(issue_enter_right)]
     fn issue_enter_right_inductive(pre: Self, post: Self) {}
@@ -257,6 +347,84 @@ tokenized_state_machine!(CountMachine {
     #[inductive(record_closed)]
     fn record_closed_inductive(pre: Self, post: Self, t: nat, v: ThreadView) {}
 });
+
+/// An entry: the timestamp of its message and the view of the thread that entered, just after.
+pub type Entry = (nat, ThreadView);
+
+/// Moves every token of `more` into `held`.
+pub proof fn join_entries(tracked held: &mut CountMachine::entries_multiset, tracked more: CountMachine::entries_multiset)
+    requires
+        old(held).instance_id() == more.instance_id(),
+    ensures
+        final(held).instance_id() == old(held).instance_id(),
+        final(held).multiset() == old(held).multiset().add(more.multiset()),
+    decreases more.multiset().len(),
+{
+    broadcast use vstd::multiset::group_multiset_axioms;
+    let ghost h0 = held.multiset();
+    let ghost m0 = more.multiset();
+    if m0.len() == 0 {
+        assert(h0.add(m0) =~= h0);
+    } else {
+        let tracked mut more = more;
+        let e = m0.choose();
+        let tracked token = more.remove(e);
+        held.insert(token);
+        assert(m0.remove(e).len() < m0.len());
+        join_entries(held, more);
+        assert(h0.insert(e).add(m0.remove(e)) =~= h0.add(m0));
+    }
+}
+
+/// The entry's view has reached its message of `atomic`.
+pub open spec fn seen_by(atomic: AtomicPointsTo<i64>, e: Entry) -> bool {
+    &&& atomic.get_timestamp(e.1) is Some
+    &&& e.0 <= atomic.get_timestamp(e.1).unwrap()
+}
+
+/// The entries in `m` made at or before `t`.
+pub open spec fn upto(m: Multiset<Entry>, t: nat) -> Multiset<Entry> {
+    m.filter(|e: Entry| e.0 <= t)
+}
+
+pub proof fn lemma_sub_len(a: Multiset<Entry>, b: Multiset<Entry>)
+    requires
+        a.subset_of(b),
+    ensures
+        a.len() <= b.len(),
+{
+    broadcast use vstd::multiset::group_multiset_axioms;
+    assert(a.add(b.sub(a)) =~= b);
+}
+
+proof fn lemma_upto_sub(a: Multiset<Entry>, b: Multiset<Entry>, t: nat)
+    requires
+        a.subset_of(b),
+    ensures
+        upto(a, t).len() <= upto(b, t).len(),
+{
+    broadcast use vstd::multiset::group_multiset_axioms;
+    assert(upto(a, t).subset_of(upto(b, t)));
+    lemma_sub_len(upto(a, t), upto(b, t));
+}
+
+proof fn lemma_upto_len(a: Multiset<Entry>, t: nat)
+    ensures
+        upto(a, t).len() <= a.len(),
+{
+    broadcast use vstd::multiset::group_multiset_axioms;
+    assert(upto(a, t).subset_of(a));
+    lemma_sub_len(upto(a, t), a);
+}
+
+proof fn lemma_upto_insert_later(a: Multiset<Entry>, e: Entry, t: nat)
+    requires
+        t < e.0,
+    ensures
+        upto(a.insert(e), t) =~= upto(a, t),
+{
+    broadcast use vstd::multiset::group_multiset_axioms;
+}
 
 /// Every logged state is before `t`.
 pub open spec fn after_all(slog: Set<(nat, bool, nat)>, t: nat) -> bool {
