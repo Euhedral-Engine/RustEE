@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Runs each probe case alone through Verus and checks its outcome against its first line.
 
-There are two suites: euhedral-weak-memory's, which tries to break the layer and the closable count compiled from its
-own files, and euhedral-data-structures', whose cases are verified callers of the count in another crate. The second
-runs with `--no-cheating`, so a case that verifies used no assumption or external body of its own.
+There are two suites: euhedral-weak-memory's, which tries to break the layer, and euhedral-data-structures', whose
+cases are verified callers of the closable count in another crate. Both run with `--no-cheating` on the probe crate
+alone, so a case that verifies used no assumption or external body of its own. The one exception is a case that
+defines a machine with `tokenized_state_machine!`, which emits external bodies for its tokens: it runs without
+`--no-cheating`, and may spell no trusted step itself (no `assume`, `admit`, `external` or `verifier::` attribute). A suite whose manifest tells cargo-verus
+anything but `verify = true` is refused: `trusted_crates` or a workspace table could skip checks the cases rely on.
 
 A case's first line is `// expect: verified` or `// expect: error <text>`, where <text> is the whole first error line
-Verus or rustc reports, and the error must point into the case itself. The job fails when any outcome differs, so a must-fail case cannot pass for another reason.
-Cases sit in folders under each suite's `cases/`, by the module or topic they probe, and are named by their path from
+Verus or rustc reports, and the error must point into the case itself. The job fails when any outcome differs, so a
+must-fail case cannot pass for another reason.
+Cases sit in folders under each suite's `cases/` that mirror the module they probe, and are named by their path from
 there without `.rs` (`atomics/closable_count/plain_leave_FAIL`). A suite with no case fails: a moved folder must not
 pass by checking nothing.
 Usage: probes.py [case ...]   (a path as above or a file name without `.rs`; no names: every case). Needs `cargo verus`
@@ -18,13 +22,38 @@ import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Each suite: its crate and the `cargo verus` arguments it runs with.
 SUITES = [
-    (ROOT / "euhedral-weak-memory" / "probes", ["verify", "--locked", "--features", "verus"]),
+    (ROOT / "euhedral-weak-memory" / "probes", ["focus", "--locked", "--features", "verus", "--", "--no-cheating"]),
     (ROOT / "euhedral-data-structures" / "probes", ["focus", "--locked", "--", "--no-cheating"]),
 ]
+
+
+def verus_tables(manifest):
+    """Every cargo-verus table of a Cargo manifest's text, by scope: the package's and the workspace's."""
+    data = tomllib.loads(manifest)
+    tables = {}
+    for scope in ("package", "workspace"):
+        table = data.get(scope, {}).get("metadata", {}).get("verus")
+        if table is not None:
+            tables[scope] = table
+    return tables
+
+
+MACHINE = "tokenized_state_machine!"
+TRUSTED_SPELLING = re.compile(r"\bassume|\badmit|external|verifier::")
+
+
+def arguments(args, source):
+    """The `cargo verus` arguments for one case: without `--no-cheating` only for a machine that spells no trust."""
+    if MACHINE not in source:
+        return args, ""
+    if TRUSTED_SPELLING.search(source):
+        raise SystemExit("a case that defines a machine runs without `--no-cheating`, so it may spell no trusted step")
+    return [a for a in args if a != "--no-cheating"], " (machine: without --no-cheating)"
 
 
 def expectation(source):
@@ -60,11 +89,12 @@ def name(probes, case):
 def run(probes, args, case):
     source = case.read_text()
     want, text = expectation(source)
+    args, note = arguments(args, source)
     (probes / "src" / "case.rs").write_text(source)
     done = subprocess.run(["cargo", "verus", *args], cwd=probes, capture_output=True, text=True, check=False)
     got, line = outcome(done.stdout + done.stderr)
     ok = got == want and (want == "verified" or text == line)
-    print(f"{'ok  ' if ok else 'FAIL'} {name(probes, case)}: wanted {want} {text}; got {got} {line}".rstrip())
+    print(f"{'ok  ' if ok else 'FAIL'} {name(probes, case)}: wanted {want} {text}; got {got} {line}".rstrip() + note)
     return ok
 
 
@@ -72,6 +102,11 @@ def main(names):
     results = []
     found = set()
     for probes, args in SUITES:
+        tables = verus_tables((probes / "Cargo.toml").read_text())
+        if tables != {"package": {"verify": True}}:
+            print(f"FAIL {probes.relative_to(ROOT).as_posix()}: its verus tables are {tables}, not `verify = true`")
+            results.append(False)
+            continue
         cases = sorted((probes / "cases").rglob("*.rs"))
         if not cases:
             print(f"FAIL {probes.relative_to(ROOT).as_posix()}/cases: no case found")

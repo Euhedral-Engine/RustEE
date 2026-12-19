@@ -384,4 +384,40 @@
   ) :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
 
 (trait_impl euhedral_data_structures::t%atomics::t%plant::impl&%0 euhedral_weak_memory::t%objective_auto::t%Objective)
-
+(@ "euhedral-data-structures/src/atomics/plant.rs:41:1: 41:63 (#0)" (Function
+  :name (Fun :path core::t%num::impl&%3::swap_bytes) :proxy (@ "euhedral-data-structures/src/atomics/plant.rs:41:1: 41:63 (#0)"
+   euhedral_data_structures::t%atomics::t%plant::_verus_external_fn_specification_0_i64_32__58__58__32_swap__bytes
+  ) :kind (FunctionKind Static) :visibility (Visibility :restricted_to None) :body_visibility (BodyVisibility Visibility (Visibility
+    :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Exec :typ_params () :typ_bounds
+  () :params (
+   (@ "euhedral-data-structures/src/atomics/plant.rs:41:45: 41:51 (#0)" (Param :name (VarIdent "x" (VarIdentDisambiguate RustcId
+       2)
+     ) :typ (Typ Int (IntRange I 64)) :mode Exec :user_mut false :unwrapped_info None))
+  ) :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:41:60: 41:63 (#0)" (Param :name (VarIdent "r" (VarIdentDisambiguate
+      RustcId 12)
+    ) :typ (Typ Int (IntRange I 64)) :mode Exec :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:41:60: 41:63 (#0)" (Param :name (VarIdent "r" (VarIdentDisambiguate
+      RustcId 12)
+    ) :typ (Typ Int (IntRange I 64)) :mode Exec :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ((@@ "euhedral-data-structures/src/atomics/plant.rs:42:13: 42:19 (#0)" (> Binary (BinaryOp Eq Spec) (@@ "euhedral-data-structures/src/atomics/plant.rs:42:13: 42:14 (#0)"
+       (> ReadPlace (@@ "euhedral-data-structures/src/atomics/plant.rs:42:13: 42:14 (#0)" (Place Local (VarIdent "r" (VarIdentDisambiguate
+            RustcId 12))
+         ) (Typ Int (IntRange I 64))
+        ) (UnfinalizedReadKind :preliminary_kind (ReadKind Copy) :id 1250)
+       ) (Typ Int (IntRange I 64))
+      ) (@@ "euhedral-data-structures/src/atomics/plant.rs:42:18: 42:19 (#0)" (> Const (Constant Int 0)) (Typ Int (IntRange Nat)))
+     ) (Typ Bool)))
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args false :print_as_method true :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body false :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body None :return_opaque_type_eqs () :extra_dependencies () :hidden ()))

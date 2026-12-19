@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests of vir_trust.py on the VIR Verus wrote for testdata/vir_planted.rs.txt, where each item spells a trusted
 construct the way the text scan once missed: `()..admit()`, an `Objective` impl under a renamed import, `<ViewSeen>::new()`
-and `Ordering::Relaxed` in attribute-style code, with an external body nothing calls."""
+and `Ordering::Relaxed` in attribute-style code, with an external body nothing calls, and an `assume_specification` of
+another crate's function, which keeps that crate's name."""
 
 import pathlib
 import sys
@@ -24,15 +25,23 @@ class VirTrust(unittest.TestCase):
             {
                 (MODULE, "assume"): 1,
                 (MODULE, "external_body"): 1,
+                (MODULE, "fn_specification"): 1,
                 (MODULE, "objective_impl"): 1,
                 (MODULE, "relaxed"): 2,
                 (MODULE, "view_new"): 1,
             },
         )
 
+    def test_a_specification_of_a_foreign_function_belongs_to_the_crate_that_wrote_it(self):
+        listed = {(CRATE, module, pattern): count for (module, pattern), count in vir_trust.crate_uses(
+            vir_trust.parse(PLANTED), CRATE)[0].items()}
+        del listed[(CRATE, MODULE, "fn_specification")]
+        problems = vir_trust.check({CRATE: PLANTED}, listed)
+        self.assertEqual(problems, [f"{MODULE}: 1 use(s) of `fn_specification` are not in verus-vir-trusted.toml"])
+
     def test_unlisted_uses_fail(self):
         problems = vir_trust.check({CRATE: PLANTED}, {(CRATE, MODULE, "assume"): 1})
-        self.assertEqual(len(problems), 4, problems)
+        self.assertEqual(len(problems), 5, problems)
         self.assertTrue(all("are not in" in problem for problem in problems), problems)
 
     def test_listed_counts_must_match_both_ways(self):
@@ -43,6 +52,7 @@ class VirTrust(unittest.TestCase):
             (CRATE, MODULE, "relaxed"): 2,
             (CRATE, MODULE, "view_new"): 1,
             (CRATE, MODULE, "fn_specification"): 1,
+            (CRATE, MODULE, "type_specification"): 1,
         }
         problems = vir_trust.check({CRATE: PLANTED}, listed)
         self.assertEqual(len(problems), 2, problems)
@@ -57,6 +67,20 @@ class VirTrust(unittest.TestCase):
     def test_a_log_of_another_crate_fails(self):
         problems = vir_trust.check({"euhedral_hashing": PLANTED}, {("euhedral_hashing", "m", "assume"): 1})
         self.assertIn("none of the crate's functions", problems[0])
+
+    def test_a_crate_with_a_log_or_a_verified_manifest_but_no_row_fails(self):
+        listed = {(CRATE, module, pattern): count for (module, pattern), count in vir_trust.crate_uses(
+            vir_trust.parse(PLANTED), CRATE)[0].items()}
+        self.assertEqual(vir_trust.check({CRATE: PLANTED}, listed), [])
+        logged = vir_trust.check({CRATE: PLANTED, "euhedral_new": PLANTED}, listed)
+        self.assertEqual(logged, ["euhedral_new: Verus checks it, but verus-vir-trusted.toml has no row for it"])
+        unlogged = vir_trust.check({CRATE: PLANTED}, listed, {"euhedral_new"})
+        self.assertEqual(unlogged, logged)
+
+    def test_the_workspace_s_verified_crates_are_found_from_their_manifests(self):
+        found = vir_trust.verified_members(vir_trust.ROOT)
+        self.assertTrue({"euhedral_weak_memory", "euhedral_data_structures"} <= found, found)
+        self.assertNotIn("euhedral_core", found)
 
     def test_the_inventory_rejects_unknown_keys_and_patterns(self):
         entry = '[[trusted]]\ncrate = "c"\nmodule = "m"\npattern = "{}"\ncount = 1\nreason = "r"\n'

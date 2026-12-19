@@ -20,8 +20,10 @@ named in the inventory and counts, per module of that crate, each use of a const
 Spelling does not matter here: a renamed import, a path in angle brackets, a call through a reference or a macro all
 reach the VIR as the item they resolve to. The inventory lists `crate`, `module`, `pattern` and `count` (and a
 `reason`) for every pair with a use, and the check fails on a use it does not list, on a listed count that differs and
-on a listed pair with no use. It fails closed: a crate whose log is missing or holds none of the crate's own functions
-fails, so a run that did not write the log cannot pass.
+on a listed pair with no use. It fails closed: the crates it checks are those the inventory names, those with a
+directory in the log directory and every workspace member whose manifest sets `[package.metadata.verus] verify = true`;
+a crate whose log is missing or holds none of the crate's own functions fails, and so does a crate with no row in the
+inventory, so neither a run that did not write a log nor a newly verified crate can pass unseen.
 
 What VIR does not show stays with the text scan (tests/verus_trust.rs): code marked `#[verifier::external]`, which
 Verus skips, and the source a vendored file pins.
@@ -188,7 +190,15 @@ def crate_uses(items, crate):
         function = spanned(item, "Function")
         if function is not None:
             path = fun_path(field(function, ":name"))
-            if path is None or not path.startswith(own):
+            if path is not None and not path.startswith(own):
+                # A specification of another crate's function (`assume_specification[ i64::swap_bytes ]`) keeps the
+                # foreign name; the crate that wrote it is the one its `:proxy` names.
+                proxy = field(function, ":proxy")
+                if isinstance(proxy, list) and len(proxy) == 3 and proxy[0] == "@" and isinstance(proxy[2], str):
+                    if proxy[2].startswith(own):
+                        add(proxy[2].rsplit("::", 1)[0], "fn_specification")
+                continue
+            if path is None:
                 continue
             functions += 1
             module = field(function, ":owning_module")
@@ -227,10 +237,27 @@ def read_inventory(text):
     return listed
 
 
-def check(logs, listed):
-    """The problems found comparing each crate's log with the inventory (logs: crate -> log text or None)."""
+def verified_members(root):
+    """The crate names of the workspace members whose manifest asks Verus to verify them."""
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    found = set()
+    for member in workspace.get("members", []):
+        manifest = tomllib.loads((root / member / "Cargo.toml").read_text())
+        package = manifest.get("package", {})
+        if package.get("metadata", {}).get("verus", {}).get("verify") is True:
+            found.add(package["name"].replace("-", "_"))
+    return found
+
+
+def check(logs, listed, crates=()):
+    """The problems found comparing each crate's log with the inventory (logs: crate -> log text or None), for the
+    crates the inventory names, the crates with a log and `crates`."""
     problems = []
-    for crate in sorted({crate for crate, _, _ in listed}):
+    named = {crate for crate, _, _ in listed}
+    for crate in sorted(named | set(logs) | set(crates)):
+        if crate not in named:
+            problems.append(f"{crate}: Verus checks it, but {INVENTORY.name} has no row for it")
+            continue
         text = logs.get(crate)
         if not text:
             problems.append(f"{crate}: no VIR log, or an empty one: the check cannot see what Verus checked")
@@ -256,11 +283,13 @@ def main(argv):
         raise SystemExit(__doc__)
     directory = pathlib.Path(argv[0])
     listed = read_inventory(INVENTORY.read_text())
+    crates = verified_members(ROOT)
+    logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
     logs = {}
-    for crate in {crate for crate, _, _ in listed}:
+    for crate in {crate for crate, _, _ in listed} | logged | crates:
         log = directory / crate / "crate.vir"
         logs[crate] = log.read_text() if log.is_file() else None
-    problems = check(logs, listed)
+    problems = check(logs, listed, crates)
     for problem in problems:
         print(f"FAIL {problem}")
     if not problems:
