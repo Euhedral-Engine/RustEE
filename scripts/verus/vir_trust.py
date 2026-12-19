@@ -15,7 +15,9 @@ named in the inventory and counts, per module of that crate, each use of a const
 - `assume_new`: a call of `Tracked::assume_new` or `Ghost::assume_new`;
 - `view_new`: a call of `ViewSeen::new`, `ReleaseViewSeen::new` or `AcquireViewSeen::new`, however it is spelled;
 - `relaxed`: a use of `Ordering::Relaxed` as a value or a pattern;
-- `objective_impl`: an impl of the weak-memory layer's `Objective` trait, under whatever name it was written.
+- `objective_impl`: an impl of the weak-memory layer's `Objective` trait, under whatever name it was written;
+- `external_fn`: a function Verus compiles and does not verify (written outside `verus!` or without
+  `#[verus_verify]`) in a module that holds a verified function, or below one, such as glue a trait needs.
 
 Spelling does not matter here: a renamed import, a path in angle brackets, a call through a reference or a macro all
 reach the VIR as the item they resolve to. The inventory lists `crate`, `module`, `pattern` and `count` (and a
@@ -49,6 +51,7 @@ PATTERNS = (
     "view_new",
     "relaxed",
     "objective_impl",
+    "external_fn",
 )
 OBJECTIVE = "euhedral_weak_memory::t%objective_auto::t%Objective"
 VIEW_TYPES = {
@@ -205,7 +208,14 @@ def crate_uses(items, crate, by_item=None):
             names[item] = names.get(item, 0) + count
 
     own = crate + "::"
+    verified = set()
+    external = []
     for item in items:
+        if isinstance(item, list) and len(item) >= 2 and item[0] == "external_fn":
+            path = fun_path(item[1])
+            if path is not None and path.startswith(own):
+                external.append(path)
+            continue
         function = spanned(item, "Function")
         if function is not None:
             path = fun_path(field(function, ":name"))
@@ -221,6 +231,8 @@ def crate_uses(items, crate, by_item=None):
                 continue
             functions += 1
             module = field(function, ":owning_module")
+            if isinstance(module, str):
+                verified.add(module_name(module))
             if field(field(function, ":attrs") or [], ":is_external_body") == "true":
                 add(module, "external_body", item=within(path, module))
             if field(function, ":proxy") not in (None, "None"):
@@ -237,6 +249,11 @@ def crate_uses(items, crate, by_item=None):
         if isinstance(item, list) and len(item) == 3 and item[0] == "trait_impl" and item[2] == OBJECTIVE:
             if item[1].startswith(own):
                 add(item[1].rsplit("::", 1)[0], "objective_impl")
+    for path in external:
+        module = re.sub(r"::impl&%\d+$", "", module_name(path).rsplit("::", 1)[0])
+        parts = module.split("::")
+        if any("::".join(parts[:end]) in verified for end in range(1, len(parts) + 1)):
+            add(module, "external_fn", item=within(path, module))
     return counts, functions
 
 

@@ -1178,7 +1178,8 @@ fn only_unit_aliases(body: &[Token]) -> bool {
 /// `cfg_attr` that applies only in a plain build, a whole file only a plain build compiles, a `fn` anywhere in an item
 /// under a negated Verus cfg (a plain-only function, method or closure has no proof whatever file holds its verified
 /// twin, so none is allowed rather than matching twins), a module under one that holds anything but `type X = ();`
-/// aliases, and any item but a `use`, a module, an impl, a trait or a macro call.
+/// aliases, an impl or a trait under one whose body is not empty, and any item but a `use`, a module, an impl, a trait
+/// or a macro call. So what such an item holds is fixed by these rules, and its manifest pin needs no hash.
 fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
     let mut found = Vec::new();
     let mut plain_only = Vec::new();
@@ -1255,6 +1256,10 @@ fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
             Some(format!(
                 "`{header}`, a module that holds more than `type X = ();` aliases"
             ))
+        } else if matches!(kind, "impl" | "trait")
+            && !(is(tokens, end, "{") && is(tokens, end + 1, "}"))
+        {
+            Some(format!("`{header}`, whose body is not empty"))
         } else if !(macro_call || matches!(kind, "use" | "mod" | "impl" | "trait")) {
             Some(format!(
                 "`{header}`, which is neither a `use`, a module of aliases, an impl, a trait nor a macro call"
@@ -1275,7 +1280,8 @@ fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
 const CFG: &str = "cfg";
 const MACRO_RULES: &str = "macro_rules";
 const MACRO_CALL: &str = "macro_call";
-const DIVERGENCE: &[&str] = &[CFG, MACRO_RULES, MACRO_CALL];
+const UNVERIFIED: &str = "unverified";
+const DIVERGENCE: &[&str] = &[CFG, MACRO_RULES, MACRO_CALL, UNVERIFIED];
 
 /// Words that can stand before `!` without calling a macro (`if !(..)`).
 const KEYWORDS: &[&str] = &[
@@ -1380,7 +1386,8 @@ fn enclosing_function(tokens: &[Token], at: usize) -> (usize, usize) {
 ///
 /// Returns the problems, which no manifest entry can allow, and each header to pin: a `cfg` or `cfg_attr` attribute,
 /// by its source lines through the header of the item it is on and the SHA-256 of the whole item (of the whole file
-/// for an inner attribute), so a changed body shows; a `cfg!`, by the source lines it is on and the SHA-256 of the
+/// for an inner attribute), so a changed body shows, except under a negated Verus cfg, where `cfg_problems` fixes what
+/// the item may hold; a `cfg!`, by the source lines it is on and the SHA-256 of the
 /// function around it; a `macro_rules!`, by its name and the SHA-256 of its source lines; and a macro call, by its
 /// path. Refused: a `cfg_attr` that sets a `path` or a `cfg`, which would swap a module's file or gate an item away from
 /// what its header shows.
@@ -1434,10 +1441,13 @@ fn divergence_pins(text: &str, tokens: &[Token]) -> (Lines, Lines) {
                     sha256(source_lines(text, line, last).as_bytes()),
                 )
             };
-            pins.push((
-                format!("{CFG} {} {body}", source_lines(text, line, header)),
-                line,
-            ));
+            let lines = source_lines(text, line, header);
+            let pin = if negates_verus(attribute) {
+                format!("{CFG} {lines}")
+            } else {
+                format!("{CFG} {lines} {body}")
+            };
+            pins.push((pin, line));
         } else if is(tokens, at, "cfg") && is(tokens, at + 1, "!") {
             let last = group(tokens, at + 2).last().map_or(line, |t| t.line);
             let (first, end) = enclosing_function(tokens, at);
@@ -1451,26 +1461,265 @@ fn divergence_pins(text: &str, tokens: &[Token]) -> (Lines, Lines) {
             let last = group(tokens, at + 3).last().map_or(line, |t| t.line);
             let body = sha256(source_lines(text, line, last).as_bytes());
             pins.push((format!("{MACRO_RULES} {name} {body}"), line));
-        } else if is(tokens, at + 1, "!")
-            && tokens
-                .get(at + 2)
-                .is_some_and(|t| matches!(t.text.as_str(), "(" | "[" | "{"))
-            && tokens[at].text.starts_with(is_ident_start)
-            && !KEYWORDS.contains(&tokens[at].text.as_str())
-            && !matches!(tokens[at].text.as_str(), "cfg" | "macro_rules")
-        {
-            let mut start = at;
-            while start >= 2
-                && is(tokens, start - 1, "::")
-                && tokens[start - 2].text.starts_with(is_ident_start)
-            {
-                start -= 2;
-            }
-            let path: String = tokens[start..=at].iter().map(|t| t.text.as_str()).collect();
-            pins.push((format!("{MACRO_CALL} {path}!"), line));
+        } else if let Some(path) = macro_call_path(tokens, at) {
+            pins.push((format!("{MACRO_CALL} {}!", path.join("::")), line));
         }
     }
     (found, pins)
+}
+
+/// Whether the file holds code Verus verifies: a `verus!` block or a `#[verus_verify]` item.
+fn holds_verified_code(tokens: &[Token]) -> bool {
+    (0..tokens.len()).any(|k| {
+        (is(tokens, k, "verus") && is(tokens, k + 1, "!")) || is(tokens, k, "verus_verify")
+    })
+}
+
+/// The items from token `from` to `to` (a file, or an inline module's body) that Verus compiles and does not verify, in
+/// a file that holds verified code: each item outside `verus!` without `#[verus_verify]`, by its source lines through
+/// its header and the SHA-256 of the whole item, so a new one or a changed one shows. Not pinned here: a `use`, a
+/// `mod x;`, a `macro_rules!` or a macro call (pinned as such), and an item under a cfg (pinned as one). An inline
+/// module is read item by item.
+fn unverified_pins(text: &str, tokens: &[Token], from: usize, to: usize, pins: &mut Lines) {
+    let mut at = from;
+    while at < to {
+        if matches!(tokens[at].text.as_str(), ";" | "}") {
+            at += 1;
+            continue;
+        }
+        let (mut verified, mut gated) = (false, false);
+        let mut word = at;
+        while is(tokens, word, "#") {
+            let bracket = word + 1 + usize::from(is(tokens, word + 1, "!"));
+            let attribute = group(tokens, bracket);
+            verified |= attribute.iter().any(|t| t.text == "verus_verify");
+            gated |= matches!(
+                attribute.get(1).map(|t| t.text.as_str()),
+                Some("cfg" | "cfg_attr")
+            );
+            word = bracket + attribute.len();
+        }
+        if is(tokens, word, "pub") {
+            word += 1;
+            if is(tokens, word, "(") {
+                word += group(tokens, word).len();
+            }
+        }
+        let kind = tokens.get(word).map_or("", |t| t.text.as_str());
+        let mut callee = word;
+        while is(tokens, callee + 1, "::") {
+            callee += 2;
+        }
+        let macro_call = is(tokens, callee + 1, "!");
+        let last = if macro_call {
+            let open = callee + 2 + usize::from(kind == "macro_rules");
+            let close = open + group(tokens, open).len().max(1) - 1;
+            close + usize::from(is(tokens, close + 1, ";"))
+        } else if matches!(kind, "use" | "const" | "static" | "type") {
+            let mut depth = 0_i32;
+            (word..to)
+                .find(|e| {
+                    match tokens[*e].text.as_str() {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0 && tokens[*e].text == ";"
+                })
+                .unwrap_or(to - 1)
+        } else {
+            item_end(tokens, item_header(tokens, at))
+        };
+        let end = item_header(tokens, at).min(last);
+        let skipped = verified
+            || gated
+            || macro_call
+            || kind == "use"
+            || (kind == "mod" && is(tokens, end, ";"));
+        if kind == "mod" && is(tokens, end, "{") && !skipped {
+            unverified_pins(text, tokens, end + 1, last, pins);
+        } else if !skipped {
+            let line = tokens[at].line;
+            let body = sha256(source_lines(text, line, tokens[last].line).as_bytes());
+            pins.push((
+                format!(
+                    "{UNVERIFIED} {} {body}",
+                    source_lines(text, line, tokens[end].line)
+                ),
+                line,
+            ));
+        }
+        at = last + 1;
+    }
+}
+
+/// The path of the macro that token `at` calls (`a::b!(..)` at `b`), from its first segment; `None` when `at` calls none.
+fn macro_call_path(tokens: &[Token], at: usize) -> Option<Vec<&str>> {
+    let call = is(tokens, at + 1, "!")
+        && tokens
+            .get(at + 2)
+            .is_some_and(|t| matches!(t.text.as_str(), "(" | "[" | "{"))
+        && tokens[at].text.starts_with(is_ident_start)
+        && !KEYWORDS.contains(&tokens[at].text.as_str())
+        && !matches!(tokens[at].text.as_str(), "cfg" | "macro_rules");
+    if !call {
+        return None;
+    }
+    let mut start = at;
+    while start >= 2
+        && is(tokens, start - 1, "::")
+        && tokens[start - 2].text.starts_with(is_ident_start)
+    {
+        start -= 2;
+    }
+    Some(
+        tokens[start..=at]
+            .iter()
+            .step_by(2)
+            .map(|t| t.text.as_str())
+            .collect(),
+    )
+}
+
+/// The roots a macro of a file Verus reads may come from: Rust's own crates and Verus's, and the file's crate. Each
+/// verified crate is one too, and so is each module the file declares, since the scan reads their sources.
+const MACRO_ROOTS: &[&str] = &[
+    "std",
+    "core",
+    "alloc",
+    "vstd",
+    "verus_builtin",
+    "verus_builtin_macros",
+    "verus_state_machines_macros",
+    "crate",
+    "self",
+    "super",
+];
+
+/// The names the `use` tree at `at` binds after `prefix`, each with the path it names (ending in `*` for a glob).
+/// Returns the index after the tree.
+fn use_bindings(
+    tokens: &[Token],
+    at: usize,
+    prefix: &[String],
+    out: &mut Vec<(Vec<String>, String)>,
+) -> usize {
+    if is(tokens, at, "::") && prefix.is_empty() {
+        return use_bindings(tokens, at + 1, prefix, out);
+    }
+    if is(tokens, at, "{") {
+        let mut i = at + 1;
+        while i < tokens.len() && !is(tokens, i, "}") {
+            i = use_bindings(tokens, i, prefix, out);
+            if is(tokens, i, ",") {
+                i += 1;
+            }
+        }
+        return i + 1;
+    }
+    let mut path = prefix.to_vec();
+    if is(tokens, at, "*") {
+        path.push("*".to_owned());
+        out.push((path, "*".to_owned()));
+        return at + 1;
+    }
+    let Some(name) = tokens
+        .get(at)
+        .filter(|t| t.text.starts_with(is_ident_start))
+    else {
+        return at + 1;
+    };
+    if is(tokens, at + 1, "::") {
+        path.push(name.text.clone());
+        return use_bindings(tokens, at + 2, &path, out);
+    }
+    let bound = if name.text == "self" {
+        prefix.last().cloned().unwrap_or_default()
+    } else {
+        name.text.clone()
+    };
+    if name.text != "self" {
+        path.push(name.text.clone());
+    }
+    if is(tokens, at + 1, "as") {
+        let alias = tokens.get(at + 2).map_or(String::new(), |t| t.text.clone());
+        out.push((path, alias));
+        return at + 3;
+    }
+    out.push((path, bound));
+    at + 1
+}
+
+/// Where the macros of the files Verus reads come from, so none of them is a macro the scan does not read under a name
+/// it trusts: each must be Rust's, Verus's, or one a verified crate defines (and the divergence scan pins). Refused in
+/// those files: `#[macro_use]`; a `use` that binds a name some of them call as a macro under another name; a glob
+/// import, a `use` of a name called as a macro, or a macro called by path, from any other root.
+fn macro_origin_problems(files: &[(String, String)], verified: &[String]) -> Vec<String> {
+    let read: Vec<(&String, Vec<Token>)> = files
+        .iter()
+        .filter(|(path, _)| {
+            verified
+                .iter()
+                .any(|c| path.starts_with(&format!("{c}/src/")))
+        })
+        .map(|(path, text)| (path, tokens(text)))
+        .collect();
+    let called: BTreeSet<&str> = read
+        .iter()
+        .flat_map(|(_, tokens)| {
+            (0..tokens.len()).filter_map(|at| macro_call_path(tokens, at)?.last().copied())
+        })
+        .collect();
+    let mut problems = Vec::new();
+    for (path, tokens) in &read {
+        let mut roots: BTreeSet<String> = MACRO_ROOTS.iter().map(|r| (*r).to_owned()).collect();
+        roots.extend(verified.iter().map(|c| c.replace('-', "_")));
+        roots.extend(
+            (1..tokens.len())
+                .filter(|k| is(tokens, k - 1, "mod"))
+                .map(|k| tokens[k].text.clone()),
+        );
+        for at in 0..tokens.len() {
+            let line = tokens[at].line;
+            if is(tokens, at, "#") && is(tokens, at + 1, "[") && is(tokens, at + 2, "macro_use") {
+                problems.push(format!(
+                    "{path}:{line}: `#[macro_use]` brings in macros the scan does not read"
+                ));
+            }
+            if is(tokens, at, "use") && !is(tokens, at + 1, "<") {
+                let mut bindings = Vec::new();
+                use_bindings(tokens, at + 1, &[], &mut bindings);
+                for (named, bound) in bindings {
+                    let root = named.first().map_or("", String::as_str);
+                    let renamed = named.last().is_some_and(|l| *l != bound) && bound != "*";
+                    if renamed && called.contains(bound.as_str()) {
+                        problems.push(format!(
+                            "{path}:{line}: a `use` binds `{bound}`, a macro name, to `{}`",
+                            named.join("::")
+                        ));
+                    } else if !roots.contains(root)
+                        && (bound == "*" || called.contains(bound.as_str()))
+                    {
+                        problems.push(format!(
+                            "{path}:{line}: `use {}` can bring a macro from `{root}`, which the scan does not read",
+                            named.join("::")
+                        ));
+                    }
+                }
+            }
+            if let Some(call) = macro_call_path(tokens, at)
+                && call.len() > 1
+                && !roots.contains(call[0])
+            {
+                problems.push(format!(
+                    "{path}:{line}: `{}!` calls a macro from `{}`, which the scan does not read",
+                    call.join("::"),
+                    call[0]
+                ));
+            }
+        }
+    }
+    problems
 }
 
 /// The crates Verus verifies: the members whose manifest has a `[package.metadata.verus]` table (which may only say
@@ -1544,9 +1793,13 @@ fn divergence_scan(
         if !path.starts_with(&format!("{krate}/src/")) {
             continue;
         }
-        let (refused, pins) = divergence_pins(text, &tokens(text));
+        let tokens = tokens(text);
+        let (refused, mut pins) = divergence_pins(text, &tokens);
         for (what, line) in refused {
             problems.push(format!("{path}:{line}: {what}"));
+        }
+        if holds_verified_code(&tokens) {
+            unverified_pins(text, &tokens, 0, tokens.len(), &mut pins);
         }
         for (header, _) in pins {
             *uses.entry((path.clone(), header)).or_default() += 1;
@@ -1599,6 +1852,7 @@ fn nothing_outside_the_layer_breaks_the_rules() {
     let (mut problems, _) = scan(&files);
     problems.extend(divergence_scan(&files, &verified_crates(&manifests)).0);
     let verified = verified_crates(&manifests);
+    problems.extend(macro_origin_problems(&files, &verified));
     for (path, text) in &manifests {
         if verified.iter().any(|c| *path == format!("{c}/Cargo.toml")) {
             problems.extend(verified_manifest_problems(path, text, &verified));
@@ -2106,6 +2360,8 @@ fn a_plain_build_runs_no_function_verus_did_not_check() {
         "#![cfg(not(verus_keep_ghost))]\nuse a::b;\n",
         "#[cfg_attr(not(verus_keep_ghost), inline(never))]\nfn held() {}\n",
         "#[cfg(not(verus_keep_ghost))]\nstatic N: u8 = 1;\n",
+        "#[cfg(not(verus_keep_ghost))]\nimpl L { const N: u8 = 1; }\n",
+        "#[cfg(not(verus_keep_ghost))]\nunsafe trait O { type A; }\n",
     ] {
         let (problems, _) = scan(&one(file, refused));
         assert_eq!(problems.len(), 1, "{refused}: {problems:?}");
@@ -2223,6 +2479,99 @@ fn each_cfg_and_macro_of_a_file_verus_reads_is_pinned_by_its_header_and_body() {
     // A file Verus does not read is not pinned.
     let (_, other) = divergence_scan(&one("euhedral-data-structures/tests/x.rs", text), &verified);
     assert!(other.is_empty(), "{other:?}");
+}
+
+#[test]
+fn an_item_under_a_negated_verus_cfg_is_pinned_without_its_body() {
+    let file = "euhedral-data-structures/src/x.rs";
+    let text = "#[cfg(not(verus_keep_ghost))]\nmod erased {\n// one\npub type A = ();\n}\n";
+    let verified = vec!["euhedral-data-structures".to_owned()];
+    let (_, uses) = divergence_scan(&one(file, text), &verified);
+    let pins: Vec<String> = uses.into_keys().map(|(_, h)| h).collect();
+    assert_eq!(pins, ["cfg #[cfg(not(verus_keep_ghost))] mod erased {"]);
+    // A comment in it does not change the pin; what it may hold is the plain_only rules' to check.
+    let (_, uses) = divergence_scan(&one(file, &text.replace("one", "two")), &verified);
+    assert_eq!(uses.into_keys().map(|(_, h)| h).collect::<Vec<_>>(), pins);
+}
+
+#[test]
+fn each_unverified_item_of_a_file_with_verified_code_is_pinned_by_its_header_and_body() {
+    let file = "euhedral-data-structures/src/x.rs";
+    let text = "use a::b;\nmod m;\nverus! {\nfn v() {}\n}\n#[verus_verify]\nimpl C {\nfn w() {}\n}\n\
+                impl Drop for L {\n    fn drop(&mut self) { self.leave_now(); }\n}\n\
+                mod inner {\npub fn f() {}\n}\n#[cfg(test)]\nmod tests {}\na::objective_tokens!(M { x });\n\
+                const N: u64 = { 1 };\n";
+    let verified = vec!["euhedral-data-structures".to_owned()];
+    let headers = |text: &str| -> Vec<String> {
+        let (_, uses) = divergence_scan(&one(file, text), &verified);
+        uses.into_keys()
+            .map(|(_, h)| h)
+            .filter(|h| h.starts_with(UNVERIFIED))
+            .collect()
+    };
+    let lines = |first: usize, last: usize| sha256(source_lines(text, first, last).as_bytes());
+    let before = headers(text);
+    assert_eq!(
+        before,
+        vec![
+            format!("unverified const N: u64 = {{ 1 }}; {}", lines(19, 19)),
+            format!("unverified impl Drop for L {{ {}", lines(10, 12)),
+            format!("unverified pub fn f() {{}} {}", lines(14, 14)),
+        ]
+    );
+    // A changed body changes its pin, and a new function is pinned.
+    let after = headers(&text.replace("self.leave_now();", "self.count.leave(1);"));
+    assert_eq!(
+        before.iter().filter(|h| after.contains(h)).count(),
+        2,
+        "{after:?}"
+    );
+    let after = headers(&format!("{text}pub fn sneak(c: &C) {{ c.leave(1) }}\n"));
+    assert_eq!(after.len(), 4, "{after:?}");
+    // A file with no verified code is not pinned item by item.
+    assert!(headers("impl Drop for L {\n    fn drop(&mut self) {}\n}\n").is_empty());
+}
+
+#[test]
+fn every_macro_of_a_file_verus_reads_comes_from_a_crate_the_scan_reads() {
+    let file = "euhedral-data-structures/src/x.rs";
+    let verified = vec![
+        "euhedral-data-structures".to_owned(),
+        "euhedral-weak-memory".to_owned(),
+    ];
+    let fine = "use vstd::prelude::*;\nuse euhedral_weak_memory::objective_tokens;\nuse crate::queues::shim as loom;\n\
+                use other::Thing;\nmod erased {}\nuse erased::*;\nfn f() { debug_assert!(true); objective_tokens!(M {}); \
+                vstd::open_local_invariant!(x); $crate::m!(); }\n";
+    assert_eq!(
+        macro_origin_problems(&one(file, fine), &verified),
+        Vec::<String>::new()
+    );
+    for refused in [
+        "use euhedral_hashing::flip as debug_assert;\n",
+        "use std::assert as debug_assert;\n",
+        "use euhedral_hashing::debug_assert;\n",
+        "use euhedral_hashing::{x, debug_assert};\n",
+        "pub use ::euhedral_hashing::*;\n",
+        "#[macro_use]\nextern crate euhedral_hashing;\n",
+        "fn g() { euhedral_hashing::flip!(1); }\n",
+    ] {
+        let files = vec![
+            (
+                file.to_owned(),
+                format!("{refused}fn f() {{ debug_assert!(true); }}\n"),
+            ),
+            (
+                "euhedral-hashing/src/lib.rs".to_owned(),
+                "pub use flip as debug_assert;\n".to_owned(),
+            ),
+        ];
+        let problems = macro_origin_problems(&files, &verified);
+        assert_eq!(problems.len(), 1, "{refused}: {problems:?}");
+        assert!(
+            problems[0].starts_with(&format!("{file}:1: ")),
+            "{problems:?}"
+        );
+    }
 }
 
 #[test]

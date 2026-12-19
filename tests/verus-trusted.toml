@@ -299,19 +299,34 @@ sha256 = "1b25a684846d04cdf498d14b2d89d7ff2d06a4fd3e9624cc19b18fb91ea701ca"
 
 # The build-divergence allow-list (the scan's divergence_pins): every cfg, cfg_attr, cfg!, macro_rules! and macro
 # call of a file Verus reads, by its header. A [[cfg]] item is the attribute's source lines through the header of the
-# item it gates and the SHA-256 of the whole item (of the function around a cfg!, of the file for an inner attribute);
-# a [[macro_rules]] item is the macro's name and the SHA-256 of its definition; a [[macro_call]] item is the called
-# path. Anything unlisted fails, and so does a changed body.
+# item it gates and the SHA-256 of the whole item (of the function around a cfg!, of the file for an inner attribute),
+# without the SHA-256 under a negated Verus cfg, where the plain_only rules fix what the item may hold; a
+# [[macro_rules]] item is the macro's name and the SHA-256 of its definition; a [[macro_call]] item is the called path;
+# an [[unverified]] item is an item outside verus! without #[verus_verify] in a file that holds verified code, by its
+# source lines through its header and the SHA-256 of the whole item. Anything unlisted fails, and so does a changed
+# body.
+
+[[unverified]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "impl Default for ClosableCount { 76b11e07cc5c493e138fa56600f4909e81be7e869ff4f8920f47d5721649b35c"
+count = 1
+reason = "Unverified glue: `default` calls the verified `new` and does nothing else. Verus cannot take a trait method whose spec it does not know."
+
+[[unverified]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "impl Drop for Leaving<'_> { 3401bee1aa9f5cdbffbf1be8aa58203c6c266f63de1765c031b32de8e5c26b97"
+count = 1
+reason = "Unverified glue: `drop` calls the verified `leave_now` and does nothing else. Verus requires a Drop body to open no invariant and not unwind, and `leave_now` opens the count's."
 
 [[cfg]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
-item = '#[cfg(not(verus_keep_ghost))] #[allow( non_snake_case, non_camel_case_types, reason = "the names the proofs give these types" )] mod erased { fc350fd78592e3371144899c49ee4de53aa6035eca2dfe2a073e6b70f13c2b85'
+item = '#[cfg(not(verus_keep_ghost))] #[allow( non_snake_case, non_camel_case_types, reason = "the names the proofs give these types" )] mod erased {'
 count = 1
 reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
 
 [[cfg]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
-item = "#[cfg(not(verus_keep_ghost))] use erased::*; 096b56c51c88e17f423169a248de62b841be45a6b2ed13c84fd3140ea8df17a6"
+item = "#[cfg(not(verus_keep_ghost))] use erased::*;"
 count = 1
 reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
 
@@ -869,15 +884,15 @@ reason = "Verus build only: an import of ghost items or the verus/ folder of pro
 
 [[cfg]]
 file = "euhedral-weak-memory/src/thread_view.rs"
-item = "#[cfg(not(verus_keep_ghost))] #[doc(hidden)] pub unsafe trait Objective {} 71279943226ad16f747dbf90a349ceaf8a73a7ad682f48a2845ad6792872f125"
+item = "#[cfg(not(verus_keep_ghost))] #[doc(hidden)] pub unsafe trait Objective {}"
 count = 1
-reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
+reason = "Plain build only: the stand-in for the unstable `Objective` auto trait, whose body the plain_only rules keep empty."
 
 [[cfg]]
 file = "euhedral-weak-memory/src/thread_view.rs"
-item = "#[cfg(not(verus_keep_ghost))] unsafe impl<T: ?Sized> Objective for T {} d3249e0013f257bc70a5dcf05e9dd986aeb5b7ab7d4e5eb52401bed1590d16bf"
+item = "#[cfg(not(verus_keep_ghost))] unsafe impl<T: ?Sized> Objective for T {}"
 count = 1
-reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
+reason = "Plain build only: the stand-in for the unstable `Objective` auto trait, whose body the plain_only rules keep empty."
 
 [[cfg]]
 file = "euhedral-weak-memory/src/thread_view.rs"

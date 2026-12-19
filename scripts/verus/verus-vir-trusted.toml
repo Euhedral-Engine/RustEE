@@ -675,3 +675,24 @@ reason = "ExCachePadded lets Verus name CachePadded."
 
 [trusted.items]
 "CachePadded" = 1
+
+[[trusted]]
+crate = "euhedral_data_structures"
+module = "euhedral_data_structures::atomics::closable_count"
+pattern = "external_fn"
+count = 2
+reason = "Unverified glue beside the verified count, pinned by the text scan too: `default` only calls the verified `new`; `drop` only calls the verified `leave_now`, since Verus checks only a Drop that opens no invariant."
+
+[trusted.items]
+"impl&%0::default" = 1
+"impl&%1::drop" = 1
+
+[[trusted]]
+crate = "euhedral_data_structures"
+module = "euhedral_data_structures::atomics::verus::closable_count"
+pattern = "external_fn"
+count = 1
+reason = "The compile-time closure `objective_tokens!` writes (`const _`), which only names `assert_objective` for the machine's state; it runs nothing."
+
+[trusted.items]
+"_" = 1

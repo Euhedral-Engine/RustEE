@@ -120,5 +120,19 @@ class VirTrust(unittest.TestCase):
         self.assertTrue(all("external_body" in p for p in problems), problems)
 
 
+    def test_an_unverified_function_in_or_below_a_module_with_verified_code_is_counted_by_item(self):
+        log = (
+            '(@ "s" (Function :name (Fun :path c::t%m::f) :owning_module c::t%m))\n'
+            "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"
+            "(external_fn (Fun :path c::t%m::t%inner::sneak))\n"
+            "(external_fn (Fun :path c::t%other::helper))\n"
+            "(external_fn (Fun :path std::t%mem::drop))\n"
+        )
+        by_item = {}
+        found, _ = vir_trust.crate_uses(vir_trust.parse(log), "c", by_item)
+        self.assertEqual(found, {("c::m", "external_fn"): 1, ("c::m::inner", "external_fn"): 1})
+        self.assertEqual(by_item[("c::m", "external_fn")], {"impl&%1::drop": 1})
+        self.assertEqual(by_item[("c::m::inner", "external_fn")], {"sneak": 1})
+
 if __name__ == "__main__":
     unittest.main()
