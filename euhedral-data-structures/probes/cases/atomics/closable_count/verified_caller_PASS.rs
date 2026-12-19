@@ -114,7 +114,7 @@ fn round_trip() {
     proof! { assert(again.count() == 1); }
     let right = close_if_empty_right(&c);
     let closed = {
-        proof_with! { Tracked(&mut vs), Tracked(None), Ghost(None), Tracked(None), right => Tracked(out) }
+        proof_with! { Tracked(&mut vs), Ghost(None), Tracked(None), Tracked(None), right => Tracked(out) }
         c.close_if_empty()
     };
     proof! { assert(!closed ==> out.1 is Err); }

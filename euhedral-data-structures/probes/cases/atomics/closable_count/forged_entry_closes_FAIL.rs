@@ -70,7 +70,7 @@ fn proves_false(c: &ClosableCount) {
     };
     let right = close_if_empty_right(c);
     let closed = {
-        proof_with! { Tracked(&mut vs), Tracked(Some(&forged)), Ghost(None), Tracked(None), right => Tracked(out) }
+        proof_with! { Tracked(&mut vs), Ghost(None), Tracked(None), Tracked(Some(&forged)), right => Tracked(out) }
         c.close_if_empty()
     };
     if closed {

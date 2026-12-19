@@ -308,12 +308,6 @@ sha256 = "1b25a684846d04cdf498d14b2d89d7ff2d06a4fd3e9624cc19b18fb91ea701ca"
 
 [[unverified]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
-item = "impl Default for ClosableCount { 76b11e07cc5c493e138fa56600f4909e81be7e869ff4f8920f47d5721649b35c"
-count = 1
-reason = "Unverified glue: `default` calls the verified `new` and does nothing else. Verus cannot take a trait method whose spec it does not know."
-
-[[unverified]]
-file = "euhedral-data-structures/src/atomics/closable_count.rs"
 item = "impl Drop for Leaving<'_> { 3401bee1aa9f5cdbffbf1be8aa58203c6c266f63de1765c031b32de8e5c26b97"
 count = 1
 reason = "Unverified glue: `drop` calls the verified `leave_now` and does nothing else. Verus requires a Drop body to open no invariant and not unwind, and `leave_now` opens the count's."
@@ -1054,7 +1048,7 @@ count = 20
 [[macro_call]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 item = "proof_with!"
-count = 10
+count = 11
 
 [[macro_call]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"

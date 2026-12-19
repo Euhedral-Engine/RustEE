@@ -121,7 +121,7 @@ fn use_all(c: &ClosableCount) {
                 leaving.leave_now()
             };
             let _ = {
-                proof_with! { Tracked(&mut vs), Tracked(None), Ghost(None), Tracked(None), r3 => Tracked(out) }
+                proof_with! { Tracked(&mut vs), Ghost(None), Tracked(None), Tracked(None), r3 => Tracked(out) }
                 c.close_if_empty()
             };
             {

@@ -537,9 +537,9 @@ impl ClosableCount {
     /// Closes the count if no entry is in; `false` when one is, or the count is already closed.
     #[verus_spec(closed =>
         with Tracked(vs): Tracked<&mut ViewSeen>,
-            Tracked(held): Tracked<Option<&CountMachine::entries_multiset>>,
             Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
             Tracked(w): Tracked<Option<&CountMachine::closed_at>>,
+            Tracked(held): Tracked<Option<&CountMachine::entries_multiset>>,
             Tracked(right): Tracked<CountMachine::close_if_empty_rights>
             -> out: Tracked<(
                 CountMachine::state_at,
@@ -956,8 +956,11 @@ impl<'a> Leaving<'a> {
     }
 }
 
+#[verus_verify]
 impl Default for ClosableCount {
+    #[verus_spec(count => ensures count.wf())]
     fn default() -> Self {
+        proof_with! { Ghost(0), Ghost(1), Ghost(2) }
         Self::new()
     }
 }

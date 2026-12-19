@@ -54,8 +54,6 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
   `verus_spec` attribute. In Verus builds a stub under the plain name, marked `external_body`, stands in for unverified
   callers (the `external_body` rows of `atomics::closable_count` in `scripts/verus/verus-vir-trusted.toml`); no build
   runs it. That a plain build compiles the same code is checked, not trusted: see the trust checks below.
-- `ClosableCount`'s `default` calls the verified `new` and nothing else. Verus does not check it: it is a trait method
-  whose specification Verus does not know.
 - `Leaving`'s `drop` calls the verified `leave_now`, and the compiler runs it once, also when the holder unwinds. Verus
   does not check it: it accepts only a `Drop` that opens no invariant ("a `Drop` implementation must be marked
   `opens_invariants none`"), and leaving opens the count's. `leave_now` is `no_unwind`, so the drop cannot unwind.
@@ -75,8 +73,8 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
   crate's own types can be given the marker. A caller keeps them outside an `ObjectiveInvariant`, or in a guard.
 
 Every trusted item is listed with its reason in `tests/verus-trusted.toml` (by source file) and
-`scripts/verus/verus-vir-trusted.toml` (by module and item, as Verus checked the code); `default` and `drop` are the
-`[[unverified]]` rows of the first and the `external_fn` rows of the second. How these lists are checked is
+`scripts/verus/verus-vir-trusted.toml` (by module and item, as Verus checked the code); `drop` is the
+`[[unverified]]` row of the first and the `external_fn` row of the second. How these lists are checked is
 in [`docs/verus/trust-checks.md`](../docs/verus/trust-checks.md).
 
 ## Kept as tests, not proven

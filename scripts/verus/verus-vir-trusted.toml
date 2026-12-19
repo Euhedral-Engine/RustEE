@@ -441,7 +441,7 @@ count = 1
 reason = "enter: fewer than 2^63 entries are in at once (a caller rule in PROOFS.md)."
 
 [trusted.items]
-"impl&%5::_VERUS_VERIFIED_enter" = 1
+"impl&%4::_VERUS_VERIFIED_enter" = 1
 
 [[trusted]]
 crate = "euhedral_data_structures"
@@ -452,18 +452,18 @@ reason = "check_left, the debug check that a plain leave takes off at most what 
 
 [trusted.items]
 "check_left" = 1
-"impl&%5::close" = 1
-"impl&%5::close_if_empty" = 1
-"impl&%5::count" = 1
-"impl&%5::enter" = 1
-"impl&%5::is_closed" = 1
-"impl&%5::leave" = 1
+"impl&%4::close" = 1
+"impl&%4::close_if_empty" = 1
+"impl&%4::count" = 1
+"impl&%4::enter" = 1
+"impl&%4::is_closed" = 1
+"impl&%4::leave" = 1
+"impl&%4::new" = 1
+"impl&%5::add" = 1
+"impl&%5::held" = 1
+"impl&%5::keep" = 1
+"impl&%5::leave_now" = 1
 "impl&%5::new" = 1
-"impl&%6::add" = 1
-"impl&%6::held" = 1
-"impl&%6::keep" = 1
-"impl&%6::leave_now" = 1
-"impl&%6::new" = 1
 "padded_get" = 1
 
 [[trusted]]
@@ -474,7 +474,7 @@ count = 2
 reason = "new takes the view PAtomicWeakI64::new returns for the new atomic, and a read-modify-write releases the empty view (no_release). The other methods take the caller's view as a ghost argument."
 
 [trusted.items]
-"impl&%5::_VERUS_VERIFIED_new" = 1
+"impl&%4::_VERUS_VERIFIED_new" = 1
 "no_release" = 1
 
 [[trusted]]
@@ -680,12 +680,11 @@ reason = "ExCachePadded lets Verus name CachePadded."
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::closable_count"
 pattern = "external_fn"
-count = 2
-reason = "Unverified glue beside the verified count, pinned by the text scan too: `default` only calls the verified `new`; `drop` only calls the verified `leave_now`, since Verus checks only a Drop that opens no invariant."
+count = 1
+reason = "Unverified glue beside the verified count, pinned by the text scan too: `drop` only calls the verified `leave_now`, since Verus checks only a Drop that opens no invariant."
 
 [trusted.items]
-"impl&%0::default" = 1
-"impl&%1::drop" = 1
+"impl&%0::drop" = 1
 
 [[trusted]]
 crate = "euhedral_data_structures"
