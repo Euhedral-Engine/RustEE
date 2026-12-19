@@ -294,6 +294,21 @@ pub open spec fn states_match(h: AtomicHistory<i64>, slog: Set<(nat, bool, nat)>
     }
 }
 
+/// A read-modify-write reads the newest value: the timestamp it loads is the last of the history.
+pub(crate) proof fn lemma_newest(h: AtomicHistory<i64>, t0: nat, tm: nat, loaded: nat)
+    requires
+        contiguous(h, t0, tm),
+        h.contains_timestamp(loaded),
+        !h.contains_timestamp(loaded + 1),
+    ensures
+        loaded == tm,
+{
+    assert(t0 <= loaded && loaded <= tm);
+    if loaded < tm {
+        assert(h.contains_timestamp(loaded + 1));
+    }
+}
+
 pub(crate) proof fn lemma_encode_inj(c1: bool, n1: nat, c2: bool, n2: nat)
     requires
         n1 <= MAX_COUNT,

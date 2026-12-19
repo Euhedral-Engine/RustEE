@@ -135,7 +135,7 @@ impl ClosableCount {
             proof {
                 assert(old_pt.hist().contains_timestamp(up.load_timestamp));
                 assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
-                assert(up.load_timestamp == tm);
+                lemma_newest(old_pt.hist(), self.first(), tm, up.load_timestamp);
                 assert(b as int == encode(closed.value(), count.value()));
                 lemma_decode(closed.value(), count.value(), b);
                 lemma_logged_state(old_pt.hist(), old_slog, tm, closed.value(), count.value());
@@ -202,7 +202,7 @@ impl ClosableCount {
             proof {
                 assert(old_pt.hist().contains_timestamp(up.load_timestamp));
                 assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
-                assert(up.load_timestamp == tm);
+                lemma_newest(old_pt.hist(), self.first(), tm, up.load_timestamp);
                 assert(b as int == encode(closed.value(), count.value()));
                 assert(entries as i64 as int == entries as int);
                 let tracked r = self.instance.borrow().leave(held.count(), (tm + 1) as nat, &closed, &mut count, held, &mut slog);
@@ -252,7 +252,7 @@ impl ClosableCount {
             proof {
                 assert(old_pt.hist().contains_timestamp(up.load_timestamp));
                 assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
-                assert(up.load_timestamp == tm);
+                lemma_newest(old_pt.hist(), self.first(), tm, up.load_timestamp);
                 lemma_or_closed(b);
                 self.instance.borrow().close((tm + 1) as nat, &mut closed, &count, &mut slog);
                 lemma_log_kept(old_pt, pt, log.value());
@@ -335,7 +335,7 @@ impl ClosableCount {
                 if res is Ok {
                     assert(old_pt.hist().contains_timestamp(up.load_timestamp));
                 assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
-                assert(up.load_timestamp == tm);
+                lemma_newest(old_pt.hist(), self.first(), tm, up.load_timestamp);
                     assert(encode(closed.value(), count.value()) == 0);
                     lemma_logged_state(old_pt.hist(), old_slog, tm, closed.value(), count.value());
                     let tracked st = self.instance.borrow().witness_state((tm, closed.value(), count.value()), &slog);
