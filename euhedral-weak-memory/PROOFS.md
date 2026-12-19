@@ -24,7 +24,7 @@ The crate holds specifications: Verus checks code against them but not the speci
 ## How the trust is checked
 
 Each file's first line labels it proven or trusted (`docs/verus/trust-checks.md` says what each label requires).
-The proven files are `invariant.rs` and those of `thread_view/verus/`; `thread_view/erased.rs`, the plain build's stand-in, is
+The proven files are `invariant.rs` and `thread_view/verus/proofs.rs`; `thread_view/erased.rs`, the plain build's stand-in, is
 plain; the rest of `src/` is trusted.
 [`verus-files.toml`](verus-files.toml) lists them, with each trusted file's SHA-256; after a reviewed change to a
 trusted file or a label, rewrite it with `VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust`.

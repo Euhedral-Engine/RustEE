@@ -18,8 +18,10 @@ pub use erased::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod erased;
+// Not `mod verus;`: a module named `verus` here would hide the `verus` attributes `verus!` writes.
 #[cfg(verus_keep_ghost)]
-mod verus;
+#[path = "thread_view/verus/proofs.rs"]
+mod proofs;
 
 verus! {
 

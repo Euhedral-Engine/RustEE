@@ -2,8 +2,8 @@
 // Derived from source/vstd/thread_view.rs in the Verus project (https://github.com/verus-lang/verus), branch `irc11`, commit d2b273e8.
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: the three proof functions of `ViewAt` whose bodies Verus checks, moved here from `thread_view.rs` unchanged.
-//! The proved lemmas of [`ViewAt`], from the axioms in `thread_view`.
-use crate::thread_view::*;
+//! The proved lemmas of [`ViewAt`], from the axioms in the parent module.
+use super::*;
 
 verus! {
 

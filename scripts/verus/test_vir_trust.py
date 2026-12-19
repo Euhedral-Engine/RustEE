@@ -79,6 +79,16 @@ class VirTrust(unittest.TestCase):
         self.assertEqual(vir_trust.module_of("c", "src/a/mod.rs"), "c::a")
         self.assertEqual(vir_trust.module_of("c", "src/lib.rs"), "c")
 
+    def test_a_file_mounted_by_a_path_attribute_has_the_module_that_mounts_it(self):
+        texts = {
+            "src/lib.rs": "mod t;\n",
+            "src/t.rs": '#[cfg(verus_keep_ghost)]\n#[path = "t/verus/proofs.rs"]\nmod proofs;\n',
+            "src/t/verus/proofs.rs": "proof fn p() {}\n",
+        }
+        modules = vir_trust.modules_of("c", texts)
+        self.assertEqual(modules["src/t/verus/proofs.rs"], "c::t::proofs")
+        self.assertEqual(modules["src/t.rs"], "c::t")
+
     def test_an_unverified_function_in_a_proven_file_fails_but_the_objective_check_passes(self):
         log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"
         log += "(external_fn (Fun :path c::t%m::_))\n"

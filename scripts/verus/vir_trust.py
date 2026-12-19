@@ -25,6 +25,7 @@ Usage: vir_trust.py <log dir>   (the directory that holds one directory per crat
 """
 
 import pathlib
+import posixpath
 import re
 import sys
 import tomllib
@@ -55,6 +56,7 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
 MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*(\w+)")
 FN = re.compile(r"\bfn\s+\w")
+MOUNT = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;')
 
 
 def parse(text):
@@ -285,6 +287,18 @@ def module_of(crate, relative):
     return "::".join([crate] + parts)
 
 
+def modules_of(crate, texts):
+    """relative path -> module for the files `texts` (relative path from the crate's directory -> text): from the path,
+    or for a file a `#[path = ".."] mod name;` mounts, the module that declaration names."""
+    modules = {relative: module_of(crate, relative) for relative in texts}
+    for relative, text in texts.items():
+        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+        for target, name in MOUNT.findall(code):
+            mounted = posixpath.normpath(posixpath.join(posixpath.dirname(relative), target))
+            modules[mounted] = f"{modules[relative]}::{name}"
+    return modules
+
+
 def read_proven(root):
     """crate -> [ProvenFile] from each member's file list, and crate -> the modules of all its `src/` files."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
@@ -294,14 +308,13 @@ def read_proven(root):
         if not listed.is_file():
             continue
         crate = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
-        sourced[crate] = {
-            module_of(crate, path.relative_to(root / member).as_posix()) for path in (root / member / "src").rglob("*.rs")
+        texts = {
+            path.relative_to(root / member).as_posix(): path.read_text() for path in (root / member / "src").rglob("*.rs")
         }
+        modules = modules_of(crate, texts)
+        sourced[crate] = set(modules.values())
         for relative in tomllib.loads(listed.read_text()).get("proven", []):
-            text = (root / member / relative).read_text()
-            found.setdefault(crate, []).append(
-                ProvenFile(f"{member}/{relative}", module_of(crate, relative), text)
-            )
+            found.setdefault(crate, []).append(ProvenFile(f"{member}/{relative}", modules[relative], texts[relative]))
     return found, sourced
 
 
