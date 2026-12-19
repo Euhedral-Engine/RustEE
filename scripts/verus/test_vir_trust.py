@@ -55,6 +55,15 @@ class VirTrust(unittest.TestCase):
         self.assertEqual(problems, ["c/src/elsewhere.rs: proven, but Verus checked none of its functions"])
         self.assertEqual(vir_trust.check({CRATE: PLANTED}, proven(path="c/src/e.rs", module="c::e", text="")), [])
 
+    def test_a_proven_file_whose_module_holds_none_of_the_logged_functions_fails(self):
+        log = function("c::t%m::f", "c::t%m")
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::other", "fn f() {}")]}
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: proven, but none of the log's functions is in its module `c::other`, so its code cannot be "
+             "held to it"],
+        )
+
     def test_a_verus_spec_stub_passes_only_beside_its_verified_twin(self):
         stub = function("c::t%m::impl&%4::enter", "c::t%m", external_body=True)
         twin = function("c::t%m::impl&%4::_VERUS_VERIFIED_enter", "c::t%m")

@@ -375,6 +375,11 @@ def check(logs, proven, crates=(), sourced=None):
         for file in proven.get(crate, []):
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")
+            elif file.defines_fn and not any(path.startswith(file.module + "::") for path in functions):
+                problems.append(
+                    f"{file.path}: proven, but none of the log's functions is in its module `{file.module}`, so its "
+                    "code cannot be held to it"
+                )
         for (module, pattern), names in sorted(by_item.items()):
             file, machine = owner(proven.get(crate, []), module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
