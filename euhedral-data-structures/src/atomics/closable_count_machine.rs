@@ -319,7 +319,6 @@ pub(crate) proof fn lemma_encode_inj(c1: bool, n1: nat, c2: bool, n2: nat)
 {
 }
 
-// A value below zero is a closed count, and masking off the sign leaves the count.
 // The state logged for the newest message is the machine's own.
 pub(crate) proof fn lemma_logged_state(
     h: AtomicHistory<i64>,
@@ -342,6 +341,7 @@ pub(crate) proof fn lemma_logged_state(
     lemma_encode_inj(c, n, c2, n2);
 }
 
+// A value below zero is a closed count, and masking off the sign leaves the count.
 pub(crate) proof fn lemma_decode(c: bool, n: nat, v: i64)
     requires
         n <= MAX_COUNT,

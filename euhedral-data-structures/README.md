@@ -177,12 +177,12 @@ Proven, for every thread interleaving:
 - `leave` takes off exactly the entries its caller can show it entered, so leaving more than entered is impossible for verified callers.
 
 Trusted, not proven:
-- The caller's rules: it leaves at most what it entered (debug builds check it), adds to a guard only entries it entered, once each, and fewer than 2^63 entries are in at once. The unverified public methods give the proof what it asks of a caller by assumption.
+- The caller's rules: it leaves at most what it entered (debug builds check it), adds to a guard only entries it entered, once each, and fewer than 2^63 entries are in at once. The public methods, which have no caller proof to take these from, give the proof what it asks of a caller by assumption.
 - `CachePadded` hands back the value it wraps, and a dropped guard runs `drop` once.
 - The specifications of the atomics, listed in `euhedral-weak-memory/tests/verus-trusted.toml` and checked by `cargo test -p euhedral-hashing --test verus_trust`. They follow the RC11 memory model, which forbids load buffering; rustc and LLVM do not promise that on AArch64, so a proof that relied on it would not be covered, and the scan counts every `Ordering::Relaxed` in the verified files.
 
 Kept as tests, not proven:
-- `count` includes every entry still in (`tests/closable_count.rs`: `entries_count_in_and_out`, and `close_keeps_the_entries_and_leaving_them_stays_closed`, which are single-threaded; a concurrent read of the count can be older than what the caller has seen, and the proof does not rule that out. Callers that drain with `is_closed() && count() == 0` rest on this part.
+- `count` includes every entry still in (`tests/closable_count.rs`: `entries_count_in_and_out`, and `close_keeps_the_entries_and_leaving_them_stays_closed`, which are single-threaded). A concurrent read of the count can be older than what the caller has seen, and the proof does not rule that out. Callers that drain with `is_closed() && count() == 0` rest on this part.
 - A guard leaves exactly the entries it holds, once, also when its holder unwinds, and none after `keep` (`a_guard_leaves_what_it_holds_once_when_dropped`, `a_guard_leaves_when_it_unwinds`, `a_guard_leaves_early_once_and_a_kept_guard_leaves_nothing`). The proof checks only that what a guard hands back for its entries is what it returns; it does not tie that to the entries added.
 
 To check the proofs, install the Verus release named in `scripts/ci/verus-version` and run:
