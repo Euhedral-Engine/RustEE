@@ -265,8 +265,9 @@ pub open spec fn after_all(slog: Set<(nat, bool, nat)>, t: nat) -> bool {
 
 /// The atomic's value for an abstract state.
 pub open spec fn encode(closed: bool, count: nat) -> int {
+    // The sign bit, `CLOSED`.
     if closed {
-        CLOSED as int + count as int
+        i64::MIN as int + count as int
     } else {
         count as int
     }
