@@ -1,5 +1,5 @@
-//! What marks Verus code: a `verus!` block, a `#[verifier...]` attribute, or a `cfg(verus...)` condition and its
-//! negation.
+//! What marks Verus code: a cfg predicate that names Verus or negates it, and a file that holds `verus!`,
+//! `#[verus_verify]` or `#[verus_spec]`.
 
 use super::items::group;
 use super::tokens::{Token, is};

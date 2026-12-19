@@ -7,8 +7,8 @@
 //! stop that.
 //!
 //! The modules are layered bottom up: the token reader, the syntax helpers, the manifest and workspace readers, one
-//! module per check, and the runners (`axioms` for A1 to A7 on the classified crates and files, `scan` here for the
-//! checks every file gets).
+//! module per check, and the runners (`axioms` for A1 to A6 on the crates with proven code, `scan` here for the
+//! checks every file gets, A7 among them).
 
 #[path = "a1_crates.rs"]
 mod a1_crates;

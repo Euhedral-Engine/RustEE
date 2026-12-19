@@ -1,5 +1,5 @@
-//! The runner of A1 to A7: it classes every crate and file by the manifest and runs each axiom's check on the proven
-//! and partly proven code.
+//! The runner of A1 to A6: it classes every crate and file by the manifest and runs each axiom's check on the crates
+//! with proven code. `scan` runs A7 and the A5 check of every file's sources.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
