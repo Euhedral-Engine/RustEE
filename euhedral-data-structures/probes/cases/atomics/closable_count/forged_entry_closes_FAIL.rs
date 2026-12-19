@@ -1,31 +1,79 @@
 // expect: error error: precondition not satisfied
-// The public `Leaving::add` takes the entry tokens with the entries, so a verified caller cannot add an entry it never
-// made, keep its token back and close a nonempty count with it, then reach `assert(false)`.
-use euhedral_data_structures::atomics::{ClosableCount, Leaving};
+// `Leaving::add` takes the entry tokens with the entries, so a verified caller cannot add an entry it never made, keep
+// its token back and close a nonempty count with it, then reach `assert(false)`.
+use euhedral_data_structures::atomics::{ClosableCount, CountMachine, Leaving, LeavingHandle};
 use euhedral_weak_memory::thread_view::*;
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
+verus! {
+
+broadcast use {group_thread_view_axioms, vstd::multiset::group_multiset_axioms};
+
+fn enter_right(c: &ClosableCount) -> (right: Tracked<CountMachine::enter_rights>)
+    requires
+        c.wf(),
+    ensures
+        right@.instance_id() == c.id(),
+        right@.count() == 1,
+    opens_invariants [c.issuer_ns()]
+{
+    let tracked credit = create_open_invariant_credit();
+    Tracked(c.enter_right(credit))
+}
+
+fn close_if_empty_right(c: &ClosableCount) -> (right: Tracked<CountMachine::close_if_empty_rights>)
+    requires
+        c.wf(),
+    ensures
+        right@.instance_id() == c.id(),
+        right@.count() == 1,
+    opens_invariants [c.issuer_ns()]
+{
+    let tracked credit = create_open_invariant_credit();
+    Tracked(c.close_if_empty_right(credit))
+}
+
+} // verus!
+
 #[verus_verify]
-fn proves_false() {
-    let c = ClosableCount::new();
+#[verus_spec(
+    requires
+        c.wf(),
+        c.count_ns() == 0,
+        c.authority_ns() == 1,
+        c.issuer_ns() == 2,
+)]
+fn proves_false(c: &ClosableCount) {
     proof_decl! {
         let tracked mut vs = ViewSeen::new();
         let tracked none = c.no_entries();
+        let tracked mut handle: LeavingHandle;
+        let tracked forged: CountMachine::entries_multiset;
+        let tracked out: (
+            CountMachine::state_at,
+            Result<CountMachine::closed_if_empty, CountMachine::close_if_empty_rights>,
+            Option<CountMachine::closed_at>,
+        );
     }
-    let leaving = verus_exec_expr! { Leaving::new_proved(&c, Ghost(3)) };
+    let leaving = {
+        proof_with! { Ghost(3int) => Tracked(handle) }
+        Leaving::new(c)
+    };
     {
-        proof_with! { Tracked(none) }
+        proof_with! { Tracked(none), Tracked(&mut handle) }
         leaving.add(1)
     };
-    verus_exec_expr! {{
-        let (n, Tracked(forged)) = leaving.keep_proved();
-        if n > 0 {
-            let right = c.close_if_empty_right();
-            let (closed, _, _, _, _) =
-                c.close_if_empty_proved(Tracked(&mut vs), Tracked(Some(&forged)), Ghost(None), Tracked(None), right);
-            if closed {
-                assert(false);
-            }
-        }
-    }}
+    {
+        proof_with! { Tracked(&mut handle) => Tracked(forged) }
+        leaving.keep()
+    };
+    let right = close_if_empty_right(c);
+    let closed = {
+        proof_with! { Tracked(&mut vs), Tracked(Some(&forged)), Ghost(None), Tracked(None), right => Tracked(out) }
+        c.close_if_empty()
+    };
+    if closed {
+        proof! { assert(false); }
+    }
 }

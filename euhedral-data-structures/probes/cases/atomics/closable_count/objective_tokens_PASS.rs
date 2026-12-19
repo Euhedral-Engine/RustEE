@@ -1,6 +1,7 @@
 // expect: verified
-// A verified caller can keep each of the count's caller-side tokens in an invariant of its own.
-use euhedral_data_structures::atomics::CountMachine;
+// A verified caller can keep each of the count's caller-side tokens in an invariant of its own. The entries that
+// `enter` and `keep` return come as one vstd multiset token, which is not objective: the caller keeps each entry.
+use euhedral_data_structures::atomics::{CountMachine, Entry};
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
@@ -16,6 +17,15 @@ impl<V> InvariantPredicate<(), V> for Any {
 }
 
 proof fn keep_entries(tracked t: CountMachine::entries) -> (tracked i: ObjectiveInvariant<(), CountMachine::entries, Any>) {
+    ObjectiveInvariant::new((), t, 3)
+}
+
+proof fn keep_held_entry(tracked held: CountMachine::entries_multiset, e: Entry) -> (tracked i: ObjectiveInvariant<(), CountMachine::entries, Any>)
+    requires
+        held.multiset().contains(e),
+{
+    let tracked mut held = held;
+    let tracked t = held.remove(e);
     ObjectiveInvariant::new((), t, 3)
 }
 

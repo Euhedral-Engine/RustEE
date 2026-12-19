@@ -1,24 +1,47 @@
 // expect: error error: precondition not satisfied
 // A verified caller cannot add an entry to a guard without its token, so it cannot keep a token back and leave an
 // entry it never entered.
-use euhedral_data_structures::atomics::{ClosableCount, Leaving};
+use euhedral_data_structures::atomics::{ClosableCount, CountMachine, Leaving, LeavingHandle};
 use euhedral_weak_memory::thread_view::*;
+use vstd::invariant::create_open_invariant_credit;
 use vstd::prelude::*;
 
+verus! {
+
+broadcast use {group_thread_view_axioms, vstd::multiset::group_multiset_axioms};
+
+} // verus!
+
 #[verus_verify]
-fn leaves_unentered() {
-    let c = ClosableCount::new();
+#[verus_spec(
+    requires
+        c.wf(),
+        c.count_ns() == 0,
+        c.authority_ns() == 1,
+        c.issuer_ns() == 2,
+)]
+fn leaves_unentered(c: &ClosableCount) {
     proof_decl! {
         let tracked mut vs = ViewSeen::new();
         let tracked none = c.no_entries();
+        let tracked mut handle: LeavingHandle;
+        let tracked forged: CountMachine::entries_multiset;
+        let tracked receipt: CountMachine::left;
     }
-    let leaving = verus_exec_expr! { Leaving::new_proved(&c, Ghost(3)) };
+    let leaving = {
+        proof_with! { Ghost(3int) => Tracked(handle) }
+        Leaving::new(c)
+    };
     {
-        proof_with! { Tracked(none) }
+        proof_with! { Tracked(none), Tracked(&mut handle) }
         leaving.add(1)
     };
-    verus_exec_expr! {{
-        let (n, Tracked(forged)) = leaving.keep_proved();
-        let _ = c.leave_proved(n, Tracked(&mut vs), Tracked(forged));
-    }}
+    {
+        proof_with! { Tracked(&mut handle) => Tracked(forged) }
+        leaving.keep()
+    };
+    {
+        proof_with! { Tracked(&mut vs), Tracked(forged) => Tracked(receipt) }
+        c.leave(1)
+    };
 }

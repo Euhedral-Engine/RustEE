@@ -16,14 +16,14 @@ use euhedral_weak_memory::thread_view::*;
 use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};
 #[cfg(verus_keep_ghost)]
 use vstd::multiset::Multiset;
+use vstd::open_atomic_invariant;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
-#[cfg(verus_keep_ghost)]
-use vstd::resource::Loc;
 use vstd::predicate::Predicate;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 use vstd::tokens::InstanceId;
-use vstd::open_atomic_invariant;
 
 /// What the ghost fields and arguments name in the plain build, where the proofs and `verus/` are stripped: nothing.
 #[cfg(not(verus_keep_ghost))]
@@ -220,7 +220,10 @@ impl<'a> Leaving<'a> {
 #[verifier::external_body]
 #[inline]
 fn check_left(before: i64, entries: u64)
+    requires
+        (before & i64::MAX) as u64 >= entries,
     opens_invariants none
+    no_unwind
 {
     debug_assert!(
         (before & i64::MAX) as u64 >= entries,
@@ -324,6 +327,7 @@ impl ClosableCount {
             right.count() == 1,
             seen is Some ==> w is Some && w->0.instance_id() == self.id() && w->0.element() == seen->0,
         ensures
+            final(vs)@.contains(old(vs)@),
             tokens@.0.instance_id() == self.id(),
             tokens@.0.multiset() == Multiset::singleton((tokens@.1.element().0, final(vs)@)),
             tokens@.1.instance_id() == self.id(),
@@ -398,9 +402,11 @@ impl ClosableCount {
             held.instance_id() == self.id(),
             held.multiset().len() == entries,
         ensures
+            final(vs)@.contains(old(vs)@),
             receipt@.instance_id() == self.id(),
             receipt@.count() == entries,
         opens_invariants [self.count_ns()]
+        no_unwind
     )]
     // Not under rustdoc, so the documented API stays the plain one.
     #[cfg_attr(
@@ -437,6 +443,7 @@ impl ClosableCount {
                     assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
                     lemma_newest(old_pt.hist(), self.first(), tm, up.load_timestamp);
                     assert(b as int == encode(closed.value(), count.value()));
+                    lemma_decode(closed.value(), count.value(), b);
                     assert(entries as i64 as int == entries as int);
                     lemma_after_all(old_pt.hist(), old_slog, self.first(), tm);
                     let tracked r = self.instance.borrow().leave(held.multiset(), (tm + 1) as nat, &closed, &mut count, held, &mut slog);
@@ -468,6 +475,7 @@ impl ClosableCount {
         requires
             self.wf(),
         ensures
+            final(vs)@.contains(old(vs)@),
             witness@.instance_id() == self.id(),
             final(vs)@ == witness@.element().1,
         opens_invariants [self.count_ns(), self.authority_ns()]
@@ -545,6 +553,7 @@ impl ClosableCount {
             right.instance_id() == self.id(),
             right.count() == 1,
         ensures
+            final(vs)@.contains(old(vs)@),
             out@.0.instance_id() == self.id(),
             closed <==> (!out@.0.element().1 && out@.0.element().2 == 0),
             closed ==> out@.1 is Ok && out@.1->Ok_0.instance_id() == self.id() && out@.1->Ok_0.count() == 1,
@@ -655,6 +664,7 @@ impl ClosableCount {
                 &&& old(vs)@.contains(seen.unwrap().1)
             },
         ensures
+            final(vs)@.contains(old(vs)@),
             seen is Some ==> closed,
             closed ==> witness@ is Some && witness@->0.instance_id() == self.id()
                 && final(vs)@ == witness@->0.element().1,
@@ -708,6 +718,7 @@ impl ClosableCount {
             held is Some ==> held->0.instance_id() == self.id()
                 && forall|e: Entry| #[trigger] held->0.multiset().count(e) > 0 ==> old(vs)@.contains(e.1),
         ensures
+            final(vs)@.contains(old(vs)@),
             state@.0.instance_id() == self.id(),
             count as nat == state@.0.element().2,
             held is Some ==> count >= held->0.multiset().len(),
@@ -815,7 +826,8 @@ impl<'a> Leaving<'a> {
     #[inline]
     pub fn add(&self, entries: u64) {
         proof_decl! { let tracked none = self.count.no_entries(); }
-        let (n, _tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
+        let (n, _tokens) =
+            verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         proof_decl! {
             let tracked tokens = _tokens.get();
             let tracked tokens = self.count.instance.borrow().join_entries(tokens.multiset(), more.multiset(), tokens, more);
@@ -842,7 +854,8 @@ impl<'a> Leaving<'a> {
     #[inline]
     pub fn held(&self) -> u64 {
         proof_decl! { let tracked none = self.count.no_entries(); }
-        let (n, tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
+        let (n, tokens) =
+            verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         let _ = verus_exec_expr! { self.held.replace(n, tokens, Tracked(&mut *handle)) };
         n
     }
@@ -855,6 +868,7 @@ impl<'a> Leaving<'a> {
             self.wf(),
             old(handle).id() == self.handle_id(),
         ensures
+            final(vs)@.contains(old(vs)@),
             receipt@.instance_id() == self.id(),
             receipt@.count() == old(handle)@.0,
             receipt@.count() == old(handle)@.1.multiset().len(),
@@ -862,6 +876,7 @@ impl<'a> Leaving<'a> {
             final(handle)@.1.multiset() == Multiset::<Entry>::empty(),
             final(handle).id() == old(handle).id(),
         opens_invariants [self.held_ns(), self.count_ns()]
+        no_unwind
     )]
     // Not under rustdoc, so the documented API stays the plain one.
     #[cfg_attr(
@@ -877,7 +892,8 @@ impl<'a> Leaving<'a> {
             let tracked none = self.count.no_entries();
             let tracked receipt: CountMachine::left;
         }
-        let (n, _tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
+        let (n, _tokens) =
+            verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         proof_with! { Tracked(vs), _tokens => Tracked(receipt) }
         self.count.leave(n);
         proof_with! { |= Tracked(receipt) }
@@ -911,7 +927,8 @@ impl<'a> Leaving<'a> {
     #[inline]
     pub fn keep(&self) {
         proof_decl! { let tracked none = self.count.no_entries(); }
-        let (_, _kept) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
+        let (_, _kept) =
+            verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         proof_with! { |= _kept }
         ()
     }

@@ -30,7 +30,8 @@ import subprocess
 import sys
 import tomllib
 
-import vir_trust
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import vir_trust  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Each suite: its crate and the `cargo verus` arguments it runs with.
