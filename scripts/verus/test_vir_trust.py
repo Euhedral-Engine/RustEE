@@ -71,7 +71,10 @@ class VirTrust(unittest.TestCase):
         machine = "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
         self.assertEqual(vir_trust.check({"c": log}, {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", machine)]}), [])
         other = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "proof fn lemma() {}")]}
-        self.assertEqual(vir_trust.check({"c": log}, other), [])
+        self.assertEqual(
+            vir_trust.check({"c": log}, other),
+            ["c/src/m.rs: `impl&%5::value` is `external_body`, which a proven file may not hold"],
+        )
         self.assertEqual(vir_trust.module_of("c", "src/m.rs"), "c::m")
         self.assertEqual(vir_trust.module_of("c", "src/a/mod.rs"), "c::a")
         self.assertEqual(vir_trust.module_of("c", "src/lib.rs"), "c")
@@ -83,6 +86,15 @@ class VirTrust(unittest.TestCase):
         self.assertEqual(
             vir_trust.check({"c": log}, files),
             ["c/src/m.rs: `impl&%1::drop` is `external_fn`, which a proven file may not hold"],
+        )
+
+    def test_an_inline_module_is_its_file_s_and_a_module_with_its_own_file_is_not(self):
+        log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::t%inner::sneak))\n"
+        log += "(external_fn (Fun :path c::t%m::t%trusted::glue))\n"
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}")]}
+        self.assertEqual(
+            vir_trust.check({"c": log}, files, sourced={"c": {"c", "c::m", "c::m::trusted"}}),
+            ["c/src/m.rs: `sneak` is `external_fn`, which a proven file may not hold"],
         )
 
     def test_a_missing_or_empty_log_fails(self):

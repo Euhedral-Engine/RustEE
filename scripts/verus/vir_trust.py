@@ -286,20 +286,23 @@ def module_of(crate, relative):
 
 
 def read_proven(root):
-    """crate -> [ProvenFile] from each member's file list."""
+    """crate -> [ProvenFile] from each member's file list, and crate -> the modules of all its `src/` files."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
-    found = {}
+    found, sourced = {}, {}
     for member in workspace.get("members", []):
         listed = root / member / FILE_LIST
         if not listed.is_file():
             continue
         crate = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
+        sourced[crate] = {
+            module_of(crate, path.relative_to(root / member).as_posix()) for path in (root / member / "src").rglob("*.rs")
+        }
         for relative in tomllib.loads(listed.read_text()).get("proven", []):
             text = (root / member / relative).read_text()
             found.setdefault(crate, []).append(
                 ProvenFile(f"{member}/{relative}", module_of(crate, relative), text)
             )
-    return found
+    return found, sourced
 
 
 def function_paths(items, crate):
@@ -316,16 +319,17 @@ def function_paths(items, crate):
     return paths, files
 
 
-def owner(files, module):
-    """The proven file whose code `module` holds, and whether it is a state machine's module the file declares; or
-    (None, False) when no proven file holds it."""
+def owner(files, module, sourced):
+    """The proven file whose code `module` holds (the file of its nearest ancestor with a file of its own, so an inline
+    module is its file's), and whether it is a state machine's module the file declares; or (None, False)."""
+    modules = set(sourced) | {file.module for file in files}
+    ancestor = module
+    while ancestor not in modules and "::" in ancestor:
+        ancestor = ancestor.rpartition("::")[0]
     for file in files:
-        if module == file.module:
-            return file, False
-    for file in files:
-        rest = module.removeprefix(file.module + "::")
-        if rest != module and rest.split("::")[0] in file.machines:
-            return file, True
+        if file.module == ancestor:
+            below = module.removeprefix(ancestor + "::").split("::")[0] if module != ancestor else None
+            return file, below in file.machines
     return None, False
 
 
@@ -338,9 +342,10 @@ def accepted(file, module, pattern, item, functions):
     return pattern == "external_fn" and item == "_" and file.objective_tokens
 
 
-def check(logs, proven, crates=()):
+def check(logs, proven, crates=(), sourced=None):
     """The problems found in each crate's log (logs: crate -> log text or None) for the proven files (crate ->
-    [ProvenFile]); `crates`, more crates whose log must be there."""
+    [ProvenFile]); `crates`, more crates whose log must be there; `sourced`, crate -> the modules with a file of their
+    own."""
     problems = []
     for crate in sorted(set(proven) | set(logs) | set(crates)):
         text = logs.get(crate)
@@ -358,7 +363,7 @@ def check(logs, proven, crates=()):
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")
         for (module, pattern), names in sorted(by_item.items()):
-            file, machine = owner(proven.get(crate, []), module)
+            file, machine = owner(proven.get(crate, []), module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
                 continue
             for item in sorted(names):
@@ -371,14 +376,14 @@ def main(argv):
     if len(argv) != 1:
         raise SystemExit(__doc__)
     directory = pathlib.Path(argv[0])
-    proven = read_proven(ROOT)
+    proven, sourced = read_proven(ROOT)
     crates = verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
     logs = {}
     for crate in set(proven) | logged | crates:
         log = directory / crate / "crate.vir"
         logs[crate] = log.read_text() if log.is_file() else None
-    problems = check(logs, proven, crates)
+    problems = check(logs, proven, crates, sourced)
     for problem in problems:
         print(f"FAIL {problem}")
     if not problems:

@@ -73,7 +73,10 @@ pub(super) fn sources(members: &[String]) -> Vec<Source> {
         let mut files = Vec::new();
         collect(&root.join(&member), &member, &mut files).unwrap();
         for path in files {
-            let text = fs::read_to_string(root.join(&path)).unwrap();
+            // Line endings as committed, so a checkout that writes CRLF hashes the same bytes.
+            let text = fs::read_to_string(root.join(&path))
+                .unwrap()
+                .replace("\r\n", "\n");
             out.push(Source {
                 path,
                 member: member.clone(),

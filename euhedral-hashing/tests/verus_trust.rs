@@ -155,9 +155,9 @@ fn the_committed_file_lists_match_the_labels() {
         let committed = COMMITTED
             .iter()
             .find(|(name, _)| name == member)
-            .map(|(_, text)| *text);
-        let wanted = lists.get(member).map(String::as_str);
-        if committed == wanted {
+            .map(|(_, text)| text.replace("\r\n", "\n"));
+        let wanted = lists.get(member);
+        if committed.as_ref() == wanted {
             continue;
         }
         if update {
