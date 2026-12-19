@@ -14,10 +14,18 @@ test = "closable_count unit tests (enter and leave round trips); verus count_fit
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "external_body"
-count = 4
-items = "conjure_entries; check_left; check_sum; held_sum"
-reason = "conjure_entries stands in for the entry tokens a caller outside the proof does not have (the caller rule in the README); check_left is the debug check of that rule; check_sum is the debug-build panic where the held count would overflow, and held_sum is the plain `+` of the build (it wraps in release, as before), which verified callers cannot overflow."
+count = 2
+items = "conjure_entries; check_left"
+reason = "conjure_entries stands in for the entry tokens a caller outside the proof does not have (the caller rule in the README); check_left is the debug check of that rule."
 test = "closable_count unit tests (leave and guard round trips); asm parity with the unverified code"
+
+[[trusted]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+pattern = "conjure_entries"
+count = 2
+items = "Leaving::add; ClosableCount::leave"
+reason = "The two public methods that take entries off or hold more without a caller proof make the entry tokens with conjure_entries. Promise 5 (a leave takes off only entries that entered) holds for the crate-internal leave_proved and add_proved, which take the tokens from the caller, and not for these two, whose caller rule is checked in debug builds only. A third call hands a proof entries it never counted in, so each call is listed."
+test = "closable_count unit tests (leave and guard round trips); the debug check check_left"
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"

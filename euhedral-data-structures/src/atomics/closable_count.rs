@@ -553,17 +553,13 @@ impl<'a> Leaving<'a> {
     {
         let tracked none = self.count.instance.borrow().no_entries();
         let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
-        let HeldEntries { n, tokens: Tracked(tokens) } = old;
-        // The cell is refilled before the debug check can panic, so a panic still leaves the held count.
-        self.held.set(HeldEntries { n, tokens: Tracked(tokens) });
-        check_sum(n, entries);
-        let tracked none = self.count.instance.borrow().no_entries();
-        let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
         let HeldEntries { n, tokens: Tracked(mut tokens) } = old;
-        let sum = held_sum(n, entries);
         proof {
             tokens.join(more);
+            // The tokens stand for entries that are in, and fewer than 2^63 are, so the sum fits.
+            self.count.instance.borrow().entries_bounded(tokens.count(), &tokens);
         }
+        let sum = n + entries;
         self.held.set(HeldEntries { n: sum, tokens: Tracked(tokens) });
     }
 
@@ -640,27 +636,6 @@ fn check_left(before: i64, entries: u64) {
         (before & i64::MAX) as u64 >= entries,
         "left more entries than entered"
     );
-}
-
-/// Panics, in a debug build only, when the entries held plus `entries` overflow a `u64`: the panic the plain
-/// `+` below would raise, taken while the held count is back in its cell.
-#[verifier::external_body]
-#[inline]
-fn check_sum(n: u64, entries: u64) {
-    if cfg!(debug_assertions) && n.checked_add(entries).is_none() {
-        panic!("attempt to add with overflow");
-    }
-}
-
-/// The entries held plus `entries`, with the plain `+` of the build: it panics on overflow in a debug
-/// build and wraps in a release build. Verified callers cannot overflow it.
-#[verifier::external_body]
-#[inline]
-fn held_sum(n: u64, entries: u64) -> (sum: u64)
-    ensures
-        sum as nat == n as nat + entries as nat,
-{
-    n + entries
 }
 
 impl ClosableCount {
