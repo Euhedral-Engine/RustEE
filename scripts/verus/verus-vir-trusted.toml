@@ -438,17 +438,17 @@ crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::closable_count"
 pattern = "assume"
 count = 1
-reason = "enter_proved: fewer than 2^63 entries are in at once (a caller rule in PROOFS.md)."
+reason = "enter: fewer than 2^63 entries are in at once (a caller rule in PROOFS.md)."
 
 [trusted.items]
-"impl&%2::enter_proved" = 1
+"impl&%5::_VERUS_VERIFIED_enter" = 1
 
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::closable_count"
 pattern = "external_body"
-count = 12
-reason = "check_left, the debug check that a plain leave takes off at most what it entered; padded_get, which borrows the value a CachePadded wraps; and the ten plain-name copies #[verus_spec] writes for the public methods with ghost arguments (ClosableCount::enter, leave, close, close_if_empty, is_closed, count; Leaving::new, add, leave_now, keep): each copy's body is requires(false); unimplemented!(), so no verified caller can call it, and the plain build compiles the verified body instead (see PROOFS.md)."
+count = 14
+reason = "check_left, the debug check that a plain leave takes off at most what it entered; padded_get, which borrows the value a CachePadded wraps; and the twelve plain-name copies #[verus_spec] writes for the public methods with ghost arguments (ClosableCount::new, enter, leave, close, close_if_empty, is_closed, count; Leaving::new, add, held, leave_now, keep): each copy's body is requires(false); unimplemented!(), so no verified caller can call it, and the plain build compiles the verified body instead (see PROOFS.md)."
 
 [trusted.items]
 "check_left" = 1
@@ -458,7 +458,9 @@ reason = "check_left, the debug check that a plain leave takes off at most what 
 "impl&%5::enter" = 1
 "impl&%5::is_closed" = 1
 "impl&%5::leave" = 1
+"impl&%5::new" = 1
 "impl&%6::add" = 1
+"impl&%6::held" = 1
 "impl&%6::keep" = 1
 "impl&%6::leave_now" = 1
 "impl&%6::new" = 1
@@ -469,10 +471,10 @@ crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::closable_count"
 pattern = "view_new"
 count = 2
-reason = "new_proved takes the view PAtomicWeakI64::new returns for the new atomic, and a read-modify-write releases the empty view (no_release). The public methods take the caller's view as a ghost argument."
+reason = "new takes the view PAtomicWeakI64::new returns for the new atomic, and a read-modify-write releases the empty view (no_release). The other methods take the caller's view as a ghost argument."
 
 [trusted.items]
-"impl&%2::new_proved" = 1
+"impl&%5::_VERUS_VERIFIED_new" = 1
 "no_release" = 1
 
 [[trusted]]
@@ -486,28 +488,27 @@ reason = "The count machine's tokens, made Objective by objective_tokens!, which
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::closable_count::CountMachine"
 pattern = "assume"
-count = 6
-reason = "Written by tokenized_state_machine! in the property checks it generates (entries_bounded, count_covers, witness_logged): Verus trusts the macro to state each transition's effect."
+count = 12
+reason = "Written by tokenized_state_machine! in the property checks it generates (entries_bounded, count_covers, witness_logged, count_sees, entries_seen): Verus trusts the macro to state each transition's effect."
 
 [trusted.items]
 "impl&%45::count_covers_asserts" = 2
+"impl&%45::count_sees_asserts" = 4
 "impl&%45::entries_bounded_asserts" = 2
+"impl&%45::entries_seen_asserts" = 2
 "impl&%45::witness_logged_asserts" = 2
 
 [[trusted]]
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::closable_count::CountMachine"
 pattern = "external_body"
-count = 94
+count = 97
 reason = "The token methods tokenized_state_machine! writes; Verus trusts the macro, which proves each transition preserves the machine's invariant."
 
 [trusted.items]
 "impl&%11::arbitrary" = 1
-"impl&%11::count" = 1
+"impl&%11::element" = 1
 "impl&%11::instance_id" = 1
-"impl&%11::join" = 1
-"impl&%11::split" = 1
-"impl&%11::weaken_shared" = 1
 "impl&%13::agree" = 1
 "impl&%13::arbitrary" = 1
 "impl&%13::instance_id" = 1
@@ -565,16 +566,20 @@ reason = "The token methods tokenized_state_machine! writes; Verus trusts the ma
 "impl&%41::join" = 1
 "impl&%41::split" = 1
 "impl&%41::weaken_shared" = 1
+"impl&%42::atomic" = 1
 "impl&%42::clone" = 1
 "impl&%42::close" = 1
 "impl&%42::close_if_empty" = 1
 "impl&%42::count_covers" = 1
+"impl&%42::count_sees" = 1
 "impl&%42::enter" = 1
 "impl&%42::entries_bounded" = 1
+"impl&%42::entries_seen" = 1
 "impl&%42::id" = 1
 "impl&%42::initialize" = 1
 "impl&%42::issue_close_if_empty_right" = 1
 "impl&%42::issue_enter_right" = 1
+"impl&%42::join_entries" = 1
 "impl&%42::leave" = 1
 "impl&%42::no_entries" = 1
 "impl&%42::no_left" = 1
@@ -584,7 +589,9 @@ reason = "The token methods tokenized_state_machine! writes; Verus trusts the ma
 "impl&%43::clone" = 1
 "impl&%45::lemma_msg_count_fits" = 1
 "impl&%45::lemma_msg_count_is_the_entries" = 1
+"impl&%45::lemma_msg_entries_are_seen" = 1
 "impl&%45::lemma_msg_states_are_logged" = 1
+"impl&%45::lemma_msg_states_count_entries" = 1
 "impl&%45::lemma_msg_witnesses_are_logged" = 1
 "impl&%5::agree" = 1
 "impl&%5::arbitrary" = 1
@@ -601,7 +608,7 @@ reason = "The token methods tokenized_state_machine! writes; Verus trusts the ma
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::closable_count::CountMachine::show"
 pattern = "external_body"
-count = 11
+count = 12
 reason = "Generated by tokenized_state_machine! (one per transition and the initializer)."
 
 [trusted.items]
@@ -611,6 +618,7 @@ reason = "Generated by tokenized_state_machine! (one per transition and the init
 "initialize" = 1
 "issue_close_if_empty_right" = 1
 "issue_enter_right" = 1
+"join_entries" = 1
 "leave" = 1
 "no_entries" = 1
 "no_left" = 1
@@ -621,7 +629,7 @@ reason = "Generated by tokenized_state_machine! (one per transition and the init
 crate = "euhedral_data_structures"
 module = "euhedral_data_structures::atomics::verus::closable_count::CountMachine::take_step"
 pattern = "external_body"
-count = 11
+count = 12
 reason = "Generated by tokenized_state_machine! (one per transition and the initializer)."
 
 [trusted.items]
@@ -631,6 +639,7 @@ reason = "Generated by tokenized_state_machine! (one per transition and the init
 "initialize" = 1
 "issue_close_if_empty_right" = 1
 "issue_enter_right" = 1
+"join_entries" = 1
 "leave" = 1
 "no_entries" = 1
 "no_left" = 1

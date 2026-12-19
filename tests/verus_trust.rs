@@ -320,7 +320,10 @@ fn trust_uses(tokens: &[Token], verus_names: &BTreeSet<String>) -> Vec<(&'static
         // Code that only Verus or only a plain build compiles: each `verus_keep_ghost` and `feature = "verus"`, in a
         // `cfg`, `cfg_attr` or `cfg!`. What only the plain build compiles is checked by `cfg_problems`
         // and listed by its header; the count keeps a new gate from slipping in unseen.
-        if word == "verus_keep_ghost" || word == "@verus" {
+        if matches!(
+            word,
+            "verus_keep_ghost" | "verus_keep_ghost_body" | "@verus"
+        ) {
             found.push(("verus_cfg", line));
         }
         if word == "axiom" && is(tokens, i + 1, "fn") {
@@ -1115,11 +1118,15 @@ type Lines = Vec<(String, usize)>;
 /// The pattern under which the scan counts an item that only a plain build compiles, by its header.
 const PLAIN_ONLY: &str = "plain_only";
 
-/// Whether a cfg predicate (the tokens of its group) names Verus: `verus_keep_ghost` or `feature = "verus"`.
+/// Whether a cfg predicate (the tokens of its group) names Verus: `verus_keep_ghost`, `verus_keep_ghost_body` (set
+/// while Verus checks bodies, not while it compiles them) or `feature = "verus"`.
 fn names_verus(predicate: &[Token]) -> bool {
-    predicate
-        .iter()
-        .any(|t| t.text == "verus_keep_ghost" || t.text == "@verus")
+    predicate.iter().any(|t| {
+        matches!(
+            t.text.as_str(),
+            "verus_keep_ghost" | "verus_keep_ghost_body" | "@verus"
+        )
+    })
 }
 
 /// Whether a cfg predicate holds a `not(..)` of Verus: the plain build compiles what it gates and Verus does not.
@@ -1477,9 +1484,10 @@ fn verified_crates(manifests: &[(String, String)]) -> Vec<String> {
 }
 
 /// What in a verified crate's manifest would let the Verus build and the plain build differ by more than the cfgs the
-/// scan pins: a build script (it can set any cfg) and a feature of the crate's own that the `verus` feature turns on
-/// (code gated on it would look plain). `dep:x` and a dependency's feature (`x/f`) are the dependency's own business.
-fn verified_manifest_problems(path: &str, text: &str) -> Vec<String> {
+/// scan pins: a build script (it can set any cfg) and a feature that the `verus` feature turns on (code gated on it
+/// would look plain). It may turn on only optional dependencies (`dep:x`) and the `verus` feature of another verified
+/// crate (`x/verus`), whose own sources this scan pins.
+fn verified_manifest_problems(path: &str, text: &str, verified: &[String]) -> Vec<String> {
     let mut problems = Vec::new();
     let mut table = String::new();
     for (n, raw) in text.lines().enumerate() {
@@ -1499,7 +1507,13 @@ fn verified_manifest_problems(path: &str, text: &str) -> Vec<String> {
                 .split(',')
                 .filter(|f| !f.is_empty())
                 .map(|f| f.trim_matches('"'))
-                .any(|f| !(f.starts_with("dep:") || f.contains('/')));
+                .any(|f| {
+                    let dependency_verus = f
+                        .strip_suffix("/verus")
+                        .map(|x| x.trim_end_matches('?'))
+                        .is_some_and(|x| verified.iter().any(|c| c == x));
+                    !(f.starts_with("dep:") || dependency_verus)
+                });
             if implied || !list.ends_with(']') {
                 problems.push(format!(
                     "{path}:{}: the `verus` feature turns on more than optional dependencies: `{line}`",
@@ -1587,7 +1601,7 @@ fn nothing_outside_the_layer_breaks_the_rules() {
     let verified = verified_crates(&manifests);
     for (path, text) in &manifests {
         if verified.iter().any(|c| *path == format!("{c}/Cargo.toml")) {
-            problems.extend(verified_manifest_problems(path, text));
+            problems.extend(verified_manifest_problems(path, text, &verified));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -2233,20 +2247,23 @@ fn a_cfg_attr_that_sets_a_path_or_a_cfg_is_refused() {
 }
 
 #[test]
-fn a_verified_crate_has_no_build_script_and_its_verus_feature_turns_on_only_dependencies() {
+fn a_verified_crate_has_no_build_script_and_its_verus_feature_turns_on_only_dependencies_and_verified_crates()
+ {
     for text in [
         "[package]\nbuild = \"build.rs\"\n",
         "[features]\nverus = [\"dep:x\", \"ghost\"]\n",
         "[features]\nverus = [\"dep:x\",\n  \"ghost\"]\n",
+        "[features]\nverus = [\"y/ghost\"]\n",
+        "[features]\nverus = [\"z/verus\"]\n",
     ] {
         assert!(
-            !verified_manifest_problems("Cargo.toml", text).is_empty(),
+            !verified_manifest_problems("Cargo.toml", text, &["y".to_owned()]).is_empty(),
             "{text}"
         );
     }
-    let fine = "[package]\nname = \"x\"\n[features]\nverus = [\"dep:x\", \"y/verus\"]\nother = [\"verus\"]\n";
+    let fine = "[package]\nname = \"x\"\n[features]\nverus = [\"dep:x\", \"y/verus\", \"y?/verus\"]\nother = [\"verus\"]\n";
     assert_eq!(
-        verified_manifest_problems("Cargo.toml", fine),
+        verified_manifest_problems("Cargo.toml", fine, &["y".to_owned()]),
         Vec::<String>::new()
     );
     let verified = vec!["euhedral-data-structures".to_owned()];

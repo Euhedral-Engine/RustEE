@@ -8,6 +8,16 @@
   twin is), when it is a module of more than `type X = ();` aliases, a whole file, a statement or any item but a `use`,
   module, impl, trait or macro call, and in any `cfg_attr` or `cfg!` of Verus; each other such item is listed by its
   header in a `[[plain_only]]` table, with its reason.
+- The same test holds the build-divergence allow-list, the check that a plain build compiles what Verus checked. In
+  every file under `src/` of a crate whose manifest has `[package.metadata.verus]`, each `cfg`, `cfg_attr` and `cfg!`,
+  each `macro_rules!` and each macro call is listed in `tests/verus-trusted.toml`: a `[[cfg]]` row by the attribute and
+  the header of what it gates, with the SHA-256 of the whole gated item (of the function around a `cfg!`, of the file
+  for an inner attribute), a `[[macro_rules]]` row by name and the SHA-256 of the definition, a `[[macro_call]]` row by
+  the called path. Anything unlisted fails, and so does a gated item or a macro whose text changed, so each new or
+  edited difference between the builds is reviewed. A `cfg_attr` that sets a `path` or a `cfg` is refused (the item
+  would not be what its header shows), and so are a build script in such a crate and a `verus` feature that turns on
+  more than optional dependencies and the `verus` feature of another verified crate. It reads source text: a macro of
+  another crate, or a dependency built differently, is outside it.
 - `scripts/verus/verus-vir-trusted.toml` lists the same trust by module, as Verus saw the code after macro expansion and name
   resolution. The CI `verus` job verifies each crate with `--log vir` and runs `scripts/verus/vir_trust.py` on the logs
   (of every crate the list names, every crate logged and every workspace crate whose manifest sets `verify = true`; one

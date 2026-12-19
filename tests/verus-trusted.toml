@@ -9,8 +9,8 @@
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "assume"
 count = 1
-items = "enter_proved: count.value() < MAX_COUNT"
-reason = "Fewer than 2^63 entries are in at once; the count cannot be bounded from the sign bit alone. Stated as a caller rule in the README."
+items = "enter: count.value() < MAX_COUNT"
+reason = "Fewer than 2^63 entries are in at once; the count cannot be bounded from the sign bit alone. Stated as a caller rule in PROOFS.md."
 test = "closable_count unit tests (enter and leave round trips); verus count_fits invariant bounds every other path"
 
 [[trusted]]
