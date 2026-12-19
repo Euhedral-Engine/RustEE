@@ -35,6 +35,14 @@ class MachinePins(unittest.TestCase):
     def test_the_pinned_items_pass(self):
         self.assertEqual(self.problems({"impl&%7::id": 1}, {"impl&%7::id": 1}), [])
 
+    def test_an_unverified_function_in_the_case_module_is_held_to_its_pinned_items(self):
+        # The `const _` objective_tokens! writes beside the machine passes as pinned; another function in its place fails.
+        key = ("probes::case", "external_fn")
+        pinned = {key: (1, {"_": 1})}
+        self.assertEqual(probes.pin_problems("probes", ["Store"], {key: 1}, {key: {"_": 1}}, pinned), [])
+        problems = probes.pin_problems("probes", ["Store"], {key: 1}, {key: {"sneak": 1}}, pinned)
+        self.assertEqual(len(problems), 2, problems)
+
 
 class VerifierAttributes(unittest.TestCase):
     def test_a_verifier_attribute_is_found_and_a_verified_name_is_not(self):

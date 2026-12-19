@@ -8,7 +8,7 @@ defines a machine with `tokenized_state_machine!` and expects to verify: Verus r
 assumptions the macro emits under `--no-cheating`, so it runs without the flag and with `--log vir`, and the trusted
 items its VIR holds (counted as `vir_trust.py` counts them) must equal, both ways, the rows pinned for it in its
 suite's `cases/machine-vir-trusted.toml`, each in the module of a machine the case defines (or an `Objective` impl
-written by `objective_tokens!`). A case that expects to verify may not name `Objective` outside comments: a hand impl
+or the check beside it written by `objective_tokens!`). A case that expects to verify may not name `Objective` outside comments: a hand impl
 of it outside `verus!` is code Verus does not read. A machine case with no
 row, a row of no case run and a missing log fail. A suite whose manifest tells cargo-verus anything but
 `verify = true` is refused: `trusted_crates` or a workspace table could skip checks the cases rely on.
@@ -92,8 +92,9 @@ def pin_problems(crate, defined, found, by_item, pinned):
     problems = []
     homes = tuple(f"{crate}::case::{machine}" for machine in defined)
     for (module, pattern), count in sorted(found.items()):
-        # `objective_tokens!` writes the tokens' `Objective` impls in the module that calls it.
-        tokens = pattern == "objective_impl" and module == f"{crate}::case"
+        # `objective_tokens!` writes the tokens' `Objective` impls, and the `const _` that checks them (an `external_fn`
+        # named `_`, pinned by item below), in the module that calls it.
+        tokens = pattern in ("objective_impl", "external_fn") and module == f"{crate}::case"
         if not (tokens or module in homes or module.startswith(tuple(h + "::" for h in homes))):
             problems.append(f"{count} `{pattern}` in {module}, outside the modules of the machines it defines")
         want, items = pinned.get((module, pattern), (0, {}))
