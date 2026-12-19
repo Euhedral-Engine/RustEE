@@ -37,6 +37,7 @@ pub(crate) mod CountMachine {
     pub struct closed_at;
     pub struct left;
     pub struct authority;
+    pub struct right_issuer;
     pub struct close_if_empty_rights;
     pub struct closed_if_empty;
     pub struct joined;
@@ -56,7 +57,8 @@ pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 // (timestamp, closed, count) that every modification left, in the order the atomic holds them, and
 // `state_at` is a persistent proof that one such entry is in the log. `joined` holds one token per entry, with the
 // state it left. A call to close if empty brings a right it may spend, and `closed_if_empty` holds one token per right
-// spent; `authority`, kept apart from the count, is needed to issue a right and to close whatever has entered.
+// spent. `authority`, kept apart from the count, is needed to close whatever has entered, and `right_issuer`, kept
+// apart from both, to issue a right, so a call that may issue rights cannot close whatever has entered.
 // Every change of state is at a timestamp after every logged one, so it stands for a new message of the atomic.
 #[cfg(verus_keep_ghost)]
 tokenized_state_machine!(CountMachine {
@@ -90,6 +92,9 @@ tokenized_state_machine!(CountMachine {
 
         #[sharding(variable)]
         pub authority: nat,
+
+        #[sharding(variable)]
+        pub right_issuer: nat,
 
         #[sharding(count)]
         pub close_if_empty_rights: nat,
@@ -134,6 +139,7 @@ tokenized_state_machine!(CountMachine {
             init state_at = Set::empty();
             init joined = Multiset::empty();
             init authority = 0;
+            init right_issuer = 0;
             init close_if_empty_rights = 0;
             init closed_if_empty = 0;
         }
@@ -199,7 +205,7 @@ tokenized_state_machine!(CountMachine {
 
     transition!{
         issue_close_if_empty_right() {
-            update authority = pre.authority + 1;
+            update right_issuer = pre.right_issuer + 1;
             add close_if_empty_rights += (1);
         }
     }
@@ -625,16 +631,18 @@ impl InvariantPredicate<K, V> for Pred {
     }
 }
 
-/// The namespace of the count's invariant, the only one the count's calls other than `close` open.
-pub spec const COUNT_NS: int = 0;
-
-/// The namespace of the invariant that keeps the count's authority.
-pub spec const AUTHORITY_NS: int = 1;
-
 pub(crate) struct AuthorityPred;
 
 impl InvariantPredicate<vstd::tokens::InstanceId, CountMachine::authority> for AuthorityPred {
     open spec fn inv(k: vstd::tokens::InstanceId, v: CountMachine::authority) -> bool {
+        v.instance_id() == k
+    }
+}
+
+pub(crate) struct IssuerPred;
+
+impl InvariantPredicate<vstd::tokens::InstanceId, CountMachine::right_issuer> for IssuerPred {
+    open spec fn inv(k: vstd::tokens::InstanceId, v: CountMachine::right_issuer) -> bool {
         v.instance_id() == k
     }
 }
@@ -647,5 +655,13 @@ euhedral_weak_memory::objective_tokens!(CountMachine {
     count,
     closed_log,
     state_log,
-    authority
+    authority,
+    right_issuer,
+    entries,
+    closed_at,
+    state_at,
+    left,
+    joined,
+    close_if_empty_rights,
+    closed_if_empty
 });
