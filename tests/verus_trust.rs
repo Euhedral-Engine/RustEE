@@ -1225,8 +1225,9 @@ fn only_unit_aliases(body: &[Token]) -> bool {
 /// `cfg_attr` that applies only in a plain build, a whole file only a plain build compiles, a `fn` anywhere in an item
 /// under a negated Verus cfg (a plain-only function, method or closure has no proof whatever file holds its verified
 /// twin, so none is allowed rather than matching twins), a module under one that holds anything but `type X = ();`
-/// aliases, an impl or a trait under one whose body is not empty, and any item but a `use`, a module, an impl, a trait
-/// or a macro call. So what such an item holds is fixed by these rules, and its manifest pin needs no hash.
+/// aliases, an impl or a trait under one whose body is not empty, and any item but a `use`, a module, an impl or a
+/// trait (a macro call too: what it writes is not in its header). So what such an item holds is fixed by these rules,
+/// and its manifest pin needs no hash.
 fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
     let mut found = Vec::new();
     let mut plain_only = Vec::new();
@@ -1292,7 +1293,6 @@ fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
             .map(|t| t.text.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let macro_call = is(tokens, k + 1, "!") && kind.starts_with(is_ident_start);
         let refused = if item.iter().any(|t| t.text == "fn") {
             Some(format!(
                 "`{header}`, which defines a function: a plain build would run code Verus never checked"
@@ -1307,9 +1307,9 @@ fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
             && !(is(tokens, end, "{") && is(tokens, end + 1, "}"))
         {
             Some(format!("`{header}`, whose body is not empty"))
-        } else if !(macro_call || matches!(kind, "use" | "mod" | "impl" | "trait")) {
+        } else if !matches!(kind, "use" | "mod" | "impl" | "trait") {
             Some(format!(
-                "`{header}`, which is neither a `use`, a module of aliases, an impl, a trait nor a macro call"
+                "`{header}`, which is neither a `use`, a module of aliases, an impl nor a trait"
             ))
         } else {
             None
@@ -3196,6 +3196,8 @@ fn a_plain_build_runs_no_function_verus_did_not_check() {
         "#[cfg(not(verus_keep_ghost))]\nstatic N: u8 = 1;\n",
         "#[cfg(not(verus_keep_ghost))]\nimpl L { const N: u8 = 1; }\n",
         "#[cfg(not(verus_keep_ghost))]\nunsafe trait O { type A; }\n",
+        "#[cfg(not(verus_keep_ghost))]\nverus! { pub(crate) const K: u64 = 1; }\n",
+        "#[cfg(not(verus_keep_ghost))]\nm!(pub(crate));\n",
     ] {
         let (problems, _) = scan(&one(file, refused));
         assert_eq!(problems.len(), 1, "{refused}: {problems:?}");
@@ -3207,8 +3209,8 @@ fn each_item_only_a_plain_build_compiles_is_counted_by_its_header() {
     let file = "euhedral-data-structures/src/x.rs";
     let text = "#[cfg(not(verus_keep_ghost))]\n#[allow(x)]\nmod erased {\npub(crate) mod M { pub type A = (); }\n\
                 pub(crate) type K = ();\n}\n#[cfg(not(verus_keep_ghost))]\nuse erased::*;\n\
-                #[cfg(not(verus_keep_ghost))]\nm!(pub(crate));\n#[cfg(not(verus_keep_ghost))]\n\
-                unsafe impl<T> O for T {}\n#[cfg(not(feature = \"verus\"))]\nm!(pub(crate));\n";
+                #[cfg(not(verus_keep_ghost))]\nunsafe impl<T> O for T {}\n#[cfg(not(feature = \"verus\"))]\n\
+                use erased::*;\n";
     let (problems, uses) = scan(&one(file, text));
     assert!(problems.is_empty(), "{problems:?}");
     let plain: Vec<(&str, usize)> = uses
@@ -3219,10 +3221,9 @@ fn each_item_only_a_plain_build_compiles_is_counted_by_its_header() {
     assert_eq!(
         plain,
         [
-            ("m ! ( pub ( crate ) )", 2),
             ("mod erased", 1),
             ("unsafe impl < T > O for T", 1),
-            ("use erased :: *", 1),
+            ("use erased :: *", 2),
         ],
         "{uses:?}"
     );
@@ -3232,7 +3233,7 @@ fn each_item_only_a_plain_build_compiles_is_counted_by_its_header() {
     let problems = manifest_problems(&entries, &uses);
     assert_eq!(
         problems.iter().filter(|p| p.contains(PLAIN_ONLY)).count(),
-        3,
+        2,
         "each unlisted header is reported, the listed one is not: {problems:?}"
     );
 }
