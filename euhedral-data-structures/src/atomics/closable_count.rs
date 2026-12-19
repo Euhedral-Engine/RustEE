@@ -553,20 +553,18 @@ impl<'a> Leaving<'a> {
     {
         let tracked none = self.count.instance.borrow().no_entries();
         let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
+        let HeldEntries { n, tokens: Tracked(tokens) } = old;
+        // The cell is refilled before the debug check can panic, so a panic still leaves the held count.
+        self.held.set(HeldEntries { n, tokens: Tracked(tokens) });
+        check_sum(n, entries);
+        let tracked none = self.count.instance.borrow().no_entries();
+        let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
         let HeldEntries { n, tokens: Tracked(mut tokens) } = old;
-        // The sum is checked before the cell is refilled, so a panic still leaves the held count.
-        match n.checked_add(entries) {
-            Some(sum) => {
-                proof {
-                    tokens.join(more);
-                }
-                self.held.set(HeldEntries { n: sum, tokens: Tracked(tokens) });
-            },
-            None => {
-                self.held.set(HeldEntries { n, tokens: Tracked(tokens) });
-                add_overflow();
-            },
+        let sum = held_sum(n, entries);
+        proof {
+            tokens.join(more);
         }
+        self.held.set(HeldEntries { n: sum, tokens: Tracked(tokens) });
     }
 
     #[inline]
@@ -644,14 +642,25 @@ fn check_left(before: i64, entries: u64) {
     );
 }
 
-/// Panics: the entries held would overflow a `u64`, which verified callers cannot reach.
+/// Panics, in a debug build only, when the entries held plus `entries` overflow a `u64`: the panic the plain
+/// `+` below would raise, taken while the held count is back in its cell.
 #[verifier::external_body]
-#[cold]
-fn add_overflow()
+#[inline]
+fn check_sum(n: u64, entries: u64) {
+    if cfg!(debug_assertions) && n.checked_add(entries).is_none() {
+        panic!("attempt to add with overflow");
+    }
+}
+
+/// The entries held plus `entries`, with the plain `+` of the build: it panics on overflow in a debug
+/// build and wraps in a release build. Verified callers cannot overflow it.
+#[verifier::external_body]
+#[inline]
+fn held_sum(n: u64, entries: u64) -> (sum: u64)
     ensures
-        false,
+        sum as nat == n as nat + entries as nat,
 {
-    panic!("attempt to add with overflow");
+    n + entries
 }
 
 impl ClosableCount {

@@ -14,9 +14,9 @@ test = "closable_count unit tests (enter and leave round trips); verus count_fit
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "external_body"
-count = 3
-items = "conjure_entries; check_left; add_overflow"
-reason = "conjure_entries stands in for the entry tokens a caller outside the proof does not have (the caller rule in the README); check_left is the debug check of that rule; add_overflow panics where the held count would overflow."
+count = 4
+items = "conjure_entries; check_left; check_sum; held_sum"
+reason = "conjure_entries stands in for the entry tokens a caller outside the proof does not have (the caller rule in the README); check_left is the debug check of that rule; check_sum is the debug-build panic where the held count would overflow, and held_sum is the plain `+` of the build (it wraps in release, as before), which verified callers cannot overflow."
 test = "closable_count unit tests (leave and guard round trips); asm parity with the unverified code"
 
 [[trusted]]
