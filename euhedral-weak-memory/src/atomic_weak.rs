@@ -1,3 +1,4 @@
+// verus: trusted
 // Derived from source/vstd/atomic_weak.rs in the Verus project (https://github.com/verus-lang/verus), branch `irc11`, commit d2b273e8.
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: paths point at the `vstd` crate; the method blocks are wrapped in `verus! { }`; a failed compare-exchange reports the

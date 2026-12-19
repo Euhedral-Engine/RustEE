@@ -1,3 +1,4 @@
+// verus: trusted
 //! Verus specifications of weak-memory atomics (see the README).
 
 #![cfg_attr(verus_keep_ghost, feature(auto_traits, sized_hierarchy))]

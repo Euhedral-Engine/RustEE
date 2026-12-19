@@ -1,3 +1,4 @@
+// verus: trusted
 //! Cache-line padded `i64` and `f64` atomics, arrays, and striped adders.
 //!
 //! Access-mode suffixes match Java `VarHandle` orderings: unsuffixed `get`/`set` and default RMW/CAS

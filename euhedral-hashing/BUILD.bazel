@@ -25,6 +25,7 @@ filegroup(
             "examples/**",
             "src/**",
             "tests/**",
+            "verus-files.toml",
         ],
         allow_empty = True,
     ),
@@ -34,7 +35,10 @@ filegroup(
 # The production world: the crate's defaults, as a consumer gets it.
 rust_library(
     name = "euhedral_hashing",
-    compile_data = glob(
+    compile_data = [
+        "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-weak-memory:verus-files.toml",
+    ] + glob(
         [
             "README.md",
             "src/**",
@@ -49,31 +53,7 @@ rust_library(
     crate_root = "src/lib.rs",
     edition = "2024",
     lint_config = ":lints",
-    srcs = [
-        "//:tests/layering.rs",
-        "//:tests/verus_trust/a1_crates.rs",
-        "//:tests/verus_trust/a2_paths.rs",
-        "//:tests/verus_trust/a3_names.rs",
-        "//:tests/verus_trust/a4_build_conditions.rs",
-        "//:tests/verus_trust/a4_one_build_names.rs",
-        "//:tests/verus_trust/a5_sources.rs",
-        "//:tests/verus_trust/a6_items.rs",
-        "//:tests/verus_trust/a7_plain_only.rs",
-        "//:tests/verus_trust/a8_trusted_base.rs",
-        "//:tests/verus_trust/axioms.rs",
-        "//:tests/verus_trust/fixtures.rs",
-        "//:tests/verus_trust/items.rs",
-        "//:tests/verus_trust/manifest.rs",
-        "//:tests/verus_trust/manifest_counts.rs",
-        "//:tests/verus_trust/module_files.rs",
-        "//:tests/verus_trust/outside_weak_memory.rs",
-        "//:tests/verus_trust/paths.rs",
-        "//:tests/verus_trust/scan.rs",
-        "//:tests/verus_trust/sha256.rs",
-        "//:tests/verus_trust/tokens.rs",
-        "//:tests/verus_trust/verus_marks.rs",
-        "//:tests/verus_trust/workspace.rs",
-    ] + glob(["src/**/*.rs"]),
+    srcs = ["//:tests/layering.rs"] + glob(["src/**/*.rs"]),
     version = "0.1.0",
     visibility = ["//visibility:public"],
 )
@@ -116,10 +96,14 @@ rust_doc_test(
 
 rust_test(
     name = "hasher_api_test",
-    compile_data = glob(
+    compile_data = [
+        "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-weak-memory:verus-files.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -132,31 +116,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = [
-        "//:tests/layering.rs",
-        "//:tests/verus_trust/a1_crates.rs",
-        "//:tests/verus_trust/a2_paths.rs",
-        "//:tests/verus_trust/a3_names.rs",
-        "//:tests/verus_trust/a4_build_conditions.rs",
-        "//:tests/verus_trust/a4_one_build_names.rs",
-        "//:tests/verus_trust/a5_sources.rs",
-        "//:tests/verus_trust/a6_items.rs",
-        "//:tests/verus_trust/a7_plain_only.rs",
-        "//:tests/verus_trust/a8_trusted_base.rs",
-        "//:tests/verus_trust/axioms.rs",
-        "//:tests/verus_trust/fixtures.rs",
-        "//:tests/verus_trust/items.rs",
-        "//:tests/verus_trust/manifest.rs",
-        "//:tests/verus_trust/manifest_counts.rs",
-        "//:tests/verus_trust/module_files.rs",
-        "//:tests/verus_trust/outside_weak_memory.rs",
-        "//:tests/verus_trust/paths.rs",
-        "//:tests/verus_trust/scan.rs",
-        "//:tests/verus_trust/sha256.rs",
-        "//:tests/verus_trust/tokens.rs",
-        "//:tests/verus_trust/verus_marks.rs",
-        "//:tests/verus_trust/workspace.rs",
-    ] + glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/hasher_api.rs",
             "tests/*/**/*.rs",
@@ -168,10 +128,14 @@ rust_test(
 
 rust_test(
     name = "hasher_api_vector_test",
-    compile_data = glob(
+    compile_data = [
+        "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-weak-memory:verus-files.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -184,31 +148,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = [
-        "//:tests/layering.rs",
-        "//:tests/verus_trust/a1_crates.rs",
-        "//:tests/verus_trust/a2_paths.rs",
-        "//:tests/verus_trust/a3_names.rs",
-        "//:tests/verus_trust/a4_build_conditions.rs",
-        "//:tests/verus_trust/a4_one_build_names.rs",
-        "//:tests/verus_trust/a5_sources.rs",
-        "//:tests/verus_trust/a6_items.rs",
-        "//:tests/verus_trust/a7_plain_only.rs",
-        "//:tests/verus_trust/a8_trusted_base.rs",
-        "//:tests/verus_trust/axioms.rs",
-        "//:tests/verus_trust/fixtures.rs",
-        "//:tests/verus_trust/items.rs",
-        "//:tests/verus_trust/manifest.rs",
-        "//:tests/verus_trust/manifest_counts.rs",
-        "//:tests/verus_trust/module_files.rs",
-        "//:tests/verus_trust/outside_weak_memory.rs",
-        "//:tests/verus_trust/paths.rs",
-        "//:tests/verus_trust/scan.rs",
-        "//:tests/verus_trust/sha256.rs",
-        "//:tests/verus_trust/tokens.rs",
-        "//:tests/verus_trust/verus_marks.rs",
-        "//:tests/verus_trust/workspace.rs",
-    ] + glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/hasher_api_vector.rs",
             "tests/*/**/*.rs",
@@ -220,10 +160,14 @@ rust_test(
 
 rust_test(
     name = "layering_test",
-    compile_data = glob(
+    compile_data = [
+        "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-weak-memory:verus-files.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -238,31 +182,7 @@ rust_test(
         "CARGO_MANIFEST_DIR": "euhedral-hashing",
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = [
-        "//:tests/layering.rs",
-        "//:tests/verus_trust/a1_crates.rs",
-        "//:tests/verus_trust/a2_paths.rs",
-        "//:tests/verus_trust/a3_names.rs",
-        "//:tests/verus_trust/a4_build_conditions.rs",
-        "//:tests/verus_trust/a4_one_build_names.rs",
-        "//:tests/verus_trust/a5_sources.rs",
-        "//:tests/verus_trust/a6_items.rs",
-        "//:tests/verus_trust/a7_plain_only.rs",
-        "//:tests/verus_trust/a8_trusted_base.rs",
-        "//:tests/verus_trust/axioms.rs",
-        "//:tests/verus_trust/fixtures.rs",
-        "//:tests/verus_trust/items.rs",
-        "//:tests/verus_trust/manifest.rs",
-        "//:tests/verus_trust/manifest_counts.rs",
-        "//:tests/verus_trust/module_files.rs",
-        "//:tests/verus_trust/outside_weak_memory.rs",
-        "//:tests/verus_trust/paths.rs",
-        "//:tests/verus_trust/scan.rs",
-        "//:tests/verus_trust/sha256.rs",
-        "//:tests/verus_trust/tokens.rs",
-        "//:tests/verus_trust/verus_marks.rs",
-        "//:tests/verus_trust/workspace.rs",
-    ] + glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/layering.rs",
             "tests/*/**/*.rs",
@@ -274,10 +194,14 @@ rust_test(
 
 rust_test(
     name = "primitives_public_api_test",
-    compile_data = glob(
+    compile_data = [
+        "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-weak-memory:verus-files.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -290,31 +214,7 @@ rust_test(
     rustc_env = {
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = [
-        "//:tests/layering.rs",
-        "//:tests/verus_trust/a1_crates.rs",
-        "//:tests/verus_trust/a2_paths.rs",
-        "//:tests/verus_trust/a3_names.rs",
-        "//:tests/verus_trust/a4_build_conditions.rs",
-        "//:tests/verus_trust/a4_one_build_names.rs",
-        "//:tests/verus_trust/a5_sources.rs",
-        "//:tests/verus_trust/a6_items.rs",
-        "//:tests/verus_trust/a7_plain_only.rs",
-        "//:tests/verus_trust/a8_trusted_base.rs",
-        "//:tests/verus_trust/axioms.rs",
-        "//:tests/verus_trust/fixtures.rs",
-        "//:tests/verus_trust/items.rs",
-        "//:tests/verus_trust/manifest.rs",
-        "//:tests/verus_trust/manifest_counts.rs",
-        "//:tests/verus_trust/module_files.rs",
-        "//:tests/verus_trust/outside_weak_memory.rs",
-        "//:tests/verus_trust/paths.rs",
-        "//:tests/verus_trust/scan.rs",
-        "//:tests/verus_trust/sha256.rs",
-        "//:tests/verus_trust/tokens.rs",
-        "//:tests/verus_trust/verus_marks.rs",
-        "//:tests/verus_trust/workspace.rs",
-    ] + glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/primitives_public_api.rs",
             "tests/*/**/*.rs",
@@ -326,10 +226,14 @@ rust_test(
 
 rust_test(
     name = "toolchain_pin_test",
-    compile_data = glob(
+    compile_data = [
+        "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-weak-memory:verus-files.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
@@ -348,31 +252,7 @@ rust_test(
         "CARGO_MANIFEST_DIR": "euhedral-hashing",
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = [
-        "//:tests/layering.rs",
-        "//:tests/verus_trust/a1_crates.rs",
-        "//:tests/verus_trust/a2_paths.rs",
-        "//:tests/verus_trust/a3_names.rs",
-        "//:tests/verus_trust/a4_build_conditions.rs",
-        "//:tests/verus_trust/a4_one_build_names.rs",
-        "//:tests/verus_trust/a5_sources.rs",
-        "//:tests/verus_trust/a6_items.rs",
-        "//:tests/verus_trust/a7_plain_only.rs",
-        "//:tests/verus_trust/a8_trusted_base.rs",
-        "//:tests/verus_trust/axioms.rs",
-        "//:tests/verus_trust/fixtures.rs",
-        "//:tests/verus_trust/items.rs",
-        "//:tests/verus_trust/manifest.rs",
-        "//:tests/verus_trust/manifest_counts.rs",
-        "//:tests/verus_trust/module_files.rs",
-        "//:tests/verus_trust/outside_weak_memory.rs",
-        "//:tests/verus_trust/paths.rs",
-        "//:tests/verus_trust/scan.rs",
-        "//:tests/verus_trust/sha256.rs",
-        "//:tests/verus_trust/tokens.rs",
-        "//:tests/verus_trust/verus_marks.rs",
-        "//:tests/verus_trust/workspace.rs",
-    ] + glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/toolchain_pin.rs",
             "tests/*/**/*.rs",
@@ -384,20 +264,21 @@ rust_test(
 
 rust_test(
     name = "verus_trust_test",
-    compile_data = glob(
+    compile_data = [
+        "//euhedral-data-structures:verus-files.toml",
+        "//euhedral-weak-memory:verus-files.toml",
+    ] + glob(
         [
             "README.md",
             "tests/**",
+            "verus-files.toml",
         ],
         exclude = ["tests/**/*.rs"],
         allow_empty = True,
     ),
     crate_name = "verus_trust",
     crate_root = "tests/verus_trust.rs",
-    data = [
-        "//:tests/verus-trusted.toml",
-        "//:workspace_sources",
-    ],
+    data = ["//:workspace_sources"],
     deps = [":euhedral_hashing"],
     edition = "2024",
     lint_config = ":lints",
@@ -405,31 +286,7 @@ rust_test(
         "CARGO_MANIFEST_DIR": "euhedral-hashing",
         "CARGO_TARGET_TMPDIR": "unused-under-bazel",
     },
-    srcs = [
-        "//:tests/layering.rs",
-        "//:tests/verus_trust/a1_crates.rs",
-        "//:tests/verus_trust/a2_paths.rs",
-        "//:tests/verus_trust/a3_names.rs",
-        "//:tests/verus_trust/a4_build_conditions.rs",
-        "//:tests/verus_trust/a4_one_build_names.rs",
-        "//:tests/verus_trust/a5_sources.rs",
-        "//:tests/verus_trust/a6_items.rs",
-        "//:tests/verus_trust/a7_plain_only.rs",
-        "//:tests/verus_trust/a8_trusted_base.rs",
-        "//:tests/verus_trust/axioms.rs",
-        "//:tests/verus_trust/fixtures.rs",
-        "//:tests/verus_trust/items.rs",
-        "//:tests/verus_trust/manifest.rs",
-        "//:tests/verus_trust/manifest_counts.rs",
-        "//:tests/verus_trust/module_files.rs",
-        "//:tests/verus_trust/outside_weak_memory.rs",
-        "//:tests/verus_trust/paths.rs",
-        "//:tests/verus_trust/scan.rs",
-        "//:tests/verus_trust/sha256.rs",
-        "//:tests/verus_trust/tokens.rs",
-        "//:tests/verus_trust/verus_marks.rs",
-        "//:tests/verus_trust/workspace.rs",
-    ] + glob(
+    srcs = ["//:tests/layering.rs"] + glob(
         [
             "tests/verus_trust.rs",
             "tests/*/**/*.rs",

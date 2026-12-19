@@ -1,3 +1,4 @@
+// verus: trusted
 //! xxHash64 over the UTF-16 code units of a string (`StringHasher` upstream).
 //!
 //! Java strings are sequences of UTF-16 code units, so hashing a `&str` encodes it to UTF-16 first.

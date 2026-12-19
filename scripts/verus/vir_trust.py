@@ -1,38 +1,27 @@
 #!/usr/bin/env python3
-"""Checks the trusted items Verus itself saw against scripts/verus/verus-vir-trusted.toml.
+"""Checks, in the VIR Verus wrote, that Verus checked every function of every proven file (docs/verus/trust-checks.md).
 
 `cargo verus focus --locked -p <package> -- --log vir --log-dir <dir>/<crate>` verifies one crate and writes its VIR,
 its code after macro expansion and name resolution as Verus checks it, to `<dir>/<crate>/crate.vir` (Verus names the
-file `crate.vir` whatever the crate, so each crate gets its own directory). This reads the VIR of each crate
-named in the inventory and counts, per module of that crate, each use of a construct that adds trust:
+file `crate.vir` whatever the crate, so each crate gets its own directory). The proven files are those each crate's
+`verus-files.toml` lists (the labels; `euhedral-hashing/tests/verus_trust.rs` checks the lists match them). In the
+module of a proven file this fails on each use of a construct that makes Verus take something unchecked:
 
-- `external_body`: a function whose body Verus does not check (an `axiom fn` too, and the token methods
-  `tokenized_state_machine!` writes, which Verus trusts by design);
-- `fn_specification` and `type_specification`: an `external_fn_specification` or `assume_specification` (a function
-  that stands in for another), and an `external_type_specification`;
-- `assume`: an `assume` or `admit` the author wrote or a macro wrote for them (Verus's own `HasResolved` assumptions
-  about values moved out of are not counted);
-- `assume_new`: a call of `Tracked::assume_new` or `Ghost::assume_new`;
-- `view_new`: a call of `ViewSeen::new`, `ReleaseViewSeen::new` or `AcquireViewSeen::new`, however it is spelled;
-- `relaxed`: a use of `Ordering::Relaxed` as a value or a pattern;
-- `objective_impl`: an impl of the weak-memory layer's `Objective` trait, under whatever name it was written;
-- `external_fn`: a function Verus compiles and does not verify (written outside `verus!` or without
-  `#[verus_verify]`) in a module that holds a verified function, or below one, such as glue a trait needs.
+- `external_body`: a function whose body Verus does not check (an `axiom fn` too);
+- `fn_specification` and `type_specification`: an `external_fn_specification` or `assume_specification`, and an
+  `external_type_specification`;
+- `assume` and `assume_new`: an `assume` or `admit`, or a call of `Tracked::assume_new` or `Ghost::assume_new` (Verus's
+  own `HasResolved` assumptions about values moved out of are not counted);
+- `external_fn`: a function Verus compiles and does not verify, such as glue written outside `verus!`.
 
-Spelling does not matter here: a renamed import, a path in angle brackets, a call through a reference or a macro all
-reach the VIR as the item they resolve to. The inventory lists `crate`, `module`, `pattern` and `count` (and a
-`reason`) for every pair with a use, and `items`, the count held by each item of the module (by its path below the module), for every
-pattern but `objective_impl`, whose impls the VIR names only by number. The check fails on a use it does not list, on
-a listed count that differs, on a listed pair with no use and on a use moved from one item of a module to another.
-It fails closed: the crates it checks are those the inventory names, those with a directory in the log directory and
-every workspace member whose manifest sets `[package.metadata.verus] verify = true`; a crate whose log is missing or
-holds none of the crate's own functions fails, and so does a crate with no row in the inventory, so neither a run that
-did not write a log nor a newly verified crate can pass unseen.
+What a macro writes is the macro's: in a proven file, the plain-named stub `#[verus_spec]` writes beside each
+verified `_VERUS_VERIFIED_<name>` function, everything `tokenized_state_machine!` writes in the machine's module (its
+token methods, which Verus trusts by design), and the `const _` that `objective_tokens!` writes are accepted. It also
+fails when a proven file that defines functions has none in the log (Verus did not see it), and it fails closed: every
+crate with a proven file and every workspace member whose manifest sets `[package.metadata.verus] verify = true` must
+have a log that holds the crate's own functions.
 
-What VIR does not show stays with the text scan (tests/verus_trust/): code marked `#[verifier::external]`, which
-Verus skips, the source a vendored file pins, what an external body holds, and which type each `Objective` impl is for.
-
-Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as in the inventory)
+Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as the crate)
 """
 
 import pathlib
@@ -41,7 +30,7 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-INVENTORY = ROOT / "scripts" / "verus" / "verus-vir-trusted.toml"
+FILE_LIST = "verus-files.toml"
 PATTERNS = (
     "external_body",
     "fn_specification",
@@ -53,6 +42,8 @@ PATTERNS = (
     "objective_impl",
     "external_fn",
 )
+# The patterns that make Verus take something in a proven file unchecked.
+UNCHECKED = ("external_body", "fn_specification", "type_specification", "assume", "assume_new", "external_fn")
 OBJECTIVE = "euhedral_weak_memory::t%objective_auto::t%Objective"
 VIEW_TYPES = {
     "euhedral_weak_memory::t%thread_view::t%ViewSeen",
@@ -61,6 +52,9 @@ VIEW_TYPES = {
 }
 ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
+STUB = "_VERUS_VERIFIED_"
+MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*(\w+)")
+FN = re.compile(r"\bfn\s+\w")
 
 
 def parse(text):
@@ -257,32 +251,6 @@ def crate_uses(items, crate, by_item=None):
     return counts, functions
 
 
-def read_inventory(text, items=None):
-    """(crate, module, pattern) -> count from the inventory, checking each entry's keys. `items`, a dict, gets
-    (crate, module, pattern) -> {item name: count}: every entry but an `objective_impl` one names the items that hold
-    its uses, as a table of counts that add up to its count."""
-    listed = {}
-    for at, entry in enumerate(tomllib.loads(text).get("trusted", [])):
-        keys = set(entry)
-        named = entry.get("pattern") != "objective_impl"
-        want = {"crate", "module", "pattern", "count", "reason"} | ({"items"} if named else set())
-        if keys != want:
-            raise ValueError(f"entry {at + 1}: keys must be {', '.join(sorted(want))}, not {sorted(keys)}")
-        if entry["pattern"] not in PATTERNS:
-            raise ValueError(f"entry {at + 1}: unknown pattern `{entry['pattern']}`")
-        key = (entry["crate"], entry["module"], entry["pattern"])
-        if key in listed:
-            raise ValueError(f"entry {at + 1}: {key} is listed twice")
-        listed[key] = entry["count"]
-        if named:
-            table = entry["items"]
-            if not isinstance(table, dict) or sum(table.values()) != entry["count"]:
-                raise ValueError(f"entry {at + 1}: `items` must be a table of counts that add up to `count`")
-            if items is not None:
-                items[key] = table
-    return listed
-
-
 def verified_members(root):
     """The crate names of the workspace members whose manifest asks Verus to verify them."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
@@ -295,44 +263,107 @@ def verified_members(root):
     return found
 
 
-def check(logs, listed, crates=(), items=None):
-    """The problems found comparing each crate's log with the inventory (logs: crate -> log text or None), for the
-    crates the inventory names, the crates with a log and `crates`; with `items` (as `read_inventory` fills it), also
-    which item holds each use."""
-    problems = []
-    named = {crate for crate, _, _ in listed}
-    for crate in sorted(named | set(logs) | set(crates)):
-        if crate not in named:
-            problems.append(f"{crate}: Verus checks it, but {INVENTORY.name} has no row for it")
+class ProvenFile:
+    """A proven file: its path, its module (`crate::a::b`), the state machines it declares, whether it calls
+    `objective_tokens!` and whether it defines a function."""
+
+    def __init__(self, path, module, text):
+        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+        self.path = path
+        self.module = module
+        self.machines = set(MACHINE.findall(code))
+        self.objective_tokens = "objective_tokens!" in code
+        self.defines_fn = FN.search(code) is not None
+
+
+def module_of(crate, relative):
+    """The module path of the file at `relative` (from the crate's directory): `src/a/b.rs` and `src/a/b/mod.rs` are
+    `crate::a::b`, `src/lib.rs` is `crate`."""
+    parts = relative.removeprefix("src/").removesuffix(".rs").split("/")
+    if parts[-1] in ("lib", "main", "mod"):
+        parts.pop()
+    return "::".join([crate] + parts)
+
+
+def read_proven(root):
+    """crate -> [ProvenFile] from each member's file list."""
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    found = {}
+    for member in workspace.get("members", []):
+        listed = root / member / FILE_LIST
+        if not listed.is_file():
             continue
+        crate = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
+        for relative in tomllib.loads(listed.read_text()).get("proven", []):
+            text = (root / member / relative).read_text()
+            found.setdefault(crate, []).append(
+                ProvenFile(f"{member}/{relative}", module_of(crate, relative), text)
+            )
+    return found
+
+
+def function_paths(items, crate):
+    """The paths (`a::b::f`) of the crate's own functions in the log, and the workspace files their spans are in."""
+    paths, files = set(), set()
+    for item in items:
+        function = spanned(item, "Function")
+        if function is None:
+            continue
+        path = fun_path(field(function, ":name"))
+        if path is not None and path.startswith(crate + "::"):
+            paths.add(module_name(path))
+            files.add(item[1].strip('"').split(":", 1)[0])
+    return paths, files
+
+
+def owner(files, module):
+    """The proven file whose code `module` holds, and whether it is a state machine's module the file declares; or
+    (None, False) when no proven file holds it."""
+    for file in files:
+        if module == file.module:
+            return file, False
+    for file in files:
+        rest = module.removeprefix(file.module + "::")
+        if rest != module and rest.split("::")[0] in file.machines:
+            return file, True
+    return None, False
+
+
+def accepted(file, module, pattern, item, functions):
+    """Whether a use of `pattern` by `item` in a proven file's own module is a macro's, as the docstring lists."""
+    if pattern == "external_body" and STUB not in item:
+        parent, _, name = item.rpartition("::")
+        twin = f"{parent}::{STUB}{name}" if parent else f"{STUB}{name}"
+        return f"{module}::{twin}" in functions
+    return pattern == "external_fn" and item == "_" and file.objective_tokens
+
+
+def check(logs, proven, crates=()):
+    """The problems found in each crate's log (logs: crate -> log text or None) for the proven files (crate ->
+    [ProvenFile]); `crates`, more crates whose log must be there."""
+    problems = []
+    for crate in sorted(set(proven) | set(logs) | set(crates)):
         text = logs.get(crate)
         if not text:
             problems.append(f"{crate}: no VIR log, or an empty one: the check cannot see what Verus checked")
             continue
+        items = parse(text)
         by_item = {}
-        found, functions = crate_uses(parse(text), crate, by_item)
-        if functions == 0:
+        crate_uses(items, crate, by_item)
+        functions, files = function_paths(items, crate)
+        if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
             continue
-        for (module, pattern), count in sorted(found.items()):
-            want = listed.get((crate, module, pattern))
-            if want is None:
-                problems.append(f"{module}: {count} use(s) of `{pattern}` are not in {INVENTORY.name}")
-            elif want != count:
-                problems.append(f"{module}: {count} use(s) of `{pattern}`, but {INVENTORY.name} lists {want}")
-        for (listed_crate, module, pattern), want in sorted(listed.items()):
-            if listed_crate == crate and (module, pattern) not in found:
-                problems.append(f"{module}: {INVENTORY.name} lists {want} use(s) of `{pattern}`, but there are none")
+        for file in proven.get(crate, []):
+            if file.defines_fn and file.path not in files:
+                problems.append(f"{file.path}: proven, but Verus checked none of its functions")
         for (module, pattern), names in sorted(by_item.items()):
-            if items is None or (module, pattern) not in found or (crate, module, pattern) not in listed:
+            file, machine = owner(proven.get(crate, []), module)
+            if pattern not in UNCHECKED or file is None or machine:
                 continue
-            want = items.get((crate, module, pattern), {})
-            for item in sorted(set(names) | set(want)):
-                if names.get(item, 0) != want.get(item, 0):
-                    problems.append(
-                        f"{module}: `{item}` holds {names.get(item, 0)} use(s) of `{pattern}`, "
-                        f"but {INVENTORY.name} lists {want.get(item, 0)}"
-                    )
+            for item in sorted(names):
+                if not accepted(file, module, pattern, item, functions):
+                    problems.append(f"{file.path}: `{item}` is `{pattern}`, which a proven file may not hold")
     return problems
 
 
@@ -340,19 +371,19 @@ def main(argv):
     if len(argv) != 1:
         raise SystemExit(__doc__)
     directory = pathlib.Path(argv[0])
-    items = {}
-    listed = read_inventory(INVENTORY.read_text(), items)
+    proven = read_proven(ROOT)
     crates = verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
     logs = {}
-    for crate in {crate for crate, _, _ in listed} | logged | crates:
+    for crate in set(proven) | logged | crates:
         log = directory / crate / "crate.vir"
         logs[crate] = log.read_text() if log.is_file() else None
-    problems = check(logs, listed, crates, items)
+    problems = check(logs, proven, crates)
     for problem in problems:
         print(f"FAIL {problem}")
     if not problems:
-        print(f"ok: the trusted items in the VIR of {', '.join(sorted(logs))} match {INVENTORY.name}")
+        files = sum(len(files) for files in proven.values())
+        print(f"ok: Verus checked every function of the {files} proven files in the VIR of {', '.join(sorted(logs))}")
     return 1 if problems else 0
 
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests of vir_trust.py on the VIR Verus wrote for testdata/vir_planted.rs.txt, where each item spells a trusted
-construct the way the text scan once missed: `()..admit()`, an `Objective` impl under a renamed import, `<ViewSeen>::new()`
+construct the way a text scan once missed: `()..admit()`, an `Objective` impl under a renamed import, `<ViewSeen>::new()`
 and `Ordering::Relaxed` in attribute-style code, with an external body nothing calls, and an `assume_specification` of
-another crate's function, which keeps that crate's name."""
+another crate's function, which keeps that crate's name; and on small logs written by hand."""
 
 import pathlib
 import sys
@@ -14,6 +14,16 @@ import vir_trust  # noqa: E402
 CRATE = "euhedral_data_structures"
 MODULE = "euhedral_data_structures::atomics::plant"
 PLANTED = (pathlib.Path(__file__).resolve().parent / "testdata" / "vir_planted.vir").read_text()
+PLANT_FILE = "euhedral-data-structures/src/atomics/plant.rs"
+
+
+def proven(path=PLANT_FILE, module=MODULE, text="fn f() {}"):
+    return {CRATE: [vir_trust.ProvenFile(path, module, text)]}
+
+
+def function(path, module, external_body=False):
+    attrs = "(FunctionAttrs :is_external_body true)" if external_body else "(FunctionAttrs)"
+    return f'(@ "c/src/m.rs:1:1: 1:2 (#0)" (Function :name (Fun :path {path}) :owning_module {module} :attrs {attrs}))\n'
 
 
 class VirTrust(unittest.TestCase):
@@ -32,93 +42,68 @@ class VirTrust(unittest.TestCase):
             },
         )
 
-    def test_a_specification_of_a_foreign_function_belongs_to_the_crate_that_wrote_it(self):
-        listed = {(CRATE, module, pattern): count for (module, pattern), count in vir_trust.crate_uses(
-            vir_trust.parse(PLANTED), CRATE)[0].items()}
-        del listed[(CRATE, MODULE, "fn_specification")]
-        problems = vir_trust.check({CRATE: PLANTED}, listed)
-        self.assertEqual(problems, [f"{MODULE}: 1 use(s) of `fn_specification` are not in verus-vir-trusted.toml"])
+    def test_every_unchecked_use_in_a_proven_file_fails_and_the_rest_pass(self):
+        problems = vir_trust.check({CRATE: PLANTED}, proven())
+        self.assertEqual(
+            sorted(problem.split("`")[1] for problem in problems),
+            ["core::num::impl&%3::swap_bytes", "plant_admit", "plant_unreferenced"],
+        )
+        self.assertEqual(vir_trust.check({CRATE: PLANTED}, {}), [])
 
-    def test_unlisted_uses_fail(self):
-        problems = vir_trust.check({CRATE: PLANTED}, {(CRATE, MODULE, "assume"): 1})
-        self.assertEqual(len(problems), 5, problems)
-        self.assertTrue(all("are not in" in problem for problem in problems), problems)
+    def test_a_proven_file_verus_did_not_see_fails(self):
+        problems = vir_trust.check({CRATE: PLANTED}, proven(path="c/src/elsewhere.rs", module="c::elsewhere"))
+        self.assertEqual(problems, ["c/src/elsewhere.rs: proven, but Verus checked none of its functions"])
+        self.assertEqual(vir_trust.check({CRATE: PLANTED}, proven(path="c/src/e.rs", module="c::e", text="")), [])
 
-    def test_listed_counts_must_match_both_ways(self):
-        listed = {
-            (CRATE, MODULE, "assume"): 2,
-            (CRATE, MODULE, "external_body"): 1,
-            (CRATE, MODULE, "objective_impl"): 1,
-            (CRATE, MODULE, "relaxed"): 2,
-            (CRATE, MODULE, "view_new"): 1,
-            (CRATE, MODULE, "fn_specification"): 1,
-            (CRATE, MODULE, "type_specification"): 1,
-        }
-        problems = vir_trust.check({CRATE: PLANTED}, listed)
-        self.assertEqual(len(problems), 2, problems)
-        self.assertIn("but verus-vir-trusted.toml lists 2", problems[0])
-        self.assertIn("but there are none", problems[1])
+    def test_a_verus_spec_stub_passes_only_beside_its_verified_twin(self):
+        stub = function("c::t%m::impl&%4::enter", "c::t%m", external_body=True)
+        twin = function("c::t%m::impl&%4::_VERUS_VERIFIED_enter", "c::t%m")
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}")]}
+        self.assertEqual(vir_trust.check({"c": stub + twin}, files), [])
+        self.assertEqual(
+            vir_trust.check({"c": stub + function("c::t%m::other", "c::t%m")}, files),
+            ["c/src/m.rs: `impl&%4::enter` is `external_body`, which a proven file may not hold"],
+        )
+
+    def test_what_a_state_machine_writes_belongs_to_the_machine(self):
+        log = function("c::t%m::t%Machine::impl&%5::value", "c::t%m::t%Machine", external_body=True)
+        log += function("c::t%m::lemma", "c::t%m")
+        machine = "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
+        self.assertEqual(vir_trust.check({"c": log}, {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", machine)]}), [])
+        other = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "proof fn lemma() {}")]}
+        self.assertEqual(vir_trust.check({"c": log}, other), [])
+        self.assertEqual(vir_trust.module_of("c", "src/m.rs"), "c::m")
+        self.assertEqual(vir_trust.module_of("c", "src/a/mod.rs"), "c::a")
+        self.assertEqual(vir_trust.module_of("c", "src/lib.rs"), "c")
+
+    def test_an_unverified_function_in_a_proven_file_fails_but_the_objective_check_passes(self):
+        log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"
+        log += "(external_fn (Fun :path c::t%m::_))\n"
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}\nx::objective_tokens!(M { t });")]}
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: `impl&%1::drop` is `external_fn`, which a proven file may not hold"],
+        )
 
     def test_a_missing_or_empty_log_fails(self):
-        listed = {(CRATE, MODULE, "assume"): 1}
-        self.assertIn("no VIR log", vir_trust.check({}, listed)[0])
-        self.assertIn("no VIR log", vir_trust.check({CRATE: ""}, listed)[0])
+        self.assertIn("no VIR log", vir_trust.check({}, proven())[0])
+        self.assertIn("no VIR log", vir_trust.check({CRATE: ""}, proven())[0])
+        self.assertIn("no VIR log", vir_trust.check({}, {}, {"euhedral_new"})[0])
 
     def test_a_log_of_another_crate_fails(self):
-        problems = vir_trust.check({"euhedral_hashing": PLANTED}, {("euhedral_hashing", "m", "assume"): 1})
+        problems = vir_trust.check({"euhedral_hashing": PLANTED}, {})
         self.assertIn("none of the crate's functions", problems[0])
-
-    def test_a_crate_with_a_log_or_a_verified_manifest_but_no_row_fails(self):
-        listed = {(CRATE, module, pattern): count for (module, pattern), count in vir_trust.crate_uses(
-            vir_trust.parse(PLANTED), CRATE)[0].items()}
-        self.assertEqual(vir_trust.check({CRATE: PLANTED}, listed), [])
-        logged = vir_trust.check({CRATE: PLANTED, "euhedral_new": PLANTED}, listed)
-        self.assertEqual(logged, ["euhedral_new: Verus checks it, but verus-vir-trusted.toml has no row for it"])
-        unlogged = vir_trust.check({CRATE: PLANTED}, listed, {"euhedral_new"})
-        self.assertEqual(unlogged, logged)
 
     def test_the_workspace_s_verified_crates_are_found_from_their_manifests(self):
         found = vir_trust.verified_members(vir_trust.ROOT)
         self.assertTrue({"euhedral_weak_memory", "euhedral_data_structures"} <= found, found)
         self.assertNotIn("euhedral_core", found)
 
-    def test_the_inventory_rejects_unknown_keys_and_patterns(self):
-        entry = '[[trusted]]\ncrate = "c"\nmodule = "m"\npattern = "{}"\ncount = 1\nreason = "r"\n'
-        items = {}
-        self.assertEqual(
-            vir_trust.read_inventory(entry.format("assume") + "items = { f = 1 }\n", items), {("c", "m", "assume"): 1}
-        )
-        self.assertEqual(items, {("c", "m", "assume"): {"f": 1}})
-        self.assertEqual(vir_trust.read_inventory(entry.format("objective_impl")), {("c", "m", "objective_impl"): 1})
-        for bad in (
-            entry.format("bogus") + "items = { f = 1 }\n",
-            entry.format("assume"),
-            entry.format("assume") + 'items = "x"\n',
-            entry.format("assume") + "items = { f = 2 }\n",
-            entry.format("objective_impl") + "items = { f = 1 }\n",
-        ):
-            with self.assertRaises(ValueError, msg=bad):
-                vir_trust.read_inventory(bad)
-
     def test_methods_of_one_name_in_two_impls_are_two_items(self):
         module = "c::t%m"
         self.assertEqual(vir_trust.within("c::t%m::impl&%2::enter", module), "impl&%2::enter")
         self.assertEqual(vir_trust.within("c::t%m::impl&%5::enter", module), "impl&%5::enter")
         self.assertEqual(vir_trust.within("c::t%m::free", module), "free")
-
-    def test_a_use_moved_to_another_item_of_its_module_fails(self):
-        by_item = {}
-        found, _ = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE, by_item)
-        listed = {(CRATE, module, pattern): count for (module, pattern), count in found.items()}
-        items = {(CRATE, module, pattern): dict(names) for (module, pattern), names in by_item.items()}
-        self.assertEqual(vir_trust.check({CRATE: PLANTED}, listed, items=items), [])
-        key = (CRATE, MODULE, "external_body")
-        (name, count), = items[key].items()
-        items[key] = {"some_other_item": count}
-        problems = vir_trust.check({CRATE: PLANTED}, listed, items=items)
-        self.assertEqual(len(problems), 2, problems)
-        self.assertTrue(all("external_body" in p for p in problems), problems)
-
 
     def test_an_unverified_function_in_or_below_a_module_with_verified_code_is_counted_by_item(self):
         log = (
@@ -133,6 +118,7 @@ class VirTrust(unittest.TestCase):
         self.assertEqual(found, {("c::m", "external_fn"): 1, ("c::m::inner", "external_fn"): 1})
         self.assertEqual(by_item[("c::m", "external_fn")], {"impl&%1::drop": 1})
         self.assertEqual(by_item[("c::m::inner", "external_fn")], {"sneak": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,6 @@ exports_files([
     "docs/euhedral-core/lock-free-hot-path-audit.md",
     "mise.toml",
     "rust-toolchain.toml",
-    "tests/verus-trusted.toml",
 ])
 
 # `bazel run //:gazelle` writes the BUILD files from the Cargo manifests (`-- -mode=diff` only checks).
@@ -48,100 +47,14 @@ filegroup(
         "//euhedral-weak-memory:sources",
         "clippy.toml",
         "tests/layering.rs",
-        "tests/verus_trust/a1_crates.rs",
-        "tests/verus_trust/a2_paths.rs",
-        "tests/verus_trust/a3_names.rs",
-        "tests/verus_trust/a4_build_conditions.rs",
-        "tests/verus_trust/a4_one_build_names.rs",
-        "tests/verus_trust/a5_sources.rs",
-        "tests/verus_trust/a6_items.rs",
-        "tests/verus_trust/a7_plain_only.rs",
-        "tests/verus_trust/a8_trusted_base.rs",
-        "tests/verus_trust/axioms.rs",
-        "tests/verus_trust/fixtures.rs",
-        "tests/verus_trust/items.rs",
-        "tests/verus_trust/manifest.rs",
-        "tests/verus_trust/manifest_counts.rs",
-        "tests/verus_trust/module_files.rs",
-        "tests/verus_trust/outside_weak_memory.rs",
-        "tests/verus_trust/paths.rs",
-        "tests/verus_trust/scan.rs",
-        "tests/verus_trust/sha256.rs",
-        "tests/verus_trust/tokens.rs",
-        "tests/verus_trust/verus_marks.rs",
-        "tests/verus_trust/workspace.rs",
+        "//euhedral-data-structures:verus-files.toml",
         "//euhedral-gpu:clippy.toml",
         "//euhedral-graph:clippy.toml",
         "//euhedral-io:clippy.toml",
+        "//euhedral-weak-memory:verus-files.toml",
     ],
     visibility = ["//visibility:public"],
 )
 
 # Named by a `#[path]` in another package.
 exports_files(["tests/layering.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a1_crates.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a2_paths.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a3_names.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a4_build_conditions.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a4_one_build_names.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a5_sources.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a6_items.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a7_plain_only.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/a8_trusted_base.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/axioms.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/fixtures.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/items.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/manifest.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/manifest_counts.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/module_files.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/outside_weak_memory.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/paths.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/scan.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/sha256.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/tokens.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/verus_marks.rs"], visibility = ["//euhedral-hashing:__pkg__"])
-
-# Named by a `#[path]` in another package.
-exports_files(["tests/verus_trust/workspace.rs"], visibility = ["//euhedral-hashing:__pkg__"])

@@ -1,3 +1,4 @@
+// verus: trusted
 // Derived from source/vstd/thread_view.rs in the Verus project (https://github.com/verus-lang/verus), branch `irc11`, commit d2b273e8.
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: the auto trait and its negative impls, split out so a plain build never parses the unstable syntax; the impls for

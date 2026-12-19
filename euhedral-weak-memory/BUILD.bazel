@@ -92,3 +92,9 @@ rust_doc_test(
     name = "doc_test",
     crate = ":euhedral_weak_memory",
 )
+
+# Named by a `#[path]` in another package.
+exports_files(["verus-files.toml"], visibility = [
+    "//:__pkg__",
+    "//euhedral-hashing:__pkg__",
+])

@@ -1,3 +1,4 @@
+// verus: trusted
 //! The specifications Verus proofs use for `CachePadded`. Verus cannot see inside it, so it is assumed to wrap the
 //! value it is given and hand it back (`closable_count::padded_get`).
 

@@ -1,42 +1,17 @@
+// verus: proven
 //! A closable count of entries, verified with Verus (see PROOFS.md for what the proof assumes).
 
 use super::padding::*;
-#[cfg(verus_keep_ghost)]
-use super::verus::closable_count::*;
-#[cfg(verus_keep_ghost)]
-use super::verus::padding::*;
 use core::sync::atomic::Ordering;
-#[cfg(not(verus_keep_ghost))]
-use erased::*;
 use euhedral_weak_memory::atomic_weak::*;
 use euhedral_weak_memory::invariant::{NamespacedCell, ObjectiveInvariant};
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::*;
+use trusted::*;
 use vstd::open_atomic_invariant;
 use vstd::predicate::Predicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-/// What the ghost fields and arguments name in the plain build, where the proofs and `verus/` are stripped: nothing.
-#[cfg(not(verus_keep_ghost))]
-#[allow(
-    non_snake_case,
-    non_camel_case_types,
-    reason = "the names the proofs give these types"
-)]
-mod erased {
-    pub(crate) mod CountMachine {
-        pub type Instance = ();
-        pub type entries_multiset = ();
-        pub type authority = ();
-        pub type right_issuer = ();
-    }
-    pub(crate) type K = ();
-    pub(crate) type V = ();
-    pub(crate) type Pred = ();
-    pub(crate) type AuthorityPred = ();
-    pub(crate) type IssuerPred = ();
-}
+mod trusted;
 
 verus! {
 
@@ -44,17 +19,6 @@ broadcast use group_view_history;
 
 /// The sign bit of the count: set once the count is closed.
 pub(crate) const CLOSED: i64 = i64::MIN;
-
-/// Borrows the value a `CachePadded` wraps.
-#[verifier::external_body]
-fn padded_get<T>(padded: &CachePadded<T>) -> (inner: &T)
-    ensures
-        *inner == padded_inner(*padded),
-    opens_invariants none
-    no_unwind
-{
-    &padded.0
-}
 
 /// The release view the count's read-modify-writes publish: none beyond their own, as the count carries no data.
 proof fn no_release() -> (tracked release: ReleaseViewSeen) {
@@ -208,21 +172,6 @@ impl<'a> Leaving<'a> {
     }
 }
 
-/// Debug check that `entries` were in the count (whose value was `before`) when they left.
-#[verifier::external_body]
-#[inline]
-fn check_left(before: i64, entries: u64)
-    requires
-        (before & i64::MAX) as u64 >= entries,
-    opens_invariants none
-    no_unwind
-{
-    debug_assert!(
-        (before & i64::MAX) as u64 >= entries,
-        "left more entries than entered"
-    );
-}
-
 } // verus!
 
 // Each method's `verus_spec` is its proved specification: a verified caller passes the ghost inputs named after `with`
@@ -343,8 +292,7 @@ impl ClosableCount {
                 contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
             let ghost old_pt = pt;
             let ghost old_slog = slog.value();
-            // Assumption: fewer than 2^63 entries are in at once.
-            proof { assume(count.value() < MAX_COUNT); }
+            proof { axiom_fewer_than_max_entries(&count); }
             let (b, Tracked(_acq), Ghost(up)) = atomic.fetch_add_wrapping(
                 1,
                 Ordering::AcqRel,
@@ -954,13 +902,5 @@ impl Default for ClosableCount {
     fn default() -> Self {
         proof_with! { Ghost(0), Ghost(1), Ghost(2) }
         Self::new()
-    }
-}
-
-impl Drop for Leaving<'_> {
-    // Trusted glue: Verus checks only a `Drop` that opens no invariant, and leaving opens the count's. Assumption: the
-    // compiler runs this exactly once, also when the holder unwinds.
-    fn drop(&mut self) {
-        self.leave_now();
     }
 }

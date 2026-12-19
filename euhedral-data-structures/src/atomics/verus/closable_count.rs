@@ -1,3 +1,4 @@
+// verus: proven
 //! The abstract state behind the closable count, which the proofs in `closable_count` use.
 
 #![allow(

@@ -13,8 +13,9 @@ The crate holds specifications: Verus checks code against them but not the speci
 - The atomics' specifications (`atomic_weak.rs`): what each operation and ordering gives a thread's view. A `SeqCst`
   access is specified as the matching release/acquire ordering, so it proves only what that ordering proves. They follow
   the RC11 memory model, which forbids load buffering; rustc and LLVM do not promise that on AArch64, so every
-  `Ordering::Relaxed` in verified code is counted as trusted.
-- The views and their axioms (`thread_view.rs`).
+  `Ordering::Relaxed` in verified code rests on this.
+- The views and their axioms (`thread_view.rs`); the lemmas built from the axioms are proved
+  (`thread_view/proofs.rs`).
 - Which types are objective, that is, do not depend on one thread's view: the impls in `thread_view.rs` and
   `objective_auto.rs`, each classified in the workspace's objective audit list. A value can enter an `ObjectiveInvariant` only if its
   type is objective, so the compiler rejects a type that holds a permission or a view. Other crates get `Objective` only
@@ -22,8 +23,11 @@ The crate holds specifications: Verus checks code against them but not the speci
 
 ## How the trust is checked
 
-The workspace's trust checks (the source scan with the axioms of proven code, the VIR inventory and the objective
-audit) are described in `docs/verus/trust-checks.md`; they hold the lists of this crate's trusted items too.
+Each file's first line labels it proven or trusted (`docs/verus/trust-checks.md` says what each label requires).
+The proven files are `invariant.rs` and `thread_view/proofs.rs`; `thread_view/erased.rs`, the plain build's stand-in, is
+plain; the rest of `src/` is trusted.
+[`verus-files.toml`](verus-files.toml) lists them, with each trusted file's SHA-256; after a reviewed change to a
+trusted file or a label, rewrite it with `VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust`.
 
 ## Checked by the probes
 
@@ -39,4 +43,5 @@ pinned for it in `probes/cases/machine-vir-trusted.toml`, and refuses a case tha
   private and opens only through `inner()`.
 - `state_machine/`: `objective_tokens!` accepts a machine that stores plain values or view-wrapped permissions and
   refuses one that stores a permission.
-- `trust/`: vstd's own `AtomicInvariant` takes any value; only the trust scan keeps it out of code outside this crate.
+- `trust/`: vstd's own `AtomicInvariant` takes any value; code outside this crate uses `ObjectiveInvariant` instead,
+  which review keeps.

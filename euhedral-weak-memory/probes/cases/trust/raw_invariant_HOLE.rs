@@ -1,6 +1,6 @@
 // expect: verified
 // HOLE CHECK: vstd's own AtomicInvariant has no Objective bound when vstd is unpatched, so a non-atomic
-// permission and a thread's view go in. Expected: ACCEPTED (only the source scan stops this).
+// permission and a thread's view go in. Expected: ACCEPTED (review keeps it out of code outside the crate).
 use vstd::cell::pcell::PointsTo;
 use vstd::invariant::*;
 use vstd::prelude::*;

@@ -1,3 +1,4 @@
+// verus: proven
 //! An atomic invariant that only objective values may enter, and a one-thread cell whose invariant is in a namespace the
 //! caller chooses.
 

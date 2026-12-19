@@ -1,3 +1,4 @@
+// verus: trusted
 //! xxHash64 over a byte slice (`ByteHasher` upstream).
 //!
 //! Words are read little-endian. This is plain XXH64 when the seed is `0`.

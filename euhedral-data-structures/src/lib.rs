@@ -1,3 +1,4 @@
+// verus: trusted
 //! Cache-line padded atomics and lock-free queues used by Euhedral.
 //!
 //! Upstream pads fields with dead `long` members; here a `#[repr(align(128))]` wrapper does the same

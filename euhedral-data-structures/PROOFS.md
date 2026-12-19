@@ -52,11 +52,12 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
 - The body Verus checks is the body a build runs. Verus checks each public method under the name
   `__VERUS_VERIFIED_<name>` and compiles it, without its ghost code, under the plain name; this rests on Verus's
   `verus_spec` attribute. In Verus builds a stub under the plain name, marked `external_body`, stands in for unverified
-  callers (the `external_body` rows of `atomics::closable_count` in `scripts/verus/verus-vir-trusted.toml`); no build
-  runs it. That a plain build compiles the same code is checked, not trusted: see the trust checks below.
+  callers (`scripts/verus/vir_trust.py` accepts it in a proven file only beside its verified twin); no build runs it.
+  That a plain build compiles the same code is checked, not trusted: a proven file has no code only the plain build
+  compiles (see the trust checks below).
 - `euhedral-hashing` is a trusted crate: a pure function with no concurrency and no dependencies, whose proof would
-  check only its arithmetic. Being trusted does not open it to proven code: a proven file may not name its paths or
-  macros (axioms A2 and A3 of the trust checks).
+  check only its arithmetic. Verus refuses a call to it from verified code unless a trusted file gives it a
+  specification.
 - `Leaving`'s `drop` calls the verified `leave_now`, and the compiler runs it once, also when the holder unwinds. Verus
   does not check it: it accepts only a `Drop` that opens no invariant ("a `Drop` implementation must be marked
   `opens_invariants none`"), and leaving opens the count's. `leave_now` is `no_unwind`, so the drop cannot unwind.
@@ -67,7 +68,9 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
   requires what the proof already shows, so in verified code it never fires.
 - The caller's rules for plain callers, which pass no tokens: `leave` takes off at most what it entered (debug builds
   check it), and a guard is given only entries its holder entered, once each.
-- Fewer than 2^63 entries are in at once, and `CachePadded` hands back the value it wraps.
+- Axiom `axiom_fewer_than_max_entries`: fewer than 2^63 entries are in the count at once. It is a time bound, not
+  provable: with `keep` an entry holds no memory, and 2^63 enters take centuries.
+- `padded_get` (`external_body`): `CachePadded` hands back the value it wraps.
 - The code `tokenized_state_machine!` writes for the count's state machine, which Verus trusts by design.
 - `Leaving` is `Send` and not `Sync` in every build: it rests on vstd's invariant type, which is not `Sync`
   (Verus accepts neither `Cell` nor vstd's marker as a field type without a trusted type specification). A compile
@@ -75,10 +78,13 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
 - Entry tokens (`CountMachine::entries_multiset`) are not objective: they are a vstd type, and only vstd or this
   crate's own types can be given the marker. A caller keeps them outside an `ObjectiveInvariant`, or in a guard.
 
-Every trusted item is listed with its reason in `tests/verus-trusted.toml` (by source file) and
-`scripts/verus/verus-vir-trusted.toml` (by module and item, as Verus checked the code); `drop` is the
-`[[unverified]]` row of the first and the `external_fn` row of the second. How these lists are checked, and the
-axioms the proven files are held to at their edges, is in [`docs/verus/trust-checks.md`](../docs/verus/trust-checks.md).
+The trusted items above live in trusted files: `src/atomics/closable_count/trusted.rs` (the axiom, `padded_get`,
+`check_left` and the `drop`), `src/atomics/verus/padding.rs` (the specifications of `CachePadded`), and
+`src/atomics/mod.rs` and `src/lib.rs`, which mount the Verus-only modules. The proven files are
+`src/atomics/closable_count.rs` and `src/atomics/verus/`. [`verus-files.toml`](verus-files.toml) lists both, with
+each trusted file's SHA-256; after a reviewed change to a trusted file or a label, rewrite it with
+`VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust`. What each label requires is in
+[`docs/verus/trust-checks.md`](../docs/verus/trust-checks.md).
 
 ## Kept as tests, not proven
 

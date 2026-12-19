@@ -1,3 +1,4 @@
+// verus: trusted
 //! xxHash64-based hashing and xxHash32 avalanche mixing used for Euhedral routing keys,
 //! ordered-chain ids, vector fingerprints and 32-bit integer hash tables.
 //!

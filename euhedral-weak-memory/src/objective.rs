@@ -1,3 +1,4 @@
+// verus: trusted
 /// Compile-time check, seen by rustc only: `T` is objective by the auto-trait rule, from its fields.
 #[cfg(verus_keep_ghost)]
 #[verifier::external]

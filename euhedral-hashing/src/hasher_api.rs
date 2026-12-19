@@ -1,3 +1,4 @@
+// verus: trusted
 //! Public entry point for hashing (`HasherApi` upstream): byte slices, strings and `f64` vectors.
 //!
 //! Upstream overloads `getHash`; here each overload gets a distinct name.

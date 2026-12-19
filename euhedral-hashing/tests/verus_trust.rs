@@ -1,7 +1,355 @@
+//! The Verus labels (docs/verus/trust-checks.md). A source file's first line labels it `proven` (Verus checks all of
+//! it) or `trusted` (reviewed by hand); a file without a label is plain and holds nothing of Verus. This test checks
+//! each file against the rules of its label, checks the crate rule on the manifests, and compares each crate's
+//! `verus-files.toml` with the list the labels give; with `VERUS_FILES_UPDATE=1` set it rewrites the lists instead.
+//! It reads tokens, without name resolution: it guards against honest mistakes, and review guards the rest.
+
 #![allow(
     clippy::disallowed_methods,
-    reason = "the test reads the workspace's sources"
+    reason = "the test reads the workspace's sources and writes the file lists"
 )]
 
-#[path = "../../tests/verus_trust/scan.rs"]
-mod verus_trust;
+#[path = "verus_trust/crates.rs"]
+mod crates;
+#[path = "verus_trust/labels.rs"]
+mod labels;
+#[path = "verus_trust/lists.rs"]
+mod lists;
+#[path = "verus_trust/rules.rs"]
+mod rules;
+#[path = "verus_trust/sha256.rs"]
+mod sha256;
+#[path = "verus_trust/tokens.rs"]
+mod tokens;
+#[path = "verus_trust/workspace.rs"]
+mod workspace;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+use crates::crate_problems;
+use labels::{Label, label};
+use lists::{COMMITTED, FILE_LIST, render};
+use rules::{ghost_mounts, plain_problems, proven_problems};
+use tokens::{Token, tokens};
+use workspace::{Source, members, sources, workspace};
+
+/// What the check finds: the problems, and the file list each crate with labelled files should have.
+struct Checked {
+    problems: Vec<String>,
+    lists: BTreeMap<String, String>,
+}
+
+/// Checks `sources` against their labels and the manifests (`manifests`: (member, text) for every member) against the
+/// crate rule, and renders the file lists.
+fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]) -> Checked {
+    let tokenized: Vec<Vec<Token>> = sources.iter().map(|s| tokens(&s.text)).collect();
+    let ghost = ghost_only_modules(sources, &tokenized);
+    let members: BTreeSet<String> = manifests.iter().map(|(m, _)| m.clone()).collect();
+    let mut problems = Vec::new();
+    let mut labelled: BTreeMap<String, Vec<(&Source, Label)>> = BTreeMap::new();
+    for (source, tokens) in sources.iter().zip(&tokenized) {
+        let (found, misplaced) = label(&source.text);
+        let mut lines: Vec<(usize, String)> = misplaced
+            .into_iter()
+            .map(|(line, what)| (line, format!("label: {what}")))
+            .collect();
+        match found {
+            Label::Proven => {
+                lines.extend(proven_problems(tokens, is_ghost_only(&source.path, &ghost)))
+            }
+            Label::Plain => lines.extend(plain_problems(tokens)),
+            Label::Trusted => {}
+        }
+        problems.extend(
+            lines
+                .into_iter()
+                .map(|(line, what)| format!("{}:{line}: {what}", source.path)),
+        );
+        if found == Label::Plain {
+            continue;
+        }
+        if members.contains(&source.member) {
+            labelled
+                .entry(source.member.clone())
+                .or_default()
+                .push((source, found));
+        } else {
+            problems.push(format!(
+                "{}:1: label: only a crate's files carry a label",
+                source.path
+            ));
+        }
+    }
+    let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
+    problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
+    let lists = labelled
+        .iter()
+        .map(|(member, files)| (member.clone(), render(member, files)))
+        .collect();
+    Checked { problems, lists }
+}
+
+/// The module paths (from the workspace root, without `.rs`) that only Verus compiles: those mounted under
+/// `#[cfg(verus_keep_ghost)]`.
+fn ghost_only_modules(sources: &[Source], tokenized: &[Vec<Token>]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (source, tokens) in sources.iter().zip(tokenized) {
+        let stem = source.path.trim_end_matches(".rs");
+        let dir = match stem.rsplit_once('/') {
+            Some((dir, "lib" | "main" | "mod")) => dir,
+            _ => stem,
+        };
+        found.extend(
+            ghost_mounts(tokens)
+                .into_iter()
+                .map(|name| format!("{dir}/{name}")),
+        );
+    }
+    found
+}
+
+/// Whether only Verus compiles the file at `path`: it sits in a `verus/` folder or in a module `ghost` holds.
+fn is_ghost_only(path: &str, ghost: &[String]) -> bool {
+    let in_verus_folder = path.split('/').rev().skip(1).any(|dir| dir == "verus");
+    in_verus_folder
+        || ghost.iter().any(|module| {
+            path.strip_prefix(module.as_str())
+                .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+        })
+}
+
+/// The workspace's root manifest, its members' manifests and its sources.
+fn read_workspace() -> (String, Vec<(String, String)>, Vec<Source>) {
+    let root = workspace();
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let members = members(&root_manifest);
+    let manifests = members
+        .iter()
+        .map(|m| {
+            (
+                m.clone(),
+                fs::read_to_string(root.join(m).join("Cargo.toml")).unwrap(),
+            )
+        })
+        .collect();
+    let sources = sources(&members);
+    (root_manifest, manifests, sources)
+}
+
+#[test]
+fn every_file_keeps_the_rules_of_its_label() {
+    let (root_manifest, manifests, sources) = read_workspace();
+    let problems = check(&root_manifest, &manifests, &sources).problems;
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_committed_file_lists_match_the_labels() {
+    let (root_manifest, manifests, sources) = read_workspace();
+    let lists = check(&root_manifest, &manifests, &sources).lists;
+    let update = std::env::var_os("VERUS_FILES_UPDATE").is_some_and(|v| v == "1");
+    let mut stale = Vec::new();
+    for (member, _) in &manifests {
+        let path = workspace().join(member).join(FILE_LIST);
+        let committed = COMMITTED
+            .iter()
+            .find(|(name, _)| name == member)
+            .map(|(_, text)| *text);
+        let wanted = lists.get(member).map(String::as_str);
+        if committed == wanted {
+            continue;
+        }
+        if update {
+            match wanted {
+                Some(text) => fs::write(&path, text).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            if committed.is_none() {
+                stale.push(format!(
+                    "{member}/{FILE_LIST} (add it to `COMMITTED` in verus_trust/lists.rs)"
+                ));
+            }
+        } else {
+            stale.push(format!("{member}/{FILE_LIST}"));
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "these file lists differ from the labels (a trusted file or a label changed): {}; review the change, then \
+         run this test with VERUS_FILES_UPDATE=1 and commit the lists",
+        stale.join(", ")
+    );
+}
+
+// ---- The rules on small made-up workspaces ----
+
+const PROVEN: &str = concat!("// verus", ": proven\n");
+const TRUSTED: &str = concat!("// verus", ": trusted\n");
+const MANIFEST: &str = "[package]\nname = \"c\"\n[dependencies]\nvstd = \"=1.0.0\"\n";
+
+/// The problems of a one-crate workspace `c` with `manifest` and `files` (path below `c/`, text).
+fn problems_of(root_manifest: &str, manifest: &str, files: &[(&str, &str)]) -> Vec<String> {
+    let sources: Vec<Source> = files
+        .iter()
+        .map(|(path, text)| Source {
+            path: format!("c/{path}"),
+            member: "c".to_owned(),
+            text: (*text).to_owned(),
+        })
+        .collect();
+    check(
+        root_manifest,
+        &[("c".to_owned(), manifest.to_owned())],
+        &sources,
+    )
+    .problems
+}
+
+fn proven_file(body: &str) -> Vec<String> {
+    problems_of("", MANIFEST, &[("src/lib.rs", &format!("{PROVEN}{body}"))])
+}
+
+fn names(problems: &[String], rule: &str) -> bool {
+    problems.iter().any(|p| p.contains(rule))
+}
+
+#[test]
+fn a_proven_file_takes_nothing_unchecked() {
+    assert!(names(
+        &proven_file("#[verifier::external_body]\nfn f() {}\n"),
+        "unchecked code"
+    ));
+    assert!(names(
+        &proven_file("proof fn p() { assume(false); }\n"),
+        "assumption"
+    ));
+    assert!(names(
+        &proven_file("pub axiom fn a() ensures false;\n"),
+        "unchecked code"
+    ));
+    let allowed = "#[verifier::type_invariant]\nspec fn inv(&self) -> bool { true }\n// assume(false) in a comment\n";
+    assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn a_proven_file_switches_only_to_code_verus_checks() {
+    assert!(names(
+        &proven_file("#[cfg(not(verus_keep_ghost))]\nfn f() {}\n"),
+        "build switch"
+    ));
+    assert!(names(
+        &proven_file("#[cfg(verus_keep_ghost)]\nfn f() {}\n"),
+        "Verus-only code"
+    ));
+    assert!(names(
+        &proven_file("#[cfg(verus_keep_ghost)]\nconst C: u8 = 0;\n"),
+        "Verus-only code"
+    ));
+    assert!(names(
+        &proven_file("#[path = \"x.rs\"]\nmod x;\n"),
+        "other source"
+    ));
+    let allowed = "#[cfg(verus_keep_ghost)]\nuse a::b;\n#[cfg(verus_keep_ghost)]\npub proof fn p() {}\n\
+                   #[cfg_attr(not(doc), allow(clippy::unused_unit))]\nfn f() {}\n";
+    assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn a_proven_file_only_verus_compiles_holds_spec_and_proof_code_only() {
+    let mounted = [
+        (
+            "src/lib.rs",
+            format!("{TRUSTED}#[cfg(verus_keep_ghost)]\nmod ghost;\n"),
+        ),
+        (
+            "src/ghost.rs",
+            format!("{PROVEN}pub fn runs() {{}}\npub open spec fn s() -> bool {{ true }}\n"),
+        ),
+        (
+            "src/verus/m.rs",
+            format!("{PROVEN}const C: u8 = 0;\npub spec const S: nat = 1;\n"),
+        ),
+    ];
+    let files: Vec<(&str, &str)> = mounted.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    let problems = problems_of("", MANIFEST, &files);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("c/src/ghost.rs:2: Verus-only code")),
+        "{problems:?}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.starts_with("c/src/verus/m.rs:2: Verus-only code")),
+        "{problems:?}"
+    );
+    assert_eq!(problems.len(), 2, "{problems:?}");
+}
+
+#[test]
+fn a_plain_file_holds_no_verus_and_a_label_is_the_exact_first_line() {
+    let plain = problems_of(
+        "",
+        MANIFEST,
+        &[("src/lib.rs", "use vstd::prelude::*;\nverus! {}\n")],
+    );
+    assert_eq!(
+        plain
+            .iter()
+            .filter(|p| p.contains("Verus in a plain file"))
+            .count(),
+        2,
+        "{plain:?}"
+    );
+    let misspelled = concat!("// Ver", "us: proven\n");
+    assert!(names(
+        &problems_of("", MANIFEST, &[("src/lib.rs", misspelled)]),
+        "label:"
+    ));
+    let second_line = format!("//! A crate.\n{PROVEN}");
+    assert!(names(
+        &problems_of("", MANIFEST, &[("src/lib.rs", &second_line)]),
+        "label:"
+    ));
+}
+
+#[test]
+fn a_crate_with_labelled_files_builds_on_pinned_verus_and_labelled_crates_only() {
+    let file = [("src/lib.rs", TRUSTED)];
+    let loose = "[package]\nname = \"c\"\n[dependencies]\nvstd = \"0.0.1\"\n";
+    assert!(names(&problems_of("", loose, &file), "loose version"));
+    let other = "[package]\nname = \"c\"\n[dependencies]\nserde = \"=1.0.0\"\n";
+    assert!(names(&problems_of("", other, &file), "crate dependency"));
+    let unlabelled_path = "[package]\nname = \"c\"\n[dependencies]\nd = { path = \"../d\" }\n";
+    assert!(names(
+        &problems_of("", unlabelled_path, &file),
+        "crate dependency"
+    ));
+    let patched = "[workspace]\n[patch.crates-io]\nvstd = { path = \"../vstd\" }\n";
+    assert!(names(&problems_of(patched, MANIFEST, &file), "patch"));
+    assert_eq!(problems_of("", MANIFEST, &file), Vec::<String>::new());
+}
+
+#[test]
+fn a_file_list_changes_with_a_trusted_file_or_a_label() {
+    let list = |files: &[(&str, &str)]| {
+        let sources: Vec<Source> = files
+            .iter()
+            .map(|(path, text)| Source {
+                path: format!("c/{path}"),
+                member: "c".to_owned(),
+                text: (*text).to_owned(),
+            })
+            .collect();
+        check("", &[("c".to_owned(), MANIFEST.to_owned())], &sources).lists
+    };
+    let trusted = format!("{TRUSTED}pub fn f() {{}}\n");
+    let edited = format!("{TRUSTED}pub fn f() {{ g() }}\n");
+    let proven = format!("{PROVEN}pub fn f() {{}}\n");
+    let base = list(&[("src/lib.rs", &trusted)]);
+    assert_ne!(base, list(&[("src/lib.rs", &edited)]));
+    assert_ne!(base, list(&[("src/lib.rs", &proven)]));
+    assert!(list(&[("src/lib.rs", "pub fn f() {}\n")]).is_empty());
+}

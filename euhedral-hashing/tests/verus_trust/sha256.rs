@@ -1,4 +1,4 @@
-//! SHA-256, written here so the scan needs no dependency; it pins vendored files, trusted files and macro bodies.
+//! SHA-256, written here so the check needs no dependency; it records each trusted file's contents.
 
 /// SHA-256 of `data`, as lowercase hex.
 pub(super) fn sha256(data: &[u8]) -> String {

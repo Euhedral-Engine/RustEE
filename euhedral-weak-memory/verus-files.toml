@@ -1,0 +1,14 @@
+# The Verus labels of this crate's files, written from the first line of each file by
+# euhedral-hashing/tests/verus_trust.rs; set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
+# A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
+proven = [
+    "src/invariant.rs",
+    "src/thread_view/proofs.rs",
+]
+
+[trusted]
+"src/atomic_weak.rs" = "eec2ddabe5440114181b5eb1ca41e3d9fdb0998cabc75a450b0183d980a263a9"
+"src/lib.rs" = "2458ad6c0bfc456264eb402112b14f533c27ffa9bc97b040eee7b77517fce623"
+"src/objective.rs" = "26aa52db33ec42ae8ae3f4724a2895445a0845be869dbf3dbbe06818269a8184"
+"src/objective_auto.rs" = "5f467827442c2de28f294f43845b4bfd347c04e3a0cd5dcd2e16caf4f04c36a0"
+"src/thread_view.rs" = "1f88f05ea7e519033a8cc6f56248544bd23aaff76a9e94ba91c6967589a0bade"
