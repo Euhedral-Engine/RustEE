@@ -14,7 +14,7 @@ honest mistakes and proof shortcuts; hiding something on purpose is review's to 
 
 | Label | What the check requires |
 | --- | --- |
-| proven | The only `#[verifier::...]` attributes are ones that switch nothing off (`rlimit`, `opaque`, `type_invariant`, `spinoff_prover`, `loop_isolation`, `accept_recursive_types`, `reject_recursive_types`); no `axiom` or `external...` attribute (rule "unchecked code"); no `assume` or `admit` (rule "assumption"); the only build switch is a positive `#[cfg(verus_keep_ghost)]`, so nothing is compiled by the plain build alone, and the only `cfg_attr` is `cfg_attr(not(doc), allow(...))`, a lint setting (rule "build switch"); no `#[path]` or `include!` (rule "other source"); what only Verus compiles (a file in a `verus/` folder, or an item under the switch) is `spec` or `proof` code or inside `tokenized_state_machine!` (rule "Verus-only code"). |
+| proven | The only `#[verifier::...]` attributes are ones that switch nothing off (`rlimit`, `opaque`, `type_invariant`, `spinoff_prover`, `loop_isolation`, `accept_recursive_types`, `reject_recursive_types`); no `axiom` or `external...` attribute (rule "unchecked code"); no `assume` or `admit` (rule "assumption"); the only build switch is a positive `#[cfg(verus_keep_ghost)]`, so nothing is compiled by the plain build alone, and the only `cfg_attr` is `cfg_attr(not(doc), allow(...))`, a lint setting (rule "build switch"); no `#[path]` or `include!` (rule "other source"); what only Verus compiles (a file in a `verus/` folder, or an item under the switch) is `spec` or `proof` code or inside `tokenized_state_machine!`, and a module under the switch is declared `mod name;`, never inline (rule "Verus-only code"); outside `euhedral-weak-memory/src/`, each `vstd` path is one on an exact list, written whole with no brace group or glob but `vstd::prelude::*`, and neither `struct_with_invariants` nor `atomic_with_ghost` is used, so vstd's raw invariants and sequentially consistent atomics stay out (rule "vstd name"). |
 | trusted | Nothing inside; the file's SHA-256 is in its crate's list, so any edit shows in the list's diff. |
 | plain | No `verus!`, no `verifier::` attribute, no `verus_keep_ghost`, no Verus crate (`vstd` and the like). |
 | any | The label is the exact first line; a misspelled label, or the marker on another line, is refused (rule "label"). |
@@ -45,5 +45,6 @@ debug build adds under `cfg(debug_assertions)` is out of scope.
 classified in `scripts/verus/objective-audit.txt`, and that no crate but `euhedral-weak-memory` writes an `Objective`
 impl by hand. The labels do not say which types are objective; the compiler's `Objective` bound is the guard.
 
-The labels do not count uses inside a trusted file (relaxed orderings, views made from nothing, a raw
-`AtomicInvariant`): a trusted file is reviewed as a whole, and its hash marks each change for review.
+A trusted file may hold anything (a relaxed ordering, a view made from nothing, a raw `AtomicInvariant`): it is
+reviewed as a whole, and its hash marks each change for review. A proven file outside `euhedral-weak-memory/src/`
+names no raw `AtomicInvariant` and no sequentially consistent vstd atomic (rule "vstd name").

@@ -3,7 +3,7 @@
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: paths point at the `vstd` crate; the `Objective` auto trait moved to `objective_auto.rs` (Verus builds only) and
 // a plain build gets a blanket `Objective` from `thread_view/erased.rs`, hidden from the docs (`#[doc(hidden)]`); the proof
-// functions of `ViewAt` that have bodies moved to `thread_view/proofs.rs`; `Objective` impls for `GhostVar`,
+// functions of `ViewAt` that have bodies moved to `thread_view/verus/proofs.rs`; `Objective` impls for `GhostVar`,
 // `GhostVarAuth`, pairs and `Option` were added.
 use vstd::cell::CellId;
 use vstd::prelude::*;
@@ -18,7 +18,8 @@ pub use erased::*;
 
 #[cfg(not(verus_keep_ghost))]
 mod erased;
-mod proofs;
+#[cfg(verus_keep_ghost)]
+mod verus;
 
 verus! {
 

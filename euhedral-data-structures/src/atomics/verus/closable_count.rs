@@ -11,7 +11,8 @@ use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo};
 use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 // Shared with `closable_count` through its Verus-only glob, the one way a single build may bind a name there.
-pub(crate) use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};
+pub(crate) use vstd::invariant::InvariantPredicate;
+pub(crate) use vstd::invariant::OpenInvariantCredit;
 pub(crate) use vstd::multiset::Multiset;
 pub(crate) use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;

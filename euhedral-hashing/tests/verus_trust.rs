@@ -34,6 +34,10 @@ use rules::{ghost_mounts, plain_problems, proven_problems};
 use tokens::{Token, tokens};
 use workspace::{Source, members, sources, workspace};
 
+/// The folder whose proven files may name any `vstd` path: the layer that wraps vstd's invariants and atomics for the
+/// rest of the workspace.
+const VSTD_EXEMPT: &str = "euhedral-weak-memory/src/";
+
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
     problems: Vec<String>,
@@ -55,9 +59,11 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .map(|(line, what)| (line, format!("label: {what}")))
             .collect();
         match found {
-            Label::Proven => {
-                lines.extend(proven_problems(tokens, is_ghost_only(&source.path, &ghost)))
-            }
+            Label::Proven => lines.extend(proven_problems(
+                tokens,
+                is_ghost_only(&source.path, &ghost),
+                !source.path.starts_with(VSTD_EXEMPT),
+            )),
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
         }
@@ -253,6 +259,41 @@ fn a_proven_file_switches_only_to_code_verus_checks() {
     let allowed = "#[cfg(verus_keep_ghost)]\nuse a::b;\n#[cfg(verus_keep_ghost)]\npub proof fn p() {}\n\
                    #[cfg_attr(not(doc), allow(clippy::unused_unit))]\nfn f() {}\n";
     assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
+    for body in [
+        "use vstd::invariant::AtomicInvariant;\n",
+        "use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};\n",
+        "use vstd::invariant::*;\n",
+        "use vstd;\n",
+        "struct_with_invariants! { pub struct S {} }\n",
+        "fn f() { atomic_with_ghost!(a => load(); ghost g => {}); }\n",
+    ] {
+        assert!(names(&proven_file(body), "vstd name"), "{body}");
+    }
+    let listed = "use vstd::prelude::*;\nuse vstd::invariant::InvariantPredicate;\n\
+                  type K = vstd::tokens::InstanceId;\n";
+    assert_eq!(proven_file(listed), Vec::<String>::new());
+    let exempt = Source {
+        path: format!("{VSTD_EXEMPT}lib.rs"),
+        member: "c".to_owned(),
+        text: format!("{PROVEN}use vstd::invariant::{{AtomicInvariant, InvariantPredicate}};\n"),
+    };
+    let problems = check("", &[("c".to_owned(), MANIFEST.to_owned())], &[exempt]).problems;
+    assert_eq!(problems, Vec::<String>::new());
+}
+
+#[test]
+fn a_proven_file_mounts_verus_only_modules_from_their_own_files() {
+    let inline =
+        "#[cfg(verus_keep_ghost)]\nmod m {\n    pub open spec fn s() -> bool { true }\n}\n";
+    assert!(names(&proven_file(inline), "inline module"));
+    assert_eq!(
+        proven_file("#[cfg(verus_keep_ghost)]\npub(crate) mod m;\n"),
+        Vec::<String>::new()
+    );
 }
 
 #[test]

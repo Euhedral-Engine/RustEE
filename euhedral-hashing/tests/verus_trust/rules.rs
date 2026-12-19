@@ -2,13 +2,15 @@
 //!
 //! - proven: no attribute or name that makes Verus take code unchecked (only the `verifier::` attributes in
 //!   `ALLOWED_VERIFIER`), no `assume` or `admit`, no build switch but `#[cfg(verus_keep_ghost)]` (and the lint-only
-//!   `#[cfg_attr(not(doc), allow(..))]`), no `#[path]` or `include!`, and code only Verus compiles is spec or proof;
+//!   `#[cfg_attr(not(doc), allow(..))]`), no `#[path]` or `include!`, code only Verus compiles is spec or proof and an
+//!   item under `#[cfg(verus_keep_ghost)]` is no inline module; outside the exempt folder, a `vstd` path is one on
+//!   `ALLOWED_VSTD`, written whole, and vstd's invariant macros are not used;
 //! - plain: nothing of Verus at all (no `verus!`, `vstd`, `verifier::` or `#[verifier(..)]`, `verus_keep_ghost`, nor
 //!   Verus's attribute macros).
 //!
 //! A trusted file may hold anything.
 
-use super::tokens::Token;
+use super::tokens::{Token, is_ident_start};
 
 /// The `verifier::` attributes a proven file may use: none of them switches checking off.
 const ALLOWED_VERIFIER: &[&str] = &[
@@ -31,6 +33,28 @@ const UNCHECKED: &[&str] = &[
     "external_trait_specification",
     "external_trait_extension",
 ];
+
+/// The `vstd` paths a proven file outside the exempt folder may name, each written whole (no brace group or glob but
+/// `prelude::*`): vstd's sequentially consistent atomics and its raw invariants are not among them.
+const ALLOWED_VSTD: &[&str] = &[
+    "vstd::cell::CellId",
+    "vstd::invariant::InvariantPredicate",
+    "vstd::invariant::OpenInvariantCredit",
+    "vstd::multiset::Multiset",
+    "vstd::multiset::group_multiset_axioms",
+    "vstd::open_atomic_invariant",
+    "vstd::open_atomic_invariant_in_proof",
+    "vstd::predicate::Predicate",
+    "vstd::prelude::*",
+    "vstd::resource::Loc",
+    "vstd::resource::ghost_var::GhostVar",
+    "vstd::tokens::InstanceId",
+    "vstd::wrapping::i64_specs::wrapping_add",
+    "vstd::wrapping::i64_specs::wrapping_sub",
+];
+
+/// vstd's prelude macros that build an invariant directly; a proven file outside the exempt folder uses neither.
+const INVARIANT_MACROS: &[&str] = &["struct_with_invariants", "atomic_with_ghost"];
 
 /// Names that only Verus code uses: a plain file names none of them, nor `verus!` or a `verifier` path or attribute.
 const VERUS_NAMES: &[&str] = &[
@@ -69,8 +93,13 @@ const FN_HEAD: &[&str] = &[
 ];
 
 /// The problems of a proven file, each with its line. `ghost_only`: only Verus compiles the file (it sits in a `verus/`
-/// folder or is mounted under `#[cfg(verus_keep_ghost)]`), so all of it is held to the Verus-only rule.
-pub(super) fn proven_problems(tokens: &[Token], ghost_only: bool) -> Vec<(usize, String)> {
+/// folder or is mounted under `#[cfg(verus_keep_ghost)]`), so all of it is held to the Verus-only rule. `listed_vstd`:
+/// the file is outside the exempt folder, so it names only the `vstd` paths on `ALLOWED_VSTD`.
+pub(super) fn proven_problems(
+    tokens: &[Token],
+    ghost_only: bool,
+    listed_vstd: bool,
+) -> Vec<(usize, String)> {
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
@@ -145,6 +174,24 @@ pub(super) fn proven_problems(tokens: &[Token], ghost_only: bool) -> Vec<(usize,
                     "`verus_keep_ghost` only in `#[cfg(verus_keep_ghost)]`".to_owned(),
                 );
             }
+        } else if listed_vstd && name == "vstd" {
+            let path = vstd_path(tokens, at);
+            if !ALLOWED_VSTD.contains(&path.as_str()) {
+                add(
+                    at,
+                    "vstd name",
+                    format!(
+                        "`{path}` is not on `ALLOWED_VSTD` (verus_trust/rules.rs); name each allowed path whole, \
+                         with no brace group or glob but `prelude::*`"
+                    ),
+                );
+            }
+        } else if listed_vstd && INVARIANT_MACROS.contains(&name) {
+            add(
+                at,
+                "vstd name",
+                format!("`{name}` builds a vstd invariant directly; only the exempt folder may"),
+            );
         } else if (name == "path" && before(at, 1) == "[" && text(at + 1) == "=")
             || (name.starts_with("include") && text(at + 1) == "!")
         {
@@ -159,6 +206,24 @@ pub(super) fn proven_problems(tokens: &[Token], ghost_only: bool) -> Vec<(usize,
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
+}
+
+/// The path that starts at the `vstd` token at `at`: its names joined by `::`, up to and including the first token
+/// after a `::` that is not a name (`vstd::prelude::*`, `vstd::invariant::{`).
+fn vstd_path(tokens: &[Token], at: usize) -> String {
+    let text = |k: usize| tokens.get(k).map_or("", |t| t.text.as_str());
+    let mut path = "vstd".to_owned();
+    let mut next = at + 1;
+    while text(next) == "::" {
+        let part = text(next + 1);
+        path.push_str("::");
+        path.push_str(part);
+        if !part.starts_with(is_ident_start) {
+            break;
+        }
+        next += 2;
+    }
+    path
 }
 
 /// The problems of a plain file: any name of Verus, or `verus!`.
@@ -267,8 +332,8 @@ fn is_ghost_fn(tokens: &[Token], at: usize) -> bool {
 }
 
 /// Verus-only code that is not spec or proof: in a `ghost_only` file, any function, `const` or `static` that is not
-/// (outside a state machine); elsewhere, an item under `#[cfg(verus_keep_ghost)]` that is not a `use`, a `mod` or a
-/// spec or proof function.
+/// (outside a state machine); elsewhere, an item under `#[cfg(verus_keep_ghost)]` that is not a `use`, a `mod name;`
+/// or a spec or proof function.
 fn ghost_only_problems(
     tokens: &[Token],
     ghost_only: bool,
@@ -317,7 +382,17 @@ fn ghost_only_problems(
             continue;
         }
         let item = skip_attributes_and_visibility(tokens, at + 7);
-        if text(item) == "use" || text(item) == "mod" {
+        if text(item) == "use" || (text(item) == "mod" && text(item + 2) == ";") {
+            continue;
+        }
+        if text(item) == "mod" {
+            problems.push((
+                item,
+                format!(
+                    "`mod {}` is an inline module; declare it `mod {0};` so its file carries a label of its own",
+                    text(item + 1)
+                ),
+            ));
             continue;
         }
         let head_end = (item..tokens.len())
@@ -330,7 +405,7 @@ fn ghost_only_problems(
             problems.push((
                 item,
                 "an item under `#[cfg(verus_keep_ghost)]` in a proven file must be a `use`, a \
-                                  `mod` or a spec or proof function"
+                                  `mod name;` or a spec or proof function"
                     .to_owned(),
             ));
         }

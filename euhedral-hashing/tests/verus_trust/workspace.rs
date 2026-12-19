@@ -1,5 +1,5 @@
-//! The workspace reader: every source file of every member and the root's tests (the probe cases excepted), and the
-//! Cargo manifests' tables. It fails closed: a directory it cannot read is an error.
+//! The workspace reader: every source file of every member and the root's tests (each member's `probes` folder
+//! excepted), and the Cargo manifests' tables. It fails closed: a directory it cannot read is an error.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,15 +37,16 @@ pub(super) fn members(root_manifest: &str) -> Vec<String> {
         .collect()
 }
 
-/// The directories not read, by path from the workspace root: the probe cases, which Verus checks on their own (most
-/// must fail to verify).
-const SKIPPED_DIRS: &[&str] = &[
-    "euhedral-weak-memory/probes",
-    "euhedral-data-structures/probes",
-];
+/// The folder of a member that is not read: its probe cases, which Verus checks on their own (most must fail to verify).
+const PROBES: &str = "probes";
 
-/// Every `.rs` file under `dir`, whose path from the workspace root is `relative`.
-fn collect(dir: &Path, relative: &str, found: &mut Vec<String>) -> Result<(), String> {
+/// Every `.rs` file under `dir`, whose path from the workspace root is `relative`, outside the folder `skipped`.
+fn collect(
+    dir: &Path,
+    relative: &str,
+    skipped: &str,
+    found: &mut Vec<String>,
+) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {relative}: {e}"))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read an entry of {relative}: {e}"))?;
@@ -54,8 +55,8 @@ fn collect(dir: &Path, relative: &str, found: &mut Vec<String>) -> Result<(), St
         let metadata =
             fs::metadata(entry.path()).map_err(|e| format!("cannot read {child}: {e}"))?;
         if metadata.is_dir() {
-            if !SKIPPED_DIRS.contains(&child.as_str()) {
-                collect(&entry.path(), &child, found)?;
+            if child != skipped {
+                collect(&entry.path(), &child, skipped, found)?;
             }
         } else if name.ends_with(".rs") {
             found.push(child);
@@ -71,7 +72,8 @@ pub(super) fn sources(members: &[String]) -> Vec<Source> {
     let dirs = members.iter().cloned().chain(["tests".to_owned()]);
     for member in dirs {
         let mut files = Vec::new();
-        collect(&root.join(&member), &member, &mut files).unwrap();
+        let probes = format!("{member}/{PROBES}");
+        collect(&root.join(&member), &member, &probes, &mut files).unwrap();
         for path in files {
             // Line endings as committed, so a checkout that writes CRLF hashes the same bytes.
             let text = fs::read_to_string(root.join(&path))
