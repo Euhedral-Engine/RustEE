@@ -47,7 +47,8 @@ The public methods are verified too: each calls its proved method and opens only
   it), and adds to a guard only entries it entered, once each.
 - Fewer than 2^63 entries are in at once.
 - A proved method's specification does not rule out an extra entry made inside it: the tokens of an entry can be
-  dropped unseen. The code has no such entry.
+  dropped unseen. The code has no such entry. Likewise `close_if_empty` may issue a right to close that it drops
+  unused; an unused right changes no state, so no test can see it.
 - The guard's methods name no invariants they open: the vstd cell that holds its entries declares none.
 - `CachePadded` hands back the value it wraps, and a dropped guard runs `drop` once.
 - The code `tokenized_state_machine!` writes for the count's state machine, which Verus trusts by design.
