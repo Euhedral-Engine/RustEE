@@ -1,7 +1,8 @@
 // Derived from source/vstd/thread_view.rs in the Verus project (https://github.com/verus-lang/verus), branch `irc11`, commit d2b273e8.
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: paths point at the `vstd` crate; the `Objective` auto trait moved to `objective_auto.rs` (Verus builds only) and
-// a plain build gets a blanket `Objective`; `Objective` impls for `GhostVar`, `GhostVarAuth`, pairs and `Option` were added.
+// a plain build gets a blanket `Objective`, hidden from the docs (`#[doc(hidden)]`); `Objective` impls for `GhostVar`,
+// `GhostVarAuth`, pairs and `Option` were added.
 use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::resource::algebra;

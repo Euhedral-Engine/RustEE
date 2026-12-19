@@ -7,7 +7,11 @@ runs with `--no-cheating`, so a case that verifies used no assumption or externa
 
 A case's first line is `// expect: verified` or `// expect: error <text>`, where <text> is the whole first error line
 Verus or rustc reports, and the error must point into the case itself. The job fails when any outcome differs, so a must-fail case cannot pass for another reason.
-Usage: probes.py [case-name ...]   (no names: every case). Needs `cargo verus` on PATH.
+Cases sit in folders under each suite's `cases/`, by the module or topic they probe, and are named by their path from
+there without `.rs` (`atomics/closable_count/plain_leave_FAIL`). A suite with no case fails: a moved folder must not
+pass by checking nothing.
+Usage: probes.py [case ...]   (a path as above or a file name without `.rs`; no names: every case). Needs `cargo verus`
+on PATH.
 """
 
 import pathlib
@@ -48,6 +52,11 @@ def outcome(output):
     return "error", "no verification result in the output"
 
 
+def name(probes, case):
+    """The case's path from its suite's `cases/`, without `.rs`."""
+    return case.relative_to(probes / "cases").with_suffix("").as_posix()
+
+
 def run(probes, args, case):
     source = case.read_text()
     want, text = expectation(source)
@@ -55,7 +64,7 @@ def run(probes, args, case):
     done = subprocess.run(["cargo", "verus", *args], cwd=probes, capture_output=True, text=True, check=False)
     got, line = outcome(done.stdout + done.stderr)
     ok = got == want and (want == "verified" or text == line)
-    print(f"{'ok  ' if ok else 'FAIL'} {case.stem}: wanted {want} {text}; got {got} {line}".rstrip())
+    print(f"{'ok  ' if ok else 'FAIL'} {name(probes, case)}: wanted {want} {text}; got {got} {line}".rstrip())
     return ok
 
 
@@ -63,16 +72,20 @@ def main(names):
     results = []
     found = set()
     for probes, args in SUITES:
-        cases = sorted((probes / "cases").glob("*.rs"))
-        cases = [c for c in cases if not names or c.stem in names]
+        cases = sorted((probes / "cases").rglob("*.rs"))
+        if not cases:
+            print(f"FAIL {probes.relative_to(ROOT).as_posix()}/cases: no case found")
+            results.append(False)
+        cases = [c for c in cases if not names or c.stem in names or name(probes, c) in names]
         found.update(c.stem for c in cases)
+        found.update(name(probes, c) for c in cases)
         try:
             results += [run(probes, args, c) for c in cases]
         finally:
             (probes / "src" / "case.rs").unlink(missing_ok=True)
     missing = set(names) - found
-    for name in sorted(missing):
-        print(f"FAIL {name}: no such case")
+    for wanted in sorted(missing):
+        print(f"FAIL {wanted}: no such case")
     return 0 if all(results) and not missing else 1
 
 

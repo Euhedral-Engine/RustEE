@@ -14,18 +14,10 @@ test = "closable_count unit tests (enter and leave round trips); verus count_fit
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "external_body"
-count = 2
-items = "conjure_entries; check_left"
-reason = "conjure_entries stands in for the entry tokens a caller outside the proof does not have (the caller rule in the README); check_left is the debug check of that rule."
-test = "closable_count unit tests (leave and guard round trips); asm parity with the unverified code"
-
-[[trusted]]
-file = "euhedral-data-structures/src/atomics/closable_count.rs"
-pattern = "conjure_entries"
-count = 2
-items = "Leaving::add; ClosableCount::leave"
-reason = "The two public methods that take entries off or hold more without a caller proof make the entry tokens with conjure_entries. Promise 5 (a leave takes off only entries that entered) holds for leave_proved and add_proved, which take the tokens from the caller and are public only where Verus builds the crate, and not for these two, whose caller rule is checked in debug builds only. A third call hands a proof entries it never counted in, so each call is listed."
-test = "closable_count unit tests (leave and guard round trips); the debug check check_left"
+count = 1
+items = "check_left"
+reason = "The debug check of the caller rule that a plain leave takes off at most what it entered. The plain leave and Leaving::add take entries on the caller's word: they require false, so verified code cannot call them, and build their entry tokens from that precondition."
+test = "closable_count unit tests (leave and guard round trips); asm parity with the unverified code; probes plain_leave_FAIL, forged_entry_closes_FAIL, forged_entry_leaves_FAIL"
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
@@ -36,7 +28,7 @@ reason = "A read-modify-write on the count publishes no view beyond its own, so 
 test = "probe seqcst_cas_failure_relaxed_FAIL and the verified proofs of enter, leave and close"
 
 [[trusted]]
-file = "euhedral-data-structures/src/atomics/padding.rs"
+file = "euhedral-data-structures/src/atomics/verus/padding.rs"
 pattern = "external_body"
 count = 2
 items = "padded_get; the CachePadded view"
@@ -44,7 +36,7 @@ reason = "CachePadded is opaque to Verus; it is assumed to hand back the value i
 test = "the closable count and padded atomic unit tests, which run on the real CachePadded"
 
 [[trusted]]
-file = "euhedral-data-structures/src/atomics/padding.rs"
+file = "euhedral-data-structures/src/atomics/verus/padding.rs"
 pattern = "external_fn_specification"
 count = 1
 items = "ex_cache_padded_new"
@@ -52,7 +44,7 @@ reason = "Specifies CachePadded::new as wrapping its argument."
 test = "same as padded_get"
 
 [[trusted]]
-file = "euhedral-data-structures/src/atomics/padding.rs"
+file = "euhedral-data-structures/src/atomics/verus/padding.rs"
 pattern = "external_type_specification"
 count = 1
 items = "ExCachePadded"
@@ -149,7 +141,7 @@ test = "probes acquire_load_sees_message_view_PASS and relaxed_load_does_not_see
 
 [[vendored]]
 file = "euhedral-weak-memory/src/thread_view.rs"
-sha256 = "ec2a4c427565eaaef3e09be53b6f40b269ced20f43d60864a1f188a67047714c"
+sha256 = "b87684a6833bdb100ee0fda3ac9b08dfe499ff83ae58fafa28e8771faa3185fd"
 
 [[vendored]]
 file = "euhedral-weak-memory/src/atomic_weak.rs"

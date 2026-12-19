@@ -14,6 +14,9 @@
 //! which the owner sees. The manifest also pins the hash of each vendored file, so an edit to a trusted specification
 //! shows in the manifest diff even when no count changes.
 //!
+//! The Cargo manifests may tell cargo-verus only `verify = true`: its `trusted_crates` setting would leave a crate
+//! unverified.
+//!
 //! The scan reads unexpanded source and fails closed: it reads every directory of every member except the probe
 //! cases, and an unreadable one is an error. It is not a defence against someone who builds a name out of macro pieces;
 //! the owner's merge approval for these crates and the manifest diff stop that.
@@ -236,7 +239,20 @@ const EXTERNAL_NAMES: &[&str] = &[
 /// `verus_names` are the names that reach `verus!` (see `verus_names`).
 fn trust_uses(tokens: &[Token], verus_names: &BTreeSet<String>) -> Vec<(&'static str, usize)> {
     let mut found = Vec::new();
-    let reads_verus = tokens.iter().any(|t| verus_names.contains(&t.text));
+    // Attribute-style verified code (`#[verus_verify]`, `#[verus_spec]`) reaches the verifier without `verus!`.
+    let reads_verus = tokens.iter().any(|t| {
+        verus_names.contains(&t.text) || t.text == "verus_verify" || t.text == "verus_spec"
+    });
+    // `Objective` and the names a `use ... as` gives it, so a renamed impl is still counted.
+    let mut objective = BTreeSet::from(["Objective"]);
+    for i in 0..tokens.len() {
+        if is(tokens, i, "Objective")
+            && is(tokens, i + 1, "as")
+            && let Some(alias) = tokens.get(i + 2)
+        {
+            objective.insert(alias.text.as_str());
+        }
+    }
     for (i, token) in tokens.iter().enumerate() {
         let line = token.line;
         let word = token.text.as_str();
@@ -278,35 +294,41 @@ fn trust_uses(tokens: &[Token], verus_names: &BTreeSet<String>) -> Vec<(&'static
             found.push(("relaxed_ordering", line));
         }
         // vstd's `assume`, `admit` and `Tracked::assume_new`, however they are written or called (`assume_(..)` is
-        // the prelude's export of `assume`), but not a method or a definition of the same name. They count in every
-        // file: one that names neither vstd nor `verus!` still reaches the verifier through another file's macro.
-        let method = i > 0 && (is(tokens, i - 1, ".") || is(tokens, i - 1, "fn"));
+        // the prelude's export of `assume`, and `()..admit()` a range that calls it), but not a definition of the same
+        // name. They count in every file: one that names neither vstd nor `verus!` still reaches the verifier through
+        // another file's macro. A method of the same name (`x.admit()`) counts where the verifier reads the file.
+        let definition = i > 0 && is(tokens, i - 1, "fn");
+        let range = i > 1 && is(tokens, i - 1, ".") && is(tokens, i - 2, ".");
+        let method = i > 0 && is(tokens, i - 1, ".") && !range && !reads_verus;
         let pattern = match word {
             "assume" | "assume_" => Some("assume"),
             "admit" => Some("admit"),
             _ if word.starts_with("assume_new") => Some("assume_new"),
             _ => None,
         };
-        if let Some(pattern) = pattern.filter(|_| !method) {
+        if let Some(pattern) = pattern.filter(|_| !definition && !method) {
             found.push((pattern, line));
         }
-        // A call of a function that makes entry tokens from nothing: each call hands a proof entries it never counted in.
-        if word == "conjure_entries"
-            && is(tokens, i + 1, "(")
-            && !(i > 0 && is(tokens, i - 1, "fn"))
-        {
+        // A function that makes entry tokens from nothing, called or taken as a value (`(conjure_entries)(..)`): each
+        // use hands a proof entries it never counted in.
+        if word == "conjure_entries" && !definition {
             found.push(("conjure_entries", line));
         }
         if word == "axiom" && is(tokens, i + 1, "fn") {
             found.push(("axiom", line));
         }
+        // `ViewSeen::new()` and the qualified form `<ViewSeen>::new()`.
+        let path = if is(tokens, i + 1, ">") { i + 2 } else { i + 1 };
         if matches!(word, "ViewSeen" | "ReleaseViewSeen" | "AcquireViewSeen")
-            && is(tokens, i + 1, "::")
-            && is(tokens, i + 2, "new")
+            && is(tokens, path, "::")
+            && is(tokens, path + 1, "new")
         {
             found.push(("view_new", line));
         }
-        if word == "Objective" && is(tokens, i + 1, "for") && !(i > 0 && is(tokens, i - 1, "!")) {
+        if objective.contains(word)
+            && is(tokens, i + 1, "for")
+            && !(i > 0 && is(tokens, i - 1, "!"))
+        {
             found.push(("objective_impl", line));
         }
     }
@@ -857,6 +879,54 @@ fn sources() -> Vec<(String, String)> {
     out
 }
 
+/// Where a Cargo manifest gives cargo-verus a setting other than `verify = true`. cargo-verus reads its settings from the
+/// `[package.metadata.verus]` and `[workspace.metadata.verus]` tables; one of them, `trusted_crates`, builds the crates
+/// it names without verifying them, so any other key, a subtable or a `verus` key written inline is refused.
+fn verus_metadata_problems(path: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut table = String::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let flat: String = line
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+            .collect();
+        if flat.starts_with('[') {
+            table = flat.trim_matches(|c| c == '[' || c == ']').to_owned();
+            if table.contains("metadata.verus.") {
+                problems.push(format!("{path}:{}: cargo-verus subtable `{table}`", n + 1));
+            }
+            continue;
+        }
+        // The line as a dotted path from its table, so inline tables and dotted keys read like the table form.
+        let dotted = format!("{table}.{flat}")
+            .replace("={", ".")
+            .replace(['{', '}'], "")
+            .replace('=', ".");
+        let names_verus = dotted.contains("metadata.verus") || flat.contains("trusted_crates");
+        let allowed = table.ends_with("metadata.verus") && flat == "verify=true";
+        if !flat.is_empty() && names_verus && !allowed {
+            problems.push(format!("{path}:{}: cargo-verus setting `{line}`", n + 1));
+        }
+    }
+    problems
+}
+
+/// The Cargo manifests cargo-verus reads when it verifies the workspace: the workspace's and each member's. (A probe
+/// suite is a workspace of its own whose cases are its only root, and cargo-verus refuses to trust a root.)
+fn manifests() -> Vec<(String, String)> {
+    let root = workspace();
+    let mut dirs = vec![String::new()];
+    dirs.extend(members().into_iter().map(|m| format!("{m}/")));
+    dirs.into_iter()
+        .map(|d| {
+            let path = format!("{d}Cargo.toml");
+            let text = fs::read_to_string(root.join(&path)).unwrap();
+            (path, text)
+        })
+        .collect()
+}
+
 /// `target` joined to the directory of `file`, with `.` and `..` folded, as a path from the workspace root. `None` when
 /// it leaves the workspace.
 fn resolve(file: &str, target: &str) -> Option<String> {
@@ -1274,6 +1344,31 @@ fn every_spelling_that_hid_a_trusted_use_is_counted() {
             "#[verifier(some_new_attribute)]\nfn a() {}",
             "verifier_attribute",
         ),
+        (
+            "use vstd::prelude::*; proof fn a() { let _ = ()..admit(); }",
+            "admit",
+        ),
+        ("verus! { fn a(x: Foo) { x.assume(); } }", "assume"),
+        (
+            "use vstd::prelude::*; fn a() { let t = (conjure_entries)(i, n); }",
+            "conjure_entries",
+        ),
+        (
+            "use euhedral_weak_memory::thread_view::Objective as Obj;\nunsafe impl<T> Obj for Plain<T> {}",
+            "objective_impl",
+        ),
+        (
+            "use core::sync::atomic::Ordering;\n#[verus_verify]\nfn a() -> Ordering { Ordering::Relaxed }",
+            "relaxed_ordering",
+        ),
+        (
+            "#[verus_spec(r => ensures r == 0)]\nfn a() -> Ordering { Ordering::Relaxed }",
+            "relaxed_ordering",
+        ),
+        (
+            "use vstd::prelude::*; fn a() { let tracked v = <ViewSeen>::new(); }",
+            "view_new",
+        ),
     ] {
         let (_, uses) = scan(&one(layer, text));
         let n = uses.get(&(layer.to_owned(), pattern.to_owned()));
@@ -1281,7 +1376,7 @@ fn every_spelling_that_hid_a_trusted_use_is_counted() {
     }
     let (_, harmless) = scan(&one(
         layer,
-        "#[verifier::ext_equal]\nstruct S;\nfn a(x: Foo) { x.assume(); }\nfn admit(&self) {}",
+        "#[verifier::ext_equal]\nstruct S;\nfn admit(&self) {}\nfn conjure_entries() {}\nfn a(x: Q) { x.admit(); }",
     ));
     assert!(harmless.is_empty(), "{harmless:?}");
 }
@@ -1356,5 +1451,39 @@ fn a_macro_that_expands_to_verus_in_another_file_does_not_hide_a_trusted_use() {
     assert!(
         !uses.contains_key(&(path, "relaxed_ordering".to_owned())),
         "{uses:?}"
+    );
+}
+
+#[test]
+fn cargo_verus_is_told_only_to_verify() {
+    let problems: Vec<String> = manifests()
+        .iter()
+        .flat_map(|(path, text)| verus_metadata_problems(path, text))
+        .collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn every_way_to_give_cargo_verus_another_setting_is_refused() {
+    for text in [
+        "[workspace.metadata.verus]\ntrusted_crates = [\"euhedral-weak-memory\"]\n",
+        "[package.metadata.verus]\nverify = true\ntrusted_crates = [\"vstd\"]\n",
+        "[package.metadata.verus]\nverify = false\n",
+        "[ package.metadata . \"verus\" ]\nno-vstd = true\n",
+        "[package.metadata.verus.extra]\nverify = true\n",
+        "[package.metadata]\nverus = { verify = true, trusted_crates = [] }\n",
+        "[package]\nmetadata.verus.verify = true\n",
+        "[workspace]\nmetadata = { verus = { verify = false } }\n",
+    ] {
+        assert!(
+            !verus_metadata_problems("Cargo.toml", text).is_empty(),
+            "{text}"
+        );
+    }
+    let fine = "[package.metadata.verus]\nverify = true # checked\n[features]\nverus = [\"dep:x\"]\n\
+                [package.metadata.bazel.test.verus_trust]\ndata = [\"x\"]\n";
+    assert_eq!(
+        verus_metadata_problems("Cargo.toml", fine),
+        Vec::<String>::new()
     );
 }

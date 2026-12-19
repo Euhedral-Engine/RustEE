@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Tests of vir_trust.py on the VIR Verus wrote for testdata/vir_planted.rs.txt, where each item spells a trusted
+construct the way the text scan once missed: `()..admit()`, an `Objective` impl under a renamed import, `<ViewSeen>::new()`
+and `Ordering::Relaxed` in attribute-style code, with an external body nothing calls."""
+
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import vir_trust  # noqa: E402
+
+CRATE = "euhedral_data_structures"
+MODULE = "euhedral_data_structures::atomics::plant"
+PLANTED = (pathlib.Path(__file__).resolve().parent / "testdata" / "vir_planted.vir").read_text()
+
+
+class VirTrust(unittest.TestCase):
+    def test_every_planted_spelling_is_counted(self):
+        found, functions = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE)
+        self.assertGreater(functions, 0)
+        self.assertEqual(
+            found,
+            {
+                (MODULE, "assume"): 1,
+                (MODULE, "external_body"): 1,
+                (MODULE, "objective_impl"): 1,
+                (MODULE, "relaxed"): 2,
+                (MODULE, "view_new"): 1,
+            },
+        )
+
+    def test_unlisted_uses_fail(self):
+        problems = vir_trust.check({CRATE: PLANTED}, {(CRATE, MODULE, "assume"): 1})
+        self.assertEqual(len(problems), 4, problems)
+        self.assertTrue(all("are not in" in problem for problem in problems), problems)
+
+    def test_listed_counts_must_match_both_ways(self):
+        listed = {
+            (CRATE, MODULE, "assume"): 2,
+            (CRATE, MODULE, "external_body"): 1,
+            (CRATE, MODULE, "objective_impl"): 1,
+            (CRATE, MODULE, "relaxed"): 2,
+            (CRATE, MODULE, "view_new"): 1,
+            (CRATE, MODULE, "fn_specification"): 1,
+        }
+        problems = vir_trust.check({CRATE: PLANTED}, listed)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("but verus-vir-trusted.toml lists 2", problems[0])
+        self.assertIn("but there are none", problems[1])
+
+    def test_a_missing_or_empty_log_fails(self):
+        listed = {(CRATE, MODULE, "assume"): 1}
+        self.assertIn("no VIR log", vir_trust.check({}, listed)[0])
+        self.assertIn("no VIR log", vir_trust.check({CRATE: ""}, listed)[0])
+
+    def test_a_log_of_another_crate_fails(self):
+        problems = vir_trust.check({"euhedral_hashing": PLANTED}, {("euhedral_hashing", "m", "assume"): 1})
+        self.assertIn("none of the crate's functions", problems[0])
+
+    def test_the_inventory_rejects_unknown_keys_and_patterns(self):
+        entry = '[[trusted]]\ncrate = "c"\nmodule = "m"\npattern = "{}"\ncount = 1\nreason = "r"\n'
+        self.assertEqual(vir_trust.read_inventory(entry.format("assume")), {("c", "m", "assume"): 1})
+        with self.assertRaises(ValueError):
+            vir_trust.read_inventory(entry.format("bogus"))
+        with self.assertRaises(ValueError):
+            vir_trust.read_inventory(entry.format("assume") + 'items = "x"\n')
+
+
+if __name__ == "__main__":
+    unittest.main()

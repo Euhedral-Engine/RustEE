@@ -1,4 +1,4 @@
-//! A closable count of entries, verified with Verus (see the README for what the proof assumes).
+//! A closable count of entries, verified with Verus (see PROOFS.md for what the proof assumes).
 
 use super::padding::*;
 use super::verus::closable_count::*;

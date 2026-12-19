@@ -1,0 +1,387 @@
+(@ "euhedral-weak-memory/src/thread_view.rs:133:5: 133:49 (#0)" (Function
+  :name (Fun :path euhedral_weak_memory::t%thread_view::impl&%9::new) :proxy None :kind (FunctionKind Static) :visibility (
+   Visibility :restricted_to None
+  ) :body_visibility (BodyVisibility Visibility (Visibility :restricted_to euhedral_weak_memory::t%thread_view)) :opaqueness
+  (Opaqueness Opaque) :owning_module euhedral_weak_memory::t%thread_view :mode Proof :typ_params () :typ_bounds () :params
+  () :outer_ret (@ "euhedral-weak-memory/src/thread_view.rs:133:41: 133:49 (#0)" (Param :name (VarIdent "out" (VarIdentDisambiguate
+      RustcId 10)
+    ) :typ (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()) :mode Proof :user_mut false :unwrapped_info
+    None)
+  ) :inner_ret (@ "euhedral-weak-memory/src/thread_view.rs:133:41: 133:49 (#0)" (Param :name (VarIdent "out" (VarIdentDisambiguate
+      RustcId 10)
+    ) :typ (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()) :mode Proof :user_mut false :unwrapped_info
+    None)
+  ) :require () :ensure (
+   tuple
+   ((@@ "euhedral-weak-memory/src/thread_view.rs:135:13: 135:40 (#0)" (> Binary (BinaryOp Eq Spec) (@@ "euhedral-weak-memory/src/thread_view.rs:135:13: 135:17 (#0)"
+       (> Call :target (CallTarget Fun (CallTargetKind DynamicResolved :resolved (Fun :path euhedral_weak_memory::t%thread_view::impl&%8::view)
+          :typs () :impl_paths () :is_trait_default false
+         ) (Fun :path vstd::t%view::t%View::view) ((Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()))
+         ((ImplPath TraitImplPath euhedral_weak_memory::t%thread_view::impl&%8)) (CallTargetAttrs :autospec (AutospecUsage Final) :const_var
+          false :assume_external_allowed false)
+        ) :args ((@@ "euhedral-weak-memory/src/thread_view.rs:135:13: 135:16 (#0)" (> ReadPlace (@@ "euhedral-weak-memory/src/thread_view.rs:135:13: 135:16 (#0)"
+            (Place Local (VarIdent "out" (VarIdentDisambiguate RustcId 10))) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen)
+             () ())
+           ) (UnfinalizedReadKind :preliminary_kind (ReadKind ImmutBor) :id 4578)
+          ) (Typ Decorate (TypDecoration Ref) None (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())))
+        ) :post_args None :body None
+       ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ThreadView) () ())
+      ) (@@ "euhedral-weak-memory/src/thread_view.rs:135:21: 135:40 (#0)" (> Call :target (CallTarget Fun (CallTargetKind Static)
+         (Fun :path euhedral_weak_memory::t%thread_view::impl&%4::empty) () () (CallTargetAttrs :autospec (AutospecUsage Final) :const_var
+          false :assume_external_allowed false)
+        ) :args () :post_args None :body None
+       ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ThreadView) () ()))
+     ) (Typ Bool)))
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args true :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body true :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body None :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(@ "euhedral-data-structures/src/atomics/plant.rs:16:7: 16:23 (#0)" (Function
+  :name (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_admit) :proxy None :kind (FunctionKind Static) :visibility
+  (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant) :body_visibility (BodyVisibility Visibility (Visibility
+    :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Proof :typ_params ()
+  :typ_bounds () :params () :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:16:23: 16:23 (#0)" (Param :name (VarIdent
+     "return%" (VarIdentDisambiguate AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Proof :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:16:23: 16:23 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Proof :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ()
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args true :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body false :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body (@@ "euhedral-data-structures/src/atomics/plant.rs:16:24: 18:2 (#0)" (> Block (
+     (@ "euhedral-data-structures/src/atomics/plant.rs:17:9: 17:10 (#0)" (Stmt Decl :pattern (@@ "euhedral-data-structures/src/atomics/plant.rs:17:9: 17:10 (#0)"
+        (Pattern Wildcard) (Typ Datatype (Dt Path core::t%ops::t%range::t%Range) ((Typ Datatype (Dt Tuple 0) () ())) ())
+       ) :mode (tuple Spec (DeclProph Default)) :init (@@ "euhedral-data-structures/src/atomics/plant.rs:17:13: 17:24 (#839)" (Place
+         Temporary (@@ "euhedral-data-structures/src/atomics/plant.rs:17:13: 17:24 (#839)" (> Ctor (Dt Path core::t%ops::t%range::t%Range)
+           "Range" ((-> start (@@ "euhedral-data-structures/src/atomics/plant.rs:17:13: 17:15 (#0)" (> Ctor (Dt Tuple 0) "tuple%0" () None)
+              (Typ Datatype (Dt Tuple 0) () ()))
+            ) (-> end (@@ "euhedral-data-structures/src/atomics/plant.rs:17:17: 17:24 (#0)" (> AssertAssume :is_assume true :expr (@@ "euhedral-data-structures/src/atomics/plant.rs:17:17: 17:24 (#0)"
+                (> Const (Constant Bool false)) (Typ Bool)
+               ) :msg None
+              ) (Typ Datatype (Dt Tuple 0) () ())))
+           ) None
+          ) (Typ Datatype (Dt Path core::t%ops::t%range::t%Range) ((Typ Datatype (Dt Tuple 0) () ())) ()))
+        ) (Typ Datatype (Dt Path core::t%ops::t%range::t%Range) ((Typ Datatype (Dt Tuple 0) () ())) ())
+       ) :els None :assert_irrefutable false))
+    ) None
+   ) (Typ Datatype (Dt Tuple 0) () ())
+  ) :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(@ "euhedral-data-structures/src/atomics/plant.rs:21:1: 21:24 (#0)" (Function
+  :name (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_unreferenced) :proxy None :kind (FunctionKind Static)
+  :visibility (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant) :body_visibility (BodyVisibility Visibility
+   (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Exec :typ_params () :typ_bounds
+  () :params () :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:21:24: 21:24 (#0)" (Param :name (VarIdent "return%"
+     (VarIdentDisambiguate AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:21:24: 21:24 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ()
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args true :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body true :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body None :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(@ "euhedral-data-structures/src/atomics/plant.rs:24:1: 24:16 (#0)" (Function
+  :name (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_view) :proxy None :kind (FunctionKind Static) :visibility
+  (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant) :body_visibility (BodyVisibility Visibility (Visibility
+    :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Exec :typ_params () :typ_bounds
+  () :params () :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:24:16: 24:16 (#0)" (Param :name (VarIdent "return%"
+     (VarIdentDisambiguate AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:24:16: 24:16 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ()
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args true :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body false :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body (@@ "euhedral-data-structures/src/atomics/plant.rs:24:17: 26:2 (#0)" (> Block (
+     (@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)" (Stmt Decl :pattern (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)"
+        (Pattern Var (PatternBinding :name (VarIdent "verus_tmp" (VarIdentDisambiguate RustcId 4)) :by_ref (ByRef No) :typ (Typ Datatype
+           (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()
+          ) :user_mut false :copy true :move_exec_to_proof_okay (MoveExecToProofOkay Yes))
+        ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+       ) :mode (tuple Proof (DeclProph Default)) :init None :els None :assert_irrefutable false))
+     (@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#0)" (Stmt Expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#0)"
+        (> Ghost :alloc_wrapper false :tracked false :expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#0)" (> Block
+           () (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)" (> EvalAndResolve (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)"
+              (> Assign :place (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)" (Place Local (VarIdent "verus_tmp" (VarIdentDisambiguate
+                   RustcId 4))
+                ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+               ) :rhs (@@ "euhedral-data-structures/src/atomics/plant.rs:25:21: 25:38 (#0)" (> Call :target (CallTarget Fun (CallTargetKind
+                   Static
+                  ) (Fun :path euhedral_weak_memory::t%thread_view::impl&%9::new) () () (CallTargetAttrs :autospec (AutospecUsage Final) :const_var
+                   false :assume_external_allowed false)
+                 ) :args () :post_args None :body None
+                ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+               ) :op None :typ (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()) :resolve false
+              ) (Typ Datatype (Dt Tuple 0) () ())
+             ) (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)" (> AssertAssume :is_assume true :expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)"
+                (> UnaryOpr (UnaryOpr HasResolved (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())) (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)"
+                  (> ReadPlace (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)" (Place Local (VarIdent "verus_tmp" (VarIdentDisambiguate
+                       RustcId 4))
+                    ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+                   ) (UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)
+                  ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()))
+                ) (Typ Bool)
+               ) :msg None
+              ) (Typ Datatype (Dt Tuple 0) () ()))
+            ) (Typ Datatype (Dt Tuple 0) () ()))
+          ) (Typ Datatype (Dt Tuple 0) () ()))
+        ) (Typ Datatype (Dt Tuple 0) () ()))))
+     (@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#0)" (Stmt Decl :pattern (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#0)"
+        (Pattern Var (PatternBinding :name (VarIdent "v" (VarIdentDisambiguate RustcId 18)) :by_ref (ByRef No) :typ (Typ Datatype (Dt
+            Path euhedral_weak_memory::t%thread_view::t%ViewSeen
+           ) () ()
+          ) :user_mut false :copy true :move_exec_to_proof_okay (MoveExecToProofOkay Yes))
+        ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+       ) :mode None :init None :els None :assert_irrefutable false))
+     (@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#0)" (Stmt Expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#0)"
+        (> Ghost :alloc_wrapper false :tracked false :expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#0)" (> Block
+           (
+            (@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (Stmt Decl :pattern (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)"
+               (Pattern Var (PatternBinding :name (VarIdent "verus_tmp_v" (VarIdentDisambiguate RustcId 25)) :by_ref (ByRef No) :typ (Typ Datatype
+                  (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()
+                 ) :user_mut false :copy true :move_exec_to_proof_okay (MoveExecToProofOkay Yes))
+               ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+              ) :mode (tuple Proof (DeclProph Default)) :init (@@ "euhedral-data-structures/src/atomics/plant.rs:25:5: 25:39 (#533)" (Place
+                Local (VarIdent "verus_tmp" (VarIdentDisambiguate RustcId 4))
+               ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+              ) :els None :assert_irrefutable false))
+            (@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (Stmt Expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)"
+               (> AssertAssume :is_assume true :expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (> UnaryOpr (UnaryOpr
+                   HasResolved (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+                  ) (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (> ReadPlace (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)"
+                     (Place Local (VarIdent "verus_tmp_v" (VarIdentDisambiguate RustcId 25))) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen)
+                      () ())
+                    ) (UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)
+                   ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()))
+                 ) (Typ Bool)
+                ) :msg None
+               ) (Typ Datatype (Dt Tuple 0) () ()))))
+            (@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (Stmt Expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)"
+               (> EvalAndResolve (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (> Assign :place (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#0)"
+                   (Place Local (VarIdent "v" (VarIdentDisambiguate RustcId 18))) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen)
+                    () ())
+                  ) :rhs (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (> ReadPlace (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)"
+                     (Place Local (VarIdent "verus_tmp_v" (VarIdentDisambiguate RustcId 25))) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen)
+                      () ())
+                    ) (UnfinalizedReadKind :preliminary_kind (ReadKind Copy) :id 2968)
+                   ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+                  ) :op None :typ (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()) :resolve false
+                 ) (Typ Datatype (Dt Tuple 0) () ())
+                ) (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (> AssertAssume :is_assume true :expr (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)"
+                   (> UnaryOpr (UnaryOpr HasResolved (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())) (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)"
+                     (> ReadPlace (@@ "euhedral-data-structures/src/atomics/plant.rs:25:17: 25:18 (#533)" (Place Local (VarIdent "v" (VarIdentDisambiguate
+                          RustcId 18))
+                       ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ())
+                      ) (UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)
+                     ) (Typ Datatype (Dt Path euhedral_weak_memory::t%thread_view::t%ViewSeen) () ()))
+                   ) (Typ Bool)
+                  ) :msg None
+                 ) (Typ Datatype (Dt Tuple 0) () ()))
+               ) (Typ Datatype (Dt Tuple 0) () ()))))
+           ) None
+          ) (Typ Datatype (Dt Tuple 0) () ()))
+        ) (Typ Datatype (Dt Tuple 0) () ()))))
+    ) None
+   ) (Typ Datatype (Dt Tuple 0) () ())
+  ) :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(@ "euhedral-data-structures/src/atomics/plant.rs:28:1: 28:29 (#0)" (Function
+  :name (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_needs) :proxy None :kind (FunctionKind Static) :visibility
+  (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant) :body_visibility (BodyVisibility Visibility (Visibility
+    :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Exec :typ_params (
+   "T"
+  ) :typ_bounds (
+   (GenericBound Trait (TraitId Sizedness (Sizedness Sized)) ((Typ TypParam "T")))
+   (GenericBound Trait (TraitId Path euhedral_weak_memory::t%objective_auto::t%Objective) ((Typ TypParam "T")))
+  ) :params (
+   (@ "euhedral-data-structures/src/atomics/plant.rs:28:24: 28:28 (#0)" (Param :name (VarIdent "t" (VarIdentDisambiguate RustcId
+       2)
+     ) :typ (Typ TypParam "T") :mode Exec :user_mut false :unwrapped_info None))
+  ) :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:28:29: 28:29 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:28:29: 28:29 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ()
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args false :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body false :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body (@@ "euhedral-data-structures/src/atomics/plant.rs:28:30: 29:2 (#0)" (> Block (
+     (@ "euhedral-data-structures/src/atomics/plant.rs:28:30: 29:2 (#0)" (Stmt Expr (@@ "euhedral-data-structures/src/atomics/plant.rs:28:30: 29:2 (#0)"
+        (> AssertAssume :is_assume true :expr (@@ "euhedral-data-structures/src/atomics/plant.rs:28:30: 29:2 (#0)" (> UnaryOpr (UnaryOpr
+            HasResolved (Typ TypParam "T")
+           ) (@@ "euhedral-data-structures/src/atomics/plant.rs:28:30: 29:2 (#0)" (> ReadPlace (@@ "euhedral-data-structures/src/atomics/plant.rs:28:30: 29:2 (#0)"
+              (Place Local (VarIdent "t" (VarIdentDisambiguate RustcId 2))) (Typ TypParam "T")
+             ) (UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)
+            ) (Typ TypParam "T"))
+          ) (Typ Bool)
+         ) :msg None
+        ) (Typ Datatype (Dt Tuple 0) () ()))))
+    ) (@@ "euhedral-data-structures/src/atomics/plant.rs:28:30: 29:2 (#0)" (> Block () None) (Typ Datatype (Dt Tuple 0) () ()))
+   ) (Typ Datatype (Dt Tuple 0) () ())
+  ) :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(@ "euhedral-data-structures/src/atomics/plant.rs:31:1: 31:31 (#0)" (Function
+  :name (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_uses) :proxy None :kind (FunctionKind Static) :visibility
+  (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant) :body_visibility (BodyVisibility Visibility (Visibility
+    :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Exec :typ_params () :typ_bounds
+  () :params (
+   (@ "euhedral-data-structures/src/atomics/plant.rs:31:15: 31:30 (#0)" (Param :name (VarIdent "b" (VarIdentDisambiguate RustcId
+       2)
+     ) :typ (Typ Datatype (Dt Path euhedral_data_structures::t%atomics::t%plant::t%PlantBox) ((Typ Int (IntRange U 8))) ()) :mode
+     Exec :user_mut false :unwrapped_info None))
+  ) :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:31:31: 31:31 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:31:31: 31:31 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Tuple 0) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ()
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args false :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body false :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body (@@ "euhedral-data-structures/src/atomics/plant.rs:31:32: 33:2 (#0)" (> Block (
+     (@ "euhedral-data-structures/src/atomics/plant.rs:32:5: 32:19 (#0)" (Stmt Expr (@@ "euhedral-data-structures/src/atomics/plant.rs:32:5: 32:19 (#0)"
+        (> Call :target (CallTarget Fun (CallTargetKind Static) (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_needs)
+          ((Typ Datatype (Dt Path euhedral_data_structures::t%atomics::t%plant::t%PlantBox) ((Typ Int (IntRange U 8))) ())) ((ImplPath
+            TraitImplPath euhedral_data_structures::t%atomics::t%plant::impl&%0)
+          ) (CallTargetAttrs :autospec (AutospecUsage Final) :const_var false :assume_external_allowed false)
+         ) :args ((@@ "euhedral-data-structures/src/atomics/plant.rs:32:17: 32:18 (#0)" (> ReadPlace (@@ "euhedral-data-structures/src/atomics/plant.rs:32:17: 32:18 (#0)"
+             (Place Local (VarIdent "b" (VarIdentDisambiguate RustcId 2))) (Typ Datatype (Dt Path euhedral_data_structures::t%atomics::t%plant::t%PlantBox)
+              ((Typ Int (IntRange U 8))) ())
+            ) (UnfinalizedReadKind :preliminary_kind (ReadKind Move (MoveExecToProofOkay No)) :id 2969)
+           ) (Typ Datatype (Dt Path euhedral_data_structures::t%atomics::t%plant::t%PlantBox) ((Typ Int (IntRange U 8))) ()))
+         ) :post_args None :body None
+        ) (Typ Datatype (Dt Tuple 0) () ()))))
+    ) None
+   ) (Typ Datatype (Dt Tuple 0) () ())
+  ) :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(@ "euhedral-data-structures/src/atomics/plant.rs:35:1: 35:31 (#0)" (Function
+  :name (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_relaxed) :proxy None :kind (FunctionKind Static) :visibility
+  (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant) :body_visibility (BodyVisibility Visibility (Visibility
+    :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Exec :typ_params () :typ_bounds
+  () :params () :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:35:23: 35:31 (#0)" (Param :name (VarIdent "return%"
+     (VarIdentDisambiguate AirLocal)
+    ) :typ (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:35:23: 35:31 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ()
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args true :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body false :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body (@@ "euhedral-data-structures/src/atomics/plant.rs:35:32: 37:2 (#0)" (> Block () (@@ "euhedral-data-structures/src/atomics/plant.rs:36:5: 36:22 (#0)"
+     (> Ctor (Dt Path core::t%sync::t%atomic::t%Ordering) "Relaxed" () None) (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering)
+      () ()))
+   ) (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering) () ())
+  ) :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(@ "euhedral-data-structures/src/atomics/plant.rs:42:1: 42:36 (#0)" (Function
+  :name (Fun :path euhedral_data_structures::t%atomics::t%plant::plant_attr_relaxed) :proxy None :kind (FunctionKind Static)
+  :visibility (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant) :body_visibility (BodyVisibility Visibility
+   (Visibility :restricted_to euhedral_data_structures::t%atomics::t%plant)
+  ) :opaqueness (Opaqueness Opaque) :owning_module euhedral_data_structures::t%atomics::t%plant :mode Exec :typ_params () :typ_bounds
+  () :params () :outer_ret (@ "euhedral-data-structures/src/atomics/plant.rs:42:28: 42:36 (#0)" (Param :name (VarIdent "return%"
+     (VarIdentDisambiguate AirLocal)
+    ) :typ (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :inner_ret (@ "euhedral-data-structures/src/atomics/plant.rs:42:28: 42:36 (#0)" (Param :name (VarIdent "return%" (VarIdentDisambiguate
+      AirLocal)
+    ) :typ (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering) () ()) :mode Exec :user_mut false :unwrapped_info None)
+  ) :require () :ensure (
+   tuple
+   ()
+   ()
+  ) :returns None :decrease () :decrease_when None :decrease_by None :fndef_axioms None :mask_spec None :atomic_update None
+  :unwind_spec None :item_kind (ItemKind Function) :attrs (FunctionAttrs :inline false :broadcast_forall false :broadcast_forall_only
+   false :no_auto_trigger false :auto_ext_equal (AutoExtEqual :assert true :assert_by true :ensures true :invariant true) :autospec
+   None :bit_vector false :atomic false :integer_ring false :is_decrease_by false :check_recommends false :nonlinear false :spinoff_prover
+   false :memoize false :rlimit None :print_zero_args true :print_as_method false :prophecy_dependent false :size_of_broadcast_proof
+   false :is_type_invariant_fn false :is_external_body false :no_cheating_trusted false :is_unsafe false :impls_cannot_extend_spec
+   false :exec_assume_termination false :assume_compatibility_with_trait_spec false :exec_allows_no_decreases_clause false :tracked_swap
+   false :tracked_take_option false :create_open_invariant_credit false :is_async false :is_drop false :has_trivial_clone false
+   :is_pin_new_unchecked false
+  ) :body (@@ "euhedral-data-structures/src/atomics/plant.rs:42:37: 44:2 (#0)" (> Block () (@@ "euhedral-data-structures/src/atomics/plant.rs:43:5: 43:22 (#0)"
+     (> Ctor (Dt Path core::t%sync::t%atomic::t%Ordering) "Relaxed" () None) (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering)
+      () ()))
+   ) (Typ Datatype (Dt Path core::t%sync::t%atomic::t%Ordering) () ())
+  ) :return_opaque_type_eqs () :extra_dependencies () :hidden ()))
+
+(trait_impl euhedral_data_structures::t%atomics::t%plant::impl&%0 euhedral_weak_memory::t%objective_auto::t%Objective)
+

@@ -165,34 +165,7 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus) on the orderings the code uses, not on sequentially consistent atomics. The public methods are verified too.
-
-The properties below do not depend on the strength of the orderings: they verify with every ordering relaxed, because the count carries no data. The orderings matter to callers that hang data on the count, which is outside the proof. The layer does tell the orderings apart (its probes accept an acquire load that reads a message view and reject a relaxed one), so a proof that needed them would fail without them.
-
-Proven, for every thread interleaving:
-- Once closed it stays closed. A caller that holds proof of the close reads `true` from `is_closed` and `false` from `enter`.
-- An `enter` that returns `false` still counts until its `leave`; `enter` returns `true` exactly when the count it joined was open.
-- `count` returns the number of entries the count held at one point in its history, which is below 2^63, so it is never negative and does not include entries that had left by that point.
-- `close_if_empty` returns `true` exactly when this call closed the count, which it does only from open and empty; a `false` means this call closed nothing. It never closes while the caller holds an entry or a proof of the close.
-- `leave` takes off exactly the entries its caller can show it entered, so leaving more than entered is impossible for verified callers. Where Verus builds the crate, the methods that take and return these proofs (`ClosableCount::leave_proved`, `Leaving::add_proved` and the rest named `*_proved`) are public, with the `CountMachine` whose tokens they carry, so verified code in other crates gets this too; the plain build does not have them.
-
-Trusted, not proven:
-- The caller's rules: it leaves at most what it entered (debug builds check it), adds to a guard only entries it entered, once each, and fewer than 2^63 entries are in at once. The plain public methods, which have no caller proof to take these from, give the proof what it asks of a caller by assumption.
-- `CachePadded` hands back the value it wraps, and a dropped guard runs `drop` once.
-- The specifications of the atomics, listed in `euhedral-weak-memory/tests/verus-trusted.toml` and checked by `cargo test -p euhedral-hashing --test verus_trust`. They follow the RC11 memory model, which forbids load buffering; rustc and LLVM do not promise that on AArch64, so a proof that relied on it would not be covered, and the scan counts every `Ordering::Relaxed` in the verified files.
-
-Kept as tests, not proven:
-- `count` includes every entry still in (`tests/closable_count.rs`: `entries_count_in_and_out`, and `close_keeps_the_entries_and_leaving_them_stays_closed`, which are single-threaded). A concurrent read of the count can be older than what the caller has seen, and the proof does not rule that out. Callers that drain with `is_closed() && count() == 0` rest on this part.
-- A guard leaves exactly the entries it holds, once, also when its holder unwinds, and none after `keep` (`a_guard_leaves_what_it_holds_once_when_dropped`, `a_guard_leaves_when_it_unwinds`, `a_guard_leaves_early_once_and_a_kept_guard_leaves_nothing`). The proof checks only that what a guard hands back for its entries is what it returns; it does not tie that to the entries added.
-
-To check the proofs, install the Verus release named in `scripts/ci/verus-version` and run:
-
-```sh
-cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
-python3 scripts/verus/probes.py
-```
-
-Every user of this crate now depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+The closable count is checked with Verus: [PROOFS.md](PROOFS.md) says what is proven, what is trusted and which tests cover the rest. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
 
 ## Build and test
 

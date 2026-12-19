@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Checks the trusted items Verus itself saw against euhedral-weak-memory/tests/verus-vir-trusted.toml.
+
+`cargo verus focus --locked -p <package> -- --log vir --log-dir <dir>/<crate>` verifies one crate and writes its VIR,
+its code after macro expansion and name resolution as Verus checks it, to `<dir>/<crate>/crate.vir` (Verus names the
+file `crate.vir` whatever the crate, so each crate gets its own directory). This reads the VIR of each crate
+named in the inventory and counts, per module of that crate, each use of a construct that adds trust:
+
+- `external_body`: a function whose body Verus does not check (an `axiom fn` too, and the token methods
+  `tokenized_state_machine!` writes, which Verus trusts by design);
+- `fn_specification` and `type_specification`: an `external_fn_specification` or `assume_specification` (a function
+  that stands in for another), and an `external_type_specification`;
+- `assume`: an `assume` or `admit` the author wrote or a macro wrote for them (Verus's own `HasResolved` assumptions
+  about values moved out of are not counted);
+- `assume_new`: a call of `Tracked::assume_new` or `Ghost::assume_new`;
+- `view_new`: a call of `ViewSeen::new`, `ReleaseViewSeen::new` or `AcquireViewSeen::new`, however it is spelled;
+- `relaxed`: a use of `Ordering::Relaxed` as a value or a pattern;
+- `objective_impl`: an impl of the weak-memory layer's `Objective` trait, under whatever name it was written.
+
+Spelling does not matter here: a renamed import, a path in angle brackets, a call through a reference or a macro all
+reach the VIR as the item they resolve to. The inventory lists `crate`, `module`, `pattern` and `count` (and a
+`reason`) for every pair with a use, and the check fails on a use it does not list, on a listed count that differs and
+on a listed pair with no use. It fails closed: a crate whose log is missing or holds none of the crate's own functions
+fails, so a run that did not write the log cannot pass.
+
+What VIR does not show stays with the text scan (tests/verus_trust.rs): code marked `#[verifier::external]`, which
+Verus skips, and the source a vendored file pins.
+
+Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as in the inventory)
+"""
+
+import pathlib
+import re
+import sys
+import tomllib
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+INVENTORY = ROOT / "euhedral-weak-memory" / "tests" / "verus-vir-trusted.toml"
+PATTERNS = (
+    "external_body",
+    "fn_specification",
+    "type_specification",
+    "assume",
+    "assume_new",
+    "view_new",
+    "relaxed",
+    "objective_impl",
+)
+OBJECTIVE = "euhedral_weak_memory::t%objective_auto::t%Objective"
+VIEW_TYPES = {
+    "euhedral_weak_memory::t%thread_view::t%ViewSeen",
+    "euhedral_weak_memory::t%thread_view::t%ReleaseViewSeen",
+    "euhedral_weak_memory::t%thread_view::t%AcquireViewSeen",
+}
+ORDERING = "core::t%sync::t%atomic::t%Ordering"
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
+
+
+def parse(text):
+    """The log's top-level forms as nested lists of atoms."""
+    stack = [[]]
+    for found in TOKEN.finditer(text):
+        token = found.group(0)
+        if token == "(":
+            stack.append([])
+        elif token == ")":
+            if len(stack) == 1:
+                raise ValueError("unbalanced `)` in the VIR log")
+            done = stack.pop()
+            stack[-1].append(done)
+        else:
+            stack[-1].append(token)
+    if len(stack) != 1:
+        raise ValueError("unbalanced `(` in the VIR log")
+    return stack[0]
+
+
+def walk(node):
+    """Every node of a form, depth first."""
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        yield current
+        if isinstance(current, list):
+            pending.extend(reversed(current))
+
+
+def field(form, key):
+    """The value after `key` in a form, or None."""
+    for at in range(len(form) - 1):
+        if form[at] == key:
+            return form[at + 1]
+    return None
+
+
+def module_name(path):
+    """`a::t%b::t%c` as `a::b::c`."""
+    return path.replace("t%", "")
+
+
+def spanned(item, kind):
+    """The `(kind ...)` form of a top-level `(@ "span" (kind ...))`, or None."""
+    if isinstance(item, list) and len(item) == 3 and item[0] == "@" and isinstance(item[2], list) and item[2]:
+        if item[2][0] == kind:
+            return item[2]
+    return None
+
+
+def fun_path(form):
+    """The path of a `(Fun :path p)` form, or None."""
+    if isinstance(form, list) and len(form) == 3 and form[0] == "Fun" and form[1] == ":path":
+        return form[2]
+    return None
+
+
+def view_constructors(items):
+    """The paths of the functions named `new` that return a thread's view."""
+    found = set()
+    for item in items:
+        function = spanned(item, "Function")
+        if function is None:
+            continue
+        path = fun_path(field(function, ":name"))
+        if path is None or not path.endswith("::new"):
+            continue
+        returned = field(function, ":outer_ret")
+        if any(isinstance(node, str) and node in VIEW_TYPES for node in walk(returned)):
+            found.add(path)
+    return found
+
+
+def is_has_resolved(assumption):
+    """Whether an `AssertAssume` form is Verus's own assumption that a moved value is resolved."""
+    expr = field(assumption, ":expr")
+    for node in walk(expr):
+        if isinstance(node, list) and len(node) >= 2 and node[0] == ">":
+            return node[1] == "UnaryOpr" and any(
+                isinstance(part, list) and part[:2] == ["UnaryOpr", "HasResolved"] for part in node
+            )
+    return False
+
+
+def uses_in_body(function, views):
+    """The trust-adding uses inside one function's specification and body: pattern -> count."""
+    found = {}
+
+    def add(pattern):
+        found[pattern] = found.get(pattern, 0) + 1
+
+    for node in walk([field(function, key) for key in (":require", ":ensure", ":body", ":decrease")]):
+        if not isinstance(node, list) or len(node) < 2:
+            continue
+        if node[0] == ">" and node[1] == "AssertAssume" and field(node, ":is_assume") == "true":
+            if not is_has_resolved(node):
+                add("assume")
+        if node[0] == ">" and node[1] == "Call":
+            target = field(node, ":target")
+            if isinstance(target, list):
+                for part in target:
+                    path = fun_path(part)
+                    if path is None:
+                        continue
+                    if path.endswith("::assume_new"):
+                        add("assume_new")
+                    if path in views:
+                        add("view_new")
+        if node[0] == ">" and node[1] == "Ctor" and len(node) >= 4:
+            if node[2] == ["Dt", "Path", ORDERING] and node[3] == '"Relaxed"':
+                add("relaxed")
+        if node[0] == "Pattern" and len(node) >= 4 and node[1] == "Constructor":
+            if node[2] == ["Dt", "Path", ORDERING] and node[3] == '"Relaxed"':
+                add("relaxed")
+    return found
+
+
+def crate_uses(items, crate):
+    """(module, pattern) -> count for the crate's own items, and how many of its functions the log holds."""
+    views = view_constructors(items)
+    counts = {}
+    functions = 0
+
+    def add(module, pattern, count=1):
+        key = (module_name(module), pattern)
+        counts[key] = counts.get(key, 0) + count
+
+    own = crate + "::"
+    for item in items:
+        function = spanned(item, "Function")
+        if function is not None:
+            path = fun_path(field(function, ":name"))
+            if path is None or not path.startswith(own):
+                continue
+            functions += 1
+            module = field(function, ":owning_module")
+            if field(field(function, ":attrs") or [], ":is_external_body") == "true":
+                add(module, "external_body")
+            if field(function, ":proxy") not in (None, "None"):
+                add(module, "fn_specification")
+            for pattern, count in uses_in_body(function, views).items():
+                add(module, pattern, count)
+            continue
+        datatype = spanned(item, "Datatype")
+        if datatype is not None:
+            module = field(datatype, ":owning_module")
+            if isinstance(module, str) and module.startswith(own) and field(datatype, ":proxy") not in (None, "None"):
+                add(module, "type_specification")
+            continue
+        if isinstance(item, list) and len(item) == 3 and item[0] == "trait_impl" and item[2] == OBJECTIVE:
+            if item[1].startswith(own):
+                add(item[1].rsplit("::", 1)[0], "objective_impl")
+    return counts, functions
+
+
+def read_inventory(text):
+    """(crate, module, pattern) -> count from the inventory, checking each entry's keys."""
+    listed = {}
+    for at, entry in enumerate(tomllib.loads(text).get("trusted", [])):
+        keys = set(entry)
+        if keys != {"crate", "module", "pattern", "count", "reason"}:
+            raise ValueError(f"entry {at + 1}: keys must be crate, module, pattern, count and reason, not {sorted(keys)}")
+        if entry["pattern"] not in PATTERNS:
+            raise ValueError(f"entry {at + 1}: unknown pattern `{entry['pattern']}`")
+        key = (entry["crate"], entry["module"], entry["pattern"])
+        if key in listed:
+            raise ValueError(f"entry {at + 1}: {key} is listed twice")
+        listed[key] = entry["count"]
+    return listed
+
+
+def check(logs, listed):
+    """The problems found comparing each crate's log with the inventory (logs: crate -> log text or None)."""
+    problems = []
+    for crate in sorted({crate for crate, _, _ in listed}):
+        text = logs.get(crate)
+        if not text:
+            problems.append(f"{crate}: no VIR log, or an empty one: the check cannot see what Verus checked")
+            continue
+        found, functions = crate_uses(parse(text), crate)
+        if functions == 0:
+            problems.append(f"{crate}: the VIR log holds none of the crate's functions")
+            continue
+        for (module, pattern), count in sorted(found.items()):
+            want = listed.get((crate, module, pattern))
+            if want is None:
+                problems.append(f"{module}: {count} use(s) of `{pattern}` are not in {INVENTORY.name}")
+            elif want != count:
+                problems.append(f"{module}: {count} use(s) of `{pattern}`, but {INVENTORY.name} lists {want}")
+        for (listed_crate, module, pattern), want in sorted(listed.items()):
+            if listed_crate == crate and (module, pattern) not in found:
+                problems.append(f"{module}: {INVENTORY.name} lists {want} use(s) of `{pattern}`, but there are none")
+    return problems
+
+
+def main(argv):
+    if len(argv) != 1:
+        raise SystemExit(__doc__)
+    directory = pathlib.Path(argv[0])
+    listed = read_inventory(INVENTORY.read_text())
+    logs = {}
+    for crate in {crate for crate, _, _ in listed}:
+        log = directory / crate / "crate.vir"
+        logs[crate] = log.read_text() if log.is_file() else None
+    problems = check(logs, listed)
+    for problem in problems:
+        print(f"FAIL {problem}")
+    if not problems:
+        print(f"ok: the trusted items in the VIR of {', '.join(sorted(logs))} match {INVENTORY.name}")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

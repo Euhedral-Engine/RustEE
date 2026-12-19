@@ -163,6 +163,8 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
           /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
           /usr/bin/python3 -I scripts/ci/test_merge_push.py
+          /usr/bin/python3 -I scripts/verus/test_vir_trust.py
+          /usr/bin/python3 -I scripts/verus/test_objective_audit.py
 
   # The workflow files: syntax, expressions, shell steps.
   workflows:
@@ -577,6 +579,20 @@ jobs:
       - name: Verify euhedral-weak-memory and euhedral-data-structures
         run: cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
 
+      # Verus's VIR log of each crate: its code after macro expansion and name resolution, as Verus checked it. Each crate
+      # is verified alone, as Verus writes every crate's log to the same file name.
+      - name: Log what Verus checked
+        run: |
+          rm -rf "$RUNNER_TEMP/vir"
+          cargo verus focus --locked -p euhedral-weak-memory -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_weak_memory"
+          cargo verus focus --locked -p euhedral-data-structures --features verus -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_data_structures"
+
+      # Every trusted construct Verus saw (an external body, an assume, an Objective impl, a Relaxed ordering, a view made
+      # from nothing) must be in euhedral-weak-memory/tests/verus-vir-trusted.toml, at its count, and every listed one must
+      # be there; a missing or empty log fails.
+      - name: Check the trusted items Verus saw
+        run: /usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/vir"
+
       # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason.
       - name: Run the must-fail probes
         run: /usr/bin/python3 -I scripts/verus/probes.py
@@ -765,10 +781,11 @@ jobs:
             bazel build "${root_targets[@]}" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
 
-      # Comment-only changes skip `bazel test //...`; run lock_scanner_test explicitly so lock-policy comments stay checked.
-      - name: Workspace lock scanner
+      # Comment-only changes skip `bazel test //...`; run lock_scanner_test and verus_trust_test explicitly so lock-policy
+      # comments stay checked and a comment in a vendored Verus file still meets its pinned hash.
+      - name: Workspace lock scanner and Verus trust check
         if: needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'
-        run: bazel test //euhedral-core:lock_scanner_test --config=ci
+        run: bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci
 
       - name: Bazel test
         if: needs.changes.outputs.any == 'true'

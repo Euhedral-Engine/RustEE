@@ -8,7 +8,9 @@ lists those types in vstd and in every workspace crate and compares them with eu
 one line per type: `<scope>/<file> <Name> <class>`, class `negative` (a negative impl in objective_auto.rs names
 it), `contains-negative` (holds a negative type, so is not objective through the auto-trait rule) or `objective`
 (reviewed: it holds nothing that depends on a thread's view). A type that is not listed, a listed type that is gone and a
-`negative` claim without a negative impl all fail.
+`negative` claim without a negative impl all fail. So does an `Objective` impl written by hand outside
+euhedral-weak-memory/src, under its own name or a renamed import (`use ...::Objective as X; unsafe impl X for T {}`):
+other crates get `Objective` only from `objective_tokens!`.
 
 Usage: objective_audit.py [--propose]   (--propose prints the lines for unlisted types, classified by a heuristic that a
 reviewer then checks). vstd's source is found in the cargo registry (CARGO_HOME, else ~/.cargo).
@@ -76,6 +78,30 @@ def scan():
     return found
 
 
+def hand_written_impls(text):
+    """The lines of each `Objective` impl in a file's text, under its own name or a name it is imported as."""
+    text = strip_comments(text)
+    names = {"Objective"} | set(re.findall(r"\bObjective\s+as\s+(\w+)", text))
+    pattern = re.compile(r"\bimpl\b(?:\s*<[^>{]*>)?\s*(?:[\w:]+::)?(\w+)\s+for\b")
+    return [
+        text.count("\n", 0, found.start()) + 1
+        for found in pattern.finditer(text)
+        if found.group(1) in names
+    ]
+
+
+def hand_impls():
+    """`file:line` of each hand-written `Objective` impl outside euhedral-weak-memory/src."""
+    found = []
+    for crate in sorted(d for d in ROOT.glob("euhedral-*") if d.is_dir()):
+        for path in sorted(crate.rglob("*.rs")):
+            rel = path.relative_to(ROOT)
+            if SKIP_DIRS & set(rel.parts) or rel.parts[:2] == ("euhedral-weak-memory", "src"):
+                continue
+            found += [f"{rel.as_posix()}:{line}" for line in hand_written_impls(path.read_text(errors="replace"))]
+    return found
+
+
 def negative_names():
     """The last path segment of each type with a negative `Objective` impl in objective_auto.rs."""
     text = strip_comments(NEGATIVES.read_text())
@@ -115,6 +141,8 @@ def main(argv):
         problems.append(f"{name} is listed `negative` but objective_auto.rs has no negative impl for it")
     for name in sorted(negatives - claimed):
         problems.append(f"objective_auto.rs has a negative impl for {name} that no entry lists as `negative`")
+    for place in hand_impls():
+        problems.append(f"{place}: an `Objective` impl written by hand; use `objective_tokens!`")
     if "--propose" in argv:
         for key in sorted(found.keys() - listed.keys()):
             print(f"{key[0]} {key[1]} {propose(key, found[key], negatives, listed)}")
