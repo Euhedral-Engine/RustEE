@@ -35,7 +35,7 @@ pub struct ClosableCount {
 }
 
 impl ClosableCount {
-    pub(crate) closed spec fn wf(&self) -> bool {
+    pub closed spec fn wf(&self) -> bool {
         &&& self.inv@.constant().0 == padded_inner(self.atomic).loc()
         &&& self.inv@.constant().1 == self.instance@.id()
     }
@@ -55,8 +55,17 @@ impl ClosableCount {
             count.wf(),
     {
         let (atomic, Tracked(pt), Tracked(_vs), Ghost(t0)) = PAtomicWeakI64::new(0);
-        let tracked (Tracked(instance), Tracked(closed), Tracked(count), _, Tracked(log), _, _) =
-            CountMachine::Instance::initialize();
+        let tracked (
+            Tracked(instance),
+            Tracked(closed),
+            Tracked(count),
+            _,
+            Tracked(log),
+            _,
+            _,
+            Tracked(slog),
+            _,
+        ) = CountMachine::Instance::initialize(t0);
         let ghost k: K = (atomic.loc(), instance.id(), t0);
         proof {
             assert forall|t: nat| #[trigger] pt.hist().contains_timestamp(t) <==> (t0 <= t && t <= t0) by {
@@ -66,8 +75,15 @@ impl ClosableCount {
             assert(contiguous(pt.hist(), k.2, t0));
             assert(sign_monotone(pt.hist()));
             assert(log_ok(pt, log.value()));
+            assert(slog.value().contains((t0, false, 0nat)));
+            assert(states_total(pt.hist(), slog.value()));
+            assert(states_match(pt.hist(), slog.value()));
         }
-        let tracked inv = ObjectiveInvariant::<K, V, Pred>::new(k, (pt, (closed, (count, log))), 0);
+        let tracked inv = ObjectiveInvariant::<K, V, Pred>::new(
+            k,
+            (pt, (closed, (count, (log, slog)))),
+            0,
+        );
         ClosableCount {
             atomic: CachePadded::new(atomic),
             instance: Tracked(instance),
@@ -75,32 +91,37 @@ impl ClosableCount {
         }
     }
 
-    /// Counts one entry in; `false` when closed, and that entry still counts. A caller whose view holds a
-    /// proof that the count was closed gets `false`, because the read-modify-write reads the newest value.
+    /// Counts one entry in; `false` when closed, and that entry still counts. The state token says whether the
+    /// count was closed at the point the entry was counted in. A caller whose view holds a proof that the count
+    /// was closed gets `false`, because the read-modify-write reads the newest value.
     #[inline]
     pub(crate) fn enter_proved(
         &self,
         Tracked(vs): Tracked<&mut ViewSeen>,
         Ghost(seen): Ghost<Option<(nat, ThreadView)>>,
         Tracked(w): Tracked<Option<&CountMachine::closed_at>>,
-    ) -> (entered: (bool, Tracked<CountMachine::entries>))
+    ) -> (entered: (bool, Tracked<CountMachine::entries>, Tracked<CountMachine::state_at>))
         requires
             self.wf(),
             seen is Some ==> w is Some && w->0.instance_id() == self.id() && w->0.element() == seen->0,
         ensures
             entered.1@.instance_id() == self.id(),
             entered.1@.count() == 1,
+            entered.2@.instance_id() == self.id(),
+            entered.0 == !entered.2@.element().1,
             seen is Some ==> !entered.0,
     {
         let tracked mut entry: Option<CountMachine::entries> = None;
+        let tracked mut state: Option<CountMachine::state_at> = None;
         let before: i64;
         let tracked rel = no_release();
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (mut pt, (closed, (mut count, log))) = g;
+            let tracked (mut pt, (closed, (mut count, (log, mut slog)))) = g;
             let ghost tm = choose|tm: nat|
                 contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
             let ghost old_pt = pt;
+            let ghost old_slog = slog.value();
             // Assumption: fewer than 2^63 entries are in at once.
             proof { assume(count.value() < MAX_COUNT); }
             let (b, Tracked(_acq), Ghost(up)) = atomic.fetch_add_wrapping(
@@ -116,29 +137,26 @@ impl ClosableCount {
                 assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
                 assert(up.load_timestamp == tm);
                 assert(b as int == encode(closed.value(), count.value()));
+                lemma_decode(closed.value(), count.value(), b);
+                lemma_logged_state(old_pt.hist(), old_slog, tm, closed.value(), count.value());
+                let tracked st = self.instance.borrow().witness_state((tm, closed.value(), count.value()), &slog);
+                state = Some(st);
                 if let Some(sw) = seen {
                     self.instance.borrow().witness_logged(sw.0, sw.1, &log, w.tracked_unwrap());
                     lemma_logged_means_closed(old_pt, log.value(), self.first(), tm, sw);
-                    assert(b < 0);
                 }
-                let tracked e = self.instance.borrow().enter(&mut count);
+                let tracked e = self.instance.borrow().enter((tm + 1) as nat, &closed, &mut count, &mut slog);
                 entry = Some(e);
+                lemma_log_kept(old_pt, pt, log.value());
                 assert(pt.hist().value((tm + 1) as nat) == vstd::wrapping::i64_specs::wrapping_add(b, 1));
-                assert(pt.hist().value((tm + 1) as nat) as int == b as int + 1);
-                assert(pt.hist().value((tm + 1) as nat) as int == encode(closed.value(), count.value()));
-                lemma_extend(
-                    old_pt.hist(),
-                    pt.hist(),
-                    self.first(),
-                    tm,
-                    pt.hist().value((tm + 1) as nat),
+                lemma_modify(
+                    self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
                     up.store_message_view,
                 );
-                lemma_log_kept(old_pt, pt, log.value());
             }
-            proof { g = (pt, (closed, (count, log))); }
+            proof { g = (pt, (closed, (count, (log, slog)))); }
         });
-        (before >= 0, Tracked(entry.tracked_unwrap()))
+        (before >= 0, Tracked(entry.tracked_unwrap()), Tracked(state.tracked_unwrap()))
     }
 
     /// Takes off the entries the `held` tokens stand for. Returns the value before, for the caller's
@@ -167,10 +185,11 @@ impl ClosableCount {
         let tracked rel = no_release();
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (mut pt, (closed, (mut count, log))) = g;
+            let tracked (mut pt, (closed, (mut count, (log, mut slog)))) = g;
             let ghost tm = choose|tm: nat|
                 contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
             let ghost old_pt = pt;
+            let ghost old_slog = slog.value();
             proof { self.instance.borrow().count_covers(held.count(), &count, &held); }
             let (b, Tracked(_acq), Ghost(up)) = atomic.fetch_sub_wrapping(
                 entries as i64,
@@ -186,22 +205,16 @@ impl ClosableCount {
                 assert(up.load_timestamp == tm);
                 assert(b as int == encode(closed.value(), count.value()));
                 assert(entries as i64 as int == entries as int);
-                let tracked r = self.instance.borrow().leave(held.count(), &mut count, held);
+                let tracked r = self.instance.borrow().leave(held.count(), (tm + 1) as nat, &closed, &mut count, held, &mut slog);
                 receipt = Some(r);
+                lemma_log_kept(old_pt, pt, log.value());
                 assert(pt.hist().value((tm + 1) as nat) == vstd::wrapping::i64_specs::wrapping_sub(b, entries as i64));
-                assert(pt.hist().value((tm + 1) as nat) as int == b as int - entries);
-                assert(pt.hist().value((tm + 1) as nat) as int == encode(closed.value(), count.value()));
-                lemma_extend(
-                    old_pt.hist(),
-                    pt.hist(),
-                    self.first(),
-                    tm,
-                    pt.hist().value((tm + 1) as nat),
+                lemma_modify(
+                    self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
                     up.store_message_view,
                 );
-                lemma_log_kept(old_pt, pt, log.value());
             }
-            proof { g = (pt, (closed, (count, log))); }
+            proof { g = (pt, (closed, (count, (log, slog)))); }
         });
         (before, Tracked(receipt.tracked_unwrap()))
     }
@@ -223,10 +236,11 @@ impl ClosableCount {
         let tracked rel = no_release();
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (mut pt, (mut closed, (count, mut log))) = g;
+            let tracked (mut pt, (mut closed, (count, (mut log, mut slog)))) = g;
             let ghost tm = choose|tm: nat|
                 contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
             let ghost old_pt = pt;
+            let ghost old_slog = slog.value();
             #[allow(unused_variables, reason = "read by the proof only")]
             let (b, Tracked(_acq), Ghost(up)) = atomic.fetch_or(
                 CLOSED,
@@ -240,29 +254,26 @@ impl ClosableCount {
                 assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
                 assert(up.load_timestamp == tm);
                 lemma_or_closed(b);
-                self.instance.borrow().close(&mut closed);
-                lemma_extend(
-                    old_pt.hist(),
-                    pt.hist(),
-                    self.first(),
-                    tm,
-                    pt.hist().value((tm + 1) as nat),
-                    up.store_message_view,
-                );
+                self.instance.borrow().close((tm + 1) as nat, &mut closed, &count, &mut slog);
                 lemma_log_kept(old_pt, pt, log.value());
                 wt = ((tm + 1) as nat, vs@);
                 let tracked w = self.instance.borrow().record_closed((tm + 1) as nat, vs@, &mut log);
                 witness = Some(w);
                 assert(log_ok(pt, log.value()));
+                lemma_modify(
+                    self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
+                    up.store_message_view,
+                );
             }
-            proof { g = (pt, (closed, (count, log))); }
+            proof { g = (pt, (closed, (count, (log, slog)))); }
         });
         (Ghost(wt), Tracked(witness.tracked_unwrap()))
     }
 
-    /// A `true` closed the count and returns a proof of it. The state at its point in the modification order was
-    /// open and empty. It never closes while `held` stands for an entry that is in, or when `seen` is a proof that the
-    /// count was closed. A `false` says only that some visible value was not zero.
+    /// Closes the count if the value it reads is zero. The state token is the state that value stands for: `true`
+    /// closed a count that was open and empty at that point, and `false` read a state that was closed or
+    /// not empty, which may be stale. It never closes while `held` stands for an entry that is in, or when
+    /// `seen` is a proof that the count was closed.
     #[allow(clippy::type_complexity, reason = "the result carries the proof pieces of the specification")]
     #[inline]
     pub(crate) fn close_if_empty_proved(
@@ -274,31 +285,33 @@ impl ClosableCount {
     ) -> (closed: (
         bool,
         Tracked<Option<CountMachine::closed_at>>,
-        Ghost<(bool, nat)>,
         Ghost<(nat, ThreadView)>,
+        Tracked<CountMachine::state_at>,
     ))
         requires
             self.wf(),
             held is Some ==> held->0.instance_id() == self.id(),
             seen is Some ==> w is Some && w->0.instance_id() == self.id() && w->0.element() == seen->0,
         ensures
-            closed.0 ==> closed.2@ == (false, 0nat),
+            closed.3@.instance_id() == self.id(),
+            closed.0 <==> (!closed.3@.element().1 && closed.3@.element().2 == 0),
             closed.0 ==> closed.1@ is Some && closed.1@->0.instance_id() == self.id()
-                && closed.1@->0.element() == closed.3@ && final(vs)@ == closed.3@.1,
+                && closed.1@->0.element() == closed.2@ && final(vs)@ == closed.2@.1,
             held is Some && held->0.count() > 0 ==> !closed.0,
             seen is Some ==> !closed.0,
     {
         let tracked mut witness: Option<CountMachine::closed_at> = None;
-        let ghost mut before: (bool, nat) = (true, 0);
+        let tracked mut state: Option<CountMachine::state_at> = None;
         let ghost mut wt: (nat, ThreadView) = (0, ThreadView::empty());
         let tracked rel = no_release();
         let ok: Result<i64, i64>;
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (mut pt, (mut closed, (count, mut log))) = g;
+            let tracked (mut pt, (mut closed, (count, (mut log, mut slog)))) = g;
             let ghost tm = choose|tm: nat|
                 contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
             let ghost old_pt = pt;
+            let ghost old_slog = slog.value();
             proof {
                 if let Some(h) = held {
                     self.instance.borrow().count_covers(h.count(), &count, h);
@@ -321,36 +334,40 @@ impl ClosableCount {
             proof {
                 if res is Ok {
                     assert(old_pt.hist().contains_timestamp(up.load_timestamp));
-                    assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
-                    assert(up.load_timestamp == tm);
+                assert(!old_pt.hist().contains_timestamp(up.load_timestamp + 1));
+                assert(up.load_timestamp == tm);
                     assert(encode(closed.value(), count.value()) == 0);
-                    before = (closed.value(), count.value());
-                    self.instance.borrow().close_if_empty(&mut closed, &count);
+                    lemma_logged_state(old_pt.hist(), old_slog, tm, closed.value(), count.value());
+                    let tracked st = self.instance.borrow().witness_state((tm, closed.value(), count.value()), &slog);
+                    state = Some(st);
+                    self.instance.borrow().close_if_empty((tm + 1) as nat, &mut closed, &count, &mut slog);
                     assert(pt.hist().value((tm + 1) as nat) == CLOSED);
-                    assert(pt.hist().value((tm + 1) as nat) as int == encode(closed.value(), count.value()));
-                    lemma_extend(
-                        old_pt.hist(),
-                        pt.hist(),
-                        self.first(),
-                        tm,
-                        pt.hist().value((tm + 1) as nat),
-                        up.store_message_view,
-                    );
                     lemma_log_kept(old_pt, pt, log.value());
                     wt = ((tm + 1) as nat, vs@);
                     let tracked nw = self.instance.borrow().record_closed((tm + 1) as nat, vs@, &mut log);
                     witness = Some(nw);
-                    let ghost tn = (tm + 1) as nat;
-                    assert(contiguous(pt.hist(), self.first(), tn) && pt.hist().value(tn) as int == encode(closed.value(), count.value()));
-                    lemma_inv_intro(self.inv@.constant(), &pt, &closed, &count, &log, tn);
+                    assert(log_ok(pt, log.value()));
+                    lemma_modify(
+                        self.inv@.constant(), old_pt, old_slog, &pt, &closed, &count, &log, &slog, tm,
+                        up.store_message_view,
+                    );
                 } else {
                     assert(pt == old_pt);
-                    assert(Pred::inv(self.inv@.constant(), (pt, (closed, (count, log)))));
+                    let lt = up.load_timestamp;
+                    let v = res->Err_0;
+                    assert(old_pt.hist().contains_timestamp(lt));
+                    assert(old_pt.hist().value(lt) == v);
+                    assert(v != 0);
+                    let (c, n) = choose|c: bool, n: nat|
+                        #[trigger] old_slog.contains((lt, c, n)) && old_pt.hist().value(lt) as int == encode(c, n)
+                            && n <= MAX_COUNT;
+                    let tracked st = self.instance.borrow().witness_state((lt, c, n), &slog);
+                    state = Some(st);
                 }
             }
-            proof { g = (pt, (closed, (count, log))); }
+            proof { g = (pt, (closed, (count, (log, slog)))); }
         });
-        (ok.is_ok(), Tracked(witness), Ghost(before), Ghost(wt))
+        (ok.is_ok(), Tracked(witness), Ghost(wt), Tracked(state.tracked_unwrap()))
     }
 
     /// A `true` returns a proof that the count was closed, with the caller's view then. A caller whose view has
@@ -380,7 +397,7 @@ impl ClosableCount {
         let v: i64;
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (pt, (closed, (count, mut log))) = g;
+            let tracked (pt, (closed, (count, (mut log, slog)))) = g;
             let ghost old_vs = vs@;
             proof {
                 if let Some(s) = seen {
@@ -407,30 +424,34 @@ impl ClosableCount {
                     out = Some(nw);
                 }
             }
-            proof { g = (pt, (closed, (count, log))); }
+            proof { g = (pt, (closed, (count, (log, slog)))); }
         });
         (v < 0, Ghost(wt), Tracked(out))
     }
 
-    /// The entries not yet left, with the closed bit masked off, so below 2^63. A closed reading returns a proof
-    /// that the count was closed, with the caller's view then.
+    /// The entries not yet left, with the closed bit masked off. The state token is the state the count read
+    /// stands for, at its point in the modification order: the count returned is that state's count, which is
+    /// below 2^63, and a closed state hands out a proof that the count was closed, with the caller's view then.
     #[allow(clippy::type_complexity, reason = "the result carries the proof pieces of the specification")]
     #[inline]
     pub(crate) fn count_proved(&self, Tracked(vs): Tracked<&mut ViewSeen>)
-        -> (count: (u64, bool, Ghost<(nat, ThreadView)>, Tracked<Option<CountMachine::closed_at>>))
+        -> (count: (u64, Ghost<(nat, ThreadView)>, Tracked<Option<CountMachine::closed_at>>, Tracked<CountMachine::state_at>))
         requires
             self.wf(),
         ensures
-            count.0 <= MAX_COUNT,
-            count.1 ==> count.3@ is Some && count.3@->0.instance_id() == self.id()
-                && count.3@->0.element() == count.2@ && final(vs)@ == count.2@.1,
+            count.3@.instance_id() == self.id(),
+            count.0 as nat == count.3@.element().2,
+            count.3@.element().2 <= MAX_COUNT,
+            count.3@.element().1 ==> count.2@ is Some && count.2@->0.instance_id() == self.id()
+                && count.2@->0.element() == count.1@ && final(vs)@ == count.1@.1,
     {
         let tracked mut out: Option<CountMachine::closed_at> = None;
+        let tracked mut state: Option<CountMachine::state_at> = None;
         let ghost mut wt: (nat, ThreadView) = (0, ThreadView::empty());
         let v: i64;
         let atomic = padded_get(&self.atomic);
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
-            let tracked (pt, (closed, (count, mut log))) = g;
+            let tracked (pt, (closed, (count, (mut log, slog)))) = g;
             let (x, Tracked(_acq), Ghost(ld)) = atomic.load(
                 Ordering::SeqCst,
                 Tracked(vs),
@@ -438,19 +459,24 @@ impl ClosableCount {
             );
             v = x;
             proof {
+                assert(pt.hist().contains_timestamp(ld.timestamp));
+                assert(pt.hist().value(ld.timestamp) == x);
+                let (c, n) = choose|c: bool, n: nat|
+                    #[trigger] slog.value().contains((ld.timestamp, c, n)) && pt.hist().value(ld.timestamp) as int == encode(c, n)
+                        && n <= MAX_COUNT;
+                lemma_decode(c, n, x);
+                let tracked st = self.instance.borrow().witness_state((ld.timestamp, c, n), &slog);
+                state = Some(st);
                 if x < 0 {
                     wt = (ld.timestamp, vs@);
                     let tracked nw = self.instance.borrow().record_closed(ld.timestamp, vs@, &mut log);
                     out = Some(nw);
                 }
             }
-            proof { g = (pt, (closed, (count, log))); }
+            proof { g = (pt, (closed, (count, (log, slog)))); }
         });
         let masked = (v & i64::MAX) as u64;
-        proof {
-            assert((v & i64::MAX) >= 0) by (bit_vector);
-        }
-        (masked, v < 0, Ghost(wt), Tracked(out))
+        (masked, Ghost(wt), Tracked(out), Tracked(state.tracked_unwrap()))
     }
 
     pub(crate) proof fn no_entries(tracked &self) -> (tracked entries: CountMachine::entries)
@@ -492,7 +518,7 @@ impl<'a> Leaving<'a> {
         self.count.id()
     }
 
-    pub(crate) closed spec fn wf(&self) -> bool {
+    pub closed spec fn wf(&self) -> bool {
         &&& self.count.wf()
         &&& self.held.predicate() == HeldPred { id: self.count.id() }
     }
@@ -528,11 +554,19 @@ impl<'a> Leaving<'a> {
         let tracked none = self.count.instance.borrow().no_entries();
         let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
         let HeldEntries { n, tokens: Tracked(mut tokens) } = old;
-        proof {
-            tokens.join(more);
-            self.count.instance.borrow().entries_bounded(tokens.count(), &tokens);
+        // The sum is checked before the cell is refilled, so a panic still leaves the held count.
+        match n.checked_add(entries) {
+            Some(sum) => {
+                proof {
+                    tokens.join(more);
+                }
+                self.held.set(HeldEntries { n: sum, tokens: Tracked(tokens) });
+            },
+            None => {
+                self.held.set(HeldEntries { n, tokens: Tracked(tokens) });
+                add_overflow();
+            },
         }
-        self.held.set(HeldEntries { n: n + entries, tokens: Tracked(tokens) });
     }
 
     #[inline]
@@ -589,9 +623,19 @@ impl<'a> Leaving<'a> {
     }
 }
 
-} // verus!
+/// The tokens for `entries` entries of the count `id`: the caller's rule is that it entered them, which a caller
+/// outside the proof has no tokens to show.
+#[verifier::external_body]
+proof fn conjure_entries(id: InstanceId, entries: u64) -> (tracked held: CountMachine::entries)
+    ensures
+        held.instance_id() == id,
+        held.count() == entries,
+{
+    unimplemented!()
+}
 
 /// Debug check that `entries` were in the count (whose value was `before`) when they left.
+#[verifier::external_body]
 #[inline]
 fn check_left(before: i64, entries: u64) {
     debug_assert!(
@@ -600,105 +644,150 @@ fn check_left(before: i64, entries: u64) {
     );
 }
 
+/// Panics: the entries held would overflow a `u64`, which verified callers cannot reach.
+#[verifier::external_body]
+#[cold]
+fn add_overflow()
+    ensures
+        false,
+{
+    panic!("attempt to add with overflow");
+}
+
 impl ClosableCount {
     /// Creates an open count of zero.
-    pub fn new() -> Self {
+    pub fn new() -> (count: Self)
+        ensures
+            count.wf(),
+    {
         Self::new_proved()
     }
 
     /// Counts one entry in. `false` when the count is closed; that entry is not undone.
     #[inline]
-    pub fn enter(&self) -> bool {
-        self.enter_proved(
-            Tracked::assume_new(),
-            Ghost::assume_new(),
-            Tracked::assume_new(),
-        )
-        .0
+    pub fn enter(&self) -> bool
+        requires
+            self.wf(),
+    {
+        let tracked mut vs = ViewSeen::new();
+        let (entered, _, _) = self.enter_proved(Tracked(&mut vs), Ghost(None), Tracked(None));
+        entered
     }
 
     /// Takes `entries` off the count: at most the entries in.
     #[inline]
-    pub fn leave(&self, entries: u64) {
+    pub fn leave(&self, entries: u64)
+        requires
+            self.wf(),
+    {
         // Caller rule: it leaves at most what it entered, which this debug check tests. The proof takes the entries'
         // tokens from the caller; a caller outside the proof has none, so it gets them here.
-        let held = Tracked::<CountMachine::entries>::assume_new();
-        let (before, _) = self.leave_proved(entries, Tracked::assume_new(), held);
+        let tracked held = conjure_entries(self.id(), entries);
+        let tracked mut vs = ViewSeen::new();
+        let (before, _) = self.leave_proved(entries, Tracked(&mut vs), Tracked(held));
         check_left(before, entries);
     }
 
     /// Closes the count whatever has entered.
-    pub fn close(&self) {
-        let _ = self.close_proved(Tracked::assume_new());
+    pub fn close(&self)
+        requires
+            self.wf(),
+    {
+        let tracked mut vs = ViewSeen::new();
+        let _ = self.close_proved(Tracked(&mut vs));
     }
 
     /// Closes the count if no entry is in; `false` when one is, or the count is already closed.
-    pub fn close_if_empty(&self) -> bool {
-        self.close_if_empty_proved(
-            Tracked::assume_new(),
-            Tracked::assume_new(),
-            Ghost::assume_new(),
-            Tracked::assume_new(),
-        )
-        .0
+    pub fn close_if_empty(&self) -> bool
+        requires
+            self.wf(),
+    {
+        let tracked mut vs = ViewSeen::new();
+        let (closed, _, _, _) = self.close_if_empty_proved(Tracked(&mut vs), Tracked(None), Ghost(None), Tracked(None));
+        closed
     }
 
     /// Whether the count is closed.
     #[inline]
-    pub fn is_closed(&self) -> bool {
-        self.is_closed_proved(
-            Tracked::assume_new(),
-            Ghost::assume_new(),
-            Tracked::assume_new(),
-        )
-        .0
+    pub fn is_closed(&self) -> bool
+        requires
+            self.wf(),
+    {
+        let tracked mut vs = ViewSeen::new();
+        let (closed, _, _) = self.is_closed_proved(Tracked(&mut vs), Ghost(None), Tracked(None));
+        closed
     }
 
     /// The entries not yet left, whether or not the count is closed.
     #[inline]
-    pub fn count(&self) -> u64 {
-        self.count_proved(Tracked::assume_new()).0
-    }
-}
-
-impl Default for ClosableCount {
-    fn default() -> Self {
-        Self::new()
+    pub fn count(&self) -> u64
+        requires
+            self.wf(),
+    {
+        let tracked mut vs = ViewSeen::new();
+        let (count, _, _, _) = self.count_proved(Tracked(&mut vs));
+        count
     }
 }
 
 impl<'a> Leaving<'a> {
     /// Holds no entries yet.
-    pub fn new(count: &'a ClosableCount) -> Self {
+    pub fn new(count: &'a ClosableCount) -> (leaving: Self)
+        requires
+            count.wf(),
+        ensures
+            leaving.wf(),
+    {
         Self::new_proved(count)
     }
 
     /// Holds `entries` more.
     #[inline]
-    pub fn add(&self, entries: u64) {
+    pub fn add(&self, entries: u64)
+        requires
+            self.wf(),
+    {
         // Caller rule: it adds only entries it entered, once each. The proof takes the entries' tokens from the
         // caller; a caller outside the proof has none, so it gets them here.
-        let more = Tracked::<CountMachine::entries>::assume_new();
-        self.add_proved(entries, more);
+        let tracked more = conjure_entries(self.id(), entries);
+        self.add_proved(entries, Tracked(more));
     }
 
     /// The entries held and not yet left.
     #[inline]
-    pub fn held(&self) -> u64 {
+    pub fn held(&self) -> u64
+        requires
+            self.wf(),
+    {
         self.held_proved()
     }
 
     /// Leaves the held entries now and holds none, so the drop leaves nothing more.
     #[inline]
-    pub fn leave_now(&self) {
-        let (entries, before, _) = self.leave_now_proved(Tracked::assume_new());
+    pub fn leave_now(&self)
+        requires
+            self.wf(),
+    {
+        let tracked mut vs = ViewSeen::new();
+        let (entries, before, _) = self.leave_now_proved(Tracked(&mut vs));
         check_left(before, entries);
     }
 
     /// Holds none: the held entries stay in the count.
     #[inline]
-    pub fn keep(&self) {
+    pub fn keep(&self)
+        requires
+            self.wf(),
+    {
         let _ = self.keep_proved();
+    }
+}
+
+} // verus!
+
+impl Default for ClosableCount {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

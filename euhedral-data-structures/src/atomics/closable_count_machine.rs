@@ -30,6 +30,8 @@ pub(crate) mod CountMachine {
     pub struct count;
     pub struct entries;
     pub struct closed_log;
+    pub struct state_log;
+    pub struct state_at;
     pub struct closed_at;
     pub struct left;
 }
@@ -44,7 +46,9 @@ pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 // The abstract count. `closed` and `count` are the atomic's two parts; `entries` holds one token per
 // entry that is in; `left` holds one token per entry that left, and only a leave makes one;
 // `closed_log` records every (timestamp, view) at which some thread read the count closed, and
-// `closed_at` is a persistent proof that one such entry is in the log.
+// `closed_at` is a persistent proof that one such entry is in the log. `state_log` records the state
+// (timestamp, closed, count) that every modification left, in the order the atomic holds them, and
+// `state_at` is a persistent proof that one such entry is in the log.
 #[cfg(verus_keep_ghost)]
 tokenized_state_machine!(CountMachine {
     fields {
@@ -65,6 +69,12 @@ tokenized_state_machine!(CountMachine {
 
         #[sharding(count)]
         pub left: nat,
+
+        #[sharding(variable)]
+        pub state_log: Set<(nat, bool, nat)>,
+
+        #[sharding(persistent_set)]
+        pub state_at: Set<(nat, bool, nat)>,
     }
 
     // The count is exactly the entries that are in: it never includes one that left, and it is never
@@ -85,33 +95,43 @@ tokenized_state_machine!(CountMachine {
         self.closed_at.subset_of(self.closed_log)
     }
 
+    // A proof that a state was left is a member of the log.
+    #[invariant]
+    pub fn states_are_logged(&self) -> bool {
+        self.state_at.subset_of(self.state_log)
+    }
+
     init!{
-        initialize() {
+        initialize(t0: nat) {
             init closed = false;
             init count = 0;
             init entries = 0;
             init closed_log = Set::empty();
             init closed_at = Set::empty();
             init left = 0;
+            init state_log = Set::empty().insert((t0, false, 0nat));
+            init state_at = Set::empty();
         }
     }
 
     // An entry counts whether or not the count is closed.
     transition!{
-        enter() {
+        enter(t: nat) {
             require(pre.count < 0x7fff_ffff_ffff_ffff);
             update count = pre.count + 1;
             add entries += (1);
+            update state_log = pre.state_log.insert((t, pre.closed, (pre.count + 1) as nat));
         }
     }
 
     // Leaving needs the tokens of the entries left, so it cannot take off more than entered, and it
     // gives the receipt that only a leave makes.
     transition!{
-        leave(n: nat) {
+        leave(n: nat, t: nat) {
             remove entries -= (n);
             update count = (pre.count - n) as nat;
             add left += (n);
+            update state_log = pre.state_log.insert((t, pre.closed, (pre.count - n) as nat));
         }
     }
 
@@ -129,16 +149,25 @@ tokenized_state_machine!(CountMachine {
 
     // Once closed it stays closed: nothing sets `closed` back.
     transition!{
-        close() {
+        close(t: nat) {
             update closed = true;
+            update state_log = pre.state_log.insert((t, true, pre.count));
         }
     }
 
     // Closes only when no entry is in and the count is open.
     transition!{
-        close_if_empty() {
+        close_if_empty(t: nat) {
             require(pre.count == 0 && !pre.closed);
             update closed = true;
+            update state_log = pre.state_log.insert((t, true, 0nat));
+        }
+    }
+
+    transition!{
+        witness_state(e: (nat, bool, nat)) {
+            require(pre.state_log.contains(e));
+            add state_at (union)= set { e };
         }
     }
 
@@ -171,13 +200,13 @@ tokenized_state_machine!(CountMachine {
     }
 
     #[inductive(initialize)]
-    fn initialize_inductive(post: Self) {}
+    fn initialize_inductive(post: Self, t0: nat) {}
 
     #[inductive(enter)]
-    fn enter_inductive(pre: Self, post: Self) {}
+    fn enter_inductive(pre: Self, post: Self, t: nat) {}
 
     #[inductive(leave)]
-    fn leave_inductive(pre: Self, post: Self, n: nat) {}
+    fn leave_inductive(pre: Self, post: Self, n: nat, t: nat) {}
 
     #[inductive(no_entries)]
     fn no_entries_inductive(pre: Self, post: Self) {}
@@ -186,10 +215,13 @@ tokenized_state_machine!(CountMachine {
     fn no_left_inductive(pre: Self, post: Self) {}
 
     #[inductive(close)]
-    fn close_inductive(pre: Self, post: Self) {}
+    fn close_inductive(pre: Self, post: Self, t: nat) {}
 
     #[inductive(close_if_empty)]
-    fn close_if_empty_inductive(pre: Self, post: Self) {}
+    fn close_if_empty_inductive(pre: Self, post: Self, t: nat) {}
+
+    #[inductive(witness_state)]
+    fn witness_state_inductive(pre: Self, post: Self, e: (nat, bool, nat)) {}
 
     #[inductive(record_closed)]
     fn record_closed_inductive(pre: Self, post: Self, t: nat, v: ThreadView) {}
@@ -217,7 +249,10 @@ pub(crate) type K = (vstd::cell::CellId, vstd::tokens::InstanceId, nat);
 
 pub(crate) type V = (
     AtomicPointsTo<i64>,
-    (CountMachine::closed, (CountMachine::count, CountMachine::closed_log)),
+    (
+        CountMachine::closed,
+        (CountMachine::count, (CountMachine::closed_log, CountMachine::state_log)),
+    ),
 );
 
 pub(crate) struct Pred;
@@ -242,6 +277,72 @@ pub open spec fn log_ok(pt: AtomicPointsTo<i64>, log: Set<(nat, ThreadView)>) ->
         &&& pt.hist().value(e.0) < 0
         &&& pt.get_timestamp(e.1) is Some
         &&& e.0 <= pt.get_timestamp(e.1).unwrap()
+    }
+}
+
+// Every message has a state in the log that encodes to its value.
+pub open spec fn states_total(h: AtomicHistory<i64>, slog: Set<(nat, bool, nat)>) -> bool {
+    forall|t: nat| #[trigger] h.contains_timestamp(t) ==> exists|c: bool, n: nat|
+        #[trigger] slog.contains((t, c, n)) && h.value(t) as int == encode(c, n) && n <= MAX_COUNT
+}
+
+// Every state in the log is the state of the message at its timestamp.
+pub open spec fn states_match(h: AtomicHistory<i64>, slog: Set<(nat, bool, nat)>) -> bool {
+    forall|e: (nat, bool, nat)| #[trigger] slog.contains(e) ==> {
+        &&& h.contains_timestamp(e.0)
+        &&& h.value(e.0) as int == encode(e.1, e.2)
+    }
+}
+
+pub(crate) proof fn lemma_encode_inj(c1: bool, n1: nat, c2: bool, n2: nat)
+    requires
+        n1 <= MAX_COUNT,
+        n2 <= MAX_COUNT,
+        encode(c1, n1) == encode(c2, n2),
+    ensures
+        c1 == c2 && n1 == n2,
+{
+}
+
+// A value below zero is a closed count, and masking off the sign leaves the count.
+// The state logged for the newest message is the machine's own.
+pub(crate) proof fn lemma_logged_state(
+    h: AtomicHistory<i64>,
+    slog: Set<(nat, bool, nat)>,
+    t: nat,
+    c: bool,
+    n: nat,
+)
+    requires
+        states_total(h, slog),
+        h.contains_timestamp(t),
+        n <= MAX_COUNT,
+        h.value(t) as int == encode(c, n),
+    ensures
+        slog.contains((t, c, n)),
+{
+    let (c2, n2) = choose|c2: bool, n2: nat|
+        #[trigger] slog.contains((t, c2, n2)) && h.value(t) as int == encode(c2, n2)
+            && n2 <= MAX_COUNT;
+    lemma_encode_inj(c, n, c2, n2);
+}
+
+pub(crate) proof fn lemma_decode(c: bool, n: nat, v: i64)
+    requires
+        n <= MAX_COUNT,
+        v as int == encode(c, n),
+    ensures
+        (v < 0) == c,
+        (v & i64::MAX) as int == n as int,
+{
+    if c {
+        assert(v < 0);
+        assert((v & i64::MAX) == (v - i64::MIN) as i64) by (bit_vector)
+            requires v < 0;
+    } else {
+        assert(v >= 0);
+        assert((v & i64::MAX) == v) by (bit_vector)
+            requires v >= 0;
     }
 }
 
@@ -345,6 +446,7 @@ pub(crate) proof fn lemma_inv_intro(
     tracked closed: &CountMachine::closed,
     tracked count: &CountMachine::count,
     tracked log: &CountMachine::closed_log,
+    tracked slog: &CountMachine::state_log,
     tn: nat,
 )
     requires
@@ -352,23 +454,88 @@ pub(crate) proof fn lemma_inv_intro(
         closed.instance_id() == k.1,
         count.instance_id() == k.1,
         log.instance_id() == k.1,
+        slog.instance_id() == k.1,
         contiguous(pt.hist(), k.2, tn),
         pt.hist().value(tn) as int == encode(closed.value(), count.value()),
         count.value() <= MAX_COUNT,
         sign_monotone(pt.hist()),
         log_ok(*pt, log.value()),
+        states_total(pt.hist(), slog.value()),
+        states_match(pt.hist(), slog.value()),
     ensures
-        Pred::inv(k, (*pt, (*closed, (*count, *log)))),
+        Pred::inv(k, (*pt, (*closed, (*count, (*log, *slog))))),
 {
 }
 
+// A modification adds one message at `tm + 1` and one state for it, and keeps everything else.
+pub(crate) proof fn lemma_modify(
+    k: K,
+    old_pt: AtomicPointsTo<i64>,
+    old_slog: Set<(nat, bool, nat)>,
+    tracked pt: &AtomicPointsTo<i64>,
+    tracked closed: &CountMachine::closed,
+    tracked count: &CountMachine::count,
+    tracked log: &CountMachine::closed_log,
+    tracked slog: &CountMachine::state_log,
+    tm: nat,
+    mv: ThreadView,
+)
+    requires
+        old_pt.loc() == k.0,
+        pt.loc() == k.0,
+        closed.instance_id() == k.1,
+        count.instance_id() == k.1,
+        log.instance_id() == k.1,
+        slog.instance_id() == k.1,
+        contiguous(old_pt.hist(), k.2, tm),
+        sign_monotone(old_pt.hist()),
+        states_total(old_pt.hist(), old_slog),
+        states_match(old_pt.hist(), old_slog),
+        pt.hist() == old_pt.hist().insert((tm + 1) as nat, pt.hist().value((tm + 1) as nat), mv),
+        old_pt.hist().value(tm) < 0 ==> pt.hist().value((tm + 1) as nat) < 0,
+        pt.hist().value((tm + 1) as nat) as int == encode(closed.value(), count.value()),
+        count.value() <= MAX_COUNT,
+        slog.value() == old_slog.insert((((tm + 1) as nat), closed.value(), count.value())),
+        log_ok(*pt, log.value()),
+    ensures
+        Pred::inv(k, (*pt, (*closed, (*count, (*log, *slog))))),
+{
+    let tn = (tm + 1) as nat;
+    lemma_extend(old_pt.hist(), pt.hist(), k.2, tm, pt.hist().value(tn), mv);
+    assert forall|t: nat| #[trigger] pt.hist().contains_timestamp(t) implies exists|c: bool, n: nat|
+        #[trigger] slog.value().contains((t, c, n)) && pt.hist().value(t) as int == encode(c, n)
+            && n <= MAX_COUNT by {
+        if t == tn {
+            assert(slog.value().contains((tn, closed.value(), count.value())));
+        } else {
+            assert(old_pt.hist().contains_timestamp(t));
+            let (c, n) = choose|c: bool, n: nat|
+                #[trigger] old_slog.contains((t, c, n)) && old_pt.hist().value(t) as int == encode(c, n)
+                    && n <= MAX_COUNT;
+            assert(slog.value().contains((t, c, n)));
+        }
+    }
+    assert forall|e: (nat, bool, nat)| #[trigger] slog.value().contains(e) implies {
+        &&& pt.hist().contains_timestamp(e.0)
+        &&& pt.hist().value(e.0) as int == encode(e.1, e.2)
+    } by {
+        if e == (tn, closed.value(), count.value()) {
+        } else {
+            assert(old_slog.contains(e));
+        }
+    }
+    lemma_inv_intro(k, pt, closed, count, log, slog, tn);
+}
+
+
 impl InvariantPredicate<K, V> for Pred {
     open spec fn inv(k: K, v: V) -> bool {
-        let (pt, (closed, (count, log))) = v;
+        let (pt, (closed, (count, (log, slog)))) = v;
         &&& pt.loc() == k.0
         &&& closed.instance_id() == k.1
         &&& count.instance_id() == k.1
         &&& log.instance_id() == k.1
+        &&& slog.instance_id() == k.1
         &&& exists|tm: nat|
             #[trigger] contiguous(pt.hist(), k.2, tm) && pt.hist().value(tm) as int == encode(
                 closed.value(),
@@ -377,6 +544,8 @@ impl InvariantPredicate<K, V> for Pred {
         &&& count.value() <= MAX_COUNT
         &&& sign_monotone(pt.hist())
         &&& log_ok(pt, log.value())
+        &&& states_total(pt.hist(), slog.value())
+        &&& states_match(pt.hist(), slog.value())
     }
 }
 
@@ -386,5 +555,6 @@ impl InvariantPredicate<K, V> for Pred {
 euhedral_weak_memory::objective_tokens!(CountMachine {
     closed,
     count,
-    closed_log
+    closed_log,
+    state_log
 });
