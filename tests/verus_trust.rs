@@ -1386,8 +1386,8 @@ fn enclosing_function(tokens: &[Token], at: usize) -> (usize, usize) {
 ///
 /// Returns the problems, which no manifest entry can allow, and each header to pin: a `cfg` or `cfg_attr` attribute,
 /// by its source lines through the header of the item it is on and the SHA-256 of the whole item (of the whole file
-/// for an inner attribute), so a changed body shows, except under a negated Verus cfg, where `cfg_problems` fixes what
-/// the item may hold; a `cfg!`, by the source lines it is on and the SHA-256 of the
+/// for an inner attribute), so a changed body shows, except for a `use`, a module, an impl or a trait under a negated
+/// Verus cfg, whose whole text `cfg_problems` fixes; a `cfg!`, by the source lines it is on and the SHA-256 of the
 /// function around it; a `macro_rules!`, by its name and the SHA-256 of its source lines; and a macro call, by its
 /// path. Refused: a `cfg_attr` that sets a `path` or a `cfg`, which would swap a module's file or gate an item away from
 /// what its header shows.
@@ -1442,7 +1442,20 @@ fn divergence_pins(text: &str, tokens: &[Token]) -> (Lines, Lines) {
                 )
             };
             let lines = source_lines(text, line, header);
-            let pin = if negates_verus(attribute) {
+            let mut word = bracket + attribute.len();
+            while is(tokens, word, "#") {
+                word += 1 + group(tokens, word + 1).len();
+            }
+            while ["pub", "unsafe"].iter().any(|q| is(tokens, word, q)) {
+                word += 1;
+                if is(tokens, word, "(") {
+                    word += group(tokens, word).len();
+                }
+            }
+            let fixed = tokens
+                .get(word)
+                .is_some_and(|t| matches!(t.text.as_str(), "mod" | "use" | "impl" | "trait"));
+            let pin = if negates_verus(attribute) && fixed {
                 format!("{CFG} {lines}")
             } else {
                 format!("{CFG} {lines} {body}")
@@ -1477,9 +1490,9 @@ fn holds_verified_code(tokens: &[Token]) -> bool {
 
 /// The items from token `from` to `to` (a file, or an inline module's body) that Verus compiles and does not verify, in
 /// a file that holds verified code: each item outside `verus!` without `#[verus_verify]`, by its source lines through
-/// its header and the SHA-256 of the whole item, so a new one or a changed one shows. Not pinned here: a `use`, a
-/// `mod x;`, a `macro_rules!` or a macro call (pinned as such), and an item under a cfg (pinned as one). An inline
-/// module is read item by item.
+/// its header and the SHA-256 of the whole item, so a new one or a changed one shows. A `mod x;` is pinned too: its
+/// file reaches this one's private items. Not pinned here: a `use`, a `macro_rules!` or a macro call (pinned as such),
+/// and an item under a cfg (pinned as one). An inline module is read item by item.
 fn unverified_pins(text: &str, tokens: &[Token], from: usize, to: usize, pins: &mut Lines) {
     let mut at = from;
     while at < to {
@@ -1492,7 +1505,7 @@ fn unverified_pins(text: &str, tokens: &[Token], from: usize, to: usize, pins: &
         while is(tokens, word, "#") {
             let bracket = word + 1 + usize::from(is(tokens, word + 1, "!"));
             let attribute = group(tokens, bracket);
-            verified |= attribute.iter().any(|t| t.text == "verus_verify");
+            verified |= is(attribute, 1, "verus_verify");
             gated |= matches!(
                 attribute.get(1).map(|t| t.text.as_str()),
                 Some("cfg" | "cfg_attr")
@@ -1531,11 +1544,7 @@ fn unverified_pins(text: &str, tokens: &[Token], from: usize, to: usize, pins: &
             item_end(tokens, item_header(tokens, at))
         };
         let end = item_header(tokens, at).min(last);
-        let skipped = verified
-            || gated
-            || macro_call
-            || kind == "use"
-            || (kind == "mod" && is(tokens, end, ";"));
+        let skipped = verified || gated || macro_call || kind == "use";
         if kind == "mod" && is(tokens, end, "{") && !skipped {
             unverified_pins(text, tokens, end + 1, last, pins);
         } else if !skipped {
@@ -1551,6 +1560,39 @@ fn unverified_pins(text: &str, tokens: &[Token], from: usize, to: usize, pins: &
         }
         at = last + 1;
     }
+}
+
+/// The files of `files` whose items `unverified_pins` reads: each that holds verified code, and each module file
+/// declared (`mod x;`) by one of them, and so on down, since a child module reaches its parent's private items.
+fn unverified_files(files: &[(String, String)]) -> BTreeSet<String> {
+    let all: BTreeMap<&str, Vec<Token>> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), tokens(text)))
+        .collect();
+    let mut found: BTreeSet<String> = all
+        .iter()
+        .filter(|(_, tokens)| holds_verified_code(tokens))
+        .map(|(path, _)| (*path).to_owned())
+        .collect();
+    let mut pending: Vec<String> = found.iter().cloned().collect();
+    while let Some(file) = pending.pop() {
+        let tokens = &all[file.as_str()];
+        let directory = match file.rsplit_once('/') {
+            Some((dir, "mod.rs" | "lib.rs" | "main.rs")) => dir.to_owned(),
+            _ => file.trim_end_matches(".rs").to_owned(),
+        };
+        for k in (1..tokens.len()).filter(|k| is(tokens, k - 1, "mod") && is(tokens, k + 1, ";")) {
+            for child in [
+                format!("{directory}/{}.rs", tokens[k].text),
+                format!("{directory}/{}/mod.rs", tokens[k].text),
+            ] {
+                if all.contains_key(child.as_str()) && found.insert(child.clone()) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The path of the macro that token `at` calls (`a::b!(..)` at `b`), from its first segment; `None` when `at` calls none.
@@ -1681,6 +1723,11 @@ fn macro_origin_problems(files: &[(String, String)], verified: &[String]) -> Vec
         );
         for at in 0..tokens.len() {
             let line = tokens[at].line;
+            if is(tokens, at, "extern") && is(tokens, at + 1, "crate") && is(tokens, at + 3, "as") {
+                problems.push(format!(
+                    "{path}:{line}: an `extern crate` under another name"
+                ));
+            }
             if is(tokens, at, "#") && is(tokens, at + 1, "[") && is(tokens, at + 2, "macro_use") {
                 problems.push(format!(
                     "{path}:{line}: `#[macro_use]` brings in macros the scan does not read"
@@ -1691,6 +1738,13 @@ fn macro_origin_problems(files: &[(String, String)], verified: &[String]) -> Vec
                 use_bindings(tokens, at + 1, &[], &mut bindings);
                 for (named, bound) in bindings {
                     let root = named.first().map_or("", String::as_str);
+                    if roots.contains(&bound) && named != [bound.clone()] {
+                        problems.push(format!(
+                            "{path}:{line}: a `use` binds `{bound}`, a root macros may come from, to `{}`",
+                            named.join("::")
+                        ));
+                        continue;
+                    }
                     let renamed = named.last().is_some_and(|l| *l != bound) && bound != "*";
                     if renamed && called.contains(bound.as_str()) {
                         problems.push(format!(
@@ -1782,6 +1836,7 @@ fn divergence_scan(
 ) -> (Vec<String>, BTreeMap<(String, String), usize>) {
     let mut problems = Vec::new();
     let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let unverified = unverified_files(files);
     for (path, text) in files {
         let Some(krate) = verified.iter().find(|c| path.starts_with(&format!("{c}/"))) else {
             continue;
@@ -1798,7 +1853,7 @@ fn divergence_scan(
         for (what, line) in refused {
             problems.push(format!("{path}:{line}: {what}"));
         }
-        if holds_verified_code(&tokens) {
+        if unverified.contains(path) {
             unverified_pins(text, &tokens, 0, tokens.len(), &mut pins);
         }
         for (header, _) in pins {
@@ -2516,6 +2571,7 @@ fn each_unverified_item_of_a_file_with_verified_code_is_pinned_by_its_header_and
         vec![
             format!("unverified const N: u64 = {{ 1 }}; {}", lines(19, 19)),
             format!("unverified impl Drop for L {{ {}", lines(10, 12)),
+            format!("unverified mod m; {}", lines(2, 2)),
             format!("unverified pub fn f() {{}} {}", lines(14, 14)),
         ]
     );
@@ -2523,13 +2579,33 @@ fn each_unverified_item_of_a_file_with_verified_code_is_pinned_by_its_header_and
     let after = headers(&text.replace("self.leave_now();", "self.count.leave(1);"));
     assert_eq!(
         before.iter().filter(|h| after.contains(h)).count(),
-        2,
+        3,
         "{after:?}"
     );
     let after = headers(&format!("{text}pub fn sneak(c: &C) {{ c.leave(1) }}\n"));
-    assert_eq!(after.len(), 4, "{after:?}");
-    // A file with no verified code is not pinned item by item.
-    assert!(headers("impl Drop for L {\n    fn drop(&mut self) {}\n}\n").is_empty());
+    assert_eq!(after.len(), 5, "{after:?}");
+    // A file with no verified code is not pinned item by item, unless one that has some declares it as a module.
+    let child = "euhedral-data-structures/src/x/m.rs";
+    let plain = "pub fn sneak() {}\n";
+    let (_, uses) = divergence_scan(&one(child, plain), &verified);
+    assert!(uses.is_empty(), "{uses:?}");
+    let (_, uses) = divergence_scan(
+        &[
+            (file.to_owned(), text.to_owned()),
+            (child.to_owned(), plain.to_owned()),
+        ],
+        &verified,
+    );
+    assert!(
+        uses.contains_key(&(
+            child.to_owned(),
+            format!(
+                "unverified pub fn sneak() {{}} {}",
+                sha256(plain.trim_end().as_bytes())
+            )
+        )),
+        "{uses:?}"
+    );
 }
 
 #[test]
@@ -2554,6 +2630,9 @@ fn every_macro_of_a_file_verus_reads_comes_from_a_crate_the_scan_reads() {
         "pub use ::euhedral_hashing::*;\n",
         "#[macro_use]\nextern crate euhedral_hashing;\n",
         "fn g() { euhedral_hashing::flip!(1); }\n",
+        "fn g() { use euhedral_hashing as vstd; }\n",
+        "use euhedral_hashing::x::core;\n",
+        "extern crate euhedral_hashing as hashing;\n",
     ] {
         let files = vec![
             (
@@ -2589,6 +2668,15 @@ fn a_cfg_attr_that_sets_a_path_or_a_cfg_is_refused() {
     let fine = "#[cfg_attr(not(doc), allow(clippy::unused_unit, reason = \"x\"))]\nfn f() {}\n";
     let (problems, uses) =
         divergence_scan(&one("euhedral-data-structures/src/x.rs", fine), &verified);
+    // Under a negated Verus cfg a macro call keeps its hash; a module of aliases does not need one.
+    let plain = "#[cfg(not(verus_keep_ghost))]\nm!(a { 1 });\n";
+    let (_, pins) = divergence_scan(&one("euhedral-data-structures/src/x.rs", plain), &verified);
+    let hash = sha256(source_lines(plain, 1, 2).as_bytes());
+    assert!(
+        pins.keys()
+            .any(|(_, h)| h.starts_with("cfg ") && h.ends_with(&hash)),
+        "{pins:?}"
+    );
     assert!(
         problems.is_empty() && uses.len() == 1,
         "{problems:?} {uses:?}"

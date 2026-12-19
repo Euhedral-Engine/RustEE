@@ -23,7 +23,9 @@ every thread interleaving:
    itself (making one opens an invariant no count method may open).
 3. `count` returns the number of entries the count held at one point in its history, which is below 2^63. That point
    is no older than any entry the caller holds and has seen: given those entry tokens, `count` returns at least their
-   number, so a drain that holds no entry and reads `is_closed() && count() == 0` saw every entry gone.
+   number. Given proof of a close the caller has seen (from `is_closed`, say), that point is closed too, so a drain
+   that holds no entry and reads `is_closed()` and then `count() == 0` saw every entry gone after the close
+   (`drain_after_close_PASS.rs`; without the proof the claim fails, `drain_without_close_FAIL.rs`).
 4. `close_if_empty` returns `true` exactly when this call closed the count, which it does only from open and empty; a
    `false` means this call closed nothing, and it hands the caller's right to close if empty back. It never closes
    while the caller holds an entry or a proof of the close.
@@ -52,6 +54,8 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
   `verus_spec` attribute. In Verus builds a stub under the plain name, marked `external_body`, stands in for unverified
   callers (the `external_body` rows of `atomics::closable_count` in `scripts/verus/verus-vir-trusted.toml`); no build
   runs it. That a plain build compiles the same code is checked, not trusted: see the trust checks below.
+- `ClosableCount`'s `default` calls the verified `new` and nothing else. Verus does not check it: it is a trait method
+  whose specification Verus does not know.
 - `Leaving`'s `drop` calls the verified `leave_now`, and the compiler runs it once, also when the holder unwinds. Verus
   does not check it: it accepts only a `Drop` that opens no invariant ("a `Drop` implementation must be marked
   `opens_invariants none`"), and leaving opens the count's. `leave_now` is `no_unwind`, so the drop cannot unwind.
@@ -64,11 +68,15 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
   check it), and a guard is given only entries its holder entered, once each.
 - Fewer than 2^63 entries are in at once, and `CachePadded` hands back the value it wraps.
 - The code `tokenized_state_machine!` writes for the count's state machine, which Verus trusts by design.
+- `Leaving` is `Send` and not `Sync` in every build: it rests on vstd's invariant type, which is not `Sync`
+  (Verus accepts neither `Cell` nor vstd's marker as a field type without a trusted type specification). A compile
+  check in `tests/closable_count.rs` pins it.
 - Entry tokens (`CountMachine::entries_multiset`) are not objective: they are a vstd type, and only vstd or this
   crate's own types can be given the marker. A caller keeps them outside an `ObjectiveInvariant`, or in a guard.
 
 Every trusted item is listed with its reason in `tests/verus-trusted.toml` (by source file) and
-`scripts/verus/verus-vir-trusted.toml` (by module and item, as Verus checked the code). How these lists are checked is
+`scripts/verus/verus-vir-trusted.toml` (by module and item, as Verus checked the code); `default` and `drop` are the
+`[[unverified]]` rows of the first and the `external_fn` rows of the second. How these lists are checked is
 in [`docs/verus/trust-checks.md`](../docs/verus/trust-checks.md).
 
 ## Kept as tests, not proven
@@ -82,11 +90,13 @@ Install the Verus release named in `scripts/ci/verus-version` and run:
 
 ```sh
 cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
+cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
 python3 scripts/verus/probes.py
 ```
 
 The probes in `probes/cases/atomics/closable_count/` are verified callers in another crate, run with
 `--no-cheating`: the must-pass ones call every public method, also from inside an invariant of their own, and the
 must-fail ones try to forge entry tokens, leave without entering, give the count two equal namespaces, open the
-count's namespace around a call, read the count without a view, overclaim from `count`, leave through a kept guard,
+count's namespace around a call, read the count without a view, overclaim from `count`, claim a drain without a
+close, leave through a kept guard,
 or prove false from it.

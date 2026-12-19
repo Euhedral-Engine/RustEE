@@ -580,6 +580,11 @@ jobs:
       - name: Verify euhedral-weak-memory and euhedral-data-structures
         run: cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
 
+      # The same with the release profile: code under cfg(debug_assertions), in the crates or in a macro they call,
+      # differs between the two profiles, and a shipped build is a release one.
+      - name: Verify them as a release build compiles them
+        run: cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
+
       # Verus's VIR log of each crate: its code after macro expansion and name resolution, as Verus checked it. Each crate
       # is verified alone, as Verus writes every crate's log to the same file name.
       - name: Log what Verus checked
