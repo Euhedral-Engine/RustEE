@@ -909,9 +909,13 @@ impl ClosableCount {
             receipt@.count() == entries,
         opens_invariants [self.count_ns()]
     )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    // Not under rustdoc, so the documented API stays the plain one.
+    #[cfg_attr(
+        not(doc),
+        allow(
+            clippy::unused_unit,
+            reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+        )
     )]
     #[inline]
     pub fn leave(&self, entries: u64) {
@@ -933,9 +937,13 @@ impl ClosableCount {
         opens_invariants [self.count_ns(), self.authority_ns()]
         no_unwind
     )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    // Not under rustdoc, so the documented API stays the plain one.
+    #[cfg_attr(
+        not(doc),
+        allow(
+            clippy::unused_unit,
+            reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+        )
     )]
     pub fn close(&self) {
         let _closed = verus_exec_expr! { self.close_proved(Tracked(vs)) };
@@ -1077,9 +1085,13 @@ impl<'a> Leaving<'a> {
             receipt@.instance_id() == self.id(),
         opens_invariants [self.held_ns(), self.count_ns()]
     )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    // Not under rustdoc, so the documented API stays the plain one.
+    #[cfg_attr(
+        not(doc),
+        allow(
+            clippy::unused_unit,
+            reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+        )
     )]
     #[inline]
     pub fn leave_now(&self) {
@@ -1100,9 +1112,13 @@ impl<'a> Leaving<'a> {
         opens_invariants [self.held_ns()]
         no_unwind
     )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    // Not under rustdoc, so the documented API stays the plain one.
+    #[cfg_attr(
+        not(doc),
+        allow(
+            clippy::unused_unit,
+            reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+        )
     )]
     #[inline]
     pub fn keep(&self) {
