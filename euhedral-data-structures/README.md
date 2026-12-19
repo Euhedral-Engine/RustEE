@@ -173,11 +173,11 @@ Proven, for every thread interleaving:
 - Once closed it stays closed. A caller that holds proof of the close reads `true` from `is_closed` and `false` from `enter`.
 - An `enter` that returns `false` still counts until its `leave`; `enter` returns `true` exactly when the count it joined was open.
 - `count` returns the number of entries the count held at one point in its history, which is below 2^63, so it is never negative and does not include entries that had left by that point.
-- `close_if_empty` returns `true` exactly when it found the count open and empty, and then closes it; it never closes while the caller holds an entry or a proof of the close.
-- `leave` takes off exactly the entries its caller can show it entered, so leaving more than entered is impossible for verified callers.
+- `close_if_empty` returns `true` exactly when this call closed the count, which it does only from open and empty; a `false` means this call closed nothing. It never closes while the caller holds an entry or a proof of the close.
+- `leave` takes off exactly the entries its caller can show it entered, so leaving more than entered is impossible for verified callers. Where Verus builds the crate, the methods that take and return these proofs (`ClosableCount::leave_proved`, `Leaving::add_proved` and the rest named `*_proved`) are public, with the `CountMachine` whose tokens they carry, so verified code in other crates gets this too; the plain build does not have them.
 
 Trusted, not proven:
-- The caller's rules: it leaves at most what it entered (debug builds check it), adds to a guard only entries it entered, once each, and fewer than 2^63 entries are in at once. The public methods, which have no caller proof to take these from, give the proof what it asks of a caller by assumption.
+- The caller's rules: it leaves at most what it entered (debug builds check it), adds to a guard only entries it entered, once each, and fewer than 2^63 entries are in at once. The plain public methods, which have no caller proof to take these from, give the proof what it asks of a caller by assumption.
 - `CachePadded` hands back the value it wraps, and a dropped guard runs `drop` once.
 - The specifications of the atomics, listed in `euhedral-weak-memory/tests/verus-trusted.toml` and checked by `cargo test -p euhedral-hashing --test verus_trust`. They follow the RC11 memory model, which forbids load buffering; rustc and LLVM do not promise that on AArch64, so a proof that relied on it would not be covered, and the scan counts every `Ordering::Relaxed` in the verified files.
 
