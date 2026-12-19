@@ -34,7 +34,8 @@ class CheckVerified(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_a_crate_with_errors_or_nothing_verified_fails(self):
-        text = VERIFIED.read_text().replace("16 verified, 0 errors", "16 verified, 2 errors").replace("54 verified", "0 verified")
+        text = VERIFIED.read_text().replace("16 verified, 0 errors", "16 verified, 2 errors")
+        text = text.replace("54 verified", "0 verified")
         found = check_verified.problems(text, REQUIRED)
         self.assertEqual(found, ["euhedral-weak-memory: 2 errors", "euhedral-data-structures: verified nothing"])
 
@@ -53,7 +54,8 @@ class CheckVerified(unittest.TestCase):
             "verification results:: 7 verified, 0 errors\n    Checking euhedral-weak-memory v0.1.0 (/src/w)\n"
             "verification results:: 8 verified, 0 errors\n"
         )
-        self.assertEqual(check_verified.results(text, REQUIRED[:2])[0], {"vstd": (7, 0), "euhedral-weak-memory": (8, 0)})
+        found = check_verified.results(text, REQUIRED[:2])[0]
+        self.assertEqual(found, {"vstd": (7, 0), "euhedral-weak-memory": (8, 0)})
 
     def test_colored_output_is_read(self):
         text = VERIFIED.read_text().replace("    Checking ", "\x1b[32m    Checking\x1b[0m ")

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Fails unless the output of `cargo verus verify` shows Verus verified each required crate (docs/verus/trust-checks.md).
+"""Fails unless the output of `cargo verus verify` shows Verus verified each required crate.
+
+(See docs/verus/trust-checks.md.)
 
 Cargo prints a `Checking <crate> v<version>` line when it starts a crate, and Verus prints `verification results:: N
-verified, M errors` once it has verified it. A run that only compiled the crates (Verus's driver variables lost on the
-way to `rust_verify`) exits 0 and prints no such line, so the exit status alone proves nothing. This fails when a required
-crate has no results line, has errors or verified nothing, or when the output holds more results lines than crates.
+verified, M errors` once it has verified it. A run that only compiled the crates (Verus's driver variables lost on
+the way to `rust_verify`) exits 0 and prints no such line, so the exit status alone proves nothing. This fails when a
+required crate has no results line, has errors or verified nothing, or when the output holds more results lines than
+crates.
 
 Usage: check_verified.py <output file> <crate>...
 """
@@ -40,7 +43,8 @@ def problems(text, required):
     found, count = results(text, required)
     out = []
     if count != len(required):
-        out.append(f"{count} verification results lines, {len(required)} expected (one per crate: {', '.join(required)})")
+        names = ", ".join(required)
+        out.append(f"{count} verification results lines, {len(required)} expected (one per crate: {names})")
     for crate in required:
         if crate not in found:
             out.append(f"{crate}: no verification results line, so Verus did not verify it")
