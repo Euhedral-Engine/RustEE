@@ -3,12 +3,14 @@
 
 use std::path::PathBuf;
 
-/// Layer 0 holds hashing (`euhedral-hashing`, zero workspace dependencies); layer 1 holds the
+/// Layer 0 holds hashing (`euhedral-hashing`) and the weak-memory specifications (`euhedral-weak-memory`), neither with a
+/// workspace dependency; layer 1 holds the
 /// lock-free data structures (`euhedral-data-structures`, which uses `euhedral-hashing` for
 /// `U32SlotMap`); layer 2 holds the hardware utilities (which use the data structures' lifecycle
 /// locks). Each higher layer builds only on layers below it.
 const LAYERS: &[(&str, u8)] = &[
     ("euhedral-hashing", 0),
+    ("euhedral-weak-memory", 0),
     ("euhedral-data-structures", 1),
     ("euhedral-hardware-utils", 2),
     ("euhedral-core", 3),

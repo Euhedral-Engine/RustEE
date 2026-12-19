@@ -1,0 +1,24 @@
+// Derived from source/vstd/thread_view.rs in the Verus project (https://github.com/verus-lang/verus), branch `irc11`, commit d2b273e8.
+// License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
+// Changes: the auto trait and its negative impls, split out so a plain build never parses the unstable syntax; the impls for
+// the legacy cell permission and the raw byte permission were added.
+//! Rustc-only parts of the objectivity check: the auto trait and the types that never satisfy it.
+//! Compiled only for Verus, so a plain build never parses the unstable syntax.
+use crate::thread_view::{AcquireViewSeen, ReleaseViewSeen, ViewSeen};
+
+pub unsafe auto trait Objective {}
+
+impl !Objective for ViewSeen {
+
+}
+impl !Objective for AcquireViewSeen {
+
+}
+impl !Objective for ReleaseViewSeen {
+
+}
+impl<T: ?Sized> !Objective for vstd::cell::pcell::PointsTo<T> {}
+impl<T> !Objective for vstd::cell::pcell_maybe_uninit::PointsTo<T> {}
+impl<T> !Objective for vstd::raw_ptr::PointsTo<T> {}
+impl<V> !Objective for vstd::cell::PointsTo<V> {}
+impl !Objective for vstd::raw_ptr::PointsToRaw {}

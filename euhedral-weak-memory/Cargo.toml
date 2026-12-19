@@ -1,0 +1,18 @@
+[package]
+name = "euhedral-weak-memory"
+version = "0.1.0"
+edition = "2024"
+description = "Verus specifications of weak-memory atomics, so proofs can keep release/acquire and relaxed orderings"
+readme = "README.md"
+license = "Apache-2.0 AND MIT"
+# The probe suite is a separate workspace that only Verus builds; the workspace-level scans live in `euhedral-hashing`.
+exclude = ["probes"]
+
+[dependencies]
+vstd = "=0.0.0-2026-12-13-1030"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)", "cfg(verus_keep_ghost_body)"] }
+
+[package.metadata.verus]
+verify = true
