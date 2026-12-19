@@ -1813,13 +1813,14 @@ fn each_objective_impl_is_counted_by_the_type_it_is_for() {
     let file = "euhedral-weak-memory/src/x.rs";
     let listed = "unsafe impl<T> Objective for Plain<T> {}\nimpl !Objective for View {}\n";
     let manifest = "[[objective_for]]\nfile = \"euhedral-weak-memory/src/x.rs\"\nitem = \"Plain < T >\"\ncount = 1\n\
-                    reason = \"r\"\n[[trusted]]\nfile = \"euhedral-weak-memory/src/x.rs\"\npattern = \"objective_impl\"\n\
-                    count = 1\nitems = \"i\"\nreason = \"r\"\ntest = \"t\"\n";
+                    reason = \"r\"\n[[trusted]]\nfile = \"euhedral-weak-memory/src/x.rs\"\n\
+                    pattern = \"objective_impl\"\ncount = 1\nitems = \"i\"\nreason = \"r\"\ntest = \"t\"\n";
     let entries = parse_manifest(manifest).unwrap().trusted;
     let (_, uses) = scan(&one(file, listed));
     assert_eq!(manifest_problems(&entries, &uses), Vec::<String>::new());
     // The same count of impls in the file, for another type: only the type tells them apart.
-    let swapped = "use a::Objective as Obj;\nunsafe impl<T> Obj for Holds<T> where T: Sized {}\nimpl !Objective for View {}\n";
+    let swapped = "use a::Objective as Obj;\nunsafe impl<T> Obj for Holds<T> where T: Sized {}\n\
+                   impl !Objective for View {}\n";
     let (_, uses) = scan(&one(file, swapped));
     let problems = manifest_problems(&entries, &uses);
     assert_eq!(problems.len(), 2, "{problems:?}");

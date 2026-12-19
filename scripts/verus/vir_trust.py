@@ -21,10 +21,11 @@ Spelling does not matter here: a renamed import, a path in angle brackets, a cal
 reach the VIR as the item they resolve to. The inventory lists `crate`, `module`, `pattern` and `count` (and a
 `reason`) for every pair with a use, and `items`, the count held by each item of the module (by its name), for every
 pattern but `objective_impl`, whose impls the VIR names only by number. The check fails on a use it does not list, on
-a listed count that differs, on a listed pair with no use and on a use moved from one item of a module to another. It fails closed: the crates it checks are those the inventory names, those with a
-directory in the log directory and every workspace member whose manifest sets `[package.metadata.verus] verify = true`;
-a crate whose log is missing or holds none of the crate's own functions fails, and so does a crate with no row in the
-inventory, so neither a run that did not write a log nor a newly verified crate can pass unseen.
+a listed count that differs, on a listed pair with no use and on a use moved from one item of a module to another.
+It fails closed: the crates it checks are those the inventory names, those with a directory in the log directory and
+every workspace member whose manifest sets `[package.metadata.verus] verify = true`; a crate whose log is missing or
+holds none of the crate's own functions fails, and so does a crate with no row in the inventory, so neither a run that
+did not write a log nor a newly verified crate can pass unseen.
 
 What VIR does not show stays with the text scan (tests/verus_trust.rs): code marked `#[verifier::external]`, which
 Verus skips, the source a vendored file pins, what an external body holds, and which type each `Objective` impl is for.
