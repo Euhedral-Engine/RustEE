@@ -1563,7 +1563,7 @@ fn unverified_pins(text: &str, tokens: &[Token], from: usize, to: usize, pins: &
 }
 
 /// The files of `files` whose items `unverified_pins` reads: each that holds verified code, and each module file
-/// declared (`mod x;`) by one of them, and so on down, since a child module reaches its parent's private items.
+/// declared (`mod x;`, also inside an inline module) by one of them, and so on down, since a child module reaches its parent's private items.
 fn unverified_files(files: &[(String, String)]) -> BTreeSet<String> {
     let all: BTreeMap<&str, Vec<Token>> = files
         .iter()
@@ -1581,10 +1581,25 @@ fn unverified_files(files: &[(String, String)]) -> BTreeSet<String> {
             Some((dir, "mod.rs" | "lib.rs" | "main.rs")) => dir.to_owned(),
             _ => file.trim_end_matches(".rs").to_owned(),
         };
-        for k in (1..tokens.len()).filter(|k| is(tokens, k - 1, "mod") && is(tokens, k + 1, ";")) {
+        // The inline modules (`mod inner { .. }`) around a token, by name and the index of their closing brace: a
+        // `mod x;` in one names a file under the inline modules' folders.
+        let mut inline: Vec<(&str, usize)> = Vec::new();
+        for k in 1..tokens.len() {
+            inline.retain(|&(_, end)| end > k);
+            if !is(tokens, k - 1, "mod") {
+                continue;
+            }
+            if is(tokens, k + 1, "{") {
+                inline.push((tokens[k].text.as_str(), k + group(tokens, k + 1).len()));
+                continue;
+            }
+            if !is(tokens, k + 1, ";") {
+                continue;
+            }
+            let folder: String = inline.iter().map(|(name, _)| format!("/{name}")).collect();
             for child in [
-                format!("{directory}/{}.rs", tokens[k].text),
-                format!("{directory}/{}/mod.rs", tokens[k].text),
+                format!("{directory}{folder}/{}.rs", tokens[k].text),
+                format!("{directory}{folder}/{}/mod.rs", tokens[k].text),
             ] {
                 if all.contains_key(child.as_str()) && found.insert(child.clone()) {
                     pending.push(child);
@@ -1692,10 +1707,140 @@ fn use_bindings(
     at + 1
 }
 
+/// The attributes a file Verus reads may name by one segment: Rust's built-in ones (`macro_use` is refused on its
+/// own), Verus's, and those
+/// `tokenized_state_machine!` reads. Any other is an attribute macro of some crate, which the scan does not read.
+const ATTRIBUTES: &[&str] = &[
+    "allow",
+    "warn",
+    "deny",
+    "forbid",
+    "expect",
+    "cfg",
+    "cfg_attr",
+    "doc",
+    "inline",
+    "cold",
+    "must_use",
+    "track_caller",
+    "repr",
+    "path",
+    "macro_export",
+    "macro_use",
+    "feature",
+    "derive",
+    "deprecated",
+    "non_exhaustive",
+    "test",
+    "verus_verify",
+    "verus_spec",
+    "trigger",
+    "auto",
+    "inductive",
+    "invariant",
+    "sharding",
+];
+
+/// The derives a file Verus reads may name by one segment: Rust's built-in ones.
+const DERIVES: &[&str] = &[
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "Hash",
+    "PartialOrd",
+    "Ord",
+];
+
+/// The tool roots an attribute path of a file Verus reads may start with, beside the macro roots.
+const ATTRIBUTE_TOOLS: &[&str] = &["verifier", "clippy", "rustfmt"];
+
+/// The path at `at` (`a::b::c`) and the token after it.
+fn path_at(tokens: &[Token], mut at: usize) -> (Vec<&str>, usize) {
+    let mut path = Vec::new();
+    while tokens
+        .get(at)
+        .is_some_and(|t| t.text.starts_with(is_ident_start))
+    {
+        path.push(tokens[at].text.as_str());
+        if !is(tokens, at + 1, "::") {
+            return (path, at + 1);
+        }
+        at += 2;
+    }
+    (path, at)
+}
+
+/// The token ranges between the top-level commas of the group that opens at `open`.
+fn comma_parts(tokens: &[Token], open: usize) -> Vec<(usize, usize)> {
+    let end = open + group(tokens, open).len() - 1;
+    let (mut parts, mut from, mut depth) = (Vec::new(), open + 1, 0_i32);
+    for (k, token) in tokens.iter().enumerate().take(end).skip(open + 1) {
+        match token.text.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth -= 1,
+            "," if depth == 0 => {
+                parts.push((from, k));
+                from = k + 1;
+            }
+            _ => {}
+        }
+    }
+    if from < end {
+        parts.push((from, end));
+    }
+    parts
+}
+
+/// The attributes, and separately the derives, the attribute at `at` (`#[..]` or `#![..]`) names, with those a
+/// `cfg_attr` in it applies.
+fn attribute_names<'a>(
+    tokens: &'a [Token],
+    at: usize,
+    names: &mut Vec<Vec<&'a str>>,
+    derives: &mut Vec<Vec<&'a str>>,
+) {
+    fn named<'a>(
+        tokens: &'a [Token],
+        at: usize,
+        names: &mut Vec<Vec<&'a str>>,
+        derives: &mut Vec<Vec<&'a str>>,
+    ) {
+        let (path, after) = path_at(tokens, at);
+        if path.is_empty() {
+            return;
+        }
+        let open = is(tokens, after, "(");
+        if open && path == ["cfg_attr"] {
+            for (from, _) in comma_parts(tokens, after).into_iter().skip(1) {
+                named(tokens, from, names, derives);
+            }
+        } else if open && path == ["derive"] {
+            derives.extend(
+                comma_parts(tokens, after)
+                    .into_iter()
+                    .map(|(from, _)| path_at(tokens, from).0),
+            );
+        }
+        names.push(path);
+    }
+    let open = if is(tokens, at + 1, "!") {
+        at + 2
+    } else {
+        at + 1
+    };
+    if is(tokens, at, "#") && is(tokens, open, "[") {
+        named(tokens, open + 1, names, derives);
+    }
+}
+
 /// Where the macros of the files Verus reads come from, so none of them is a macro the scan does not read under a name
 /// it trusts: each must be Rust's, Verus's, or one a verified crate defines (and the divergence scan pins). Refused in
 /// those files: `#[macro_use]`; a `use` that binds a name some of them call as a macro under another name; a glob
-/// import, a `use` of a name called as a macro, or a macro called by path, from any other root.
+/// import, a `use` of a name called as a macro, or a macro called by path, from any other root; and an attribute or a
+/// derive by one segment that is not a built-in one (`ATTRIBUTES`, `DERIVES`), or by a path from any other root.
 fn macro_origin_problems(files: &[(String, String)], verified: &[String]) -> Vec<String> {
     let read: Vec<(&String, Vec<Token>)> = files
         .iter()
@@ -1706,12 +1851,14 @@ fn macro_origin_problems(files: &[(String, String)], verified: &[String]) -> Vec
         })
         .map(|(path, text)| (path, tokens(text)))
         .collect();
-    let called: BTreeSet<&str> = read
+    let mut called: BTreeSet<&str> = read
         .iter()
         .flat_map(|(_, tokens)| {
             (0..tokens.len()).filter_map(|at| macro_call_path(tokens, at)?.last().copied())
         })
         .collect();
+    // An attribute or derive by one segment could be a macro a `use` brought in under that name.
+    called.extend(ATTRIBUTES.iter().chain(DERIVES));
     let mut problems = Vec::new();
     for (path, tokens) in &read {
         let mut roots: BTreeSet<String> = MACRO_ROOTS.iter().map(|r| (*r).to_owned()).collect();
@@ -1757,6 +1904,26 @@ fn macro_origin_problems(files: &[(String, String)], verified: &[String]) -> Vec
                         problems.push(format!(
                             "{path}:{line}: `use {}` can bring a macro from `{root}`, which the scan does not read",
                             named.join("::")
+                        ));
+                    }
+                }
+            }
+            let (mut names, mut derives) = (Vec::new(), Vec::new());
+            attribute_names(tokens, at, &mut names, &mut derives);
+            for (kind, paths, known) in [
+                ("attribute", names, ATTRIBUTES),
+                ("derive", derives, DERIVES),
+            ] {
+                for name in paths {
+                    let fine = match name.as_slice() {
+                        [one] => known.contains(one),
+                        [root, ..] => roots.contains(*root) || ATTRIBUTE_TOOLS.contains(root),
+                        [] => true,
+                    };
+                    if !fine {
+                        problems.push(format!(
+                            "{path}:{line}: the {kind} `{}` is a macro the scan does not read",
+                            name.join("::")
                         ));
                     }
                 }
@@ -2584,28 +2751,30 @@ fn each_unverified_item_of_a_file_with_verified_code_is_pinned_by_its_header_and
     );
     let after = headers(&format!("{text}pub fn sneak(c: &C) {{ c.leave(1) }}\n"));
     assert_eq!(after.len(), 5, "{after:?}");
-    // A file with no verified code is not pinned item by item, unless one that has some declares it as a module.
-    let child = "euhedral-data-structures/src/x/m.rs";
+    // A file with no verified code is not pinned item by item, unless one that has some declares it as a module, also
+    // from inside an inline module.
     let plain = "pub fn sneak() {}\n";
-    let (_, uses) = divergence_scan(&one(child, plain), &verified);
-    assert!(uses.is_empty(), "{uses:?}");
-    let (_, uses) = divergence_scan(
-        &[
-            (file.to_owned(), text.to_owned()),
+    let nested = format!("{text}mod outer {{\n    mod deep;\n}}\n");
+    for (parent, child) in [
+        (text.to_owned(), "euhedral-data-structures/src/x/m.rs"),
+        (nested, "euhedral-data-structures/src/x/outer/deep.rs"),
+    ] {
+        let (_, uses) = divergence_scan(&one(child, plain), &verified);
+        assert!(uses.is_empty(), "{uses:?}");
+        let files = [
+            (file.to_owned(), parent),
             (child.to_owned(), plain.to_owned()),
-        ],
-        &verified,
-    );
-    assert!(
-        uses.contains_key(&(
-            child.to_owned(),
-            format!(
-                "unverified pub fn sneak() {{}} {}",
-                sha256(plain.trim_end().as_bytes())
-            )
-        )),
-        "{uses:?}"
-    );
+        ];
+        let (_, uses) = divergence_scan(&files, &verified);
+        let pin = format!(
+            "unverified pub fn sneak() {{}} {}",
+            sha256(plain.trim_end().as_bytes())
+        );
+        assert!(
+            uses.contains_key(&(child.to_owned(), pin)),
+            "{child}: {uses:?}"
+        );
+    }
 }
 
 #[test]
@@ -2617,7 +2786,8 @@ fn every_macro_of_a_file_verus_reads_comes_from_a_crate_the_scan_reads() {
     ];
     let fine = "use vstd::prelude::*;\nuse euhedral_weak_memory::objective_tokens;\nuse crate::queues::shim as loom;\n\
                 use other::Thing;\nmod erased {}\nuse erased::*;\nfn f() { debug_assert!(true); objective_tokens!(M {}); \
-                vstd::open_local_invariant!(x); $crate::m!(); }\n";
+                vstd::open_local_invariant!(x); $crate::m!(); }\n#[derive(Clone, core::fmt::Debug)]\n\
+                #[cfg_attr(not(doc), allow(x), inline)]\n#[verifier::external_body]\n#[clippy::msrv = \"1\"]\nfn g() {}\n";
     assert_eq!(
         macro_origin_problems(&one(file, fine), &verified),
         Vec::<String>::new()
@@ -2633,6 +2803,12 @@ fn every_macro_of_a_file_verus_reads_comes_from_a_crate_the_scan_reads() {
         "fn g() { use euhedral_hashing as vstd; }\n",
         "use euhedral_hashing::x::core;\n",
         "extern crate euhedral_hashing as hashing;\n",
+        "#[derive(serde::Serialize)]\nstruct S;\n",
+        "#[derive(Clone, Serialize)]\nstruct S;\n",
+        "#[euhedral_hashing::flip]\nfn h() {}\n",
+        "#[cfg_attr(not(doc), twist)]\nfn h() {}\n",
+        "#![cfg_attr(all(), derive(Twist))]\n",
+        "use euhedral_hashing::Clone;\n",
     ] {
         let files = vec![
             (

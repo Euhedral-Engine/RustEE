@@ -17,16 +17,19 @@
   for an inner attribute), a `[[macro_rules]]` row by name and the SHA-256 of the definition, a `[[macro_call]]` row by
   the called path. In a file that also holds verified code (a `verus!` block or a `#[verus_verify]` item), each other
   item that is outside `verus!` and lacks `#[verus_verify]` (Verus compiles it and does not verify it, as with the
-  count's `Default` and the guard's `Drop`) is an `[[unverified]]` row: its header and the SHA-256 of the whole item. A `mod x;` is such an item, and the file it
-  names is read the same way, since a child module reaches its parent's private items.
-  Anything unlisted fails, and so does a gated item or a macro whose text changed, so each new or
+  count's `Default` and the guard's `Drop`) is an `[[unverified]]` row: its header and the SHA-256 of the whole item. A `mod x;` is
+  such an item, and the file it names (under the folders of any inline modules around it) is read the same way, since
+  a child module reaches its parent's private items. Anything unlisted fails, and so does a gated item or a macro whose text changed, so each new or
   edited difference between the builds is reviewed. A `cfg_attr` that sets a `path` or a `cfg` is refused (the item
   would not be what its header shows), and so are a build script in such a crate and a `verus` feature that turns on
   more than optional dependencies and the `verus` feature of another verified crate. Every macro these files call
   must come from Rust's crates, Verus's, or a verified crate (whose `macro_rules!` the scan pins): it refuses
   `#[macro_use]`, an `extern crate` under another name, a `use` that binds one of those crates' names to another
   path, a `use` that binds a name the files call as a macro under another name, and a glob import, a `use` of
-  a called macro name or a macro call by path whose root is any other crate. It reads source text: a dependency built
+  a called macro name or a macro call by path whose root is any other crate. Attribute macros and derives are macros
+  too: an attribute or derive named by one segment must be one of Rust's or Verus's built-in ones (the `ATTRIBUTES`
+  and `DERIVES` lists, which a `use` from another crate may not shadow), and one named by a path must start at an
+  allowed root or a tool (`verifier`, `clippy`, `rustfmt`). It reads source text: a dependency built
   differently is outside it. What a macro writes under `cfg(debug_assertions)` differs between the profiles, so the CI
   `verus` job verifies both crates twice, with the dev profile and with `--release`.
 - `scripts/verus/verus-vir-trusted.toml` lists the same trust by module, as Verus saw the code after macro expansion and name
