@@ -1,6 +1,6 @@
 # How the trust is checked
 
-Proven code is validated at its edges and trusted inside. The workspace test `verus_trust` (`tests/verus_trust.rs`,
+Proven code is validated at its edges and trusted inside. The workspace test `verus_trust` (`tests/verus_trust/`,
 run by `cargo test -p euhedral-hashing --test verus_trust`) checks the axioms below, each the simplest way that is
 sound: it accepts a short allowed set and refuses the rest, so it may refuse harmless code (a reviewed change to a list
 fixes that) but accepts nothing outside the lists. Each failure names its axiom. `tests/verus-trusted.toml` classes

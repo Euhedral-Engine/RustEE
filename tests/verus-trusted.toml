@@ -1,6 +1,6 @@
 # The trusted base of the Verus proofs: every use of a construct that adds trust (an assumption, an axiom, an
 # external specification, an objective declaration) outside the Verus-checked code, one table per file and
-# pattern with the count of uses. tests/verus_trust.rs fails on a use that is not listed and on an entry that
+# pattern with the count of uses. tests/verus_trust/ fails on a use that is not listed and on an entry that
 # lists more than exists, and checks the pinned hash of each vendored file. Change it only with a reason a reviewer can read.
 # A [[plain_only]] table lists an item only a plain build compiles, and an [[objective_for]] table the type of an
 # `Objective` impl, each by its header (its tokens joined by spaces).

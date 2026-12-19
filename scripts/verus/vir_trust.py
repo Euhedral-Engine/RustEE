@@ -29,7 +29,7 @@ every workspace member whose manifest sets `[package.metadata.verus] verify = tr
 holds none of the crate's own functions fails, and so does a crate with no row in the inventory, so neither a run that
 did not write a log nor a newly verified crate can pass unseen.
 
-What VIR does not show stays with the text scan (tests/verus_trust.rs): code marked `#[verifier::external]`, which
+What VIR does not show stays with the text scan (tests/verus_trust/): code marked `#[verifier::external]`, which
 Verus skips, the source a vendored file pins, what an external body holds, and which type each `Objective` impl is for.
 
 Usage: vir_trust.py <log dir>   (the directory that holds one directory per crate, named as in the inventory)
