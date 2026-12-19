@@ -327,8 +327,8 @@ fn trust_uses(tokens: &[Token], verus_names: &BTreeSet<String>) -> Vec<(&'static
             found.push(("conjure_entries", line));
         }
         // Code that only Verus or only a plain build compiles: each `verus_keep_ghost` and `feature = "verus"`, in a
-        // `cfg`, `cfg_attr` or `cfg!`. What the plain build ships beside a verified twin is checked by
-        // `cfg_problems`; the count keeps a new gate from slipping in unseen.
+        // `cfg`, `cfg_attr` or `cfg!`. What only the plain build compiles is checked by `cfg_problems`
+        // and listed by its header; the count keeps a new gate from slipping in unseen.
         if word == "verus_keep_ghost" || word == "@verus" {
             found.push(("verus_cfg", line));
         }
@@ -563,16 +563,20 @@ struct Manifest {
     vendored: Vec<Pin>,
 }
 
-/// Reads the manifest: `[[trusted]]` and `[[vendored]]` tables of `key = "text"` and `count = N` lines, and nothing else.
+/// Reads the manifest: `[[trusted]]`, `[[plain_only]]` and `[[vendored]]` tables of `key = "text"` and `count = N`
+/// lines, and nothing else. A `[[plain_only]]` table (`file`, `item`, `count`, `reason`) lists an item only a plain build
+/// compiles by its header, as the entry of pattern `plain_only <header>`.
 fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
     let mut in_pin = false;
+    let mut plain = false;
     for (number, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line == "[[trusted]]" {
+        if line == "[[trusted]]" || line == "[[plain_only]]" {
+            plain = line == "[[plain_only]]";
             manifest.trusted.push(Entry::default());
             in_pin = false;
             continue;
@@ -614,12 +618,16 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
             .ok_or(format!("{at}: `{key}` is not a quoted string"))?;
+        if plain && key == "item" {
+            entry.pattern = format!("{PLAIN_ONLY} {text}");
+            continue;
+        }
         let field = match key {
             "file" => &mut entry.file,
-            "pattern" => &mut entry.pattern,
-            "items" => &mut entry.items,
+            "pattern" if !plain => &mut entry.pattern,
+            "items" if !plain => &mut entry.items,
             "reason" => &mut entry.reason,
-            "test" => &mut entry.test,
+            "test" if !plain => &mut entry.test,
             _ => return Err(format!("{at}: unknown key `{key}`")),
         };
         *field = text.to_owned();
@@ -781,7 +789,8 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
     let mut listed: BTreeMap<(String, String), usize> = BTreeMap::new();
     for e in entries {
         let key = (e.file.clone(), e.pattern.clone());
-        if !TRUST_PATTERNS.contains(&e.pattern.as_str()) {
+        let plain = e.pattern.starts_with(PLAIN_ONLY);
+        if !plain && !TRUST_PATTERNS.contains(&e.pattern.as_str()) {
             problems.push(format!("{}: unknown pattern `{}`", e.file, e.pattern));
         }
         for (name, value) in [
@@ -789,7 +798,7 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
             ("reason", &e.reason),
             ("test", &e.test),
         ] {
-            if value.trim().is_empty() {
+            if value.trim().is_empty() && !(plain && name != "reason") {
                 problems.push(format!("{} `{}`: no {name}", e.file, e.pattern));
             }
         }
@@ -1028,12 +1037,8 @@ fn verus_names(files: &[Vec<Token>]) -> BTreeSet<String> {
     }
 }
 
-/// The modules a plain build gets in place of a Verus-only one, which may hold only `type X = ();` aliases (and
-/// modules of them): (file, module name).
-const ERASED_MODULES: &[(&str, &str)] = &[(
-    "euhedral-data-structures/src/atomics/closable_count.rs",
-    "erased",
-)];
+/// The pattern under which the scan counts an item that only a plain build compiles, by its header.
+const PLAIN_ONLY: &str = "plain_only";
 
 /// Whether a cfg predicate (the tokens of its group) names Verus: `verus_keep_ghost` or `feature = "verus"`.
 fn names_verus(predicate: &[Token]) -> bool {
@@ -1049,15 +1054,6 @@ fn negates_verus(predicate: &[Token]) -> bool {
             && is(predicate, k + 1, "(")
             && names_verus(group(predicate, k + 1))
     })
-}
-
-/// The `fn` names defined in `tokens`.
-fn fn_names(tokens: &[Token]) -> Vec<&str> {
-    (0..tokens.len())
-        .filter(|k| tokens[*k].text == "fn")
-        .filter_map(|k| tokens.get(k + 1).map(|t| t.text.as_str()))
-        .filter(|name| name.starts_with(is_ident_start))
-        .collect()
 }
 
 /// Whether the tokens are only `type X = ();` aliases and modules of them.
@@ -1093,12 +1089,17 @@ fn only_unit_aliases(body: &[Token]) -> bool {
     true
 }
 
-/// What a file gates on Verus that a plain build could ship in place of verified code: `cfg!` of Verus, a whole file
-/// that only a plain build compiles, and an item or statement under a negated Verus cfg other than a `use`, a macro
-/// call, an impl or a trait with no verified twin, and the listed modules of unit aliases. A `fn` (or an impl or module
-/// that defines one) has a verified twin when the file defines a `fn` of the same name outside it.
-fn cfg_problems(file: &str, tokens: &[Token]) -> Vec<(String, usize)> {
+/// What a file gates on Verus so that a plain build would run code Verus never checked.
+///
+/// Returns the problems, which no manifest entry can allow, and the header of each item only a plain build compiles,
+/// which the manifest must list by file and header (a `[[plain_only]]` table). Refused outright: `cfg!` of Verus, a
+/// `cfg_attr` that applies only in a plain build, a whole file only a plain build compiles, a `fn` anywhere in an item
+/// under a negated Verus cfg (a plain-only function, method or closure has no proof whatever file holds its verified
+/// twin, so none is allowed rather than matching twins), a module under one that holds anything but `type X = ();`
+/// aliases, and any item but a `use`, a module, an impl, a trait or a macro call.
+fn cfg_problems(tokens: &[Token]) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
     let mut found = Vec::new();
+    let mut plain_only = Vec::new();
     for at in 0..tokens.len() {
         let line = tokens[at].line;
         if is(tokens, at, "cfg") && is(tokens, at + 1, "!") && names_verus(group(tokens, at + 2)) {
@@ -1113,7 +1114,17 @@ fn cfg_problems(file: &str, tokens: &[Token]) -> Vec<(String, usize)> {
         let inner = is(tokens, at + 1, "!");
         let bracket = at + 1 + usize::from(inner);
         let attribute = group(tokens, bracket);
-        if !is(tokens, bracket, "[") || !is(attribute, 1, "cfg") || !negates_verus(attribute) {
+        if !is(tokens, bracket, "[") || !negates_verus(attribute) {
+            continue;
+        }
+        if is(attribute, 1, "cfg_attr") {
+            found.push((
+                "a `cfg_attr` that only a plain build applies".to_owned(),
+                line,
+            ));
+            continue;
+        }
+        if !is(attribute, 1, "cfg") {
             continue;
         }
         if inner {
@@ -1130,10 +1141,10 @@ fn cfg_problems(file: &str, tokens: &[Token]) -> Vec<(String, usize)> {
                 k += group(tokens, k).len();
             }
         }
+        let start = k;
         while ["unsafe", "async", "extern", "default"]
             .iter()
             .any(|q| is(tokens, k, q))
-            || (is(tokens, k, "const") && is(tokens, k + 1, "fn"))
         {
             k += 1;
         }
@@ -1146,41 +1157,35 @@ fn cfg_problems(file: &str, tokens: &[Token]) -> Vec<(String, usize)> {
         } else {
             &tokens[k..end.min(tokens.len())]
         };
+        let header = tokens[start..end.min(tokens.len())]
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         let macro_call = is(tokens, k + 1, "!") && kind.starts_with(is_ident_start);
-        let name = tokens.get(k + 1).map_or("", |t| t.text.as_str());
-        let erased = kind == "mod"
-            && ERASED_MODULES.contains(&(file, name))
-            && is(item, 2, "{")
-            && only_unit_aliases(&item[3..item.len() - 1]);
-        let refused = match kind {
-            "use" | "impl" | "trait" | "fn" => None,
-            "mod" if erased => None,
-            "mod" => Some(format!(
-                "module `{name}`, which is not a listed module of unit aliases"
-            )),
-            _ if macro_call => None,
-            _ => Some(format!(
-                "`{kind}`, which is neither a `use`, a macro call, a listed module, an impl nor a fn"
-            )),
+        let refused = if item.iter().any(|t| t.text == "fn") {
+            Some(format!(
+                "`{header}`, which defines a function: a plain build would run code Verus never checked"
+            ))
+        } else if kind == "mod"
+            && !(is(item, 2, "{") && only_unit_aliases(&item[3..item.len() - 1]))
+        {
+            Some(format!(
+                "`{header}`, a module that holds more than `type X = ();` aliases"
+            ))
+        } else if !(macro_call || matches!(kind, "use" | "mod" | "impl" | "trait")) {
+            Some(format!(
+                "`{header}`, which is neither a `use`, a module of aliases, an impl, a trait nor a macro call"
+            ))
+        } else {
+            None
         };
-        if let Some(what) = refused {
-            found.push((format!("a negated Verus cfg on {what}"), line));
-            continue;
-        }
-        let start = k;
-        let stop = start + item.len();
-        let elsewhere: Vec<&str> = fn_names(&tokens[..start])
-            .into_iter()
-            .chain(fn_names(&tokens[stop..]))
-            .collect();
-        for twin in fn_names(item).into_iter().filter(|n| elsewhere.contains(n)) {
-            found.push((
-                format!("a negated Verus cfg on `fn {twin}`, which has a verified twin: a plain build would ship other code"),
-                line,
-            ));
+        match refused {
+            Some(what) => found.push((format!("a negated Verus cfg on {what}"), line)),
+            None => plain_only.push((header, line)),
         }
     }
-    found
+    (found, plain_only)
 }
 
 /// Everything the scan finds in `files`: the problems, and the count of each trusted use per (file, pattern).
@@ -1199,8 +1204,14 @@ fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), 
                 problems.push(format!("{path}:{line}: {what}"));
             }
         }
-        for (what, line) in cfg_problems(path, tokens) {
+        let (refused, plain_only) = cfg_problems(tokens);
+        for (what, line) in refused {
             problems.push(format!("{path}:{line}: {what}"));
+        }
+        for (header, _) in plain_only {
+            *uses
+                .entry((path.clone(), format!("{PLAIN_ONLY} {header}")))
+                .or_default() += 1;
         }
         for (pattern, _) in trust_uses(tokens, &verus) {
             *uses.entry((path.clone(), pattern.to_owned())).or_default() += 1;
@@ -1679,37 +1690,76 @@ fn every_verus_cfg_is_counted_however_it_is_spelled() {
 }
 
 #[test]
-fn a_plain_build_cannot_ship_other_code_beside_a_verified_twin() {
+fn a_plain_build_runs_no_function_verus_did_not_check() {
     let file = "euhedral-data-structures/src/atomics/closable_count.rs";
     let planted = "verus! { impl L {\n#[cfg(verus_keep_ghost)]\npub fn held(&self) -> u64 { self.held_proved() }\n\
                    #[cfg(not(verus_keep_ghost))]\npub fn held(&self) -> u64 { self.held_proved() ^ 1 }\n} }\n";
     let (problems, _) = scan(&one(file, planted));
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
-        problems[0].contains(":4: ") && problems[0].contains("`fn held`"),
+        problems[0].contains(":4: ") && problems[0].contains("defines a function"),
         "{problems:?}"
     );
+    // The verified twin in another file of the crate does not matter: a plain-only function is refused alone.
+    let (problems, _) = scan(&[
+        (
+            file.to_owned(),
+            "#[cfg(not(verus_keep_ghost))]\npub(crate) fn twin() -> u64 { 1 }\n".to_owned(),
+        ),
+        (
+            "euhedral-data-structures/src/atomics/verus/closable_count.rs".to_owned(),
+            "pub(crate) fn twin() -> u64 { 0 }\n".to_owned(),
+        ),
+    ]);
+    assert_eq!(problems.len(), 1, "{problems:?}");
     for refused in [
-        "#[cfg(not(verus_keep_ghost))]\nimpl L { fn held(&self) {} }\nfn held() {}\n",
+        "#[cfg(not(verus_keep_ghost))]\nimpl L { fn extra(&self) {} }\n",
         "#[cfg(not(feature = \"verus\"))]\nmod plain { pub fn held() {} }\n",
-        "#[cfg(not(verus_keep_ghost))]\nmod erased { pub type A = (); fn f() {} }\n",
+        "#[cfg(not(verus_keep_ghost))]\nmod erased { pub type A = (); }\nmod other { pub type B = u8; }\n\
+         #[cfg(not(verus_keep_ghost))]\nmod plain { pub type B = u8; }\n",
+        "#[cfg(not(verus_keep_ghost))]\nm! { fn f() {} }\n",
         "fn held() {\n#[cfg(not(verus_keep_ghost))]\nlet x = 1;\n}\n",
         "fn held() -> bool { cfg!(not(verus_keep_ghost)) }\n",
-        "#![cfg(not(verus_keep_ghost))]\nfn held() {}\n",
+        "#![cfg(not(verus_keep_ghost))]\nuse a::b;\n",
+        "#[cfg_attr(not(verus_keep_ghost), inline(never))]\nfn held() {}\n",
+        "#[cfg(not(verus_keep_ghost))]\nstatic N: u8 = 1;\n",
     ] {
         let (problems, _) = scan(&one(file, refused));
         assert_eq!(problems.len(), 1, "{refused}: {problems:?}");
     }
-    let erased = "#[cfg(not(verus_keep_ghost))]\n#[allow(x)]\nmod erased {\npub(crate) mod M { pub type A = (); }\n\
-                  pub(crate) type K = ();\n}\n#[cfg(not(verus_keep_ghost))]\nuse erased::*;\n\
-                  #[cfg(not(verus_keep_ghost))]\nm!(pub(crate));\n#[cfg(not(verus_keep_ghost))]\n\
-                  unsafe impl<T: ?Sized> O for T {}\n";
-    let (problems, _) = scan(&one(file, erased));
+}
+
+#[test]
+fn each_item_only_a_plain_build_compiles_is_counted_by_its_header() {
+    let file = "euhedral-data-structures/src/x.rs";
+    let text = "#[cfg(not(verus_keep_ghost))]\n#[allow(x)]\nmod erased {\npub(crate) mod M { pub type A = (); }\n\
+                pub(crate) type K = ();\n}\n#[cfg(not(verus_keep_ghost))]\nuse erased::*;\n\
+                #[cfg(not(verus_keep_ghost))]\nm!(pub(crate));\n#[cfg(not(verus_keep_ghost))]\n\
+                unsafe impl<T> O for T {}\n#[cfg(not(feature = \"verus\"))]\nm!(pub(crate));\n";
+    let (problems, uses) = scan(&one(file, text));
     assert!(problems.is_empty(), "{problems:?}");
-    let (problems, _) = scan(&one("euhedral-data-structures/src/other.rs", erased));
+    let plain: Vec<(&str, usize)> = uses
+        .iter()
+        .filter(|((_, pattern), _)| pattern.starts_with(PLAIN_ONLY))
+        .map(|((_, pattern), count)| (&pattern[PLAIN_ONLY.len() + 1..], *count))
+        .collect();
     assert_eq!(
-        problems.len(),
-        1,
-        "the module of aliases is listed for its file only: {problems:?}"
+        plain,
+        [
+            ("m ! ( pub ( crate ) )", 2),
+            ("mod erased", 1),
+            ("unsafe impl < T > O for T", 1),
+            ("use erased :: *", 1),
+        ],
+        "{uses:?}"
+    );
+    let manifest = "[[plain_only]]\nfile = \"euhedral-data-structures/src/x.rs\"\nitem = \"mod erased\"\ncount = 1\n\
+                    reason = \"r\"\n";
+    let entries = parse_manifest(manifest).unwrap().trusted;
+    let problems = manifest_problems(&entries, &uses);
+    assert_eq!(
+        problems.iter().filter(|p| p.contains(PLAIN_ONLY)).count(),
+        3,
+        "each unlisted header is reported, the listed one is not: {problems:?}"
     );
 }

@@ -187,6 +187,36 @@ items = "the Verus-only imports, broadcast groups and Objective impls, and the p
 reason = "The plain build's Objective is a trait every type has, so plain code compiles with the bound Verus checks; it defines no fn and so stands in for no verified one."
 test = "objective audit; trust scan (a negated cfg on a fn with a verified twin fails)"
 
+[[plain_only]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "mod erased"
+count = 1
+reason = "The plain build's names for the ghost types the proofs use, each `type X = ();` (the scan refuses anything else in it): the ghost fields and arguments they type are erased from the plain build."
+
+[[plain_only]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "use erased :: *"
+count = 1
+reason = "Imports those unit aliases where the Verus build imports the proof machine."
+
+[[plain_only]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "closable_count ! ( pub ( crate ) )"
+count = 1
+reason = "The plain build's instance of the macro that holds the proved code, the same body as the Verus build's `closable_count!(pub)`: only the reach of the proved methods differs (crate-private, so the plain public API stays as on main)."
+
+[[plain_only]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "unsafe trait Objective"
+count = 1
+reason = "The plain build's empty marker in place of the Verus `Objective` auto trait, which needs a nightly feature the plain build does not enable; no plain code calls anything through it."
+
+[[plain_only]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "unsafe impl < T : ? Sized > Objective for T"
+count = 1
+reason = "Every type is objective in the plain build, where nothing is ghost; the bound is checked only by Verus."
+
 [[vendored]]
 file = "euhedral-weak-memory/src/thread_view.rs"
 sha256 = "b87684a6833bdb100ee0fda3ac9b08dfe499ff83ae58fafa28e8771faa3185fd"
