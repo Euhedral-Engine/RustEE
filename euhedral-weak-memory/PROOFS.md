@@ -37,9 +37,11 @@ The crate holds specifications: Verus checks code against them but not the speci
   the crate that wrote it), `assume`, `Objective` impl, relaxed ordering and view made from nothing, per module and
   per item that holds it (`Objective` impls per module only: the VIR names them by number), and fails on any
   difference from the list or on a missing or empty log. A renamed import, a macro or an attribute-style function
-  cannot hide a use from it. What it cannot see, the text scan counts per file: a trusted spelling inside an external
-  body or in code Verus does not read (every token is counted, wherever it is), and the type of each `Objective` impl
-  (an `[[objective_for]]` table per type, so swapping one type for another fails).
+  cannot hide a use from it. Items are keyed by their path below the module (`impl&%2::enter`), so a new impl ahead
+  of others renumbers rows. What it cannot see, the text scan counts per file: a trusted spelling inside an external
+  body (every token of a file is counted, a relaxed ordering only in a file Verus reads, which a file with an external
+  body is), and the type of each `Objective` impl (an `[[objective_for]]` table per type, so swapping one type for
+  another fails).
 - `scripts/verus/objective_audit.py` checks that every vstd and workspace type that can hold a permission or a view is
   classified in `objective-audit.txt`, and that no crate but this one writes an `Objective` impl by hand, under any
   imported name. It reads type declarations by pattern, so it is a review aid: the compiler's `Objective` bound is the

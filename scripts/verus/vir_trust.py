@@ -19,7 +19,7 @@ named in the inventory and counts, per module of that crate, each use of a const
 
 Spelling does not matter here: a renamed import, a path in angle brackets, a call through a reference or a macro all
 reach the VIR as the item they resolve to. The inventory lists `crate`, `module`, `pattern` and `count` (and a
-`reason`) for every pair with a use, and `items`, the count held by each item of the module (by its name), for every
+`reason`) for every pair with a use, and `items`, the count held by each item of the module (by its path below the module), for every
 pattern but `objective_impl`, whose impls the VIR names only by number. The check fails on a use it does not list, on
 a listed count that differs, on a listed pair with no use and on a use moved from one item of a module to another.
 It fails closed: the crates it checks are those the inventory names, those with a directory in the log directory and
@@ -182,6 +182,13 @@ def last(path):
     return module_name(path).rsplit("::", 1)[-1]
 
 
+def within(path, module):
+    """A function's path below its module (`impl&%2::enter`): methods of the same name in two impls stay apart. The
+    impl number is the impl's place in the module, so a new impl before it renumbers the rows: that fails closed."""
+    path, module = module_name(path), module_name(module)
+    return path[len(module) + 2 :] if path.startswith(module + "::") else last(path)
+
+
 def crate_uses(items, crate, by_item=None):
     """(module, pattern) -> count for the crate's own items, and how many of its functions the log holds. `by_item`, a
     dict, gets (module, pattern) -> {item name: count} for every pattern but `objective_impl` (the VIR names an
@@ -208,18 +215,18 @@ def crate_uses(items, crate, by_item=None):
                 proxy = field(function, ":proxy")
                 if isinstance(proxy, list) and len(proxy) == 3 and proxy[0] == "@" and isinstance(proxy[2], str):
                     if proxy[2].startswith(own):
-                        add(proxy[2].rsplit("::", 1)[0], "fn_specification", item=last(path))
+                        add(proxy[2].rsplit("::", 1)[0], "fn_specification", item=module_name(path))
                 continue
             if path is None:
                 continue
             functions += 1
             module = field(function, ":owning_module")
             if field(field(function, ":attrs") or [], ":is_external_body") == "true":
-                add(module, "external_body", item=last(path))
+                add(module, "external_body", item=within(path, module))
             if field(function, ":proxy") not in (None, "None"):
-                add(module, "fn_specification", item=last(path))
+                add(module, "fn_specification", item=within(path, module))
             for pattern, count in uses_in_body(function, views).items():
-                add(module, pattern, count, item=last(path))
+                add(module, pattern, count, item=within(path, module))
             continue
         datatype = spanned(item, "Datatype")
         if datatype is not None:

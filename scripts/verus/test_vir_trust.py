@@ -100,6 +100,12 @@ class VirTrust(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 vir_trust.read_inventory(bad)
 
+    def test_methods_of_one_name_in_two_impls_are_two_items(self):
+        module = "c::t%m"
+        self.assertEqual(vir_trust.within("c::t%m::impl&%2::enter", module), "impl&%2::enter")
+        self.assertEqual(vir_trust.within("c::t%m::impl&%5::enter", module), "impl&%5::enter")
+        self.assertEqual(vir_trust.within("c::t%m::free", module), "free")
+
     def test_a_use_moved_to_another_item_of_its_module_fails(self):
         by_item = {}
         found, _ = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE, by_item)

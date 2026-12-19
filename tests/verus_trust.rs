@@ -1076,6 +1076,9 @@ fn verus_names(files: &[Vec<Token>]) -> BTreeSet<String> {
     }
 }
 
+/// Findings, each with the line it is on.
+type Lines = Vec<(String, usize)>;
+
 /// The pattern under which the scan counts an item that only a plain build compiles, by its header.
 const PLAIN_ONLY: &str = "plain_only";
 
@@ -1136,7 +1139,7 @@ fn only_unit_aliases(body: &[Token]) -> bool {
 /// under a negated Verus cfg (a plain-only function, method or closure has no proof whatever file holds its verified
 /// twin, so none is allowed rather than matching twins), a module under one that holds anything but `type X = ();`
 /// aliases, and any item but a `use`, a module, an impl, a trait or a macro call.
-fn cfg_problems(tokens: &[Token]) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
     let mut found = Vec::new();
     let mut plain_only = Vec::new();
     for at in 0..tokens.len() {
