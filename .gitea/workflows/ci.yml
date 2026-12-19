@@ -165,6 +165,7 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_merge_push.py
           /usr/bin/python3 -I scripts/verus/test_vir_trust.py
           /usr/bin/python3 -I scripts/verus/test_objective_audit.py
+          /usr/bin/python3 -I scripts/verus/test_probes.py
 
   # The workflow files: syntax, expressions, shell steps.
   workflows:

@@ -116,6 +116,7 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_merge_push.py
           /usr/bin/python3 -I scripts/verus/test_vir_trust.py
           /usr/bin/python3 -I scripts/verus/test_objective_audit.py
+          /usr/bin/python3 -I scripts/verus/test_probes.py
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled and `ci-ok` reports it as failed.
       - name: Cancel the run (github)

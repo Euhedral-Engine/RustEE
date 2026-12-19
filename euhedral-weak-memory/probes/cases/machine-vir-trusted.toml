@@ -1,7 +1,7 @@
 # The trusted items each probe case that defines a machine may hold in its VIR (scripts/verus/probes.py). Such a case
 # runs without --no-cheating, because Verus refuses what tokenized_state_machine! emits under it; probes.py counts the
-# case's trusted items as vir_trust.py does and fails on any difference from these rows, in either direction, and on
-# any item outside the modules of the machines the case defines.
+# case's trusted items as vir_trust.py does and fails on any difference from these rows, item by item and in either
+# direction, and on any item outside the modules of the machines the case defines.
 
 [[trusted]]
 case = "state_machine/sm_ghost_storage_macro_PASS"
@@ -15,6 +15,7 @@ case = "state_machine/sm_ghost_storage_macro_PASS"
 module = "probes::case::Store"
 pattern = "external_body"
 count = 10
+items = { "impl&%10::lemma_msg_full_matches" = 1, "impl&%5::agree" = 1, "impl&%5::arbitrary" = 1, "impl&%5::instance_id" = 1, "impl&%5::value" = 1, "impl&%6::unique" = 1, "impl&%7::clone" = 1, "impl&%7::id" = 1, "impl&%7::initialize" = 1, "impl&%8::clone" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -22,6 +23,7 @@ case = "state_machine/sm_ghost_storage_macro_PASS"
 module = "probes::case::Store::show"
 pattern = "external_body"
 count = 1
+items = { "initialize" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -29,6 +31,7 @@ case = "state_machine/sm_ghost_storage_macro_PASS"
 module = "probes::case::Store::take_step"
 pattern = "external_body"
 count = 1
+items = { "initialize" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -43,6 +46,7 @@ case = "state_machine/sm_nostorage_macro_PASS"
 module = "probes::case::Flag"
 pattern = "external_body"
 count = 9
+items = { "impl&%5::agree" = 1, "impl&%5::arbitrary" = 1, "impl&%5::instance_id" = 1, "impl&%5::value" = 1, "impl&%6::unique" = 1, "impl&%7::clone" = 1, "impl&%7::id" = 1, "impl&%7::initialize" = 1, "impl&%8::clone" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -50,6 +54,7 @@ case = "state_machine/sm_nostorage_macro_PASS"
 module = "probes::case::Flag::show"
 pattern = "external_body"
 count = 1
+items = { "initialize" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -57,6 +62,7 @@ case = "state_machine/sm_nostorage_macro_PASS"
 module = "probes::case::Flag::take_step"
 pattern = "external_body"
 count = 1
+items = { "initialize" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -71,6 +77,7 @@ case = "state_machine/sm_viewat_storage_macro_PASS"
 module = "probes::case::Store"
 pattern = "external_body"
 count = 10
+items = { "impl&%10::lemma_msg_full_matches" = 1, "impl&%5::agree" = 1, "impl&%5::arbitrary" = 1, "impl&%5::instance_id" = 1, "impl&%5::value" = 1, "impl&%6::unique" = 1, "impl&%7::clone" = 1, "impl&%7::id" = 1, "impl&%7::initialize" = 1, "impl&%8::clone" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -78,6 +85,7 @@ case = "state_machine/sm_viewat_storage_macro_PASS"
 module = "probes::case::Store::show"
 pattern = "external_body"
 count = 1
+items = { "initialize" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."
 
 [[trusted]]
@@ -85,4 +93,5 @@ case = "state_machine/sm_viewat_storage_macro_PASS"
 module = "probes::case::Store::take_step"
 pattern = "external_body"
 count = 1
+items = { "initialize" = 1 }
 reason = "Written by tokenized_state_machine! for the machine's token types and their operations: Verus trusts the macro to state each token's effect."

@@ -397,10 +397,15 @@ const BANNED_NAMES: &[&str] = &[
 const ALLOWED_VSTD: &[&str] = &[
     "vstd::cell::CellId",
     "vstd::invariant::InvariantPredicate",
+    "vstd::invariant::OpenInvariantCredit",
     "vstd::multiset::Multiset",
+    "vstd::multiset::group_multiset_axioms",
     "vstd::open_atomic_invariant",
+    "vstd::open_atomic_invariant_in_proof",
     "vstd::predicate::Predicate",
     "vstd::prelude::*",
+    "vstd::resource::Loc",
+    "vstd::resource::ghost_var::GhostVar",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
@@ -455,14 +460,18 @@ fn vstd_paths(tokens: &[Token], at: usize) -> Vec<String> {
 /// invariant is reached through `inner()`.
 const OPENERS: &[&str] = &["open_atomic_invariant", "open_atomic_invariant_in_proof"];
 
-/// Whether the invariant opened by the macro call at `at` is written `<expr>.inner() => ..`.
+/// Whether the invariant opened by the macro call at `at` is written `<expr>.inner() => ..` (after the credit's
+/// `credit =>` in `open_atomic_invariant_in_proof!`).
 fn opens_through_inner(tokens: &[Token], at: usize) -> bool {
     if !(is(tokens, at + 1, "!") && is(tokens, at + 2, "(")) {
         return false;
     }
-    let Some(arrow) =
-        (at + 3..tokens.len()).find(|i| is(tokens, *i, "=") && is(tokens, i + 1, ">"))
-    else {
+    let mut arrows =
+        (at + 3..tokens.len()).filter(|i| is(tokens, *i, "=") && is(tokens, i + 1, ">"));
+    if is(tokens, at, "open_atomic_invariant_in_proof") {
+        arrows.next();
+    }
+    let Some(arrow) = arrows.next() else {
         return false;
     };
     arrow >= 4
@@ -592,10 +601,25 @@ struct Manifest {
     vendored: Vec<Pin>,
 }
 
-/// Reads the manifest: `[[trusted]]`, `[[plain_only]]`, `[[objective_for]]` and `[[vendored]]` tables of
-/// `key = "text"` and `count = N` lines, and nothing else. A `[[plain_only]]` or `[[objective_for]]` table (`file`,
-/// `item`, `count`, `reason`) lists an item by its header (an item only a plain build compiles; the type of an
-/// `Objective` impl), as the entry of pattern `plain_only <header>` or `objective_for <header>`.
+/// The text of a one-line TOML string: `"..."` (with no escapes), or the literal `'...'` or `'''...'''`, which a
+/// pinned source line holding a `"` (or a `'` too) needs.
+fn unquote(value: &str) -> Option<&str> {
+    ["'''", "'", "\""].iter().find_map(|q| {
+        let text = value.strip_prefix(q)?.strip_suffix(q)?;
+        let plain = match *q {
+            "\"" => !text.contains(['"', '\\']),
+            "'" => !text.contains('\''),
+            _ => !text.contains("'''"),
+        };
+        plain.then_some(text)
+    })
+}
+
+/// Reads the manifest: `[[trusted]]`, `[[plain_only]]`, `[[objective_for]]`, `[[cfg]]`, `[[macro_rules]]`,
+/// `[[macro_call]]` and `[[vendored]]` tables of `key = "text"` and `count = N` lines, and nothing else. Each table but
+/// `[[trusted]]` and `[[vendored]]` (`file`, `item`, `count`, `reason`) lists an item by its header (an item only a
+/// plain build compiles; the type of an `Objective` impl; a cfg, `macro_rules!` or macro call of a file Verus reads),
+/// as the entry of pattern `<table> <header>`.
 fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
     let mut in_pin = false;
@@ -605,12 +629,18 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if line == "[[trusted]]" || line == "[[plain_only]]" || line == "[[objective_for]]" {
-            header = match line {
-                "[[plain_only]]" => Some(PLAIN_ONLY),
-                "[[objective_for]]" => Some(OBJECTIVE_FOR),
-                _ => None,
-            };
+        let table = line.strip_prefix("[[").and_then(|l| l.strip_suffix("]]"));
+        if let Some(name) = table
+            && (name == "trusted"
+                || name == PLAIN_ONLY
+                || name == OBJECTIVE_FOR
+                || DIVERGENCE.contains(&name))
+        {
+            header = [PLAIN_ONLY, OBJECTIVE_FOR]
+                .iter()
+                .chain(DIVERGENCE)
+                .copied()
+                .find(|kind| *kind == name);
             manifest.trusted.push(Entry::default());
             in_pin = false;
             continue;
@@ -648,10 +678,7 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 .map_err(|_| format!("{at}: `count` is not a number"))?;
             continue;
         }
-        let text = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .ok_or(format!("{at}: `{key}` is not a quoted string"))?;
+        let text = unquote(value).ok_or(format!("{at}: `{key}` is not a quoted string"))?;
         if let Some(kind) = header
             && key == "item"
         {
@@ -828,7 +855,10 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
         let key = (e.file.clone(), e.pattern.clone());
         let plain = [PLAIN_ONLY, OBJECTIVE_FOR]
             .iter()
+            .chain(DIVERGENCE)
             .any(|kind| e.pattern.starts_with(&format!("{kind} ")));
+        // A macro call is pinned by its path alone; what it can do is in its definition or its crate.
+        let call = e.pattern.starts_with(&format!("{MACRO_CALL} "));
         if !plain && !TRUST_PATTERNS.contains(&e.pattern.as_str()) {
             problems.push(format!("{}: unknown pattern `{}`", e.file, e.pattern));
         }
@@ -837,7 +867,10 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
             ("reason", &e.reason),
             ("test", &e.test),
         ] {
-            if value.trim().is_empty() && !(plain && name != "reason") {
+            if value.trim().is_empty()
+                && !(plain && name != "reason")
+                && !(call && name == "reason")
+            {
                 problems.push(format!("{} `{}`: no {name}", e.file, e.pattern));
             }
         }
@@ -1230,6 +1263,284 @@ fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
     (found, plain_only)
 }
 
+/// The tables of the build-divergence allow-list: each cfg, `cfg!` and `macro_rules!` and each macro call of a file
+/// Verus reads, by its header.
+const CFG: &str = "cfg";
+const MACRO_RULES: &str = "macro_rules";
+const MACRO_CALL: &str = "macro_call";
+const DIVERGENCE: &[&str] = &[CFG, MACRO_RULES, MACRO_CALL];
+
+/// Words that can stand before `!` without calling a macro (`if !(..)`).
+const KEYWORDS: &[&str] = &[
+    "if", "while", "match", "return", "in", "let", "else", "break", "yield", "as", "mut", "move",
+];
+
+/// The source lines `first..=last` (from 1), with each run of whitespace made one space.
+fn source_lines(text: &str, first: usize, last: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .skip(first - 1)
+        .take(last + 1 - first)
+        .collect();
+    lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Words that start an item.
+const ITEM_WORDS: &[&str] = &[
+    "fn",
+    "struct",
+    "enum",
+    "union",
+    "impl",
+    "trait",
+    "mod",
+    "use",
+    "static",
+    "const",
+    "type",
+    "unsafe",
+    "extern",
+    "async",
+    "macro_rules",
+];
+
+/// The end of the header of what starts at `at` (after its attributes): for an item, its first `{` or `;`; for a
+/// field, an argument or a statement, its first `{`, `;`, `,` or `}` outside parentheses and brackets.
+fn item_header(tokens: &[Token], at: usize) -> usize {
+    let mut k = at;
+    while is(tokens, k, "#") {
+        k += 1 + group(tokens, k + 1).len();
+    }
+    let mut word = k;
+    if is(tokens, word, "pub") {
+        word += 1;
+        if is(tokens, word, "(") {
+            word += group(tokens, word).len();
+        }
+    }
+    let item = tokens
+        .get(word)
+        .is_some_and(|t| ITEM_WORDS.contains(&t.text.as_str()))
+        || (is(tokens, word + 1, "!") && is(tokens, word + 2, "("));
+    let mut depth = 0_i32;
+    (k..tokens.len())
+        .find(|e| {
+            let text = tokens[*e].text.as_str();
+            match text {
+                "(" | "[" => depth += 1,
+                ")" | "]" => depth -= 1,
+                _ => {}
+            }
+            if item {
+                matches!(text, ";" | "{")
+            } else {
+                depth <= 0 && matches!(text, ";" | "{" | "," | "}")
+            }
+        })
+        .unwrap_or(tokens.len().saturating_sub(1))
+}
+
+/// The index of the last token of the item whose header ends at `end` (its body's closing brace, or its `;`).
+fn item_end(tokens: &[Token], end: usize) -> usize {
+    if is(tokens, end, "{") {
+        end + group(tokens, end).len().max(1) - 1
+    } else {
+        end
+    }
+}
+
+/// The source lines of the innermost function around token `at` (`at`'s own line when it is in none).
+fn enclosing_function(tokens: &[Token], at: usize) -> (usize, usize) {
+    let mut found = (tokens[at].line, tokens[at].line);
+    for k in (0..at).filter(|k| is(tokens, *k, "fn")) {
+        let Some(open) = (k..tokens.len()).find(|e| matches!(tokens[*e].text.as_str(), ";" | "{"))
+        else {
+            continue;
+        };
+        let close = item_end(tokens, open);
+        if open < at && at < close {
+            found = (tokens[k].line, tokens[close].line);
+        }
+    }
+    found
+}
+
+/// What can make a plain build and Verus compile different code in a file Verus reads, so the manifest lists it.
+///
+/// Returns the problems, which no manifest entry can allow, and each header to pin: a `cfg` or `cfg_attr` attribute,
+/// by its source lines through the header of the item it is on and the SHA-256 of the whole item (of the whole file
+/// for an inner attribute), so a changed body shows; a `cfg!`, by the source lines it is on and the SHA-256 of the
+/// function around it; a `macro_rules!`, by its name and the SHA-256 of its source lines; and a macro call, by its
+/// path. Refused: a `cfg_attr` that sets a `path` or a `cfg`, which would swap a module's file or gate an item away from
+/// what its header shows.
+fn divergence_pins(text: &str, tokens: &[Token]) -> (Lines, Lines) {
+    let mut found = Vec::new();
+    let mut pins = Vec::new();
+    for at in 0..tokens.len() {
+        let line = tokens[at].line;
+        if is(tokens, at, "#") {
+            let bracket = at + 1 + usize::from(is(tokens, at + 1, "!"));
+            let attribute = group(tokens, bracket);
+            let name = attribute.get(1).map_or("", |t| t.text.as_str());
+            if !is(tokens, bracket, "[") || !matches!(name, "cfg" | "cfg_attr") {
+                continue;
+            }
+            if name == "cfg_attr" {
+                let inside = group(attribute, 2);
+                let mut depth = 0_i32;
+                let payload = inside.iter().position(|t| {
+                    match t.text.as_str() {
+                        "(" | "[" | "{" => depth += 1,
+                        ")" | "]" | "}" => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 1 && t.text == ","
+                });
+                if let Some(comma) = payload
+                    && inside[comma..]
+                        .iter()
+                        .any(|t| t.text == "path" || t.text == "cfg")
+                {
+                    found.push((
+                        "a `cfg_attr` that sets a `path` or a `cfg`: the item would not be what its header shows"
+                            .to_owned(),
+                        line,
+                    ));
+                    continue;
+                }
+            }
+            let (header, body) = if bracket > at + 1 {
+                let end = bracket + attribute.len() - 1;
+                (
+                    tokens.get(end).map_or(line, |t| t.line),
+                    sha256(text.as_bytes()),
+                )
+            } else {
+                let end = item_header(tokens, bracket + attribute.len());
+                let last = tokens.get(item_end(tokens, end)).map_or(line, |t| t.line);
+                (
+                    tokens.get(end).map_or(line, |t| t.line),
+                    sha256(source_lines(text, line, last).as_bytes()),
+                )
+            };
+            pins.push((
+                format!("{CFG} {} {body}", source_lines(text, line, header)),
+                line,
+            ));
+        } else if is(tokens, at, "cfg") && is(tokens, at + 1, "!") {
+            let last = group(tokens, at + 2).last().map_or(line, |t| t.line);
+            let (first, end) = enclosing_function(tokens, at);
+            let body = sha256(source_lines(text, first, end).as_bytes());
+            pins.push((
+                format!("{CFG} {} {body}", source_lines(text, line, last)),
+                line,
+            ));
+        } else if is(tokens, at, "macro_rules") && is(tokens, at + 1, "!") {
+            let name = tokens.get(at + 2).map_or("", |t| t.text.as_str());
+            let last = group(tokens, at + 3).last().map_or(line, |t| t.line);
+            let body = sha256(source_lines(text, line, last).as_bytes());
+            pins.push((format!("{MACRO_RULES} {name} {body}"), line));
+        } else if is(tokens, at + 1, "!")
+            && tokens
+                .get(at + 2)
+                .is_some_and(|t| matches!(t.text.as_str(), "(" | "[" | "{"))
+            && tokens[at].text.starts_with(is_ident_start)
+            && !KEYWORDS.contains(&tokens[at].text.as_str())
+            && !matches!(tokens[at].text.as_str(), "cfg" | "macro_rules")
+        {
+            let mut start = at;
+            while start >= 2
+                && is(tokens, start - 1, "::")
+                && tokens[start - 2].text.starts_with(is_ident_start)
+            {
+                start -= 2;
+            }
+            let path: String = tokens[start..=at].iter().map(|t| t.text.as_str()).collect();
+            pins.push((format!("{MACRO_CALL} {path}!"), line));
+        }
+    }
+    (found, pins)
+}
+
+/// The crates Verus verifies: the members whose manifest has a `[package.metadata.verus]` table (which may only say
+/// `verify = true`).
+fn verified_crates(manifests: &[(String, String)]) -> Vec<String> {
+    manifests
+        .iter()
+        .filter(|(_, text)| text.lines().any(|l| l.trim() == "[package.metadata.verus]"))
+        .filter_map(|(path, _)| path.strip_suffix("/Cargo.toml").map(str::to_owned))
+        .collect()
+}
+
+/// What in a verified crate's manifest would let the Verus build and the plain build differ by more than the cfgs the
+/// scan pins: a build script (it can set any cfg) and a feature of the crate's own that the `verus` feature turns on
+/// (code gated on it would look plain). `dep:x` and a dependency's feature (`x/f`) are the dependency's own business.
+fn verified_manifest_problems(path: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut table = String::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let flat: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+        if flat.starts_with('[') {
+            table = flat.trim_matches(|c| c == '[' || c == ']').to_owned();
+            continue;
+        }
+        if table == "package" && (flat.starts_with("build=") || flat.starts_with("links=")) {
+            problems.push(format!("{path}:{}: a build script setting `{line}`", n + 1));
+        }
+        if table == "features" && flat.starts_with("verus=") {
+            let list = flat.trim_start_matches("verus=");
+            let implied = list
+                .trim_matches(|c| c == '[' || c == ']')
+                .split(',')
+                .filter(|f| !f.is_empty())
+                .map(|f| f.trim_matches('"'))
+                .any(|f| !(f.starts_with("dep:") || f.contains('/')));
+            if implied || !list.ends_with(']') {
+                problems.push(format!(
+                    "{path}:{}: the `verus` feature turns on more than optional dependencies: `{line}`",
+                    n + 1
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// The divergence allow-list over `files`: the problems, and the count of each header per (file, pattern), for the
+/// files under `src/` of the `verified` crates (the files Verus reads) and the build script of each.
+fn divergence_scan(
+    files: &[(String, String)],
+    verified: &[String],
+) -> (Vec<String>, BTreeMap<(String, String), usize>) {
+    let mut problems = Vec::new();
+    let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (path, text) in files {
+        let Some(krate) = verified.iter().find(|c| path.starts_with(&format!("{c}/"))) else {
+            continue;
+        };
+        if *path == format!("{krate}/build.rs") {
+            problems.push(format!("{path}: a build script in a crate Verus verifies"));
+            continue;
+        }
+        if !path.starts_with(&format!("{krate}/src/")) {
+            continue;
+        }
+        let (refused, pins) = divergence_pins(text, &tokens(text));
+        for (what, line) in refused {
+            problems.push(format!("{path}:{line}: {what}"));
+        }
+        for (header, _) in pins {
+            *uses.entry((path.clone(), header)).or_default() += 1;
+        }
+    }
+    (problems, uses)
+}
+
 /// Everything the scan finds in `files`: the problems, and the count of each trusted use per (file, pattern).
 fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), usize>) {
     let mut problems = Vec::new();
@@ -1269,7 +1580,16 @@ fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), 
 
 #[test]
 fn nothing_outside_the_layer_breaks_the_rules() {
-    let (problems, _) = scan(&sources());
+    let files = sources();
+    let manifests = manifests();
+    let (mut problems, _) = scan(&files);
+    problems.extend(divergence_scan(&files, &verified_crates(&manifests)).0);
+    let verified = verified_crates(&manifests);
+    for (path, text) in &manifests {
+        if verified.iter().any(|c| *path == format!("{c}/Cargo.toml")) {
+            problems.extend(verified_manifest_problems(path, text));
+        }
+    }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -1278,7 +1598,8 @@ fn the_manifest_lists_every_trusted_use_and_nothing_else() {
     let manifest = fs::read_to_string(workspace().join("tests/verus-trusted.toml")).unwrap();
     let manifest = parse_manifest(&manifest).unwrap();
     let files = sources();
-    let (_, uses) = scan(&files);
+    let (_, mut uses) = scan(&files);
+    uses.extend(divergence_scan(&files, &verified_crates(&manifests())).1);
     let mut problems = manifest_problems(&manifest.trusted, &uses);
     problems.extend(pin_problems(&manifest.vendored, &files));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -1316,6 +1637,8 @@ fn each_banned_name_is_found_outside_the_layer_and_allowed_inside_it() {
         "pub struct Mine; impl Mine { pub proof fn inner(&self) {} }",
         "struct_with_invariants!{ struct S {} }",
         "open_atomic_invariant!(&i => g => {});",
+        "open_atomic_invariant_in_proof!(c => &i => g => {});",
+        "open_atomic_invariant_in_proof!(c.inner() => &i => g => {});",
         "let a: PAtomicU64;",
         "let a: PAtomicI32;",
         "let a: PAtomicBool;",
@@ -1329,7 +1652,8 @@ fn each_banned_name_is_found_outside_the_layer_and_allowed_inside_it() {
     }
     let (fine, _) = scan(&one(
         "euhedral-data-structures/src/x.rs",
-        "let a: PAtomicWeakU64; open_atomic_invariant!(self.inv.borrow().inner() => g => {});",
+        "let a: PAtomicWeakU64; open_atomic_invariant!(self.inv.borrow().inner() => g => {});\n\
+         open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => g => {});",
     ));
     assert!(fine.is_empty(), "{fine:?}");
 }
@@ -1837,4 +2161,98 @@ fn each_objective_impl_is_counted_by_the_type_it_is_for() {
             .any(|p| p.contains("objective_for Plain < T >")),
         "{problems:?}"
     );
+}
+
+#[test]
+fn each_cfg_and_macro_of_a_file_verus_reads_is_pinned_by_its_header_and_body() {
+    let file = "euhedral-data-structures/src/x.rs";
+    let text = "#[cfg(target_os = \"linux\")]\npub fn a() {\n    1\n}\n\
+                fn b() -> u64 {\n    if cfg!(debug_assertions) { 1 } else { 0 }\n}\n\
+                macro_rules! m { () => { 1 } }\n\
+                fn c() { vstd::open_local_invariant!(x); if !(true) {} let _ = 1 != 2; }\n";
+    let verified = vec!["euhedral-data-structures".to_owned()];
+    let headers = |text: &str| -> Vec<String> {
+        let (problems, uses) = divergence_scan(&one(file, text), &verified);
+        assert!(problems.is_empty(), "{problems:?}");
+        uses.into_keys().map(|(_, h)| h).collect()
+    };
+    let before = headers(text);
+    let lines = |first: usize, last: usize| sha256(source_lines(text, first, last).as_bytes());
+    assert_eq!(
+        before,
+        vec![
+            format!(
+                "cfg #[cfg(target_os = \"linux\")] pub fn a() {{ {}",
+                lines(1, 4)
+            ),
+            format!(
+                "cfg if cfg!(debug_assertions) {{ 1 }} else {{ 0 }} {}",
+                lines(5, 7)
+            ),
+            "macro_call vstd::open_local_invariant!".to_owned(),
+            format!("macro_rules m {}", lines(8, 8)),
+        ]
+    );
+    // A changed body, branch or arm changes the pin.
+    for (from, to) in [
+        ("    1\n", "    2\n"),
+        ("{ 1 } else", "{ 2 } else"),
+        ("=> { 1 }", "=> { 2 }"),
+    ] {
+        let after = headers(&text.replacen(from, to, 1));
+        assert_eq!(
+            before.iter().filter(|h| after.contains(h)).count(),
+            3,
+            "{from} -> {to}: {after:?}"
+        );
+    }
+    // A file Verus does not read is not pinned.
+    let (_, other) = divergence_scan(&one("euhedral-data-structures/tests/x.rs", text), &verified);
+    assert!(other.is_empty(), "{other:?}");
+}
+
+#[test]
+fn a_cfg_attr_that_sets_a_path_or_a_cfg_is_refused() {
+    let verified = vec!["euhedral-data-structures".to_owned()];
+    for text in [
+        "#[cfg_attr(verus_keep_ghost, path = \"verus/twist.rs\")]\nmod twist;\n",
+        "#[cfg_attr(feature = \"verus\", cfg(any()))]\nfn f() {}\n",
+        "#[cfg_attr(debug_assertions, allow(x), path = \"y.rs\")]\nmod y;\n",
+    ] {
+        let (problems, _) =
+            divergence_scan(&one("euhedral-data-structures/src/x.rs", text), &verified);
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+    }
+    let fine = "#[cfg_attr(not(doc), allow(clippy::unused_unit, reason = \"x\"))]\nfn f() {}\n";
+    let (problems, uses) =
+        divergence_scan(&one("euhedral-data-structures/src/x.rs", fine), &verified);
+    assert!(
+        problems.is_empty() && uses.len() == 1,
+        "{problems:?} {uses:?}"
+    );
+}
+
+#[test]
+fn a_verified_crate_has_no_build_script_and_its_verus_feature_turns_on_only_dependencies() {
+    for text in [
+        "[package]\nbuild = \"build.rs\"\n",
+        "[features]\nverus = [\"dep:x\", \"ghost\"]\n",
+        "[features]\nverus = [\"dep:x\",\n  \"ghost\"]\n",
+    ] {
+        assert!(
+            !verified_manifest_problems("Cargo.toml", text).is_empty(),
+            "{text}"
+        );
+    }
+    let fine = "[package]\nname = \"x\"\n[features]\nverus = [\"dep:x\", \"y/verus\"]\nother = [\"verus\"]\n";
+    assert_eq!(
+        verified_manifest_problems("Cargo.toml", fine),
+        Vec::<String>::new()
+    );
+    let verified = vec!["euhedral-data-structures".to_owned()];
+    let (problems, _) = divergence_scan(
+        &one("euhedral-data-structures/build.rs", "fn main() {}"),
+        &verified,
+    );
+    assert_eq!(problems.len(), 1, "{problems:?}");
 }

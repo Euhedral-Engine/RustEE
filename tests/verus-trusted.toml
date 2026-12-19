@@ -144,10 +144,10 @@ test = "probes acquire_load_sees_message_view_PASS and relaxed_load_does_not_see
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "verus_cfg"
-count = 7
-items = "the imports of the proof machine, the padding specs and vstd's InvariantPredicate; the plain build's erased module of unit aliases and its import; the two instances of the macro that holds the proved code"
-reason = "Code only one of the two builds compiles: imports of ghost items, and the reach of the proved methods (public under Verus, crate-private in the plain build, from the same macro body). The plain-only items are the erased module of `type X = ();` aliases, which the scan checks holds only those, its import and the crate-private macro instance."
-test = "trust scan a_plain_build_cannot_ship_other_code_beside_a_verified_twin; plain build, rustdoc JSON and asm parity against main"
+count = 9
+items = "the imports of the proof machine, the padding specs, the thread views and vstd's InvariantPredicate, OpenInvariantCredit, Multiset, open_atomic_invariant_in_proof and Loc; the plain build's erased module of unit aliases and its import"
+reason = "Imports of ghost items, which only Verus compiles. The plain-only items are the erased module of `type X = ();` aliases, which the scan checks holds only those, and its import; every method is one body that both builds compile."
+test = "trust scan a_plain_build_runs_no_function_verus_did_not_check; plain build, rustdoc JSON and asm parity against main"
 
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/mod.rs"
@@ -200,12 +200,6 @@ file = "euhedral-data-structures/src/atomics/closable_count.rs"
 item = "use erased :: *"
 count = 1
 reason = "Imports those unit aliases where the Verus build imports the proof machine."
-
-[[plain_only]]
-file = "euhedral-data-structures/src/atomics/closable_count.rs"
-item = "closable_count ! ( pub ( crate ) )"
-count = 1
-reason = "The plain build's instance of the macro that holds the proved code, the same body as the Verus build's `closable_count!(pub)`: only the reach of the proved methods differs (crate-private, so the plain public API stays as on main)."
 
 [[plain_only]]
 file = "euhedral-weak-memory/src/thread_view.rs"
@@ -302,3 +296,1017 @@ sha256 = "7e7595554135ac34d87ba8668f3f40f50059f4895f1e2ad93b0482b8227dccd2"
 [[vendored]]
 file = "euhedral-weak-memory/src/objective_auto.rs"
 sha256 = "1b25a684846d04cdf498d14b2d89d7ff2d06a4fd3e9624cc19b18fb91ea701ca"
+
+# The build-divergence allow-list (the scan's divergence_pins): every cfg, cfg_attr, cfg!, macro_rules! and macro
+# call of a file Verus reads, by its header. A [[cfg]] item is the attribute's source lines through the header of the
+# item it gates and the SHA-256 of the whole item (of the function around a cfg!, of the file for an inner attribute);
+# a [[macro_rules]] item is the macro's name and the SHA-256 of its definition; a [[macro_call]] item is the called
+# path. Anything unlisted fails, and so does a changed body.
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = '#[cfg(not(verus_keep_ghost))] #[allow( non_snake_case, non_camel_case_types, reason = "the names the proofs give these types" )] mod erased { fc350fd78592e3371144899c49ee4de53aa6035eca2dfe2a073e6b70f13c2b85'
+count = 1
+reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(not(verus_keep_ghost))] use erased::*; 096b56c51c88e17f423169a248de62b841be45a6b2ed13c84fd3140ea8df17a6"
+count = 1
+reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(verus_keep_ghost)] use euhedral_weak_memory::thread_view::*; 1df1386c0148c487faec0050f6afbbe308a8c5ff8150527a813acb3cc07b2ed4"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(verus_keep_ghost)] use super::verus::closable_count::*; d8c51b8ebead3a6e9158f370b7112ef7904249b37bb72e53e7e5e6d1a4e2ffa9"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(verus_keep_ghost)] use super::verus::padding::*; 1b97efae1a5615124b0c829511751265b59aec50083425a1608f3bfd6f6c0963"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(verus_keep_ghost)] use vstd::invariant::{InvariantPredicate, OpenInvariantCredit}; cd44b60a365092f79fdf17e33ecda47004f97aaf7721e32c6d6a8f6527b6a0be"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(verus_keep_ghost)] use vstd::multiset::Multiset; 750b3da41d86bb435f204abac40a1d758316ec8e659fe41265f721de3c12bdfc"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(verus_keep_ghost)] use vstd::open_atomic_invariant_in_proof; 0afb4913107be949cec568beed527e0a5a56af1b66b4c9855dc8eb601c1cf709"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[cfg(verus_keep_ghost)] use vstd::resource::Loc; d4b0d9dcec4d97842f448f2cb0fbcc31fe252743539017019a071f62500df5a8"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = '#[cfg_attr( not(doc), allow( clippy::unused_unit, reason = "Verus returns the ghost output beside this unit, which needs the tail expression" ) )] #[inline] pub fn keep(&self) { 1bc5f8d62511421d0c46fee447bf3e647e9ffef038d0f8734864b93921bafdef'
+count = 1
+reason = "A lint allowance: it changes no code."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = '#[cfg_attr( not(doc), allow( clippy::unused_unit, reason = "Verus returns the ghost output beside this unit, which needs the tail expression" ) )] #[inline] pub fn leave(&self, entries: u64) { 588b8c41043492077ffeb9a0799e80f76cdee481a7d82047f1a9446ac8c1e2b0'
+count = 1
+reason = "A lint allowance: it changes no code."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = '#[cfg_attr( not(doc), allow( clippy::unused_unit, reason = "Verus returns the ghost output beside this unit, which needs the tail expression" ) )] #[inline] pub fn leave_now(&self) { 3bad63e50b71d235e93c8bf293442a0bb9e6d4e4027db81409a0a34792e4c94e'
+count = 1
+reason = "A lint allowance: it changes no code."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = '#[cfg_attr( not(doc), allow( clippy::unused_unit, reason = "Verus returns the ghost output beside this unit, which needs the tail expression" ) )] pub fn close(&self) { c54a1157de0eaeb54c04739bb7fdf780beca84563609afd95d18a30c54c306b9'
+count = 1
+reason = "A lint allowance: it changes no code."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/mod.rs"
+item = "#[cfg(verus_keep_ghost)] mod verus; 015cbdf8dc2f8839ae9f6df12f31b5cb34a79c16707369abf5761763131f94fa"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/mod.rs"
+item = "#[cfg(verus_keep_ghost)] pub use verus::closable_count::{CountMachine, Entry, LeavingHandle}; 2678089c7f67df40cbafd0890dd571250f3af5a1838bc7fbb59a7c4c422947c3"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-data-structures/src/atomics/padded_slots.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/atomics/padded_slots.rs"] mod tests; 278dd72deff0b0eacbb3a97676c629cd258ae9501b704c266a75788227a09268'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/collections/index_pool.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/collections/index_pool.rs"] mod tests; 28e1fc7b19256099eaef1c3fd915173492426d0f7af0628bca6843e786038eaa'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/collections/indexed_heap.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/collections/indexed_heap.rs"] mod tests; 1e85d8397029e4308284c6f39805c891a9e8a428840fc55503f9504497db26b7'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/collections/intrusive_list.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/collections/intrusive_list.rs"] mod tests; 339613210e1f8a66f7defd4ba1287a9b757293fe475517ed51b46efaf44bb9f7'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/collections/mod.rs"
+item = '#[cfg(doctest)] #[doc = include_str!("README.md")] struct ReadmeDoctests; 926344d481a1996c6f3928b73384c155cd2554917097d5e9524831056fbd4361'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/collections/slab.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/collections/slab.rs"] mod tests; ef8d799da609b32761e059c83c782ccec46a633b3a690562fd887c8279a62a8e'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/collections/u32_slot_map.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/collections/u32_slot_map.rs"] mod tests; 656f1ad17a6af2cf6b95780a25b492c4a2aaf35bc8432e0e5db1821433be36e6'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/lib.rs"
+item = '#![cfg_attr( test, allow( clippy::disallowed_types, clippy::disallowed_methods, reason = "test fixtures lock their records and run peer threads" ) )] 35f48c997be012503f1a87cb4e2e8434556733fa2b7e0230826bd9dd8fb7e01b'
+count = 1
+reason = "A lint allowance: it changes no code."
+
+[[cfg]]
+file = "euhedral-data-structures/src/lib.rs"
+item = '#[cfg(doctest)] #[doc = include_str!("../README.md")] struct ReadmeDoctests; 6096a8152e35d540f15f22ff41987f0fadf9be95e2e3e808443fd86ad9716684'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/pool/mod.rs"
+item = '#[cfg(all(test, not(loom)))] #[path = "../../tests/unit/pool.rs"] mod tests; ff2fd7646097ff88af322e5c5c6dbace2fa4b5ba87668d75bbcae3d843094bff'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/pool/mod.rs"
+item = '#[cfg(doctest)] #[doc = include_str!("README.md")] struct ReadmeDoctests; 926344d481a1996c6f3928b73384c155cd2554917097d5e9524831056fbd4361'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/queues/chunk.rs"
+item = '#[cfg(all(loom, test))] #[path = "../../tests/unit/queues/chunk_loom.rs"] mod loom_tests; 0e2da75fac6e277f124639547ffe0eb1091c20375fdb9f81d06b0849a5bfee29'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/queues/chunk.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/queues/chunk.rs"] mod tests; 43d24ab7f4a10ff0483c91c3a085278543354b73d35f5c2e5e082696ddaafc58'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/queues/core.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/queues/core.rs"] mod tests; 91ead061b1ebd2edce92675c01ff4354d05a53cf7fa6b602da5c9c1d61036378'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/queues/plain_queue.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/queues/plain_queue.rs"] mod tests; a595756821d8fe6795df764c4deb9b8cc0082acac9908920d3267d87c2b1779c'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/claim_cell.rs"
+item = '#[cfg(all(loom, test))] #[path = "../../tests/unit/sync/claim_cell_loom.rs"] mod loom_tests; 103fcf219ec57af6ebae87ece5238daa15d3053cda8ef40a5b09c92508eec63c'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/claim_cell.rs"
+item = "#[cfg(loom)] pub fn new(value: T) -> Self { c521c2695f0b2515e79f8cd890d2ee0cf65d15949d6634b0d1ad862d3c71d6cc"
+count = 1
+reason = "Loom model builds only: Verus and every shipped build compile the not(loom) side."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/claim_cell.rs"
+item = "#[cfg(not(loom))] pub const fn new(value: T) -> Self { 420b2f416b87716141d657ab2a4043195b92aae0f88180523c2b9621ae6f4ea7"
+count = 1
+reason = "Every build but Loom's, Verus's included."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/claim_cell.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/sync/claim_cell.rs"] mod tests; 8496667d849cf1af75b8416c5e9f9bfe4fd06e75d6953e145d82958ddb47d9d9'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/completion_hook.rs"
+item = '#[cfg(all(loom, test))] #[path = "../../tests/unit/sync/completion_hook_loom.rs"] mod loom_tests; 75272f7aa2121a7c68cb0a0f73be89fb6058002183916be4fbc37f7e0a39cca9'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/completion_hook.rs"
+item = "#[cfg(loom)] pub fn new() -> Self { 6ec6d7c35b5bb7772bcb1e109620e0d26f3a7b5c147745d33445b59419958df9"
+count = 1
+reason = "Loom model builds only: Verus and every shipped build compile the not(loom) side."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/completion_hook.rs"
+item = "#[cfg(not(loom))] pub const fn new() -> Self { 8461eb7876c7275fae0979a02a5dee7fc785d59fe691e829e362ae6439283963"
+count = 1
+reason = "Every build but Loom's, Verus's included."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/completion_hook.rs"
+item = '#[cfg(test)] #[path = "../../tests/unit/sync/completion_hook.rs"] mod tests; a2194909b66ecd5339e68014c569463dd7315cf4eb142b54f4df9c3279e31699'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = '#[cfg(all(test, not(loom)))] #[path = "../../tests/unit/sync/lifecycle.rs"] mod tests; 1e7c7a675bd9b277d55a1532b1287d4b14d60c4fe1a3cf103e5365dd5d7cb45b'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] #[cold] #[track_caller] fn violation() { 629b9505d239213ca2a2cb460bf4b5c16b50e833db3c566f8ed7a363623dad13"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = '#[cfg(debug_assertions)] #[must_use = "the hook is removed when the guard drops"] pub struct ViolationHookGuard { f2760805126b7f08445b52d2c4a38829243b25ed78c5544e969a677a5209376b'
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] DEPTH.with(|depth| depth.set(depth.get() + 1)); ec2cb09addade2ad660048de9c0df4651f7f885dc4c4fdfb7e5a9611ca232cf0"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] DEPTH.with(|depth| depth.set(self.saved)); 7acd21c0c2e6ff474899844f0b06ed012cec7cb7a29b555417942055f0a51b37"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = '#[cfg(debug_assertions)] DEPTH.with(|depth| { debug_assert!(depth.get() > 0, "a hot scope closed twice"); depth.set(depth.get().saturating_sub(1)); }); 6965b766d76f0da3aa2d9bc25eeef7ddb23519945abf68d264cba1428c731d85'
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] fn count_hook(at: &'static Location<'static>) { 9cdf8dc9f11c2d94c3e0e7aa63e79e2d330544e325d3cb833acfe5f4b49c8f6f"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] if Self::active() { fc1608e04e39e5e353eba9ca99830b325dd69ef5aebe839800d46b720d0eeadf"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] impl Drop for ViolationHookGuard { 6ecabe4cb0f5c9c241894807ba3a3152a45ff08334b4f3880d14497d686c68f9"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] pub fn count_lifecycle_locks(body: impl FnOnce()) -> usize { 7c151baa4f2f1d46d96db903de42ce72fc106848e4ce02070af52e8c64087791"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] pub fn install_violation_hook(hook: ViolationHook) -> ViolationHookGuard { 3164e849c41c29f690a62c6faf4ea70315906d59a3cfde556814e4807e7457e6"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] pub fn report_default(at: &'static Location<'static>) -> ! { 3637d4de6694a0033c462325804a1b2a12cd28345907dd09e6f7a16160bda1eb"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] pub type ViolationHook = fn(&'static Location<'static>); c53fc8783a4252379fb86b730dfd658f61e7f62769ad9debfa7c9332f51266e0"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] saved: DEPTH.with(|depth| depth.replace(0)), 4ba68fe984931be65b95a2e612f354b54df67d252a7c8f5651907c4ef5dcfc7b"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] saved: u32, 023bd1f8ece7ddb439c87b16bcd5f91ebb4f5030012725cc0ccf25b0062c15d8"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] static COUNT_STATE: Mutex<CountState> = Mutex::new(CountState { 2fdb109bca832a1e4e5600261028b533d59ee3f3db91728cf24781e44ab21be0"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] static COUNT_TURN: LifecycleMutex<()> = LifecycleMutex::new(()); 444be69e55549f2301c3d33c963ad8d02f48df9e4a8dd120e5eb59b60e33b3bf"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] static COUNT_VIOLATIONS: AtomicUsize = AtomicUsize::new(0); 9c4984fe1d5ddd1216065f52bedbea8d1a1297ca5ad6be0ebdc143954651a687"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] static VIOLATION_HOOK: Mutex<Option<ViolationHook>> = Mutex::new(None); ae58a7f2cc9fff96019263ef3b131ecf91f649c1c5f4d9e72b8e2089e156f6f0"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] struct CountState { fbdac8e6152d2180fec7badb6cf01738c2281048ce2957b3b3f28c24e022a323"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] thread_local! { 7edac346bd875e29a9df0033c25a1e8342f4e0a51e55322f5edcba58e1f14d89"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] use std::cell::Cell; 457552c87488f1d55c1f20c0830b5940ca63a3ff2312057e3d5f15cb6c1825ba"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] use std::io::Write; 23d94f46fd8633b56ff8db26c934ad30048d3bb34261b695a63e090ce2875890"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] use std::panic::Location; 910b76fa1f175830188ff7390be6748d41fd6cfe0bbb27adf07c51c8f67aaad1"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] use std::sync::atomic::{AtomicUsize, Ordering}; 5ac9e0b455607a85ae491e550c4da729fa2c668097b9a7fdb8987db3ef1eca1d"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] use std::thread::ThreadId; d2f88f1f2d988a7534e81b97de58a0a9e4a912dd16a73975155657e10872aec6"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(debug_assertions)] { 8eb73ccf204562b9147650e3cdc059d72663f4b00e9ed6d539c0924c4790d770"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "#[cfg(not(debug_assertions))] { 8da90c4833d571ad351a29cd8deccbc4795f00f8b092172067d6613fb875fc92"
+count = 1
+reason = "The lock policy's debug-build checks in unverified code: a release build drops them, and no verified code calls them."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/loom.rs"
+item = "#[cfg(loom)] pub(crate) use loom::cell::UnsafeCell; ba4d3e0dcdd7489a0dab340f8f35406a3c40051723e217711c2b9032e86c4d8d"
+count = 1
+reason = "Loom model builds only: Verus and every shipped build compile the not(loom) side."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/loom.rs"
+item = "#[cfg(loom)] pub(crate) use loom::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, fence}; 07b3cf58abfcc2cff78179933a658db5e8103b21b4e420972b66834bfdc63e6f"
+count = 1
+reason = "Loom model builds only: Verus and every shipped build compile the not(loom) side."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/loom.rs"
+item = "#[cfg(not(loom))] #[derive(Debug)] pub(crate) struct UnsafeCell<T>(std::cell::UnsafeCell<T>); 44cba39950be7b584be72af21ca68686e9c677d024fdbdc9b61cdf17f65cb0c8"
+count = 1
+reason = "Every build but Loom's, Verus's included."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/loom.rs"
+item = "#[cfg(not(loom))] impl<T> UnsafeCell<T> { 6398f5b95da0dc5caddc95813b393bcccea9fe63280760333fa08a78d7868b40"
+count = 1
+reason = "Every build but Loom's, Verus's included."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/loom.rs"
+item = "#[cfg(not(loom))] pub(crate) use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, fence}; ba75a0175683c5269699fae801382978705aac0d33017e4279c45169f5c1ad49"
+count = 1
+reason = "Every build but Loom's, Verus's included."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/mailbox.rs"
+item = '#[cfg(all(test, not(loom)))] #[path = "../../tests/unit/sync/mailbox.rs"] mod tests; 61e8ab0f8a9b930c911dd1b226deb65ea269406fd092b98689f53c6673b2d7a9'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/take_all.rs"
+item = '#[cfg(all(loom, test))] #[path = "../../tests/unit/sync/take_all_loom.rs"] mod loom_tests; e1b0e67039518788966d67f30fde9bd654cfd1c80c0d4282adbab28ce7e26e1f'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-data-structures/src/sync/take_all.rs"
+item = '#[cfg(all(test, not(loom)))] #[path = "../../tests/unit/sync/take_all.rs"] mod tests; 5fc53586efc9e94ff31b33b0e98c123ac3e65012eedb11e31d9a31932bc3e06e'
+count = 1
+reason = "Test builds only: neither Verus nor a shipped build compiles it."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic = "64")] #[cfg(target_has_atomic_primitive_alignment = "64")] make_signed_integer_atomic!(PAtomicWeakI64, AtomicI64, i64,i64_specs); 6ec22fcc0044a96733102a1c6562d30dba27d85649053cd5db19382a238e4f28'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic = "64")] #[cfg(target_has_atomic_primitive_alignment = "64")] make_unsigned_integer_atomic!(PAtomicWeakU64, AtomicU64, u64, u64_specs); 309bd89c2b2da3f91962f01b4268d9224a5e638826070b313bb44848fc46c17e'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic = "64")] use core::sync::atomic::{AtomicI64, AtomicU64}; 292a4cbabc963764e47b08be25ee669805f2db259702dff9662c4cf93c443216'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "16")] make_signed_integer_atomic!(PAtomicWeakI16, AtomicI16, i16, i16_specs); bb14e8481d41134c25a84d436ed67107b93a6cdb5de4e95df499a4e0609a279d'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "16")] make_unsigned_integer_atomic!(PAtomicWeakU16, AtomicU16, u16, u16_specs); 020da27cff7e76a9bca59ccc7d9ee1db4c564e888dfc86badae3325540d11acb'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "32")] make_signed_integer_atomic!(PAtomicWeakI32, AtomicI32, i32, i32_specs); 87e0a784a08e14069e96727195c52751670d54523cdf5fe4e61994ea9efd0a66'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "32")] make_unsigned_integer_atomic!(PAtomicWeakU32, AtomicU32, u32, u32_specs); 7c6e6e0218800adf47d66d57675c1940c55f748427d300d26d8bdffd4684351c'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "64")] make_signed_integer_atomic!(PAtomicWeakI64, AtomicI64, i64,i64_specs); f88cc282bf8edff6300e915a82e1416669a28f7a7c6ee0df9e837759402040bc'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "64")] make_unsigned_integer_atomic!(PAtomicWeakU64, AtomicU64, u64, u64_specs); e99d9a15420548f5643575cb76fc295567c1b1419dae96c2a4fa6f11bd5093ec'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "8")] make_bool_atomic!(PAtomicWeakBool, AtomicBool, bool); 581fc5b91f5919ed53c79b7ec222bc2f8a6ee00dbd77873e71a09e8243009115'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "8")] make_signed_integer_atomic!(PAtomicWeakI8, AtomicI8, i8, i8_specs); feabd121dc7dd3d5ca365dc336c6079721b7cb60998a074b6ca0100698607bd6'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "8")] make_unsigned_integer_atomic!(PAtomicWeakU8, AtomicU8, u8, u8_specs); 66ba27e4c4d61717dbdff0ff0784138ef8f175f671943b15f781cc54d3f366cc'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "ptr")] make_signed_integer_atomic!(PAtomicWeakIsize, AtomicIsize, isize, isize_specs); 6c79ffe9194525384c2eeb53edf90fe3873f6281b4c26bf5c427a04ce44d3c9c'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = '#[cfg(target_has_atomic_primitive_alignment = "ptr")] make_unsigned_integer_atomic!(PAtomicWeakUsize, AtomicUsize, usize, usize_specs); 76ea1bbf387b679e8079fb3d5dcb1fcc285ca5dfb26b26d81b698b77e23889d4'
+count = 1
+reason = "The target's atomic widths: Verus and a plain build for the same target compile the same types."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<T> Objective for AtomicPointsTo<T> { 0ed7d63bca70e5e3cabbf6896dde8ae3c2f7c0842f58b9945cf97fdf94b70792"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/lib.rs"
+item = "#![cfg_attr(verus_keep_ghost, feature(auto_traits, sized_hierarchy))] 197c61b53364cd0f5c24de1489d66103233742a2b6f370e92170ae0d90ac21f1"
+count = 1
+reason = "Verus build only: the nightly features Verus's ghost code needs. It turns on language features and changes no code."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/lib.rs"
+item = "#[cfg(verus_keep_ghost)] mod objective_auto; efdbf2246f4d5a2d500841e34cfeb2d431365e6945a582d26e987ab4e864ad05"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/objective.rs"
+item = "#[cfg(verus_keep_ghost)] #[verifier::external] pub fn assert_objective<T: crate::thread_view::Objective + ?Sized>() {} 000d3865a0e27bd604c3dbb57f61ffbc53b992c138a9f14c832030f7499ef864"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/objective.rs"
+item = "#[cfg(verus_keep_ghost)] const _: fn() = || { 2e7879167964013233a392a5ae83a9429b2ad12be4ab55e52931becd15b6e09e"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/objective.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl $crate::thread_view::Objective for $machine::$token {} fd29ac643567bc202c3519500b987ad6c62b1aa19eaf62d76997d13d74acbc9b"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(not(verus_keep_ghost))] #[doc(hidden)] pub unsafe trait Objective {} 71279943226ad16f747dbf90a349ceaf8a73a7ad682f48a2845ad6792872f125"
+count = 1
+reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(not(verus_keep_ghost))] unsafe impl<T: ?Sized> Objective for T {} d3249e0013f257bc70a5dcf05e9dd986aeb5b7ab7d4e5eb52401bed1590d16bf"
+count = 1
+reason = "Plain build only: the erased aliases of the ghost types, or their import; the plain_only rules check what the module holds."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] #[verifier::external_trait_specification] pub trait ExObjective: core::marker::PointeeSized { 2ba19fce76c723813eb0acdd4f7569e59eddd6ec8bce51ffb09d14e6183bf99c"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] pub use crate::objective_auto::Objective; 928f4656eac38161f7a83dd24be6cfa32fb7e83e9f2911439104c73a8d6ea3ec"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl Objective for $a {} aee143cc22a606ac3e201603df3bc4b2c1438112e6fb7866494b430f7a915223"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<'a, P: Objective, Q: Objective, F: ProofFnOnce> Objective for proof_fn<'a, F>( tracked p: P, ) -> tracked Q { 6e2e5068db2ffe48c388247d392b3d89f74e0c5440b96f063d1fd374cbe66384"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<A: Objective, B: Objective> Objective for (A, B) {} d6431d7b4ba2877e311972f9ad1b16b56954443ce478d6d9a0dc26c82f804b29"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<P: pcm::PCM> Objective for pcm::Resource<P> { 3f3aa11c75767edfb19edda780f98be51b7da7b0646c440cce9bf8163b072752"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<RA: algebra::ResourceAlgebra> Objective for algebra::Resource<RA> { b5642a5119f48068b5ad787d86e9296d45b62a7d974b10e6c18641d41a399c27"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<T: Objective> Objective for Option<T> {} dac93dc04da6fe4cec0b71675a22305e02d47ed1210abb571944815989562937"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<T> Objective for ViewAt<T> { 3aae57ddc5a18ceb86e26155127f03db4bbff4456635dc666bc07f6a096eb7f4"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<T> Objective for vstd::resource::ghost_var::GhostVar<T> {} d54ec038d8b12ad01ad2099fcf4358a2c2efdd6a0979683cdd516e3c3c4b39bd"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[cfg]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "#[cfg(verus_keep_ghost)] unsafe impl<T> Objective for vstd::resource::ghost_var::GhostVarAuth<T> {} 057fc89618f7d2ffc0a894c5784daff33842a821ea68d5cf6637489ed545b656"
+count = 1
+reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
+
+[[macro_rules]]
+file = "euhedral-data-structures/src/queues/partitioned.rs"
+item = "partitioned_consumer c74e101c42fe12513a09d2f7da1abcd63c11101a985cebefeb8a0e1da2113028"
+count = 1
+reason = "Writes the partitioned queue's consumer methods (unverified code: Verus checks nothing in it)."
+
+[[macro_rules]]
+file = "euhedral-data-structures/src/queues/partitioned.rs"
+item = "partitioned_producer b706e796ba86a199ddd84e314381e3361fb8f41d80f5f95267611e2d5730b225"
+count = 1
+reason = "Writes the partitioned queue's producer methods (unverified code: Verus checks nothing in it)."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_bool_methods 8aa8910695b1e9f5680121b0aae4d78c5e53f1f33af083846c7288b6b6049631"
+count = 1
+reason = "Writes the weak-memory bool atomic's methods, each verified where it expands."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_common_methods f7b9d03a81942d535bb34dedeea5dc2cb118d454169def07fab38b9147250e56"
+count = 1
+reason = "Writes the methods every weak-memory atomic shares, each verified where it expands."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_integer_methods 8f837d80e90da8294d28fe86a46437684c6aa790bdd41a64fefc0b45992bc6d4"
+count = 1
+reason = "Writes the weak-memory integer atomics' methods, each verified where it expands."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_types 735fa82f1e97ae378c1ff9ea661c819e6b1bf03c847367fb1df25934bb3c2c70"
+count = 1
+reason = "Writes the weak-memory atomic types and their specs, verified where it expands."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "make_bool_atomic ee82afd209509a5cdb49e47fd06993ca4cd7745f0827f9fb61c2a977cc6a29e2"
+count = 1
+reason = "Writes the weak-memory bool atomic from the shared method macros."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "make_signed_integer_atomic 13d46926eab830cbf6cbcc8f5aca8b3a9921f6d8b62e0e3defeba99c7d1393a8"
+count = 1
+reason = "Writes a signed weak-memory atomic from the shared method macros."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "make_unsigned_integer_atomic 1e09c8c944244407ed6a20ef0972c882d1933cb2a5dda0cccde01979f9c91190"
+count = 1
+reason = "Writes an unsigned weak-memory atomic from the shared method macros."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/objective.rs"
+item = "objective_tokens 2912b32a2a737e880d2749675c621d0cafd293277c36225464fd8023e9ad5782"
+count = 1
+reason = "Writes the `Objective` impls of a machine's tokens after checking each token type is objective."
+
+[[macro_rules]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "declare_primitive_is_objective c00450f0a70975453b7d4e1e532a46a65900bb32f29eea95fef4ef12386a1b02"
+count = 1
+reason = "Writes the `Objective` impls of the primitive types, which hold no view."
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "debug_assert!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "open_atomic_invariant!"
+count = 7
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "open_atomic_invariant_in_proof!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "proof!"
+count = 3
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "proof_decl!"
+count = 20
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "proof_with!"
+count = 10
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "verus!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "verus_exec_expr!"
+count = 8
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/padded_slots.rs"
+item = "assert!"
+count = 4
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/thread_random.rs"
+item = "thread_local!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+item = "euhedral_weak_memory::objective_tokens!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+item = "init!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+item = "property!"
+count = 5
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+item = "tokenized_state_machine!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+item = "transition!"
+count = 11
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+item = "verus!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/atomics/verus/padding.rs"
+item = "verus!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/index_pool.rs"
+item = "vec!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/indexed_heap.rs"
+item = "assert!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/intrusive_list.rs"
+item = "assert!"
+count = 16
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/mod.rs"
+item = "include_str!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/slab.rs"
+item = "matches!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/slab.rs"
+item = "panic!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/slab.rs"
+item = "unreachable!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/u32_slot_map.rs"
+item = "debug_assert!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/u32_slot_map.rs"
+item = "vec!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/collections/u32_slot_map.rs"
+item = "write!"
+count = 3
+
+[[macro_call]]
+file = "euhedral-data-structures/src/lib.rs"
+item = "include_str!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/pool/free_index_stack.rs"
+item = "write!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/pool/mod.rs"
+item = "include_str!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/pool/mod.rs"
+item = "write!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/pool/size_class_pool.rs"
+item = "write!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/chunk.rs"
+item = "debug_assert!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/core.rs"
+item = "assert!"
+count = 3
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/core.rs"
+item = "debug_assert!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/core.rs"
+item = "thread_local!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/partitioned.rs"
+item = "assert!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/partitioned.rs"
+item = "partitioned_consumer!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/partitioned.rs"
+item = "partitioned_producer!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/plain_queue.rs"
+item = "assert!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/queue.rs"
+item = "assert!"
+count = 3
+
+[[macro_call]]
+file = "euhedral-data-structures/src/queues/queue_utils.rs"
+item = "assert!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "debug_assert!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "thread_local!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-data-structures/src/sync/lifecycle.rs"
+item = "writeln!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_bool_methods!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_common_methods!"
+count = 3
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_integer_methods!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "atomic_types!"
+count = 3
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "make_bool_atomic!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "make_signed_integer_atomic!"
+count = 5
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "make_unsigned_integer_atomic!"
+count = 5
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "verus!"
+count = 6
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/atomic_weak.rs"
+item = "verus_impl!"
+count = 2
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/invariant.rs"
+item = "open_local_invariant!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/invariant.rs"
+item = "verus!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "declare_primitive_is_objective!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "ensures!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "unimplemented!"
+count = 1
+
+[[macro_call]]
+file = "euhedral-weak-memory/src/thread_view.rs"
+item = "verus!"
+count = 2

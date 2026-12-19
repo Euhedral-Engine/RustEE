@@ -55,6 +55,8 @@ def verus_tables(manifest):
 MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*([A-Za-z_][A-Za-z0-9_]*)")
 PINS = "machine-vir-trusted.toml"
 NAMES_OBJECTIVE = re.compile(r"\bObjective\b")
+# A `verifier::` attribute (`external_body`, `assume_specification`, ...) tells Verus what to trust or skip.
+NAMES_VERIFIER = re.compile(r"\bverifier\b")
 
 
 def machines(source):
@@ -63,22 +65,30 @@ def machines(source):
 
 
 def read_pins(path):
-    """case -> {(module, pattern): count} from a suite's pinned machine inventory, checking each row's keys."""
+    """case -> {(module, pattern): (count, {item: count})} from a suite's pinned machine inventory, checking each row's
+    keys. Every row but an `objective_impl` one names the items that hold its uses, as a table of counts that add up to
+    its count (the VIR names an `Objective` impl only by its number in the module)."""
     pins = {}
     if not path.is_file():
         return pins
     for at, row in enumerate(tomllib.loads(path.read_text()).get("trusted", [])):
-        if set(row) != {"case", "module", "pattern", "count", "reason"} or row["pattern"] not in vir_trust.PATTERNS:
-            raise SystemExit(f"{path.name} entry {at + 1}: keys must be case, module, pattern, count and reason")
+        named = row.get("pattern") != "objective_impl"
+        want = {"case", "module", "pattern", "count", "reason"} | ({"items"} if named else set())
+        if set(row) != want or row["pattern"] not in vir_trust.PATTERNS:
+            raise SystemExit(f"{path.name} entry {at + 1}: keys must be {', '.join(sorted(want))}")
+        items = row.get("items", {})
+        if named and (not isinstance(items, dict) or sum(items.values()) != row["count"]):
+            raise SystemExit(f"{path.name} entry {at + 1}: `items` must be a table of counts that add up to `count`")
         key = (row["module"], row["pattern"])
         if key in pins.setdefault(row["case"], {}):
             raise SystemExit(f"{path.name} entry {at + 1}: listed twice")
-        pins[row["case"]][key] = row["count"]
+        pins[row["case"]][key] = (row["count"], items)
     return pins
 
 
-def pin_problems(crate, defined, found, pinned):
-    """How a machine case's VIR trust (found) differs from its pinned rows, or lies outside its machines' modules."""
+def pin_problems(crate, defined, found, by_item, pinned):
+    """How a machine case's VIR trust (found, and by_item as `vir_trust.crate_uses` fills it) differs from its pinned
+    rows, item by item, or lies outside its machines' modules."""
     problems = []
     homes = tuple(f"{crate}::case::{machine}" for machine in defined)
     for (module, pattern), count in sorted(found.items()):
@@ -86,9 +96,16 @@ def pin_problems(crate, defined, found, pinned):
         tokens = pattern == "objective_impl" and module == f"{crate}::case"
         if not (tokens or module in homes or module.startswith(tuple(h + "::" for h in homes))):
             problems.append(f"{count} `{pattern}` in {module}, outside the modules of the machines it defines")
-        if pinned.get((module, pattern)) != count:
-            problems.append(f"{count} `{pattern}` in {module}, pinned {pinned.get((module, pattern), 0)}")
-    for (module, pattern), count in sorted(pinned.items()):
+        want, items = pinned.get((module, pattern), (0, {}))
+        if want != count:
+            problems.append(f"{count} `{pattern}` in {module}, pinned {want}")
+        if pattern == "objective_impl":
+            continue
+        names = by_item.get((module, pattern), {})
+        for item in sorted(set(names) | set(items)):
+            if names.get(item, 0) != items.get(item, 0):
+                problems.append(f"`{item}` holds {names.get(item, 0)} `{pattern}` in {module}, pinned {items.get(item, 0)}")
+    for (module, pattern), (count, _) in sorted(pinned.items()):
         if (module, pattern) not in found:
             problems.append(f"pinned {count} `{pattern}` in {module}, found none")
     return problems
@@ -141,6 +158,9 @@ def run(probes, args, case, pins):
         # hand-written one, under any name it is imported as.
         print(f"FAIL {name(probes, case)}: names `Objective`, which a case that verifies may not (`objective_tokens!` may)")
         return False
+    if want == "verified" and NAMES_VERIFIER.search(code):
+        print(f"FAIL {name(probes, case)}: names `verifier`, whose attributes a case that verifies may not use")
+        return False
     (probes / "src" / "case.rs").write_text(source)
     done = subprocess.run(["cargo", "verus", *args], cwd=probes, capture_output=True, text=True, check=False)
     got, line = outcome(done.stdout + done.stderr)
@@ -152,8 +172,9 @@ def run(probes, args, case, pins):
         if not log.is_file() or not log.read_text():
             problems = ["no VIR log: its trust cannot be checked"]
         else:
-            found, _ = vir_trust.crate_uses(vir_trust.parse(log.read_text()), crate)
-            problems = pin_problems(crate, defined, found, pins.get(name(probes, case), {}))
+            by_item = {}
+            found, _ = vir_trust.crate_uses(vir_trust.parse(log.read_text()), crate, by_item)
+            problems = pin_problems(crate, defined, found, by_item, pins.get(name(probes, case), {}))
         for problem in problems:
             print(f"FAIL {name(probes, case)}: {problem}")
         ok = ok and not problems
