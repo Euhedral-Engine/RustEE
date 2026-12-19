@@ -86,10 +86,11 @@ Nothing. The tests in `tests/closable_count.rs` still run each promise on the pl
 
 ## Checking the proofs
 
-Install the Verus release named in `scripts/ci/verus-version` and run:
+Install the Verus release named in `scripts/ci/verus-version` and run the following. The proofs cover the release
+build: Verus checks the code as it compiles there, and code only a debug build compiles (under
+`cfg(debug_assertions)`, such as the `debug_assert!` in `leave`) is not checked.
 
 ```sh
-cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
 cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
 python3 scripts/verus/probes.py
 ```

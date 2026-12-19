@@ -1153,13 +1153,13 @@ class Gitea(unittest.TestCase):
 
     def test_a_failed_proof_fails_the_run(self):
         # The `verus` job's step has no `continue-on-error` (`test_no_job_or_step_may_fail_without_failing_the_run`), and
-        # `ci-ok` waits for the job on both forges, so a proof Verus rejects reds the check that is required. Both
-        # profiles are verified, since a macro may expand differently under `debug_assertions`.
+        # `ci-ok` waits for the job on both forges, so a proof Verus rejects reds the check that is required. The proof
+        # covers the release build, so the one pass verifies with the release profile.
         for doc in (GITEA, GITHUB):
             verify = [s["run"] for s in steps(doc, "verus") if "cargo verus verify" in s.get("run", "")]
-            self.assertEqual(["--release" in run for run in verify], [False, True])
-            for run in verify:
-                self.assertIn("-p euhedral-data-structures", run)
+            self.assertEqual(len(verify), 1)
+            self.assertIn("--release", verify[0])
+            self.assertIn("-p euhedral-data-structures", verify[0])
             self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
 
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):

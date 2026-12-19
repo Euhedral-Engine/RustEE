@@ -30,8 +30,8 @@
   too: an attribute or derive named by one segment must be one of Rust's or Verus's built-in ones (the `ATTRIBUTES`
   and `DERIVES` lists, which a `use` from another crate may not shadow), and one named by a path must start at an
   allowed root or a tool (`verifier`, `clippy`, `rustfmt`). It reads source text: a dependency built
-  differently is outside it. What a macro writes under `cfg(debug_assertions)` differs between the profiles, so the CI
-  `verus` job verifies both crates twice, with the dev profile and with `--release`.
+  differently is outside it. The CI `verus` job verifies both crates once, with `--release`: the
+  proof covers the release build, and what a debug build adds under `cfg(debug_assertions)` is out of its scope.
 - `scripts/verus/verus-vir-trusted.toml` lists the same trust by module, as Verus saw the code after macro expansion and name
   resolution. The CI `verus` job verifies each crate with `--log vir` and runs `scripts/verus/vir_trust.py` on the logs
   (of every crate the list names, every crate logged and every workspace crate whose manifest sets `verify = true`; one

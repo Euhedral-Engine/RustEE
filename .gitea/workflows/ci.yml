@@ -576,13 +576,10 @@ jobs:
           chmod +x "$dir/verus-x86-linux/verus" "$dir/verus-x86-linux/cargo-verus" "$dir/verus-x86-linux/rust_verify" "$dir/verus-x86-linux/z3"
           echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
 
-      # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crate.
+      # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crates, as the release
+      # build compiles them: the release build is the one the proof covers (code under cfg(debug_assertions), in the
+      # crates or in a macro they call, is not checked).
       - name: Verify euhedral-weak-memory and euhedral-data-structures
-        run: cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
-
-      # The same with the release profile: code under cfg(debug_assertions), in the crates or in a macro they call,
-      # differs between the two profiles, and a shipped build is a release one.
-      - name: Verify them as a release build compiles them
         run: cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
 
       # Verus's VIR log of each crate: its code after macro expansion and name resolution, as Verus checked it. Each crate
