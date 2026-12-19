@@ -61,6 +61,7 @@ pub const fn ex_cache_padded_new<T>(value: T) -> (padded: CachePadded<T>)
 pub(crate) fn padded_get<T>(padded: &CachePadded<T>) -> (inner: &T)
     ensures
         *inner == padded_inner(*padded),
+    opens_invariants none
 {
     &padded.0
 }

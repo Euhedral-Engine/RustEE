@@ -13,6 +13,8 @@ use euhedral_weak_memory::thread_view::ThreadView;
 #[cfg(verus_keep_ghost)]
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::InvariantPredicate;
+#[cfg(verus_keep_ghost)]
+use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
 /// Stand-ins for the state machine's tokens in the plain build, where the proofs are stripped. The
@@ -34,6 +36,10 @@ pub(crate) mod CountMachine {
     pub struct state_at;
     pub struct closed_at;
     pub struct left;
+    pub struct authority;
+    pub struct close_if_empty_rights;
+    pub struct closed_if_empty;
+    pub struct joined;
 }
 
 verus! {
@@ -48,7 +54,10 @@ pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 // `closed_log` records every (timestamp, view) at which some thread read the count closed, and
 // `closed_at` is a persistent proof that one such entry is in the log. `state_log` records the state
 // (timestamp, closed, count) that every modification left, in the order the atomic holds them, and
-// `state_at` is a persistent proof that one such entry is in the log.
+// `state_at` is a persistent proof that one such entry is in the log. `joined` holds one token per entry, with the
+// state it left. A call to close if empty brings a right it may spend, and `closed_if_empty` holds one token per right
+// spent; `authority`, kept apart from the count, is needed to issue a right and to close whatever has entered.
+// Every change of state is at a timestamp after every logged one, so it stands for a new message of the atomic.
 #[cfg(verus_keep_ghost)]
 tokenized_state_machine!(CountMachine {
     fields {
@@ -75,6 +84,18 @@ tokenized_state_machine!(CountMachine {
 
         #[sharding(persistent_set)]
         pub state_at: Set<(nat, bool, nat)>,
+
+        #[sharding(multiset)]
+        pub joined: Multiset<(nat, bool, nat)>,
+
+        #[sharding(variable)]
+        pub authority: nat,
+
+        #[sharding(count)]
+        pub close_if_empty_rights: nat,
+
+        #[sharding(count)]
+        pub closed_if_empty: nat,
     }
 
     // The count is exactly the entries that are in: it never includes one that left, and it is never
@@ -111,13 +132,19 @@ tokenized_state_machine!(CountMachine {
             init left = 0;
             init state_log = Set::empty().insert((t0, false, 0nat));
             init state_at = Set::empty();
+            init joined = Multiset::empty();
+            init authority = 0;
+            init close_if_empty_rights = 0;
+            init closed_if_empty = 0;
         }
     }
 
     // An entry counts whether or not the count is closed.
     transition!{
         enter(t: nat) {
+            require(after_all(pre.state_log, t));
             require(pre.count < 0x7fff_ffff_ffff_ffff);
+            add joined += { (t, pre.closed, (pre.count + 1) as nat) };
             update count = pre.count + 1;
             add entries += (1);
             update state_log = pre.state_log.insert((t, pre.closed, (pre.count + 1) as nat));
@@ -128,6 +155,7 @@ tokenized_state_machine!(CountMachine {
     // gives the receipt that only a leave makes.
     transition!{
         leave(n: nat, t: nat) {
+            require(after_all(pre.state_log, t));
             remove entries -= (n);
             update count = (pre.count - n) as nat;
             add left += (n);
@@ -150,6 +178,8 @@ tokenized_state_machine!(CountMachine {
     // Once closed it stays closed: nothing sets `closed` back.
     transition!{
         close(t: nat) {
+            require(after_all(pre.state_log, t));
+            update authority = pre.authority + 1;
             update closed = true;
             update state_log = pre.state_log.insert((t, true, pre.count));
         }
@@ -158,9 +188,19 @@ tokenized_state_machine!(CountMachine {
     // Closes only when no entry is in and the count is open.
     transition!{
         close_if_empty(t: nat) {
+            require(after_all(pre.state_log, t));
             require(pre.count == 0 && !pre.closed);
+            remove close_if_empty_rights -= (1);
+            add closed_if_empty += (1);
             update closed = true;
             update state_log = pre.state_log.insert((t, true, 0nat));
+        }
+    }
+
+    transition!{
+        issue_close_if_empty_right() {
+            update authority = pre.authority + 1;
+            add close_if_empty_rights += (1);
         }
     }
 
@@ -220,12 +260,20 @@ tokenized_state_machine!(CountMachine {
     #[inductive(close_if_empty)]
     fn close_if_empty_inductive(pre: Self, post: Self, t: nat) {}
 
+    #[inductive(issue_close_if_empty_right)]
+    fn issue_close_if_empty_right_inductive(pre: Self, post: Self) {}
+
     #[inductive(witness_state)]
     fn witness_state_inductive(pre: Self, post: Self, e: (nat, bool, nat)) {}
 
     #[inductive(record_closed)]
     fn record_closed_inductive(pre: Self, post: Self, t: nat, v: ThreadView) {}
 });
+
+/// Every logged state is before `t`.
+pub open spec fn after_all(slog: Set<(nat, bool, nat)>, t: nat) -> bool {
+    forall|e: (nat, bool, nat)| #[trigger] slog.contains(e) ==> e.0 < t
+}
 
 /// The atomic's value for an abstract state.
 pub open spec fn encode(closed: bool, count: nat) -> int {
@@ -291,6 +339,19 @@ pub open spec fn states_match(h: AtomicHistory<i64>, slog: Set<(nat, bool, nat)>
     forall|e: (nat, bool, nat)| #[trigger] slog.contains(e) ==> {
         &&& h.contains_timestamp(e.0)
         &&& h.value(e.0) as int == encode(e.1, e.2)
+    }
+}
+
+/// Every logged state is at a message of the history, so the timestamp after the newest is after all of them.
+pub(crate) proof fn lemma_after_all(h: AtomicHistory<i64>, slog: Set<(nat, bool, nat)>, t0: nat, tm: nat)
+    requires
+        contiguous(h, t0, tm),
+        states_match(h, slog),
+    ensures
+        after_all(slog, (tm + 1) as nat),
+{
+    assert forall|e: (nat, bool, nat)| #[trigger] slog.contains(e) implies e.0 < tm + 1 by {
+        assert(h.contains_timestamp(e.0));
     }
 }
 
@@ -564,6 +625,20 @@ impl InvariantPredicate<K, V> for Pred {
     }
 }
 
+/// The namespace of the count's invariant, the only one the count's calls other than `close` open.
+pub spec const COUNT_NS: int = 0;
+
+/// The namespace of the invariant that keeps the count's authority.
+pub spec const AUTHORITY_NS: int = 1;
+
+pub(crate) struct AuthorityPred;
+
+impl InvariantPredicate<vstd::tokens::InstanceId, CountMachine::authority> for AuthorityPred {
+    open spec fn inv(k: vstd::tokens::InstanceId, v: CountMachine::authority) -> bool {
+        v.instance_id() == k
+    }
+}
+
 } // verus!
 
 #[cfg(verus_keep_ghost)]
@@ -571,5 +646,6 @@ euhedral_weak_memory::objective_tokens!(CountMachine {
     closed,
     count,
     closed_log,
-    state_log
+    state_log,
+    authority
 });
