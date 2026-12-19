@@ -1,0 +1,12 @@
+   Compiling vstd v0.0.0-2026-12-13-1030
+    Checking verus_builtin v0.0.0-2026-12-13-1030
+    Checking euhedral-hashing v0.1.0 (/src/euhedral-hashing)
+   Compiling indexmap v2.15.0
+   Compiling verus_syn v0.0.0-2026-12-06-0432
+   Compiling syn v2.0.119
+   Compiling synstructure v0.13.2
+   Compiling verus_state_machines_macros v0.0.0-2026-12-06-0432
+   Compiling verus_builtin_macros v0.0.0-2026-12-13-1030
+    Checking euhedral-weak-memory v0.1.0 (/src/euhedral-weak-memory)
+    Checking euhedral-data-structures v0.1.0 (/src/euhedral-data-structures)
+    Finished `release` profile [optimized] target(s) in 6.03s

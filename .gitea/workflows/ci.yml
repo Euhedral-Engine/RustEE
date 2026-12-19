@@ -166,6 +166,7 @@ jobs:
           /usr/bin/python3 -I scripts/verus/test_vir_trust.py
           /usr/bin/python3 -I scripts/verus/test_objective_audit.py
           /usr/bin/python3 -I scripts/verus/test_probes.py
+          /usr/bin/python3 -I scripts/verus/test_check_verified.py
 
   # The workflow files: syntax, expressions, shell steps.
   workflows:
@@ -560,6 +561,16 @@ jobs:
           rustc --version
           cargo --version
 
+      # The image's `rustup` is a `sh` script, and `sh` drops the environment variables whose names hold a hyphen, which
+      # are how `cargo verus` tells `rust_verify` to verify a crate: through it, `rust_verify` only compiles, exits 0 and
+      # verifies nothing. The image's own rustup binary, first on PATH, passes them on. Its toolchain is installed by the
+      # step before.
+      - name: Use the image's own rustup (gitea)
+        run: |
+          mkdir -p "$RUNNER_TEMP/rustup-bin"
+          ln -sf "${CI_RUSTUP:?CI_RUSTUP names the image rustup}" "$RUNNER_TEMP/rustup-bin/rustup"
+          echo "$RUNNER_TEMP/rustup-bin" >> "$GITHUB_PATH"
+
       # Verus's own release, from scripts/ci/verus-version (the release, the SHA-256 of its Linux archive, and where to
       # fetch it). The release names the Rust toolchain it needs; the step before installed the
       # one RustEE pins, so a Verus release whose pin differs fails here and the pins move together.
@@ -579,8 +590,14 @@ jobs:
       # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crates, as the release
       # build compiles them: the release build is the one the proof covers (code under cfg(debug_assertions), in the
       # crates or in a macro they call, is not checked).
+      # A run that only compiles the crates exits 0 and verifies nothing, so the step also fails unless the output shows
+      # Verus verified vstd and each crate, with no errors and a nonzero count.
       - name: Verify euhedral-weak-memory and euhedral-data-structures
-        run: cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/verus-out"
+          cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus 2>&1 | tee "$RUNNER_TEMP/verus-out/verify.log"
+          /usr/bin/python3 -I scripts/verus/check_verified.py "$RUNNER_TEMP/verus-out/verify.log" vstd euhedral-weak-memory euhedral-data-structures
 
       # Verus's VIR log of each crate: its code after macro expansion and name resolution, as Verus checked it. Each crate
       # is verified alone, as Verus writes every crate's log to the same file name.
