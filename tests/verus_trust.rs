@@ -14,6 +14,11 @@
 //! which the owner sees. The manifest also pins the hash of each vendored file, so an edit to a trusted specification
 //! shows in the manifest diff even when no count changes.
 //!
+//! The proven code is validated at its edges and trusted inside: the manifest classes every crate and the files of a
+//! partly proven crate, and `axiom_scan` checks axioms A1 to A7 of `docs/verus/trust-checks.md` on them (crates,
+//! paths, names, build conditions, sources, unverified items, plain-only code), each by a short allowed set. Each
+//! failure names its axiom.
+//!
 //! The Cargo manifests may tell cargo-verus only `verify = true`: its `trusted_crates` setting would leave a crate
 //! unverified.
 //!
@@ -620,11 +625,11 @@ fn unquote(value: &str) -> Option<&str> {
     })
 }
 
-/// Reads the manifest: `[[trusted]]`, `[[plain_only]]`, `[[objective_for]]`, `[[cfg]]`, `[[macro_rules]]`,
-/// `[[macro_call]]` and `[[vendored]]` tables of `key = "text"` and `count = N` lines, and nothing else. Each table but
-/// `[[trusted]]` and `[[vendored]]` (`file`, `item`, `count`, `reason`) lists an item by its header (an item only a
-/// plain build compiles; the type of an `Objective` impl; a cfg, `macro_rules!` or macro call of a file Verus reads),
-/// as the entry of pattern `<table> <header>`.
+/// Reads the manifest: `[[trusted]]`, `[[plain_only]]`, `[[objective_for]]`, `[[macro_rules]]`, `[[unverified]]`,
+/// `[[vendored]]`, `[[crate]]` and `[[file]]` tables of `key = "text"` and `count = N` lines, and nothing else. Each
+/// of `[[plain_only]]`, `[[objective_for]]`, `[[macro_rules]]` and `[[unverified]]` (`file`, `item`, `count`,
+/// `reason`) lists an item by its header (an item only a plain build compiles; the type of an `Objective` impl; an
+/// item of a proven file Verus does not verify), as the entry of pattern `<table> <header>`.
 fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
     let mut in_pin = false;
@@ -640,11 +645,11 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             && (name == "trusted"
                 || name == PLAIN_ONLY
                 || name == OBJECTIVE_FOR
-                || DIVERGENCE.contains(&name))
+                || PINNED.contains(&name))
         {
             header = [PLAIN_ONLY, OBJECTIVE_FOR]
                 .iter()
-                .chain(DIVERGENCE)
+                .chain(PINNED)
                 .copied()
                 .find(|kind| *kind == name);
             manifest.trusted.push(Entry::default());
@@ -901,10 +906,8 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
         let key = (e.file.clone(), e.pattern.clone());
         let plain = [PLAIN_ONLY, OBJECTIVE_FOR]
             .iter()
-            .chain(DIVERGENCE)
+            .chain(PINNED)
             .any(|kind| e.pattern.starts_with(&format!("{kind} ")));
-        // A macro call is pinned by its path alone; what it can do is in its definition or its crate.
-        let call = e.pattern.starts_with(&format!("{MACRO_CALL} "));
         if !plain && !TRUST_PATTERNS.contains(&e.pattern.as_str()) {
             problems.push(format!("{}: unknown pattern `{}`", e.file, e.pattern));
         }
@@ -913,10 +916,7 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
             ("reason", &e.reason),
             ("test", &e.test),
         ] {
-            if value.trim().is_empty()
-                && !(plain && name != "reason")
-                && !(call && name == "reason")
-            {
+            if value.trim().is_empty() && !(plain && name != "reason") {
                 problems.push(format!("{} `{}`: no {name}", e.file, e.pattern));
             }
         }
@@ -1322,13 +1322,10 @@ fn cfg_problems(tokens: &[Token]) -> (Lines, Lines) {
     (found, plain_only)
 }
 
-/// The tables of the build-divergence allow-list: each cfg, `cfg!` and `macro_rules!` and each macro call of a file
-/// Verus reads, by its header.
-const CFG: &str = "cfg";
 const MACRO_RULES: &str = "macro_rules";
-const MACRO_CALL: &str = "macro_call";
 const UNVERIFIED: &str = "unverified";
-const DIVERGENCE: &[&str] = &[CFG, MACRO_RULES, MACRO_CALL, UNVERIFIED];
+/// The manifest tables of A6's pins.
+const PINNED: &[&str] = &[MACRO_RULES, UNVERIFIED];
 
 /// Words that can stand before `!` without calling a macro (`if !(..)`).
 const KEYWORDS: &[&str] = &[
@@ -1476,117 +1473,6 @@ fn item_end(tokens: &[Token], end: usize) -> usize {
     }
 }
 
-/// The source lines of the innermost function around token `at` (`at`'s own line when it is in none).
-fn enclosing_function(tokens: &[Token], at: usize) -> (usize, usize) {
-    let mut found = (tokens[at].line, tokens[at].line);
-    for k in (0..at).filter(|k| is(tokens, *k, "fn")) {
-        let Some(open) = (k..tokens.len()).find(|e| matches!(tokens[*e].text.as_str(), ";" | "{"))
-        else {
-            continue;
-        };
-        let close = item_end(tokens, open);
-        if open < at && at < close {
-            found = (tokens[k].line, tokens[close].line);
-        }
-    }
-    found
-}
-
-/// What can make a plain build and Verus compile different code in a file Verus reads, so the manifest lists it.
-///
-/// Returns the problems, which no manifest entry can allow, and each header to pin: a `cfg` or `cfg_attr` attribute,
-/// by its source lines through the header of the item it is on and the SHA-256 of the whole item (of the whole file
-/// for an inner attribute), so a changed body shows, except for a `use`, a module, an impl or a trait under a negated
-/// Verus cfg, whose whole text `cfg_problems` fixes; a `cfg!`, by the source lines it is on and the SHA-256 of the
-/// function around it; a `macro_rules!`, by its name and the SHA-256 of its source lines; and a macro call, by its
-/// path. Refused: a `cfg_attr` that sets a `path` or a `cfg`, which would swap a module's file or gate an item away from
-/// what its header shows.
-fn divergence_pins(text: &str, tokens: &[Token]) -> (Lines, Lines) {
-    let mut found = Vec::new();
-    let mut pins = Vec::new();
-    for at in 0..tokens.len() {
-        let line = tokens[at].line;
-        if is(tokens, at, "#") {
-            let bracket = at + 1 + usize::from(is(tokens, at + 1, "!"));
-            let attribute = group(tokens, bracket);
-            let name = attribute.get(1).map_or("", |t| t.text.as_str());
-            if !is(tokens, bracket, "[") || !matches!(name, "cfg" | "cfg_attr") {
-                continue;
-            }
-            if name == "cfg_attr" {
-                let inside = group(attribute, 2);
-                let mut depth = 0_i32;
-                let payload = inside.iter().position(|t| {
-                    match t.text.as_str() {
-                        "(" | "[" | "{" => depth += 1,
-                        ")" | "]" | "}" => depth -= 1,
-                        _ => {}
-                    }
-                    depth == 1 && t.text == ","
-                });
-                if let Some(comma) = payload
-                    && inside[comma..]
-                        .iter()
-                        .any(|t| t.text == "path" || t.text == "cfg")
-                {
-                    found.push((
-                        "a `cfg_attr` that sets a `path` or a `cfg`: the item would not be what its header shows"
-                            .to_owned(),
-                        line,
-                    ));
-                    continue;
-                }
-            }
-            let (header, body) = if bracket > at + 1 {
-                let end = bracket + attribute.len() - 1;
-                (
-                    tokens.get(end).map_or(line, |t| t.line),
-                    sha256(text.as_bytes()),
-                )
-            } else {
-                let end = item_header(tokens, bracket + attribute.len());
-                let last = tokens.get(item_end(tokens, end)).map_or(line, |t| t.line);
-                (
-                    tokens.get(end).map_or(line, |t| t.line),
-                    sha256(source_lines(text, line, last).as_bytes()),
-                )
-            };
-            let lines = source_lines(text, line, header);
-            let mut word = bracket + attribute.len();
-            while is(tokens, word, "#") {
-                word += 1 + group(tokens, word + 1).len();
-            }
-            while ["pub", "unsafe"].iter().any(|q| is(tokens, word, q)) {
-                word += 1;
-                if is(tokens, word, "(") {
-                    word += group(tokens, word).len();
-                }
-            }
-            let fixed = tokens
-                .get(word)
-                .is_some_and(|t| matches!(t.text.as_str(), "mod" | "use" | "impl" | "trait"));
-            let pin = if negates_verus(attribute) && fixed {
-                format!("{CFG} {lines}")
-            } else {
-                format!("{CFG} {lines} {body}")
-            };
-            pins.push((pin, line));
-        } else if is(tokens, at, "cfg") && is(tokens, at + 1, "!") {
-            let last = group(tokens, at + 2).last().map_or(line, |t| t.line);
-            let (first, end) = enclosing_function(tokens, at);
-            let body = sha256(source_lines(text, first, end).as_bytes());
-            pins.push((
-                format!("{CFG} {} {body}", source_lines(text, line, last)),
-                line,
-            ));
-        } else if is(tokens, at, "macro_rules") && is(tokens, at + 1, "!") {
-        } else if let Some(path) = macro_call_path(tokens, at) {
-            pins.push((format!("{MACRO_CALL} {}!", path.join("::")), line));
-        }
-    }
-    (found, pins)
-}
-
 /// The path of the macro that token `at` calls (`a::b!(..)` at `b`), from its first segment; `None` when `at` calls none.
 fn macro_call_path(tokens: &[Token], at: usize) -> Option<Vec<&str>> {
     let call = is(tokens, at + 1, "!")
@@ -1614,21 +1500,6 @@ fn macro_call_path(tokens: &[Token], at: usize) -> Option<Vec<&str>> {
             .collect(),
     )
 }
-
-/// The roots a macro of a file Verus reads may come from: Rust's own crates and Verus's, and the file's crate. Each
-/// verified crate is one too, and so is each module the file declares, since the scan reads their sources.
-const MACRO_ROOTS: &[&str] = &[
-    "std",
-    "core",
-    "alloc",
-    "vstd",
-    "verus_builtin",
-    "verus_builtin_macros",
-    "verus_state_machines_macros",
-    "crate",
-    "self",
-    "super",
-];
 
 /// The names the `use` tree at `at` binds after `prefix`, each with the path it names (ending in `*` for a glob).
 /// Returns the index after the tree.
@@ -1683,56 +1554,6 @@ fn use_bindings(
     out.push((path, bound));
     at + 1
 }
-
-/// The attributes a file Verus reads may name by one segment: Rust's built-in ones (`macro_use` is refused on its
-/// own), Verus's, and those
-/// `tokenized_state_machine!` reads. Any other is an attribute macro of some crate, which the scan does not read.
-const ATTRIBUTES: &[&str] = &[
-    "allow",
-    "warn",
-    "deny",
-    "forbid",
-    "expect",
-    "cfg",
-    "cfg_attr",
-    "doc",
-    "inline",
-    "cold",
-    "must_use",
-    "track_caller",
-    "repr",
-    "path",
-    "macro_export",
-    "macro_use",
-    "feature",
-    "derive",
-    "deprecated",
-    "non_exhaustive",
-    "test",
-    "verus_verify",
-    "verus_spec",
-    "trigger",
-    "auto",
-    "inductive",
-    "invariant",
-    "sharding",
-];
-
-/// The derives a file Verus reads may name by one segment: Rust's built-in ones.
-const DERIVES: &[&str] = &[
-    "Clone",
-    "Copy",
-    "Debug",
-    "Default",
-    "PartialEq",
-    "Eq",
-    "Hash",
-    "PartialOrd",
-    "Ord",
-];
-
-/// The tool roots an attribute path of a file Verus reads may start with, beside the macro roots.
-const ATTRIBUTE_TOOLS: &[&str] = &["verifier", "clippy", "rustfmt"];
 
 /// The path at `at` (`a::b::c`) and the token after it.
 fn path_at(tokens: &[Token], mut at: usize) -> (Vec<&str>, usize) {
@@ -1811,196 +1632,6 @@ fn attribute_names<'a>(
     if is(tokens, at, "#") && is(tokens, open, "[") {
         named(tokens, open + 1, names, derives);
     }
-}
-
-/// Where the macros of the files Verus reads come from, so none of them is a macro the scan does not read under a name
-/// it trusts: each must be Rust's, Verus's, or one a verified crate defines (and the divergence scan pins). Refused in
-/// those files: `#[macro_use]`; a `use` that binds a name some of them call as a macro under another name; a glob
-/// import, a `use` of a name called as a macro, or a macro called by path, from any other root; and an attribute or a
-/// derive by one segment that is not a built-in one (`ATTRIBUTES`, `DERIVES`), or by a path from any other root.
-fn macro_origin_problems(files: &[(String, String)], verified: &[String]) -> Vec<String> {
-    let read: Vec<(&String, Vec<Token>)> = files
-        .iter()
-        .filter(|(path, _)| {
-            verified
-                .iter()
-                .any(|c| path.starts_with(&format!("{c}/src/")))
-        })
-        .map(|(path, text)| (path, tokens(text)))
-        .collect();
-    let mut called: BTreeSet<&str> = read
-        .iter()
-        .flat_map(|(_, tokens)| {
-            (0..tokens.len()).filter_map(|at| macro_call_path(tokens, at)?.last().copied())
-        })
-        .collect();
-    // An attribute or derive by one segment could be a macro a `use` brought in under that name.
-    called.extend(ATTRIBUTES.iter().chain(DERIVES));
-    let mut problems = Vec::new();
-    for (path, tokens) in &read {
-        let mut roots: BTreeSet<String> = MACRO_ROOTS.iter().map(|r| (*r).to_owned()).collect();
-        roots.extend(verified.iter().map(|c| c.replace('-', "_")));
-        roots.extend(
-            (1..tokens.len())
-                .filter(|k| is(tokens, k - 1, "mod"))
-                .map(|k| tokens[k].text.clone()),
-        );
-        for at in 0..tokens.len() {
-            let line = tokens[at].line;
-            if is(tokens, at, "extern") && is(tokens, at + 1, "crate") && is(tokens, at + 3, "as") {
-                problems.push(format!(
-                    "{path}:{line}: an `extern crate` under another name"
-                ));
-            }
-            if is(tokens, at, "#") && is(tokens, at + 1, "[") && is(tokens, at + 2, "macro_use") {
-                problems.push(format!(
-                    "{path}:{line}: `#[macro_use]` brings in macros the scan does not read"
-                ));
-            }
-            if is(tokens, at, "use") && !is(tokens, at + 1, "<") {
-                let mut bindings = Vec::new();
-                use_bindings(tokens, at + 1, &[], &mut bindings);
-                for (named, bound) in bindings {
-                    let root = named.first().map_or("", String::as_str);
-                    if roots.contains(&bound) && named != [bound.clone()] {
-                        problems.push(format!(
-                            "{path}:{line}: a `use` binds `{bound}`, a root macros may come from, to `{}`",
-                            named.join("::")
-                        ));
-                        continue;
-                    }
-                    let renamed = named.last().is_some_and(|l| *l != bound) && bound != "*";
-                    if renamed && called.contains(bound.as_str()) {
-                        problems.push(format!(
-                            "{path}:{line}: a `use` binds `{bound}`, a macro name, to `{}`",
-                            named.join("::")
-                        ));
-                    } else if !roots.contains(root)
-                        && (bound == "*" || called.contains(bound.as_str()))
-                    {
-                        problems.push(format!(
-                            "{path}:{line}: `use {}` can bring a macro from `{root}`, which the scan does not read",
-                            named.join("::")
-                        ));
-                    }
-                }
-            }
-            let (mut names, mut derives) = (Vec::new(), Vec::new());
-            attribute_names(tokens, at, &mut names, &mut derives);
-            for (kind, paths, known) in [
-                ("attribute", names, ATTRIBUTES),
-                ("derive", derives, DERIVES),
-            ] {
-                for name in paths {
-                    let fine = match name.as_slice() {
-                        [one] => known.contains(one),
-                        [root, ..] => roots.contains(*root) || ATTRIBUTE_TOOLS.contains(root),
-                        [] => true,
-                    };
-                    if !fine {
-                        problems.push(format!(
-                            "{path}:{line}: the {kind} `{}` is a macro the scan does not read",
-                            name.join("::")
-                        ));
-                    }
-                }
-            }
-            if let Some(call) = macro_call_path(tokens, at)
-                && call.len() > 1
-                && !roots.contains(call[0])
-            {
-                problems.push(format!(
-                    "{path}:{line}: `{}!` calls a macro from `{}`, which the scan does not read",
-                    call.join("::"),
-                    call[0]
-                ));
-            }
-        }
-    }
-    problems
-}
-
-/// The crates Verus verifies: the members whose manifest has a `[package.metadata.verus]` table (which may only say
-/// `verify = true`).
-fn verified_crates(manifests: &[(String, String)]) -> Vec<String> {
-    manifests
-        .iter()
-        .filter(|(_, text)| text.lines().any(|l| l.trim() == "[package.metadata.verus]"))
-        .filter_map(|(path, _)| path.strip_suffix("/Cargo.toml").map(str::to_owned))
-        .collect()
-}
-
-/// What in a verified crate's manifest would let the Verus build and the plain build differ by more than the cfgs the
-/// scan pins: a build script (it can set any cfg) and a feature that the `verus` feature turns on (code gated on it
-/// would look plain). It may turn on only optional dependencies (`dep:x`) and the `verus` feature of another verified
-/// crate (`x/verus`), whose own sources this scan pins.
-fn verified_manifest_problems(path: &str, text: &str, verified: &[String]) -> Vec<String> {
-    let mut problems = Vec::new();
-    let mut table = String::new();
-    for (n, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        let flat: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-        if flat.starts_with('[') {
-            table = flat.trim_matches(|c| c == '[' || c == ']').to_owned();
-            continue;
-        }
-        if table == "package" && (flat.starts_with("build=") || flat.starts_with("links=")) {
-            problems.push(format!("{path}:{}: a build script setting `{line}`", n + 1));
-        }
-        if table == "features" && flat.starts_with("verus=") {
-            let list = flat.trim_start_matches("verus=");
-            let implied = list
-                .trim_matches(|c| c == '[' || c == ']')
-                .split(',')
-                .filter(|f| !f.is_empty())
-                .map(|f| f.trim_matches('"'))
-                .any(|f| {
-                    let dependency_verus = f
-                        .strip_suffix("/verus")
-                        .map(|x| x.trim_end_matches('?'))
-                        .is_some_and(|x| verified.iter().any(|c| c == x));
-                    !(f.starts_with("dep:") || dependency_verus)
-                });
-            if implied || !list.ends_with(']') {
-                problems.push(format!(
-                    "{path}:{}: the `verus` feature turns on more than optional dependencies: `{line}`",
-                    n + 1
-                ));
-            }
-        }
-    }
-    problems
-}
-
-/// The divergence allow-list over `files`: the problems, and the count of each header per (file, pattern), for the
-/// files under `src/` of the `verified` crates (the files Verus reads) and the build script of each.
-fn divergence_scan(
-    files: &[(String, String)],
-    verified: &[String],
-) -> (Vec<String>, BTreeMap<(String, String), usize>) {
-    let mut problems = Vec::new();
-    let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (path, text) in files {
-        let Some(krate) = verified.iter().find(|c| path.starts_with(&format!("{c}/"))) else {
-            continue;
-        };
-        if *path == format!("{krate}/build.rs") {
-            problems.push(format!("{path}: a build script in a crate Verus verifies"));
-            continue;
-        }
-        if !path.starts_with(&format!("{krate}/src/")) {
-            continue;
-        }
-        let tokens = tokens(text);
-        let (refused, pins) = divergence_pins(text, &tokens);
-        for (what, line) in refused {
-            problems.push(format!("{path}:{line}: {what}"));
-        }
-        for (header, _) in pins {
-            *uses.entry((path.clone(), header)).or_default() += 1;
-        }
-    }
-    (problems, uses)
 }
 
 // ---- The axioms of proven code (docs/verus/trust-checks.md): each accepts a short allowed set and refuses the rest.
@@ -3061,14 +2692,6 @@ fn nothing_outside_the_layer_breaks_the_rules() {
     let manifest = parse_manifest(&manifest).unwrap();
     let (mut problems, _) = scan(&files);
     problems.extend(axiom_scan(&manifest, &files, &manifests).0);
-    problems.extend(divergence_scan(&files, &verified_crates(&manifests)).0);
-    let verified = verified_crates(&manifests);
-    problems.extend(macro_origin_problems(&files, &verified));
-    for (path, text) in &manifests {
-        if verified.iter().any(|c| *path == format!("{c}/Cargo.toml")) {
-            problems.extend(verified_manifest_problems(path, text, &verified));
-        }
-    }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -3078,7 +2701,6 @@ fn the_manifest_lists_every_trusted_use_and_nothing_else() {
     let manifest = parse_manifest(&manifest).unwrap();
     let files = sources();
     let (_, mut uses) = scan(&files);
-    uses.extend(divergence_scan(&files, &verified_crates(&manifests())).1);
     uses.extend(axiom_scan(&manifest, &files, &manifests()).1);
     let mut problems = manifest_problems(&manifest.trusted, &uses);
     problems.extend(pin_problems(&manifest.vendored, &files));
@@ -3780,129 +3402,6 @@ fn a_function_header_runs_past_a_block_in_its_clauses_to_its_body() {
     }
 }
 
-#[test]
-fn an_item_under_a_negated_verus_cfg_is_pinned_without_its_body() {
-    let file = "euhedral-data-structures/src/x.rs";
-    let text = "#[cfg(not(verus_keep_ghost))]\nmod erased {\n// one\npub type A = ();\n}\n";
-    let verified = vec!["euhedral-data-structures".to_owned()];
-    let (_, uses) = divergence_scan(&one(file, text), &verified);
-    let pins: Vec<String> = uses.into_keys().map(|(_, h)| h).collect();
-    assert_eq!(pins, ["cfg #[cfg(not(verus_keep_ghost))] mod erased {"]);
-    // A comment in it does not change the pin; what it may hold is the plain_only rules' to check.
-    let (_, uses) = divergence_scan(&one(file, &text.replace("one", "two")), &verified);
-    assert_eq!(uses.into_keys().map(|(_, h)| h).collect::<Vec<_>>(), pins);
-}
-
-#[test]
-fn every_macro_of_a_file_verus_reads_comes_from_a_crate_the_scan_reads() {
-    let file = "euhedral-data-structures/src/x.rs";
-    let verified = vec![
-        "euhedral-data-structures".to_owned(),
-        "euhedral-weak-memory".to_owned(),
-    ];
-    let fine = "use vstd::prelude::*;\nuse euhedral_weak_memory::objective_tokens;\nuse crate::queues::shim as loom;\n\
-                use other::Thing;\nmod erased {}\nuse erased::*;\nfn f() { debug_assert!(true); objective_tokens!(M {}); \
-                vstd::open_local_invariant!(x); $crate::m!(); }\n#[derive(Clone, core::fmt::Debug)]\n\
-                #[cfg_attr(not(doc), allow(x), inline)]\n#[verifier::external_body]\n#[clippy::msrv = \"1\"]\nfn g() {}\n";
-    assert_eq!(
-        macro_origin_problems(&one(file, fine), &verified),
-        Vec::<String>::new()
-    );
-    for refused in [
-        "use euhedral_hashing::flip as debug_assert;\n",
-        "use std::assert as debug_assert;\n",
-        "use euhedral_hashing::debug_assert;\n",
-        "use euhedral_hashing::{x, debug_assert};\n",
-        "pub use ::euhedral_hashing::*;\n",
-        "#[macro_use]\nextern crate euhedral_hashing;\n",
-        "fn g() { euhedral_hashing::flip!(1); }\n",
-        "fn g() { use euhedral_hashing as vstd; }\n",
-        "use euhedral_hashing::x::core;\n",
-        "extern crate euhedral_hashing as hashing;\n",
-        "#[derive(serde::Serialize)]\nstruct S;\n",
-        "#[derive(Clone, Serialize)]\nstruct S;\n",
-        "#[euhedral_hashing::flip]\nfn h() {}\n",
-        "#[cfg_attr(not(doc), twist)]\nfn h() {}\n",
-        "#![cfg_attr(all(), derive(Twist))]\n",
-        "use euhedral_hashing::Clone;\n",
-    ] {
-        let files = vec![
-            (
-                file.to_owned(),
-                format!("{refused}fn f() {{ debug_assert!(true); }}\n"),
-            ),
-            (
-                "euhedral-hashing/src/lib.rs".to_owned(),
-                "pub use flip as debug_assert;\n".to_owned(),
-            ),
-        ];
-        let problems = macro_origin_problems(&files, &verified);
-        assert_eq!(problems.len(), 1, "{refused}: {problems:?}");
-        assert!(
-            problems[0].starts_with(&format!("{file}:1: ")),
-            "{problems:?}"
-        );
-    }
-}
-
-#[test]
-fn a_cfg_attr_that_sets_a_path_or_a_cfg_is_refused() {
-    let verified = vec!["euhedral-data-structures".to_owned()];
-    for text in [
-        "#[cfg_attr(verus_keep_ghost, path = \"verus/twist.rs\")]\nmod twist;\n",
-        "#[cfg_attr(feature = \"verus\", cfg(any()))]\nfn f() {}\n",
-        "#[cfg_attr(debug_assertions, allow(x), path = \"y.rs\")]\nmod y;\n",
-    ] {
-        let (problems, _) =
-            divergence_scan(&one("euhedral-data-structures/src/x.rs", text), &verified);
-        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
-    }
-    let fine = "#[cfg_attr(not(doc), allow(clippy::unused_unit, reason = \"x\"))]\nfn f() {}\n";
-    let (problems, uses) =
-        divergence_scan(&one("euhedral-data-structures/src/x.rs", fine), &verified);
-    // Under a negated Verus cfg a macro call keeps its hash; a module of aliases does not need one.
-    let plain = "#[cfg(not(verus_keep_ghost))]\nm!(a { 1 });\n";
-    let (_, pins) = divergence_scan(&one("euhedral-data-structures/src/x.rs", plain), &verified);
-    let hash = sha256(source_lines(plain, 1, 2).as_bytes());
-    assert!(
-        pins.keys()
-            .any(|(_, h)| h.starts_with("cfg ") && h.ends_with(&hash)),
-        "{pins:?}"
-    );
-    assert!(
-        problems.is_empty() && uses.len() == 1,
-        "{problems:?} {uses:?}"
-    );
-}
-
-#[test]
-fn a_verified_crate_has_no_build_script_and_its_verus_feature_turns_on_only_dependencies_and_verified_crates()
- {
-    for text in [
-        "[package]\nbuild = \"build.rs\"\n",
-        "[features]\nverus = [\"dep:x\", \"ghost\"]\n",
-        "[features]\nverus = [\"dep:x\",\n  \"ghost\"]\n",
-        "[features]\nverus = [\"y/ghost\"]\n",
-        "[features]\nverus = [\"z/verus\"]\n",
-    ] {
-        assert!(
-            !verified_manifest_problems("Cargo.toml", text, &["y".to_owned()]).is_empty(),
-            "{text}"
-        );
-    }
-    let fine = "[package]\nname = \"x\"\n[features]\nverus = [\"dep:x\", \"y/verus\", \"y?/verus\"]\nother = [\"verus\"]\n";
-    assert_eq!(
-        verified_manifest_problems("Cargo.toml", fine, &["y".to_owned()]),
-        Vec::<String>::new()
-    );
-    let verified = vec!["euhedral-data-structures".to_owned()];
-    let (problems, _) = divergence_scan(
-        &one("euhedral-data-structures/build.rs", "fn main() {}"),
-        &verified,
-    );
-    assert_eq!(problems.len(), 1, "{problems:?}");
-}
-
 /// The axiom (`A1: `..) each problem names, one per problem.
 fn axioms_named(problems: &[String]) -> Vec<&str> {
     problems
@@ -3972,6 +3471,12 @@ fn a_crate_with_proven_code_has_only_listed_dependencies_no_build_script_and_no_
     );
     assert!(!check("q", "[package.metadata.verus]\nverify = true\n").is_empty());
     assert!(!check("unlisted", "").is_empty());
+    let manifests = vec![(
+        "p/Cargo.toml".to_owned(),
+        "[package]\nname = \"p\"\n".to_owned(),
+    )];
+    let problems = classify(&manifest, &one("p/build.rs", "fn main() {}\n"), &manifests).1;
+    assert_eq!(axioms_named(&problems), ["A1"], "{problems:?}");
 }
 
 #[test]
@@ -4005,6 +3510,10 @@ fn a_path_in_a_proven_file_starts_only_at_a_proven_file_or_a_listed_crate() {
         "fn g() { euhedral_hashing::xxhash64(&[]); }\n",
         "mod c;\n",
         "use inner::X;\nmod inner;\n",
+        "use euhedral_hashing::Clone;\n",
+        "use std::assert as debug_assert;\n",
+        "fn g() { use euhedral_hashing as vstd; }\n",
+        "pub use ::euhedral_hashing::*;\n",
     ] {
         let problems = check(bad);
         assert_eq!(
@@ -4033,6 +3542,10 @@ fn a_proven_file_names_only_listed_macros_attributes_and_derives() {
         "fn f() { println!(); }\n",
         "fn f() { other::m!(); }\n",
         "#[verus_verify(x)]\nfn f() {}\n",
+        "#[derive(Clone, Serialize)]\nstruct S;\n",
+        "#[cfg_attr(not(doc), twist)]\nfn f() {}\n",
+        "#![cfg_attr(not(doc), derive(Twist))]\n",
+        "#[macro_use]\nmod x {}\n",
     ] {
         let problems = check(bad, "");
         assert_eq!(

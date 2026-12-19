@@ -54,6 +54,9 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
   `verus_spec` attribute. In Verus builds a stub under the plain name, marked `external_body`, stands in for unverified
   callers (the `external_body` rows of `atomics::closable_count` in `scripts/verus/verus-vir-trusted.toml`); no build
   runs it. That a plain build compiles the same code is checked, not trusted: see the trust checks below.
+- `euhedral-hashing` is a trusted crate: a pure function with no concurrency and no dependencies, whose proof would
+  check only its arithmetic. Being trusted does not open it to proven code: a proven file may not name its paths or
+  macros (axioms A2 and A3 of the trust checks).
 - `Leaving`'s `drop` calls the verified `leave_now`, and the compiler runs it once, also when the holder unwinds. Verus
   does not check it: it accepts only a `Drop` that opens no invariant ("a `Drop` implementation must be marked
   `opens_invariants none`"), and leaving opens the count's. `leave_now` is `no_unwind`, so the drop cannot unwind.
@@ -74,8 +77,8 @@ empty) are objective, so they can be kept in an `ObjectiveInvariant`.
 
 Every trusted item is listed with its reason in `tests/verus-trusted.toml` (by source file) and
 `scripts/verus/verus-vir-trusted.toml` (by module and item, as Verus checked the code); `drop` is the
-`[[unverified]]` row of the first and the `external_fn` row of the second. How these lists are checked is
-in [`docs/verus/trust-checks.md`](../docs/verus/trust-checks.md).
+`[[unverified]]` row of the first and the `external_fn` row of the second. How these lists are checked, and the
+axioms the proven files are held to at their edges, is in [`docs/verus/trust-checks.md`](../docs/verus/trust-checks.md).
 
 ## Kept as tests, not proven
 
