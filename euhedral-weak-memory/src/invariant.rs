@@ -55,7 +55,7 @@ impl<K, V: Objective, Pred: InvariantPredicate<K, V>> ObjectiveInvariant<K, V, P
 /// predicate. Unlike vstd's `InvCell`, its invariant is in the namespace given to [`new`](Self::new), and
 /// [`replace`](Self::replace) declares that it opens only that one and cannot unwind, so a caller with invariants of its
 /// own open can use it. The value is `Copy`: the cell never drops it. [`new`](Self::new) also gives a ghost handle that
-/// always holds the cell's value, so a verified caller knows the value without reading it.
+/// always holds the cell's value and ghost state, so a verified caller knows them without reading the cell.
 #[verifier::accept_recursive_types(T)]
 #[verifier::accept_recursive_types(G)]
 pub struct NamespacedCell<T: Copy, G, Pred> {
@@ -65,19 +65,19 @@ pub struct NamespacedCell<T: Copy, G, Pred> {
 }
 
 /// The invariant that keeps a cell's permission and ghost state.
-type CellInvariant<T, G, Pred> = LocalInvariant<(Pred, CellId, Loc), (PointsTo<T>, G, GhostVarAuth<T>), NamespacedCellPred>;
+type CellInvariant<T, G, Pred> = LocalInvariant<(Pred, CellId, Loc), (PointsTo<T>, G, GhostVarAuth<(T, G)>), NamespacedCellPred>;
 
 /// The cell's invariant: its value and ghost state satisfy the predicate, the permission is the cell's, and the handle's
-/// other half holds the value.
+/// other half holds both.
 pub struct NamespacedCellPred {}
 
-impl<T, G, Pred: Predicate<(T, G)>> InvariantPredicate<(Pred, CellId, Loc), (PointsTo<T>, G, GhostVarAuth<T>)> for
-    NamespacedCellPred {
-    closed spec fn inv(k: (Pred, CellId, Loc), v: (PointsTo<T>, G, GhostVarAuth<T>)) -> bool {
+impl<T, G, Pred: Predicate<(T, G)>> InvariantPredicate<(Pred, CellId, Loc), (PointsTo<T>, G, GhostVarAuth<(T, G)>)>
+    for NamespacedCellPred {
+    closed spec fn inv(k: (Pred, CellId, Loc), v: (PointsTo<T>, G, GhostVarAuth<(T, G)>)) -> bool {
         &&& k.0.predicate((*v.0.value(), v.1))
         &&& k.1 == v.0.id()
         &&& k.2 == v.2.id()
-        &&& v.2@ == *v.0.value()
+        &&& v.2@ == (*v.0.value(), v.1)
     }
 }
 
@@ -105,7 +105,7 @@ impl<T: Copy, G, Pred: Predicate<(T, G)>> NamespacedCell<T, G, Pred> {
     /// A cell holding `value`, with `ghost` beside it, whose invariant is in namespace `ns`, and its handle.
     pub fn new(value: T, Tracked(ghost): Tracked<G>, Ghost(pred): Ghost<Pred>, Ghost(ns): Ghost<int>) -> (out: (
         Self,
-        Tracked<GhostVar<T>>,
+        Tracked<GhostVar<(T, G)>>,
     ))
         requires
             pred.predicate((value, ghost)),
@@ -113,18 +113,18 @@ impl<T: Copy, G, Pred: Predicate<(T, G)>> NamespacedCell<T, G, Pred> {
             out.0.predicate() == pred,
             out.0.namespace() == ns,
             out.1@.id() == out.0.handle_id(),
-            out.1@@ == value,
+            out.1@@ == (value, ghost),
         opens_invariants none
         no_unwind
     {
         let (pcell, Tracked(perm)) = PCell::new(value);
-        let tracked (auth, handle) = GhostVarAuth::new(value);
+        let tracked (auth, handle) = GhostVarAuth::new((value, ghost));
         let tracked perm_inv = LocalInvariant::new((pred, pcell.id(), auth.id()), (perm, ghost, auth), ns);
         (NamespacedCell { pcell, perm_inv: Tracked(perm_inv) }, Tracked(handle))
     }
 
     /// Puts `value` and `ghost` in the cell and returns the value and ghost state it held.
-    pub fn replace(&self, value: T, Tracked(ghost): Tracked<G>, Tracked(handle): Tracked<&mut GhostVar<T>>) -> (prev: (
+    pub fn replace(&self, value: T, Tracked(ghost): Tracked<G>, Tracked(handle): Tracked<&mut GhostVar<(T, G)>>) -> (prev: (
         T,
         Tracked<G>,
     ))
@@ -133,8 +133,8 @@ impl<T: Copy, G, Pred: Predicate<(T, G)>> NamespacedCell<T, G, Pred> {
             old(handle).id() == self.handle_id(),
         ensures
             self.predicate().predicate((prev.0, prev.1@)),
-            prev.0 == old(handle)@,
-            final(handle)@ == value,
+            (prev.0, prev.1@) == old(handle)@,
+            final(handle)@ == (value, ghost),
             final(handle).id() == old(handle).id(),
         opens_invariants [self.namespace()]
         no_unwind
@@ -148,7 +148,7 @@ impl<T: Copy, G, Pred: Predicate<(T, G)>> NamespacedCell<T, G, Pred> {
             let tracked (mut perm, g, mut auth) = v;
             prev = self.pcell.replace(Tracked(&mut perm), value);
             proof {
-                auth.update(handle, value);
+                auth.update(handle, (value, ghost));
                 held = Some(g);
                 v = (perm, ghost, auth);
             }

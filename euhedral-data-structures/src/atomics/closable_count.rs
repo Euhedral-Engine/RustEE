@@ -20,10 +20,6 @@ use vstd::multiset::Multiset;
 use vstd::open_atomic_invariant_in_proof;
 #[cfg(verus_keep_ghost)]
 use vstd::resource::Loc;
-#[cfg(verus_keep_ghost)]
-use vstd::resource::ghost_var::GhostVar;
-#[cfg(verus_keep_ghost)]
-use vstd::tokens::MultisetToken;
 use vstd::predicate::Predicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
@@ -167,7 +163,7 @@ impl ClosableCount {
             entries.instance_id() == self.id(),
             entries.multiset() == Multiset::<Entry>::empty(),
     {
-        MultisetToken::empty(self.id())
+        self.instance.borrow().no_entries()
     }
 }
 
@@ -206,7 +202,7 @@ impl<'a> Leaving<'a> {
         self.count.count_ns()
     }
 
-    /// The id of the handle that holds the number of entries held.
+    /// The id of the handle that holds the number of entries held and their tokens.
     pub closed spec fn handle_id(&self) -> Loc {
         self.held.handle_id()
     }
@@ -377,9 +373,7 @@ impl ClosableCount {
                 let tracked (Tracked(e), Tracked(j)) = self.instance.borrow().enter(
                     (tm + 1) as nat, vs@, &closed, &mut count, &mut slog, right,
                 );
-                let tracked mut one = MultisetToken::empty(self.id());
-                one.insert(e);
-                entry = Some(one);
+                entry = Some(e);
                 state = Some(j);
                 lemma_log_kept(old_pt, pt, log.value());
                 assert(pt.hist().value((tm + 1) as nat) == vstd::wrapping::i64_specs::wrapping_add(b, 1));
@@ -774,7 +768,7 @@ impl ClosableCount {
 impl<'a> Leaving<'a> {
     /// Holds no entries yet.
     #[verus_spec(leaving =>
-        with Ghost(held_ns): Ghost<int> -> handle: Tracked<GhostVar<u64>>
+        with Ghost(held_ns): Ghost<int> -> handle: Tracked<LeavingHandle>
         requires
             count.wf(),
             held_ns != count.count_ns(),
@@ -786,7 +780,9 @@ impl<'a> Leaving<'a> {
             leaving.held_ns() == held_ns,
             leaving.count_ns() == count.count_ns(),
             handle@.id() == leaving.handle_id(),
-            handle@@ == 0,
+            handle@@.0 == 0,
+            handle@@.1.instance_id() == count.id(),
+            handle@@.1.multiset() == Multiset::<Entry>::empty(),
         opens_invariants none
         no_unwind
     )]
@@ -801,7 +797,7 @@ impl<'a> Leaving<'a> {
 
     /// Holds `entries` more.
     #[verus_spec(
-        with Tracked(more): Tracked<CountMachine::entries_multiset>, Tracked(handle): Tracked<&mut GhostVar<u64>>
+        with Tracked(more): Tracked<CountMachine::entries_multiset>, Tracked(handle): Tracked<&mut LeavingHandle>
         requires
             self.wf(),
             more.instance_id() == self.id(),
@@ -809,7 +805,10 @@ impl<'a> Leaving<'a> {
             old(handle).id() == self.handle_id(),
         ensures
             final(handle).id() == old(handle).id(),
-            final(handle)@ == old(handle)@ + entries,
+            final(handle)@.0 == old(handle)@.0 + entries,
+            final(handle)@.0 == final(handle)@.1.multiset().len(),
+            final(handle)@.1.instance_id() == self.id(),
+            final(handle)@.1.multiset() == old(handle)@.1.multiset().add(more.multiset()),
         opens_invariants [self.held_ns()]
         no_unwind
     )]
@@ -818,8 +817,8 @@ impl<'a> Leaving<'a> {
         proof_decl! { let tracked none = self.count.no_entries(); }
         let (n, _tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         proof_decl! {
-            let tracked mut tokens = _tokens.get();
-            join_entries(&mut tokens, more);
+            let tracked tokens = _tokens.get();
+            let tracked tokens = self.count.instance.borrow().join_entries(tokens.multiset(), more.multiset(), tokens, more);
         }
         // The tokens stand for entries that are in, and fewer than 2^63 are, so the sum fits.
         proof! { self.count.instance.borrow().entries_bounded(tokens.multiset(), &tokens); }
@@ -828,12 +827,13 @@ impl<'a> Leaving<'a> {
 
     /// The entries held and not yet left.
     #[verus_spec(n =>
-        with Tracked(handle): Tracked<&mut GhostVar<u64>>
+        with Tracked(handle): Tracked<&mut LeavingHandle>
         requires
             self.wf(),
             old(handle).id() == self.handle_id(),
         ensures
-            n == old(handle)@,
+            n == old(handle)@.0,
+            n == old(handle)@.1.multiset().len(),
             final(handle)@ == old(handle)@,
             final(handle).id() == old(handle).id(),
         opens_invariants [self.held_ns()]
@@ -849,15 +849,17 @@ impl<'a> Leaving<'a> {
 
     /// Leaves the held entries now and holds none, so the drop leaves nothing more.
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(handle): Tracked<&mut GhostVar<u64>>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(handle): Tracked<&mut LeavingHandle>
             -> receipt: Tracked<CountMachine::left>
         requires
             self.wf(),
             old(handle).id() == self.handle_id(),
         ensures
             receipt@.instance_id() == self.id(),
-            receipt@.count() == old(handle)@,
-            final(handle)@ == 0,
+            receipt@.count() == old(handle)@.0,
+            receipt@.count() == old(handle)@.1.multiset().len(),
+            final(handle)@.0 == 0,
+            final(handle)@.1.multiset() == Multiset::<Entry>::empty(),
             final(handle).id() == old(handle).id(),
         opens_invariants [self.held_ns(), self.count_ns()]
     )]
@@ -884,14 +886,16 @@ impl<'a> Leaving<'a> {
 
     /// Holds none: the held entries stay in the count.
     #[verus_spec(
-        with Tracked(handle): Tracked<&mut GhostVar<u64>> -> kept: Tracked<CountMachine::entries_multiset>
+        with Tracked(handle): Tracked<&mut LeavingHandle> -> kept: Tracked<CountMachine::entries_multiset>
         requires
             self.wf(),
             old(handle).id() == self.handle_id(),
         ensures
             kept@.instance_id() == self.id(),
-            kept@.multiset().len() == old(handle)@,
-            final(handle)@ == 0,
+            kept@ == old(handle)@.1,
+            kept@.multiset().len() == old(handle)@.0,
+            final(handle)@.0 == 0,
+            final(handle)@.1.multiset() == Multiset::<Entry>::empty(),
             final(handle).id() == old(handle).id(),
         opens_invariants [self.held_ns()]
         no_unwind

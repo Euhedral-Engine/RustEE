@@ -12,6 +12,7 @@ use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::InvariantPredicate;
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
+use vstd::resource::ghost_var::GhostVar;
 
 verus! {
 
@@ -141,7 +142,7 @@ tokenized_state_machine!(CountMachine {
             add joined += { (t, pre.closed, (pre.count + 1) as nat) };
             update count = pre.count + 1;
             require(seen_by(pre.atomic, (t, v)));
-            add entries += { (t, v) };
+            add entries += (Multiset::singleton((t, v)));
             update state_log = pre.state_log.insert((t, pre.closed, (pre.count + 1) as nat));
         }
     }
@@ -211,6 +212,20 @@ tokenized_state_machine!(CountMachine {
         record_closed(t: nat, v: ThreadView) {
             update closed_log = pre.closed_log.insert((t, v));
             add closed_at (union)= set { (t, v) };
+        }
+    }
+
+    transition!{
+        no_entries() {
+            add entries += (Multiset::empty());
+        }
+    }
+
+    transition!{
+        join_entries(a: Multiset<Entry>, b: Multiset<Entry>) {
+            remove entries -= (a);
+            remove entries -= (b);
+            add entries += (a.add(b));
         }
     }
 
@@ -307,6 +322,18 @@ tokenized_state_machine!(CountMachine {
     #[inductive(no_left)]
     fn no_left_inductive(pre: Self, post: Self) {}
 
+    #[inductive(no_entries)]
+    fn no_entries_inductive(pre: Self, post: Self) {
+        broadcast use vstd::multiset::group_multiset_axioms;
+        assert(post.entries =~= pre.entries);
+    }
+
+    #[inductive(join_entries)]
+    fn join_entries_inductive(pre: Self, post: Self, a: Multiset<Entry>, b: Multiset<Entry>) {
+        broadcast use vstd::multiset::group_multiset_axioms;
+        assert(post.entries =~= pre.entries);
+    }
+
     #[inductive(close)]
     fn close_inductive(pre: Self, post: Self, t: nat) {
         assert forall|s: (nat, bool, nat)| #[trigger] post.state_log.contains(s) implies s.2 >= upto(
@@ -351,30 +378,8 @@ tokenized_state_machine!(CountMachine {
 /// An entry: the timestamp of its message and the view of the thread that entered, just after.
 pub type Entry = (nat, ThreadView);
 
-/// Moves every token of `more` into `held`.
-pub proof fn join_entries(tracked held: &mut CountMachine::entries_multiset, tracked more: CountMachine::entries_multiset)
-    requires
-        old(held).instance_id() == more.instance_id(),
-    ensures
-        final(held).instance_id() == old(held).instance_id(),
-        final(held).multiset() == old(held).multiset().add(more.multiset()),
-    decreases more.multiset().len(),
-{
-    broadcast use vstd::multiset::group_multiset_axioms;
-    let ghost h0 = held.multiset();
-    let ghost m0 = more.multiset();
-    if m0.len() == 0 {
-        assert(h0.add(m0) =~= h0);
-    } else {
-        let tracked mut more = more;
-        let e = m0.choose();
-        let tracked token = more.remove(e);
-        held.insert(token);
-        assert(m0.remove(e).len() < m0.len());
-        join_entries(held, more);
-        assert(h0.insert(e).add(m0.remove(e)) =~= h0.add(m0));
-    }
-}
+/// The ghost handle of a `Leaving`: the number of entries it holds and their tokens.
+pub type LeavingHandle = GhostVar<(u64, CountMachine::entries_multiset)>;
 
 /// The entry's view has reached its message of `atomic`.
 pub open spec fn seen_by(atomic: AtomicPointsTo<i64>, e: Entry) -> bool {
