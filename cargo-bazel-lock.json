@@ -1,5 +1,5 @@
 {
-  "checksum": "c831c5b1f3a3d47dde0250c108c6840b59efa898a9c750ef20e1985b3a86357c",
+  "checksum": "e8917d10900cd412cb8dd3358a7f2c1de113993f6a77713463f960504c553bac",
   "conditions": {
     "aarch64-linux-android": [
       "aarch64-linux-android"
@@ -1104,6 +1104,34 @@
         {
           "Library": {
             "crate_name": "euhedral_net",
+            "crate_root": "src/lib.rs"
+          }
+        }
+      ],
+      "version": "0.1.0"
+    },
+    "euhedral-weak-memory 0.1.0": {
+      "common_attrs": {
+        "deps": [
+          {
+            "id": "vstd 0.0.0-2026-12-13-1030",
+            "target": "vstd"
+          }
+        ],
+        "edition": "2024"
+      },
+      "library_target_name": "euhedral_weak_memory",
+      "license": "Apache-2.0 AND MIT",
+      "license_ids": [
+        "Apache-2.0",
+        "MIT"
+      ],
+      "name": "euhedral-weak-memory",
+      "repository": null,
+      "targets": [
+        {
+          "Library": {
+            "crate_name": "euhedral_weak_memory",
             "crate_root": "src/lib.rs"
           }
         }
@@ -4810,6 +4838,7 @@
     "euhedral-io 0.1.0": "euhedral-io",
     "euhedral-media 0.1.0": "euhedral-media",
     "euhedral-memory 0.1.0": "euhedral-memory",
-    "euhedral-net 0.1.0": "euhedral-net"
+    "euhedral-net 0.1.0": "euhedral-net",
+    "euhedral-weak-memory 0.1.0": "euhedral-weak-memory"
   }
 }

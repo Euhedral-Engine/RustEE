@@ -44,8 +44,10 @@ filegroup(
         "//euhedral-media:sources",
         "//euhedral-memory:sources",
         "//euhedral-net:sources",
+        "//euhedral-weak-memory:sources",
         "clippy.toml",
         "tests/layering.rs",
+        "tests/verus_trust.rs",
         "//euhedral-gpu:clippy.toml",
         "//euhedral-graph:clippy.toml",
         "//euhedral-io:clippy.toml",
@@ -55,3 +57,6 @@ filegroup(
 
 # Named by a `#[path]` in another package.
 exports_files(["tests/layering.rs"], visibility = ["//euhedral-hashing:__pkg__"])
+
+# Named by a `#[path]` in another package.
+exports_files(["tests/verus_trust.rs"], visibility = ["//euhedral-hashing:__pkg__"])

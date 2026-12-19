@@ -6,7 +6,13 @@
 )]
 
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::AtomicHistory;
+use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ThreadView;
+#[cfg(verus_keep_ghost)]
 use verus_state_machines_macros::tokenized_state_machine;
+use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
 
 /// Stand-ins for the state machine's tokens in the plain build, where the proofs are stripped. The
@@ -23,20 +29,22 @@ pub(crate) mod CountMachine {
     pub struct closed;
     pub struct count;
     pub struct entries;
-    pub struct closed_seen;
+    pub struct closed_log;
+    pub struct closed_at;
     pub struct left;
 }
 
 verus! {
 
 /// The sign bit of the count: set once the count is closed.
-pub(crate) const CLOSED: i64 = i64::MIN;
+pub const CLOSED: i64 = i64::MIN;
 
-pub(crate) spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
+pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 
 // The abstract count. `closed` and `count` are the atomic's two parts; `entries` holds one token per
 // entry that is in; `left` holds one token per entry that left, and only a leave makes one;
-// `closed_seen` is a persistent proof that the count was closed.
+// `closed_log` records every (timestamp, view) at which some thread read the count closed, and
+// `closed_at` is a persistent proof that one such entry is in the log.
 #[cfg(verus_keep_ghost)]
 tokenized_state_machine!(CountMachine {
     fields {
@@ -49,8 +57,11 @@ tokenized_state_machine!(CountMachine {
         #[sharding(count)]
         pub entries: nat,
 
-        #[sharding(persistent_bool)]
-        pub closed_seen: bool,
+        #[sharding(variable)]
+        pub closed_log: Set<(nat, ThreadView)>,
+
+        #[sharding(persistent_set)]
+        pub closed_at: Set<(nat, ThreadView)>,
 
         #[sharding(count)]
         pub left: nat,
@@ -68,10 +79,10 @@ tokenized_state_machine!(CountMachine {
         self.count <= 0x7fff_ffff_ffff_ffff
     }
 
-    // Once closed it stays closed: a proof of closed can only come from a closed count.
+    // A proof that a read saw the count closed is a member of the log.
     #[invariant]
-    pub fn seen_is_closed(&self) -> bool {
-        self.closed_seen ==> self.closed
+    pub fn witnesses_are_logged(&self) -> bool {
+        self.closed_at.subset_of(self.closed_log)
     }
 
     init!{
@@ -79,7 +90,8 @@ tokenized_state_machine!(CountMachine {
             init closed = false;
             init count = 0;
             init entries = 0;
-            init closed_seen = false;
+            init closed_log = Set::empty();
+            init closed_at = Set::empty();
             init left = 0;
         }
     }
@@ -115,17 +127,10 @@ tokenized_state_machine!(CountMachine {
         }
     }
 
-    transition!{
-        observe_closed() {
-            require(pre.closed);
-            add closed_seen (union)= true;
-        }
-    }
-
+    // Once closed it stays closed: nothing sets `closed` back.
     transition!{
         close() {
             update closed = true;
-            add closed_seen (union)= true;
         }
     }
 
@@ -134,7 +139,13 @@ tokenized_state_machine!(CountMachine {
         close_if_empty() {
             require(pre.count == 0 && !pre.closed);
             update closed = true;
-            add closed_seen (union)= true;
+        }
+    }
+
+    transition!{
+        record_closed(t: nat, v: ThreadView) {
+            update closed_log = pre.closed_log.insert((t, v));
+            add closed_at (union)= set { (t, v) };
         }
     }
 
@@ -153,9 +164,9 @@ tokenized_state_machine!(CountMachine {
     }
 
     property!{
-        seen_means_closed() {
-            have closed_seen >= true;
-            assert(pre.closed);
+        witness_logged(t: nat, v: ThreadView) {
+            have closed_at >= set { (t, v) };
+            assert(pre.closed_log.contains((t, v)));
         }
     }
 
@@ -174,25 +185,18 @@ tokenized_state_machine!(CountMachine {
     #[inductive(no_left)]
     fn no_left_inductive(pre: Self, post: Self) {}
 
-    #[inductive(observe_closed)]
-    fn observe_closed_inductive(pre: Self, post: Self) {}
-
     #[inductive(close)]
     fn close_inductive(pre: Self, post: Self) {}
 
     #[inductive(close_if_empty)]
     fn close_if_empty_inductive(pre: Self, post: Self) {}
+
+    #[inductive(record_closed)]
+    fn record_closed_inductive(pre: Self, post: Self, t: nat, v: ThreadView) {}
 });
 
-#[allow(dead_code, reason = "read only by the proofs")]
-/// What the atomic's ghost state holds: the two variable parts of the machine.
-pub(crate) tracked struct Parts {
-    pub tracked closed: CountMachine::closed,
-    pub tracked count: CountMachine::count,
-}
-
 /// The atomic's value for an abstract state.
-pub(crate) open spec fn encode(closed: bool, count: nat) -> int {
+pub open spec fn encode(closed: bool, count: nat) -> int {
     if closed {
         CLOSED as int + count as int
     } else {
@@ -207,11 +211,180 @@ pub(crate) proof fn lemma_or_closed(v: i64)
     assert((v | i64::MIN) == (if v < 0 { v } else { (v + i64::MIN) as i64 })) by (bit_vector);
 }
 
-pub(crate) proof fn lemma_and_max(v: i64)
+// What the invariant holds about the atomic. `K` is the atomic's location, the machine's instance and
+// the first timestamp of its history. `V` is the atomic's permission and the machine's variable parts.
+pub(crate) type K = (vstd::cell::CellId, vstd::tokens::InstanceId, nat);
+
+pub(crate) type V = (
+    AtomicPointsTo<i64>,
+    (CountMachine::closed, (CountMachine::count, CountMachine::closed_log)),
+);
+
+pub(crate) struct Pred;
+
+// The history has a message for every timestamp from `t0` to `tm`, and none else.
+pub open spec fn contiguous(h: AtomicHistory<i64>, t0: nat, tm: nat) -> bool {
+    &&& t0 <= tm
+    &&& forall|t: nat| #[trigger] h.contains_timestamp(t) <==> (t0 <= t && t <= tm)
+}
+
+// Closed is never undone along the history.
+pub open spec fn sign_monotone(h: AtomicHistory<i64>) -> bool {
+    forall|t1: nat, t2: nat|
+        #[trigger] h.contains_timestamp(t1) && #[trigger] h.contains_timestamp(t2) && t1 <= t2
+            && h.value(t1) < 0 ==> h.value(t2) < 0
+}
+
+// Every logged read of a closed count is at a closed message, and its view has reached that message.
+pub open spec fn log_ok(pt: AtomicPointsTo<i64>, log: Set<(nat, ThreadView)>) -> bool {
+    forall|e: (nat, ThreadView)| #[trigger] log.contains(e) ==> {
+        &&& pt.hist().contains_timestamp(e.0)
+        &&& pt.hist().value(e.0) < 0
+        &&& pt.get_timestamp(e.1) is Some
+        &&& e.0 <= pt.get_timestamp(e.1).unwrap()
+    }
+}
+
+pub(crate) proof fn lemma_extend(
+    old: AtomicHistory<i64>,
+    new: AtomicHistory<i64>,
+    t0: nat,
+    tm: nat,
+    v: i64,
+    mv: ThreadView,
+)
+    requires
+        contiguous(old, t0, tm),
+        sign_monotone(old),
+        old.value(tm) < 0 ==> v < 0,
+        new == old.insert((tm + 1) as nat, v, mv),
     ensures
-        (v & i64::MAX) as int == if v < 0 { v as int - CLOSED as int } else { v as int },
+        contiguous(new, t0, (tm + 1) as nat),
+        new.value((tm + 1) as nat) == v,
+        forall|t: nat|
+            #[trigger] old.contains_timestamp(t) ==> new.contains_timestamp(t) && new.value(t)
+                == old.value(t),
+        sign_monotone(new),
 {
-    assert((v & i64::MAX) == (if v < 0 { (v - i64::MIN) as i64 } else { v })) by (bit_vector);
+    assert forall|t: nat| #[trigger] new.contains_timestamp(t) <==> (t0 <= t && t <= tm + 1) by {
+        if t == tm + 1 {
+        } else {
+            assert(new.contains_timestamp(t) == old.contains_timestamp(t));
+        }
+    }
+    assert forall|t: nat| #[trigger]
+        old.contains_timestamp(t) implies new.contains_timestamp(t) && new.value(t) == old.value(
+        t,
+    ) by {
+        assert(t != tm + 1);
+    }
+    assert forall|t1: nat, t2: nat|
+        #[trigger] new.contains_timestamp(t1) && #[trigger] new.contains_timestamp(t2) && t1 <= t2
+            && new.value(t1) < 0 implies new.value(t2) < 0 by {
+        if t2 == tm + 1 {
+            if t1 == tm + 1 {
+            } else {
+                assert(old.contains_timestamp(t1));
+                assert(old.contains_timestamp(tm));
+                assert(old.value(tm) < 0);
+            }
+        } else {
+            assert(old.contains_timestamp(t1));
+            assert(old.contains_timestamp(t2));
+        }
+    }
+}
+
+pub(crate) proof fn lemma_log_kept(
+    old_pt: AtomicPointsTo<i64>,
+    new_pt: AtomicPointsTo<i64>,
+    log: Set<(nat, ThreadView)>,
+)
+    requires
+        log_ok(old_pt, log),
+        old_pt.loc() == new_pt.loc(),
+        forall|t: nat|
+            #[trigger] old_pt.hist().contains_timestamp(t) ==> new_pt.hist().contains_timestamp(t)
+                && new_pt.hist().value(t) == old_pt.hist().value(t),
+    ensures
+        log_ok(new_pt, log),
+{
+    assert forall|e: (nat, ThreadView)| #[trigger] log.contains(e) implies {
+        &&& new_pt.hist().contains_timestamp(e.0)
+        &&& new_pt.hist().value(e.0) < 0
+        &&& new_pt.get_timestamp(e.1) is Some
+        &&& e.0 <= new_pt.get_timestamp(e.1).unwrap()
+    } by {
+        old_pt.get_timestamp_loc(new_pt, e.1);
+    }
+}
+
+// A logged read of a closed count means the newest message is closed too.
+pub(crate) proof fn lemma_logged_means_closed(
+    pt: AtomicPointsTo<i64>,
+    log: Set<(nat, ThreadView)>,
+    t0: nat,
+    tm: nat,
+    e: (nat, ThreadView),
+)
+    requires
+        log_ok(pt, log),
+        log.contains(e),
+        contiguous(pt.hist(), t0, tm),
+        sign_monotone(pt.hist()),
+    ensures
+        pt.hist().value(tm) < 0,
+{
+    assert(pt.hist().contains_timestamp(e.0));
+    assert(pt.hist().contains_timestamp(tm));
+}
+
+pub(crate) proof fn lemma_inv_intro(
+    k: K,
+    tracked pt: &AtomicPointsTo<i64>,
+    tracked closed: &CountMachine::closed,
+    tracked count: &CountMachine::count,
+    tracked log: &CountMachine::closed_log,
+    tn: nat,
+)
+    requires
+        pt.loc() == k.0,
+        closed.instance_id() == k.1,
+        count.instance_id() == k.1,
+        log.instance_id() == k.1,
+        contiguous(pt.hist(), k.2, tn),
+        pt.hist().value(tn) as int == encode(closed.value(), count.value()),
+        count.value() <= MAX_COUNT,
+        sign_monotone(pt.hist()),
+        log_ok(*pt, log.value()),
+    ensures
+        Pred::inv(k, (*pt, (*closed, (*count, *log)))),
+{
+}
+
+impl InvariantPredicate<K, V> for Pred {
+    open spec fn inv(k: K, v: V) -> bool {
+        let (pt, (closed, (count, log))) = v;
+        &&& pt.loc() == k.0
+        &&& closed.instance_id() == k.1
+        &&& count.instance_id() == k.1
+        &&& log.instance_id() == k.1
+        &&& exists|tm: nat|
+            #[trigger] contiguous(pt.hist(), k.2, tm) && pt.hist().value(tm) as int == encode(
+                closed.value(),
+                count.value(),
+            )
+        &&& count.value() <= MAX_COUNT
+        &&& sign_monotone(pt.hist())
+        &&& log_ok(pt, log.value())
+    }
 }
 
 } // verus!
+
+#[cfg(verus_keep_ghost)]
+euhedral_weak_memory::objective_tokens!(CountMachine {
+    closed,
+    count,
+    closed_log
+});

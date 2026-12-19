@@ -397,7 +397,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
-  # The proofs of euhedral-data-structures (the closable count so far), checked by Verus. It runs when that crate is affected,
+  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus. It runs when that crate is affected,
   # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
   verus:
     needs: changes
@@ -437,8 +437,16 @@ jobs:
           echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
 
       # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crate.
-      - name: Verify euhedral-data-structures
-        run: cargo verus verify --locked -p euhedral-data-structures --features verus
+      - name: Verify euhedral-weak-memory and euhedral-data-structures
+        run: cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
+
+      # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason.
+      - name: Run the must-fail probes
+        run: python3 scripts/verus/probes.py
+
+      # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
+      - name: Audit the Objective classification
+        run: python3 scripts/verus/objective_audit.py
 
       - name: Cancel the run (github)
         if: failure()

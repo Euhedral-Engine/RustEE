@@ -165,13 +165,32 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus). Proven: once closed it stays closed and later `enter` calls return `false`; an `enter` that returns `false` still counts; `close_if_empty` closes only an open count with no entry in and reports truthfully; `leave` takes off exactly what it is given; `count` is at least the entries the caller holds and below 2^63; a guard leaves exactly the entries it holds. Tests check, and the proof does not state, that `count` leaves out entries that left, and that `Leaving::keep` keeps the entries it held.
+The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus), on the orderings the code uses: `enter` and `leave` are acquire-release, `close`, `close_if_empty` and `count` are sequentially consistent, `is_closed` is an acquire load. The proof is stated on the `euhedral-weak-memory` crate, which specifies those orderings, so it does not assume the atomics are sequentially consistent.
 
-The proof assumes: callers leave at most what they entered (debug builds check it) and add to a guard only what they entered; fewer than 2^63 entries are in at once; `CachePadded` hands back the value it wraps; the atomics are sequentially consistent; and a dropped guard runs `drop` once, also on a panic. To check it, install the Verus release named in `scripts/ci/verus-version` and run:
+Proven:
+- Once closed it stays closed. A caller that holds a proof of the close (its view has reached it) reads `true` from `is_closed` and `false` from `enter`.
+- An `enter` that returns `false` still counts until its `leave`.
+- `count` is never negative: it is below 2^63.
+- `close_if_empty` returning `true` closed a count that was open and empty at that point, and never does so while the caller holds an entry or a proof of the close; its `false` says only that some visible value was not zero.
+- `leave` takes off exactly the entries it is given tokens for, so leaving more than entered is impossible for a caller that proves its tokens.
+- A guard leaves exactly the entries it holds, once; after `keep` it holds none.
+
+Kept as tests, not stated by the proof: `count` includes every entry that has not left (a lower bound by a concurrent load needs a timestamp per entry, which the proof does not carry), and `count` leaves out entries that left (an upper bound a concurrent load cannot promise); `Leaving::keep` keeps the entries it held in the count; a guard's `drop` runs once, also on a panic, which is Rust's guarantee.
+
+The proof assumes these rules of its callers, which the tests and the debug check can test:
+- A caller leaves at most what it entered (`leave` and `Leaving::leave_now` debug-check it) and adds to a guard only entries it entered, once each.
+- Fewer than 2^63 entries are in at once.
+- `CachePadded` hands back the value it wraps.
+- The unverified public methods stand in for the proof's tokens and views (it takes no token from a caller outside the proof); those lines are listed in `euhedral-weak-memory/tests/verus-trusted.toml`.
+
+The weak-memory specification is trusted, as vstd's atomic specifications are; the trusted items are listed in `euhedral-weak-memory/tests/verus-trusted.toml` at the workspace root and checked by `cargo test -p euhedral-hashing --test verus_trust`. The specification follows the RC11 memory model, which forbids load buffering (two threads each load, then store, and each load reads the other's later store). Rustc and LLVM's AArch64 code generation does not promise that, so this is a known mismatch between the model and the compiler, not a quirk of the specification; a proof that relies on it is not covered. To check the proofs, install the Verus release named in `scripts/ci/verus-version` and run:
 
 ```sh
-cargo verus verify --locked -p euhedral-data-structures --features verus
+cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
+python3 scripts/verus/probes.py
 ```
+
+Every user of this crate now depends on `vstd` at the pinned version; a plain build needs no unstable feature.
 
 ## Build and test
 

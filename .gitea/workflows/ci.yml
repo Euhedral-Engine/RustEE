@@ -2,7 +2,7 @@
 # together). The steps shared with it are identical; a step whose name ends in `(gitea)` exists only here, and one that
 # ends in `(github)` only there. Bazel runs builds, Clippy (Linux and Windows), unit/integration/doc tests (`bazel`),
 # release stress and replay tests (`bazel-release`), and GPU device tests (`device-bazel`). Cargo stays only for checks
-# Bazel does not cover: rustfmt, rustdoc, the Android target check, loom models, and Miri shards; the `verus` job checks the proofs of euhedral-data-structures. What this file has
+# Bazel does not cover: rustfmt, rustdoc, the Android target check, loom models, and Miri shards; the `verus` job checks the proofs of euhedral-weak-memory and euhedral-data-structures. What this file has
 # and the GitHub one lacks: the `workflows` job (actionlint + shellcheck), the `device-bazel` job (the machine's card
 # on `arbiter-gpu-bazel`), the `check-repo` job (forge's conformance check, fetched from forge's main), `windows-bazel`
 # (this file's name for GitHub's `bazel-windows`), and a run on a push to main. What the GitHub one has and this lacks:
@@ -518,7 +518,7 @@ jobs:
           CARGO_NET_OFFLINE: "true"
         run: bash -ex -c "$COMMANDS"
 
-  # The proofs of euhedral-data-structures (the closable count so far), checked by Verus. It runs when that crate is affected,
+  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus. It runs when that crate is affected,
   # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
   verus:
     needs: changes
@@ -574,8 +574,16 @@ jobs:
           echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
 
       # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crate.
-      - name: Verify euhedral-data-structures
-        run: cargo verus verify --locked -p euhedral-data-structures --features verus
+      - name: Verify euhedral-weak-memory and euhedral-data-structures
+        run: cargo verus verify --locked -p euhedral-weak-memory -p euhedral-data-structures --features verus
+
+      # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason.
+      - name: Run the must-fail probes
+        run: python3 scripts/verus/probes.py
+
+      # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
+      - name: Audit the Objective classification
+        run: python3 scripts/verus/objective_audit.py
 
   # forge's conformance check of the build contracts (build/CONTRACTS.md), from forge's main, never from this checkout: the
   # code under test does not supply its own checker. The bazel label's jobs get no token, so this job, which has one,
