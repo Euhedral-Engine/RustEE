@@ -15,6 +15,7 @@ pub mod padded_long_adder;
 mod padded_slots;
 pub mod padding;
 pub mod thread_random;
+#[cfg(verus_keep_ghost)]
 mod verus;
 
 pub use atomic_double::AtomicDouble;

@@ -1,19 +1,49 @@
 //! A closable count of entries, verified with Verus (see PROOFS.md for what the proof assumes).
 
 use super::padding::*;
+#[cfg(verus_keep_ghost)]
 use super::verus::closable_count::*;
+#[cfg(verus_keep_ghost)]
 use super::verus::padding::*;
 use core::sync::atomic::Ordering;
+#[cfg(not(verus_keep_ghost))]
+use erased::*;
 use euhedral_weak_memory::atomic_weak::*;
-use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use euhedral_weak_memory::invariant::{NamespacedCell, ObjectiveInvariant};
 use euhedral_weak_memory::thread_view::*;
-use vstd::cell::invcell::InvCell;
 #[cfg(verus_keep_ghost)]
 use vstd::invariant::InvariantPredicate;
 use vstd::open_atomic_invariant;
 use vstd::predicate::Predicate;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
+
+/// What the ghost fields and arguments name in the plain build, where the proofs and `verus/` are stripped: nothing.
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "the names the proofs give these types"
+)]
+mod erased {
+    pub(crate) mod CountMachine {
+        pub type Instance = ();
+        pub type entries = ();
+        pub type joined = ();
+        pub type closed_at = ();
+        pub type state_at = ();
+        pub type left = ();
+        pub type authority = ();
+        pub type right_issuer = ();
+        pub type close_if_empty_rights = ();
+        pub type closed_if_empty = ();
+    }
+    pub(crate) type K = ();
+    pub(crate) type V = ();
+    pub(crate) type Pred = ();
+    pub(crate) type AuthorityPred = ();
+    pub(crate) type IssuerPred = ();
+}
 
 // The proved methods are public where Verus builds the crate, so verified callers in other crates can use them, and
 // crate-private in the plain build, whose public API they would otherwise change.
@@ -22,6 +52,20 @@ macro_rules! closable_count {
 verus! {
 
 broadcast use group_view_history;
+
+/// The sign bit of the count: set once the count is closed.
+$($vis)* const CLOSED: i64 = i64::MIN;
+
+/// Borrows the value a `CachePadded` wraps.
+#[verifier::external_body]
+fn padded_get<T>(padded: &CachePadded<T>) -> (inner: &T)
+    ensures
+        *inner == padded_inner(*padded),
+    opens_invariants none
+    no_unwind
+{
+    &padded.0
+}
 
 /// The release view the count's read-modify-writes publish: none beyond their own, as the count carries no data.
 proof fn no_release() -> (tracked release: ReleaseViewSeen) {
@@ -170,6 +214,7 @@ impl ClosableCount {
             entered.0 == !entered.2@.element().1,
             seen is Some ==> !entered.0,
         opens_invariants [self.count_ns()]
+        no_unwind
     {
         let tracked mut entry: Option<CountMachine::entries> = None;
         let tracked mut state: Option<CountMachine::joined> = None;
@@ -235,6 +280,7 @@ impl ClosableCount {
             left.1@.instance_id() == self.id(),
             left.1@.count() == entries,
         opens_invariants [self.count_ns()]
+        no_unwind
     {
         if entries == 0 {
             let tracked receipt = self.instance.borrow().no_left();
@@ -292,6 +338,7 @@ impl ClosableCount {
             closed.1@.element() == closed.0@,
             final(vs)@ == closed.0@.1,
         opens_invariants [self.count_ns(), self.authority_ns()]
+        no_unwind
     {
         let tracked mut witness: Option<CountMachine::closed_at> = None;
         let ghost mut wt: (nat, ThreadView) = (0, ThreadView::empty());
@@ -374,6 +421,7 @@ impl ClosableCount {
             held is Some && held->0.count() > 0 ==> !closed.0,
             seen is Some ==> !closed.0,
         opens_invariants [self.count_ns()]
+        no_unwind
     {
         let tracked mut witness: Option<CountMachine::closed_at> = None;
         let tracked mut state: Option<CountMachine::state_at> = None;
@@ -479,6 +527,7 @@ impl ClosableCount {
             closed.0 ==> closed.2@ is Some && closed.2@->0.instance_id() == self.id()
                 && closed.2@->0.element() == closed.1@ && final(vs)@ == closed.1@.1,
         opens_invariants [self.count_ns()]
+        no_unwind
     {
         let tracked mut out: Option<CountMachine::closed_at> = None;
         let ghost mut wt: (nat, ThreadView) = (0, ThreadView::empty());
@@ -533,6 +582,7 @@ impl ClosableCount {
             count.3@.element().1 ==> count.2@ is Some && count.2@->0.instance_id() == self.id()
                 && count.2@->0.element() == count.1@ && final(vs)@ == count.1@.1,
         opens_invariants [self.count_ns()]
+        no_unwind
     {
         let tracked mut out: Option<CountMachine::closed_at> = None;
         let tracked mut state: Option<CountMachine::state_at> = None;
@@ -568,7 +618,8 @@ impl ClosableCount {
         (masked, Ghost(wt), Tracked(out), Tracked(state.tracked_unwrap()))
     }
 
-    /// A right to close if empty, for one call of `close_if_empty_proved`.
+    /// A right to close if empty, for one call of `close_if_empty` or `close_if_empty_proved`.
+    #[allow(dead_code, reason = "called by verified callers only")]
     #[inline]
     $($vis)* fn close_if_empty_right(&self) -> (right: Tracked<CountMachine::close_if_empty_rights>)
         requires
@@ -577,6 +628,7 @@ impl ClosableCount {
             right@.instance_id() == self.id(),
             right@.count() == 1,
         opens_invariants [self.issuer_ns()]
+        no_unwind
     {
         let tracked mut right: Option<CountMachine::close_if_empty_rights> = None;
         open_atomic_invariant!(self.issuer.borrow().inner() => issuer => {
@@ -619,7 +671,7 @@ impl Predicate<HeldEntries> for HeldPred {
 /// entries as they are taken, so a panic in between still leaves them. It belongs to one thread (it is not `Sync`).
 pub struct Leaving<'a> {
     count: &'a ClosableCount,
-    held: InvCell<HeldEntries, HeldPred>,
+    held: NamespacedCell<HeldEntries, HeldPred>,
 }
 
 impl<'a> Leaving<'a> {
@@ -627,23 +679,45 @@ impl<'a> Leaving<'a> {
         self.count.id()
     }
 
+    /// The namespace of the invariant that keeps the entries held, the only one the guard opens besides the count's.
+    $($vis)* closed spec fn held_ns(&self) -> int {
+        self.held.namespace()
+    }
+
+    /// The namespace of the count's invariant.
+    $($vis)* closed spec fn count_ns(&self) -> int {
+        self.count.count_ns()
+    }
+
     pub closed spec fn wf(&self) -> bool {
         &&& self.count.wf()
         &&& self.held.predicate() == HeldPred { id: self.count.id() }
+        &&& self.held.namespace() != self.count.count_ns()
+        &&& self.held.namespace() != self.count.authority_ns()
+        &&& self.held.namespace() != self.count.issuer_ns()
     }
 
+    /// Holds no entries yet; the entries it will hold are kept in an invariant in namespace `held_ns`.
     #[inline]
-    $($vis)* fn new_proved(count: &'a ClosableCount) -> (leaving: Self)
+    $($vis)* fn new_proved(count: &'a ClosableCount, Ghost(held_ns): Ghost<int>) -> (leaving: Self)
         requires
             count.wf(),
+            held_ns != count.count_ns(),
+            held_ns != count.authority_ns(),
+            held_ns != count.issuer_ns(),
         ensures
             leaving.wf(),
             leaving.id() == count.id(),
+            leaving.held_ns() == held_ns,
+            leaving.count_ns() == count.count_ns(),
+        opens_invariants none
+        no_unwind
     {
         let tracked none = count.instance.borrow().no_entries();
-        let held = InvCell::new(
+        let held = NamespacedCell::new(
             HeldEntries { n: 0, tokens: Tracked(none) },
             Ghost(HeldPred { id: count.id() }),
+            Ghost(held_ns),
         );
         Leaving { count, held }
     }
@@ -659,6 +733,8 @@ impl<'a> Leaving<'a> {
             self.wf(),
             more.instance_id() == self.id(),
             more.count() == entries,
+        opens_invariants [self.held_ns()]
+        no_unwind
     {
         let tracked none = self.count.instance.borrow().no_entries();
         let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
@@ -669,18 +745,20 @@ impl<'a> Leaving<'a> {
             self.count.instance.borrow().entries_bounded(tokens.count(), &tokens);
         }
         let sum = n + entries;
-        self.held.set(HeldEntries { n: sum, tokens: Tracked(tokens) });
+        let _ = self.held.replace(HeldEntries { n: sum, tokens: Tracked(tokens) });
     }
 
     #[inline]
     $($vis)* fn held_proved(&self) -> (entries: u64)
         requires
             self.wf(),
+        opens_invariants [self.held_ns()]
+        no_unwind
     {
         let tracked none = self.count.instance.borrow().no_entries();
         let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
         let entries = old.n;
-        self.held.set(old);
+        let _ = self.held.replace(old);
         entries
     }
 
@@ -698,6 +776,8 @@ impl<'a> Leaving<'a> {
         ensures
             left.2@.instance_id() == self.id(),
             left.2@.count() == left.0,
+        opens_invariants [self.held_ns(), self.count_ns()]
+        no_unwind
     {
         let tracked none = self.count.instance.borrow().no_entries();
         let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
@@ -718,6 +798,8 @@ impl<'a> Leaving<'a> {
         ensures
             kept.1@.instance_id() == self.id(),
             kept.1@.count() == kept.0,
+        opens_invariants [self.held_ns()]
+        no_unwind
     {
         let tracked none = self.count.instance.borrow().no_entries();
         let old = self.held.replace(HeldEntries { n: 0, tokens: Tracked(none) });
@@ -729,162 +811,13 @@ impl<'a> Leaving<'a> {
 /// Debug check that `entries` were in the count (whose value was `before`) when they left.
 #[verifier::external_body]
 #[inline]
-fn check_left(before: i64, entries: u64) {
+fn check_left(before: i64, entries: u64)
+    opens_invariants none
+{
     debug_assert!(
         (before & i64::MAX) as u64 >= entries,
         "left more entries than entered"
     );
-}
-
-// The public methods forward to the proved ones. Their results carry no specification, as they return no tokens to
-// tie them to a state; a verified caller uses the proved methods instead. Each opens only the invariants its proved
-// methods open, so `close_if_empty` cannot close whatever has entered.
-impl ClosableCount {
-    /// Creates an open count of zero.
-    pub fn new() -> (count: Self)
-        ensures
-            count.wf(),
-            count.count_ns() == 0,
-            count.authority_ns() == 1,
-            count.issuer_ns() == 2,
-    {
-        Self::new_proved(Ghost(0), Ghost(1), Ghost(2))
-    }
-
-    /// Counts one entry in. `false` when the count is closed; that entry is not undone.
-    #[inline]
-    pub fn enter(&self) -> bool
-        requires
-            self.wf(),
-        opens_invariants [self.count_ns()]
-    {
-        let tracked mut vs = ViewSeen::new();
-        let (entered, _, _) = self.enter_proved(Tracked(&mut vs), Ghost(None), Tracked(None));
-        entered
-    }
-
-    /// Takes `entries` off the count: at most the entries in.
-    #[inline]
-    pub fn leave(&self, entries: u64)
-        requires
-            // Only callers outside the proof call it, as a verified caller cannot prove `false`: they have no entry
-            // tokens to show, so the caller rule (it leaves at most what it entered) stands for them, and the debug
-            // check tests it. A verified caller uses `leave_proved` with the tokens of its entries.
-            false,
-    {
-        let tracked held = proof_from_false();
-        let tracked mut vs = ViewSeen::new();
-        let (before, _) = self.leave_proved(entries, Tracked(&mut vs), Tracked(held));
-        check_left(before, entries);
-    }
-
-    /// Closes the count whatever has entered.
-    pub fn close(&self)
-        requires
-            self.wf(),
-        opens_invariants [self.count_ns(), self.authority_ns()]
-    {
-        let tracked mut vs = ViewSeen::new();
-        let _ = self.close_proved(Tracked(&mut vs));
-    }
-
-    /// Closes the count if no entry is in; `false` when one is, or the count is already closed.
-    pub fn close_if_empty(&self) -> bool
-        requires
-            self.wf(),
-        opens_invariants [self.count_ns(), self.issuer_ns()]
-    {
-        let tracked mut vs = ViewSeen::new();
-        let right = self.close_if_empty_right();
-        let (closed, _, _, _, _) = self.close_if_empty_proved(
-            Tracked(&mut vs),
-            Tracked(None),
-            Ghost(None),
-            Tracked(None),
-            right,
-        );
-        closed
-    }
-
-    /// Whether the count is closed.
-    #[inline]
-    pub fn is_closed(&self) -> bool
-        requires
-            self.wf(),
-        opens_invariants [self.count_ns()]
-    {
-        let tracked mut vs = ViewSeen::new();
-        let (closed, _, _) = self.is_closed_proved(Tracked(&mut vs), Ghost(None), Tracked(None));
-        closed
-    }
-
-    /// The entries not yet left, whether or not the count is closed.
-    #[inline]
-    pub fn count(&self) -> (count: u64)
-        requires
-            self.wf(),
-        ensures
-            count <= i64::MAX,
-        opens_invariants [self.count_ns()]
-    {
-        let tracked mut vs = ViewSeen::new();
-        let (count, _, _, _) = self.count_proved(Tracked(&mut vs));
-        count
-    }
-}
-
-impl<'a> Leaving<'a> {
-    /// Holds no entries yet.
-    pub fn new(count: &'a ClosableCount) -> (leaving: Self)
-        requires
-            count.wf(),
-        ensures
-            leaving.wf(),
-            leaving.id() == count.id(),
-    {
-        Self::new_proved(count)
-    }
-
-    /// Holds `entries` more.
-    #[inline]
-    pub fn add(&self, entries: u64)
-        requires
-            // Only callers outside the proof call it (see `ClosableCount::leave`): their rule is that they add only
-            // entries they entered, once each. A verified caller uses `add_proved` with the tokens of its entries.
-            false,
-    {
-        let tracked more = proof_from_false();
-        self.add_proved(entries, Tracked(more));
-    }
-
-    /// The entries held and not yet left.
-    #[inline]
-    pub fn held(&self) -> u64
-        requires
-            self.wf(),
-    {
-        self.held_proved()
-    }
-
-    /// Leaves the held entries now and holds none, so the drop leaves nothing more.
-    #[inline]
-    pub fn leave_now(&self)
-        requires
-            self.wf(),
-    {
-        let tracked mut vs = ViewSeen::new();
-        let (entries, before, _) = self.leave_now_proved(Tracked(&mut vs));
-        check_left(before, entries);
-    }
-
-    /// Holds none: the held entries stay in the count.
-    #[inline]
-    pub fn keep(&self)
-        requires
-            self.wf(),
-    {
-        let _ = self.keep_proved();
-    }
 }
 
 } // verus!
@@ -895,6 +828,261 @@ impl<'a> Leaving<'a> {
 closable_count!(pub);
 #[cfg(not(verus_keep_ghost))]
 closable_count!(pub(crate));
+
+// The public methods carry the proved specifications in their `verus_spec`: a verified caller passes the ghost inputs
+// and takes the ghost outputs with `proof_with!`. The plain build compiles each as written, without its ghost code.
+#[verus_verify]
+impl ClosableCount {
+    /// Creates an open count of zero.
+    #[verus_spec(count =>
+        ensures
+            count.wf(),
+            count.count_ns() == 0,
+            count.authority_ns() == 1,
+            count.issuer_ns() == 2,
+    )]
+    pub fn new() -> Self {
+        verus_exec_expr! { Self::new_proved(Ghost(0), Ghost(1), Ghost(2)) }
+    }
+
+    /// Counts one entry in. `false` when the count is closed; that entry is not undone.
+    #[verus_spec(entered =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> tokens: Tracked<(CountMachine::entries, CountMachine::joined)>
+        requires
+            self.wf(),
+        ensures
+            tokens@.0.instance_id() == self.id(),
+            tokens@.0.count() == 1,
+            tokens@.1.instance_id() == self.id(),
+            entered == !tokens@.1.element().1,
+        opens_invariants [self.count_ns()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn enter(&self) -> bool {
+        let entered =
+            verus_exec_expr! { self.enter_proved(Tracked(vs), Ghost(None), Tracked(None)) };
+        proof_decl! { let tracked tokens = (entered.1.get(), entered.2.get()); }
+        proof_with! { |= Tracked(tokens) }
+        entered.0
+    }
+
+    /// Takes `entries` off the count: at most the entries in.
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<CountMachine::entries>
+            -> receipt: Tracked<CountMachine::left>
+        requires
+            self.wf(),
+            held.instance_id() == self.id(),
+            held.count() == entries,
+        ensures
+            receipt@.instance_id() == self.id(),
+            receipt@.count() == entries,
+        opens_invariants [self.count_ns()]
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    )]
+    #[inline]
+    pub fn leave(&self, entries: u64) {
+        let left = verus_exec_expr! { self.leave_proved(entries, Tracked(vs), Tracked(held)) };
+        check_left(left.0, entries);
+        proof_decl! { let tracked receipt = left.1.get(); }
+        proof_with! { |= Tracked(receipt) }
+        ()
+    }
+
+    /// Closes the count whatever has entered.
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen> -> witness: Tracked<CountMachine::closed_at>
+        requires
+            self.wf(),
+        ensures
+            witness@.instance_id() == self.id(),
+            final(vs)@ == witness@.element().1,
+        opens_invariants [self.count_ns(), self.authority_ns()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    )]
+    pub fn close(&self) {
+        let _closed = verus_exec_expr! { self.close_proved(Tracked(vs)) };
+        proof_decl! { let tracked witness = _closed.1.get(); }
+        proof_with! { |= Tracked(witness) }
+        ()
+    }
+
+    /// Closes the count if no entry is in; `false` when one is, or the count is already closed.
+    #[verus_spec(closed =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(right): Tracked<CountMachine::close_if_empty_rights>
+            -> out: Tracked<(
+                CountMachine::state_at,
+                Result<CountMachine::closed_if_empty, CountMachine::close_if_empty_rights>,
+                Option<CountMachine::closed_at>,
+            )>
+        requires
+            self.wf(),
+            right.instance_id() == self.id(),
+            right.count() == 1,
+        ensures
+            out@.0.instance_id() == self.id(),
+            closed <==> (!out@.0.element().1 && out@.0.element().2 == 0),
+            closed ==> out@.1 is Ok && out@.1->Ok_0.instance_id() == self.id() && out@.1->Ok_0.count() == 1,
+            !closed ==> out@.1 is Err && out@.1->Err_0.instance_id() == self.id() && out@.1->Err_0.count() == 1,
+            closed ==> out@.2 is Some && out@.2->0.instance_id() == self.id()
+                && final(vs)@ == out@.2->0.element().1,
+        opens_invariants [self.count_ns()]
+        no_unwind
+    )]
+    pub fn close_if_empty(&self) -> bool {
+        let closed = verus_exec_expr! {
+            self.close_if_empty_proved(Tracked(vs), Tracked(None), Ghost(None), Tracked(None), Tracked(right))
+        };
+        proof_decl! { let tracked out = (closed.3.get(), closed.4.get(), closed.1.get()); }
+        proof_with! { |= Tracked(out) }
+        closed.0
+    }
+
+    /// Whether the count is closed.
+    #[verus_spec(closed =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> witness: Tracked<Option<CountMachine::closed_at>>
+        requires
+            self.wf(),
+        ensures
+            closed ==> witness@ is Some && witness@->0.instance_id() == self.id()
+                && final(vs)@ == witness@->0.element().1,
+        opens_invariants [self.count_ns()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        let closed =
+            verus_exec_expr! { self.is_closed_proved(Tracked(vs), Ghost(None), Tracked(None)) };
+        proof_decl! { let tracked witness = closed.2.get(); }
+        proof_with! { |= Tracked(witness) }
+        closed.0
+    }
+
+    /// The entries not yet left, whether or not the count is closed.
+    #[verus_spec(count =>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+            -> state: Tracked<(CountMachine::state_at, Option<CountMachine::closed_at>)>
+        requires
+            self.wf(),
+        ensures
+            state@.0.instance_id() == self.id(),
+            count as nat == state@.0.element().2,
+            count <= i64::MAX,
+            state@.0.element().1 ==> state@.1 is Some && state@.1->0.instance_id() == self.id()
+                && final(vs)@ == state@.1->0.element().1,
+        opens_invariants [self.count_ns()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn count(&self) -> u64 {
+        let count = verus_exec_expr! { self.count_proved(Tracked(vs)) };
+        proof_decl! { let tracked state = (count.3.get(), count.2.get()); }
+        proof_with! { |= Tracked(state) }
+        count.0
+    }
+}
+
+#[verus_verify]
+impl<'a> Leaving<'a> {
+    /// Holds no entries yet.
+    #[verus_spec(leaving =>
+        with Ghost(held_ns): Ghost<int>
+        requires
+            count.wf(),
+            held_ns != count.count_ns(),
+            held_ns != count.authority_ns(),
+            held_ns != count.issuer_ns(),
+        ensures
+            leaving.wf(),
+            leaving.id() == count.id(),
+            leaving.held_ns() == held_ns,
+            leaving.count_ns() == count.count_ns(),
+        opens_invariants none
+        no_unwind
+    )]
+    pub fn new(count: &'a ClosableCount) -> Self {
+        verus_exec_expr! { Self::new_proved(count, Ghost(held_ns)) }
+    }
+
+    /// Holds `entries` more.
+    #[verus_spec(
+        with Tracked(more): Tracked<CountMachine::entries>
+        requires
+            self.wf(),
+            more.instance_id() == self.id(),
+            more.count() == entries,
+        opens_invariants [self.held_ns()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn add(&self, entries: u64) {
+        verus_exec_expr! { self.add_proved(entries, Tracked(more)) }
+    }
+
+    /// The entries held and not yet left.
+    #[verus_spec(
+        requires
+            self.wf(),
+        opens_invariants [self.held_ns()]
+        no_unwind
+    )]
+    #[inline]
+    pub fn held(&self) -> u64 {
+        self.held_proved()
+    }
+
+    /// Leaves the held entries now and holds none, so the drop leaves nothing more.
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen> -> receipt: Tracked<CountMachine::left>
+        requires
+            self.wf(),
+        ensures
+            receipt@.instance_id() == self.id(),
+        opens_invariants [self.held_ns(), self.count_ns()]
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    )]
+    #[inline]
+    pub fn leave_now(&self) {
+        let left = verus_exec_expr! { self.leave_now_proved(Tracked(vs)) };
+        check_left(left.1, left.0);
+        proof_decl! { let tracked receipt = left.2.get(); }
+        proof_with! { |= Tracked(receipt) }
+        ()
+    }
+
+    /// Holds none: the held entries stay in the count.
+    #[verus_spec(
+        with -> kept: Tracked<CountMachine::entries>
+        requires
+            self.wf(),
+        ensures
+            kept@.instance_id() == self.id(),
+        opens_invariants [self.held_ns()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns the ghost output beside this unit, which needs the tail expression"
+    )]
+    #[inline]
+    pub fn keep(&self) {
+        let _kept = verus_exec_expr! { self.keep_proved() };
+        proof_decl! { let tracked kept = _kept.1.get(); }
+        proof_with! { |= Tracked(kept) }
+        ()
+    }
+}
 
 impl Default for ClosableCount {
     fn default() -> Self {

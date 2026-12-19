@@ -5,48 +5,15 @@
     reason = "the state machine macro names its module after the machine"
 )]
 
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::AtomicHistory;
-use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
-#[cfg(verus_keep_ghost)]
+use crate::atomics::closable_count::CLOSED;
+use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo};
 use euhedral_weak_memory::thread_view::ThreadView;
-#[cfg(verus_keep_ghost)]
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::InvariantPredicate;
-#[cfg(verus_keep_ghost)]
 use vstd::multiset::Multiset;
 use vstd::prelude::*;
 
-/// Stand-ins for the state machine's tokens in the plain build, where the proofs are stripped. The
-/// machine's expansion for a `count` field is not valid without Verus (it implements `CountToken`
-/// methods that the plain `vstd` trait does not have), so it is built only when Verus runs. These
-/// types carry no data and no code runs on them.
-#[cfg(not(verus_keep_ghost))]
-#[allow(
-    non_camel_case_types,
-    reason = "the stand-ins take the names the state machine macro gives its tokens"
-)]
-pub(crate) mod CountMachine {
-    pub struct Instance;
-    pub struct closed;
-    pub struct count;
-    pub struct entries;
-    pub struct closed_log;
-    pub struct state_log;
-    pub struct state_at;
-    pub struct closed_at;
-    pub struct left;
-    pub struct authority;
-    pub struct right_issuer;
-    pub struct close_if_empty_rights;
-    pub struct closed_if_empty;
-    pub struct joined;
-}
-
 verus! {
-
-/// The sign bit of the count: set once the count is closed.
-pub const CLOSED: i64 = i64::MIN;
 
 pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 
@@ -60,7 +27,6 @@ pub spec const MAX_COUNT: nat = 0x7fff_ffff_ffff_ffff;
 // spent. `authority`, kept apart from the count, is needed to close whatever has entered, and `right_issuer`, kept
 // apart from both, to issue a right, so a call that may issue rights cannot close whatever has entered.
 // Every change of state is at a timestamp after every logged one, so it stands for a new message of the atomic.
-#[cfg(verus_keep_ghost)]
 tokenized_state_machine!(CountMachine {
     fields {
         #[sharding(variable)]
@@ -649,7 +615,6 @@ impl InvariantPredicate<vstd::tokens::InstanceId, CountMachine::right_issuer> fo
 
 } // verus!
 
-#[cfg(verus_keep_ghost)]
 euhedral_weak_memory::objective_tokens!(CountMachine {
     closed,
     count,
