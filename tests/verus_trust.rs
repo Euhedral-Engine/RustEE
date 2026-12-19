@@ -294,7 +294,10 @@ fn trust_uses(tokens: &[Token]) -> Vec<(&'static str, usize)> {
             found.push((pattern, line));
         }
         // A call of a function that makes entry tokens from nothing: each call hands a proof entries it never counted in.
-        if word == "conjure_entries" && is(tokens, i + 1, "(") && !(i > 0 && is(tokens, i - 1, "fn")) {
+        if word == "conjure_entries"
+            && is(tokens, i + 1, "(")
+            && !(i > 0 && is(tokens, i - 1, "fn"))
+        {
             found.push(("conjure_entries", line));
         }
         if word == "axiom" && is(tokens, i + 1, "fn") {
