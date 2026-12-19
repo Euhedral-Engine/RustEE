@@ -26,10 +26,10 @@ The crate holds specifications: Verus checks code against them but not the speci
   each file derived from Verus. The workspace test `verus_trust` (`cargo test -p euhedral-hashing --test verus_trust`)
   scans every source of the workspace and fails on a use not listed, on a count that differs and on a listed use that
   is gone, and on any use outside this crate of the names only it may use. It also counts every `verus_keep_ghost` and
-  `feature = "verus"` cfg, and refuses code that only a plain build compiles where it could stand in for verified code:
-  a negated Verus cfg on a `fn` (or an impl or module holding one) whose name the file also defines elsewhere, on any
-  other item but a `use`, a macro call, an impl or trait, or a listed module of `type X = ();` aliases, on a whole file,
-  and any `cfg!` of Verus.
+  `feature = "verus"` cfg. Code only a plain build compiles is refused when it holds a `fn` (wherever its verified
+  twin is), when it is a module of more than `type X = ();` aliases, a whole file, a statement or any item but a `use`,
+  module, impl, trait or macro call, and in any `cfg_attr` or `cfg!` of Verus; each other such item is listed by its
+  header in a `[[plain_only]]` table, with its reason.
 - `tests/verus-vir-trusted.toml` lists the same trust by module, as Verus saw the code after macro expansion and name
   resolution. The CI `verus` job verifies each crate with `--log vir` and runs `scripts/verus/vir_trust.py` on the logs
   (of every crate the list names, every crate logged and every workspace crate whose manifest sets `verify = true`; one
@@ -52,7 +52,9 @@ trust unverified. What is trusted is what the checks above count.
 ## Checked by the probes
 
 The cases in `probes/cases/` must verify or fail as their first line says (`python3 scripts/verus/probes.py`, with
-`--no-cheating` except for a case that defines a machine, whose macro emits external bodies):
+`--no-cheating`, except for a case that defines a machine and expects to verify: Verus refuses the external bodies and
+assumptions the macro emits under the flag, so the script checks that case's VIR instead, against the trusted items
+pinned for it in `probes/cases/machine-vir-trusted.toml`, and refuses a case that verifies and names `Objective`):
 
 - `atomic_weak/`: an acquire load has seen the view of the message it read and a relaxed one has not; a compare-exchange
   maps its failure ordering on its own; a stale read is not the latest; the "an RMW reads the newest write" lemma needs

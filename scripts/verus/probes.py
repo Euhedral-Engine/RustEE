@@ -4,9 +4,14 @@
 There are two suites: euhedral-weak-memory's, which tries to break the layer, and euhedral-data-structures', whose
 cases are verified callers of the closable count in another crate. Both run with `--no-cheating` on the probe crate
 alone, so a case that verifies used no assumption or external body of its own. The one exception is a case that
-defines a machine with `tokenized_state_machine!`, which emits external bodies for its tokens: it runs without
-`--no-cheating`, and may spell no trusted step itself (no `assume`, `admit`, `external` or `verifier::` attribute). A suite whose manifest tells cargo-verus
-anything but `verify = true` is refused: `trusted_crates` or a workspace table could skip checks the cases rely on.
+defines a machine with `tokenized_state_machine!` and expects to verify: Verus refuses the external bodies and
+assumptions the macro emits under `--no-cheating`, so it runs without the flag and with `--log vir`, and the trusted
+items its VIR holds (counted as `vir_trust.py` counts them) must equal, both ways, the rows pinned for it in its
+suite's `cases/machine-vir-trusted.toml`, each in the module of a machine the case defines (or an `Objective` impl
+written by `objective_tokens!`). A case that expects to verify may not name `Objective` outside comments: a hand impl
+of it outside `verus!` is code Verus does not read. A machine case with no
+row, a row of no case run and a missing log fail. A suite whose manifest tells cargo-verus anything but
+`verify = true` is refused: `trusted_crates` or a workspace table could skip checks the cases rely on.
 
 A case's first line is `// expect: verified` or `// expect: error <text>`, where <text> is the whole first error line
 Verus or rustc reports, and the error must point into the case itself. The job fails when any outcome differs, so a
@@ -20,9 +25,12 @@ on PATH.
 
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
+
+import vir_trust
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Each suite: its crate and the `cargo verus` arguments it runs with.
@@ -43,17 +51,46 @@ def verus_tables(manifest):
     return tables
 
 
-MACHINE = "tokenized_state_machine!"
-TRUSTED_SPELLING = re.compile(r"\bassume|\badmit|external|verifier::")
+MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*([A-Za-z_][A-Za-z0-9_]*)")
+PINS = "machine-vir-trusted.toml"
+NAMES_OBJECTIVE = re.compile(r"\bObjective\b")
 
 
-def arguments(args, source):
-    """The `cargo verus` arguments for one case: without `--no-cheating` only for a machine that spells no trust."""
-    if MACHINE not in source:
-        return args, ""
-    if TRUSTED_SPELLING.search(source):
-        raise SystemExit("a case that defines a machine runs without `--no-cheating`, so it may spell no trusted step")
-    return [a for a in args if a != "--no-cheating"], " (machine: without --no-cheating)"
+def machines(source):
+    """The names of the machines a case defines with `tokenized_state_machine!`."""
+    return MACHINE.findall(source)
+
+
+def read_pins(path):
+    """case -> {(module, pattern): count} from a suite's pinned machine inventory, checking each row's keys."""
+    pins = {}
+    if not path.is_file():
+        return pins
+    for at, row in enumerate(tomllib.loads(path.read_text()).get("trusted", [])):
+        if set(row) != {"case", "module", "pattern", "count", "reason"} or row["pattern"] not in vir_trust.PATTERNS:
+            raise SystemExit(f"{path.name} entry {at + 1}: keys must be case, module, pattern, count and reason")
+        key = (row["module"], row["pattern"])
+        if key in pins.setdefault(row["case"], {}):
+            raise SystemExit(f"{path.name} entry {at + 1}: listed twice")
+        pins[row["case"]][key] = row["count"]
+    return pins
+
+
+def pin_problems(crate, defined, found, pinned):
+    """How a machine case's VIR trust (found) differs from its pinned rows, or lies outside its machines' modules."""
+    problems = []
+    homes = tuple(f"{crate}::case::{machine}" for machine in defined)
+    for (module, pattern), count in sorted(found.items()):
+        # `objective_tokens!` writes the tokens' `Objective` impls in the module that calls it.
+        tokens = pattern == "objective_impl" and module == f"{crate}::case"
+        if not (tokens or module in homes or module.startswith(tuple(h + "::" for h in homes))):
+            problems.append(f"{count} `{pattern}` in {module}, outside the modules of the machines it defines")
+        if pinned.get((module, pattern)) != count:
+            problems.append(f"{count} `{pattern}` in {module}, pinned {pinned.get((module, pattern), 0)}")
+    for (module, pattern), count in sorted(pinned.items()):
+        if (module, pattern) not in found:
+            problems.append(f"pinned {count} `{pattern}` in {module}, found none")
+    return problems
 
 
 def expectation(source):
@@ -86,15 +123,39 @@ def name(probes, case):
     return case.relative_to(probes / "cases").with_suffix("").as_posix()
 
 
-def run(probes, args, case):
+def run(probes, args, case, pins):
     source = case.read_text()
     want, text = expectation(source)
-    args, note = arguments(args, source)
+    defined = machines(source)
+    logged = bool(defined) and want == "verified"
+    logs = probes / "target" / "machine-vir"
+    note = ""
+    if logged:
+        shutil.rmtree(logs, ignore_errors=True)
+        args = [a for a in args if a != "--no-cheating"] + ["--log", "vir", "--log-dir", str(logs)]
+        note = " (machine: without --no-cheating, VIR trust pinned)"
+    code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
+    if want == "verified" and NAMES_OBJECTIVE.search(code):
+        # Verus does not read an impl outside `verus!`, so neither the VIR pins nor `--no-cheating` would see a
+        # hand-written one, under any name it is imported as.
+        print(f"FAIL {name(probes, case)}: names `Objective`, which a case that verifies may not (`objective_tokens!` may)")
+        return False
     (probes / "src" / "case.rs").write_text(source)
     done = subprocess.run(["cargo", "verus", *args], cwd=probes, capture_output=True, text=True, check=False)
     got, line = outcome(done.stdout + done.stderr)
     ok = got == want and (want == "verified" or text == line)
     print(f"{'ok  ' if ok else 'FAIL'} {name(probes, case)}: wanted {want} {text}; got {got} {line}".rstrip() + note)
+    if logged:
+        crate = tomllib.loads((probes / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
+        log = logs / "crate.vir"
+        if not log.is_file() or not log.read_text():
+            problems = ["no VIR log: its trust cannot be checked"]
+        else:
+            found, _ = vir_trust.crate_uses(vir_trust.parse(log.read_text()), crate)
+            problems = pin_problems(crate, defined, found, pins.get(name(probes, case), {}))
+        for problem in problems:
+            print(f"FAIL {name(probes, case)}: {problem}")
+        ok = ok and not problems
     return ok
 
 
@@ -114,8 +175,13 @@ def main(names):
         cases = [c for c in cases if not names or c.stem in names or name(probes, c) in names]
         found.update(c.stem for c in cases)
         found.update(name(probes, c) for c in cases)
+        pins = read_pins(probes / "cases" / PINS)
+        for case in sorted(set(pins) - {name(probes, c) for c in cases if machines(c.read_text())}):
+            if not names or case in names:
+                print(f"FAIL {case}: {PINS} pins the VIR of a case that is not a machine case run here")
+                results.append(False)
         try:
-            results += [run(probes, args, c) for c in cases]
+            results += [run(probes, args, c, pins) for c in cases]
         finally:
             (probes / "src" / "case.rs").unlink(missing_ok=True)
     missing = set(names) - found
