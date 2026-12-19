@@ -1,4 +1,4 @@
-// expect: error error: duplicate specification for `euhedral_data_structures::atomics::closable_count::impl&%4::leave`
+// expect: error error: duplicate specification for `euhedral_data_structures::atomics::closable_count::impl&%3::leave`
 // A verified caller cannot give the plain `leave` a weaker precondition of its own: Verus already holds its specification.
 use euhedral_data_structures::atomics::ClosableCount;
 use vstd::prelude::*;
