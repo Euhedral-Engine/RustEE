@@ -19,6 +19,10 @@ use vstd::multiset::Multiset;
 #[cfg(verus_keep_ghost)]
 use vstd::open_atomic_invariant_in_proof;
 #[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::ghost_var::GhostVar;
+#[cfg(verus_keep_ghost)]
 use vstd::tokens::MultisetToken;
 use vstd::predicate::Predicate;
 use vstd::prelude::*;
@@ -200,6 +204,11 @@ impl<'a> Leaving<'a> {
     /// The namespace of the count's invariant.
     pub closed spec fn count_ns(&self) -> int {
         self.count.count_ns()
+    }
+
+    /// The id of the handle that holds the number of entries held.
+    pub closed spec fn handle_id(&self) -> Loc {
+        self.held.handle_id()
     }
 
     pub closed spec fn wf(&self) -> bool {
@@ -765,7 +774,7 @@ impl ClosableCount {
 impl<'a> Leaving<'a> {
     /// Holds no entries yet.
     #[verus_spec(leaving =>
-        with Ghost(held_ns): Ghost<int>
+        with Ghost(held_ns): Ghost<int> -> handle: Tracked<GhostVar<u64>>
         requires
             count.wf(),
             held_ns != count.count_ns(),
@@ -776,62 +785,80 @@ impl<'a> Leaving<'a> {
             leaving.id() == count.id(),
             leaving.held_ns() == held_ns,
             leaving.count_ns() == count.count_ns(),
+            handle@.id() == leaving.handle_id(),
+            handle@@ == 0,
         opens_invariants none
         no_unwind
     )]
     pub fn new(count: &'a ClosableCount) -> Self {
         proof_decl! { let tracked none = count.no_entries(); }
-        let held = verus_exec_expr! {
+        let (held, _handle) = verus_exec_expr! {
             NamespacedCell::new(0, Tracked(none), Ghost(HeldPred { id: count.id() }), Ghost(held_ns))
         };
+        proof_with! { |= _handle }
         Leaving { count, held }
     }
 
     /// Holds `entries` more.
     #[verus_spec(
-        with Tracked(more): Tracked<CountMachine::entries_multiset>
+        with Tracked(more): Tracked<CountMachine::entries_multiset>, Tracked(handle): Tracked<&mut GhostVar<u64>>
         requires
             self.wf(),
             more.instance_id() == self.id(),
             more.multiset().len() == entries,
+            old(handle).id() == self.handle_id(),
+        ensures
+            final(handle).id() == old(handle).id(),
+            final(handle)@ == old(handle)@ + entries,
         opens_invariants [self.held_ns()]
         no_unwind
     )]
     #[inline]
     pub fn add(&self, entries: u64) {
         proof_decl! { let tracked none = self.count.no_entries(); }
-        let (n, _tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none)) };
+        let (n, _tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         proof_decl! {
             let tracked mut tokens = _tokens.get();
             join_entries(&mut tokens, more);
         }
         // The tokens stand for entries that are in, and fewer than 2^63 are, so the sum fits.
         proof! { self.count.instance.borrow().entries_bounded(tokens.multiset(), &tokens); }
-        let _ = verus_exec_expr! { self.held.replace(n + entries, Tracked(tokens)) };
+        let _ = verus_exec_expr! { self.held.replace(n + entries, Tracked(tokens), Tracked(&mut *handle)) };
     }
 
     /// The entries held and not yet left.
-    #[verus_spec(
+    #[verus_spec(n =>
+        with Tracked(handle): Tracked<&mut GhostVar<u64>>
         requires
             self.wf(),
+            old(handle).id() == self.handle_id(),
+        ensures
+            n == old(handle)@,
+            final(handle)@ == old(handle)@,
+            final(handle).id() == old(handle).id(),
         opens_invariants [self.held_ns()]
         no_unwind
     )]
     #[inline]
     pub fn held(&self) -> u64 {
         proof_decl! { let tracked none = self.count.no_entries(); }
-        let (n, tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none)) };
-        let _ = verus_exec_expr! { self.held.replace(n, tokens) };
+        let (n, tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
+        let _ = verus_exec_expr! { self.held.replace(n, tokens, Tracked(&mut *handle)) };
         n
     }
 
     /// Leaves the held entries now and holds none, so the drop leaves nothing more.
     #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen> -> receipt: Tracked<CountMachine::left>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(handle): Tracked<&mut GhostVar<u64>>
+            -> receipt: Tracked<CountMachine::left>
         requires
             self.wf(),
+            old(handle).id() == self.handle_id(),
         ensures
             receipt@.instance_id() == self.id(),
+            receipt@.count() == old(handle)@,
+            final(handle)@ == 0,
+            final(handle).id() == old(handle).id(),
         opens_invariants [self.held_ns(), self.count_ns()]
     )]
     // Not under rustdoc, so the documented API stays the plain one.
@@ -848,7 +875,7 @@ impl<'a> Leaving<'a> {
             let tracked none = self.count.no_entries();
             let tracked receipt: CountMachine::left;
         }
-        let (n, _tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none)) };
+        let (n, _tokens) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         proof_with! { Tracked(vs), _tokens => Tracked(receipt) }
         self.count.leave(n);
         proof_with! { |= Tracked(receipt) }
@@ -857,11 +884,15 @@ impl<'a> Leaving<'a> {
 
     /// Holds none: the held entries stay in the count.
     #[verus_spec(
-        with -> kept: Tracked<CountMachine::entries_multiset>
+        with Tracked(handle): Tracked<&mut GhostVar<u64>> -> kept: Tracked<CountMachine::entries_multiset>
         requires
             self.wf(),
+            old(handle).id() == self.handle_id(),
         ensures
             kept@.instance_id() == self.id(),
+            kept@.multiset().len() == old(handle)@,
+            final(handle)@ == 0,
+            final(handle).id() == old(handle).id(),
         opens_invariants [self.held_ns()]
         no_unwind
     )]
@@ -876,7 +907,7 @@ impl<'a> Leaving<'a> {
     #[inline]
     pub fn keep(&self) {
         proof_decl! { let tracked none = self.count.no_entries(); }
-        let (_, _kept) = verus_exec_expr! { self.held.replace(0, Tracked(none)) };
+        let (_, _kept) = verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
         proof_with! { |= _kept }
         ()
     }
@@ -889,7 +920,8 @@ impl Default for ClosableCount {
 }
 
 impl Drop for Leaving<'_> {
-    // Assumption: the compiler runs this exactly once, also when the holder unwinds.
+    // Trusted glue: Verus checks only a `Drop` that opens no invariant, and leaving opens the count's. Assumption: the
+    // compiler runs this exactly once, also when the holder unwinds.
     fn drop(&mut self) {
         self.leave_now();
     }
