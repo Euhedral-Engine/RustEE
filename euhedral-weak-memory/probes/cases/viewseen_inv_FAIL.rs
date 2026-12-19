@@ -1,4 +1,4 @@
-// expect: error error[E0277]
+// expect: error error[E0277]: the trait bound `euhedral_weak_memory::thread_view::ViewSeen: euhedral_weak_memory::thread_view::Objective` is not satisfied
 // A thread's view must not be stored in an atomic invariant. Expected: rejected.
 use vstd::invariant::*;
 use vstd::prelude::*;

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs each probe case of euhedral-weak-memory alone through Verus and checks its outcome against its first line.
 
-A case's first line is `// expect: verified` or `// expect: error <text>`, where <text> must occur in the first error
-Verus or rustc reports. The job fails when any outcome differs, so a must-fail case cannot pass for another reason.
+A case's first line is `// expect: verified` or `// expect: error <text>`, where <text> is the whole first error line
+Verus or rustc reports, and the error must point into the case itself. The job fails when any outcome differs, so a must-fail case cannot pass for another reason.
 Usage: probes.py [case-name ...]   (no names: every case). Needs `cargo verus` on PATH.
 """
 
@@ -30,9 +30,11 @@ def expectation(source):
 
 def outcome(output):
     """('verified', '') or ('error', the first error line) of one run's output."""
-    for line in output.splitlines():
+    lines = output.splitlines()
+    for at, line in enumerate(lines):
         if line.startswith("error") and not line.startswith(("error: could not compile", "error: aborting")):
-            return "error", line
+            place = next((l for l in lines[at + 1:at + 4] if l.lstrip().startswith("-->")), "")
+            return "error", line if "src/case.rs" in place else f"{line} (not in the case: {place.strip()})"
     if re.search(r"verification results:: \d+ verified, 0 errors", output):
         return "verified", ""
     return "error", "no verification result in the output"
@@ -47,7 +49,7 @@ def run(case):
         cwd=PROBES, capture_output=True, text=True, check=False,
     )
     got, line = outcome(done.stdout + done.stderr)
-    ok = got == want and (want == "verified" or text in line)
+    ok = got == want and (want == "verified" or text == line)
     print(f"{'ok  ' if ok else 'FAIL'} {case.stem}: wanted {want} {text}; got {got} {line}".rstrip())
     return ok
 

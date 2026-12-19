@@ -1,4 +1,4 @@
-// expect: error error[E0277]
+// expect: error error[E0277]: the trait bound `vstd::cell::pcell::PointsTo<u64>: euhedral_weak_memory::thread_view::Objective` is not satisfied
 // A non-atomic cell permission must not go into an objective invariant. Expected: rejected.
 use vstd::cell::pcell::PointsTo;
 use vstd::invariant::*;

@@ -1,4 +1,4 @@
-// expect: error error[E0277]
+// expect: error error[E0277]: the trait bound `vstd::cell::pcell::PointsTo<u64>: euhedral_weak_memory::thread_view::Objective` is not satisfied
 // A machine storing a non-atomic permission: the checked macro must refuse its tokens. Expected: rejected.
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::pcell::PointsTo;

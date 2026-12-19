@@ -1,4 +1,4 @@
-// expect: error error[E0616]
+// expect: error error[E0616]: field `inv` of struct `euhedral_weak_memory::invariant::ObjectiveInvariant` is private
 // The vstd invariant inside an ObjectiveInvariant is private: only `inner()` reaches it.
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::Objective;

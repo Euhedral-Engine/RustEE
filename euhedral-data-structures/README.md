@@ -167,6 +167,8 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus) on the orderings the code uses, not on sequentially consistent atomics. The public methods are verified too.
 
+The properties below do not depend on the strength of the orderings: they verify with every ordering relaxed, because the count carries no data. The orderings matter to callers that hang data on the count, which is outside the proof. The layer does tell the orderings apart (its probes accept an acquire load that reads a message view and reject a relaxed one), so a proof that needed them would fail without them.
+
 Proven, for every thread interleaving:
 - Once closed it stays closed. A caller that holds proof of the close reads `true` from `is_closed` and `false` from `enter`.
 - An `enter` that returns `false` still counts until its `leave`; `enter` returns `true` exactly when the count it joined was open.
