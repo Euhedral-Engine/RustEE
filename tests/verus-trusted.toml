@@ -5,6 +5,121 @@
 # A [[plain_only]] table lists an item only a plain build compiles, and an [[objective_for]] table the type of an
 # `Objective` impl, each by its header (its tokens joined by spaces).
 
+# A [[crate]] table classes a crate: proven (all its source is proven code), partly (the files its [[file]] tables
+# list as proven are), trusted or plain. A [[file]] table classes a file of a partly crate: proven, or trusted and
+# pinned by its SHA-256. docs/verus/trust-checks.md gives the axioms the scan checks.
+
+[[crate]]
+name = "euhedral-weak-memory"
+class = "proven"
+reason = "The verified layer: every source file is proven code."
+
+[[crate]]
+name = "euhedral-data-structures"
+class = "partly"
+reason = "Holds the closable count, whose files are listed below; the rest of the crate is plain."
+
+[[crate]]
+name = "euhedral-hashing"
+class = "trusted"
+reason = "A pure function with no concurrency and no dependencies: it gives a number for its input, so a proof of it would check only its arithmetic. Proven files still may not name it."
+
+[[crate]]
+name = "vstd"
+class = "trusted"
+reason = "Verus's standard library, pinned to one release."
+
+[[crate]]
+name = "verus_builtin"
+class = "trusted"
+reason = "Verus's built-in specification items, pinned through vstd."
+
+[[crate]]
+name = "verus_builtin_macros"
+class = "trusted"
+reason = "Verus's attribute and proc macros, pinned through vstd."
+
+[[crate]]
+name = "verus_state_machines_macros"
+class = "trusted"
+reason = "Verus's state-machine macro, pinned to one release."
+
+[[crate]]
+name = "loom"
+class = "plain"
+reason = "Built only under cfg(loom) for the model-checking tests; no proven file names it."
+
+[[crate]]
+name = "euhedral-hardware-utils"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-core"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-graph"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-io"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-net"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-memory"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-gpu"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-media"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[crate]]
+name = "euhedral-benchmarks"
+class = "plain"
+reason = "No proven code, and no proven or trusted crate depends on it."
+
+[[file]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+class = "proven"
+reason = "The closable count and its plain API."
+
+[[file]]
+file = "euhedral-data-structures/src/atomics/verus/mod.rs"
+class = "proven"
+reason = "Declares the count's Verus-only modules."
+
+[[file]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+class = "proven"
+reason = "The count's state machine."
+
+[[file]]
+file = "euhedral-data-structures/src/atomics/verus/padding.rs"
+class = "proven"
+reason = "The specification of CachePadded for Verus."
+
+[[file]]
+file = "euhedral-data-structures/src/atomics/padding.rs"
+class = "trusted"
+sha256 = "604223e219435c92789fea848b49ec7738b887f7ce23db5472b50c2afe348270"
+reason = "CachePadded: an aligned wrapper with Deref and DerefMut, which Verus sees through its specification."
+
 [[trusted]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
 pattern = "assume"
@@ -955,70 +1070,10 @@ count = 1
 reason = "Verus build only: an import of ghost items or the verus/ folder of proof machines and specs, which the plain build strips."
 
 [[macro_rules]]
-file = "euhedral-data-structures/src/queues/partitioned.rs"
-item = "partitioned_consumer c74e101c42fe12513a09d2f7da1abcd63c11101a985cebefeb8a0e1da2113028"
-count = 1
-reason = "Writes the partitioned queue's consumer methods (unverified code: Verus checks nothing in it)."
-
-[[macro_rules]]
-file = "euhedral-data-structures/src/queues/partitioned.rs"
-item = "partitioned_producer b706e796ba86a199ddd84e314381e3361fb8f41d80f5f95267611e2d5730b225"
-count = 1
-reason = "Writes the partitioned queue's producer methods (unverified code: Verus checks nothing in it)."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/atomic_weak.rs"
-item = "atomic_bool_methods 8aa8910695b1e9f5680121b0aae4d78c5e53f1f33af083846c7288b6b6049631"
-count = 1
-reason = "Writes the weak-memory bool atomic's methods, each verified where it expands."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/atomic_weak.rs"
-item = "atomic_common_methods f7b9d03a81942d535bb34dedeea5dc2cb118d454169def07fab38b9147250e56"
-count = 1
-reason = "Writes the methods every weak-memory atomic shares, each verified where it expands."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/atomic_weak.rs"
-item = "atomic_integer_methods 8f837d80e90da8294d28fe86a46437684c6aa790bdd41a64fefc0b45992bc6d4"
-count = 1
-reason = "Writes the weak-memory integer atomics' methods, each verified where it expands."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/atomic_weak.rs"
-item = "atomic_types 735fa82f1e97ae378c1ff9ea661c819e6b1bf03c847367fb1df25934bb3c2c70"
-count = 1
-reason = "Writes the weak-memory atomic types and their specs, verified where it expands."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/atomic_weak.rs"
-item = "make_bool_atomic ee82afd209509a5cdb49e47fd06993ca4cd7745f0827f9fb61c2a977cc6a29e2"
-count = 1
-reason = "Writes the weak-memory bool atomic from the shared method macros."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/atomic_weak.rs"
-item = "make_signed_integer_atomic 13d46926eab830cbf6cbcc8f5aca8b3a9921f6d8b62e0e3defeba99c7d1393a8"
-count = 1
-reason = "Writes a signed weak-memory atomic from the shared method macros."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/atomic_weak.rs"
-item = "make_unsigned_integer_atomic 1e09c8c944244407ed6a20ef0972c882d1933cb2a5dda0cccde01979f9c91190"
-count = 1
-reason = "Writes an unsigned weak-memory atomic from the shared method macros."
-
-[[macro_rules]]
 file = "euhedral-weak-memory/src/objective.rs"
 item = "objective_tokens 2912b32a2a737e880d2749675c621d0cafd293277c36225464fd8023e9ad5782"
 count = 1
 reason = "Writes the `Objective` impls of a machine's tokens after checking each token type is objective."
-
-[[macro_rules]]
-file = "euhedral-weak-memory/src/thread_view.rs"
-item = "declare_primitive_is_objective c00450f0a70975453b7d4e1e532a46a65900bb32f29eea95fef4ef12386a1b02"
-count = 1
-reason = "Writes the `Objective` impls of the primitive types, which hold no view."
 
 [[macro_call]]
 file = "euhedral-data-structures/src/atomics/closable_count.rs"
@@ -1319,3 +1374,33 @@ count = 1
 file = "euhedral-weak-memory/src/thread_view.rs"
 item = "verus!"
 count = 2
+
+[[unverified]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[verifier::external_body] #[inline] fn check_left(before: i64, entries: u64) requires (before & i64::MAX) as u64 >= entries, opens_invariants none no_unwind { a3bd07a6a7174645fcbe8838f493b8bad974738cd0bc6db4c64be1ca3abc559f"
+count = 1
+reason = "Trusted body: the debug assertion that a plain leave takes off at most what it entered; also counted under [[trusted]] external_body."
+
+[[unverified]]
+file = "euhedral-data-structures/src/atomics/closable_count.rs"
+item = "#[verifier::external_body] fn padded_get<T>(padded: &CachePadded<T>) -> (inner: &T) ensures *inner == padded_inner(*padded), opens_invariants none no_unwind { 67773738508c3d6347bb00e9bf67dca24ede0b204080de7693915256ccf8f128"
+count = 1
+reason = "Trusted body: borrows the value a CachePadded wraps, which Verus cannot see into; also counted under [[trusted]] external_body."
+
+[[unverified]]
+file = "euhedral-data-structures/src/atomics/verus/closable_count.rs"
+item = "euhedral_weak_memory::objective_tokens!(CountMachine { closed, count, closed_log, state_log, authority, right_issuer, entries, closed_at, state_at, left, joined, close_if_empty_rights, closed_if_empty, enter_rights }); 2a8a4adffd90e58d2192b536253fa91005b476e12a6f995c2bebc21b26edfcca"
+count = 1
+reason = "Declares the machine's tokens Objective; the macro is weak-memory's, whose expansion the [[objective_for]] rows count."
+
+[[unverified]]
+file = "euhedral-data-structures/src/atomics/verus/padding.rs"
+item = "#[verifier::external_type_specification] #[verifier::external_body] #[verifier::accept_recursive_types(T)] pub struct ExCachePadded<T>(CachePadded<T>); 5ad40e1f95f60da99782270c1df7e1253fad0dba7ab562a695c2b5f91381c266"
+count = 1
+reason = "Verus's view of CachePadded: an opaque type whose contents Verus reads only through padded_inner."
+
+[[unverified]]
+file = "euhedral-weak-memory/src/objective.rs"
+item = "#[cfg(verus_keep_ghost)] #[verifier::external] pub fn assert_objective<T: crate::thread_view::Objective + ?Sized>() {} 000d3865a0e27bd604c3dbb57f61ffbc53b992c138a9f14c832030f7499ef864"
+count = 1
+reason = "Verus-only: the function Verus calls to require that a type is Objective; it has no body and only Verus compiles it."

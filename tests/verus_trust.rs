@@ -602,6 +602,8 @@ struct Pin {
 struct Manifest {
     trusted: Vec<Entry>,
     vendored: Vec<Pin>,
+    crates: Vec<Class>,
+    files: Vec<Class>,
 }
 
 /// The text of a one-line TOML string: `"..."` (with no escapes), or the literal `'...'` or `'''...'''`, which a
@@ -626,6 +628,7 @@ fn unquote(value: &str) -> Option<&str> {
 fn parse_manifest(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
     let mut in_pin = false;
+    let mut class: Option<bool> = None;
     let mut header: Option<&str> = None;
     for (number, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -645,12 +648,23 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
                 .copied()
                 .find(|kind| *kind == name);
             manifest.trusted.push(Entry::default());
-            in_pin = false;
+            (in_pin, class) = (false, None);
             continue;
         }
         if line == "[[vendored]]" {
             manifest.vendored.push(Pin::default());
-            in_pin = true;
+            (in_pin, class) = (true, None);
+            continue;
+        }
+        if line == "[[crate]]" || line == "[[file]]" {
+            let crates = line == "[[crate]]";
+            let rows = if crates {
+                &mut manifest.crates
+            } else {
+                &mut manifest.files
+            };
+            rows.push(Class::default());
+            (in_pin, class) = (false, Some(crates));
             continue;
         }
         let at = format!("verus-trusted.toml:{}", number + 1);
@@ -658,6 +672,25 @@ fn parse_manifest(text: &str) -> Result<Manifest, String> {
             .split_once('=')
             .ok_or(format!("{at}: not `key = value`"))?;
         let (key, value) = (key.trim(), value.trim());
+        if let Some(crates) = class {
+            let row = if crates {
+                manifest.crates.last_mut()
+            } else {
+                manifest.files.last_mut()
+            }
+            .unwrap();
+            let text = unquote(value).ok_or(format!("{at}: `{key}` is not a quoted string"))?;
+            let field = match key {
+                "name" if crates => &mut row.name,
+                "file" if !crates => &mut row.name,
+                "class" => &mut row.class,
+                "sha256" if !crates => &mut row.sha256,
+                "reason" => &mut row.reason,
+                _ => return Err(format!("{at}: unknown key `{key}`")),
+            };
+            *field = text.to_owned();
+            continue;
+        }
         if in_pin {
             let pin = manifest.vendored.last_mut().unwrap();
             let text = value
@@ -840,7 +873,7 @@ fn pin_problems(pins: &[Pin], files: &[(String, String)]) -> Vec<String> {
                 let actual = sha256(text.replace("\r\n", "\n").as_bytes());
                 if actual != pin.sha256 {
                     problems.push(format!(
-                        "{}: the hash is {actual} but the manifest pins {}; a vendored file changed, so a reviewer must read the change",
+                        "{}: A8: the hash is {actual} but the manifest pins {}; a vendored file changed, so a reviewer must read the change",
                         pin.file, pin.sha256
                     ));
                 }
@@ -848,6 +881,16 @@ fn pin_problems(pins: &[Pin], files: &[(String, String)]) -> Vec<String> {
         }
     }
     problems
+}
+
+/// The axiom a manifest pattern counts for: A6 pins the items Verus does not verify, A7 the items only a plain build
+/// compiles, and A8 counts the trusted base.
+fn axiom_of(pattern: &str) -> &'static str {
+    match pattern.split(' ').next() {
+        Some(UNVERIFIED | MACRO_RULES) => "A6",
+        Some(PLAIN_ONLY) => "A7",
+        _ => "A8",
+    }
 }
 
 /// What is wrong with the manifest against the uses found: (file, pattern) -> count.
@@ -885,13 +928,14 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
         }
     }
     for ((file, pattern), count) in uses {
+        let axiom = axiom_of(pattern);
         match listed.get(&(file.clone(), pattern.clone())) {
             None => problems.push(format!(
-                "{file}: {count} use(s) of `{pattern}` are not in tests/verus-trusted.toml"
+                "{file}: {axiom}: {count} use(s) of `{pattern}` are not in tests/verus-trusted.toml"
             )),
             Some(n) if n != count => {
                 problems.push(format!(
-                    "{file}: `{pattern}` is used {count} time(s) but listed {n}"
+                    "{file}: {axiom}: `{pattern}` is used {count} time(s) but listed {n}"
                 ));
             }
             Some(_) => {}
@@ -899,7 +943,10 @@ fn manifest_problems(entries: &[Entry], uses: &BTreeMap<(String, String), usize>
     }
     for (file, pattern) in listed.keys() {
         if !uses.contains_key(&(file.clone(), pattern.clone())) {
-            problems.push(format!("{file}: `{pattern}` is listed but no longer used"));
+            let axiom = axiom_of(pattern);
+            problems.push(format!(
+                "{file}: {axiom}: `{pattern}` is listed but no longer used"
+            ));
         }
     }
     problems
@@ -1321,8 +1368,28 @@ const ITEM_WORDS: &[&str] = &[
     "macro_rules",
 ];
 
-/// The end of the header of what starts at `at` (after its attributes): for an item, its first `{` or `;`; for a
-/// field, an argument or a statement, its first `{`, `;`, `,` or `}` outside parentheses and brackets.
+/// Words that may stand between an item's visibility and `fn`, and that may start the item after a function.
+const FN_WORDS: &[&str] = &[
+    "const",
+    "async",
+    "unsafe",
+    "extern",
+    "default",
+    "open",
+    "closed",
+    "spec",
+    "proof",
+    "exec",
+    "broadcast",
+    "uninterp",
+    "axiom",
+    "tracked",
+    "ghost",
+];
+
+/// The end of the header of what starts at `at` (after its attributes): for a function, the brace that opens its
+/// body (a `requires` or `ensures` clause may hold a block before it) or its `;`; for another item, its first `{` or
+/// `;`; for a field, an argument or a statement, its first `{`, `;`, `,` or `}` outside parentheses and brackets.
 fn item_header(tokens: &[Token], at: usize) -> usize {
     let mut k = at;
     while is(tokens, k, "#") {
@@ -1339,6 +1406,19 @@ fn item_header(tokens: &[Token], at: usize) -> usize {
         .get(word)
         .is_some_and(|t| ITEM_WORDS.contains(&t.text.as_str()))
         || (is(tokens, word + 1, "!") && is(tokens, word + 2, "("));
+    let mut name = word;
+    while tokens
+        .get(name)
+        .is_some_and(|t| FN_WORDS.contains(&t.text.as_str()))
+    {
+        name += 1;
+        if is(tokens, name, "(") {
+            name += group(tokens, name).len();
+        }
+    }
+    if is(tokens, name, "fn") {
+        return function_body(tokens, name);
+    }
     let mut depth = 0_i32;
     (k..tokens.len())
         .find(|e| {
@@ -1355,6 +1435,36 @@ fn item_header(tokens: &[Token], at: usize) -> usize {
             }
         })
         .unwrap_or(tokens.len().saturating_sub(1))
+}
+
+/// The brace that opens the body of the function whose `fn` is at `at`, or its `;`: the first brace group outside
+/// parentheses that the end of the file, a `}`, an attribute or the start of an item follows (a block in a clause is
+/// followed by more of the clause); the last such group when none is.
+fn function_body(tokens: &[Token], at: usize) -> usize {
+    let mut k = at;
+    let mut last = None;
+    while k < tokens.len() {
+        match tokens[k].text.as_str() {
+            "(" | "[" => k += group(tokens, k).len(),
+            ";" => return k,
+            "}" => break,
+            "{" => {
+                let after = k + group(tokens, k).len();
+                let next = tokens.get(after).map_or("}", |t| t.text.as_str());
+                let item = ITEM_WORDS.contains(&next)
+                    || FN_WORDS.contains(&next)
+                    || matches!(next, "}" | "#" | "pub")
+                    || is(tokens, after + 1, "!");
+                if item {
+                    return k;
+                }
+                last = Some(k);
+                k = after;
+            }
+            _ => k += 1,
+        }
+    }
+    last.unwrap_or(tokens.len().saturating_sub(1))
 }
 
 /// The index of the last token of the item whose header ends at `end` (its body's closing brace, or its `;`).
@@ -1470,144 +1580,11 @@ fn divergence_pins(text: &str, tokens: &[Token]) -> (Lines, Lines) {
                 line,
             ));
         } else if is(tokens, at, "macro_rules") && is(tokens, at + 1, "!") {
-            let name = tokens.get(at + 2).map_or("", |t| t.text.as_str());
-            let last = group(tokens, at + 3).last().map_or(line, |t| t.line);
-            let body = sha256(source_lines(text, line, last).as_bytes());
-            pins.push((format!("{MACRO_RULES} {name} {body}"), line));
         } else if let Some(path) = macro_call_path(tokens, at) {
             pins.push((format!("{MACRO_CALL} {}!", path.join("::")), line));
         }
     }
     (found, pins)
-}
-
-/// Whether the file holds code Verus verifies: a `verus!` block or a `#[verus_verify]` item.
-fn holds_verified_code(tokens: &[Token]) -> bool {
-    (0..tokens.len()).any(|k| {
-        (is(tokens, k, "verus") && is(tokens, k + 1, "!")) || is(tokens, k, "verus_verify")
-    })
-}
-
-/// The items from token `from` to `to` (a file, or an inline module's body) that Verus compiles and does not verify, in
-/// a file that holds verified code: each item outside `verus!` without `#[verus_verify]`, by its source lines through
-/// its header and the SHA-256 of the whole item, so a new one or a changed one shows. A `mod x;` is pinned too: its
-/// file reaches this one's private items. Not pinned here: a `use`, a `macro_rules!` or a macro call (pinned as such),
-/// and an item under a cfg (pinned as one). An inline module is read item by item.
-fn unverified_pins(text: &str, tokens: &[Token], from: usize, to: usize, pins: &mut Lines) {
-    let mut at = from;
-    while at < to {
-        if matches!(tokens[at].text.as_str(), ";" | "}") {
-            at += 1;
-            continue;
-        }
-        let (mut verified, mut gated) = (false, false);
-        let mut word = at;
-        while is(tokens, word, "#") {
-            let bracket = word + 1 + usize::from(is(tokens, word + 1, "!"));
-            let attribute = group(tokens, bracket);
-            verified |= is(attribute, 1, "verus_verify");
-            gated |= matches!(
-                attribute.get(1).map(|t| t.text.as_str()),
-                Some("cfg" | "cfg_attr")
-            );
-            word = bracket + attribute.len();
-        }
-        if is(tokens, word, "pub") {
-            word += 1;
-            if is(tokens, word, "(") {
-                word += group(tokens, word).len();
-            }
-        }
-        let kind = tokens.get(word).map_or("", |t| t.text.as_str());
-        let mut callee = word;
-        while is(tokens, callee + 1, "::") {
-            callee += 2;
-        }
-        let macro_call = is(tokens, callee + 1, "!");
-        let last = if macro_call {
-            let open = callee + 2 + usize::from(kind == "macro_rules");
-            let close = open + group(tokens, open).len().max(1) - 1;
-            close + usize::from(is(tokens, close + 1, ";"))
-        } else if matches!(kind, "use" | "const" | "static" | "type") {
-            let mut depth = 0_i32;
-            (word..to)
-                .find(|e| {
-                    match tokens[*e].text.as_str() {
-                        "(" | "[" | "{" => depth += 1,
-                        ")" | "]" | "}" => depth -= 1,
-                        _ => {}
-                    }
-                    depth == 0 && tokens[*e].text == ";"
-                })
-                .unwrap_or(to - 1)
-        } else {
-            item_end(tokens, item_header(tokens, at))
-        };
-        let end = item_header(tokens, at).min(last);
-        let skipped = verified || gated || macro_call || kind == "use";
-        if kind == "mod" && is(tokens, end, "{") && !skipped {
-            unverified_pins(text, tokens, end + 1, last, pins);
-        } else if !skipped {
-            let line = tokens[at].line;
-            let body = sha256(source_lines(text, line, tokens[last].line).as_bytes());
-            pins.push((
-                format!(
-                    "{UNVERIFIED} {} {body}",
-                    source_lines(text, line, tokens[end].line)
-                ),
-                line,
-            ));
-        }
-        at = last + 1;
-    }
-}
-
-/// The files of `files` whose items `unverified_pins` reads: each that holds verified code, and each module file
-/// declared (`mod x;`, also inside an inline module) by one of them, and so on down, since a child module reaches its parent's private items.
-fn unverified_files(files: &[(String, String)]) -> BTreeSet<String> {
-    let all: BTreeMap<&str, Vec<Token>> = files
-        .iter()
-        .map(|(path, text)| (path.as_str(), tokens(text)))
-        .collect();
-    let mut found: BTreeSet<String> = all
-        .iter()
-        .filter(|(_, tokens)| holds_verified_code(tokens))
-        .map(|(path, _)| (*path).to_owned())
-        .collect();
-    let mut pending: Vec<String> = found.iter().cloned().collect();
-    while let Some(file) = pending.pop() {
-        let tokens = &all[file.as_str()];
-        let directory = match file.rsplit_once('/') {
-            Some((dir, "mod.rs" | "lib.rs" | "main.rs")) => dir.to_owned(),
-            _ => file.trim_end_matches(".rs").to_owned(),
-        };
-        // The inline modules (`mod inner { .. }`) around a token, by name and the index of their closing brace: a
-        // `mod x;` in one names a file under the inline modules' folders.
-        let mut inline: Vec<(&str, usize)> = Vec::new();
-        for k in 1..tokens.len() {
-            inline.retain(|&(_, end)| end > k);
-            if !is(tokens, k - 1, "mod") {
-                continue;
-            }
-            if is(tokens, k + 1, "{") {
-                inline.push((tokens[k].text.as_str(), k + group(tokens, k + 1).len()));
-                continue;
-            }
-            if !is(tokens, k + 1, ";") {
-                continue;
-            }
-            let folder: String = inline.iter().map(|(name, _)| format!("/{name}")).collect();
-            for child in [
-                format!("{directory}{folder}/{}.rs", tokens[k].text),
-                format!("{directory}{folder}/{}/mod.rs", tokens[k].text),
-            ] {
-                if all.contains_key(child.as_str()) && found.insert(child.clone()) {
-                    pending.push(child);
-                }
-            }
-        }
-    }
-    found
 }
 
 /// The path of the macro that token `at` calls (`a::b!(..)` at `b`), from its first segment; `None` when `at` calls none.
@@ -2003,7 +1980,6 @@ fn divergence_scan(
 ) -> (Vec<String>, BTreeMap<(String, String), usize>) {
     let mut problems = Vec::new();
     let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let unverified = unverified_files(files);
     for (path, text) in files {
         let Some(krate) = verified.iter().find(|c| path.starts_with(&format!("{c}/"))) else {
             continue;
@@ -2016,15 +1992,1025 @@ fn divergence_scan(
             continue;
         }
         let tokens = tokens(text);
-        let (refused, mut pins) = divergence_pins(text, &tokens);
+        let (refused, pins) = divergence_pins(text, &tokens);
         for (what, line) in refused {
             problems.push(format!("{path}:{line}: {what}"));
         }
-        if unverified.contains(path) {
-            unverified_pins(text, &tokens, 0, tokens.len(), &mut pins);
-        }
         for (header, _) in pins {
             *uses.entry((path.clone(), header)).or_default() += 1;
+        }
+    }
+    (problems, uses)
+}
+
+// ---- The axioms of proven code (docs/verus/trust-checks.md): each accepts a short allowed set and refuses the rest.
+
+/// The class a `[[crate]]` row may give: proven (every source file is proven), partly (the files `[[file]]` lists as
+/// proven are), trusted (its code is taken as it is) or plain (no proof rests on it).
+const CRATE_CLASSES: &[&str] = &["proven", "partly", "trusted", "plain"];
+
+/// The class a `[[file]]` row may give: proven, or trusted (pinned by its SHA-256).
+const FILE_CLASSES: &[&str] = &["proven", "trusted"];
+
+/// The crates every crate names without a dependency.
+const SYSROOT: &[&str] = &["std", "core", "alloc", "proc_macro", "test"];
+
+/// A2: the crates a path in a proven file may start at, beside the proven crates: Rust's core and Verus's crates.
+const PATH_ROOTS: &[&str] = &[
+    "core",
+    "vstd",
+    "verus_builtin",
+    "verus_builtin_macros",
+    "verus_state_machines_macros",
+];
+
+/// A3: the macros a proven file may call, beside the `macro_rules!` of proven files: Verus's (with the clauses of
+/// `tokenized_state_machine!`) and core's assertions.
+const A3_MACROS: &[&str] = &[
+    "verus",
+    "proof",
+    "proof_decl",
+    "proof_with",
+    "verus_exec_expr",
+    "open_atomic_invariant",
+    "open_atomic_invariant_in_proof",
+    "open_local_invariant",
+    "tokenized_state_machine",
+    "verus_impl",
+    "init",
+    "transition",
+    "property",
+    "debug_assert",
+    "unimplemented",
+];
+
+/// Verus's clause words, which `!` may follow in a clause (`ensures !x`) without calling a macro.
+const CLAUSE_WORDS: &[&str] = &[
+    "requires",
+    "ensures",
+    "recommends",
+    "invariant",
+    "invariant_except_break",
+    "decreases",
+    "returns",
+    "via",
+];
+
+/// A3: the attributes a proven file may name by one segment: Rust's built-in ones that change no code, and Verus's.
+const A3_ATTRIBUTES: &[&str] = &[
+    "allow",
+    "cfg",
+    "cfg_attr",
+    "derive",
+    "doc",
+    "inline",
+    "macro_export",
+    "feature",
+    "verus_verify",
+    "verus_spec",
+    "trigger",
+    "inductive",
+    "invariant",
+    "sharding",
+];
+
+/// A3: the `verifier::` attributes a proven file may name.
+const A3_VERIFIER: &[&str] = &[
+    "accept_recursive_types",
+    "atomic",
+    "ext_equal",
+    "external",
+    "external_body",
+    "external_fn_specification",
+    "external_trait_specification",
+    "external_type_specification",
+    "type_invariant",
+];
+
+/// A3: the derives a proven file may name.
+const A3_DERIVES: &[&str] = &["Clone", "Copy"];
+
+/// A4: the build conditions a proven file may test, as their tokens (a string's text is dropped): Verus's, a target's
+/// atomics (the same for Verus and the release build) and `not(doc)` (set by neither).
+const A4_PREDICATES: &[&str] = &[
+    "verus_keep_ghost",
+    "not ( verus_keep_ghost )",
+    "not ( doc )",
+    "target_has_atomic =",
+    "target_has_atomic_primitive_alignment =",
+];
+
+/// A5: the macros that read a file or the environment.
+const A5_MACROS: &[&str] = &[
+    "include",
+    "include_str",
+    "include_bytes",
+    "env",
+    "option_env",
+];
+
+/// The macros whose items Verus verifies (A6).
+const VERIFIED_MACROS: &[&str] = &["verus", "tokenized_state_machine"];
+
+/// One `[[crate]]` or `[[file]]` row: the crate's name or the file's path, its class, the pinned SHA-256 of a trusted
+/// file, and the reason.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Class {
+    name: String,
+    class: String,
+    sha256: String,
+    reason: String,
+}
+
+/// Where each file and crate stands: the crates by name with their class, the proven files, and the trusted files with
+/// their pinned SHA-256.
+struct Classes {
+    crates: BTreeMap<String, String>,
+    proven: BTreeSet<String>,
+    trusted: BTreeMap<String, String>,
+}
+
+/// A Cargo manifest's table names with the `key = value` lines of each, comments dropped and a multi-line array joined.
+fn toml_tables(text: &str) -> Vec<(String, Vec<String>)> {
+    let mut tables = vec![(String::new(), Vec::new())];
+    let mut open = String::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !open.is_empty() {
+            open.push_str(line);
+            if open.matches('[').count() <= open.matches(']').count() {
+                let done = std::mem::take(&mut open);
+                tables.last_mut().unwrap().1.push(done);
+            }
+            continue;
+        }
+        if line.starts_with('[') {
+            let name = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .replace([' ', '"', '\''], "");
+            tables.push((name, Vec::new()));
+        } else if line.matches('[').count() > line.matches(']').count() {
+            open = line.to_owned();
+        } else {
+            tables.last_mut().unwrap().1.push(line.to_owned());
+        }
+    }
+    tables
+}
+
+/// The package name of a Cargo manifest.
+fn package_name(text: &str) -> Option<String> {
+    toml_tables(text)
+        .into_iter()
+        .find(|(table, _)| table == "package")?
+        .1
+        .iter()
+        .find_map(|l| {
+            let (key, value) = l.split_once('=')?;
+            (key.trim() == "name").then(|| value.trim().trim_matches('"').to_owned())
+        })
+}
+
+/// The dependencies a crate's library is built with, by name, with their specification: `[dependencies]` and each
+/// `[target.<cfg>.dependencies]` (a dev-dependency is not in the library).
+fn dependencies(text: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for (table, lines) in toml_tables(text) {
+        if table == "dependencies"
+            || (table.starts_with("target.") && table.ends_with(".dependencies"))
+        {
+            for line in lines {
+                if let Some((name, spec)) = line.split_once('=') {
+                    found.push((name.trim().to_owned(), spec.trim().to_owned()));
+                }
+            }
+        } else if let Some(name) = table.strip_prefix("dependencies.") {
+            found.push((name.to_owned(), lines.join(",")));
+        }
+    }
+    found
+}
+
+/// Whether a file holds code Verus verifies: `verus!`, `#[verus_verify]` or `#[verus_spec]`.
+fn holds_verus_code(tokens: &[Token]) -> bool {
+    (0..tokens.len()).any(|k| {
+        (is(tokens, k, "verus") && is(tokens, k + 1, "!"))
+            || is(tokens, k, "verus_verify")
+            || is(tokens, k, "verus_spec")
+    })
+}
+
+/// The member directory a workspace path is in.
+fn member_of(path: &str) -> &str {
+    path.split('/').next().unwrap_or("")
+}
+
+/// A1: the classes of the manifest's `[[crate]]` and `[[file]]` rows against the crates and files, with what is wrong:
+/// a member or a dependency of a proven, partly or trusted crate with no row; a crate whose dependencies are not proven
+/// or trusted; a build script; a feature beyond `verus`; an unknown manifest table; a crate holding Verus code that is
+/// not proven or partly; a file holding Verus code that is not proven.
+fn classify(
+    manifest: &Manifest,
+    files: &[(String, String)],
+    manifests: &[(String, String)],
+) -> (Classes, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut crates = BTreeMap::new();
+    for row in &manifest.crates {
+        if !CRATE_CLASSES.contains(&row.class.as_str()) || row.reason.trim().is_empty() {
+            problems.push(format!(
+                "A1: [[crate]] `{}` needs a class of {CRATE_CLASSES:?} and a reason",
+                row.name
+            ));
+        }
+        if crates.insert(row.name.clone(), row.class.clone()).is_some() {
+            problems.push(format!("A1: [[crate]] `{}` is listed twice", row.name));
+        }
+    }
+    let mut names = BTreeMap::new();
+    for (path, text) in manifests {
+        let Some(dir) = path.strip_suffix("/Cargo.toml") else {
+            continue;
+        };
+        let name = package_name(text).unwrap_or_default();
+        names.insert(dir.to_owned(), name.clone());
+        let Some(class) = crates.get(&name).cloned() else {
+            problems.push(format!(
+                "A1: {path}: the crate `{name}` has no [[crate]] row"
+            ));
+            continue;
+        };
+        let verified = toml_tables(text)
+            .iter()
+            .any(|(table, _)| table.contains("metadata.verus"));
+        if verified && !matches!(class.as_str(), "proven" | "partly") {
+            problems.push(format!(
+                "A1: {path}: Verus verifies the {class} crate `{name}`"
+            ));
+        }
+        if class == "plain" {
+            continue;
+        }
+        for (table, lines) in toml_tables(text) {
+            let known = matches!(
+                table.as_str(),
+                "" | "package" | "dependencies" | "dev-dependencies" | "features"
+            ) || table.starts_with("lints.")
+                || table.starts_with("package.metadata.")
+                || table.starts_with("dependencies.")
+                || table.starts_with("dev-dependencies.")
+                || (table.starts_with("target.")
+                    && (table.ends_with(".dependencies") || table.ends_with(".dev-dependencies")));
+            if !known {
+                problems.push(format!(
+                    "A1: {path}: the table `[{table}]` is not one a {class} crate may have"
+                ));
+            }
+            for line in &lines {
+                let key = line.split('=').next().unwrap_or("").trim();
+                if table == "package" && matches!(key, "build" | "links" | "proc-macro") {
+                    problems.push(format!(
+                        "A1: {path}: `{line}`: a {class} crate has no build script"
+                    ));
+                }
+                if table == "features" && key != "verus" {
+                    problems.push(format!("A1: {path}: the feature `{key}`: a {class} crate has no feature but `verus`"));
+                }
+            }
+        }
+        if files.iter().any(|(p, _)| *p == format!("{dir}/build.rs")) {
+            problems.push(format!(
+                "A1: {dir}/build.rs: a {class} crate has no build script"
+            ));
+        }
+        for (dependency, spec) in dependencies(text) {
+            let target = crates.get(&dependency).map(String::as_str);
+            let fine = match (class.as_str(), target) {
+                (_, None) => false,
+                ("partly", Some(_)) => true,
+                (_, Some(t)) => matches!(t, "proven" | "trusted"),
+            };
+            if !fine {
+                problems.push(format!(
+                    "A1: {path}: the dependency `{dependency}` of a {class} crate is {}",
+                    target.map_or("not classified".to_owned(), |t| format!(
+                        "{t}, not proven or trusted"
+                    ))
+                ));
+            }
+            if class != "partly" && !spec.contains("path") && !spec.contains("\"=") {
+                problems.push(format!(
+                    "A1: {path}: the dependency `{dependency}` is not pinned with `=`: `{spec}`"
+                ));
+            }
+        }
+    }
+    let mut proven = BTreeSet::new();
+    let mut trusted = BTreeMap::new();
+    for row in &manifest.files {
+        let class = names
+            .get(member_of(&row.name))
+            .and_then(|n| crates.get(n))
+            .map(String::as_str);
+        if !FILE_CLASSES.contains(&row.class.as_str())
+            || row.reason.trim().is_empty()
+            || !matches!(class, Some("partly"))
+            || !files.iter().any(|(p, _)| *p == row.name)
+        {
+            problems.push(format!(
+                "A1: [[file]] `{}` needs a class of {FILE_CLASSES:?}, a reason and to be a file of a partly crate",
+                row.name
+            ));
+        }
+        if row.class == "trusted" {
+            trusted.insert(row.name.clone(), row.sha256.clone());
+        } else {
+            proven.insert(row.name.clone());
+        }
+    }
+    for (path, text) in files {
+        let class = names
+            .get(member_of(path))
+            .and_then(|n| crates.get(n))
+            .map(String::as_str);
+        let source = path.starts_with(&format!("{}/src/", member_of(path)));
+        if class == Some("proven") && source {
+            proven.insert(path.clone());
+        }
+        if holds_verus_code(&tokens(text)) && !proven.contains(path) {
+            problems.push(format!(
+                "A6: {path}: holds Verus code but is not a proven file"
+            ));
+        }
+    }
+    (
+        Classes {
+            crates,
+            proven,
+            trusted,
+        },
+        problems,
+    )
+}
+
+/// The inline modules (`mod x { .. }`) around token `at`, outermost first.
+fn inline_modules(tokens: &[Token], at: usize) -> Vec<&str> {
+    let mut around = Vec::new();
+    for k in 1..at.min(tokens.len()) {
+        if is(tokens, k - 1, "mod")
+            && is(tokens, k + 1, "{")
+            && k + 1 + group(tokens, k + 1).len() > at
+        {
+            around.push(tokens[k].text.as_str());
+        }
+    }
+    around
+}
+
+/// Whether `tokens` declare `mod name;` outside any inline module.
+fn declares_module(tokens: &[Token], name: &str) -> bool {
+    (1..tokens.len()).any(|k| {
+        is(tokens, k - 1, "mod")
+            && tokens[k].text == name
+            && is(tokens, k + 1, ";")
+            && inline_modules(tokens, k).is_empty()
+    })
+}
+
+/// Whether a file takes source from another (`#[path = ..]`, `include!`), so its modules are not where their names say.
+fn moves_modules(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| t.text.starts_with('"'))
+}
+
+/// The folder a file's child modules are in.
+fn module_folder(file: &str) -> String {
+    match file.rsplit_once('/') {
+        Some((dir, "mod.rs" | "lib.rs" | "main.rs")) => dir.to_owned(),
+        _ => file.trim_end_matches(".rs").to_owned(),
+    }
+}
+
+/// The file of the module `name` that `file` declares, when it declares it plainly.
+fn child_file(all: &BTreeMap<&str, Vec<Token>>, file: &str, name: &str) -> Option<String> {
+    let tokens = all.get(file)?;
+    if !declares_module(tokens, name) || moves_modules(tokens) {
+        return None;
+    }
+    let folder = module_folder(file);
+    [
+        format!("{folder}/{name}.rs"),
+        format!("{folder}/{name}/mod.rs"),
+    ]
+    .into_iter()
+    .find(|f| all.contains_key(f.as_str()))
+}
+
+/// The file of the module that is the parent of `file`'s, when that file declares it plainly.
+fn parent_file(all: &BTreeMap<&str, Vec<Token>>, file: &str) -> Option<String> {
+    let (folder, name) = file.rsplit_once('/')?;
+    let (folder, name) = if name == "mod.rs" {
+        folder.rsplit_once('/')?
+    } else {
+        (folder, name.trim_end_matches(".rs"))
+    };
+    if name == "lib" || name == "main" {
+        return None;
+    }
+    let parent = if folder.ends_with("/src") {
+        format!("{folder}/lib.rs")
+    } else {
+        [format!("{folder}.rs"), format!("{folder}/mod.rs")]
+            .into_iter()
+            .find(|f| all.contains_key(f.as_str()))?
+    };
+    child_file(all, &parent, name)
+        .filter(|child| child == file)
+        .map(|_| parent)
+}
+
+/// The file a path from `crate`, `self` or `super` written at token `at` of `file` lands in: where its last module is
+/// (an item, an inline module or an enum stays in its file). `None` when it cannot be followed from the source alone.
+fn landing(
+    all: &BTreeMap<&str, Vec<Token>>,
+    file: &str,
+    at: usize,
+    path: &[&str],
+) -> Option<String> {
+    let tokens = all.get(file)?;
+    let mut inline = inline_modules(tokens, at).len();
+    let mut here = file.to_owned();
+    let mut rest = path;
+    match path.first().copied() {
+        Some("crate") => {
+            here = format!("{}/src/lib.rs", member_of(file));
+            inline = 0;
+            rest = &path[1..];
+        }
+        Some("self") => rest = &path[1..],
+        Some("super") => {}
+        _ => return None,
+    }
+    let mut supers = 0;
+    while rest.first() == Some(&"super") {
+        rest = &rest[1..];
+        supers += 1;
+    }
+    for _ in 0..supers {
+        if inline > 0 {
+            inline -= 1;
+        } else {
+            here = parent_file(all, &here)?;
+        }
+    }
+    for name in rest {
+        let in_file = all.get(here.as_str())?;
+        let declared = (1..in_file.len()).any(|k| {
+            is(in_file, k - 1, "mod") && in_file[k].text == *name && is(in_file, k + 1, ";")
+        });
+        if inline == 0 && declared {
+            here = child_file(all, &here, name)?;
+        } else if declared {
+            return None;
+        } else {
+            return Some(here);
+        }
+    }
+    Some(here)
+}
+
+/// The use trees of a file: (first token after `use`, the index of its `;`).
+fn use_trees(tokens: &[Token]) -> Vec<(usize, usize)> {
+    (0..tokens.len())
+        .filter(|k| {
+            is(tokens, *k, "use")
+                && !is(tokens, k + 1, "<")
+                && !is(tokens, k.wrapping_sub(1), "broadcast")
+        })
+        .map(|k| {
+            let end = (k..tokens.len())
+                .find(|e| is(tokens, *e, ";"))
+                .unwrap_or(tokens.len());
+            (k + 1, end)
+        })
+        .collect()
+}
+
+/// A2: the paths of a proven file that do not start where proven code may: each `use` and each path from a crate root
+/// starts at `crate`, `self` or `super` (and lands in a proven or trusted file), at an inline module of the file, at a
+/// crate of `PATH_ROOTS` or at a proven crate; a path from another crate the file can name (Rust's, a workspace member,
+/// a dependency) is refused, and so is `extern crate` and a `mod x;` whose file is not proven.
+fn path_problems(
+    all: &BTreeMap<&str, Vec<Token>>,
+    file: &str,
+    classes: &Classes,
+    extern_names: &BTreeSet<String>,
+    roots: &BTreeSet<String>,
+) -> Lines {
+    let tokens = &all[file];
+    let mut found = Vec::new();
+    let lands = |at: usize, path: &[&str]| -> Option<String> {
+        let target = landing(all, file, at, path)?;
+        (classes.proven.contains(&target) || classes.trusted.contains_key(&target))
+            .then_some(target)
+    };
+    let inline: BTreeSet<&str> = (1..tokens.len())
+        .filter(|k| is(tokens, k - 1, "mod") && is(tokens, k + 1, "{"))
+        .map(|k| tokens[k].text.as_str())
+        .collect();
+    let trees = use_trees(tokens);
+    for &(start, _) in &trees {
+        let mut bindings = Vec::new();
+        use_bindings(tokens, start, &[], &mut bindings);
+        for (path, _) in bindings {
+            let parts: Vec<&str> = path
+                .iter()
+                .map(String::as_str)
+                .filter(|p| *p != "*")
+                .collect();
+            let root = parts.first().copied().unwrap_or("");
+            let fine = match root {
+                "crate" | "self" | "super" => lands(start, &parts).is_some(),
+                _ => {
+                    roots.contains(root)
+                        || (inline.contains(root) && !declares_module(tokens, root))
+                }
+            };
+            if !fine {
+                found.push((
+                    format!("A2: `use {}` does not start at a proven file, an inline module or a listed crate", path.join("::")),
+                    tokens[start].line,
+                ));
+            }
+        }
+    }
+    for k in 0..tokens.len() {
+        let line = tokens[k].line;
+        if is(tokens, k, "extern") && is(tokens, k + 1, "crate") {
+            found.push(("A2: `extern crate`".to_owned(), line));
+        }
+        if is(tokens, k, "mod") && is(tokens, k + 2, ";") {
+            let folder: String = inline_modules(tokens, k)
+                .iter()
+                .map(|m| format!("/{m}"))
+                .collect();
+            let name = &tokens[k + 1].text;
+            let base = format!("{}{folder}", module_folder(file));
+            let proven = [format!("{base}/{name}.rs"), format!("{base}/{name}/mod.rs")]
+                .iter()
+                .any(|f| classes.proven.contains(f) || classes.trusted.contains_key(f));
+            if !proven || moves_modules(tokens) {
+                found.push((
+                    format!("A2: `mod {name};` is not a proven or trusted file"),
+                    line,
+                ));
+            }
+        }
+        if !is(tokens, k, "::") || trees.iter().any(|(s, e)| (*s..*e).contains(&k)) {
+            continue;
+        }
+        let before = k
+            .checked_sub(1)
+            .map(|b| tokens[b].text.as_str())
+            .unwrap_or("");
+        let starts = k < 2 || !is(tokens, k - 2, "::") && !is(tokens, k - 2, "$");
+        if !before.starts_with(is_ident_start) && before != ">" {
+            let name = tokens.get(k + 1).map_or("", |t| t.text.as_str());
+            if !roots.contains(name) {
+                found.push((format!("A2: `::{name}` is not a listed crate"), line));
+            }
+        } else if starts && matches!(before, "crate" | "self" | "super") {
+            let (path, _) = path_at(tokens, k - 1);
+            if lands(k, &path).is_none() {
+                found.push((
+                    format!(
+                        "A2: `{}` does not land in a proven or trusted file",
+                        path.join("::")
+                    ),
+                    line,
+                ));
+            }
+        } else if starts && extern_names.contains(before) && !roots.contains(before) {
+            found.push((
+                format!("A2: a path from `{before}`, which is not a listed crate"),
+                line,
+            ));
+        }
+    }
+    found
+}
+
+/// A3: the macros, attributes and derives of a proven file that are not on the lists, with `macro_rules!` names of the
+/// proven files (`proven_macros`) allowed as macros.
+fn name_problems(tokens: &[Token], proven_macros: &BTreeSet<String>) -> Lines {
+    let mut found = Vec::new();
+    for at in 0..tokens.len() {
+        let line = tokens[at].line;
+        if let Some(call) = macro_call_path(tokens, at).filter(|c| !CLAUSE_WORDS.contains(&c[0])) {
+            let name = call.last().copied().unwrap_or("");
+            if !A3_MACROS.contains(&name) && !proven_macros.contains(name) {
+                found.push((
+                    format!("A3: the macro `{}!` is not on the list", call.join("::")),
+                    line,
+                ));
+            }
+        }
+        let (mut names, mut derives) = (Vec::new(), Vec::new());
+        attribute_names(tokens, at, &mut names, &mut derives);
+        for name in names {
+            let fine = match name.as_slice() {
+                [one] => A3_ATTRIBUTES.contains(one),
+                ["verifier", one] => A3_VERIFIER.contains(one),
+                _ => false,
+            };
+            if !fine {
+                found.push((
+                    format!("A3: the attribute `{}` is not on the list", name.join("::")),
+                    line,
+                ));
+            }
+        }
+        for name in derives {
+            if !matches!(name.as_slice(), [one] if A3_DERIVES.contains(one)) {
+                found.push((
+                    format!("A3: the derive `{}` is not on the list", name.join("::")),
+                    line,
+                ));
+            }
+        }
+        if is(tokens, at, "verus_verify")
+            && is(tokens, at + 1, "(")
+            && is(tokens, at.wrapping_sub(1), "[")
+        {
+            found.push(("A3: `verus_verify` with arguments".to_owned(), line));
+        }
+    }
+    found
+}
+
+/// A3 for every file of a crate with proven code: no `#[macro_use]`, and no `macro_rules!` outside the proven files
+/// under a listed name or a proven file's macro name, so no macro in textual scope stands in for one.
+fn textual_macro_problems(
+    tokens: &[Token],
+    proven: bool,
+    proven_macros: &BTreeSet<String>,
+) -> Lines {
+    let mut found = Vec::new();
+    for at in 0..tokens.len() {
+        if is(tokens, at, "macro_use") {
+            found.push(("A3: `#[macro_use]`".to_owned(), tokens[at].line));
+        }
+        if !proven && is(tokens, at, "macro_rules") && is(tokens, at + 1, "!") {
+            let name = tokens.get(at + 2).map_or("", |t| t.text.as_str());
+            if A3_MACROS.contains(&name)
+                || A3_ATTRIBUTES.contains(&name)
+                || proven_macros.contains(name)
+            {
+                found.push((
+                    format!(
+                        "A3: `macro_rules! {name}` outside the proven files takes a listed name"
+                    ),
+                    tokens[at].line,
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// The tokens after the attributes and visibility of the item at `at`.
+fn after_attributes(tokens: &[Token], mut at: usize) -> usize {
+    while is(tokens, at, "#") {
+        at += 1 + usize::from(is(tokens, at + 1, "!"));
+        at += group(tokens, at).len();
+    }
+    if is(tokens, at, "pub") {
+        at += 1;
+        if is(tokens, at, "(") {
+            at += group(tokens, at).len();
+        }
+    }
+    at
+}
+
+/// A4: the build conditions of a proven file that are not on the list (`A4_PREDICATES`), a `cfg!`, a `cfg_attr` that
+/// sets a `path` or a `cfg`, and an item only Verus compiles that is not a `use`, a `mod x;`, a trait, a function, a
+/// `const _` or an impl of `Objective` (a statement, a field or another item under Verus's cfg would let Verus prove
+/// code the release build does not run).
+fn condition_problems(tokens: &[Token]) -> Lines {
+    let mut found = Vec::new();
+    for at in 0..tokens.len() {
+        let line = tokens[at].line;
+        if is(tokens, at, "cfg") && is(tokens, at + 1, "!") {
+            found.push(("A4: `cfg!`".to_owned(), line));
+        }
+        if !is(tokens, at, "#") {
+            continue;
+        }
+        let inner = is(tokens, at + 1, "!");
+        let bracket = at + 1 + usize::from(inner);
+        let attribute = group(tokens, bracket);
+        let name = attribute.get(1).map_or("", |t| t.text.as_str());
+        if !is(tokens, bracket, "[")
+            || !matches!(name, "cfg" | "cfg_attr")
+            || !is(attribute, 2, "(")
+        {
+            continue;
+        }
+        let parts = comma_parts(attribute, 2);
+        let Some(&(from, to)) = parts.first() else {
+            continue;
+        };
+        let predicate = attribute[from..to]
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !A4_PREDICATES.contains(&predicate.as_str()) {
+            found.push((
+                format!("A4: the build condition `{predicate}` is not on the list"),
+                line,
+            ));
+            continue;
+        }
+        if name == "cfg_attr" {
+            let sets = parts[1..]
+                .iter()
+                .any(|&(f, _)| matches!(attribute[f].text.as_str(), "path" | "cfg" | "cfg_attr"));
+            if sets {
+                found.push((
+                    "A4: a `cfg_attr` that sets a `path` or a `cfg`".to_owned(),
+                    line,
+                ));
+            }
+            continue;
+        }
+        if inner {
+            found.push(("A4: a `#![cfg]` on a whole file".to_owned(), line));
+            continue;
+        }
+        if predicate != "verus_keep_ghost" {
+            continue;
+        }
+        let word = after_attributes(tokens, bracket + attribute.len());
+        let kinds = |k: usize| tokens.get(k).map_or("", |t| t.text.as_str());
+        let header_end = (word..tokens.len())
+            .find(|e| matches!(tokens[*e].text.as_str(), "{" | ";"))
+            .unwrap_or(tokens.len());
+        let objective_impl = tokens[word..header_end]
+            .iter()
+            .any(|t| t.text == "Objective")
+            && tokens[word..header_end].iter().any(|t| t.text == "for");
+        let fine = match (kinds(word), kinds(word + 1)) {
+            ("use" | "trait" | "fn", _) => true,
+            ("unsafe", "trait") => true,
+            ("mod", _) => is(tokens, word + 2, ";"),
+            ("const", "_") => true,
+            ("impl" | "unsafe", _) => objective_impl,
+            _ => false,
+        };
+        if !fine {
+            found.push((
+                format!("A4: `{} {}` only Verus compiles, and it is not a use, a module file, a trait, a function, a `const _` or an `Objective` impl", kinds(word), kinds(word + 1)),
+                line,
+            ));
+        }
+    }
+    found
+}
+
+/// A5: what in a proven file reads another file or the environment.
+fn source_read_problems(tokens: &[Token]) -> Lines {
+    let mut found = Vec::new();
+    for at in 0..tokens.len() {
+        let text = tokens[at].text.as_str();
+        if let Some(target) = text.strip_prefix('"') {
+            found.push((format!("A5: takes source from `{target}`"), tokens[at].line));
+        }
+        if A5_MACROS.contains(&text) && is(tokens, at + 1, "!") {
+            found.push((format!("A5: `{text}!`"), tokens[at].line));
+        }
+    }
+    found
+}
+
+/// The index of the last token of the item whose attributes start at `at`, within `to`.
+fn item_last(tokens: &[Token], at: usize, to: usize) -> usize {
+    let word = after_attributes(tokens, at);
+    let kind = tokens.get(word).map_or("", |t| t.text.as_str());
+    let mut callee = word;
+    while is(tokens, callee + 1, "::") {
+        callee += 2;
+    }
+    if is(tokens, callee + 1, "!") {
+        let open = callee + 2 + usize::from(kind == "macro_rules");
+        let close = open + group(tokens, open).len().max(1) - 1;
+        return close + usize::from(is(tokens, close + 1, ";"));
+    }
+    if matches!(kind, "use" | "const" | "static" | "type") {
+        let mut depth = 0_i32;
+        return (word..to)
+            .find(|e| {
+                match tokens[*e].text.as_str() {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && tokens[*e].text == ";"
+            })
+            .unwrap_or(to.saturating_sub(1));
+    }
+    item_end(tokens, item_header(tokens, at)).min(to.saturating_sub(1))
+}
+
+/// A6: the items of `tokens[from..to]` (a proven file, or an inline module's body) that Verus does not verify, each
+/// pinned by its source lines through its header and the SHA-256 of the whole item, with the token range of each; and
+/// inside what it verifies, each item marked `external` or `external_body`. Not pinned: a `use` and a `mod x;` (A2
+/// checks them), a `macro_rules!` (pinned as one), a `verus!` or `tokenized_state_machine!` call and a
+/// `#[verus_verify]` item, and an item only a plain build compiles (A7 fixes what it may hold).
+fn item_pins(
+    text: &str,
+    tokens: &[Token],
+    from: usize,
+    to: usize,
+    verified: bool,
+    pins: &mut Lines,
+) {
+    let mut at = from;
+    while at < to {
+        if matches!(tokens[at].text.as_str(), ";" | "}" | ",") {
+            at += 1;
+            continue;
+        }
+        let word = after_attributes(tokens, at);
+        let attributes = &tokens[at..word];
+        let names = |n: &str| attributes.iter().any(|t| t.text == n);
+        let external = names("external") || names("external_body");
+        let plain_only = (at..word).any(|k| {
+            is(tokens, k, "#") && is(tokens, k + 2, "cfg") && negates_verus(group(tokens, k + 1))
+        });
+        let kind = tokens.get(word).map_or("", |t| t.text.as_str());
+        let last = item_last(tokens, at, to);
+        let header = item_header(tokens, at).min(last);
+        let macro_call = is(tokens, word + 1, "!") || is(tokens, word + 1, "::");
+        let marked = names("verus_verify") || (macro_call && VERIFIED_MACROS.contains(&kind));
+        let skipped = kind == "use"
+            || kind == "macro_rules"
+            || (kind == "mod" && is(tokens, word + 2, ";"))
+            || plain_only;
+        if (external || !(verified || marked))
+            && !skipped
+            && !(kind == "mod" && is(tokens, header, "{") && !external)
+        {
+            let line = tokens[at].line;
+            let body = sha256(source_lines(text, line, tokens[last].line).as_bytes());
+            pins.push((
+                format!(
+                    "{UNVERIFIED} {} {body}",
+                    source_lines(text, line, tokens[header].line)
+                ),
+                line,
+            ));
+        } else if !skipped && is(tokens, header, "{") && !(verified || marked) {
+            item_pins(text, tokens, header + 1, last, false, pins);
+        } else if !skipped && (verified || marked) && kind != "fn" {
+            let open = if macro_call && kind == "verus" {
+                word + 2
+            } else {
+                header
+            };
+            if is(tokens, open, "{") {
+                item_pins(
+                    text,
+                    tokens,
+                    open + 1,
+                    open + group(tokens, open).len() - 1,
+                    true,
+                    pins,
+                );
+            }
+        }
+        at = last + 1;
+    }
+}
+
+/// Every axiom over the files: the problems, each naming its axiom, and the pins A6 asks the manifest to list.
+fn axiom_scan(
+    manifest: &Manifest,
+    files: &[(String, String)],
+    manifests: &[(String, String)],
+) -> (Vec<String>, BTreeMap<(String, String), usize>) {
+    let (classes, mut problems) = classify(manifest, files, manifests);
+    let mut uses: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let all: BTreeMap<&str, Vec<Token>> =
+        files.iter().map(|(p, t)| (p.as_str(), tokens(t))).collect();
+    let vendored: BTreeSet<&str> = manifest.vendored.iter().map(|p| p.file.as_str()).collect();
+    let names: BTreeMap<String, String> = manifests
+        .iter()
+        .filter_map(|(path, text)| {
+            Some((
+                path.strip_suffix("/Cargo.toml")?.to_owned(),
+                package_name(text)?,
+            ))
+        })
+        .collect();
+    let class_of = |path: &str| {
+        names
+            .get(member_of(path))
+            .and_then(|n| classes.crates.get(n))
+            .map_or("plain", String::as_str)
+    };
+    let underscored = |n: &str| n.replace('-', "_");
+    let mut roots: BTreeSet<String> = PATH_ROOTS.iter().map(|r| (*r).to_owned()).collect();
+    roots.extend(
+        classes
+            .crates
+            .iter()
+            .filter(|(_, c)| *c == "proven")
+            .map(|(n, _)| underscored(n)),
+    );
+    let proven_macros: BTreeSet<String> = classes
+        .proven
+        .iter()
+        .filter_map(|p| all.get(p.as_str()))
+        .flat_map(|t| {
+            (2..t.len())
+                .filter(|k| is(t, k - 2, "macro_rules") && is(t, k - 1, "!"))
+                .map(|k| t[k].text.clone())
+        })
+        .collect();
+    for (path, text) in files {
+        let class = class_of(path);
+        if !matches!(class, "proven" | "partly") {
+            continue;
+        }
+        let tokens = &all[path.as_str()];
+        let proven = classes.proven.contains(path);
+        let mut found = textual_macro_problems(tokens, proven, &proven_macros);
+        for token in tokens.iter().filter(|t| t.text.starts_with('"')) {
+            let target = resolve(path, &token.text[1..]).unwrap_or_default();
+            if classes.proven.contains(&target) || classes.trusted.contains_key(&target) {
+                found.push((
+                    format!(
+                        "A5: `{}` takes source from the proven or trusted `{target}`",
+                        path
+                    ),
+                    token.line,
+                ));
+            }
+        }
+        if proven {
+            let manifest_text = manifests
+                .iter()
+                .find(|(p, _)| *p == format!("{}/Cargo.toml", member_of(path)));
+            let mut extern_names: BTreeSet<String> =
+                SYSROOT.iter().map(|s| (*s).to_owned()).collect();
+            extern_names.extend(names.values().map(|n| underscored(n)));
+            extern_names.extend(
+                manifest_text
+                    .into_iter()
+                    .flat_map(|(_, t)| dependencies(t))
+                    .map(|(n, _)| underscored(&n)),
+            );
+            found.extend(path_problems(&all, path, &classes, &extern_names, &roots));
+            found.extend(name_problems(tokens, &proven_macros));
+            found.extend(condition_problems(tokens));
+            found.extend(source_read_problems(tokens));
+            if !vendored.contains(path.as_str()) {
+                let mut pins = Vec::new();
+                item_pins(text, tokens, 0, tokens.len(), false, &mut pins);
+                for at in 0..tokens.len() {
+                    if is(tokens, at, "macro_rules") && is(tokens, at + 1, "!") {
+                        let name = tokens.get(at + 2).map_or("", |t| t.text.as_str());
+                        let last = group(tokens, at + 3)
+                            .last()
+                            .map_or(tokens[at].line, |t| t.line);
+                        let body = sha256(source_lines(text, tokens[at].line, last).as_bytes());
+                        pins.push((format!("{MACRO_RULES} {name} {body}"), tokens[at].line));
+                    }
+                }
+                for (pin, _) in pins {
+                    *uses.entry((path.clone(), pin)).or_default() += 1;
+                }
+            }
+        }
+        for (what, line) in found {
+            problems.push(format!("{path}:{line}: {what}"));
+        }
+    }
+    for (path, pinned) in &classes.trusted {
+        let text = files
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, t)| t.replace("\r\n", "\n"))
+            .unwrap_or_default();
+        let actual = sha256(text.as_bytes());
+        if actual != *pinned {
+            problems.push(format!(
+                "A6: {path}: the trusted file's hash is {actual} but the manifest pins {pinned}"
+            ));
         }
     }
     (problems, uses)
@@ -2039,16 +3025,16 @@ fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), 
     let verus = verus_names(&all);
     for ((path, _), tokens) in files.iter().zip(&all) {
         for (what, line) in source_problems(path, tokens, &known) {
-            problems.push(format!("{path}:{line}: {what}"));
+            problems.push(format!("{path}:{line}: A5: {what}"));
         }
         if !path.starts_with(LAYER) {
             for (what, line) in outside_problems(tokens) {
-                problems.push(format!("{path}:{line}: {what}"));
+                problems.push(format!("{path}:{line}: A8: {what}"));
             }
         }
         let (refused, plain_only) = cfg_problems(tokens);
         for (what, line) in refused {
-            problems.push(format!("{path}:{line}: {what}"));
+            problems.push(format!("{path}:{line}: A7: {what}"));
         }
         for (header, _) in plain_only {
             *uses
@@ -2071,7 +3057,10 @@ fn scan(files: &[(String, String)]) -> (Vec<String>, BTreeMap<(String, String), 
 fn nothing_outside_the_layer_breaks_the_rules() {
     let files = sources();
     let manifests = manifests();
+    let manifest = fs::read_to_string(workspace().join("tests/verus-trusted.toml")).unwrap();
+    let manifest = parse_manifest(&manifest).unwrap();
     let (mut problems, _) = scan(&files);
+    problems.extend(axiom_scan(&manifest, &files, &manifests).0);
     problems.extend(divergence_scan(&files, &verified_crates(&manifests)).0);
     let verified = verified_crates(&manifests);
     problems.extend(macro_origin_problems(&files, &verified));
@@ -2090,6 +3079,7 @@ fn the_manifest_lists_every_trusted_use_and_nothing_else() {
     let files = sources();
     let (_, mut uses) = scan(&files);
     uses.extend(divergence_scan(&files, &verified_crates(&manifests())).1);
+    uses.extend(axiom_scan(&manifest, &files, &manifests()).1);
     let mut problems = manifest_problems(&manifest.trusted, &uses);
     problems.extend(pin_problems(&manifest.vendored, &files));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -2655,52 +3645,139 @@ fn each_objective_impl_is_counted_by_the_type_it_is_for() {
     );
 }
 
-#[test]
-fn each_cfg_and_macro_of_a_file_verus_reads_is_pinned_by_its_header_and_body() {
-    let file = "euhedral-data-structures/src/x.rs";
-    let text = "#[cfg(target_os = \"linux\")]\npub fn a() {\n    1\n}\n\
-                fn b() -> u64 {\n    if cfg!(debug_assertions) { 1 } else { 0 }\n}\n\
-                macro_rules! m { () => { 1 } }\n\
-                fn c() { vstd::open_local_invariant!(x); if !(true) {} let _ = 1 != 2; }\n";
-    let verified = vec!["euhedral-data-structures".to_owned()];
-    let headers = |text: &str| -> Vec<String> {
-        let (problems, uses) = divergence_scan(&one(file, text), &verified);
-        assert!(problems.is_empty(), "{problems:?}");
-        uses.into_keys().map(|(_, h)| h).collect()
+/// The axioms over `files` of the data-structures crate as `class`, with `proven` its proven `[[file]]` rows: the
+/// problems and the pins A6 asks the manifest to list, each as `<file> <pin>`.
+fn axioms_of(class: &str, proven: &[&str], files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    let name = "euhedral-data-structures";
+    let row = |name: &str, class: &str| Class {
+        name: name.to_owned(),
+        class: class.to_owned(),
+        reason: "r".to_owned(),
+        ..Class::default()
     };
-    let before = headers(text);
-    let lines = |first: usize, last: usize| sha256(source_lines(text, first, last).as_bytes());
+    let manifest = Manifest {
+        crates: vec![row(name, class), row("euhedral-hashing", "trusted")],
+        files: proven.iter().map(|f| row(f, "proven")).collect(),
+        ..Manifest::default()
+    };
+    let files: Vec<(String, String)> = files
+        .iter()
+        .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
+        .collect();
+    let manifests = vec![(
+        format!("{name}/Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\n[dependencies]\neuhedral-hashing = {{ path = \"x\" }}\n"
+        ),
+    )];
+    let (problems, uses) = axiom_scan(&manifest, &files, &manifests);
+    (
+        problems,
+        uses.into_keys()
+            .map(|(file, pin)| format!("{file} {pin}"))
+            .collect(),
+    )
+}
+
+#[test]
+fn each_macro_rules_of_a_proven_file_is_pinned_by_its_body_and_only_there() {
+    let file = "euhedral-data-structures/src/x.rs";
+    let text = "macro_rules! m {\n    () => { 1 };\n}\n";
+    let (problems, pins) = axioms_of("proven", &[], &[(file, text)]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let body = sha256(source_lines(text, 1, 3).as_bytes());
+    assert_eq!(pins, [format!("{file} macro_rules m {body}")]);
+    // A changed arm changes the pin; a file that is not proven is not pinned.
+    let (_, changed) = axioms_of("proven", &[], &[(file, &text.replace("{ 1 }", "{ 2 }"))]);
+    assert_ne!(changed, pins);
+    let (_, plain) = axioms_of("partly", &[], &[(file, text)]);
+    assert!(plain.is_empty(), "{plain:?}");
+}
+
+#[test]
+fn each_item_of_a_proven_file_verus_does_not_verify_is_pinned_by_its_header_and_body() {
+    let file = "euhedral-data-structures/src/x.rs";
+    let text = [
+        "use vstd::prelude::*;",
+        "verus! {",
+        "fn v() {}",
+        "#[verifier::external_body]",
+        "fn e() requires { true }",
+        "{ check(); }",
+        "}",
+        "#[verus_verify]",
+        "impl C {",
+        "fn w() {}",
+        "}",
+        "impl Drop for L {",
+        "    fn drop(&mut self) { self.leave_now(); }",
+        "}",
+        "mod inner {",
+        "pub fn f() {}",
+        "}",
+        "tokens_of!(M { x });",
+        "const N: u64 = { 1 };",
+        "#[cfg(not(verus_keep_ghost))]",
+        "pub type A = ();",
+        "macro_rules! tokens_of { ($($t:tt)*) => {}; }",
+        "",
+    ]
+    .join("\n");
+    let lines = |first: usize, last: usize| sha256(source_lines(&text, first, last).as_bytes());
+    let pins = |text: &str| -> Vec<String> {
+        let (problems, pins) = axioms_of("proven", &[], &[(file, text)]);
+        assert!(problems.is_empty(), "{problems:?}");
+        pins.into_iter()
+            .map(|p| p.trim_start_matches(&format!("{file} ")).to_owned())
+            .collect()
+    };
+    let before = pins(&text);
     assert_eq!(
         before,
         vec![
+            format!("macro_rules tokens_of {}", lines(22, 22)),
             format!(
-                "cfg #[cfg(target_os = \"linux\")] pub fn a() {{ {}",
-                lines(1, 4)
+                "unverified #[verifier::external_body] fn e() requires {{ true }} {{ check(); }} {}",
+                lines(4, 6)
             ),
-            format!(
-                "cfg if cfg!(debug_assertions) {{ 1 }} else {{ 0 }} {}",
-                lines(5, 7)
-            ),
-            "macro_call vstd::open_local_invariant!".to_owned(),
-            format!("macro_rules m {}", lines(8, 8)),
+            format!("unverified const N: u64 = {{ 1 }}; {}", lines(19, 19)),
+            format!("unverified impl Drop for L {{ {}", lines(12, 14)),
+            format!("unverified pub fn f() {{}} {}", lines(16, 16)),
+            format!("unverified tokens_of!(M {{ x }}); {}", lines(18, 18)),
         ]
     );
-    // A changed body, branch or arm changes the pin.
+    // A changed trusted body changes its pin (a panic in an `external_body` function too), and a new item is pinned.
     for (from, to) in [
-        ("    1\n", "    2\n"),
-        ("{ 1 } else", "{ 2 } else"),
-        ("=> { 1 }", "=> { 2 }"),
+        ("self.leave_now();", "self.count.leave(1);"),
+        ("check();", "check(1);"),
     ] {
-        let after = headers(&text.replacen(from, to, 1));
+        let after = pins(&text.replace(from, to));
         assert_eq!(
-            before.iter().filter(|h| after.contains(h)).count(),
-            3,
-            "{from} -> {to}: {after:?}"
+            before.iter().filter(|p| after.contains(p)).count(),
+            5,
+            "{from}: {after:?}"
         );
     }
-    // A file Verus does not read is not pinned.
-    let (_, other) = divergence_scan(&one("euhedral-data-structures/tests/x.rs", text), &verified);
-    assert!(other.is_empty(), "{other:?}");
+    let after = pins(&format!("{text}pub fn sneak(c: &C) {{ c.leave(1) }}\n"));
+    assert_eq!(after.len(), 7, "{after:?}");
+}
+
+#[test]
+fn a_function_header_runs_past_a_block_in_its_clauses_to_its_body() {
+    for (text, body) in [
+        ("fn e() requires { true } { one }", "{ one }"),
+        (
+            "pub fn e(a: u8) -> (r: u8) ensures r == { a }, { a } fn next() {}",
+            "{ a } fn",
+        ),
+        ("open spec fn e() -> bool { true } }", "{ true } }"),
+        ("fn e();", ";"),
+    ] {
+        let tokens = tokens(text);
+        let end = item_header(&tokens, 0);
+        let rest: Vec<&str> = tokens[end..].iter().map(|t| t.text.as_str()).collect();
+        assert!(rest.join(" ").starts_with(body), "{text}: {rest:?}");
+    }
 }
 
 #[test]
@@ -2714,67 +3791,6 @@ fn an_item_under_a_negated_verus_cfg_is_pinned_without_its_body() {
     // A comment in it does not change the pin; what it may hold is the plain_only rules' to check.
     let (_, uses) = divergence_scan(&one(file, &text.replace("one", "two")), &verified);
     assert_eq!(uses.into_keys().map(|(_, h)| h).collect::<Vec<_>>(), pins);
-}
-
-#[test]
-fn each_unverified_item_of_a_file_with_verified_code_is_pinned_by_its_header_and_body() {
-    let file = "euhedral-data-structures/src/x.rs";
-    let text = "use a::b;\nmod m;\nverus! {\nfn v() {}\n}\n#[verus_verify]\nimpl C {\nfn w() {}\n}\n\
-                impl Drop for L {\n    fn drop(&mut self) { self.leave_now(); }\n}\n\
-                mod inner {\npub fn f() {}\n}\n#[cfg(test)]\nmod tests {}\na::objective_tokens!(M { x });\n\
-                const N: u64 = { 1 };\n";
-    let verified = vec!["euhedral-data-structures".to_owned()];
-    let headers = |text: &str| -> Vec<String> {
-        let (_, uses) = divergence_scan(&one(file, text), &verified);
-        uses.into_keys()
-            .map(|(_, h)| h)
-            .filter(|h| h.starts_with(UNVERIFIED))
-            .collect()
-    };
-    let lines = |first: usize, last: usize| sha256(source_lines(text, first, last).as_bytes());
-    let before = headers(text);
-    assert_eq!(
-        before,
-        vec![
-            format!("unverified const N: u64 = {{ 1 }}; {}", lines(19, 19)),
-            format!("unverified impl Drop for L {{ {}", lines(10, 12)),
-            format!("unverified mod m; {}", lines(2, 2)),
-            format!("unverified pub fn f() {{}} {}", lines(14, 14)),
-        ]
-    );
-    // A changed body changes its pin, and a new function is pinned.
-    let after = headers(&text.replace("self.leave_now();", "self.count.leave(1);"));
-    assert_eq!(
-        before.iter().filter(|h| after.contains(h)).count(),
-        3,
-        "{after:?}"
-    );
-    let after = headers(&format!("{text}pub fn sneak(c: &C) {{ c.leave(1) }}\n"));
-    assert_eq!(after.len(), 5, "{after:?}");
-    // A file with no verified code is not pinned item by item, unless one that has some declares it as a module, also
-    // from inside an inline module.
-    let plain = "pub fn sneak() {}\n";
-    let nested = format!("{text}mod outer {{\n    mod deep;\n}}\n");
-    for (parent, child) in [
-        (text.to_owned(), "euhedral-data-structures/src/x/m.rs"),
-        (nested, "euhedral-data-structures/src/x/outer/deep.rs"),
-    ] {
-        let (_, uses) = divergence_scan(&one(child, plain), &verified);
-        assert!(uses.is_empty(), "{uses:?}");
-        let files = [
-            (file.to_owned(), parent),
-            (child.to_owned(), plain.to_owned()),
-        ];
-        let (_, uses) = divergence_scan(&files, &verified);
-        let pin = format!(
-            "unverified pub fn sneak() {{}} {}",
-            sha256(plain.trim_end().as_bytes())
-        );
-        assert!(
-            uses.contains_key(&(child.to_owned(), pin)),
-            "{child}: {uses:?}"
-        );
-    }
 }
 
 #[test]
@@ -2885,4 +3901,238 @@ fn a_verified_crate_has_no_build_script_and_its_verus_feature_turns_on_only_depe
         &verified,
     );
     assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+/// The axiom (`A1: `..) each problem names, one per problem.
+fn axioms_named(problems: &[String]) -> Vec<&str> {
+    problems
+        .iter()
+        .map(|p| {
+            let at = if p.starts_with('A') {
+                Some(0)
+            } else {
+                p.find(": A").map(|at| at + 2)
+            };
+            at.map_or("?", |at| &p[at..at + 2])
+        })
+        .collect()
+}
+
+#[test]
+fn a_crate_with_proven_code_has_only_listed_dependencies_no_build_script_and_no_feature_but_verus()
+{
+    let row = |name: &str, class: &str| Class {
+        name: name.to_owned(),
+        class: class.to_owned(),
+        reason: "r".to_owned(),
+        ..Class::default()
+    };
+    let manifest = Manifest {
+        crates: vec![
+            row("p", "proven"),
+            row("t", "trusted"),
+            row("q", "plain"),
+            row("vstd", "trusted"),
+        ],
+        ..Manifest::default()
+    };
+    let check = |name: &str, toml: &str| {
+        let manifests = vec![(
+            format!("{name}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\n{toml}"),
+        )];
+        classify(&manifest, &[], &manifests).1
+    };
+    let fine = "[dependencies]\nvstd = \"=1\"\nt = { path = \"../t\" }\n[features]\nverus = []\n[lints.rust]\n\
+                x = 1\n[package.metadata.verus]\nverify = true\n";
+    assert_eq!(check("p", fine), Vec::<String>::new());
+    for bad in [
+        "[build-dependencies]\nx = \"1\"\n",
+        "build = \"b.rs\"\n",
+        "[features]\nextra = []\n",
+        "[dependencies]\nq = { path = \"../q\" }\n",
+        "[dependencies]\nunknown = \"=1\"\n",
+        "[dependencies]\nvstd = \"1\"\n",
+        "[target.'cfg(unix)'.dependencies]\nq = \"=1\"\n",
+        "[patch.crates-io]\nvstd = { path = \"x\" }\n",
+    ] {
+        let problems = check("p", bad);
+        assert_eq!(
+            axioms_named(&problems).first(),
+            Some(&"A1"),
+            "{bad}: {problems:?}"
+        );
+    }
+    // A trusted crate too depends only on proven and trusted ones; a plain crate is not read; Verus verifies only
+    // a proven or partly crate; an unlisted crate fails.
+    assert!(!check("t", "[dependencies]\nq = { path = \"../q\" }\n").is_empty());
+    assert_eq!(
+        check("q", "[dependencies]\nanything = \"1\"\n"),
+        Vec::<String>::new()
+    );
+    assert!(!check("q", "[package.metadata.verus]\nverify = true\n").is_empty());
+    assert!(!check("unlisted", "").is_empty());
+}
+
+#[test]
+fn a_path_in_a_proven_file_starts_only_at_a_proven_file_or_a_listed_crate() {
+    let lib = "euhedral-data-structures/src/lib.rs";
+    let a = "euhedral-data-structures/src/a.rs";
+    let b = "euhedral-data-structures/src/b.rs";
+    let check = |text: &str| {
+        let files = [
+            (lib, "pub mod a;\npub mod b;\n"),
+            (a, text),
+            (b, "pub fn f() {}\n"),
+        ];
+        axioms_of("partly", &[a], &files).0
+    };
+    let fine = "use crate::a::X;\nuse super::a::{Y, Z as W};\nuse self::inner::V;\nuse vstd::prelude::*;\n\
+                use core::sync::atomic::Ordering;\nmod inner {\n    pub struct V;\n}\n\
+                fn g() { core::hint::spin_loop(); crate::a::g(); <u8 as vstd::view::View>::view(&1); }\n";
+    assert_eq!(check(fine), Vec::<String>::new());
+    for bad in [
+        "use crate::b::f;\n",
+        "use super::b::*;\n",
+        "use std::process::exit;\n",
+        "use euhedral_hashing as h;\n",
+        "use euhedral_hashing::{self as h};\n",
+        "use ::other::x;\n",
+        "extern crate other;\n",
+        "fn g() { std::process::exit(1); }\n",
+        "fn g() { ::other::f(); }\n",
+        "fn g() { crate::b::f(); }\n",
+        "fn g() { euhedral_hashing::xxhash64(&[]); }\n",
+        "mod c;\n",
+        "use inner::X;\nmod inner;\n",
+    ] {
+        let problems = check(bad);
+        assert_eq!(
+            axioms_named(&problems).first(),
+            Some(&"A2"),
+            "{bad}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn a_proven_file_names_only_listed_macros_attributes_and_derives() {
+    let file = "euhedral-data-structures/src/a.rs";
+    let plain = "euhedral-data-structures/src/b.rs";
+    let check =
+        |text: &str, other: &str| axioms_of("partly", &[file], &[(file, text), (plain, other)]).0;
+    let fine = "#[derive(Clone, Copy)]\nstruct S;\nmacro_rules! m { () => {}; }\nverus! {\n\
+                #[verifier::external_body]\n#[inline]\nfn f() requires true { debug_assert!(true); m!(); }\n}\n";
+    assert_eq!(check(fine, ""), Vec::<String>::new());
+    for bad in [
+        "#[derive(Debug)]\nstruct S;\n",
+        "#[derive(serde::Serialize)]\nstruct S;\n",
+        "#[serde::x]\nstruct S;\n",
+        "#[verifier::foo]\nfn f() {}\n",
+        "#[cfg_attr(verus_keep_ghost, foreign)]\nfn f() {}\n",
+        "fn f() { println!(); }\n",
+        "fn f() { other::m!(); }\n",
+        "#[verus_verify(x)]\nfn f() {}\n",
+    ] {
+        let problems = check(bad, "");
+        assert_eq!(
+            axioms_named(&problems).first(),
+            Some(&"A3"),
+            "{bad}: {problems:?}"
+        );
+    }
+    // Every file of the crate: no `#[macro_use]`, and no listed name defined outside the proven files.
+    for other in [
+        "#[macro_use]\nmod x;\n",
+        "macro_rules! verus { () => {}; }\n",
+        "macro_rules! m { () => {}; }\n",
+    ] {
+        let problems = check(fine, other);
+        assert_eq!(axioms_named(&problems), ["A3"], "{other}: {problems:?}");
+    }
+}
+
+#[test]
+fn a_proven_file_tests_only_the_listed_build_conditions() {
+    let file = "euhedral-data-structures/src/a.rs";
+    let check = |text: &str| axioms_of("partly", &[file], &[(file, text)]).0;
+    let fine = "#[cfg(verus_keep_ghost)]\nuse vstd::prelude::*;\n#[cfg(verus_keep_ghost)]\npub trait T {}\n\
+                #[cfg(verus_keep_ghost)]\nconst _: () = ();\n#[cfg(verus_keep_ghost)]\nunsafe impl Objective for S {}\n\
+                #[cfg(not(verus_keep_ghost))]\nmod erased {}\n#[cfg_attr(not(doc), allow(unused))]\nfn f() {}\n\
+                #[cfg(target_has_atomic = \"64\")]\nconst A: u8 = 1;\n";
+    assert_eq!(check(fine), Vec::<String>::new());
+    for bad in [
+        "#[cfg(debug_assertions)]\nfn f() {}\n",
+        "#[cfg(test)]\nmod tests {}\n",
+        "#[cfg(any(verus_keep_ghost, unix))]\nfn f() {}\n",
+        "fn f() -> bool { cfg!(verus_keep_ghost) }\n",
+        "#[cfg_attr(verus_keep_ghost, path = \"b.rs\")]\nmod b;\n",
+        "#[cfg_attr(not(doc), cfg(verus_keep_ghost))]\nfn f() {}\n",
+        "#![cfg(verus_keep_ghost)]\n",
+        "fn f() {\n    #[cfg(verus_keep_ghost)]\n    let x = 1;\n}\n",
+        "#[cfg(verus_keep_ghost)]\nimpl S {\n    fn extra(&self) {}\n}\n",
+        "#[cfg(verus_keep_ghost)]\nstruct S;\n",
+        "struct S {\n    #[cfg(verus_keep_ghost)]\n    x: u8,\n}\n",
+    ] {
+        let problems = check(bad);
+        assert!(
+            axioms_named(&problems).contains(&"A4"),
+            "{bad}: {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn a_proven_file_takes_no_source_from_another_file_or_the_environment() {
+    let file = "euhedral-data-structures/src/a.rs";
+    let plain = "euhedral-data-structures/src/b.rs";
+    let check =
+        |text: &str, other: &str| axioms_of("partly", &[file], &[(file, text), (plain, other)]).0;
+    for bad in [
+        "#[path = \"b.rs\"]\nmod c;\n",
+        "include!(\"b.rs\");\n",
+        "const X: &str = env!(\"X\");\n",
+        "const X: Option<&str> = option_env!(\"X\");\n",
+        "const X: &str = include_str!(\"b.rs\");\n",
+    ] {
+        let problems = check(bad, "");
+        assert!(
+            axioms_named(&problems).contains(&"A5"),
+            "{bad}: {problems:?}"
+        );
+    }
+    // A plain file of the crate may not take in a proven one either.
+    let problems = check("", "#[path = \"a.rs\"]\nmod again;\n");
+    assert_eq!(axioms_named(&problems), ["A5"], "{problems:?}");
+}
+
+#[test]
+fn verus_code_is_only_in_proven_files_and_a_trusted_file_keeps_its_pinned_hash() {
+    let file = "euhedral-data-structures/src/a.rs";
+    let problems = axioms_of("partly", &[], &[(file, "verus! {}\n")]).0;
+    assert_eq!(axioms_named(&problems), ["A6"], "{problems:?}");
+    let trusted = |sha: &str| {
+        let manifest = Manifest {
+            crates: vec![Class {
+                name: "euhedral-data-structures".to_owned(),
+                class: "partly".to_owned(),
+                reason: "r".to_owned(),
+                ..Class::default()
+            }],
+            files: vec![Class {
+                name: file.to_owned(),
+                class: "trusted".to_owned(),
+                sha256: sha.to_owned(),
+                reason: "r".to_owned(),
+            }],
+            ..Manifest::default()
+        };
+        let manifests = vec![(
+            "euhedral-data-structures/Cargo.toml".to_owned(),
+            "[package]\nname = \"euhedral-data-structures\"\n".to_owned(),
+        )];
+        axiom_scan(&manifest, &one(file, "pub struct P;\r\n"), &manifests).0
+    };
+    assert_eq!(trusted(&sha256(b"pub struct P;\n")), Vec::<String>::new());
+    assert_eq!(axioms_named(&trusted(&sha256(b"pub struct Q;\n"))), ["A6"]);
 }
