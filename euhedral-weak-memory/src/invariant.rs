@@ -15,7 +15,7 @@ use vstd::resource::ghost_var::{GhostVar, GhostVarAuth};
 verus! {
 
 /// An atomic invariant whose contents are objective: they hold the same for every thread's view. Open it with vstd's
-/// `open_atomic_invariant!` on [`inner`](Self::inner): `open_atomic_invariant!(x.inner() => g => { .. })`.
+/// `open_atomic_invariant!` on `inner`: `open_atomic_invariant!(x.inner() => g => { .. })`.
 #[allow(dead_code, reason = "read only by the proofs")]
 pub tracked struct ObjectiveInvariant<K, V: Objective, Pred> {
     inv: AtomicInvariant<K, V, Pred>,
