@@ -30,7 +30,8 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::"
+   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::",
+   "cargo miri test -p euhedral-data-structures --test indexed_heap_alloc"
   ]
  },
  {

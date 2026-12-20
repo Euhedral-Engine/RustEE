@@ -3,6 +3,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt::Debug;
+use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 fn assert_invariants<K: Ord + Debug>(heap: &IndexedHeap<K>) {
@@ -322,4 +323,47 @@ fn clear_is_panic_safe_when_key_drop_panics() {
     assert_eq!(heap.pop().map(|(s, k)| (s, k.value)), Some((1, 50)));
     assert!(heap.is_empty());
     assert_invariants(&heap);
+}
+
+#[test]
+fn insertion_accepts_only_the_explicitly_reserved_slot_range() {
+    let mut heap = IndexedHeap::new();
+    let key = String::from("slot zero");
+    let identity = key.as_ptr();
+    let refused = heap.push(0, key).unwrap_err();
+    assert_eq!(refused.as_ptr(), identity);
+
+    heap.reserve_slots(1).unwrap();
+    assert_eq!(heap.slot_capacity(), 1);
+    assert_eq!(heap.push(0, refused), Ok(()));
+
+    // The backing vector can reserve more than one position at a time.
+    let key = String::from("slot one");
+    let identity = key.as_ptr();
+    let refused = heap.set(1, key).unwrap_err();
+    assert_eq!(refused.as_ptr(), identity);
+    assert_eq!(heap.get(1), None);
+
+    heap.reserve_slots(2).unwrap();
+    heap.reserve_slots(1).unwrap();
+    assert_eq!(heap.slot_capacity(), 2);
+    assert_eq!(heap.capacity(), 2);
+    assert_eq!(heap.set(1, refused), Ok(None));
+    assert_eq!(heap.get(0).map(String::as_str), Some("slot zero"));
+    assert!(heap.contains(1));
+}
+
+#[test]
+fn a_failed_reservation_preserves_bounds_and_contents() {
+    let mut heap = IndexedHeap::with_capacity(2);
+    assert_eq!(heap.push(1, 7), Ok(()));
+    assert!(heap.reserve_slots(usize::MAX).is_err());
+
+    assert_eq!(heap.slot_capacity(), 2);
+    assert_eq!(heap.capacity(), 2);
+    assert_eq!(heap.peek(), Some((1, &7)));
+    assert_eq!(heap.push(2, 8), Err(8));
+    assert_eq!(heap.push(0, 9), Ok(()));
+    assert_eq!(heap.pop(), Some((1, 7)));
+    assert_eq!(heap.pop(), Some((0, 9)));
 }

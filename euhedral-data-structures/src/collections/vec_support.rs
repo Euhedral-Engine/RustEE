@@ -64,4 +64,30 @@ pub(super) fn vec_clear<T>(values: &mut Vec<T>)
     values.clear();
 }
 
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn vec_as_mut_slice<T>(values: &mut Vec<T>) -> (slice: &mut [T])
+    ensures
+        slice@ == old(values)@,
+        final(slice)@ == final(values)@,
+        allocated_capacity(*final(values)) == allocated_capacity(*old(values)),
+    no_unwind
+{
+    values.as_mut_slice()
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn vec_swap_remove<T>(values: &mut Vec<T>, index: usize) -> (removed: T)
+    requires index < old(values)@.len(),
+    ensures
+        removed == old(values)@[index as int],
+        final(values)@ == old(values)@.update(index as int, old(values)@.last()).drop_last(),
+        allocated_capacity(*final(values)) == allocated_capacity(*old(values)),
+    no_unwind
+{
+    values.swap_remove(index)
+}
+
 } // verus!
