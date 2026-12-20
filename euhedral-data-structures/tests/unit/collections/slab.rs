@@ -247,3 +247,23 @@ fn a_cloned_slab_keeps_its_reserved_slots() {
     assert_eq!(clone.insert(10), Err(10));
     assert_eq!(slab.len(), 1);
 }
+
+#[test]
+fn a_sparse_clone_keeps_each_live_value_and_the_vacancy_order() {
+    let mut slab = Slab::with_capacity(6);
+    for value in [17, 28, 39, 41] {
+        assert!(slab.insert(value).is_ok());
+    }
+    assert_eq!(slab.remove(1), Some(28));
+    assert_eq!(slab.remove(3), Some(41));
+
+    let mut clone = slab.clone();
+    assert_eq!(clone.get(0), Some(&17));
+    assert_eq!(clone.get(1), None);
+    assert_eq!(clone.get(2), Some(&39));
+    assert_eq!(clone.get(3), None);
+    assert_eq!(clone.insert(53), Ok(3));
+    assert_eq!(clone.insert(67), Ok(1));
+    assert_eq!(slab.get(1), None);
+    assert_eq!(slab.get(3), None);
+}

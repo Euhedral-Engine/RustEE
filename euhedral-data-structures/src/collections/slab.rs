@@ -64,6 +64,14 @@ impl<T: Clone> Clone for Slab<T> {
             copy.size() == self.size(),
             copy.vacancy_order() == self.vacancy_order(),
             copy.slots_model().len() == self.slots_model().len(),
+            forall|i: int| 0 <= i < self.slots_model().len() ==> {
+                let original = #[trigger] self.slots_model()[i];
+                let copied = copy.slots_model()[i];
+                match original {
+                    Some(value) => copied matches Some(clone) && cloned(value, clone),
+                    None => copied is None,
+                }
+            },
     {
         let len = self.slots.len();
         let capacity = self.capacity.max(len);
@@ -78,7 +86,7 @@ impl<T: Clone> Clone for Slab<T> {
                     let copied = #[trigger] slots@[i];
                     match self.slots@[i] {
                         Slot::Vacant { next_free } => copied == Slot::<T>::Vacant { next_free },
-                        Slot::Occupied(_) => copied is Occupied,
+                        Slot::Occupied(value) => copied matches Slot::Occupied(clone) && cloned(value, clone),
                     }
                 },
             decreases len - index,
@@ -98,6 +106,16 @@ impl<T: Clone> Clone for Slab<T> {
             vacancies: self.vacancies,
         };
         proof {
+            assert forall|i: int| 0 <= i < self.slots_model().len() implies {
+                let original = #[trigger] self.slots_model()[i];
+                let copied = copy.slots_model()[i];
+                match original {
+                    Some(value) => copied matches Some(clone) && cloned(value, clone),
+                    None => copied is None,
+                }
+            } by {
+                let _slot = copy.slots@[i];
+            }
             if self.well_formed() {
                 let free = self.vacancies@;
                 assert forall|i: int| 0 <= i < free.len() implies {
@@ -133,6 +151,14 @@ impl<T> Slab<T> {
 
     pub closed spec fn vacancy_order(&self) -> Seq<usize> {
         self.vacancies@
+    }
+
+    pub open spec fn vacancy_after_insert(&self) -> Seq<usize> {
+        if self.vacancy_order().len() == 0 {
+            self.vacancy_order()
+        } else {
+            self.vacancy_order().skip(1)
+        }
     }
 
     pub closed spec fn size(&self) -> usize {
@@ -285,6 +311,7 @@ impl<T> Slab<T> {
             result.is_ok() == old(self).has_insert_room(),
             match result {
                 Ok(index) => final(self).size() == old(self).size() + 1
+                    && final(self).vacancy_order() == old(self).vacancy_after_insert()
                     && index == old(self).next_slot()
                     && final(self).slots_model() == if index == old(self).slots_model().len() {
                         old(self).slots_model().push(Some(value))
@@ -318,6 +345,7 @@ impl<T> Slab<T> {
             result.is_ok() == old(self).has_insert_room(),
             match result {
                 Ok(index) => final(self).size() == old(self).size() + 1
+                    && final(self).vacancy_order() == old(self).vacancy_after_insert()
                     && index == old(self).next_slot()
                     && call_ensures(f, (index,), final(self).slots_model()[index as int].unwrap())
                     && final(self).slots_model() == if index == old(self).slots_model().len() {
@@ -344,6 +372,7 @@ impl<T> Slab<T> {
             final(self).well_formed(),
             final(self).reserved_slots() == old(self).reserved_slots(),
             final(self).size() == old(self).size() + 1,
+            final(self).vacancy_order() == old(self).vacancy_after_insert(),
             if index == old(self).slots_model().len() {
                 final(self).slots_model() == old(self).slots_model().push(Some(value))
             } else {
@@ -394,11 +423,15 @@ impl<T> Slab<T> {
         ensures
             final(self).well_formed(),
             final(self).slots_model().len() == old(self).slots_model().len(),
+            final(self).reserved_slots() == old(self).reserved_slots(),
+            value.is_some() == (index < old(self).slots_model().len()
+                && old(self).slots_model()[index as int] is Some),
             match value {
                 Some(item) => index < old(self).slots_model().len()
                     && old(self).slots_model()[index as int] == Some(item)
                     && final(self).slots_model() == old(self).slots_model().update(index as int, None)
-                    && final(self).size() + 1 == old(self).size(),
+                    && final(self).size() + 1 == old(self).size()
+                    && final(self).vacancy_order() == seq![index] + old(self).vacancy_order(),
                 None => final(self).slots_model() == old(self).slots_model()
                     && final(self).vacancy_order() == old(self).vacancy_order()
                     && final(self).size() == old(self).size(),
@@ -466,13 +499,15 @@ impl<T> Slab<T> {
         ensures
             final(self).well_formed(),
             final(self).size() == old(self).size(),
+            final(self).reserved_slots() == old(self).reserved_slots(),
+            final(self).vacancy_order() == old(self).vacancy_order(),
+            value.is_some() == (index < old(self).slots_model().len()
+                && old(self).slots_model()[index as int] is Some),
             match value {
                 Some(item) => index < old(self).slots_model().len()
                     && old(self).slots_model()[index as int] == Some(*item)
                     && final(self).slots_model() =~= old(self).slots_model().update(index as int, Some(*final(item))),
-                None => final(self).slots_model() == old(self).slots_model()
-                    && final(self).vacancy_order() == old(self).vacancy_order()
-                    && final(self).size() == old(self).size(),
+                None => final(self).slots_model() == old(self).slots_model(),
             },
     {
         if index >= self.slots.len() {

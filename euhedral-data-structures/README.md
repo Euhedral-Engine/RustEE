@@ -92,8 +92,8 @@ struct Item {
 }
 
 let mut slab = Slab::with_capacity(4);
-let first = slab.insert(Item { label: "first", link: ListLink::new() });
-let second = slab.insert(Item { label: "second", link: ListLink::new() });
+let first = slab.insert(Item { label: "first", link: ListLink::new() }).ok().expect("reserved slot");
+let second = slab.insert(Item { label: "second", link: ListLink::new() }).ok().expect("reserved slot");
 
 let mut order = ListHead::new();
 assert!(order.push_back(&mut slab, first, |item| &mut item.link));
