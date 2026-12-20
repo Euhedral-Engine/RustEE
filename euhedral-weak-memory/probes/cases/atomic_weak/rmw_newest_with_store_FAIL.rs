@@ -15,11 +15,9 @@ broadcast use group_view_history;
 fn store_then_rmw(a: &PAtomicWeakU64, Tracked(pt): Tracked<&mut AtomicPointsTo<u64>>, Tracked(vs): Tracked<&mut ViewSeen>)
     requires a.loc() == old(pt).loc(),
 {
-    let tracked r1 = ReleaseViewSeen::new();
-    let _ = a.store(5, Ordering::Release, Tracked(vs), Tracked(r1), Tracked(pt));
+    let _ = a.store(5, Ordering::Release, Tracked(vs), Tracked(pt));
     let ghost h = pt.hist();
-    let tracked r2 = ReleaseViewSeen::new();
-    let (_b, Tracked(_acq), Ghost(up)) = a.fetch_add_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(r2), Tracked(pt));
+    let (_b, Ghost(up)) = a.fetch_add_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(pt));
     assert(h.is_max_timestamp(up.load_timestamp));
 }
 

@@ -17,7 +17,7 @@ fn load_view(
     requires
         a.loc() == pt.loc(),
 {
-    let (_x, Tracked(_acq), Ghost(ld)) = a.load(Ordering::Acquire, Tracked(vs), Tracked(pt));
+    let (_x, Ghost(ld)) = a.load(Ordering::Acquire, Tracked(vs), Tracked(pt));
     assert(vs@.contains(ld.message_view));
 }
 

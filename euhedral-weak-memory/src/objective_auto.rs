@@ -5,7 +5,7 @@
 // the legacy cell permission and the raw byte permission were added.
 //! Rustc-only parts of the objectivity check: the auto trait and the types that never satisfy it.
 //! Compiled only for Verus, so a plain build never parses the unstable syntax.
-use crate::thread_view::{AcquireViewSeen, ReleaseViewSeen, ViewSeen};
+use crate::thread_view::ViewSeen;
 
 /// A type that implements `Objective` cannot carry permissions that depend on a thread's subjective view of memory,
 /// as determined by Rust's weak memory model. This trait is only relevant in the weak memory setting.
@@ -13,8 +13,6 @@ use crate::thread_view::{AcquireViewSeen, ReleaseViewSeen, ViewSeen};
 pub unsafe auto trait Objective {}
 
 impl !Objective for ViewSeen {}
-impl !Objective for AcquireViewSeen {}
-impl !Objective for ReleaseViewSeen {}
 impl<T: ?Sized> !Objective for vstd::cell::pcell::PointsTo<T> {}
 impl<T> !Objective for vstd::cell::pcell_maybe_uninit::PointsTo<T> {}
 impl<T> !Objective for vstd::raw_ptr::PointsTo<T> {}

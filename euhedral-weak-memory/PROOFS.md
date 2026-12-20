@@ -3,7 +3,8 @@
 Two threads can read the same atomic value and still have different guarantees about
 other writes. A thread's *view* records which writes it has seen. If an acquire load
 reads a value published by a release store, the reader gains the view published with
-that value. A relaxed load alone gives no such guarantee.
+that value. A relaxed load alone gives no such guarantee. Fence synchronization
+is outside the proof API.
 
 [Verus](https://github.com/verus-lang/verus) checks callers against these rules. The
 rules themselves need manual review.

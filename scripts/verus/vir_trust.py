@@ -46,11 +46,7 @@ PATTERNS = (
 # The patterns that make Verus take something in a proven file unchecked.
 UNCHECKED = ("external_body", "fn_specification", "type_specification", "assume", "assume_new", "external_fn")
 OBJECTIVE = "euhedral_weak_memory::t%objective_auto::t%Objective"
-VIEW_TYPES = {
-    "euhedral_weak_memory::t%thread_view::t%ViewSeen",
-    "euhedral_weak_memory::t%thread_view::t%ReleaseViewSeen",
-    "euhedral_weak_memory::t%thread_view::t%AcquireViewSeen",
-}
+VIEW_TYPE = "euhedral_weak_memory::t%thread_view::t%ViewSeen"
 ORDERING = "core::t%sync::t%atomic::t%Ordering"
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+')
 STUB = "_VERUS_VERIFIED_"
@@ -127,7 +123,7 @@ def view_constructors(items):
         if path is None or not path.endswith("::new"):
             continue
         returned = field(function, ":outer_ret")
-        if any(isinstance(node, str) and node in VIEW_TYPES for node in walk(returned)):
+        if any(node == VIEW_TYPE for node in walk(returned)):
             found.add(path)
     return found
 

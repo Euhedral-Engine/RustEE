@@ -13,12 +13,10 @@ broadcast use group_view_history;
 
 fn use_then_false() {
     let (a, Tracked(mut pt), Tracked(mut vs), Ghost(_t)) = PAtomicWeakU64::new(0);
-    let tracked rel = ReleaseViewSeen::new();
-    let _ = a.store(1, Ordering::Release, Tracked(&mut vs), Tracked(rel), Tracked(&mut pt));
-    let (v, Tracked(_acq), Ghost(_ld)) = a.load(Ordering::Acquire, Tracked(&mut vs), Tracked(&pt));
-    let tracked rel2 = ReleaseViewSeen::new();
-    let (_r, Tracked(_a2), Ghost(_up)) = a.compare_exchange(v, 7, Ordering::AcqRel, Ordering::Acquire,
-        Tracked(&mut vs), Tracked(rel2), Tracked(&mut pt));
+    let _ = a.store(1, Ordering::Release, Tracked(&mut vs), Tracked(&mut pt));
+    let (v, Ghost(_ld)) = a.load(Ordering::Acquire, Tracked(&mut vs), Tracked(&pt));
+    let (_r, Ghost(_up)) = a.compare_exchange(v, 7, Ordering::AcqRel, Ordering::Acquire,
+        Tracked(&mut vs), Tracked(&mut pt));
     let tracked (va, vs2) = ViewAt::new(5u64);
     proof {
         let tracked vs3 = vs.join(vs2);

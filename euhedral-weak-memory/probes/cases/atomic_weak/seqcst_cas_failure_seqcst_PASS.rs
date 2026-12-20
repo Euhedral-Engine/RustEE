@@ -17,14 +17,12 @@ fn failed_compare_exchange_view(
     requires
         a.loc() == old(pt).loc(),
 {
-    let tracked rel = ReleaseViewSeen::new();
-    let (res, Tracked(_acq), Ghost(up)) = a.compare_exchange(
+    let (res, Ghost(up)) = a.compare_exchange(
         0,
         1,
         Ordering::SeqCst,
         Ordering::SeqCst,
         Tracked(vs),
-        Tracked(rel),
         Tracked(pt),
     );
     if let Err(_) = res {
