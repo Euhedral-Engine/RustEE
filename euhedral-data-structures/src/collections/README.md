@@ -29,8 +29,8 @@ assert_eq!(deadlines.pop(), Some((0, 10u64)));
 assert_eq!(deadlines.remove(1), Some(20u64));
 
 let mut priorities = IndexedHeap::with_capacity(8);
-assert_eq!(priorities.set(0, Reverse(5u32)), None);
-assert_eq!(priorities.set(1, Reverse(9u32)), None);
+assert_eq!(priorities.set(0, Reverse(5u32)), Ok(None));
+assert_eq!(priorities.set(1, Reverse(9u32)), Ok(None));
 assert_eq!(priorities.pop(), Some((1, Reverse(9u32))));
 
 // Slab + intrusive doubly-linked list (e.g. LRU order over slab slots).

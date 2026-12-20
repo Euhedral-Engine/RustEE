@@ -1,7 +1,7 @@
 //! Tombstone-free indexed binary min-heap keyed by dense `usize` slot indices.
 
 use std::cmp::Ordering;
-use std::mem::replace;
+use std::mem::{replace, size_of};
 use std::slice::Iter;
 
 /// Sentinel stored in `positions` for a slot that is not currently in the heap.
@@ -145,23 +145,14 @@ impl<K> IndexedHeap<K> {
 impl<K: Ord> IndexedHeap<K> {
     /// Inserts `(slot, key)` if `slot` is not already in the heap.
     ///
-    /// Returns `Err(key)` without modifying the heap if `slot` is already present.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `slot == usize::MAX` (reserved sentinel) or if growing the position table exceeds
-    /// allocation limits.
+    /// Returns `Err(key)` without modifying the heap if `slot` is already present or the
+    /// requested slot or entry count exceeds the allocation limit.
     #[inline]
     pub fn push(&mut self, slot: usize, key: K) -> Result<(), K> {
-        assert!(
-            slot != NONE,
-            "slot index {slot} equals the internal sentinel (usize::MAX)"
-        );
         if self.contains(slot) {
             return Err(key);
         }
-        self.insert_absent(slot, key);
-        Ok(())
+        self.insert_absent(slot, key)
     }
 
     /// Replaces the key for an already-present `slot`, restoring heap order.
@@ -180,26 +171,18 @@ impl<K: Ord> IndexedHeap<K> {
 
     /// Inserts `(slot, key)` if absent, or replaces its key if already present.
     ///
-    /// Returns the previous key if `slot` was already in the heap, or `None` if it was newly
-    /// inserted.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `slot == usize::MAX` (reserved sentinel) or if growing the position table exceeds
-    /// allocation limits.
+    /// Returns `Ok(Some(previous))` when replacing an existing key or `Ok(None)` when inserting.
+    /// Returns `Err(key)` without modifying the heap if the requested slot or entry count exceeds
+    /// the allocation limit.
     #[inline]
-    pub fn set(&mut self, slot: usize, key: K) -> Option<K> {
-        assert!(
-            slot != NONE,
-            "slot index {slot} equals the internal sentinel (usize::MAX)"
-        );
+    pub fn set(&mut self, slot: usize, key: K) -> Result<Option<K>, K> {
         if let Some(&idx) = self.positions.get(slot)
             && idx != NONE
         {
-            return Some(self.replace_at(idx, key));
+            return Ok(Some(self.replace_at(idx, key)));
         }
-        self.insert_absent(slot, key);
-        None
+        self.insert_absent(slot, key)?;
+        Ok(None)
     }
 
     /// Removes and returns the minimum `(slot, key)` pair, or `None` if empty.
@@ -222,7 +205,12 @@ impl<K: Ord> IndexedHeap<K> {
     }
 
     #[inline]
-    fn insert_absent(&mut self, slot: usize, key: K) {
+    fn insert_absent(&mut self, slot: usize, key: K) -> Result<(), K> {
+        if slot >= isize::MAX as usize / size_of::<usize>()
+            || self.entries.len() >= isize::MAX as usize / size_of::<(usize, K)>()
+        {
+            return Err(key);
+        }
         if slot >= self.positions.len() {
             self.positions.resize(slot + 1, NONE);
         }
@@ -230,6 +218,7 @@ impl<K: Ord> IndexedHeap<K> {
         self.entries.push((slot, key));
         self.positions[slot] = idx;
         self.sift_up(idx);
+        Ok(())
     }
 
     #[inline]

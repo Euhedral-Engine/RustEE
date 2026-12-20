@@ -54,9 +54,9 @@ fn push_refuses_duplicate_slot_and_returns_key() {
 #[test]
 fn update_and_set_adjust_key_in_both_directions() {
     let mut heap = IndexedHeap::with_capacity(8);
-    assert_eq!(heap.set(0, 30), None);
-    assert_eq!(heap.set(1, 20), None);
-    assert_eq!(heap.set(2, 10), None);
+    assert_eq!(heap.set(0, 30), Ok(None));
+    assert_eq!(heap.set(1, 20), Ok(None));
+    assert_eq!(heap.set(2, 10), Ok(None));
     assert_eq!(heap.peek(), Some((2, &10)));
 
     // Decrease key of slot 0 below current min.
@@ -65,7 +65,7 @@ fn update_and_set_adjust_key_in_both_directions() {
     assert_invariants(&heap);
 
     // Increase key of slot 0 above all others.
-    assert_eq!(heap.set(0, 40), Some(5));
+    assert_eq!(heap.set(0, 40), Ok(Some(5)));
     assert_eq!(heap.peek(), Some((2, &10)));
     assert_invariants(&heap);
 
@@ -161,7 +161,7 @@ fn model_matches_btree_across_deterministic_churn() {
         match op {
             0 => {
                 let expected = model.insert(slot, key);
-                assert_eq!(heap.set(slot, key), expected);
+                assert_eq!(heap.set(slot, key), Ok(expected));
             }
             1 => {
                 if let Entry::Vacant(entry) = model.entry(slot) {
@@ -205,17 +205,34 @@ fn model_matches_btree_across_deterministic_churn() {
 }
 
 #[test]
-#[should_panic(expected = "sentinel")]
-fn push_rejects_sentinel_slot_index() {
-    let mut heap = IndexedHeap::new();
-    let _ = heap.push(usize::MAX, 1u32);
-}
+fn insertions_return_the_unchanged_key_if_the_slot_cannot_fit() {
+    let mut heap = IndexedHeap::with_capacity(2);
+    assert_eq!(heap.push(0, String::from("present")), Ok(()));
+    let entry_capacity = heap.capacity();
+    let slot_capacity = heap.slot_capacity();
 
-#[test]
-#[should_panic(expected = "sentinel")]
-fn set_rejects_sentinel_slot_index() {
-    let mut heap = IndexedHeap::new();
-    let _ = heap.set(usize::MAX, 1u32);
+    for slot in [isize::MAX as usize / size_of::<usize>(), usize::MAX] {
+        let key = String::from("push");
+        let identity = key.as_ptr();
+        let refused = heap.push(slot, key).unwrap_err();
+        assert_eq!(refused.as_ptr(), identity);
+        assert_eq!(refused, "push");
+
+        let key = String::from("set");
+        let identity = key.as_ptr();
+        let refused = heap.set(slot, key).unwrap_err();
+        assert_eq!(refused.as_ptr(), identity);
+        assert_eq!(refused, "set");
+    }
+
+    assert_eq!(heap.len(), 1);
+    assert_eq!(
+        heap.peek().map(|(slot, key)| (slot, key.as_str())),
+        Some((0, "present"))
+    );
+    assert_eq!(heap.capacity(), entry_capacity);
+    assert_eq!(heap.slot_capacity(), slot_capacity);
+    assert_invariants(&heap);
 }
 
 #[test]
