@@ -744,6 +744,55 @@ impl ListHead {
         &&& current.next != NONE ==> next is Some && next->0.owner == Some(self.id) && next->0.prev == slot
     }
 
+    #[inline]
+    fn checked_neighbors<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
+        &self, store: &mut S, slot: usize, link: &mut F,
+        Ghost(projection): Ghost<LinkProjection<S::Item>>,
+    ) -> (neighbors: Option<(usize, usize)>)
+        requires old(store).valid_slots(), projection.selects(*old(link)),
+        ensures final(store).valid_slots(), final(store).slots() == old(store).slots(),
+            projection.selects(*final(link)),
+            neighbors.is_some() == self.may_detach(old(store).slots(), projection, slot),
+            neighbors matches Some((prev, next)) ==> {
+                let node = projection.at(old(store).slots(), slot)->0;
+                prev == node.prev && next == node.next
+            },
+    {
+        proof { projection.selector_is_field(*old(link)); }
+        if self.len == 0 || slot >= NONE {
+            return None;
+        }
+        let node = selected_link(store, slot, link, Ghost(projection))?;
+        proof { projection.restore(old(store).slots(), slot); }
+        if !node.belongs_to(&self.id) {
+            return None;
+        }
+        let (prev, next) = (node.prev, node.next);
+        if (prev == NONE) != (self.head == slot) || (next == NONE) != (self.tail == slot) {
+            return None;
+        }
+        let min_len = 1 + (if prev != NONE { 1 } else { 0 }) + (if next != NONE { 1 } else { 0 });
+        if self.len < min_len {
+            return None;
+        }
+        if prev != NONE {
+            let previous = selected_link(store, prev, link, Ghost(projection))?;
+            proof { projection.restore(old(store).slots(), prev); }
+            if !previous.belongs_to(&self.id) || previous.next != slot {
+                return None;
+            }
+        }
+        if next != NONE {
+            let following = selected_link(store, next, link, Ghost(projection))?;
+            proof { projection.restore(old(store).slots(), next); }
+            if !following.belongs_to(&self.id) || following.prev != slot {
+                return None;
+            }
+        }
+
+        Some((prev, next))
+    }
+
     spec fn detach_slots<T>(slots: Seq<Option<T>>, projection: LinkProjection<T>, slot: usize) -> Seq<Option<T>> {
         let current = projection.at(slots, slot)->0;
         let prev = current.prev;
@@ -888,37 +937,8 @@ impl ListHead {
             use_type_invariant(&*self);
             projection.selector_is_field(*old(link));
         }
-        if self.len == 0 || slot >= NONE {
-            return None;
-        }
-        let node = verus_exec_expr!(selected_link(store, slot, link, Ghost(projection)))?;
-        proof! { projection.restore(old(store).slots(), slot); }
-        if !node.belongs_to(&self.id) {
-            return None;
-        }
-        let (prev, next) = (node.prev, node.next);
-        if (prev == NONE) != (self.head == slot) || (next == NONE) != (self.tail == slot) {
-            return None;
-        }
-        let min_len = 1 + (if prev != NONE { 1 } else { 0 }) + (if next != NONE { 1 } else { 0 });
-        if self.len < min_len {
-            return None;
-        }
-        // Check both neighbors before making any changes.
-        if prev != NONE {
-            let previous = verus_exec_expr!(selected_link(store, prev, link, Ghost(projection)))?;
-            proof! { projection.restore(old(store).slots(), prev); }
-            if !previous.belongs_to(&self.id) || previous.next != slot {
-                return None;
-            }
-        }
-        if next != NONE {
-            let following = verus_exec_expr!(selected_link(store, next, link, Ghost(projection)))?;
-            proof! { projection.restore(old(store).slots(), next); }
-            if !following.belongs_to(&self.id) || following.prev != slot {
-                return None;
-            }
-        }
+        let (prev, next) =
+            verus_exec_expr!(self.checked_neighbors(store, slot, link, Ghost(projection)))?;
 
         proof! { assert(old(self).may_detach(old(store).slots(), projection, slot)); }
         proof_decl! { let ghost orig = old(store).slots(); }
@@ -1061,7 +1081,7 @@ impl ListHead {
     ) -> bool {
         let end = if back { previous.tail } else { previous.head };
         let matches = previous.end_matches(before, projection, back);
-        &&& moved == (matches && (end == slot || previous.may_detach(before, projection, slot)))
+        &&& moved == (previous.may_detach(before, projection, slot) && (end == slot || matches))
         &&& if !moved || end == slot {
             *self == *previous && before == after
         } else {
@@ -1096,13 +1116,19 @@ impl ListHead {
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         proof! { projection.selector_is_field(link); }
+        if self.head == slot {
+            return verus_exec_expr!(self.checked_neighbors(
+                store,
+                slot,
+                &mut link,
+                Ghost(projection)
+            ))
+            .is_some();
+        }
         let matches =
             verus_exec_expr!(self.checked_end(store, &mut link, false, Ghost(projection)));
         if !matches {
             return false;
-        }
-        if self.head == slot {
-            return true;
         }
         let Some(owner) = ({
             proof_with! { Ghost(projection) }
@@ -1135,12 +1161,18 @@ impl ListHead {
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         proof! { projection.selector_is_field(link); }
+        if self.tail == slot {
+            return verus_exec_expr!(self.checked_neighbors(
+                store,
+                slot,
+                &mut link,
+                Ghost(projection)
+            ))
+            .is_some();
+        }
         let matches = verus_exec_expr!(self.checked_end(store, &mut link, true, Ghost(projection)));
         if !matches {
             return false;
-        }
-        if self.tail == slot {
-            return true;
         }
         let Some(owner) = ({
             proof_with! { Ghost(projection) }

@@ -432,3 +432,41 @@ fn a_move_refuses_a_missing_destination_without_detaching_the_node() {
         slots
     );
 }
+
+#[test]
+fn moving_the_front_refuses_a_missing_successor() {
+    let mut slab = Slab::with_capacity(2);
+    let mut list = ListHead::new();
+    let front = slab.insert(Node::new()).ok().unwrap();
+    let back = slab.insert(Node::new()).ok().unwrap();
+    assert!(list.push_back(&mut slab, front, |node| &mut node.primary));
+    assert!(list.push_back(&mut slab, back, |node| &mut node.primary));
+
+    let removed = slab.remove(back).unwrap();
+    assert!(!list.move_to_front(&mut slab, front, |node| &mut node.primary));
+    assert_eq!(slab.insert(removed).ok(), Some(back));
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        list.iter(&slab, |node| &node.primary).collect::<Vec<_>>(),
+        [front, back]
+    );
+}
+
+#[test]
+fn moving_the_back_refuses_a_missing_predecessor() {
+    let mut slab = Slab::with_capacity(2);
+    let mut list = ListHead::new();
+    let front = slab.insert(Node::new()).ok().unwrap();
+    let back = slab.insert(Node::new()).ok().unwrap();
+    assert!(list.push_back(&mut slab, front, |node| &mut node.primary));
+    assert!(list.push_back(&mut slab, back, |node| &mut node.primary));
+
+    let removed = slab.remove(front).unwrap();
+    assert!(!list.move_to_back(&mut slab, back, |node| &mut node.primary));
+    assert_eq!(slab.insert(removed).ok(), Some(front));
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        list.iter(&slab, |node| &node.primary).collect::<Vec<_>>(),
+        [front, back]
+    );
+}
