@@ -68,13 +68,6 @@ impl<K> LfuEviction<K> {
     }
 
     #[inline]
-    fn ensure_slot(&mut self, slot: usize) {
-        if slot >= self.meta.len() {
-            self.meta.resize(slot + 1, (0, 0));
-        }
-    }
-
-    #[inline]
     fn next_seq(&mut self) -> u64 {
         self.seq = self.seq.saturating_add(1);
         self.seq
@@ -83,10 +76,19 @@ impl<K> LfuEviction<K> {
 
 impl<K> EvictionPolicy<K> for LfuEviction<K> {
     fn on_insert(&mut self, slot: usize, _key: &K) {
-        self.ensure_slot(slot);
-        let entry = (1, self.next_seq());
+        if slot >= isize::MAX as usize / size_of::<(u64, u64)>() {
+            return;
+        }
+        let seq = self.seq.saturating_add(1);
+        let entry = (1, seq);
+        if self.heap.set(slot, entry).is_err() {
+            return;
+        }
+        if slot >= self.meta.len() {
+            self.meta.resize(slot + 1, (0, 0));
+        }
+        self.seq = seq;
         self.meta[slot] = entry;
-        let _ = self.heap.set(slot, entry);
     }
 
     fn on_hit(&mut self, slot: usize, _key: &K) {
@@ -109,7 +111,8 @@ impl<K> EvictionPolicy<K> for LfuEviction<K> {
         if let Some(&entry) = self.meta.get(slot)
             && entry.0 > 0
         {
-            let _ = self.heap.set(slot, entry);
+            let inserted = self.heap.set(slot, entry);
+            debug_assert!(inserted.is_ok(), "slot is already tracked by LFU");
         }
     }
 

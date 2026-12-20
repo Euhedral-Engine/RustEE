@@ -928,14 +928,13 @@ impl<T, W> ConnectionPool<T, W> {
             return H1AcquireOutcome::Refused;
         }
 
-        if let Some(&origin_id) = self.origin_index.get(key) {
-            loop {
-                let slot = self.origins[origin_id]
-                    .idle_h1
-                    .pop_front(&mut self.idle_slab, |e| &mut e.origin_link);
-                let Some(slot) = slot else {
-                    break;
-                };
+        if let Some(&origin_id) = self.origin_index.get(key)
+            && let Some(origin) = self.origins.get_mut(origin_id)
+        {
+            while let Some(slot) = origin
+                .idle_h1
+                .pop_front(&mut self.idle_slab, |e| &mut e.origin_link)
+            {
                 let unlinked = self
                     .global_lru
                     .unlink(&mut self.idle_slab, slot, |e| &mut e.global_lru_link);
@@ -954,13 +953,12 @@ impl<T, W> ConnectionPool<T, W> {
                     .max_connection_age
                     .is_some_and(|limit| now.saturating_duration_since(entry.created_at) >= limit);
                 if idle_expired || age_expired || is_stale(&entry.conn) {
-                    self.origins[origin_id].total_conns -= 1;
+                    origin.total_conns -= 1;
                     self.total_conns -= 1;
                     on_evict(entry.conn);
                     continue;
                 }
 
-                let origin = &mut self.origins[origin_id];
                 origin.active_h1_conns += 1;
                 return H1AcquireOutcome::Reused(H1ActiveConn {
                     pool_id: self.pool_id,
@@ -986,8 +984,7 @@ impl<T, W> ConnectionPool<T, W> {
     ///
     /// Panics if `permit` was not issued by this pool or refers to a stale origin generation.
     pub fn activate_h1(&mut self, permit: ConnectPermit, conn: T, now: Instant) -> H1ActiveConn<T> {
-        self.assert_valid_permit(&permit);
-        let origin = &mut self.origins[permit.origin_id];
+        let origin = Self::permit_origin(self.pool_id, &mut self.origins, &permit);
         debug_assert!(origin.connecting_conns > 0);
         origin.connecting_conns -= 1;
         origin.active_h1_conns += 1;
@@ -1006,8 +1003,7 @@ impl<T, W> ConnectionPool<T, W> {
     ///
     /// Panics if `permit` was not issued by this pool or refers to a stale origin generation.
     pub fn abort_connect(&mut self, permit: ConnectPermit) {
-        self.assert_valid_permit(&permit);
-        let origin = &mut self.origins[permit.origin_id];
+        let origin = Self::permit_origin(self.pool_id, &mut self.origins, &permit);
         debug_assert!(origin.connecting_conns > 0);
         origin.connecting_conns -= 1;
         origin.total_conns -= 1;
@@ -1059,30 +1055,28 @@ impl<T, W> ConnectionPool<T, W> {
             "CleanH1Conn released into a different ConnectionPool"
         );
         let origin_id = conn.origin_id;
-        {
-            let origin = self
-                .origins
-                .get_mut(origin_id)
-                .expect("origin must remain live while CleanH1Conn is held");
-            assert_eq!(origin.generation, conn.origin_gen, "stale CleanH1Conn");
-            debug_assert!(origin.active_h1_conns > 0);
-            origin.active_h1_conns -= 1;
-        }
+        let origin = self
+            .origins
+            .get_mut(origin_id)
+            .expect("origin must remain live while CleanH1Conn is held");
+        assert_eq!(origin.generation, conn.origin_gen, "stale CleanH1Conn");
+        debug_assert!(origin.active_h1_conns > 0);
+        origin.active_h1_conns -= 1;
 
         let age_expired = self
             .config
             .max_connection_age
             .is_some_and(|limit| now.saturating_duration_since(conn.created_at) >= limit);
         if self.config.idle_pooling_disabled() || age_expired {
-            self.origins[origin_id].total_conns -= 1;
+            origin.total_conns -= 1;
             self.total_conns -= 1;
             self.cleanup_origin_if_empty(origin_id);
             return Some(conn.conn);
         }
 
-        let evicted = if self.origins[origin_id].idle_h1.len() >= self.config.max_idle_per_origin {
+        let evicted = if origin.idle_h1.len() >= self.config.max_idle_per_origin {
             // Evict the oldest idle socket of this origin (LIFO tail) to keep the fresher socket.
-            let old_slot = self.origins[origin_id]
+            let old_slot = origin
                 .idle_h1
                 .pop_back(&mut self.idle_slab, |e| &mut e.origin_link)
                 .expect("non-empty origin idle_h1 must have a back slot");
@@ -1094,16 +1088,18 @@ impl<T, W> ConnectionPool<T, W> {
                 .idle_slab
                 .remove(old_slot)
                 .expect("evicted idle slot must exist");
-            self.origins[origin_id].total_conns -= 1;
+            origin.total_conns -= 1;
             self.total_conns -= 1;
             Some(removed.conn)
         } else if self.global_lru.len() >= self.config.max_total_idle {
-            // Evict the global least-recently-used idle socket across all origins.
             self.evict_one_global_lru_h1()
         } else {
             None
         };
 
+        let Some(origin) = self.origins.get_mut(origin_id) else {
+            return Some(conn.conn);
+        };
         let slot = self.idle_slab.insert(IdleH1Entry {
             origin_id,
             conn: conn.conn,
@@ -1112,10 +1108,9 @@ impl<T, W> ConnectionPool<T, W> {
             origin_link: ListLink::new(),
             global_lru_link: ListLink::new(),
         });
-        let pushed_origin =
-            self.origins[origin_id]
-                .idle_h1
-                .push_front(&mut self.idle_slab, slot, |e| &mut e.origin_link);
+        let pushed_origin = origin
+            .idle_h1
+            .push_front(&mut self.idle_slab, slot, |e| &mut e.origin_link);
         debug_assert!(pushed_origin, "fresh idle slot must push to origin LIFO");
         let pushed_global = self
             .global_lru
@@ -1161,16 +1156,21 @@ impl<T, W> ConnectionPool<T, W> {
         let Some(&origin_id) = self.origin_index.get(key) else {
             return 0;
         };
+        let Some(origin) = self.origins.get(origin_id) else {
+            return 0;
+        };
         let mut evicted = 0usize;
-        let mut cursor = self.origins[origin_id].idle_h1.front();
-        while let Some(slot) = cursor {
-            let next = self.idle_slab[slot].origin_link.next();
-            if is_stale(&self.idle_slab[slot].conn) {
-                let removed = self.remove_idle_h1_slot(slot);
+        let mut cursor = origin.idle_h1.front();
+        while let Some(slot) = cursor
+            && let Some(entry) = self.idle_slab.get(slot)
+        {
+            cursor = entry.origin_link.next();
+            if is_stale(&entry.conn)
+                && let Some(removed) = self.remove_idle_h1_slot(slot)
+            {
                 on_evict(removed);
                 evicted += 1;
             }
-            cursor = next;
         }
         self.cleanup_origin_if_empty(origin_id);
         evicted
@@ -1191,26 +1191,21 @@ impl<T, W> ConnectionPool<T, W> {
             return MuxAcquireOutcome::Refused;
         }
 
-        if let Some(&origin_id) = self.origin_index.get(key) {
+        if let Some(&origin_id) = self.origin_index.get(key)
+            && let Some(origin) = self.origins.get_mut(origin_id)
+        {
             let max_age = self.config.max_connection_age;
             let idle_timeout = self.config.idle_timeout;
-            while let Some((slot, _)) = self.origins[origin_id].mux_heap.peek() {
-                let (age_expired, idle_expired, active_streams, effective_cap, conn_gen) = {
-                    let entry = &self.origins[origin_id].mux_slab[slot];
-                    (
-                        entry.is_age_expired(now, max_age),
-                        entry.is_idle_expired(now, idle_timeout),
-                        entry.active_streams,
-                        entry.effective_cap(&self.config),
-                        entry.conn_gen,
-                    )
+            while let Some((slot, _)) = origin.mux_heap.peek() {
+                let Some(entry) = origin.mux_slab.get_mut(slot) else {
+                    origin.mux_heap.remove(slot);
+                    continue;
                 };
 
-                if age_expired || idle_expired {
-                    let origin = &mut self.origins[origin_id];
+                if entry.is_age_expired(now, max_age) || entry.is_idle_expired(now, idle_timeout) {
                     let _ = origin.mux_heap.remove(slot);
-                    origin.mux_slab[slot].retiring = true;
-                    if active_streams == 0 {
+                    entry.retiring = true;
+                    if entry.active_streams == 0 {
                         let entry = origin
                             .mux_slab
                             .remove(slot)
@@ -1222,8 +1217,8 @@ impl<T, W> ConnectionPool<T, W> {
                     continue;
                 }
 
-                let origin = &mut self.origins[origin_id];
-                let entry = &mut origin.mux_slab[slot];
+                let effective_cap = entry.effective_cap(&self.config);
+                let conn_gen = entry.conn_gen;
                 let next_streams = entry.active_streams.saturating_add(1);
                 entry.active_streams = next_streams;
                 entry.last_activity_at = now;
@@ -1267,9 +1262,8 @@ impl<T, W> ConnectionPool<T, W> {
         peer_max_streams: u32,
         now: Instant,
     ) -> MuxConnId {
-        self.assert_valid_permit(&permit);
-        let conn_gen = self.alloc_gen();
-        let origin = &mut self.origins[permit.origin_id];
+        let origin = Self::permit_origin(self.pool_id, &mut self.origins, &permit);
+        let conn_gen = Self::alloc_gen(&mut self.next_gen);
         debug_assert!(origin.connecting_conns > 0);
         origin.connecting_conns -= 1;
 
@@ -1389,7 +1383,8 @@ impl<T, W> ConnectionPool<T, W> {
         if !entry.retiring {
             let effective_cap = entry.effective_cap(&config);
             if entry.active_streams < effective_cap {
-                let _ = origin.mux_heap.set(id.slot, entry.active_streams);
+                let indexed = origin.mux_heap.set(id.slot, entry.active_streams);
+                debug_assert!(indexed.is_ok(), "live mux slab slot must fit the heap");
             } else {
                 let _ = origin.mux_heap.remove(id.slot);
             }
@@ -1461,7 +1456,8 @@ impl<T, W> ConnectionPool<T, W> {
         if !entry.retiring {
             let effective_cap = entry.effective_cap(&config);
             if entry.active_streams < effective_cap {
-                let _ = origin.mux_heap.set(conn_id.slot, entry.active_streams);
+                let indexed = origin.mux_heap.set(conn_id.slot, entry.active_streams);
+                debug_assert!(indexed.is_ok(), "live mux slab slot must fit the heap");
             } else {
                 let _ = origin.mux_heap.remove(conn_id.slot);
             }
@@ -1509,30 +1505,31 @@ impl<T, W> ConnectionPool<T, W> {
 
         // 1. Sweep global idle H1 list.
         let mut cursor = self.global_lru.front();
-        while let Some(slot) = cursor {
-            let next = self.idle_slab[slot].global_lru_link.next();
-            let entry = &self.idle_slab[slot];
+        while let Some(slot) = cursor
+            && let Some(entry) = self.idle_slab.get(slot)
+        {
+            cursor = entry.global_lru_link.next();
+            let origin_id = entry.origin_id;
             let idle_expired = idle_timeout
                 .is_some_and(|limit| now.saturating_duration_since(entry.idle_since) >= limit);
             let age_expired = max_age
                 .is_some_and(|limit| now.saturating_duration_since(entry.created_at) >= limit);
-            if idle_expired || age_expired {
-                let origin_id = entry.origin_id;
-                let conn = self.remove_idle_h1_slot(slot);
+            if (idle_expired || age_expired)
+                && let Some(conn) = self.remove_idle_h1_slot(slot)
+            {
                 on_evict(conn);
                 evicted += 1;
                 self.cleanup_origin_if_empty(origin_id);
             }
-            cursor = next;
         }
 
         // 2. Sweep multiplexed H2/H3 connections across origins.
         let origin_ids: Vec<usize> = self.origins.iter().map(|(id, _)| id).collect();
         for origin_id in origin_ids {
-            if !self.origins.contains(origin_id) {
+            let Some(origin) = self.origins.get_mut(origin_id) else {
                 continue;
-            }
-            let expired_slots: Vec<(usize, bool)> = self.origins[origin_id]
+            };
+            let expired_slots: Vec<(usize, bool)> = origin
                 .mux_slab
                 .iter()
                 .filter_map(|(slot, entry)| {
@@ -1547,7 +1544,6 @@ impl<T, W> ConnectionPool<T, W> {
                 .collect();
 
             for (slot, can_close_now) in expired_slots {
-                let origin = &mut self.origins[origin_id];
                 let _ = origin.mux_heap.remove(slot);
                 if can_close_now {
                     if let Some(removed) = origin.mux_slab.remove(slot) {
@@ -1579,14 +1575,17 @@ impl<T, W> ConnectionPool<T, W> {
             return Err(WaiterRefused { waiter });
         }
         if let Some(&origin_id) = self.origin_index.get(key)
-            && self.origins[origin_id].waiters.len() >= self.config.max_pending_acquires_per_origin
+            && let Some(origin) = self.origins.get(origin_id)
+            && origin.waiters.len() >= self.config.max_pending_acquires_per_origin
         {
             return Err(WaiterRefused { waiter });
         }
 
         let origin_id = self.get_or_create_origin(key);
-        let seq = self.alloc_gen();
-        let origin = &mut self.origins[origin_id];
+        let Some(origin) = self.origins.get_mut(origin_id) else {
+            return Err(WaiterRefused { waiter });
+        };
+        let seq = Self::alloc_gen(&mut self.next_gen);
         origin.waiters.push_back((seq, waiter));
         Ok(WaiterId {
             origin_id,
@@ -1598,7 +1597,12 @@ impl<T, W> ConnectionPool<T, W> {
     /// Pops the next queued acquire waiter for `key` in FIFO order, or returns `None` if empty.
     pub fn pop_next_waiter(&mut self, key: &PoolKey) -> Option<W> {
         let &origin_id = self.origin_index.get(key)?;
-        let popped = self.origins[origin_id].waiters.pop_front().map(|(_, w)| w);
+        let popped = self
+            .origins
+            .get_mut(origin_id)?
+            .waiters
+            .pop_front()
+            .map(|(_, w)| w);
         self.cleanup_origin_if_empty(origin_id);
         popped
     }
@@ -1625,7 +1629,8 @@ impl<T, W> ConnectionPool<T, W> {
         on_evict: &mut impl FnMut(T),
     ) -> Option<ConnectPermit> {
         if let Some(&origin_id) = self.origin_index.get(key)
-            && self.origins[origin_id].total_conns >= self.config.max_connections_per_origin
+            && let Some(origin) = self.origins.get(origin_id)
+            && origin.total_conns >= self.config.max_connections_per_origin
         {
             // Try freeing an idle H1 socket, then an idle mux connection on this origin.
             if let Some(evicted) = self.evict_one_origin_idle_h1(origin_id) {
@@ -1646,7 +1651,7 @@ impl<T, W> ConnectionPool<T, W> {
         }
 
         let origin_id = self.get_or_create_origin(key);
-        let origin = &mut self.origins[origin_id];
+        let origin = self.origins.get_mut(origin_id)?;
         if origin.total_conns >= self.config.max_connections_per_origin {
             self.cleanup_origin_if_empty(origin_id);
             return None;
@@ -1665,7 +1670,7 @@ impl<T, W> ConnectionPool<T, W> {
         if let Some(&origin_id) = self.origin_index.get(key) {
             return origin_id;
         }
-        let generation = self.alloc_gen();
+        let generation = Self::alloc_gen(&mut self.next_gen);
         let origin_id = self
             .origins
             .insert(OriginState::new(key.clone(), generation));
@@ -1683,37 +1688,34 @@ impl<T, W> ConnectionPool<T, W> {
         }
     }
 
-    fn remove_idle_h1_slot(&mut self, slot: usize) -> T {
-        let origin_id = self.idle_slab[slot].origin_id;
-        let unlinked_origin =
-            self.origins[origin_id]
-                .idle_h1
-                .unlink(&mut self.idle_slab, slot, |e| &mut e.origin_link);
+    fn remove_idle_h1_slot(&mut self, slot: usize) -> Option<T> {
+        let origin_id = self.idle_slab.get(slot)?.origin_id;
+        let origin = self.origins.get_mut(origin_id)?;
+        let unlinked_origin = origin
+            .idle_h1
+            .unlink(&mut self.idle_slab, slot, |e| &mut e.origin_link);
         debug_assert!(unlinked_origin, "idle slot must unlink from origin list");
         let unlinked_global = self
             .global_lru
             .unlink(&mut self.idle_slab, slot, |e| &mut e.global_lru_link);
         debug_assert!(unlinked_global, "idle slot must unlink from global LRU");
-        let removed = self
-            .idle_slab
-            .remove(slot)
-            .expect("idle slot must exist in slab");
-        self.origins[origin_id].total_conns -= 1;
+        let removed = self.idle_slab.remove(slot)?;
+        origin.total_conns -= 1;
         self.total_conns -= 1;
-        removed.conn
+        Some(removed.conn)
     }
 
     fn evict_one_global_lru_h1(&mut self) -> Option<T> {
         let slot = self.global_lru.front()?;
-        let origin_id = self.idle_slab[slot].origin_id;
-        let conn = self.remove_idle_h1_slot(slot);
+        let origin_id = self.idle_slab.get(slot)?.origin_id;
+        let conn = self.remove_idle_h1_slot(slot)?;
         self.cleanup_origin_if_empty(origin_id);
         Some(conn)
     }
 
     fn evict_one_origin_idle_h1(&mut self, origin_id: usize) -> Option<T> {
         let slot = self.origins.get(origin_id)?.idle_h1.back()?;
-        Some(self.remove_idle_h1_slot(slot))
+        self.remove_idle_h1_slot(slot)
     }
 
     fn evict_one_origin_idle_mux(&mut self, origin_id: usize) -> Option<T> {
@@ -1758,7 +1760,7 @@ impl<T, W> ConnectionPool<T, W> {
             }
         }
         let (origin_id, slot, _) = victim?;
-        let origin = &mut self.origins[origin_id];
+        let origin = self.origins.get_mut(origin_id)?;
         let _ = origin.mux_heap.remove(slot);
         let removed = origin
             .mux_slab
@@ -1800,25 +1802,29 @@ impl<T, W> ConnectionPool<T, W> {
         Some(entry)
     }
 
-    fn assert_valid_permit(&self, permit: &ConnectPermit) {
+    fn permit_origin<'a>(
+        pool_id: u64,
+        origins: &'a mut Slab<OriginState<T, W>>,
+        permit: &ConnectPermit,
+    ) -> &'a mut OriginState<T, W> {
         assert_eq!(
-            permit.pool_id, self.pool_id,
+            permit.pool_id, pool_id,
             "ConnectPermit used with a different ConnectionPool"
         );
-        let origin = self
-            .origins
-            .get(permit.origin_id)
+        let origin = origins
+            .get_mut(permit.origin_id)
             .expect("origin must remain live while ConnectPermit is held");
         assert_eq!(
             origin.generation, permit.origin_gen,
             "stale ConnectPermit generation"
         );
+        origin
     }
 
     #[inline]
-    fn alloc_gen(&mut self) -> u64 {
-        let g = self.next_gen;
-        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+    fn alloc_gen(next_gen: &mut u64) -> u64 {
+        let g = *next_gen;
+        *next_gen = next_gen.wrapping_add(1).max(1);
         g
     }
 }

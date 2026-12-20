@@ -147,16 +147,11 @@ impl QueueSource {
         self.publish(frame, |producer, frame| producer.offer_seeded(seed, frame))
     }
 
-    /// # Panics
-    ///
-    /// If `partition` is not below the partition count.
     #[inline]
     pub(super) fn offer_to(&self, partition: usize, frame: FrameBox) -> Result<(), FrameBox> {
-        assert!(
-            partition < self.partitions(),
-            "partition {partition} is out of range for {} partitions",
-            self.partitions()
-        );
+        if partition >= self.partitions() {
+            return Err(frame);
+        }
         self.publish(frame, |producer, frame| producer.offer_to(partition, frame))
     }
 
@@ -619,11 +614,8 @@ impl QueueIngestSink {
         self.source.offer_seeded(seed, frame)
     }
 
-    /// Queues `frame` in `partition`.
-    ///
-    /// # Panics
-    ///
-    /// If `partition` is not below the partition count.
+    /// Queues `frame` in `partition`, or returns it untouched if the partition is out of range
+    /// or the sink has completed.
     #[inline]
     pub fn offer_to(&self, partition: usize, frame: FrameBox) -> Result<(), FrameBox> {
         self.source.offer_to(partition, frame)

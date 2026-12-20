@@ -22,7 +22,7 @@ pub use lru::LruEviction;
 /// - `evict_victim()` pops and returns the least-preferred evictable slot, or `None` if empty or
 ///   all slots are pinned. It must never return a pinned slot.
 pub trait EvictionPolicy<K> {
-    /// Registers a newly inserted idle slot.
+    /// Registers a newly inserted idle slot. The cache supplies a dense, representable slab index.
     fn on_insert(&mut self, slot: usize, key: &K);
     /// Records an access on an existing slot.
     fn on_hit(&mut self, slot: usize, key: &K);

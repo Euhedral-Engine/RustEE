@@ -1,3 +1,5 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -20,6 +22,35 @@ use crate::{
     AsyncIo, AsyncIoOptions, Create, DEFAULT_EPOLL_EVENTS, DirEntry, DirEntryKind, IoBuf, IoDone,
     IoDoneOwned, OpenSpec, Region, Then,
 };
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+// SAFETY: all operations forward to System. The thread-local counter does not allocate.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        // SAFETY: forwarded caller contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forwarded caller contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        // SAFETY: forwarded caller contract.
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
 
 impl Restore {
     pub(crate) fn new(fd: RawFd, flags: Option<i32>) -> Self {
@@ -170,6 +201,60 @@ fn stale_buffered_event_with_mismatched_generation_is_skipped() {
     state.clear_buffered_dir(Dir::Read);
     assert_eq!(state.epoll.events_cursor, 2);
     assert_eq!(state.peek_buffered_ready(), None);
+}
+
+#[test]
+fn epoll_reregistration_reuses_list_heads_and_rejects_old_events() {
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let fd = ours.as_raw_fd();
+    let mut state = EpollState::new(Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap());
+    let slot = state.waiters.insert(Waiter {
+        slot: 0,
+        token: 2,
+        kind: WaiterKind::Recv { fd },
+        buf: Buf::Vec(IoBuf::default()),
+        target: WaiterTarget::Direct(DirectCompletion {
+            then: Then::Io(Box::new(|_| unreachable!())),
+            kind: DirectKind::SingleFills,
+            deadline: None,
+            hash: None,
+            cancel: None,
+        }),
+        deadline: None,
+        fd,
+        dir: Dir::Read,
+        in_epoll: false,
+        link: ListLink::new(),
+    });
+    state.attach_epoll(slot, fd, Dir::Read);
+    let mut generation = state.fd_table[&fd].generation;
+    let mut waiter = state.remove_waiter(slot).unwrap();
+
+    let before = ALLOCATIONS.with(Cell::get);
+    for _ in 0..16 {
+        assert!(state.fd_table.is_empty());
+        let slot = state.waiters.insert(waiter);
+        state.attach_epoll(slot, fd, Dir::Read);
+        let current = state.fd_table[&fd].generation;
+        assert_ne!(current, generation);
+
+        state.epoll.events[0] = libc::epoll_event {
+            events: MASK_IN,
+            u64: pack_epoll_data(fd, generation),
+        };
+        state.epoll.events[1] = libc::epoll_event {
+            events: MASK_IN,
+            u64: pack_epoll_data(fd, current),
+        };
+        state.epoll.events_len = 2;
+        state.epoll.events_cursor = 0;
+        state.epoll.cursor_dirs = DIR_READ;
+        assert_eq!(state.peek_buffered_ready(), Some((fd, current, Dir::Read)));
+
+        generation = current;
+        waiter = state.remove_waiter(slot).unwrap();
+    }
+    assert_eq!(ALLOCATIONS.with(Cell::get), before);
 }
 
 /// `poll_partition` skips `epoll_wait` completely when zero sockets are registered, even while

@@ -457,6 +457,7 @@ struct EpollState {
     epoll: Epoll,
     waiters: Slab<Waiter>,
     fd_table: HashMap<RawFd, FdEntry>,
+    spare_fd_entries: Vec<FdEntry>,
     non_epollable: Vec<usize>,
     ready: VecDeque<ReadyCompletion>,
     next_fd_gen: u32,
@@ -467,10 +468,12 @@ struct EpollState {
 
 impl EpollState {
     fn new(epoll: Epoll) -> Self {
+        let batch = epoll.events.len();
         Self {
             epoll,
             waiters: Slab::new(),
             fd_table: HashMap::new(),
+            spare_fd_entries: Vec::with_capacity(batch),
             non_epollable: Vec::new(),
             ready: VecDeque::new(),
             next_fd_gen: 1,
@@ -503,6 +506,7 @@ impl EpollState {
     /// If `epoll_ctl` rejects `fd` (for example `EPERM` on a regular file), moves every waiter
     /// on `fd` into `non_epollable` so its own syscall still completes cleanly.
     fn attach_epoll(&mut self, slot: usize, fd: RawFd, dir: Dir) {
+        let active_fds = self.fd_table.len();
         let generation = match self.fd_table.entry(fd) {
             Entry::Occupied(occupied) => {
                 let entry = occupied.into_mut();
@@ -513,7 +517,15 @@ impl EpollState {
             }
             Entry::Vacant(vacant) => {
                 let generation = Self::alloc_fd_gen(&mut self.next_fd_gen);
-                let mut entry = FdEntry::new(generation);
+                let mut entry = if let Some(mut spare) = self.spare_fd_entries.pop() {
+                    spare.generation = generation;
+                    spare.registered = 0;
+                    spare
+                } else {
+                    // Reserve the return slot as the registered descriptor high-water mark grows.
+                    self.spare_fd_entries.reserve(active_fds + 1);
+                    FdEntry::new(generation)
+                };
                 let list = entry.list_mut(dir);
                 let pushed = list.push_back(&mut self.waiters, slot, |w| &mut w.link);
                 debug_assert!(pushed, "pushing unlinked waiter slot");
@@ -586,7 +598,9 @@ impl EpollState {
             if registered != 0 {
                 self.epoll.delete(fd);
             }
-            self.fd_table.remove(&fd);
+            if let Some(entry) = self.fd_table.remove(&fd) {
+                self.spare_fd_entries.push(entry);
+            }
             return;
         }
         if desired == registered {
@@ -622,6 +636,7 @@ impl EpollState {
                 self.non_epollable.push(slot);
             }
         }
+        self.spare_fd_entries.push(entry);
     }
 
     /// Advances `epoll.events_cursor` past stale or empty buffered events.
@@ -822,6 +837,7 @@ impl EpollTransport {
             state.epoll.delete(fd);
         }
         state.fd_table.clear();
+        state.spare_fd_entries.clear();
         state.non_epollable.clear();
         state.epoll.clear_buffered();
         state.timed_count = 0;
