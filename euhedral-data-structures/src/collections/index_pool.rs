@@ -13,7 +13,7 @@
 pub struct IndexPool {
     free: Vec<usize>,
     in_use: Vec<u64>,
-    capacity: usize,
+    available: usize,
 }
 
 impl IndexPool {
@@ -25,14 +25,18 @@ impl IndexPool {
         Self {
             free,
             in_use: vec![0; words],
-            capacity,
+            available: capacity,
         }
     }
 
     /// Acquires one free index in `O(1)` time, or returns `None` when all indices are in use.
     #[inline]
     pub fn acquire(&mut self) -> Option<usize> {
-        let index = self.free.pop()?;
+        if self.available == 0 {
+            return None;
+        }
+        self.available -= 1;
+        let index = self.free[self.available];
         self.in_use[index >> 6] |= 1u64 << (index & 63);
         Some(index)
     }
@@ -43,7 +47,7 @@ impl IndexPool {
     /// if `index >= capacity` or `index` was already free.
     #[inline]
     pub fn release(&mut self, index: usize) -> bool {
-        if index >= self.capacity {
+        if index >= self.free.len() {
             return false;
         }
         let word = &mut self.in_use[index >> 6];
@@ -52,14 +56,15 @@ impl IndexPool {
             return false;
         }
         *word &= !bit;
-        self.free.push(index);
+        self.free[self.available] = index;
+        self.available += 1;
         true
     }
 
     /// Returns `true` if `index` is within `0..capacity` and currently acquired.
     #[inline]
     pub fn is_in_use(&self, index: usize) -> bool {
-        if index >= self.capacity {
+        if index >= self.free.len() {
             return false;
         }
         (self.in_use[index >> 6] & (1u64 << (index & 63))) != 0
@@ -68,26 +73,28 @@ impl IndexPool {
     /// Returns the number of indices currently available to [`acquire`](Self::acquire).
     #[inline]
     pub fn available(&self) -> usize {
-        self.free.len()
+        self.available
     }
 
     /// Returns the number of indices currently acquired.
     #[inline]
     pub fn in_use(&self) -> usize {
-        self.capacity - self.free.len()
+        self.free.len() - self.available
     }
 
     /// Returns the fixed total capacity of the pool.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.free.len()
     }
 
     /// Marks every index `0..capacity` available again (in `0, 1, 2, ...` acquisition order)
     /// without reallocating.
     pub fn reset(&mut self) {
-        self.free.clear();
-        self.free.extend((0..self.capacity).rev());
+        for (index, slot) in self.free.iter_mut().rev().enumerate() {
+            *slot = index;
+        }
+        self.available = self.free.len();
         self.in_use.fill(0);
     }
 }

@@ -89,3 +89,23 @@ fn bitset_word_boundaries_work_across_64_and_65_slots() {
         assert_eq!(pool.acquire(), Some(0));
     }
 }
+
+#[test]
+fn a_cloned_pool_releases_and_resets_without_reallocating() {
+    let mut pool = IndexPool::new(2);
+    assert_eq!(pool.acquire(), Some(0));
+    assert_eq!(pool.acquire(), Some(1));
+
+    let mut released = pool.clone();
+    let release_capacity = released.free.capacity();
+    assert!(released.release(0));
+    assert_eq!(released.free.capacity(), release_capacity);
+    assert_eq!(released.acquire(), Some(0));
+
+    let mut reset = pool.clone();
+    let reset_capacity = reset.free.capacity();
+    reset.reset();
+    assert_eq!(reset.free.capacity(), reset_capacity);
+    assert_eq!(reset.acquire(), Some(0));
+    assert_eq!(reset.acquire(), Some(1));
+}
