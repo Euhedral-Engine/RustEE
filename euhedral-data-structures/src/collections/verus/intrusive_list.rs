@@ -95,6 +95,17 @@ impl<T> LinkProjection<T> {
         assert(self.rewrite(slots, Seq::empty(), transform) =~= slots);
     }
 
+    pub(in crate::collections) proof fn rewrite_preserves_slots(
+        self, slots: Seq<Option<T>>, indices: Seq<usize>, transform: spec_fn(ListLink) -> ListLink,
+    )
+        ensures ListHead::preserves_other_slots(slots, self.rewrite(slots, indices, transform), indices),
+    {
+        reveal(ListHead::preserves_other_slots);
+        let updated = self.rewrite(slots, indices, transform);
+        assert forall|slot: usize| slot < slots.len() && !indices.contains(slot)
+            implies #[trigger] updated[slot as int] == slots[slot as int] by {}
+    }
+
     pub(in crate::collections) proof fn rewrite_keeps_unselected(
         self, slots: Seq<Option<T>>, indices: Seq<usize>, transform: spec_fn(ListLink) -> ListLink, slot: usize,
     )

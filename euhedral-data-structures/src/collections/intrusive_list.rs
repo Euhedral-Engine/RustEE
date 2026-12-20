@@ -284,6 +284,16 @@ impl ListLink {
         }
     }
 
+    /// Borrows the identity resource retained by a linked node, even after its head drops.
+    pub proof fn retained_witness(tracked &self) -> (tracked witness: &FracGhost<()>)
+        requires self.retained_identity() is Some,
+        ensures self.retained_identity() == Some(witness.id()),
+    {
+        let tracked owner = self.owner.tracked_borrow();
+        let tracked stamp = &*owner.0;
+        stamp.authority.borrow()
+    }
+
     pub closed spec fn spec_is_linked(&self) -> bool {
         self.owner.is_some()
     }
@@ -604,11 +614,15 @@ impl ListHead {
     #[verus_spec(pushed =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(),
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(),
             final(self).push_state(old(self), old(store).slots(), final(store).slots(), projection, slot, true, pushed),
             old(self).ordered(old(store).slots(), projection) ==> final(self).ordered(final(store).slots(), projection),
             old(self).consistent(old(store).slots(), projection) ==> final(self).consistent(final(store).slots(), projection),
-            old(self).ordered(old(store).slots(), projection) ==> pushed == old(self).accepts_slot(old(store).slots(), projection, slot),
+            old(self).ordered(old(store).slots(), projection) ==> {
+                &&& pushed == old(self).accepts_slot(old(store).slots(), projection, slot)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order().push(slot))
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
+            },
             pushed ==> final(self).order() == old(self).order().push(slot),
     )]
     pub fn push_back<S: SlotStore + ?Sized>(
@@ -707,11 +721,15 @@ impl ListHead {
     #[verus_spec(pushed =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(),
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(),
             final(self).push_state(old(self), old(store).slots(), final(store).slots(), projection, slot, false, pushed),
             old(self).ordered(old(store).slots(), projection) ==> final(self).ordered(final(store).slots(), projection),
             old(self).consistent(old(store).slots(), projection) ==> final(self).consistent(final(store).slots(), projection),
-            old(self).ordered(old(store).slots(), projection) ==> pushed == old(self).accepts_slot(old(store).slots(), projection, slot),
+            old(self).ordered(old(store).slots(), projection) ==> {
+                &&& pushed == old(self).accepts_slot(old(store).slots(), projection, slot)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order().push(slot))
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
+            },
             pushed ==> final(self).order() == seq![slot] + old(self).order(),
     )]
     pub fn push_front<S: SlotStore + ?Sized>(
@@ -926,8 +944,12 @@ impl ListHead {
     #[verus_spec(removed =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(),
-            old(self).consistent(old(store).slots(), projection) ==> final(self).consistent(final(store).slots(), projection),
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(),
+            old(self).consistent(old(store).slots(), projection) ==> {
+                &&& final(self).consistent(final(store).slots(), projection)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
+            },
             old(self).spec_front() matches Some(slot) ==> final(self).unlink_state(
                 old(self), old(store).slots(), final(store).slots(), projection, slot, removed == Some(slot),
             ),
@@ -941,6 +963,7 @@ impl ListHead {
         store: &mut S,
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> Option<usize> {
+        proof! { self.unchanged_slots(old(store).slots(), projection, old(self).order()); }
         let slot = self.front()?;
         proof! {
             if old(self).consistent(old(store).slots(), projection) {
@@ -960,8 +983,12 @@ impl ListHead {
     #[verus_spec(removed =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(),
-            old(self).consistent(old(store).slots(), projection) ==> final(self).consistent(final(store).slots(), projection),
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(),
+            old(self).consistent(old(store).slots(), projection) ==> {
+                &&& final(self).consistent(final(store).slots(), projection)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
+            },
             old(self).spec_back() matches Some(slot) ==> final(self).unlink_state(
                 old(self), old(store).slots(), final(store).slots(), projection, slot, removed == Some(slot),
             ),
@@ -975,6 +1002,7 @@ impl ListHead {
         store: &mut S,
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> Option<usize> {
+        proof! { self.unchanged_slots(old(store).slots(), projection, old(self).order()); }
         let slot = self.back()?;
         proof! {
             if old(self).consistent(old(store).slots(), projection) {
@@ -996,8 +1024,12 @@ impl ListHead {
     #[verus_spec(unlinked =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(),
-            old(self).consistent(old(store).slots(), projection) ==> final(self).consistent(final(store).slots(), projection),
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(),
+            old(self).consistent(old(store).slots(), projection) ==> {
+                &&& final(self).consistent(final(store).slots(), projection)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
+            },
             final(self).unlink_state(old(self), old(store).slots(), final(store).slots(), projection, slot, unlinked),
             old(self).consistent(old(store).slots(), projection) ==> unlinked == old(self).order().contains(slot),
             unlinked ==> final(self).order() == old(self).order_without(slot),
@@ -1023,7 +1055,11 @@ impl ListHead {
         ensures final(store).valid_slots(), projection.selects(*final(link)),
             final(self).unlink_state(old(self), old(store).slots(), final(store).slots(), projection, slot, owner.is_some()),
             owner is Some ==> owner == Some(old(self).id),
-            old(self).consistent(old(store).slots(), projection) ==> final(self).consistent(final(store).slots(), projection),
+            old(self).consistent(old(store).slots(), projection) ==> {
+                &&& final(self).consistent(final(store).slots(), projection)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
+            },
             old(self).consistent(old(store).slots(), projection) ==> owner.is_some() == old(self).order().contains(slot),
     )]
     fn detach<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
@@ -1213,12 +1249,14 @@ impl ListHead {
     #[verus_spec(moved =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(), final(self).move_state(
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(), final(self).move_state(
             old(self), old(store).slots(), final(store).slots(), projection, slot, false, moved,
         ),
             old(self).consistent(old(store).slots(), projection) ==> {
                 &&& final(self).consistent(final(store).slots(), projection)
                 &&& moved == old(self).order().contains(slot)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
             },
             moved ==> final(self).order() == if old(self).spec_front() == Some(slot) { old(self).order() } else { seq![slot] + old(self).order_without(slot) },
     )]
@@ -1229,6 +1267,7 @@ impl ListHead {
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         proof! {
+            self.unchanged_slots(old(store).slots(), projection, old(self).order());
             projection.selector_is_field(link);
             if old(self).consistent(old(store).slots(), projection) {
                 self.detachable_member(old(store).slots(), projection, slot);
@@ -1268,7 +1307,15 @@ impl ListHead {
             proof_with! { Ghost(projection) }
             self.link_front(store, slot, Some(owner), link)
         };
-        proof! { self.push_preserves(&detached, neighboring_slots, store.slots(), projection, slot, false, moved); }
+        proof! {
+            self.push_preserves(&detached, neighboring_slots, store.slots(), projection, slot, false, moved);
+            if old(self).consistent(old(store).slots(), projection) {
+                Self::relocation_preserves_slots(old(self).order(), detached.order(), slot,
+                    old(store).slots(), neighboring_slots, store.slots());
+                assert(detached.identity() == old(self).identity() && self.identity() == detached.identity());
+                self.combine_own_writes(old(store).slots(), neighboring_slots, store.slots(), projection, &detached);
+            }
+        }
         moved
     }
 
@@ -1279,12 +1326,14 @@ impl ListHead {
     #[verus_spec(moved =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(), final(self).move_state(
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(), final(self).move_state(
             old(self), old(store).slots(), final(store).slots(), projection, slot, true, moved,
         ),
             old(self).consistent(old(store).slots(), projection) ==> {
                 &&& final(self).consistent(final(store).slots(), projection)
                 &&& moved == old(self).order().contains(slot)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
             },
             moved ==> final(self).order() == if old(self).spec_back() == Some(slot) { old(self).order() } else { old(self).order_without(slot).push(slot) },
     )]
@@ -1295,6 +1344,7 @@ impl ListHead {
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         proof! {
+            self.unchanged_slots(old(store).slots(), projection, old(self).order());
             projection.selector_is_field(link);
             if old(self).consistent(old(store).slots(), projection) {
                 self.detachable_member(old(store).slots(), projection, slot);
@@ -1333,7 +1383,15 @@ impl ListHead {
             proof_with! { Ghost(projection) }
             self.link_back(store, slot, Some(owner), link)
         };
-        proof! { self.push_preserves(&detached, neighboring_slots, store.slots(), projection, slot, true, moved); }
+        proof! {
+            self.push_preserves(&detached, neighboring_slots, store.slots(), projection, slot, true, moved);
+            if old(self).consistent(old(store).slots(), projection) {
+                Self::relocation_preserves_slots(old(self).order(), detached.order(), slot,
+                    old(store).slots(), neighboring_slots, store.slots());
+                assert(detached.identity() == old(self).identity() && self.identity() == detached.identity());
+                self.combine_own_writes(old(store).slots(), neighboring_slots, store.slots(), projection, &detached);
+            }
+        }
         moved
     }
 }
@@ -1657,11 +1715,20 @@ impl ListHead {
     #[verus_spec(appended =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(), final(self).append_state(
-            final(other), old(self), old(other), old(store).slots(), final(store).slots(), projection, appended),
+        ensures final(store).valid_slots(),
+            if appended && old(self).spec_len() == 0 && old(other).spec_len() > 0 {
+                final(self).identity() == old(other).identity() && final(other).identity() == old(self).identity()
+            } else {
+                final(self).identity() == old(self).identity() && final(other).identity() == old(other).identity()
+            },
+            final(self).append_state(
+                final(other), old(self), old(other), old(store).slots(), final(store).slots(), projection, appended,
+            ),
             old(self).consistent(old(store).slots(), projection) && old(other).consistent(old(store).slots(), projection) ==> {
                 &&& final(self).consistent(final(store).slots(), projection)
                 &&& final(other).consistent(final(store).slots(), projection)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order() + old(other).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
                 &&& appended ==> final(self).order() == old(self).order() + old(other).order() && final(other).order().len() == 0
                 &&& old(self).spec_len() + old(other).spec_len() <= usize::MAX ==> appended
             },
@@ -1687,6 +1754,7 @@ impl ListHead {
             if old(self).consistent(old(store).slots(), projection)
                 && old(other).consistent(old(store).slots(), projection) {
                 self.append_preserves(other, old(self), old(other), old(store).slots(), store.slots(), projection, appended);
+                self.append_preserves_slots(other, old(self), old(other), old(store).slots(), store.slots(), projection, appended);
             }
         }
         appended
@@ -1697,8 +1765,12 @@ impl ListHead {
     #[verus_spec(cleared =>
         with Ghost(projection): Ghost<LinkProjection<S::Item>>
         requires old(store).valid_slots(), projection.selects(link),
-        ensures final(store).valid_slots(), final(self).clear_state(old(self), old(store).slots(), final(store).slots(), projection, cleared),
-            old(self).consistent(old(store).slots(), projection) ==> cleared && final(self).consistent(final(store).slots(), projection),
+        ensures final(store).valid_slots(), final(self).identity() == old(self).identity(), final(self).clear_state(old(self), old(store).slots(), final(store).slots(), projection, cleared),
+            old(self).consistent(old(store).slots(), projection) ==> {
+                &&& cleared && final(self).consistent(final(store).slots(), projection)
+                &&& Self::preserves_other_slots(old(store).slots(), final(store).slots(), old(self).order())
+                &&& final(self).writes_own_links(old(store).slots(), final(store).slots(), projection)
+            },
             cleared ==> final(self).order().len() == 0,
     )]
     pub fn clear<S: SlotStore + ?Sized>(
@@ -1804,13 +1876,23 @@ impl ListHead {
         requires projection.field(), self.clear_state(previous, before, after, projection, cleared),
             previous.consistent(before, projection),
         ensures cleared, self.consistent(after, projection),
+            Self::preserves_other_slots(before, after, previous.order()),
+            self.writes_own_links(before, after, projection),
     {
         previous.ordered_chain(before, projection);
         self.empty_ordered(after, projection);
+        let order = previous.order();
+        let detach = Self::transformation(previous.id, true);
+        projection.rewrite_preserves_slots(before, order, detach);
+        assert forall|slot: usize| order.contains(slot) && !self.order().contains(slot) implies
+            #[trigger] projection.at(after, slot) == Some(ListLink::unlinked())
+            || projection.at(after, slot) == projection.at(before, slot) by {
+            previous.consistent_member(before, projection, slot);
+            projection.rewritten_at(before, order, detach, slot);
+        }
+        self.writes_own_links_on(before, after, projection, order);
         assert forall|slot: usize| #[trigger] self.owns_slot(after, projection, slot)
             implies self.order().contains(slot) by {
-            let order = previous.order();
-            let detach = Self::transformation(previous.id, true);
             if order.contains(slot) {
                 previous.consistent_member(before, projection, slot);
                 projection.rewritten_at(before, order, detach, slot);
@@ -1821,6 +1903,48 @@ impl ListHead {
                 assert(false);
             }
         }
+    }
+
+    proof fn append_preserves_slots<T>(&self, source: &Self, previous: &Self, old_source: &Self,
+        before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>, appended: bool)
+        requires self.append_state(source, previous, old_source, before, after, projection, appended),
+            previous.ordered(before, projection), old_source.ordered(before, projection), self.ordered(after, projection),
+        ensures Self::preserves_other_slots(before, after, previous.order() + old_source.order()),
+            self.writes_own_links(before, after, projection),
+    {
+        let left = previous.order();
+        let right = old_source.order();
+        let changed = left + right;
+        if !appended || left.len() == 0 || right.len() == 0 {
+            self.unchanged_slots(before, projection, changed);
+            return;
+        }
+        old_source.ordered_chain(before, projection);
+        assert(self.order() == changed);
+        let tail = previous.tail;
+        let head = old_source.head;
+        assert(changed[left.len() - 1] == tail && changed[left.len() as int] == head);
+        assert(changed.contains(tail) && changed.contains(head));
+        let relay = Self::transformation(previous.id, false);
+        let relabeled = projection.rewrite(before, right, relay);
+        let joined = projection.set(relabeled, tail, ListLink { next: head, ..projection.at(relabeled, tail)->0 });
+        assert(after == projection.set(joined, head, ListLink { prev: tail, ..projection.at(joined, head)->0 }));
+        projection.rewrite_preserves_slots(before, right, relay);
+        assert(Self::preserves_other_slots(before, after, changed)) by {
+            reveal(ListHead::preserves_other_slots);
+            assert forall|s: usize| s < before.len() && !changed.contains(s)
+                implies #[trigger] after[s as int] == before[s as int] by {
+                if right.contains(s) {
+                    let i = choose|i: int| 0 <= i < right.len() && right[i] == s;
+                    assert(changed[left.len() + i] == s);
+                    assert(changed.contains(s));
+                }
+                assert(s != tail && s != head);
+                assert(relabeled[s as int] == before[s as int]);
+                assert(joined[s as int] == relabeled[s as int]);
+            }
+        }
+        self.writes_own_links_on(before, after, projection, changed);
     }
 
     #[verifier::rlimit(85)]
@@ -1961,6 +2085,135 @@ impl ListHead {
         &&& forall|slot: usize| #[trigger] self.owns_slot(slots, projection, slot) ==> self.order().contains(slot)
     }
 
+    /// Consistency guarantees a complete chain, with its exact length and endpoints.
+    pub proof fn consistent_layout<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>)
+        requires self.consistent(slots, projection),
+        ensures self.ordered(slots, projection), self.spec_len() == self.order().len(),
+            self.spec_front() == if self.order().len() == 0 { None } else { Some(self.order().first()) },
+            self.spec_back() == if self.order().len() == 0 { None } else { Some(self.order().last()) },
+    {}
+
+    /// Every occupied or vacant slot outside the given indices retains its value.
+    #[verifier::opaque]
+    pub open spec fn preserves_other_slots<T>(before: Seq<Option<T>>, after: Seq<Option<T>>, changed: Seq<usize>) -> bool {
+        &&& before.len() == after.len()
+        &&& forall|slot: usize| slot < before.len() && !changed.contains(slot)
+            ==> #[trigger] after[slot as int] == before[slot as int]
+    }
+
+    /// An outside index retains its slot and projected link.
+    pub proof fn preserved_slot<T>(before: Seq<Option<T>>, after: Seq<Option<T>>, changed: Seq<usize>,
+        projection: LinkProjection<T>, slot: usize)
+        requires Self::preserves_other_slots(before, after, changed), !changed.contains(slot),
+        ensures
+            slot < before.len() ==> after[slot as int] == before[slot as int],
+            projection.at(after, slot) == projection.at(before, slot),
+    {
+        reveal(ListHead::preserves_other_slots);
+    }
+
+    /// A changed projected link is detached or belongs to the writing head.
+    #[verifier::opaque]
+    pub closed spec fn writes_own_links<T>(&self, before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>) -> bool {
+        forall|slot: usize| #[trigger] projection.at(after, slot) != projection.at(before, slot) ==> {
+            let link = projection.at(after, slot);
+            link == Some(ListLink::unlinked())
+                || link is Some && link->0.retained_identity() == Some(self.identity())
+        }
+    }
+
+    proof fn writes_own_links_on<T>(&self,
+        before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>, changed: Seq<usize>)
+        requires self.ordered(after, projection), Self::preserves_other_slots(before, after, changed),
+            forall|slot: usize| changed.contains(slot) && !self.order().contains(slot) ==>
+                #[trigger] projection.at(after, slot) == Some(ListLink::unlinked())
+                || projection.at(after, slot) == projection.at(before, slot),
+        ensures self.writes_own_links(before, after, projection),
+    {
+        reveal(ListHead::preserves_other_slots);
+        reveal(ListHead::writes_own_links);
+        assert forall|slot: usize| #[trigger] projection.at(after, slot) != projection.at(before, slot) implies {
+            let link = projection.at(after, slot);
+            link == Some(ListLink::unlinked())
+                || link is Some && link->0.retained_identity() == Some(self.identity())
+        } by {
+            assert(slot < before.len());
+            assert(changed.contains(slot));
+            if self.order().contains(slot) {
+                let i = choose|i: int| 0 <= i < self.order().len() && self.order()[i] == slot;
+                assert(projection.at(after, slot) == Some(Self::expected_link(self.order(), i, self.id)));
+            }
+        }
+    }
+
+    proof fn combine_own_writes<T>(&self,
+        before: Seq<Option<T>>, intermediate: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>, writer: &Self)
+        requires self.identity() == writer.identity(),
+            writer.writes_own_links(before, intermediate, projection),
+            self.writes_own_links(intermediate, after, projection),
+        ensures self.writes_own_links(before, after, projection),
+    { reveal(ListHead::writes_own_links); }
+
+    /// A different list using the same field can update disjoint slots without affecting this list.
+    pub proof fn consistent_after_disjoint_update<T>(
+        &self, before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>,
+        changed: Seq<usize>, writer: &Self,
+    )
+        requires self.consistent(before, projection), Self::preserves_other_slots(before, after, changed),
+            self.identity() != writer.identity(), writer.writes_own_links(before, after, projection),
+            forall|slot: usize| #[trigger] changed.contains(slot) ==> !self.order().contains(slot),
+        ensures self.consistent(after, projection),
+    {
+        reveal(ListHead::preserves_other_slots);
+        reveal(ListHead::writes_own_links);
+        let order = self.order();
+        assert forall|i: int| 0 <= i < order.len() implies {
+            let slot = #[trigger] order[i];
+            slot < NONE && projection.at(after, slot) == Some(Self::expected_link(order, i, self.id))
+        } by {
+            let slot = order[i];
+            assert(order.contains(slot));
+            assert(!changed.contains(slot));
+            assert(projection.at(before, slot) == Some(Self::expected_link(order, i, self.id)));
+            assert(slot < before.len());
+            assert(after[slot as int] == before[slot as int]);
+        }
+        assert(self.ordered(after, projection));
+        assert forall|slot: usize| #[trigger] self.owns_slot(after, projection, slot) implies order.contains(slot) by {
+            self.owned_slot_identity(after, projection, slot);
+            assert(projection.at(after, slot) == projection.at(before, slot));
+            assert(self.owns_slot(before, projection, slot));
+        }
+    }
+
+    proof fn unchanged_slots<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>, changed: Seq<usize>)
+        ensures Self::preserves_other_slots(slots, slots, changed), self.writes_own_links(slots, slots, projection),
+    {
+        reveal(ListHead::preserves_other_slots);
+        reveal(ListHead::writes_own_links);
+    }
+
+    proof fn relocation_preserves_slots<T>(order: Seq<usize>, detached: Seq<usize>, slot: usize,
+        before: Seq<Option<T>>, intermediate: Seq<Option<T>>, after: Seq<Option<T>>)
+        requires order.contains(slot), detached == order.remove(order.index_of(slot)),
+            Self::preserves_other_slots(before, intermediate, order),
+            Self::preserves_other_slots(intermediate, after, detached.push(slot)),
+        ensures Self::preserves_other_slots(before, after, order),
+    {
+        reveal(ListHead::preserves_other_slots);
+        order.remove_ensures(order.index_of(slot));
+        assert forall|s: usize| s < before.len() && !order.contains(s)
+            implies #[trigger] after[s as int] == before[s as int] by {
+            if detached.push(slot).contains(s) {
+                let i = choose|i: int| 0 <= i < detached.push(slot).len() && detached.push(slot)[i] == s;
+                assert(i < detached.len());
+                let old_i = if i < order.index_of(slot) { i } else { i + 1 };
+                assert(order[old_i] == s);
+            }
+            assert(intermediate[s as int] == before[s as int]);
+        }
+    }
+
     /// An owned slot in a consistent store is exactly a member of this list.
     pub proof fn consistent_member<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>, slot: usize)
         requires self.consistent(slots, projection),
@@ -1994,10 +2247,15 @@ impl ListHead {
         requires projection.field(), self.unlink_state(previous, before, after, projection, slot, unlinked),
             previous.consistent(before, projection),
         ensures self.consistent(after, projection), unlinked == previous.order().contains(slot),
+            Self::preserves_other_slots(before, after, previous.order()),
+            self.writes_own_links(before, after, projection),
     {
         previous.detachable_member(before, projection, slot);
         let old_order = previous.order();
-        if !unlinked { return; }
+        if !unlinked {
+            self.unchanged_slots(before, projection, old_order);
+            return;
+        }
         let removed = old_order.index_of(slot);
         let order = self.order();
         let prev = Self::previous_slot(old_order, removed);
@@ -2048,6 +2306,25 @@ impl ListHead {
             assert(i != removed);
             assert(order[if i < removed { i } else { i - 1 }] == s);
         }
+        assert(Self::preserves_other_slots(before, after, old_order)) by {
+            reveal(ListHead::preserves_other_slots);
+            assert forall|s: usize| s < before.len() && !old_order.contains(s)
+                implies #[trigger] after[s as int] == before[s as int] by {
+                if prev != NONE { assert(old_order[removed - 1] == prev); }
+                if next != NONE { assert(old_order[removed + 1] == next); }
+                assert(s != slot && (prev == NONE || s != prev) && (next == NONE || s != next));
+            }
+        }
+        projection.at_set(w_next, slot, ListLink::unlinked(), slot);
+        assert forall|s: usize| old_order.contains(s) && !order.contains(s) implies
+            #[trigger] projection.at(after, s) == Some(ListLink::unlinked())
+            || projection.at(after, s) == projection.at(before, s) by {
+            let i = choose|i: int| 0 <= i < old_order.len() && old_order[i] == s;
+            if i != removed {
+                assert(order[if i < removed { i } else { i - 1 }] == s);
+            }
+        }
+        self.writes_own_links_on(before, after, projection, old_order);
     }
 
     #[verifier::rlimit(24)]
@@ -2057,14 +2334,21 @@ impl ListHead {
         ensures previous.ordered(before, projection) ==> self.ordered(after, projection),
             previous.consistent(before, projection) ==> self.consistent(after, projection),
             previous.ordered(before, projection) ==> pushed == previous.accepts_slot(before, projection, slot),
+            previous.ordered(before, projection) ==> Self::preserves_other_slots(before, after, previous.order().push(slot)),
+            previous.ordered(before, projection) ==> self.writes_own_links(before, after, projection),
     {
+        reveal(ListHead::preserves_other_slots);
         if previous.ordered(before, projection) && previous.order().len() > 0 {
             let at = if back { previous.order().len() - 1 } else { 0 };
             let end = if back { previous.tail } else { previous.head };
             assert(previous.order()[at] == end);
             assert(projection.at(before, end) == Some(Self::expected_link(previous.order(), at, previous.id)));
         }
-        if !pushed || !previous.ordered(before, projection) { return; }
+        if !previous.ordered(before, projection) { return; }
+        if !pushed {
+            self.unchanged_slots(before, projection, previous.order().push(slot));
+            return;
+        }
         let old_order = previous.order();
         let order = self.order();
         let end = if back { previous.tail } else { previous.head };
@@ -2073,6 +2357,14 @@ impl ListHead {
         let adjusted = if back { ListLink { next: slot, ..neighbor } } else { ListLink { prev: slot, ..neighbor } };
         let inserted = ListLink { prev: if back { end } else { NONE }, next: if back { NONE } else { end }, owner: Some(previous.id) };
         let intermediate = if end == NONE { before } else { projection.set(before, end, adjusted) };
+        assert forall|s: usize| s < before.len() && !old_order.push(slot).contains(s)
+            implies #[trigger] after[s as int] == before[s as int] by {
+            assert(old_order.push(slot)[old_order.len() as int] == slot);
+            if end != NONE {
+                let at = if back { old_order.len() - 1 } else { 0 };
+                assert(old_order.push(slot)[at] == end);
+            }
+        }
         assert(!old_order.contains(slot)) by {
             if old_order.contains(slot) {
                 let i = choose|i: int| 0 <= i < old_order.len() && old_order[i] == slot;
@@ -2108,6 +2400,12 @@ impl ListHead {
             }
         }
         assert(self.ordered(after, projection));
+        let changed = old_order.push(slot);
+        assert forall|s: usize| #[trigger] changed.contains(s) implies order.contains(s) by {
+            let i = choose|i: int| 0 <= i < changed.len() && changed[i] == s;
+            assert(order[if i == old_order.len() { new_at } else if back { i } else { i + 1 }] == s);
+        }
+        self.writes_own_links_on(before, after, projection, changed);
         if previous.consistent(before, projection) {
             assert forall|s: usize| #[trigger] self.owns_slot(after, projection, s) implies order.contains(s) by {
                 if end != NONE {
