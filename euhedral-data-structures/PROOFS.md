@@ -1,102 +1,118 @@
-# Proofs: euhedral-data-structures
+# What Verus proves about the closable count
 
-The closable count (`ClosableCount` and `Leaving`) is checked with [Verus](https://github.com/verus-lang/verus) on the
-orderings the code uses, not on sequentially consistent atomics. The weak-memory layer it is written in, and what that
-layer trusts, is in [`euhedral-weak-memory/PROOFS.md`](../euhedral-weak-memory/PROOFS.md).
+`ClosableCount` starts open at zero. **Every call to `enter()` adds one, even when it returns
+`false`.** The return value tells you whether the count was open when you entered. Either way,
+you owe the count one `leave`. You can leave directly or give that responsibility to a
+`Leaving` guard.
 
-The properties below do not depend on the strength of the orderings: they verify with every ordering relaxed, because
-the count carries no data. The orderings matter to callers that hang data on the count, which is outside the proof. The
-layer does tell the orderings apart (its probes check that the layer's rules grant an acquire load a message view and
-a relaxed one none), so a proof that needed them would fail without them.
+[Verus](https://github.com/verus-lang/verus) checks the [count and guard](src/atomics/closable_count.rs)
+against a [state machine](src/atomics/verus/closable_count.rs) that tracks each entry separately.
+The proof covers all interleavings allowed by the [weak-memory model](../euhedral-weak-memory/PROOFS.md),
+subject to the assumptions below.
 
-## Proven
+## Closing and reading the count
 
-Each public method has one specification. A verified caller passes the ghost arguments named after `with` and takes
-the ghost results with `proof_with!`; a plain caller calls the same method with no ghost arguments, which a plain
-build does not have. For every thread interleaving:
+- `close()` closes the count permanently. It leaves existing entries in place.
+- `close_if_empty()` returns `true` exactly when this call changes the count from open and
+  empty to closed. If the count was already closed or had any entries, the call returns
+  `false` and changes nothing.
+- Once a thread has observed the close, subsequent calls on that thread see `true` from
+  `is_closed()` and `false` from `enter()`.
+- `count()` reports the number of outstanding entries at some point in the count's history.
+  A concurrent update can make that number stale. If a caller holds three entries and
+  has seen all three increments, for example, it must read at least three.
 
-1. Once closed it stays closed. A caller that holds proof of the close (from `close`, `close_if_empty`, `is_closed` or
-   `count`) reads `true` from `is_closed` and `false` from `enter`.
-2. `enter` returns `true` exactly when the count it joined was open, and an `enter` that returns `false` still counts
-   until its `leave`. Each `enter` spends one right to enter from `enter_right()`, and a method cannot make one for
-   itself (making one opens an invariant no count method may open).
-3. `count` returns the number of entries the count held at one point in its history, which is below 2^63. That point
-   is no older than any entry the caller holds and has seen: given those entry tokens, `count` returns at least their
-   number. Given proof of a close the caller has seen (from `is_closed`, say), that point is closed too, so a drain
-   that holds no entry and reads `is_closed()` and then `count() == 0` saw every entry gone after the close.
-4. `close_if_empty` returns `true` exactly when this call closed the count, which it does only from open and empty; a
-   `false` means this call closed nothing, and it hands the caller's right to close if empty back. It never closes
-   while the caller holds an entry or a proof of the close.
-5. `leave`, `Leaving::add` and `Leaving::leave_now` take off exactly the entries whose tokens the caller hands over, and
-   only an `enter` makes those tokens, so leaving more than entered is impossible.
-6. A guard holds exactly what was added to it: `held` returns that number, `leave_now` takes all of it off once and
-   leaves the guard empty, and `keep` hands the entries back to the caller and leaves the guard empty, so its drop
-   takes nothing off.
+For example, suppose a thread sees `is_closed() == true` and then reads `count() == 0`.
+It has seen a point after the close when every earlier entry had left. The count can still
+rise again if another thread calls `enter()`. That call will return `false`.
 
-Each method declares the invariants it may open and is `no_unwind`, except `ClosableCount::new`, whose trusted callees
-(`PAtomicWeakI64::new` of the weak-memory layer and `CachePadded::new`) do not claim it. A caller can call them while
-it holds an invariant of its own open, in another namespace. A count's invariants are in the namespaces it is built with (three distinct ghost
-arguments of `new`), and a guard's in the one `Leaving::new` takes. The count's methods open only its count namespace
-(and `close` also its authority namespace); `enter_right` and `close_if_empty_right` open only its issuer namespace; a
-guard's methods open only its own (and `leave_now` also the count's), through the verified `NamespacedCell` of
-`euhedral-weak-memory`.
+The proof uses the atomic orderings in the release build. The accounting works even with
+relaxed operations. A caller that uses the count to publish other data needs a separate
+proof that readers can see those writes.
 
-The tokens a verified caller keeps (rights to enter, proofs of the close, states, receipts and rights to close if
-empty) are objective, so they can be kept in an `ObjectiveInvariant`.
+## Who owns each entry
 
-## Trusted, not proven
+A verified caller gets a proof token for each entry. Only `enter` creates these tokens.
+`leave(n)` consumes exactly `n` tokens for this count, so a caller cannot leave twice for the
+same entry. A guard starts empty and can take over entries from the caller.
+The proof does not guarantee that a caller eventually leaves.
 
-- The body Verus checks is the body a build runs. Verus checks each public method under the name
-  `__VERUS_VERIFIED_<name>` and compiles it, without its ghost code, under the plain name; this rests on Verus's
-  `verus_spec` attribute. In Verus builds a stub under the plain name, marked `external_body`, stands in for unverified
-  callers (`scripts/verus/vir_trust.py` accepts it in a proven file only beside its verified twin); no build runs it.
-  That a plain build compiles the same code is checked, not trusted: a proven file has no code only the plain build
-  compiles (see the trust checks below).
-- `euhedral-hashing` is a trusted crate: a pure function with no concurrency and no dependencies, whose proof would
-  check only its arithmetic. Verus refuses a call to it from verified code unless a trusted file gives it a
-  specification.
-- `Leaving`'s `drop` calls the verified `leave_now`, and the compiler runs it once, also when the holder unwinds. Verus
-  does not check it: it accepts only a `Drop` that opens no invariant ("a `Drop` implementation must be marked
-  `opens_invariants none`"), and leaving opens the count's. `leave_now` is `no_unwind`, so the drop cannot unwind.
-- Verus refuses a `no_unwind` function of this crate that drops a `Leaving` ("this may drop a `Leaving`, whose `Drop`
-  impl is not verified, in a `no_unwind` function"), but accepts one in another crate.
-- `check_left` (`external_body`): the debug check that a plain caller left no more than it entered. Its specification
-  requires what the proof already shows, so in verified code it never fires.
-- The caller's rules for plain callers, which pass no tokens: `leave` takes off at most what it entered (debug builds
-  check it), and a guard is given only entries its holder entered, once each.
-- Axiom `axiom_fewer_than_max_entries`: fewer than 2^63 entries are in the count at once. It is a time bound, not
-  provable: with `keep` an entry holds no memory, and 2^63 enters take centuries.
-- `padded_get` (`external_body`): `CachePadded` hands back the value it wraps.
-- The code `tokenized_state_machine!` writes for the count's state machine, which Verus trusts by design.
-- `Leaving` is `Send` and not `Sync` in every build: it rests on vstd's invariant type, which is not `Sync`
-  (Verus accepts neither `Cell` nor vstd's marker as a field type without a trusted type specification). A compile
-  check in `tests/closable_count.rs` pins it.
-- Entry tokens (`CountMachine::entries_multiset`) are not objective: they are a vstd type, and only vstd or this
-  crate's own types can be given the marker. A caller keeps them outside an `ObjectiveInvariant`, or in a guard.
+| Guard operation | Who is responsible for the entries afterward? |
+| --- | --- |
+| `add(n)` | The guard takes responsibility for `n` more entries. The count stays the same. |
+| `held()` | The guard keeps its entries and reports how many it holds. |
+| `leave_now()` | The guard subtracts all its entries from the count and becomes empty. |
+| `keep()` | The caller takes the entries back. The guard becomes empty and the count stays the same. |
 
-The trusted items above live in trusted files: `src/atomics/closable_count/trusted.rs` (the axiom, `padded_get`,
-`check_left` and the `drop`), `src/atomics/verus/padding.rs` (the specifications of `CachePadded`), and
-`src/atomics/mod.rs` and `src/lib.rs`, which mount the Verus-only modules. The proven files are
-`src/atomics/closable_count.rs` and `src/atomics/verus/`. [`verus-files.toml`](verus-files.toml) lists both, with
-each trusted file's SHA-256; after a reviewed change to a trusted file or a label, rewrite it with
-`VERUS_FILES_UPDATE=1 cargo test -p euhedral-hashing --test verus_trust`. What each label requires is in
-[`docs/verus/trust-checks.md`](../docs/verus/trust-checks.md).
+Rust calls `leave_now()` when it drops the guard, including during unwinding. Verus checks
+`leave_now()` itself. The [plain Rust tests](tests/closable_count.rs) exercise the drop path,
+including unwinding, and check that a guard can move between threads (`Send`) but cannot be
+shared by reference across threads (`!Sync`).
 
-## Kept as tests, not proven
+## Using the count in another proof
 
-Nothing. The tests in `tests/closable_count.rs` still run each promise on the plain build, also with unwinding guards
-(`a_guard_leaves_when_it_unwinds`).
+Proof arguments and results disappear from the compiled program. Verified callers use
+`proof_with!` to pass the extra arguments listed under `with` and receive the proof results.
 
-## Checking the proofs
+- Get one right from `enter_right()` for each call to `enter()`. A failed `close_if_empty()`
+  returns the right obtained from `close_if_empty_right()` so the caller can try again.
+- Keep the evidence of a close returned by `close`, a successful `close_if_empty`, or a read
+  that sees the closed state. Pass it along with the thread's view to prove later reads
+  cannot precede the close. Pass the tokens for entries the thread has seen and still
+  holds to prove a lower bound on `count()`.
+- Rights, receipts and observations of the count can go in an `ObjectiveInvariant`.
+  The collection of entry tokens (`CountMachine::entries_multiset`) is a separate type
+  from the individual `entries` token. Keep the collection outside that invariant or
+  give it to a guard.
 
-Install the Verus release named in `scripts/ci/verus-version` and run the following. The proofs cover the release
-build: Verus checks the code as it compiles there, and code only a debug build compiles (under
-`cfg(debug_assertions)`, such as the `debug_assert!` in `leave`) is not checked.
+Verus uses a namespace to prevent a call from reopening an invariant the caller has open.
+Choose three distinct namespaces for `ClosableCount::new` and a fourth for `Leaving::new`.
+`Default` uses 0 for the count, 1 for the authority to close and 2 for issuing rights.
+Keep any outer invariant in a namespace outside the set the call can open.
+
+| Operation | Namespaces it can open |
+| --- | --- |
+| `enter`, `leave`, `count`, `is_closed`, `close_if_empty` | Count |
+| `close` | Count and authority |
+| `enter_right`, `close_if_empty_right` | Issuer |
+| `Leaving::new` | None |
+| `add`, `held`, `keep` | Guard |
+| `leave_now` | Guard and count |
+
+The executable methods in the table cannot unwind under their preconditions.
+`ClosableCount::new` and `Default::default` give no such guarantee.
+
+## What the proof assumes
+
+- **Caller discipline.** Plain Rust callers have no proof tokens. They must account for each
+  entry at most once, including entries handed to a guard. The debug check in `check_left`
+  catches a subtraction larger than the total count. It cannot tell who owns an entry.
+- **Capacity.** The high bit records the close. The proof assumes each increment fits in
+  the remaining 63 bits. The count has no runtime overflow check.
+- **Drop.** Verus requires a verified destructor to open no invariants. Leaving needs the
+  count's invariant, so the proof relies on Rust running the destructor once when the guard
+  goes out of scope, including during unwinding. Verus rejects an implicit drop of this
+  guard in a `no_unwind` function in this crate, but can accept it in another crate.
+- **Dependencies.** The proof relies on the weak-memory rules, the specifications of
+  `CachePadded` and its accessor `padded_get`, and the token operations generated by
+  `tokenized_state_machine!`. The workspace also trusts `euhedral-hashing`. Verified code
+  needs an explicit specification to call into it.
+- **Compilation.** The proof relies on `verus_spec` compiling the verified method body
+  without its proof code. The [trust checks](../docs/verus/trust-checks.md) reject
+  executable code exclusive to the plain build in a proven file. They allow the macro's
+  unchecked stub only alongside its verified method.
+
+The [file manifest](verus-files.toml) lists the verified sources and records a SHA-256
+digest for each file that needs manual review, including the
+[capacity assumption, helper functions and destructor](src/atomics/closable_count/trusted.rs).
+
+## Running the checks
+
+Install the [pinned Verus release](../scripts/ci/verus-version) and run these commands from
+the workspace root. Verification covers the release build. Debug assertions run in the tests.
 
 ```sh
 cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
-python3 scripts/verus/probes.py
+cargo test -p euhedral-data-structures --test closable_count
+cargo test -p euhedral-hashing --test verus_trust
 ```
-
-The probes of `euhedral-weak-memory` check that the hand-written rules of the weak-memory layer grant no more than the
-hardware does. The closable count is proven code and has none: its proof states what it keeps.
