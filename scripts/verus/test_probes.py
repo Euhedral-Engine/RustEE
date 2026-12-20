@@ -25,6 +25,11 @@ class CaseDiagnostics(unittest.TestCase):
                 result = probes.outcome(f"{error}\n   --> {path}:8:2", case)
                 self.assertEqual(result == ("error", error), path == case)
 
+    def test_runner_failures_cannot_satisfy_an_expected_error(self):
+        for output in ["", "error: bad", "error: bad\n --> /other:1:1"]:
+            with self.subTest(output=output):
+                self.assertEqual(probes.outcome(output, pathlib.Path("/case.rs"))[0], "invalid")
+
 
 class DriverCapture(unittest.TestCase):
     def test_only_verified_release_commands_are_accepted(self):
@@ -33,7 +38,14 @@ class DriverCapture(unittest.TestCase):
         env = {"CARGO_PKG_NAME": "probes", key: "__VERUS_DRIVER_ARGS_SEP__--no-cheating"}
         probes.template((args, env), "probes")
         for argv, settings in [(args, env | {key: ""}), (args, {}), (args + ["-Coverflow-checks=yes"], env),
-                               (args[:-2], env), (args + ["-C", "opt-level=0"], env)]:
+                               (args[:-2], env), (args + ["-C", "opt-level=0"], env),
+                               (args + ["--codegen=debug-assertions=yes"], env),
+                               (args + ["--codegen=overflow-checks=on"], env),
+                               (args + ["--codegen=opt-level=0"], env),
+                               (args + ["-Coverflow_checks=yes"], env),
+                               (args + ["--emit=metadata=out"], env),
+                               (args + ["-Cincremental=out"], env),
+                               (args + ["--codegen", "incremental=out"], env)]:
             with self.subTest(argv=argv, settings=settings), self.assertRaises(SystemExit):
                 probes.template((argv, settings), "probes")
 
@@ -82,6 +94,32 @@ class IsolatedImport(unittest.TestCase):
 
 class MachinePins(unittest.TestCase):
     MODULE = "probes::case::Store"
+
+    def test_a_commented_machine_keeps_strict_verification(self):
+        source = "// expect: verified\n// tokenized_state_machine!(Archived { })"
+        case = probes.validate(source, "plain")
+        driver = (["verus", "src/lib.rs", "--out-dir", "original"], {"flags": probes.NO_CHEATING}, "flags")
+        with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "run") as verify:
+            root = pathlib.Path(directory)
+            verify.return_value = subprocess.CompletedProcess([], 0, "verification results:: 1 verified, 0 errors", "")
+            ok, _ = probes.run(root, driver, "probes", b"mod case;", {}, root / "plain", case)
+            self.assertTrue(ok)
+            self.assertEqual(verify.call_args.kwargs["env"]["flags"], probes.NO_CHEATING)
+
+    def test_verification_without_no_cheating_requires_machine_pins(self):
+        case = probes.validate("// expect: verified\ntokenized_state_machine!(Store { })", "machine")
+        driver = (["verus", "src/lib.rs", "--out-dir", "original"], {"flags": probes.NO_CHEATING}, "flags")
+        with tempfile.TemporaryDirectory() as directory, patch.object(subprocess, "run") as verify:
+            root = pathlib.Path(directory)
+            unrelated = {"machine": {("probes::case", "objective_impl"): (1, {})}}
+            for index, pins in enumerate([{}, unrelated]):
+                ok, _ = probes.run(root, driver, "probes", b"mod case;", pins, root / str(index), case)
+                self.assertFalse(ok)
+            verify.assert_not_called()
+
+    def test_missing_machine_vir_entries_fail(self):
+        pins = {(self.MODULE, "external_body"): (1, {"generated": 1})}
+        self.assertTrue(probes.pin_problems("probes", ["Store"], {}, {}, pins))
 
     def problems(self, found_items, pinned_items):
         found = {(self.MODULE, "external_body"): sum(found_items.values())}

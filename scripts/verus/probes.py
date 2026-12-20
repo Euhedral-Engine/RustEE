@@ -129,17 +129,19 @@ def expectation(source):
 
 
 def outcome(output, case_rs):
-    """('verified', '') or ('error', the first error line) of one run's output."""
+    """Only diagnostics located in this case can count as expected errors."""
     lines = output.splitlines()
     for at, line in enumerate(lines):
         if line.startswith("error") and not line.startswith(("error: could not compile", "error: aborting")):
             place = next((l for l in lines[at + 1:at + 4] if l.lstrip().startswith("-->")), "")
             span = re.fullmatch(r"\s*--> (.+):\d+:\d+\s*", place)
             local = span and pathlib.Path(span[1]) == case_rs
-            return "error", line if local else f"{line} (not in the case: {place.strip()})"
+            if not local:
+                return "invalid", f"{line} (not in the case: {place.strip()})"
+            return "error", line
     if re.search(r"verification results:: \d+ verified, 0 errors", output):
         return "verified", ""
-    return "error", "no verification result in the output"
+    return "invalid", "no verification result in the output"
 
 
 def name(probes, case):
@@ -153,13 +155,18 @@ NO_CHEATING = "__VERUS_DRIVER_ARGS_SEP__--no-cheating"
 def template(command, crate):
     args, env = command
     prefix = " __VERUS_DRIVER_ARGS_FOR_" + env.get("CARGO_PKG_NAME", "") + "-"
-    options = [a.removeprefix("-C") for a in args]
+    options = [a.removeprefix("-C").removeprefix("--codegen=").replace("_", "-") for a in args]
     optimization = [a for a in options if a.startswith("opt-level=")]
     overflow = [a for a in options if a.startswith(("overflow-checks", "debug-assertions"))]
+    # Only --out-dir may select a destination. An explicit emit path bypasses it.
+    shared = any(a.startswith(("-o", "--out-dir=", "incremental="))
+                 or a.startswith("--emit=") and "=" in a.removeprefix("--emit=")
+                 or a == "--emit" and (i + 1 == len(args) or "=" in args[i + 1])
+                 for i, a in enumerate(options))
     keys = [k for k in env if k.startswith(prefix)]
     if (args[:-1].count("--crate-name") != 1 or args[args.index("--crate-name") + 1] != crate
             or args.count("src/lib.rs") != 1 or args[:-1].count("--out-dir") != 1
-            or optimization != ["opt-level=3"] or "-o" in args
+            or optimization != ["opt-level=3"] or shared
             or any(not a.endswith(("=off", "=no")) for a in overflow)
             or len(keys) != 1 or not env[keys[0]].endswith(NO_CHEATING)):
         raise SystemExit(f"FAIL {crate}: expected a release Verus invocation with --no-cheating")
@@ -199,7 +206,7 @@ def validate(source, case):
         raise SystemExit(f"FAIL {case}: names `Objective`, which a case that verifies may not (`objective_tokens!` may)")
     if want == "verified" and NAMES_VERIFIER.search(code):
         raise SystemExit(f"FAIL {case}: names `verifier`, whose attributes a case that verifies may not use")
-    return case, source, want, text, machines(source)
+    return case, source, want, text, machines(code)
 
 
 def run(probes, command, crate, lib, pins, work, case):
@@ -215,9 +222,17 @@ def run(probes, command, crate, lib, pins, work, case):
     args[args.index("src/lib.rs")] = str(work / "lib.rs")
     args[args.index("--out-dir") + 1] = str(out)
     logged = bool(defined) and want == "verified"
+    pinned = pins.get(label, {})
+    if logged != bool(pinned):
+        return False, [f"FAIL {label}: {PINS} must pin exactly the machine cases that expect to verify"]
     logs = work / "vir"
     note = ""
     if logged:
+        homes = {home for (home, _), (count, _) in pinned.items() if count > 0}
+        for machine in defined:
+            module = f"{crate}::case::{machine}"
+            if module not in homes:
+                return False, [f"FAIL {label}: {PINS} has no trust pinned for {module}"]
         env = env | {key: env[key].removesuffix(NO_CHEATING)}
         args += ["--log", "vir", "--log-dir", str(logs)]
         note = " (machine: without --no-cheating, VIR trust pinned)"
@@ -232,7 +247,7 @@ def run(probes, command, crate, lib, pins, work, case):
         else:
             by_item = {}
             found, _ = vir_trust.crate_uses(vir_trust.parse(log.read_text()), crate, by_item)
-            problems = pin_problems(crate, defined, found, by_item, pins.get(label, {}))
+            problems = pin_problems(crate, defined, found, by_item, pinned)
         lines.extend(f"FAIL {label}: {problem}" for problem in problems)
         ok = ok and not problems
     return ok, lines
