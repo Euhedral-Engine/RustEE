@@ -100,7 +100,7 @@ assert!(order.push_back(&mut slab, first, |item| &mut item.link));
 assert!(order.push_back(&mut slab, second, |item| &mut item.link));
 assert!(order.move_to_back(&mut slab, first, |item| &mut item.link));
 assert_eq!(order.pop_front(&mut slab, |item| &mut item.link), Some(second));
-assert_eq!(slab[first].label, "first");
+assert_eq!(slab.get(first).map(|item| item.label), Some("first"));
 
 let mut heap = IndexedHeap::with_capacity(4);
 assert_eq!(heap.push(first, Reverse(10u32)), Ok(()));

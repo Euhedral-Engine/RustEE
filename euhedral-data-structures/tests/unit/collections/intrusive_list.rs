@@ -53,7 +53,7 @@ fn push_pop_unlink_and_double_ended_iter_over_slab() {
 
     // Unlink middle, pop back, pop front.
     assert!(list.unlink(&mut slab, b, |n| &mut n.primary));
-    assert!(!slab[b].primary.is_linked());
+    assert!(!slab.get(b).unwrap().primary.is_linked());
     assert_eq!(list.pop_back(&mut slab, |n| &mut n.primary), Some(d));
     assert_eq!(list.pop_front(&mut slab, |n| &mut n.primary), Some(a));
     assert_eq!(list.front(), Some(c));
@@ -227,9 +227,9 @@ fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
         list_b.iter(&slab, |n| &n.primary).rev().collect::<Vec<_>>(),
         vec![b2, b1, b0]
     );
-    assert!(slab[a1].primary.is_linked());
-    assert_eq!(slab[a1].primary.prev(), Some(a0));
-    assert_eq!(slab[a1].primary.next(), Some(a2));
+    assert!(slab.get(a1).unwrap().primary.is_linked());
+    assert_eq!(slab.get(a1).unwrap().primary.prev(), Some(a0));
+    assert_eq!(slab.get(a1).unwrap().primary.next(), Some(a2));
 
     // Even when a separate store holds a linked node at the same slot index as head/tail,
     // move_to_front / move_to_back must verify list ownership.
@@ -243,7 +243,7 @@ fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
 
     // Real owner can still unlink `a1`.
     assert!(list_a.unlink(&mut slab, a1, |n| &mut n.primary));
-    assert!(!slab[a1].primary.is_linked());
+    assert!(!slab.get(a1).unwrap().primary.is_linked());
     assert_eq!(
         list_a.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
         vec![a0, a2]
@@ -346,8 +346,11 @@ fn append_panics_without_partial_relabel_on_vacant_slot() {
         dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
         vec![d0, d1]
     );
-    assert_eq!(slab[o0].primary.owner.as_ref(), Some(&other.id));
-    assert_ne!(slab[o0].primary.owner.as_ref(), Some(&dst.id));
+    assert_eq!(
+        slab.get(o0).unwrap().primary.owner.as_ref(),
+        Some(&other.id)
+    );
+    assert_ne!(slab.get(o0).unwrap().primary.owner.as_ref(), Some(&dst.id));
     assert!(!dst.unlink(&mut slab, o0, |n| &mut n.primary));
     assert_eq!(other.len(), 3);
 }
