@@ -3,9 +3,14 @@
 //! Producers pick a partition; consumers visit them in order. There is no ordering between partitions.
 
 use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
+use super::partition_traversal::drain_partitions;
 use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 use super::queue_utils::unsigned_multiply_high;
 use crate::atomics::thread_random;
+use drains::DrainContext;
+
+mod drains;
+mod trusted;
 
 /// Single producer, single consumer.
 pub type PartitionedSpscQueue<T> = PartitionedQueue<T, Single, Single, TaggedSlot<T>>;
@@ -176,7 +181,7 @@ pub struct PartitionedConsumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 macro_rules! partitioned_consumer {
-    ($role:ty, $recv:ty, $get:ident) => {
+    ($role:ty, $recv:ty, $get:ident, $slice:ident) => {
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
             /// Removes the oldest published element, or returns `None` for an absent or empty partition.
             #[inline]
@@ -207,46 +212,38 @@ macro_rules! partitioned_consumer {
                 self.drain(consume, u64::MAX)
             }
 
-            /// Like [`drain`](Self::drain). Each partition stops at its first element for which `stop`
-            /// returns true, leaving it queued, and the budget carries on into the next partition.
+            /// Like [`Self::drain`], stopping before the first matching element of each partition.
             #[inline]
             pub fn drain_while(
                 self: $recv,
-                mut consume: impl FnMut(T),
-                mut stop: impl FnMut(&T) -> bool,
+                consume: impl FnMut(T),
+                stop: impl FnMut(&T) -> bool,
                 limit: u64,
             ) -> u64 {
-                let mut total = 0;
-                for index in 0..self.consumers.len() {
-                    total +=
-                        self.consumers[index].drain_while(&mut consume, &mut stop, limit - total);
-                    if total == limit {
-                        break;
-                    }
-                }
-                total
+                let partitions = self.consumers.len();
+                let mut drain = DrainContext {
+                    consumers: self.consumers.$slice(),
+                    consume,
+                    stop,
+                };
+                drain_partitions(&mut drain, partitions, 0, limit).0
             }
 
-            /// Like [`drain`](Self::drain), but starts at `start_partition` (wrapped to the partition
-            /// count) and visits each partition once.
+            /// Like [`Self::drain`], but starts at the wrapped index and visits each partition at most once.
             #[inline]
             pub fn drain_from(
                 self: $recv,
-                mut consume: impl FnMut(T),
+                consume: impl FnMut(T),
                 limit: u64,
                 start_partition: usize,
             ) -> u64 {
                 let partitions = self.consumers.len();
-                let mut index = start_partition % partitions;
-                let mut total = 0;
-                for _ in 0..partitions {
-                    if total >= limit {
-                        break;
-                    }
-                    total += self.consumers[index].drain(&mut consume, limit - total);
-                    index = (index + 1) % partitions;
-                }
-                total
+                let mut drain = DrainContext {
+                    consumers: self.consumers.$slice(),
+                    consume,
+                    stop: |_: &T| false,
+                };
+                drain_partitions(&mut drain, partitions, start_partition, limit).0
             }
 
             /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.
@@ -275,30 +272,30 @@ macro_rules! partitioned_consumer {
                         .drain_while(consume, stop, limit),
                 )
             }
-
-            /// Removes every published element of every partition.
-            pub fn clear(self: $recv) {
-                for index in 0..self.consumers.len() {
-                    self.consumers[index].clear();
-                }
-            }
-
-            /// Removes every published element of one partition. Returns false for an invalid index.
-            pub fn clear_partition(self: $recv, partition: usize) -> bool {
-                let Some(consumer) = self.consumers.$get(partition) else {
-                    return false;
-                };
-                consumer.clear();
-                true
-            }
         }
     };
 }
 
-partitioned_consumer!(Single, &mut Self, get_mut);
-partitioned_consumer!(Multi, &Self, get);
+partitioned_consumer!(Single, &mut Self, get_mut, as_mut_slice);
+partitioned_consumer!(Multi, &Self, get, as_slice);
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    /// Removes every published element of every partition.
+    pub fn clear(&mut self) {
+        for consumer in &mut self.consumers {
+            consumer.clear();
+        }
+    }
+
+    /// Clears a partition, returning false if its index is out of bounds.
+    pub fn clear_partition(&mut self, partition: usize) -> bool {
+        let Some(consumer) = self.consumers.get_mut(partition) else {
+            return false;
+        };
+        consumer.clear();
+        true
+    }
+
     /// The oldest published element of one partition, left in place.
     #[inline]
     pub fn peek_partition(&mut self, partition: usize) -> Option<&T> {
@@ -315,6 +312,18 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 }
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
+    /// Clears every partition, or returns false without draining if any consumer is active.
+    pub fn clear(&self) -> bool {
+        Consumer::clear_all(&self.consumers)
+    }
+
+    /// Clears a partition, or returns false if its index is invalid or its consumer is active.
+    pub fn clear_partition(&self, partition: usize) -> bool {
+        self.consumers
+            .get(partition)
+            .is_some_and(Consumer::<T, Multi, S>::clear)
+    }
+
     /// Runs `look` on the oldest published element of one partition.
     #[inline]
     pub fn peek_partition_with<R>(

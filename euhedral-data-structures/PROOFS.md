@@ -149,12 +149,94 @@ equivalences for release builds.
 
 - For a positive chunk size, the rounded size is the least power of two that
   fits it, capped at `MAX_SIZE`.
-- The chunk mask wraps an element counter to the same slot as dividing by two
-  and taking the remainder by the ring size. The resulting index is smaller
-  than the ring.
+- A ring layout provides both the length used for allocation and the mask
+  used for indexing. The mask wraps an element counter to the same slot as
+  dividing by two and taking the remainder by the ring size. The index is
+  smaller than the layout's length.
 - Seed routing returns the high half of the unsigned product. For any positive
   number of partitions, the result is a valid partition index.
 
 The proof relies on Verus's standard leading-zero specification and arithmetic
 lemmas. The [plain tests](tests/queue_utils.rs) also check that the Rust entry
 point rejects zero by panicking.
+
+## PlainQueue
+
+The [single-owner queue](src/queues/plain_queue.rs) appends, moves batches, and
+delivers items in FIFO order. A full queue returns a refused item unchanged.
+Filling takes only the available room and leaves the remaining input in
+order. A drain uses at most its limit, removes an item before handing it to
+the consumer, and leaves the first item accepted by the stop predicate in
+the queue. A zero limit leaves the contents untouched. The ghost trace
+records the items delivered and the stop predicate's state, input, and actual
+result at each invocation.
+
+Each fixed-size ring reserves a spare slot to distinguish full from empty.
+An unbounded queue links another ring when its tail ring fills. A bounded
+queue admits exactly its requested capacity. A drain releases an exhausted
+ring when another one follows it and retains the last ring for reuse. The
+[ring proof](src/queues/plain_queue/ring.rs) ties the head and tail positions
+to occupied slots and the FIFO sequence across wraparound.
+
+The [standard-library boundary](src/queues/plain_queue/std_glue.rs)
+specifies linked-list endpoints and node updates, fixed slot storage, and
+the prefix yielded by `Vec::drain`. Finishing an exhausted iterator restores
+the source suffix in order. The verified queue chooses the prefix length,
+every ring transition, and every item handed to each callback. The cleanup
+routine also runs from a Rust destructor if a payload destructor unwinds.
+Runtime tests exercise the destructor and allocator, including reuse of the
+last ring, allocation only on growth, and release of retired rings.
+
+## Partitioned queues
+
+The [traversal](src/queues/partition_traversal.rs) visits each partition at
+most once from the wrapped starting index. It passes the remaining budget to
+each partition, never adds more than the caller's limit, and stops when the
+budget is spent or every partition has been visited. The
+[single- and multi-consumer adapters](src/queues/partitioned/drains.rs)
+prove that each observation records the particular consumer selected,
+the budget it received, and the count it returned. They use the
+[concurrent queue dependency](src/queues/partitioned/trusted.rs).
+
+Each concurrent drain must return a count at most its budget and leave
+consumers in the same slots. The concurrent queue still owns FIFO within
+each partition, each delivery's identity, stop behavior, and role release.
+Those operations and partial acquisition rollback remain covered by the
+[partitioned queue tests](tests/partitioned_queues.rs) pending the concurrent
+queue proofs.
+
+## Slab
+
+The [slab](src/collections/slab.rs) proves that each live value keeps its index
+until removal. Empty slots form a LIFO sequence with no duplicates, and that
+sequence agrees with the physical links. A successful insertion reuses its
+head or uses a reserved slot. A full slab returns the value or the uncalled
+constructor and keeps its capacity. A checked lookup returns the corresponding value
+or reports absence. Mutable access can change only the returned value.
+Reserve preserves the values and vacancy order, and clear leaves no live
+slots.
+
+The [free-list proofs](src/collections/verus/slab.rs) use Verus's vector
+sequence model and the [Rust replacement contract](src/collections/verus/std_specs.rs).
+The [vector capacity boundary](src/collections/vec_support.rs) specifies
+reservation and storage-preserving vector updates. Runtime tests cover allocation reuse, destructor
+unwinding, and operations of the [slab iterators](src/collections/slab/iterators.rs).
+
+## U32SlotMap
+
+The [slot map](src/collections/u32_slot_map.rs) admits any 32-bit key and any
+machine-word value. Its fixed table has at least twice the configured
+entry limit. A replacement preserves the count, and a refused new entry
+leaves the table unchanged. Lookup reaches every admitted key even when
+its probe chain crosses the end of the table. Removal shifts displaced
+entries backward to preserve those lookup paths. Clear empties the
+table and keeps its capacity. Iteration returns each live pair once in
+slot order, with an exact remaining length.
+
+The [probe and shift proofs](src/collections/verus/u32_slot_map.rs) use a
+[deterministic hash contract](src/collections/verus/u32_slot_map_support.rs).
+Correctness holds for any collisions. The
+[representation boundary](src/collections/u32_slot_map_support.rs)
+supplies the platform allocation limit and preserves slot order when
+converting the backing vector to a boxed slice. Runtime tests exercise the
+allocation behavior, invalid constructor limits, and colliding keys.

@@ -327,9 +327,9 @@ impl<T> SharedPool<T> {
         }
     }
 
-    /// Cold lifecycle operation that acquires the consumer lock and drops all published items.
-    pub fn clear(&self) {
-        self.consumer.clear();
+    /// Drops published items, or returns false without waiting if a consumer is active.
+    pub fn clear(&self) -> bool {
+        self.consumer.clear()
     }
 }
 

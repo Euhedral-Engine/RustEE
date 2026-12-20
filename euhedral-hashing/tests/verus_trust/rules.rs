@@ -17,6 +17,7 @@ const ALLOWED_VERIFIER: &[&str] = &[
     "accept_recursive_types",
     "reject_recursive_types",
     "type_invariant",
+    "prophetic",
     "opaque",
     "rlimit",
     "spinoff_prover",
@@ -37,7 +38,9 @@ const UNCHECKED: &[&str] = &[
 /// The `vstd` paths a proven file outside the exempt folder may name, each written whole (no brace group or glob but
 /// `prelude::*`): vstd's sequentially consistent atomics and its raw invariants are not among them.
 const ALLOWED_VSTD: &[&str] = &[
+    "vstd::arithmetic::div_mod::lemma_add_mod_noop_right",
     "vstd::arithmetic::div_mod::lemma_small_div_converse",
+    "vstd::arithmetic::div_mod::lemma_small_mod",
     "vstd::arithmetic::power2::lemma_pow2_adds",
     "vstd::arithmetic::power2::lemma_pow2_pos",
     "vstd::arithmetic::power2::lemma_pow2_strictly_increases",
@@ -64,6 +67,10 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::set_lib::range_set_properties",
     "vstd::std_specs::bits::axiom_u64_leading_zeros",
     "vstd::std_specs::bits::u64_leading_zeros",
+    "vstd::std_specs::iter::ExactSizeIteratorSpecImpl",
+    "vstd::std_specs::iter::IteratorSpec",
+    "vstd::std_specs::iter::IteratorSpecImpl",
+    "vstd::std_specs::vec::axiom_spec_len",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",

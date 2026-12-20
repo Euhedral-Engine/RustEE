@@ -30,7 +30,18 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::"
+   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::",
+   "cargo miri test -p euhedral-data-structures --test indexed_heap_alloc"
+  ]
+ },
+ {
+  "name": "data-structures: plain and partitioned queue contracts",
+  "crate": "euhedral-data-structures",
+  "seeds": 1,
+  "commands": [
+   "cargo miri test -p euhedral-data-structures --test queue_utils --",
+   "cargo miri test -p euhedral-data-structures --test plain_queue -- --exact a_bounded_queue_holds_exactly_its_capacity_and_wraps_many_times fill_takes_what_fits_and_leaves_the_rest drain_while_honours_its_stop_condition stop_retains_the_first_matching_item_across_chunk_rollover a_panicking_consumer_still_counts_the_element_it_took clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds",
+   "cargo miri test -p euhedral-data-structures --test partitioned_queues -- --exact spsc::a_missing_partition_refuses_without_touching_items_or_callbacks mpmc::a_missing_partition_refuses_without_touching_items_or_callbacks spsc::a_seed_picks_its_partition_by_multiply_high spsc::drain_visits_partitions_in_order_up_to_the_limit mpmc::the_whole_queue_budget_continues_past_a_partition_that_stopped an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper clearing_contended_partitions_leaves_every_partition_intact a_destructor_unwind_releases_every_partition_claim"
   ]
  },
  {

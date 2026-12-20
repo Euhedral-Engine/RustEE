@@ -1,6 +1,7 @@
 // verus: trusted
 mod chunk;
 mod core;
+mod partition_traversal;
 pub mod partitioned;
 pub mod plain_queue;
 pub mod queue;

@@ -263,7 +263,7 @@ fn newly_public_submodules_and_atomic_double_get_and_add_release() {
     assert_eq!(heap.pop(), Some((0, 5)));
 
     let mut slab = Slab::with_capacity(2);
-    let id = slab.insert(ListLink::new());
+    let id = slab.insert(ListLink::new()).expect("reserved slot");
     let mut head = ListHead::new();
     assert!(head.push_back(&mut slab, id, |link| link));
     assert_eq!(head.pop_front(&mut slab, |link| link), Some(id));
