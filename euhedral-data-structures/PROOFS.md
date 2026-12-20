@@ -189,6 +189,11 @@ last ring, allocation only on growth, and release of retired rings.
 
 ## Partitioned queues
 
+The [partition table](src/queues/partitioned/layout.rs) creates the requested
+number of partitions, visits them in configuration order, and selects a
+queue for each checked size and emptiness query. A missing partition makes
+no lower-level call.
+
 The [producer entry points](src/queues/partitioned/producers.rs) select the
 named partition or map the supplied seed to the partition range. A named
 offer to an invalid partition returns the original item with no dispatch.
@@ -205,6 +210,11 @@ budget is spent or every partition has been visited. The
 prove that each observation records the particular consumer selected,
 the budget it received, and the count it returned. They use the
 [concurrent queue dependency](src/queues/partitioned/trusted.rs).
+
+A [targeted drain](src/queues/partitioned/targeted.rs) records the actual
+consumer, requested budget, and callback arguments sent to that consumer.
+Poll records each attempt and returns the first successful result. Checked
+poll and targeted drain calls refuse an absent partition before dispatch.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the

@@ -3,12 +3,12 @@
 
 #[cfg(verus_keep_ghost)]
 use super::super::chunk::sealed::Sealed as SlotSealed;
-use super::super::partition_traversal::PartitionResult;
+use super::super::partition_traversal::PartitionEvent;
 #[cfg(verus_keep_ghost)]
 use super::super::queue::sealed::Sealed as QueueSealed;
-use super::{Consumer, Multi, Producer, Single, SlotStorage};
 #[cfg(verus_keep_ghost)]
-use super::{Role, TaggedSlot};
+use super::TaggedSlot;
+use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::atomics::thread_random;
 use vstd::prelude::*;
 
@@ -54,6 +54,9 @@ pub struct ExMulti(Multi);
 #[verifier::reject_recursive_types(S)]
 pub struct ExConsumer<T, C: Role, S: SlotStorage<T>>(Consumer<T, C, S>);
 
+type ObservedDrain<P, C, F> = (u64, Ghost<PartitionEvent<P>>, Ghost<(C, F)>);
+type ObservedPoll<T, P> = (Option<T>, Ghost<(P, Option<T>)>);
+
 #[verifier::external_body]
 #[inline]
 pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
@@ -61,15 +64,17 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
     consume: &mut C,
     stop: &mut F,
     limit: u64,
-) -> ((count, observation): PartitionResult<Consumer<T, Single, S>>)
+) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Single, S>, C, F>)
     ensures
         observation@ == (*old(consumer), limit, count),
+        callbacks@ == (*old(consume), *old(stop)),
         *final(consumer) == *old(consumer),
         count <= limit,
 {
     let ghost selected = *consumer;
+    let ghost supplied = (*consume, *stop);
     let count = consumer.drain_while(consume, stop, limit);
-    (count, Ghost((selected, limit, count)))
+    (count, Ghost((selected, limit, count)), Ghost(supplied))
 }
 
 #[verifier::external_body]
@@ -79,14 +84,39 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
     consume: &mut C,
     stop: &mut F,
     limit: u64,
-) -> ((count, observation): PartitionResult<Consumer<T, Multi, S>>)
+) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Multi, S>, C, F>)
     ensures
         observation@ == (*consumer, limit, count),
+        callbacks@ == (*old(consume), *old(stop)),
         count <= limit,
 {
     let ghost selected = *consumer;
+    let ghost supplied = (*consume, *stop);
     let count = consumer.drain_while(consume, stop, limit);
-    (count, Ghost((selected, limit, count)))
+    (count, Ghost((selected, limit, count)), Ghost(supplied))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn poll_single<T, S: SlotStorage<T>>(consumer: &mut Consumer<T, Single, S>)
+    -> ((result, observation): ObservedPoll<T, Consumer<T, Single, S>>)
+    ensures
+        observation@ == (*old(consumer), result),
+        *final(consumer) == *old(consumer),
+{
+    let ghost selected = *consumer;
+    let result = consumer.poll();
+    (result, Ghost((selected, result)))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn poll_multi<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S>)
+    -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
+    ensures observation@ == (*consumer, result),
+{
+    let result = consumer.poll();
+    (result, Ghost((*consumer, result)))
 }
 
 #[cfg(verus_keep_ghost)]
@@ -138,6 +168,45 @@ pub(super) fn offer_multi<T, S: SlotStorage<T>>(producer: &Producer<T, Multi, S>
     let ghost supplied = item;
     let result = producer.offer(item);
     (result, Ghost((selected, supplied)))
+}
+
+#[cfg(verus_keep_ghost)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+#[verifier::reject_recursive_types(T)]
+#[verifier::reject_recursive_types(P)]
+#[verifier::reject_recursive_types(C)]
+#[verifier::reject_recursive_types(S)]
+pub struct ExQueue<T, P: Role, C: Role, S: SlotStorage<T>>(Queue<T, P, C, S>);
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn make_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
+    chunk_size: usize, max_pooled_chunks: usize,
+) -> Queue<T, P, C, S> {
+    Queue::with_pool(chunk_size, max_pooled_chunks)
+}
+
+type QueueSample<R, Q> = (R, Ghost<(Q, R)>);
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn queue_size<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
+    -> ((size, observation): QueueSample<u64, Queue<T, P, C, S>>)
+    ensures observation@ == (*queue, size),
+{
+    let size = queue.size_long();
+    (size, Ghost((*queue, size)))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn queue_is_empty<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
+    -> ((empty, observation): QueueSample<bool, Queue<T, P, C, S>>)
+    ensures observation@ == (*queue, empty),
+{
+    let empty = queue.is_empty();
+    (empty, Ghost((*queue, empty)))
 }
 
 } // verus!

@@ -2,6 +2,7 @@ euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
 euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExConsumer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExProducer objective
+euhedral-data-structures/src/queues/partitioned/trusted.rs ExQueue objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExTaggedSlot objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective

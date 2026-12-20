@@ -22,6 +22,10 @@ impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
     pub closed spec fn consumer_partitions(&self) -> Seq<Consumer<T, C, S>> {
         self.consumers@
     }
+
+    pub(super) proof fn consumer_view(&self)
+        ensures self.consumer_partitions() == self.consumers@,
+    {}
 }
 
 pub(super) struct DrainContext<R, C, F> {
@@ -43,12 +47,13 @@ impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
     fn take_partition(&mut self, partition: usize, limit: u64)
         -> PartitionResult<Self::Partition>
     {
-        drain_single(
+        let (count, observation, _) = drain_single(
             &mut self.consumers[partition],
             &mut self.consume,
             &mut self.stop,
             limit,
-        )
+        );
+        (count, observation)
     }
 }
 
@@ -65,12 +70,13 @@ impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
     fn take_partition(&mut self, partition: usize, limit: u64)
         -> PartitionResult<Self::Partition>
     {
-        drain_multi(
+        let (count, observation, _) = drain_multi(
             &self.consumers[partition],
             &mut self.consume,
             &mut self.stop,
             limit,
-        )
+        );
+        (count, observation)
     }
 }
 
