@@ -42,6 +42,7 @@ pub(super) fn vec_push_reserved<T>(values: &mut Vec<T>, value: T)
 
 #[verifier::external_body]
 #[inline]
+#[allow(clippy::ptr_arg, reason = "the contract preserves the vector allocation")]
 pub(super) fn vec_get_mut<T>(values: &mut Vec<T>, index: usize) -> (value: &mut T)
     requires index < old(values)@.len(),
     ensures

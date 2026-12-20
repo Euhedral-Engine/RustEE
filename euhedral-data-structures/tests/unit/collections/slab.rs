@@ -19,10 +19,10 @@ fn empty_slab_returns_none_for_lookups_and_removals() {
 fn insert_remove_reuses_slots_lifo_without_reallocating() {
     let mut slab = Slab::with_capacity(4);
     let cap = slab.capacity();
-    let a = slab.insert("a").ok().expect("reserved slot");
-    let b = slab.insert("b").ok().expect("reserved slot");
-    let c = slab.insert("c").ok().expect("reserved slot");
-    let d = slab.insert("d").ok().expect("reserved slot");
+    let a = slab.insert("a").expect("reserved slot");
+    let b = slab.insert("b").expect("reserved slot");
+    let c = slab.insert("c").expect("reserved slot");
+    let d = slab.insert("d").expect("reserved slot");
     assert_eq!([a, b, c, d], [0, 1, 2, 3]);
     assert_eq!(slab.len(), 4);
 
@@ -183,8 +183,8 @@ fn a_slab_is_empty_and_reusable_if_clear_unwinds() {
 #[test]
 fn an_unreservable_capacity_leaves_the_slab_contents_and_free_slots_intact() {
     let mut slab = Slab::with_capacity(2);
-    let first = slab.insert("live").ok().expect("reserved slot");
-    let vacant = slab.insert("removed").ok().expect("reserved slot");
+    let first = slab.insert("live").expect("reserved slot");
+    let vacant = slab.insert("removed").expect("reserved slot");
     assert_eq!(slab.remove(vacant), Some("removed"));
     let capacity = slab.capacity();
 
