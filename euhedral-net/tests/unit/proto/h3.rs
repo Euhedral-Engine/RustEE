@@ -29,7 +29,7 @@ use super::{
     parse_alt_svc,
 };
 
-fn make_quic_pair(
+pub(crate) fn make_quic_pair(
     client_h3_cfg: H3Config,
     server_h3_cfg: H3Config,
 ) -> (H3EndpointCore, H3EndpointCore, QuinnClientConfig) {
@@ -83,10 +83,10 @@ fn make_quic_pair(
 }
 
 const CLIENT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40_001);
-const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+pub(crate) const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
 
 #[allow(clippy::too_many_arguments)]
-fn pump_udp(
+pub(crate) fn pump_udp(
     client: &mut H3EndpointCore,
     server: &mut H3EndpointCore,
     now: &mut Instant,

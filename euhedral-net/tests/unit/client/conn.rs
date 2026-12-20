@@ -374,6 +374,26 @@ fn late_dispatch_after_exit_notified_bounces_before_finish() {
 }
 
 #[cfg(feature = "http2")]
+pub(crate) fn finish_h2_handshake<P: RetryPolicy>(
+    source: &Arc<ClientConnSource<P>>,
+    call: CallState,
+) {
+    let mut state = source.state.enter();
+    state.connecting = Some(ConnectingCall {
+        call,
+        #[cfg(feature = "tls")]
+        sni_host: String::new(),
+        use_tls: false,
+        alpn_pref: AlpnPreference::Http2Only,
+    });
+    source.activate_connected_tcp(&mut state, true);
+    assert!(
+        state.abort_now,
+        "the unavailable socket must refuse the first send"
+    );
+}
+
+#[cfg(feature = "http2")]
 #[test]
 fn h2_open_stream_max_concurrent_bounces_without_retiring_and_closed_retires() {
     use crate::proto::h2::H2Event;

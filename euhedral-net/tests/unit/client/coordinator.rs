@@ -11,6 +11,8 @@ use euhedral_net_test_util::TestReceiver;
 use super::*;
 use crate::client::delivery::direct_delivery;
 use crate::client::range::RangeOutcome;
+#[cfg(feature = "http2")]
+use crate::client::retry::RetryDecision;
 use crate::message::{HeaderList, ResponseHead};
 use crate::piece::{Piece, PieceChain};
 use crate::station::ReadyQueue;
@@ -611,6 +613,143 @@ fn buffered_source_delivery_abort_on_stop_completes_undrained_source() {
     assert!(source.is_complete());
 }
 
+#[cfg(any(feature = "http2", feature = "http3"))]
+fn drive_frames(source: &dyn LatticeSource, receiver: &TestReceiver, demand: u64) {
+    source.request(demand);
+    let exec = DefaultExecutor::new();
+    for frame in receiver.pop_all() {
+        exec.run(frame);
+    }
+}
+
+#[cfg(feature = "http2")]
+struct RetryImmediately;
+
+#[cfg(feature = "http2")]
+impl RetryPolicy for RetryImmediately {
+    fn decide(&self, _: &RetryContext<'_>) -> RetryDecision {
+        RetryDecision::Retry {
+            delay: Duration::ZERO,
+            header_updates: None,
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn first_h2_send_failure_retries_after_valid_activation() {
+    check_first_h2_send_failure(true);
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn first_h2_send_failure_does_not_retry_a_refused_activation() {
+    check_first_h2_send_failure(false);
+}
+
+#[cfg(feature = "http2")]
+fn check_first_h2_send_failure(valid: bool) {
+    use crate::message::Authority;
+    use euhedral_io::AsyncIoOptions;
+
+    let mut cfg = ClientConfig::with_retry_policy(RetryImmediately);
+    cfg.pool.max_connections_per_origin = 1;
+    cfg.pool.max_idle_per_origin = 1;
+    let cfg = Arc::new(cfg);
+    let counters = Arc::new(ClientCounters::new());
+    let stop = ClientStopSource::new();
+    let io = AsyncIo::unattached(AsyncIoOptions {
+        positional_io: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let clock = Clock::wall();
+    let coord = ClientCoordinator::new(
+        Arc::clone(&cfg),
+        Arc::clone(&counters),
+        Weak::new(),
+        Arc::downgrade(&io),
+        clock.clone(),
+        None,
+        None,
+        ConnectionPool::new(cfg.pool).unwrap(),
+        Arc::clone(&stop),
+    );
+    let coord_rx = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(coord_rx.clone());
+    let stale = Arc::new(AtomicBool::new(false));
+    stop.add_component();
+    let conn = ClientConnSource::new(
+        5,
+        Arc::clone(&cfg),
+        Arc::clone(&counters),
+        Arc::downgrade(&io),
+        clock,
+        Arc::downgrade(&coord),
+        stop,
+        Arc::clone(&stale),
+    );
+    let conn_rx = TestReceiver::new();
+    Arc::clone(&conn).add_downstream(conn_rx.clone());
+    let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+    let key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        Default::default(),
+        AlpnPreference::Http2Only,
+    );
+    let mut other = ConnectionPool::new(cfg.pool).unwrap();
+    {
+        let mut state = coord.state.enter();
+        let issuing_pool = if valid { &mut state.pool } else { &mut other };
+        let MuxAcquireOutcome::ConnectNew(permit) =
+            issuing_pool.acquire_mux_stream(&key, coord.station.now(), |_| {})
+        else {
+            panic!("pool must grant its first permit");
+        };
+        state.live_tcp_conns.insert(
+            5,
+            LiveTcpConn {
+                source: Arc::clone(&conn),
+                pool_key: key,
+                idle_stale: stale,
+                connect_permit: Some(permit),
+                h1_active: None,
+                mux_id: None,
+                h2_leases: BTreeMap::new(),
+            },
+        );
+        state.active_routes.insert(
+            9,
+            ActiveRoute::Tcp {
+                conn_id: 5,
+                addrs: vec![addr],
+            },
+        );
+    }
+
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let mut call = make_pending_call(9, addr, Arc::clone(&stopped), Arc::clone(&failed));
+    call.options = call.options.with_alpn(AlpnPreference::Http2Only);
+    super::super::conn::tests::finish_h2_handshake(&conn, call);
+    for _ in 0..3 {
+        drive_frames(coord.as_ref(), &coord_rx, 16);
+        drive_frames(conn.as_ref(), &conn_rx, 16);
+    }
+    let state = coord.state.enter();
+    assert_eq!(counters.retries_attempted(), u64::from(valid));
+    assert_eq!(
+        failed.load(Ordering::Acquire) + stopped.load(Ordering::Acquire),
+        1
+    );
+    if !valid {
+        assert_eq!(failed.load(Ordering::Acquire), 1);
+    }
+    assert_eq!(state.pool.total_connections(), 0);
+    assert!(!state.active_routes.contains_key(&9));
+}
+
 #[test]
 fn tcp_activation_refusal_closes_the_transport_and_fails_a_returned_call_once() {
     use crate::message::Authority;
@@ -1036,6 +1175,147 @@ fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
     assert_eq!(other_errors.load(Ordering::Acquire), 0);
     assert!(coord.is_complete());
     stop_source.complete();
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn quic_handshake_orders_activation_before_reset_and_closes_refusals() {
+    use crate::client::h3::tests::{closed, finish_h3_handshake};
+    use crate::error::ProtocolError;
+    use crate::message::Authority;
+    use euhedral_graph::testing::StepClock;
+    use euhedral_io::AsyncIoOptions;
+
+    for valid in [true, false] {
+        let mut cfg = ClientConfig::default();
+        cfg.pool.max_h3_streams_per_conn = 1;
+        let cfg = Arc::new(cfg);
+        let counters = Arc::new(ClientCounters::new());
+        let stop = ClientStopSource::new();
+        let clock = Clock::stepped(StepClock::new());
+        let io = AsyncIo::unattached(AsyncIoOptions {
+            positional_io: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let coord = ClientCoordinator::<NoRetryPolicy>::new(
+            Arc::clone(&cfg),
+            Arc::clone(&counters),
+            Weak::new(),
+            Arc::downgrade(&io),
+            clock.clone(),
+            None,
+            None,
+            ConnectionPool::new(cfg.pool).unwrap(),
+            Arc::clone(&stop),
+        );
+        let coord_rx = TestReceiver::new();
+        Arc::clone(&coord).add_downstream(coord_rx.clone());
+        stop.add_component();
+        let endpoint = ClientQuicSource::bind_and_new(
+            UdpFamily::V4,
+            Arc::clone(&cfg),
+            counters,
+            &io,
+            clock,
+            Arc::downgrade(&coord),
+            stop,
+        )
+        .unwrap();
+        let endpoint_rx = TestReceiver::new();
+        Arc::clone(&endpoint).add_downstream(endpoint_rx.clone());
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let key = PoolKey::from_authority(
+            Scheme::Https,
+            &Authority::parse_static("localhost").unwrap(),
+            Default::default(),
+            AlpnPreference::Http3Only,
+        );
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicUsize::new(0));
+        let mut other = ConnectionPool::new(cfg.pool).unwrap();
+        {
+            let mut state = coord.state.enter();
+            state.h3_v4 = Some(Arc::clone(&endpoint));
+            let issuing_pool = if valid { &mut state.pool } else { &mut other };
+            let MuxAcquireOutcome::ConnectNew(permit) =
+                issuing_pool.acquire_mux_stream(&key, coord.station.now(), |_| {})
+            else {
+                panic!("pool must grant its first permit");
+            };
+            state
+                .quic_pending_permits
+                .insert(9, (UdpFamily::V4, key.clone(), permit));
+            state.active_routes.insert(
+                9,
+                ActiveRoute::Quic {
+                    family: UdpFamily::V4,
+                    addrs: vec![addr],
+                },
+            );
+        }
+        let mut call = make_pending_call(9, addr, Arc::clone(&stopped), Arc::clone(&failed));
+        call.request.scheme = Some(Scheme::Https);
+        if valid {
+            call.method = CommunicationMethod::ClientStream;
+            let outbound = MpscQueue::<OutboundCmd>::with_pool(4, 1);
+            assert!(
+                outbound
+                    .producer()
+                    .offer(OutboundCmd::Reset {
+                        token: StreamToken::new(0, 9),
+                        error: ProtocolError::Canceled,
+                    })
+                    .is_ok()
+            );
+            call.outbound_rx = Some(outbound.consumer());
+            call.cancel_handle.cancel();
+            endpoint.post(QuicEvent::CallWake(9));
+        }
+        let handle = finish_h3_handshake(&endpoint, call);
+        drive_frames(coord.as_ref(), &coord_rx, 1);
+        let mux_id = {
+            let state = coord.state.enter();
+            assert!(
+                state.quic_pending_permits.is_empty(),
+                "activation must precede completion"
+            );
+            state
+                .quic_conns
+                .get(&(UdpFamily::V4, 1))
+                .and_then(|conn| conn.mux_id)
+        };
+        for _ in 0..3 {
+            drive_frames(endpoint.as_ref(), &endpoint_rx, 16);
+            drive_frames(coord.as_ref(), &coord_rx, 16);
+        }
+        let mut state = coord.state.enter();
+        assert!(!state.active_routes.contains_key(&9));
+        assert_eq!(failed.load(Ordering::Acquire), 1);
+        assert_eq!(stopped.load(Ordering::Acquire), 0);
+        if valid {
+            let MuxAcquireOutcome::Stream(next) =
+                state
+                    .pool
+                    .acquire_mux_stream(&key, coord.station.now(), |_| {})
+            else {
+                panic!("the canceled call must release the only stream slot");
+            };
+            assert_eq!(Some(next.conn_id()), mux_id);
+            assert!(
+                state
+                    .pool
+                    .release_mux_stream(next, coord.station.now())
+                    .is_none()
+            );
+        } else {
+            assert_eq!(state.pool.total_connections(), 0);
+            assert!(
+                closed(&endpoint, handle),
+                "the unregistered QUIC transport must close"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "http3")]

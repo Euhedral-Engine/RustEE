@@ -687,7 +687,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             return;
         }
         if let Err((returned_call, err)) =
-            self.open_h3_stream_local(state, handle, quic_conn_id, call)
+            self.open_h3_stream_local(state, handle, quic_conn_id, call, |_, _| {})
         {
             self.handle_h3_open_error(state, handle, quic_conn_id, returned_call, err);
         }
@@ -756,6 +756,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         handle: ConnectionHandle,
         quic_conn_id: u64,
         mut call: CallState,
+        publish_open: impl FnOnce(&QuicState<P>, bool),
     ) -> Result<(), (Box<CallState>, H3SendError)> {
         let call_id = call.call_id;
         let is_streaming = call.method.is_client_streaming();
@@ -804,29 +805,32 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                 }
                 Err(e) => Err(e),
             };
+        let opened = match open_res {
+            Ok(stream_id) => {
+                call.bytes_committed_to_wire = true;
+                state.streams.insert((handle.0, stream_id), call_id);
+                state.calls.insert(
+                    call_id,
+                    ActiveQuicCall {
+                        call,
+                        phase: QuicCallPhase::Active {
+                            handle,
+                            quic_conn_id,
+                            stream_id,
+                            accounting: BodyAccounting::unbounded(),
+                            pending_trailers: None,
+                        },
+                    },
+                );
+                Ok(())
+            }
+            Err(err) => Err((Box::new(call), err)),
+        };
+        // Generated events or a queued reset can finish this call.
+        publish_open(state, opened.is_ok());
         self.flush_h3_transmits(state, &mut tx);
         self.process_h3_events(state, &mut ev);
-
-        let stream_id = match open_res {
-            Ok(sid) => sid,
-            Err(err) => return Err((Box::new(call), err)),
-        };
-
-        call.bytes_committed_to_wire = true;
-        state.streams.insert((handle.0, stream_id), call_id);
-        state.calls.insert(
-            call_id,
-            ActiveQuicCall {
-                call,
-                phase: QuicCallPhase::Active {
-                    handle,
-                    quic_conn_id,
-                    stream_id,
-                    accounting: BodyAccounting::unbounded(),
-                    pending_trailers: None,
-                },
-            },
-        );
+        opened?;
 
         if is_streaming {
             self.drain_call_outbound(state, call_id);
@@ -1423,30 +1427,21 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                         continue;
                     };
                     state.live_handles.insert(handle.0);
-                    match self.open_h3_stream_local(state, handle, quic_conn_id, active.call) {
-                        Ok(()) => {
+                    if let Err((returned_call, err)) = self.open_h3_stream_local(
+                        state,
+                        handle,
+                        quic_conn_id,
+                        active.call,
+                        |state, stream_opened| {
                             state.post_coord(CoordEvent::QuicConnActivated {
                                 family: state.family,
                                 quic_conn_id,
                                 call_id,
-                                stream_opened: true,
+                                stream_opened,
                             });
-                        }
-                        Err((returned_call, err)) => {
-                            state.post_coord(CoordEvent::QuicConnActivated {
-                                family: state.family,
-                                quic_conn_id,
-                                call_id,
-                                stream_opened: false,
-                            });
-                            self.handle_h3_open_error(
-                                state,
-                                handle,
-                                quic_conn_id,
-                                returned_call,
-                                err,
-                            );
-                        }
+                        },
+                    ) {
+                        self.handle_h3_open_error(state, handle, quic_conn_id, returned_call, err);
                     }
                 }
                 H3EndpointEvent::ConnectionLost { handle, .. }
@@ -2131,3 +2126,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/client/h3.rs"]
+pub(super) mod tests;

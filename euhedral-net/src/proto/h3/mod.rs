@@ -2803,4 +2803,4 @@ impl H3EndpointCore {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/proto/h3.rs"]
-mod tests;
+pub(crate) mod tests;

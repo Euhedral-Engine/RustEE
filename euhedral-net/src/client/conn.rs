@@ -684,6 +684,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             let h2 = H2Conn::new(H2Role::Client, state.config.h2)
                 .expect("H2Config validated at startup");
             state.proto = TcpProto::Http2(Box::new(h2));
+            let method = call.method;
             match self.open_h2_stream_local(state, call) {
                 Ok(()) => {
                     state.post_coord(CoordEvent::TcpConnActivated {
@@ -692,6 +693,8 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                         call_id,
                         stream_opened: true,
                     });
+                    // The first I/O can return the call to the coordinator.
+                    self.drive_open_h2_stream(state, call_id, method);
                 }
                 Err((returned_call, err)) => {
                     state.post_coord(CoordEvent::TcpConnActivated {
@@ -866,8 +869,11 @@ impl<P: RetryPolicy> ClientConnSource<P> {
             });
             return;
         }
-        if let Err((returned_call, err)) = self.open_h2_stream_local(state, call) {
-            self.handle_h2_open_error(state, returned_call, err);
+        let call_id = call.call_id;
+        let method = call.method;
+        match self.open_h2_stream_local(state, call) {
+            Ok(()) => self.drive_open_h2_stream(state, call_id, method),
+            Err((returned_call, err)) => self.handle_h2_open_error(state, returned_call, err),
         }
     }
 
@@ -924,7 +930,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
 
     #[cfg(feature = "http2")]
     fn open_h2_stream_local(
-        self: &Arc<Self>,
+        &self,
         state: &mut ConnState<P>,
         call: CallState,
     ) -> Result<(), (Box<CallState>, H2SendError)> {
@@ -978,13 +984,22 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 accounting: BodyAccounting::unbounded(),
             },
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "http2")]
+    fn drive_open_h2_stream(
+        self: &Arc<Self>,
+        state: &mut ConnState<P>,
+        call_id: u64,
+        method: crate::frame::CommunicationMethod,
+    ) {
         Self::sample_call_conn_info(state, call_id);
-        if is_streaming {
+        if method.is_client_streaming() {
             self.drain_call_outbound(state, call_id);
         }
         self.flush_h2_to_tx_plain(state);
         self.drive_tcp_io(state);
-        Ok(())
     }
 
     #[cfg(feature = "http2")]
@@ -3504,4 +3519,4 @@ fn net_error_with_stage(err: NetError, stage: CallStage) -> NetError {
 
 #[cfg(test)]
 #[path = "../../tests/unit/client/conn.rs"]
-mod tests;
+pub(super) mod tests;
