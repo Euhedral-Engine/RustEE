@@ -272,22 +272,6 @@ macro_rules! partitioned_consumer {
                         .drain_while(consume, stop, limit),
                 )
             }
-
-            /// Removes every published element of every partition.
-            pub fn clear(self: $recv) {
-                for index in 0..self.consumers.len() {
-                    self.consumers[index].clear();
-                }
-            }
-
-            /// Removes every published element of one partition. Returns false for an invalid index.
-            pub fn clear_partition(self: $recv, partition: usize) -> bool {
-                let Some(consumer) = self.consumers.$get(partition) else {
-                    return false;
-                };
-                consumer.clear();
-                true
-            }
         }
     };
 }
@@ -296,6 +280,22 @@ partitioned_consumer!(Single, &mut Self, get_mut, as_mut_slice);
 partitioned_consumer!(Multi, &Self, get, as_slice);
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
+    /// Removes every published element of every partition.
+    pub fn clear(&mut self) {
+        for consumer in &mut self.consumers {
+            consumer.clear();
+        }
+    }
+
+    /// Clears a partition, returning false if its index is out of bounds.
+    pub fn clear_partition(&mut self, partition: usize) -> bool {
+        let Some(consumer) = self.consumers.get_mut(partition) else {
+            return false;
+        };
+        consumer.clear();
+        true
+    }
+
     /// The oldest published element of one partition, left in place.
     #[inline]
     pub fn peek_partition(&mut self, partition: usize) -> Option<&T> {
@@ -312,6 +312,18 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
 }
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
+    /// Clears every partition, or returns false without draining if any consumer is active.
+    pub fn clear(&self) -> bool {
+        Consumer::clear_all(&self.consumers)
+    }
+
+    /// Clears a partition, or returns false if its index is invalid or its consumer is active.
+    pub fn clear_partition(&self, partition: usize) -> bool {
+        self.consumers
+            .get(partition)
+            .is_some_and(Consumer::<T, Multi, S>::clear)
+    }
+
     /// Runs `look` on the oldest published element of one partition.
     #[inline]
     pub fn peek_partition_with<R>(

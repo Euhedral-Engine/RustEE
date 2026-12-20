@@ -998,3 +998,85 @@ fn an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper() {
     drop(queue.producer());
     drop(queue.consumer());
 }
+
+#[test]
+fn clearing_contended_partitions_leaves_every_partition_intact() {
+    let queue = PartitionedMpmcQueue::with_partitions(2, 4);
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    assert_eq!(producer.offer_to(0, 7), Ok(()));
+    assert_eq!(producer.offer_to(1, 9), Ok(()));
+
+    assert_eq!(
+        consumer.peek_partition_with(1, |value| {
+            assert!(!consumer.clear());
+            assert!(!consumer.clear_partition(1));
+            assert_eq!(consumer.poll_partition(1), None);
+            *value
+        }),
+        Some(9)
+    );
+
+    assert_eq!(consumer.peek_partition_with(0, |value| *value), Some(7));
+    assert_eq!(consumer.peek_partition_with(1, |value| *value), Some(9));
+    assert!(consumer.clear());
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn a_destructor_unwind_releases_every_partition_claim() {
+    struct Item {
+        value: u32,
+        unwind: bool,
+    }
+
+    impl Drop for Item {
+        fn drop(&mut self) {
+            assert!(!self.unwind, "the item destructor unwound");
+        }
+    }
+
+    let queue = PartitionedMpmcQueue::with_partitions(2, 4);
+    let producer = queue.producer();
+    let consumer = queue.consumer();
+    assert!(
+        producer
+            .offer_to(
+                0,
+                Item {
+                    value: 7,
+                    unwind: true
+                }
+            )
+            .is_ok()
+    );
+    assert!(
+        producer
+            .offer_to(
+                1,
+                Item {
+                    value: 9,
+                    unwind: false
+                }
+            )
+            .is_ok()
+    );
+
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| consumer.clear()));
+    assert!(failure.is_err());
+    assert_eq!(consumer.peek_partition_with(1, |item| item.value), Some(9));
+    assert!(
+        producer
+            .offer_to(
+                0,
+                Item {
+                    value: 11,
+                    unwind: false
+                }
+            )
+            .is_ok()
+    );
+    assert_eq!(consumer.peek_partition_with(0, |item| item.value), Some(11));
+    assert!(consumer.clear());
+    assert!(queue.is_empty());
+}

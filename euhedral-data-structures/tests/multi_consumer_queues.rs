@@ -240,13 +240,16 @@ macro_rules! multi_consumer_tests {
             }
 
             #[test]
-            #[should_panic(expected = "clear called from inside a consumer callback")]
-            fn clearing_from_inside_a_callback_panics_instead_of_deadlocking() {
+            fn clearing_from_inside_a_callback_refuses_without_removing_remaining_items() {
                 let queue = filled(4, 10);
                 let consumer = queue.consumer();
                 let same_handle = consumer.clone();
 
-                consumer.drain_all(|_| same_handle.clear());
+                assert_eq!(consumer.drain(|_| assert!(!same_handle.clear()), 1), 1);
+                assert_eq!(consumer.peek_with(|value| *value), Some(1));
+                assert_eq!(queue.size_long(), 9);
+                assert!(consumer.clear());
+                assert!(queue.is_empty());
             }
 
             #[test]
