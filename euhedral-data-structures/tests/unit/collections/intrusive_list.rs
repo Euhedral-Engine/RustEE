@@ -388,3 +388,12 @@ fn pop_front_and_pop_back_panic_on_mismatched_storage() {
     }));
     assert!(back_panic.is_err());
 }
+
+#[test]
+fn an_exhausted_list_id_source_stays_exhausted_after_unwinding() {
+    let next = AtomicU64::new(u64::MAX);
+    assert_eq!(next_list_id(&next), u64::MAX);
+
+    assert!(std::panic::catch_unwind(|| next_list_id(&next)).is_err());
+    assert!(std::panic::catch_unwind(|| next_list_id(&next)).is_err());
+}

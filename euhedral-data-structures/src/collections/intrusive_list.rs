@@ -14,11 +14,15 @@ const NO_OWNER: u64 = 0;
 /// Monotonic source of distinct non-zero identities for [`ListHead`].
 static NEXT_LIST_ID: AtomicU64 = AtomicU64::new(1);
 
-fn next_list_id() -> u64 {
+fn next_list_id(next: &AtomicU64) -> u64 {
     // Relaxed: list identities only need uniqueness across instances, not inter-thread ordering.
-    let id = NEXT_LIST_ID.fetch_add(1, Ordering::Relaxed);
-    assert!(id != NO_OWNER, "ListHead identity counter exhausted");
-    id
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+        if id == NO_OWNER {
+            return None;
+        }
+        Some(id.wrapping_add(1))
+    })
+    .expect("ListHead identity counter exhausted")
 }
 
 /// Indexed storage whose elements can be reached by dense `usize` slot index.
@@ -193,7 +197,7 @@ impl ListHead {
 
     fn ensure_id(&mut self) -> u64 {
         if self.id == NO_OWNER {
-            self.id = next_list_id();
+            self.id = next_list_id(&NEXT_LIST_ID);
         }
         self.id
     }
