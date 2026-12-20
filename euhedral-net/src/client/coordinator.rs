@@ -236,6 +236,10 @@ pub(crate) enum PoolConnRef {
     },
 }
 
+pub(super) fn activation_refused_error() -> NetError {
+    NetError::Connect(io::Error::other("connection pool refused activation"))
+}
+
 pub(crate) struct NewCallRequest {
     call_id: u64,
     method: CommunicationMethod,
@@ -462,6 +466,20 @@ enum ActiveRoute {
         family: UdpFamily,
         addrs: Vec<SocketAddr>,
     },
+    ActivationRefused(PoolConnRef),
+}
+
+impl ActiveRoute {
+    fn tracks(&self, conn: PoolConnRef) -> bool {
+        match (self, conn) {
+            (Self::Tcp { conn_id, .. }, PoolConnRef::Tcp(id)) => *conn_id == id,
+            #[cfg(feature = "http3")]
+            (Self::Quic { family, .. }, PoolConnRef::Quic { family: actual, .. }) => {
+                *family == actual
+            }
+            _ => false,
+        }
+    }
 }
 
 enum PendingPhase {
@@ -970,6 +988,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                         ep.post(QuicEvent::CallWake(call_id));
                     }
                 }
+                ActiveRoute::ActivationRefused(_) => {}
             }
             return;
         }
@@ -1003,6 +1022,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                         });
                     }
                 }
+                ActiveRoute::ActivationRefused(_) => {}
             }
             return;
         }
@@ -1498,13 +1518,13 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         #[allow(unused_variables)] sni_host: String,
     ) {
         let Some(lattice) = state.lattice.upgrade() else {
-            state.pool.abort_connect(permit);
+            let _ = state.pool.abort_connect(permit);
             self.finish_pending_call_error(state, call_id, NetError::ClientStopped);
             self.wake_next_waiter(state, &pool_key);
             return;
         };
         let Some(pending) = state.pending_calls.remove(&call_id) else {
-            state.pool.abort_connect(permit);
+            let _ = state.pool.abort_connect(permit);
             self.wake_next_waiter(state, &pool_key);
             return;
         };
@@ -1526,7 +1546,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         self.stop_source.add_component();
         if lattice.add_upstream(source.clone()).is_err() {
             self.stop_source.component_done();
-            state.pool.abort_connect(permit);
+            let _ = state.pool.abort_connect(permit);
             self.finish_owned_call_error(state, pending.call, NetError::ClientStopped);
             self.wake_next_waiter(state, &pool_key);
             return;
@@ -1668,13 +1688,21 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         #[cfg(feature = "http2")]
         if is_h2 {
             let peer_max = state.config.pool.max_h2_streams_per_conn;
-            let mux_id = state.pool.activate_mux(
+            let Ok(mux_id) = state.pool.activate_mux(
                 permit,
                 MuxProtocol::Http2,
                 PoolConnRef::Tcp(conn_id),
                 peer_max,
                 now,
-            );
+            ) else {
+                Self::mark_activation_refused(
+                    &mut state.active_routes,
+                    call_id,
+                    PoolConnRef::Tcp(conn_id),
+                );
+                live.source.post(ConnEvent::ActivationRefused { call_id });
+                return;
+            };
             live.mux_id = Some(mux_id);
             if stream_opened && let Some(lease) = state.pool.acquire_lease_on_mux(mux_id, now) {
                 live.h2_leases.insert(call_id, lease);
@@ -1682,13 +1710,49 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             self.wake_next_waiter(state, &pool_key);
             return;
         }
-        #[cfg(not(feature = "http2"))]
-        let _ = call_id;
-
-        let active = state
+        let Ok(active) = state
             .pool
-            .activate_h1(permit, PoolConnRef::Tcp(conn_id), now);
+            .activate_h1(permit, PoolConnRef::Tcp(conn_id), now)
+        else {
+            Self::mark_activation_refused(
+                &mut state.active_routes,
+                call_id,
+                PoolConnRef::Tcp(conn_id),
+            );
+            live.source.post(ConnEvent::ActivationRefused { call_id });
+            return;
+        };
         live.h1_active = Some(active);
+    }
+
+    fn mark_activation_refused(
+        routes: &mut BTreeMap<u64, ActiveRoute>,
+        call_id: u64,
+        conn: PoolConnRef,
+    ) {
+        if let Some(route) = routes.get_mut(&call_id)
+            && route.tracks(conn)
+        {
+            *route = ActiveRoute::ActivationRefused(conn);
+        }
+    }
+
+    /// A call can bounce back while the transport is processing the refusal.
+    fn resume_returned_call(
+        &self,
+        state: &mut CoordinatorState<P>,
+        conn: PoolConnRef,
+        call: CallState,
+    ) -> Option<CallState> {
+        if matches!(
+            state.active_routes.get(&call.call_id),
+            Some(ActiveRoute::ActivationRefused(refused)) if *refused == conn
+        ) {
+            state.active_routes.remove(&call.call_id);
+            self.finish_owned_call_error(state, call, activation_refused_error());
+            return None;
+        }
+        Some(call)
     }
 
     fn on_tcp_connect_failed(
@@ -1702,7 +1766,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
     ) {
         let pool_key = state.live_tcp_conns.get_mut(&conn_id).map(|live| {
             if let Some(permit) = live.connect_permit.take() {
-                state.pool.abort_connect(permit);
+                let _ = state.pool.abort_connect(permit);
             }
             live.pool_key.clone()
         });
@@ -1729,7 +1793,12 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                 .active_routes
                 .iter()
                 .filter_map(|(&cid, route)| match route {
-                    ActiveRoute::Tcp { conn_id: c, .. } if *c == conn_id => Some(cid),
+                    ActiveRoute::Tcp { conn_id: c, .. }
+                    | ActiveRoute::ActivationRefused(PoolConnRef::Tcp(c))
+                        if *c == conn_id =>
+                    {
+                        Some(cid)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1767,6 +1836,9 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         conn_id: u64,
         call: CallState,
     ) {
+        let Some(call) = self.resume_returned_call(state, PoolConnRef::Tcp(conn_id), call) else {
+            return;
+        };
         let call_id = call.call_id;
         let addrs = match state.active_routes.remove(&call_id) {
             Some(ActiveRoute::Tcp { addrs, .. }) => addrs,
@@ -1833,6 +1905,9 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         release: H1ReleaseKind,
         action: CallRestartAction,
     ) {
+        let Some(call) = self.resume_returned_call(state, PoolConnRef::Tcp(conn_id), call) else {
+            return;
+        };
         let call_id = call.call_id;
         state.active_routes.remove(&call_id);
         let pool_key = self.release_h1_pool_handle(state, conn_id, release);
@@ -1873,11 +1948,11 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                     response_keep_alive,
                     unread_empty,
                 ) {
-                    Ok(clean) => {
-                        if let Some(evicted) = state.pool.release_h1(clean, now) {
-                            self.close_evicted_conns(state, vec![evicted]);
-                        }
-                    }
+                    Ok(clean) => match state.pool.release_h1(clean, now) {
+                        Ok(Some(evicted)) => self.close_evicted_conns(state, [evicted]),
+                        Ok(None) => {}
+                        Err(_) => self.close_evicted_conns(state, [PoolConnRef::Tcp(conn_id)]),
+                    },
                     Err(dirty) => {
                         let _ = state.pool.close_dirty_h1(dirty);
                         if let Some(live) = state.live_tcp_conns.get(&conn_id) {
@@ -1902,6 +1977,9 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         call: CallState,
         retire: bool,
     ) {
+        let Some(call) = self.resume_returned_call(state, PoolConnRef::Tcp(conn_id), call) else {
+            return;
+        };
         let call_id = call.call_id;
         let addrs = match state.active_routes.remove(&call_id) {
             Some(ActiveRoute::Tcp { addrs, .. }) => addrs,
@@ -2002,6 +2080,9 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         call: CallState,
         action: CallRestartAction,
     ) {
+        let Some(call) = self.resume_returned_call(state, PoolConnRef::Tcp(conn_id), call) else {
+            return;
+        };
         let call_id = call.call_id;
         state.active_routes.remove(&call_id);
         let pool_key = self.release_h2_stream_lease(state, conn_id, call_id);
@@ -2041,7 +2122,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             .pool
             .evict_stale_h1(&pool_key, |r| *r == PoolConnRef::Tcp(conn_id), |_| {});
         if let Some(permit) = live.connect_permit.take() {
-            state.pool.abort_connect(permit);
+            let _ = state.pool.abort_connect(permit);
         }
         if let Some(active) = live.h1_active.take() {
             let dirty = active.into_dirty_close(DirtyH1Reason::IoOrProtocolError);
@@ -2130,7 +2211,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         let ep = match self.ensure_quic_source(state, family) {
             Ok(ep) => ep,
             Err(err) => {
-                state.pool.abort_connect(permit);
+                let _ = state.pool.abort_connect(permit);
                 self.handle_transport_failure(
                     state,
                     call_id,
@@ -2144,7 +2225,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             }
         };
         let Some(pending) = state.pending_calls.remove(&call_id) else {
-            state.pool.abort_connect(permit);
+            let _ = state.pool.abort_connect(permit);
             self.wake_next_waiter(state, &pool_key);
             return;
         };
@@ -2229,11 +2310,17 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         stream_opened: bool,
     ) {
         let now = self.station.now();
-        let Some((_, pool_key, permit)) = state.quic_pending_permits.remove(&call_id) else {
+        let std::collections::btree_map::Entry::Occupied(pending) =
+            state.quic_pending_permits.entry(call_id)
+        else {
             return;
         };
+        if pending.get().0 != family {
+            return;
+        }
+        let (_, pool_key, permit) = pending.remove();
         let peer_max = state.config.pool.max_h3_streams_per_conn;
-        let mux_id = state.pool.activate_mux(
+        let Ok(mux_id) = state.pool.activate_mux(
             permit,
             MuxProtocol::Http3,
             PoolConnRef::Quic {
@@ -2242,7 +2329,24 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             },
             peer_max,
             now,
-        );
+        ) else {
+            Self::mark_activation_refused(
+                &mut state.active_routes,
+                call_id,
+                PoolConnRef::Quic {
+                    family,
+                    quic_conn_id,
+                },
+            );
+            if let Some(ep) = quic_source_ref(state, family) {
+                ep.post(QuicEvent::ActivationRefused {
+                    quic_conn_id,
+                    call_id,
+                });
+            }
+            self.wake_next_waiter(state, &pool_key);
+            return;
+        };
         let mut leases = BTreeMap::new();
         if stream_opened && let Some(lease) = state.pool.acquire_lease_on_mux(mux_id, now) {
             leases.insert(call_id, lease);
@@ -2273,7 +2377,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             .quic_pending_permits
             .remove(&call_id)
             .map(|(_, key, permit)| {
-                state.pool.abort_connect(permit);
+                let _ = state.pool.abort_connect(permit);
                 key
             });
         if let Some(call_box) = call {
@@ -2313,6 +2417,16 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         call: CallState,
         retire: bool,
     ) {
+        let Some(call) = self.resume_returned_call(
+            state,
+            PoolConnRef::Quic {
+                family,
+                quic_conn_id,
+            },
+            call,
+        ) else {
+            return;
+        };
         let call_id = call.call_id;
         let addrs = match state.active_routes.remove(&call_id) {
             Some(ActiveRoute::Quic { addrs, .. }) => addrs,
@@ -2428,6 +2542,16 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         call: CallState,
         action: CallRestartAction,
     ) {
+        let Some(call) = self.resume_returned_call(
+            state,
+            PoolConnRef::Quic {
+                family,
+                quic_conn_id,
+            },
+            call,
+        ) else {
+            return;
+        };
         let call_id = call.call_id;
         state.active_routes.remove(&call_id);
         let pool_key = self.release_quic_stream_lease(state, family, quic_conn_id, call_id);
@@ -2457,7 +2581,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             .collect();
         for cid in pending_ids {
             if let Some((_, key, permit)) = state.quic_pending_permits.remove(&cid) {
-                state.pool.abort_connect(permit);
+                let _ = state.pool.abort_connect(permit);
                 wake_keys.push(key);
             }
             self.cancel_deadline(state, cid);
@@ -2486,6 +2610,11 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             .iter()
             .filter_map(|(&cid, route)| match route {
                 ActiveRoute::Quic { family: f, .. } if *f == family => Some(cid),
+                ActiveRoute::ActivationRefused(PoolConnRef::Quic { family: f, .. })
+                    if *f == family =>
+                {
+                    Some(cid)
+                }
                 _ => None,
             })
             .collect();
@@ -2819,7 +2948,11 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         );
     }
 
-    fn close_evicted_conns(&self, state: &mut CoordinatorState<P>, evicted: Vec<PoolConnRef>) {
+    fn close_evicted_conns(
+        &self,
+        state: &mut CoordinatorState<P>,
+        evicted: impl IntoIterator<Item = PoolConnRef>,
+    ) {
         for conn_ref in evicted {
             match conn_ref {
                 PoolConnRef::Tcp(conn_id) => {

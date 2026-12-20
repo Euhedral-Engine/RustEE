@@ -34,7 +34,9 @@ use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3SendE
 use crate::station::{Drive, Station};
 use crate::timeouts::Timer;
 
-use super::coordinator::{ClientCoordinator, ClientStopSource, CoordEvent};
+use super::coordinator::{
+    ClientCoordinator, ClientStopSource, CoordEvent, activation_refused_error,
+};
 use super::delivery::{
     CallRestartAction, CallState, RedirectStep, ResponseDelivery, ResponseRetryStep,
     clone_net_error_lossy, evaluate_redirect_for_call, evaluate_response_retry_for_call, raw_sock,
@@ -96,6 +98,10 @@ pub(crate) enum QuicEvent {
     CancelCall {
         call_id: u64,
         deadline: bool,
+    },
+    ActivationRefused {
+        quic_conn_id: u64,
+        call_id: u64,
     },
     CloseConnection(u64),
     Stop,
@@ -452,6 +458,17 @@ impl<P: RetryPolicy> Drive for ClientQuicSource<P> {
             QuicEvent::CallWake(call_id) => self.on_call_wake(&mut state, call_id),
             QuicEvent::CancelCall { call_id, deadline } => {
                 self.on_cancel_call(&mut state, call_id, deadline);
+            }
+            QuicEvent::ActivationRefused {
+                quic_conn_id,
+                call_id,
+            } => {
+                if state.calls.get(&call_id).is_some_and(|active| {
+                    matches!(active.phase, QuicCallPhase::Active { quic_conn_id: id, .. } if id == quic_conn_id)
+                }) {
+                    self.cancel_quic_call(&mut state, call_id, activation_refused_error());
+                }
+                self.on_close_connection(&mut state, quic_conn_id);
             }
             QuicEvent::CloseConnection(quic_conn_id) => {
                 self.on_close_connection(&mut state, quic_conn_id);
