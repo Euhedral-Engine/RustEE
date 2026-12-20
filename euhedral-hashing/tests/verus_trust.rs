@@ -307,6 +307,10 @@ fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
         "use vstd::invariant::{InvariantPredicate, OpenInvariantCredit};\n",
         "use vstd::invariant::*;\n",
         "use vstd;\n",
+        "use vstd::resource::frac::*;\n",
+        "use vstd::seq_lib::lemma_seq_skip_contains;\n",
+        "use vstd::std_specs::cmp::ExPartialEq;\n",
+        "use vstd::std_specs::iter::ExDoubleEndedIterator;\n",
         "struct_with_invariants! { pub struct S {} }\n",
         "fn f() { atomic_with_ghost!(a => load(); ghost g => {}); }\n",
     ] {
@@ -315,6 +319,11 @@ fn a_proven_file_outside_the_exempt_folder_names_only_listed_vstd_paths() {
     let listed = "use vstd::prelude::*;\nuse vstd::invariant::InvariantPredicate;\n\
                   type K = vstd::tokens::InstanceId;\n";
     assert_eq!(proven_file(listed), Vec::<String>::new());
+    let listed_for_list = "use vstd::resource::frac::FracGhost;\n\
+                           use vstd::seq_lib::lemma_seq_take_contains;\n\
+                           use vstd::std_specs::cmp::PartialEqSpecImpl;\n\
+                           use vstd::std_specs::iter::DoubleEndedIteratorSpecImpl;\n";
+    assert_eq!(proven_file(listed_for_list), Vec::<String>::new());
     let exempt = Source {
         path: format!("{VSTD_EXEMPT}lib.rs"),
         member: "c".to_owned(),

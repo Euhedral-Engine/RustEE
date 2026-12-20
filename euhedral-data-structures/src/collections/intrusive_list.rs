@@ -1,45 +1,137 @@
+// verus: proven
 //! Intrusive index-based doubly-linked list operating over a [`Slab`] or slice.
 
 use std::mem::swap;
 use std::sync::Arc;
+use vstd::prelude::*;
+use vstd::resource::frac::FracGhost;
+
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
 
 use super::Slab;
+use super::vec_support::vec_as_mut_slice;
+use trusted::same_allocation;
+
+mod debug;
+mod trusted;
+
+#[cfg(verus_keep_ghost)]
+use super::verus::intrusive_list::{no_repeated_slots, scan, scan_properties};
+
+verus! {
 
 /// Sentinel stored in [`ListLink`] when a node is not linked into any list.
 const UNLINKED: usize = usize::MAX;
 /// Sentinel marking the absent predecessor of a list head or successor of a list tail.
-const NONE: usize = usize::MAX - 1;
-#[derive(Clone, Debug)]
-struct ListIdentity(Arc<()>);
+pub(super) const NONE: usize = usize::MAX - 1;
+struct ListStamp {
+    #[allow(dead_code, reason = "the identity resource is only used in proofs")]
+    authority: Tracked<FracGhost<()>>,
+}
+
+impl ListStamp {
+    #[verifier::type_invariant]
+    spec fn live_resource(&self) -> bool {
+        self.authority@.frac() == 1real / 4real
+    }
+}
+
+pub(super) struct ListIdentity(Arc<ListStamp>);
+
+impl Clone for ListIdentity {
+    fn clone(&self) -> (copy: Self)
+        ensures copy == *self,
+    {
+        Self(self.0.clone())
+    }
+}
+
 
 impl PartialEq for ListIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+    fn eq(&self, other: &Self) -> (same: bool)
+        ensures same == (*self == *other),
+    {
+        same_allocation(&self.0, &other.0)
     }
 }
 
 impl Eq for ListIdentity {}
+
+impl ListIdentity {
+    spec fn generation(&self) -> Loc {
+        self.0.authority@.id()
+    }
+
+    fn allocate(authority: Tracked<FracGhost<()>>) -> (identity: Self)
+        requires authority@.frac() == 1real / 4real,
+        ensures identity.generation() == authority@.id(),
+    {
+        Self(Arc::new(ListStamp { authority }))
+    }
+}
+
+/// Describes the field selected by a list operation in an arbitrary stored item.
+#[verifier::reject_recursive_types(T)]
+pub ghost struct LinkProjection<T> {
+    pub read: spec_fn(T) -> ListLink,
+    pub write: spec_fn(T, ListLink) -> T,
+}
 
 /// Indexed storage whose elements can be reached by dense `usize` slot index.
 ///
 /// Implemented for [`Slab<T>`](super::Slab), `[T]`, and `Vec<T>`.
 ///
 /// During a list operation, each slot must consistently identify the same item and distinct
-/// occupied slots must identify distinct items. A list's link accessor must consistently select
-/// the same link in each item and leave its ownership and neighbors unchanged.
+/// occupied slots must identify distinct items. A mutable borrow writes back to that slot, leaving
+/// other slots and the set of occupied indices unchanged.
+///
+/// A list's link accessor must return normally, consistently select the same link in each item,
+/// and leave the item unchanged apart from writes through the returned borrow.
 pub trait SlotStore {
     /// Element type stored in each slot.
     type Item;
 
+    /// Slots in index order, including vacancies.
+    spec fn slots(&self) -> Seq<Option<Self::Item>>;
+
+    /// Storage whose slots support repeatable exclusive borrowing.
+    spec fn valid_slots(&self) -> bool;
+
     /// Returns a reference to the element at `index`, or `None` if vacant or out of bounds.
-    fn get_slot(&self, index: usize) -> Option<&Self::Item>;
+    fn get_slot(&self, index: usize) -> (value: Option<&Self::Item>)
+        ensures
+            match value {
+                Some(item) => index < self.slots().len() && self.slots()[index as int] == Some(*item),
+                None => index >= self.slots().len() || self.slots()[index as int] is None,
+            },
+    ;
 
     /// Returns a mutable reference to the element at `index`, or `None` if vacant or out of bounds.
-    fn get_slot_mut(&mut self, index: usize) -> Option<&mut Self::Item>;
+    fn get_slot_mut(&mut self, index: usize) -> (value: Option<&mut Self::Item>)
+        requires old(self).valid_slots(),
+        ensures
+            final(self).valid_slots(),
+            match value {
+                Some(item) => index < old(self).slots().len()
+                    && old(self).slots()[index as int] == Some(*item)
+                    && final(self).slots() == old(self).slots().update(index as int, Some(*final(item))),
+                None => (index >= old(self).slots().len() || old(self).slots()[index as int] is None)
+                    && final(self).slots() == old(self).slots(),
+            },
+    ;
 }
 
 impl<T> SlotStore for Slab<T> {
     type Item = T;
+
+    open spec fn slots(&self) -> Seq<Option<T>> {
+        self.slots_model()
+    }
+
+    open spec fn valid_slots(&self) -> bool {
+        self.well_formed()
+    }
 
     #[inline]
     fn get_slot(&self, index: usize) -> Option<&T> {
@@ -55,6 +147,12 @@ impl<T> SlotStore for Slab<T> {
 impl<T> SlotStore for [T] {
     type Item = T;
 
+    open spec fn slots(&self) -> Seq<Option<T>> {
+        self@.map_values(|item: T| Some(item))
+    }
+
+    open spec fn valid_slots(&self) -> bool { true }
+
     #[inline]
     fn get_slot(&self, index: usize) -> Option<&T> {
         self.get(index)
@@ -62,22 +160,67 @@ impl<T> SlotStore for [T] {
 
     #[inline]
     fn get_slot_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.get_mut(index)
+        let ghost before = self@;
+        match self.get_mut(index) {
+            Some(item) => {
+                proof {
+                    let updated = before.update(index as int, *final(item));
+                    assert(updated.map_values(|value: T| Some(value)) =~=
+                        before.map_values(|value: T| Some(value)).update(index as int, Some(*final(item))));
+                }
+                Some(item)
+            },
+            None => None,
+        }
     }
 }
 
 impl<T> SlotStore for Vec<T> {
     type Item = T;
 
+    open spec fn slots(&self) -> Seq<Option<T>> {
+        self@.map_values(|item: T| Some(item))
+    }
+
+    open spec fn valid_slots(&self) -> bool { true }
+
     #[inline]
     fn get_slot(&self, index: usize) -> Option<&T> {
-        self.as_slice().get(index)
+        self.as_slice().get_slot(index)
     }
 
     #[inline]
     fn get_slot_mut(&mut self, index: usize) -> Option<&mut T> {
-        self.as_mut_slice().get_mut(index)
+        vec_as_mut_slice(self).get_slot_mut(index)
     }
+}
+
+#[inline]
+fn selected_link<'a, S, F>(
+    store: &'a mut S,
+    index: usize,
+    select: &mut F,
+    Ghost(projection): Ghost<LinkProjection<S::Item>>,
+) -> (result: Option<&'a mut ListLink>)
+where
+    S: SlotStore + ?Sized,
+    F: FnMut(&mut S::Item) -> &mut ListLink,
+    requires old(store).valid_slots(), projection.selects(*old(select)),
+    ensures
+        final(store).valid_slots(),
+        projection.selects(*final(select)),
+        match result {
+            Some(link) => projection.at(old(store).slots(), index) == Some(*link)
+                && index < old(store).slots().len()
+                && old(store).slots()[index as int] is Some
+                && final(store).slots() == projection.set(old(store).slots(), index, *final(link)),
+            None => projection.at(old(store).slots(), index) is None
+                && final(store).slots() == old(store).slots(),
+        },
+{
+    proof { reveal(LinkProjection::selects); }
+    let item = store.get_slot_mut(index)?;
+    Some(select(item))
 }
 
 /// Intrusive doubly-linked list pointers embedded inside a node stored in a [`SlotStore`].
@@ -87,22 +230,62 @@ impl<T> SlotStore for Vec<T> {
 ///
 /// `ListLink` is intentionally neither `Copy` nor `Clone` so linked pointers cannot be duplicated
 /// accidentally across slots.
-#[derive(Debug, PartialEq, Eq)]
 pub struct ListLink {
     prev: usize,
     next: usize,
     owner: Option<ListIdentity>,
 }
 
+
+impl PartialEq for ListLink {
+    fn eq(&self, other: &Self) -> (same: bool)
+        ensures same == (*self == *other),
+    {
+        self.prev == other.prev && self.next == other.next && match (&self.owner, &other.owner) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ListLink {}
+
 impl Default for ListLink {
-    fn default() -> Self {
+    fn default() -> (link: Self)
+        ensures link == ListLink::unlinked(),
+    {
         Self::new()
     }
 }
 
 impl ListLink {
+    pub closed spec fn unlinked() -> Self {
+        Self { prev: UNLINKED, next: UNLINKED, owner: None }
+    }
+
+    pub(super) closed spec fn link_before(&self) -> usize { self.prev }
+
+    pub(super) closed spec fn link_after(&self) -> usize { self.next }
+
+    pub(super) closed spec fn owned_by(&self, owner: ListIdentity) -> bool { self.owner == Some(owner) }
+
+    pub closed spec fn spec_is_linked(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    pub closed spec fn spec_prev(&self) -> Option<usize> {
+        if self.prev >= NONE { None } else { Some(self.prev) }
+    }
+
+    pub closed spec fn spec_next(&self) -> Option<usize> {
+        if self.next >= NONE { None } else { Some(self.next) }
+    }
+
     /// Creates an unlinked `ListLink`.
-    pub const fn new() -> Self {
+    pub const fn new() -> (link: Self)
+        ensures link == Self::unlinked(),
+    {
         Self {
             prev: UNLINKED,
             next: UNLINKED,
@@ -112,13 +295,17 @@ impl ListLink {
 
     /// Returns `true` if this link is currently part of a list.
     #[inline]
-    pub const fn is_linked(&self) -> bool {
+    pub const fn is_linked(&self) -> (linked: bool)
+        ensures linked == self.spec_is_linked(),
+    {
         self.owner.is_some()
     }
 
     /// Returns the slot index of the predecessor node, or `None` if unlinked or at the head.
     #[inline]
-    pub const fn prev(&self) -> Option<usize> {
+    pub const fn prev(&self) -> (slot: Option<usize>)
+        ensures slot == self.spec_prev(),
+    {
         if self.prev >= NONE {
             None
         } else {
@@ -128,7 +315,9 @@ impl ListLink {
 
     /// Returns the slot index of the successor node, or `None` if unlinked or at the tail.
     #[inline]
-    pub const fn next(&self) -> Option<usize> {
+    pub const fn next(&self) -> (slot: Option<usize>)
+        ensures slot == self.spec_next(),
+    {
         if self.next >= NONE {
             None
         } else {
@@ -137,7 +326,19 @@ impl ListLink {
     }
 
     #[inline]
-    fn detach(&mut self) -> Option<ListIdentity> {
+    fn belongs_to(&self, id: &ListIdentity) -> (belongs: bool)
+        ensures belongs == (self.owner == Some(*id)),
+    {
+        match &self.owner {
+            Some(owner) => owner == id,
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn detach(&mut self) -> (owner: Option<ListIdentity>)
+        ensures owner == old(self).owner, *final(self) == Self::unlinked(),
+    {
         self.prev = UNLINKED;
         self.next = UNLINKED;
         self.owner.take()
@@ -169,34 +370,73 @@ impl ListLink {
 ///   linked nodes.
 ///
 /// Plain single-owner structure: all mutations require `&mut self`.
-#[derive(Debug, PartialEq, Eq)]
 pub struct ListHead {
     head: usize,
     tail: usize,
     len: usize,
     id: ListIdentity,
+    #[allow(dead_code, reason = "the recorded order is only used in proofs")]
+    order: Ghost<Seq<usize>>,
+    #[allow(dead_code, reason = "the identity resource is only used in proofs")]
+    authority: Tracked<FracGhost<()>>,
 }
 
+
+impl PartialEq for ListHead {
+    fn eq(&self, other: &Self) -> (same: bool)
+        ensures same == self.spec_eq(other),
+    {
+        self.head == other.head && self.tail == other.tail && self.len == other.len && self.id == other.id
+    }
+}
+
+impl Eq for ListHead {}
+
 impl Default for ListHead {
-    fn default() -> Self {
+    fn default() -> (list: Self)
+        ensures list.spec_front() == None, list.spec_back() == None, list.spec_len() == 0, list.order().len() == 0,
+    {
         Self::new()
     }
 }
 
 impl ListHead {
+    pub closed spec fn spec_eq(&self, other: &Self) -> bool {
+        self.head == other.head && self.tail == other.tail && self.len == other.len && self.id == other.id
+    }
+
+    #[verifier::type_invariant]
+    closed spec fn owns_identity(&self) -> bool {
+        self.authority@.id() == self.id.generation() && self.authority@.frac() == 3real / 4real
+    }
+
     /// Creates an empty list head with its own identity.
-    pub fn new() -> Self {
+    pub fn new() -> (list: Self)
+        ensures list.spec_front() == None, list.spec_back() == None, list.spec_len() == 0, list.order().len() == 0,
+    {
+        // The Arc retains part of the identity after the head drops. A head's share is exclusive.
+        let tracked mut authority = FracGhost::new(());
+        let tracked shared_authority = authority.split_to(1real / 4real);
         Self {
             head: NONE,
             tail: NONE,
             len: 0,
-            id: ListIdentity(Arc::new(())),
+            id: ListIdentity::allocate(Tracked(shared_authority)),
+            order: Ghost(Seq::empty()),
+            authority: Tracked(authority),
         }
+    }
+
+    /// The linked slot indices in order from front to back.
+    pub closed spec fn order(&self) -> Seq<usize> {
+        self.order@
     }
 
     /// Returns the slot index at the front of the list, or `None` if empty.
     #[inline]
-    pub const fn front(&self) -> Option<usize> {
+    pub const fn front(&self) -> (slot: Option<usize>)
+        ensures slot == self.spec_front(),
+    {
         if self.head == NONE {
             None
         } else {
@@ -206,7 +446,9 @@ impl ListHead {
 
     /// Returns the slot index at the back of the list, or `None` if empty.
     #[inline]
-    pub const fn back(&self) -> Option<usize> {
+    pub const fn back(&self) -> (slot: Option<usize>)
+        ensures slot == self.spec_back(),
+    {
         if self.tail == NONE {
             None
         } else {
@@ -216,317 +458,860 @@ impl ListHead {
 
     /// Returns the number of linked nodes.
     #[inline]
-    pub const fn len(&self) -> usize {
+    pub const fn len(&self) -> (len: usize)
+        ensures len == self.spec_len(),
+    {
         self.len
     }
 
     /// Returns `true` if the list contains no nodes.
     #[inline]
-    pub const fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> (empty: bool)
+        ensures empty == (self.spec_len() == 0),
+    {
         self.len == 0
     }
 
+    pub closed spec fn spec_front(&self) -> Option<usize> {
+        if self.head == NONE { None } else { Some(self.head) }
+    }
+
+    pub closed spec fn spec_back(&self) -> Option<usize> {
+        if self.tail == NONE { None } else { Some(self.tail) }
+    }
+
+    pub closed spec fn spec_len(&self) -> usize {
+        self.len
+    }
+}
+
+} // verus!
+
+verus! {
+
+impl ListHead {
+    pub closed spec fn push_state<T>(
+        &self,
+        previous: &Self,
+        before: Seq<Option<T>>,
+        after: Seq<Option<T>>,
+        projection: LinkProjection<T>,
+        slot: usize,
+        back: bool,
+        pushed: bool,
+    ) -> bool {
+        let end = if back { previous.tail } else { previous.head };
+        let neighbor = projection.at(before, end);
+        let candidate = projection.at(before, slot);
+        let expected = slot < NONE && previous.len < usize::MAX
+            && candidate is Some && candidate->0.owner is None
+            && (end == NONE || (neighbor is Some && neighbor->0.owner == Some(previous.id)
+                && (if back { neighbor->0.next } else { neighbor->0.prev }) == NONE));
+        &&& pushed == expected
+        &&& if pushed {
+            let with_neighbor = if end == NONE { before } else {
+                let neighbor = neighbor->0;
+                projection.set(before, end, if back {
+                    ListLink { next: slot, ..neighbor }
+                } else {
+                    ListLink { prev: slot, ..neighbor }
+                })
+            };
+            let candidate = ListLink {
+                prev: if back { end } else { NONE },
+                next: if back { NONE } else { end },
+                owner: Some(previous.id),
+            };
+            &&& self.id == previous.id
+            &&& self.len == previous.len + 1
+            &&& self.head == if !back || end == NONE { slot } else { previous.head }
+            &&& self.tail == if back || end == NONE { slot } else { previous.tail }
+            &&& self.order() == if back { previous.order().push(slot) } else { seq![slot] + previous.order() }
+            &&& after == projection.set(with_neighbor, slot, candidate)
+        } else {
+            *self == *previous && before == after
+        }
+    }
+
+}
+
+} // verus!
+
+#[verus_verify]
+impl ListHead {
     /// Appends `slot` to the back of the list.
     ///
-    /// Returns `true` if inserted, or `false` without mutating the list if `slot` is absent,
-    /// already linked, out of the valid index range (`< usize::MAX - 1`), or the current
-    /// tail does not match `store`.
+    /// Returns `false` with the list and its slots unchanged if the slot is absent, already
+    /// linked, or out of range, or if the current tail does not match the store.
     #[inline]
+    #[verus_spec(pushed =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(),
+            final(self).push_state(old(self), old(store).slots(), final(store).slots(), projection, slot, true, pushed),
+    )]
     pub fn push_back<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
         slot: usize,
         link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
+        proof_with! { Ghost(projection) }
         self.link_back(store, slot, None, link)
     }
 
     #[inline]
-    fn link_back<S: SlotStore + ?Sized>(
+    #[verus_spec(pushed =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+            owner is None || owner == Some(old(self).id),
+        ensures final(store).valid_slots(),
+            final(self).push_state(old(self), old(store).slots(), final(store).slots(), projection, slot, true, pushed),
+    )]
+    fn link_back<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
         &mut self,
         store: &mut S,
         slot: usize,
         owner: Option<ListIdentity>,
-        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
+        mut link: F,
     ) -> bool {
-        if slot >= NONE {
+        proof! {
+            use_type_invariant(&*self);
+            projection.selector_is_field(link);
+        }
+        if slot >= NONE || self.len == usize::MAX {
             return false;
         }
-        let Some(node) = store.get_slot_mut(slot) else {
+        let Some(node_link) =
+            verus_exec_expr!(selected_link(store, slot, &mut link, Ghost(projection)))
+        else {
             return false;
         };
-        let node_link = link(node);
+        proof! { projection.restore(old(store).slots(), slot); }
         if node_link.is_linked() {
             return false;
         }
-        let old_tail = self.tail;
-        if old_tail == NONE {
+        let end = self.tail;
+        if end == NONE {
             node_link.prev = NONE;
             node_link.next = NONE;
-            node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
+            node_link.owner = Some(match owner {
+                Some(owner) => owner,
+                None => self.id.clone(),
+            });
             self.head = slot;
             self.tail = slot;
             self.len += 1;
+            proof! { self.order = Ghost(self.order().push(slot)); }
             return true;
         }
-        let Some(tail_node) = store.get_slot_mut(old_tail) else {
+        let Some(end_link) =
+            verus_exec_expr!(selected_link(store, end, &mut link, Ghost(projection)))
+        else {
             return false;
         };
-        let tail_link = link(tail_node);
-        if tail_link.owner.as_ref() != Some(&self.id) || tail_link.next != NONE {
+        proof! { projection.restore(old(store).slots(), end); }
+        if !end_link.belongs_to(&self.id) || end_link.next != NONE {
             return false;
         }
-        tail_link.next = slot;
-        let Some(node) = store.get_slot_mut(slot) else {
+        end_link.next = slot;
+        let Some(node_link) =
+            verus_exec_expr!(selected_link(store, slot, &mut link, Ghost(projection)))
+        else {
+            proof! { assert(false); }
             return false;
         };
-        let node_link = link(node);
-        node_link.prev = old_tail;
+        node_link.prev = end;
         node_link.next = NONE;
-        node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
+        node_link.owner = Some(match owner {
+            Some(owner) => owner,
+            None => self.id.clone(),
+        });
         self.tail = slot;
         self.len += 1;
+        proof! { self.order = Ghost(self.order().push(slot)); }
         true
     }
 
     /// Prepends `slot` to the front of the list.
     ///
-    /// Returns `true` if inserted, or `false` without mutating the list if `slot` is absent,
-    /// already linked, out of the valid index range (`< usize::MAX - 1`), or the current
-    /// head does not match `store`.
+    /// Returns `false` with the list and its slots unchanged if the slot is absent, already
+    /// linked, or out of range, or if the current head does not match the store.
     #[inline]
+    #[verus_spec(pushed =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(),
+            final(self).push_state(old(self), old(store).slots(), final(store).slots(), projection, slot, false, pushed),
+    )]
     pub fn push_front<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
         slot: usize,
         link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
+        proof_with! { Ghost(projection) }
         self.link_front(store, slot, None, link)
     }
 
     #[inline]
-    fn link_front<S: SlotStore + ?Sized>(
+    #[verus_spec(pushed =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+            owner is None || owner == Some(old(self).id),
+        ensures final(store).valid_slots(),
+            final(self).push_state(old(self), old(store).slots(), final(store).slots(), projection, slot, false, pushed),
+    )]
+    fn link_front<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
         &mut self,
         store: &mut S,
         slot: usize,
         owner: Option<ListIdentity>,
-        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
+        mut link: F,
     ) -> bool {
-        if slot >= NONE {
+        proof! {
+            use_type_invariant(&*self);
+            projection.selector_is_field(link);
+        }
+        if slot >= NONE || self.len == usize::MAX {
             return false;
         }
-        let Some(node) = store.get_slot_mut(slot) else {
+        let Some(node_link) =
+            verus_exec_expr!(selected_link(store, slot, &mut link, Ghost(projection)))
+        else {
             return false;
         };
-        let node_link = link(node);
+        proof! { projection.restore(old(store).slots(), slot); }
         if node_link.is_linked() {
             return false;
         }
-        let old_head = self.head;
-        if old_head == NONE {
+        let end = self.head;
+        if end == NONE {
             node_link.prev = NONE;
             node_link.next = NONE;
-            node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
+            node_link.owner = Some(match owner {
+                Some(owner) => owner,
+                None => self.id.clone(),
+            });
             self.head = slot;
             self.tail = slot;
             self.len += 1;
+            proof! { self.order = Ghost(seq![slot] + self.order()); }
             return true;
         }
-        let Some(head_node) = store.get_slot_mut(old_head) else {
+        let Some(end_link) =
+            verus_exec_expr!(selected_link(store, end, &mut link, Ghost(projection)))
+        else {
             return false;
         };
-        let head_link = link(head_node);
-        if head_link.owner.as_ref() != Some(&self.id) || head_link.prev != NONE {
+        proof! { projection.restore(old(store).slots(), end); }
+        if !end_link.belongs_to(&self.id) || end_link.prev != NONE {
             return false;
         }
-        head_link.prev = slot;
-        let Some(node) = store.get_slot_mut(slot) else {
+        end_link.prev = slot;
+        let Some(node_link) =
+            verus_exec_expr!(selected_link(store, slot, &mut link, Ghost(projection)))
+        else {
+            proof! { assert(false); }
             return false;
         };
-        let node_link = link(node);
+        node_link.next = end;
         node_link.prev = NONE;
-        node_link.next = old_head;
-        node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
+        node_link.owner = Some(match owner {
+            Some(owner) => owner,
+            None => self.id.clone(),
+        });
         self.head = slot;
         self.len += 1;
+        proof! { self.order = Ghost(seq![slot] + self.order()); }
         true
     }
+}
 
+verus! {
+
+impl ListHead {
+    spec fn may_detach<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>, slot: usize) -> bool {
+        let node = projection.at(slots, slot);
+        let current = node->0;
+        let previous = projection.at(slots, current.prev);
+        let next = projection.at(slots, current.next);
+        &&& self.len > 0 && slot < NONE && node is Some && current.owner == Some(self.id)
+        &&& (current.prev == NONE) == (self.head == slot)
+        &&& (current.next == NONE) == (self.tail == slot)
+        &&& self.len as int >= 1int + (if current.prev != NONE { 1int } else { 0int }) + (if current.next != NONE { 1int } else { 0int })
+        &&& current.prev != NONE ==> previous is Some && previous->0.owner == Some(self.id) && previous->0.next == slot
+        &&& current.next != NONE ==> next is Some && next->0.owner == Some(self.id) && next->0.prev == slot
+    }
+
+    spec fn detach_slots<T>(slots: Seq<Option<T>>, projection: LinkProjection<T>, slot: usize) -> Seq<Option<T>> {
+        let current = projection.at(slots, slot)->0;
+        let prev = current.prev;
+        let next = current.next;
+        let with_prev = if prev == NONE { slots } else {
+            projection.set(slots, prev, ListLink { next, ..projection.at(slots, prev)->0 })
+        };
+        let with_next = if next == NONE { with_prev } else {
+            projection.set(with_prev, next, ListLink { prev, ..projection.at(with_prev, next)->0 })
+        };
+        projection.set(with_next, slot, ListLink::unlinked())
+    }
+
+    spec fn order_without(self, slot: usize) -> Seq<usize> {
+        self.order().filter(|index: usize| index != slot)
+    }
+
+    spec fn same_topology(self, other: Self) -> bool {
+        self.id == other.id && self.len == other.len && self.head == other.head
+            && self.tail == other.tail && self.order() == other.order()
+    }
+
+    spec fn detached_head<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>, slot: usize) -> Self {
+        let link = projection.at(slots, slot)->0;
+        Self {
+            head: if link.prev == NONE { link.next } else { self.head },
+            tail: if link.next == NONE { link.prev } else { self.tail },
+            len: (self.len - 1) as usize,
+            id: self.id,
+            order: Ghost(self.order_without(slot)),
+            authority: self.authority,
+        }
+    }
+
+    pub closed spec fn unlink_state<T>(
+        &self, previous: &Self, before: Seq<Option<T>>, after: Seq<Option<T>>,
+        projection: LinkProjection<T>, slot: usize, unlinked: bool,
+    ) -> bool {
+        &&& unlinked == previous.may_detach(before, projection, slot)
+        &&& if unlinked {
+            &&& self.same_topology(previous.detached_head(before, projection, slot))
+            &&& after == Self::detach_slots(before, projection, slot)
+        } else {
+            *self == *previous && before == after
+        }
+    }
+
+}
+
+} // verus!
+
+#[verus_verify]
+impl ListHead {
     /// Removes and returns the front slot, or `None` if empty or the slot cannot be unlinked.
     #[inline]
+    #[verus_spec(removed =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(),
+            old(self).spec_front() matches Some(slot) ==> final(self).unlink_state(
+                old(self), old(store).slots(), final(store).slots(), projection, slot, removed == Some(slot),
+            ),
+            removed is Some ==> removed == old(self).spec_front(),
+            removed is None ==> *final(self) == *old(self) && final(store).slots() == old(store).slots(),
+    )]
     pub fn pop_front<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> Option<usize> {
         let slot = self.front()?;
-        self.unlink(store, slot, &mut link).then_some(slot)
+        let owner = {
+            proof_with! { Ghost(projection) }
+            self.detach(store, slot, &mut link)
+        };
+        if owner.is_some() { Some(slot) } else { None }
     }
 
     /// Removes and returns the back slot, or `None` if empty or the slot cannot be unlinked.
     #[inline]
+    #[verus_spec(removed =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(),
+            old(self).spec_back() matches Some(slot) ==> final(self).unlink_state(
+                old(self), old(store).slots(), final(store).slots(), projection, slot, removed == Some(slot),
+            ),
+            removed is Some ==> removed == old(self).spec_back(),
+            removed is None ==> *final(self) == *old(self) && final(store).slots() == old(store).slots(),
+    )]
     pub fn pop_back<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> Option<usize> {
         let slot = self.back()?;
-        self.unlink(store, slot, &mut link).then_some(slot)
+        let owner = {
+            proof_with! { Ghost(projection) }
+            self.detach(store, slot, &mut link)
+        };
+        if owner.is_some() { Some(slot) } else { None }
     }
 
     /// Unlinks `slot` from this list.
-    ///
-    /// Returns `true` if `slot` was unlinked, or `false` without modifying anything if the list is
-    /// empty, `slot` is absent or unlinked, `slot` belongs to another list, or its
-    /// boundary/neighbor links disagree with this list.
+    /// Returns `true` if `slot` was unlinked, or `false` with the state unchanged if the list is
+    /// empty, `slot` is missing or belongs to a different list, or its neighbors disagree.
     #[inline]
+    #[verus_spec(unlinked =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(),
+            final(self).unlink_state(old(self), old(store).slots(), final(store).slots(), projection, slot, unlinked),
+    )]
     pub fn unlink<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
         slot: usize,
-        link: impl FnMut(&mut S::Item) -> &mut ListLink,
+        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
-        self.detach(store, slot, link).is_some()
+        let owner = {
+            proof_with! { Ghost(projection) }
+            self.detach(store, slot, &mut link)
+        };
+        owner.is_some()
     }
 
     #[inline]
-    fn detach<S: SlotStore + ?Sized>(
+    #[verus_spec(owner =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(*old(link)),
+        ensures final(store).valid_slots(), projection.selects(*final(link)),
+            final(self).unlink_state(old(self), old(store).slots(), final(store).slots(), projection, slot, owner.is_some()),
+            owner is Some ==> owner == Some(old(self).id),
+    )]
+    fn detach<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
         &mut self,
         store: &mut S,
         slot: usize,
-        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
+        link: &mut F,
     ) -> Option<ListIdentity> {
+        proof! {
+            use_type_invariant(&*self);
+            projection.selector_is_field(*old(link));
+        }
         if self.len == 0 || slot >= NONE {
             return None;
         }
-        let node = store.get_slot_mut(slot)?;
-        let (prev, next) = {
-            let l = link(node);
-            if l.owner.as_ref() != Some(&self.id) {
-                return None;
-            }
-            (l.prev, l.next)
-        };
-        if prev == NONE {
-            if self.head != slot {
-                return None;
-            }
-        } else if self.head == slot {
+        let node = verus_exec_expr!(selected_link(store, slot, link, Ghost(projection)))?;
+        proof! { projection.restore(old(store).slots(), slot); }
+        if !node.belongs_to(&self.id) {
             return None;
         }
-        if next == NONE {
-            if self.tail != slot {
-                return None;
-            }
-        } else if self.tail == slot {
+        let (prev, next) = (node.prev, node.next);
+        if (prev == NONE) != (self.head == slot) || (next == NONE) != (self.tail == slot) {
             return None;
         }
-        let min_len = 1 + usize::from(prev != NONE) + usize::from(next != NONE);
+        let min_len = 1 + (if prev != NONE { 1 } else { 0 }) + (if next != NONE { 1 } else { 0 });
         if self.len < min_len {
             return None;
         }
-        // Validate neighbor ownership and back-links before mutating so a mismatched call never
-        // corrupts state.
+        // Check both neighbors before making any changes.
         if prev != NONE {
-            let prev_node = store.get_slot_mut(prev)?;
-            let prev_link = link(prev_node);
-            if prev_link.owner.as_ref() != Some(&self.id) || prev_link.next != slot {
+            let previous = verus_exec_expr!(selected_link(store, prev, link, Ghost(projection)))?;
+            proof! { projection.restore(old(store).slots(), prev); }
+            if !previous.belongs_to(&self.id) || previous.next != slot {
                 return None;
             }
         }
         if next != NONE {
-            let next_node = store.get_slot_mut(next)?;
-            let next_link = link(next_node);
-            if next_link.owner.as_ref() != Some(&self.id) || next_link.prev != slot {
+            let following = verus_exec_expr!(selected_link(store, next, link, Ghost(projection)))?;
+            proof! { projection.restore(old(store).slots(), next); }
+            if !following.belongs_to(&self.id) || following.prev != slot {
                 return None;
             }
         }
 
+        proof! { assert(old(self).may_detach(old(store).slots(), projection, slot)); }
+        proof_decl! { let ghost orig = old(store).slots(); }
+        proof_decl! { let ghost prev_before = projection.at(orig, prev)->0; }
+        proof_decl! { let ghost with_prev = if prev == NONE { orig } else {
+            projection.set(orig, prev, ListLink { next, ..prev_before })
+        }; }
         if prev != NONE {
-            let prev_node = store.get_slot_mut(prev)?;
-            link(prev_node).next = next;
+            proof! { assert(projection.at(store.slots(), prev) is Some); }
+            let previous = verus_exec_expr!(selected_link(store, prev, link, Ghost(projection)))?;
+            previous.next = next;
         } else {
             self.head = next;
         }
+        proof! {
+            assert(store.slots() == with_prev);
+            if prev != NONE {
+                projection.at_set(orig, prev, ListLink { next, ..prev_before }, next);
+                projection.at_set(orig, prev, ListLink { next, ..prev_before }, slot);
+            }
+            assert(projection.at(with_prev, slot)->0.owner == Some(self.id));
+        }
+        proof_decl! { let ghost next_before = projection.at(with_prev, next)->0; }
+        proof_decl! { let ghost with_next = if next == NONE { with_prev } else {
+            projection.set(with_prev, next, ListLink { prev, ..next_before })
+        }; }
         if next != NONE {
-            let next_node = store.get_slot_mut(next)?;
-            link(next_node).prev = prev;
+            proof! { assert(projection.at(store.slots(), next) is Some); }
+            let following = verus_exec_expr!(selected_link(store, next, link, Ghost(projection)))?;
+            following.prev = prev;
         } else {
             self.tail = prev;
         }
-        let node = store.get_slot_mut(slot)?;
-        let owner = link(node).detach();
+        proof! {
+            assert(store.slots() == with_next);
+            if next != NONE {
+                projection.at_set(with_prev, next, ListLink { prev, ..next_before }, slot);
+            }
+            assert(projection.at(with_next, slot)->0.owner == Some(self.id));
+        }
+        proof! { assert(projection.at(store.slots(), slot) is Some); }
+        let node = verus_exec_expr!(selected_link(store, slot, link, Ghost(projection)))?;
+        let owner = node.detach();
         self.len -= 1;
+        proof! {
+            self.order = Ghost(self.order_without(slot));
+            assert(store.slots() == projection.set(with_next, slot, ListLink::unlinked()));
+            assert(store.slots() == Self::detach_slots(orig, projection, slot));
+            assert(owner == Some(old(self).id));
+            assert(self.len + 1 == old(self).len);
+            assert(self.id == old(self).id);
+            assert(projection.at(orig, slot)->0.prev == prev);
+            assert(projection.at(orig, slot)->0.next == next);
+            assert(self.head == (if prev == NONE { next } else { old(self).head }));
+            assert(self.tail == (if next == NONE { prev } else { old(self).tail }));
+            assert(self.order() == old(self).order_without(slot));
+            assert(old(self).may_detach(orig, projection, slot));
+            assert(self.same_topology(old(self).detached_head(orig, projection, slot)));
+            assert(self.unlink_state(old(self), orig, store.slots(), projection, slot, true));
+        }
         owner
     }
+}
 
-    /// Moves an already-linked `slot` to the back of this list in `O(1)` time (for example, to
-    /// record an LRU access).
-    ///
-    /// Returns `true` if `slot` is now at the back, or `false` without mutating if `slot` does not
-    /// belong to this list, cannot be unlinked, or the back does not match `store`.
+verus! {
+
+impl ListHead {
     #[inline]
-    pub fn move_to_back<S: SlotStore + ?Sized>(
-        &mut self,
-        store: &mut S,
-        slot: usize,
-        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
-    ) -> bool {
-        if !self.tail_matches(store, &mut link) {
+    fn checked_end<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
+        &self, store: &mut S, link: &mut F, back: bool,
+        Ghost(projection): Ghost<LinkProjection<S::Item>>,
+    ) -> (matches: bool)
+        requires old(store).valid_slots(), projection.selects(*old(link)),
+        ensures final(store).valid_slots(), projection.selects(*final(link)),
+            final(store).slots() == old(store).slots(), matches == self.end_matches(old(store).slots(), projection, back),
+    {
+        proof { projection.selector_is_field(*old(link)); }
+        let endpoint = if back { self.tail } else { self.head };
+        if endpoint >= NONE {
             return false;
         }
-        if self.tail == slot {
-            return true;
-        }
-        let Some(owner) = self.detach(store, slot, &mut link) else {
+        let Some(node) = selected_link(store, endpoint, link, Ghost(projection)) else {
             return false;
         };
-        self.link_back(store, slot, Some(owner), link)
+        proof { projection.restore(old(store).slots(), endpoint); }
+        node.belongs_to(&self.id) && (if back { node.next } else { node.prev }) == NONE
     }
 
+    spec fn end_matches<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>, back: bool) -> bool {
+        let end = if back { self.tail } else { self.head };
+        let candidate = projection.at(slots, end);
+        end < NONE && candidate is Some && candidate->0.owner == Some(self.id)
+            && (if back { candidate->0.next } else { candidate->0.prev }) == NONE
+    }
+
+    proof fn end_survives_detach<T>(
+        &self, previous: &Self, before: Seq<Option<T>>, after: Seq<Option<T>>,
+        projection: LinkProjection<T>, slot: usize, back: bool,
+    )
+        requires previous.end_matches(before, projection, back),
+            slot != (if back { previous.tail } else { previous.head }),
+            projection.field(),
+            self.unlink_state(previous, before, after, projection, slot, true),
+        ensures self.end_matches(after, projection, back),
+            projection.at(after, slot) == Some(ListLink::unlinked()),
+            self.len < usize::MAX,
+    {
+        let end = if back { previous.tail } else { previous.head };
+        let original = projection.at(before, slot)->0;
+        let prev = original.prev;
+        let next = original.next;
+        if back {
+            assert(next != NONE);
+            if prev == end { assert(false); }
+        } else {
+            assert(prev != NONE);
+            if next == end { assert(false); }
+        }
+        let with_prev = if prev == NONE { before } else {
+            let updated = ListLink { next, ..projection.at(before, prev)->0 };
+            projection.at_set(before, prev, updated, end);
+            projection.at_set(before, prev, updated, next);
+            projection.at_set(before, prev, updated, slot);
+            projection.set(before, prev, updated)
+        };
+        let with_next = if next == NONE { with_prev } else {
+            let updated = ListLink { prev, ..projection.at(with_prev, next)->0 };
+            projection.at_set(with_prev, next, updated, end);
+            projection.at_set(with_prev, next, updated, slot);
+            projection.set(with_prev, next, updated)
+        };
+        projection.at_set(with_next, slot, ListLink::unlinked(), slot);
+        projection.at_set(with_next, slot, ListLink::unlinked(), end);
+    }
+
+    /// The recorded order changes only by relocating the selected slot.
+    pub closed spec fn move_state<T>(
+        &self, previous: &Self, before: Seq<Option<T>>, after: Seq<Option<T>>,
+        projection: LinkProjection<T>, slot: usize, back: bool, moved: bool,
+    ) -> bool {
+        let end = if back { previous.tail } else { previous.head };
+        let matches = previous.end_matches(before, projection, back);
+        &&& moved == (matches && (end == slot || previous.may_detach(before, projection, slot)))
+        &&& if !moved || end == slot {
+            *self == *previous && before == after
+        } else {
+            let removed = previous.order_without(slot);
+            let detached = previous.detached_head(before, projection, slot);
+            &&& self.order() == if back { removed.push(slot) } else { seq![slot] + removed }
+            &&& self.len == previous.len
+            &&& self.push_state(&detached, Self::detach_slots(before, projection, slot), after, projection, slot, back, true)
+        }
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl ListHead {
     /// Moves an already-linked `slot` to the front of this list in `O(1)` time.
-    ///
-    /// Returns `true` if `slot` is now at the front, or `false` without mutating if `slot` does
-    /// not belong to this list or could not be unlinked from it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `slot` unlinks cleanly but cannot be pushed to the front of `store`.
+    /// Returns `false` with the state unchanged if it cannot be unlinked or the front does not
+    /// match the store.
     #[inline]
+    #[verus_spec(moved =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(), final(self).move_state(
+            old(self), old(store).slots(), final(store).slots(), projection, slot, false, moved,
+        ),
+    )]
     pub fn move_to_front<S: SlotStore + ?Sized>(
         &mut self,
         store: &mut S,
         slot: usize,
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
-        if !self.head_matches(store, &mut link) {
+        proof! { projection.selector_is_field(link); }
+        let matches =
+            verus_exec_expr!(self.checked_end(store, &mut link, false, Ghost(projection)));
+        if !matches {
             return false;
         }
         if self.head == slot {
             return true;
         }
-        let Some(owner) = self.detach(store, slot, &mut link) else {
+        let Some(owner) = ({
+            proof_with! { Ghost(projection) }
+            self.detach(store, slot, &mut link)
+        }) else {
             return false;
         };
+        proof! {
+            self.end_survives_detach(old(self), old(store).slots(), store.slots(), projection, slot, false);
+        }
+        proof_with! { Ghost(projection) }
         self.link_front(store, slot, Some(owner), link)
     }
 
-    /// Moves all nodes from `other` onto the back of `self`, leaving `other` empty.
-    ///
-    /// Returns false without changing either list if a checked link does not match the store.
-    /// Checks the boundaries when the destination is empty, or the destination's tail and the
-    /// entire source chain when both lists are populated.
-    pub fn append<S: SlotStore + ?Sized>(
+    /// Moves an already-linked `slot` to the back of this list in `O(1)` time.
+    /// Returns `false` with the state unchanged if it cannot be unlinked or the back does not
+    /// match the store.
+    #[inline]
+    #[verus_spec(moved =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(), final(self).move_state(
+            old(self), old(store).slots(), final(store).slots(), projection, slot, true, moved,
+        ),
+    )]
+    pub fn move_to_back<S: SlotStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+        slot: usize,
+        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
+    ) -> bool {
+        proof! { projection.selector_is_field(link); }
+        let matches = verus_exec_expr!(self.checked_end(store, &mut link, true, Ghost(projection)));
+        if !matches {
+            return false;
+        }
+        if self.tail == slot {
+            return true;
+        }
+        let Some(owner) = ({
+            proof_with! { Ghost(projection) }
+            self.detach(store, slot, &mut link)
+        }) else {
+            return false;
+        };
+        proof! {
+            self.end_survives_detach(old(self), old(store).slots(), store.slots(), projection, slot, true);
+        }
+        proof_with! { Ghost(projection) }
+        self.link_back(store, slot, Some(owner), link)
+    }
+}
+
+verus! {
+
+impl ListHead {
+    spec fn selected_chain<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>) -> Option<Seq<usize>> {
+        scan(projection, slots, self.id, self.head, NONE, self.tail, self.len as nat)
+    }
+
+    /// The destination receives the complete source chain in order and the source becomes empty.
+    pub closed spec fn append_state<T>(
+        &self, source: &Self, previous: &Self, old_source: &Self,
+        before: Seq<Option<T>>, after: Seq<Option<T>>, projection: LinkProjection<T>, appended: bool,
+    ) -> bool {
+        let chain = old_source.selected_chain(before, projection);
+        let total = previous.len + old_source.len;
+        &&& appended == (old_source.len == 0 || if previous.len == 0 {
+            old_source.end_matches(before, projection, false) && old_source.end_matches(before, projection, true)
+        } else {
+            total <= usize::MAX && previous.end_matches(before, projection, true) && chain is Some
+        })
+        &&& if !appended || old_source.len == 0 {
+            *self == *previous && *source == *old_source && after == before
+        } else if previous.len == 0 {
+            *self == *old_source && *source == *previous && after == before
+        } else {
+            let relabeled = projection.rewrite(before, chain->0, Self::transformation(previous.id, false));
+            let joined_tail = projection.set(relabeled, previous.tail, ListLink {
+                next: old_source.head,
+                ..projection.at(relabeled, previous.tail)->0
+            });
+            &&& after == projection.set(joined_tail, old_source.head, ListLink {
+                prev: previous.tail,
+                ..projection.at(joined_tail, old_source.head)->0
+            })
+            &&& self.id == previous.id && self.len == total && self.head == previous.head && self.tail == old_source.tail
+            &&& self.order() == previous.order() + chain->0
+            &&& source.id == old_source.id && source.len == 0 && source.head == NONE && source.tail == NONE
+            &&& source.order() == Seq::empty()
+        }
+    }
+
+    spec fn rewritten_node(node: ListLink, owner: ListIdentity, clear: bool) -> ListLink {
+        if clear { ListLink::unlinked() } else { ListLink { owner: Some(owner), ..node } }
+    }
+
+    spec fn transformation(owner: ListIdentity, clear: bool) -> spec_fn(ListLink) -> ListLink {
+        |node: ListLink| Self::rewritten_node(node, owner, clear)
+    }
+
+    #[inline]
+    fn write_link<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink, const CLEAR: bool>(
+        store: &mut S, index: usize, link: &mut F, owner: &ListIdentity,
+        Ghost(projection): Ghost<LinkProjection<S::Item>>,
+    ) -> (next: Option<usize>)
+        requires old(store).valid_slots(), projection.selects(*old(link)),
+        ensures final(store).valid_slots(), projection.selects(*final(link)),
+            match projection.at(old(store).slots(), index) {
+                Some(old_link) => next == Some(old_link.next)
+                    && final(store).slots() == projection.set(
+                        old(store).slots(), index, Self::rewritten_node(old_link, *owner, CLEAR)),
+                None => next is None && final(store).slots() == old(store).slots(),
+            },
+    {
+        let node = selected_link(store, index, link, Ghost(projection))?;
+        let next = node.next;
+        if CLEAR {
+            let _owner = node.detach();
+        } else {
+            node.owner = Some(owner.clone());
+        }
+        Some(next)
+    }
+
+    #[inline]
+    #[verifier::rlimit(18)]
+    fn rewrite_chain<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink, const CLEAR: bool>(
+        &self, store: &mut S, link: &mut F, owner: &ListIdentity,
+        Ghost(projection): Ghost<LinkProjection<S::Item>>,
+    ) -> (rewritten: bool)
+        requires old(store).valid_slots(), projection.selects(*old(link)),
+            self.selected_chain(old(store).slots(), projection) is Some,
+        ensures rewritten, final(store).valid_slots(), projection.selects(*final(link)),
+            final(store).slots() == projection.rewrite(old(store).slots(), self.selected_chain(old(store).slots(), projection)->0,
+                Self::transformation(*owner, CLEAR)),
+    {
+        let ghost before = old(store).slots();
+        let ghost order = self.selected_chain(before, projection)->0;
+        let ghost transform = Self::transformation(*owner, CLEAR);
+        proof {
+            scan_properties(projection, before, self.id, self.head, NONE, self.tail, self.len as nat);
+            no_repeated_slots(projection, before, order);
+            assert(order.take(0) =~= Seq::<usize>::empty());
+            projection.rewrite_empty(before, transform);
+        }
+        let mut cursor = self.head;
+        let mut count = 0;
+        while count < self.len
+            invariant
+                before == old(store).slots(), transform == Self::transformation(*owner, CLEAR),
+                order == self.selected_chain(before, projection)->0,
+                order.len() == self.len, order.no_duplicates(),
+                forall|i: int| 0 <= i < order.len() ==> {
+                    let index = #[trigger] order[i];
+                    let selected = projection.at(before, index);
+                    selected is Some && selected->0.next == if i + 1 == order.len() { NONE } else { order[i + 1] }
+                },
+                count <= order.len(), cursor == if count < order.len() { order[count as int] } else { NONE },
+                store.slots() == projection.rewrite(before, order.take(count as int), transform),
+                store.valid_slots(), projection.selects(*link),
+            decreases self.len - count,
+        {
+            let ghost at = count as int;
+            let ghost index = cursor;
+            let ghost original = projection.at(before, index);
+            let ghost prior = store.slots();
+            proof {
+                assert(index == order[at]);
+                projection.rewrite_step(before, order, at, transform);
+                assert(projection.at(prior, index) == original);
+                assert(original is Some);
+            }
+            let Some(next) = Self::write_link::<S, F, CLEAR>(store, cursor, link, owner, Ghost(projection)) else {
+                proof { assert(false); }
+                return false;
+            };
+            cursor = next;
+            count += 1;
+            proof {
+                assert(store.slots() == projection.set(prior, index, transform(original->0)));
+                assert(cursor == (if count < order.len() { order[count as int] } else { NONE }));
+                assert(store.slots() == projection.rewrite(before, order.take(count as int), transform));
+            }
+        }
+        proof { assert(order.take(order.len() as int) =~= order); }
+        true
+    }
+
+    #[inline]
+    #[verifier::rlimit(18)]
+    fn append_selected<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
         &mut self,
         other: &mut Self,
         store: &mut S,
-        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
-    ) -> bool {
+        mut link: F,
+        Ghost(projection): Ghost<LinkProjection<S::Item>>,
+    ) -> (appended: bool)
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(), final(self).append_state(
+            final(other), old(self), old(other), old(store).slots(), final(store).slots(), projection, appended),
+    {
+        proof { projection.selector_is_field(link); }
         if other.is_empty() {
             return true;
         }
         if self.is_empty() {
-            if !other.head_matches(store, &mut link) || !other.tail_matches(store, &mut link) {
+            if !other.checked_end(store, &mut link, false, Ghost(projection))
+                || !other.checked_end(store, &mut link, true, Ghost(projection)) {
                 return false;
             }
             swap(self, other);
@@ -535,111 +1320,200 @@ impl ListHead {
         let Some(len) = self.len.checked_add(other.len) else {
             return false;
         };
-        if !self.tail_matches(store, &mut link) || !other.chain_matches(store, &mut link) {
+        if !self.checked_end(store, &mut link, true, Ghost(projection))
+            || !other.chain_matches(store, &mut link, Ghost(projection)) {
             return false;
         }
-
-        let mut cursor = other.head;
-        for _ in 0..other.len {
-            let Some(node) = store.get_slot_mut(cursor) else {
-                return false;
-            };
-            let node_link = link(node);
-            node_link.owner = Some(self.id.clone());
-            cursor = node_link.next;
+        let ghost before = old(store).slots();
+        let ghost chain = other.selected_chain(before, projection)->0;
+        let ghost owner = self.id;
+        let ghost relabel = Self::transformation(self.id, false);
+        proof {
+            use_type_invariant(&*self);
+            use_type_invariant(&*other);
+            if self.id == other.id {
+                self.authority.borrow_mut().bounded_with(other.authority.borrow());
+                assert(false);
+            }
+            scan_properties(projection, before, other.id, other.head, NONE, other.tail, other.len as nat);
+            assert(!chain.contains(self.tail)) by {
+                if chain.contains(self.tail) {
+                    let at = choose|i: int| 0 <= i < chain.len() && chain[i] == self.tail;
+                    assert(projection.at(before, chain[at])->0.owner == Some(other.id));
+                }
+            }
         }
-        let Some(tail_node) = store.get_slot_mut(self.tail) else {
+        if !other.rewrite_chain::<S, F, false>(store, &mut link, &self.id, Ghost(projection)) {
+            return false;
+        }
+        let ghost relabeled = projection.rewrite(before, chain, relabel);
+        proof {
+            assert(store.slots() == relabeled);
+            projection.rewritten_at(before, chain, relabel, self.tail);
+            assert(chain[0] == other.head);
+            projection.rewritten_at(before, chain, relabel, other.head);
+        }
+        let Some(tail) = selected_link(store, self.tail, &mut link, Ghost(projection)) else {
+            proof { assert(false); }
             return false;
         };
-        link(tail_node).next = other.head;
-        let Some(head_node) = store.get_slot_mut(other.head) else {
+        tail.next = other.head;
+        proof {
+            let updated = ListLink { next: other.head, ..projection.at(relabeled, self.tail)->0 };
+            projection.at_set(relabeled, self.tail, updated, other.head);
+            assert(store.slots() == projection.set(relabeled, self.tail, updated));
+        }
+        let Some(head) = selected_link(store, other.head, &mut link, Ghost(projection)) else {
+            proof { assert(false); }
             return false;
         };
-        link(head_node).prev = self.tail;
+        head.prev = self.tail;
         self.tail = other.tail;
         self.len = len;
         other.head = NONE;
         other.tail = NONE;
         other.len = 0;
+        proof {
+            self.order = Ghost(self.order() + chain);
+            other.order = Ghost(Seq::empty());
+        }
         true
     }
 
-    /// Unlinks every node in `O(len)` time, resetting each node's [`ListLink`].
-    ///
-    /// Returns false without changing the list if its linked chain does not match the store.
-    pub fn clear<S: SlotStore + ?Sized>(
-        &mut self,
-        store: &mut S,
-        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
+    /// A successful clear detaches exactly the stored chain and empties its head.
+    pub closed spec fn clear_state<T>(
+        &self, previous: &Self, before: Seq<Option<T>>, after: Seq<Option<T>>,
+        projection: LinkProjection<T>, cleared: bool,
     ) -> bool {
-        if !self.chain_matches(store, &mut link) {
-            return false;
+        let chain = previous.selected_chain(before, projection);
+        &&& cleared == (chain is Some)
+        &&& if cleared {
+            &&& self.id == previous.id && self.len == 0 && self.head == NONE && self.tail == NONE
+            &&& self.order() == Seq::empty()
+            &&& after == projection.rewrite(before, chain->0, Self::transformation(previous.id, true))
+        } else {
+            *self == *previous && after == before
         }
-        let mut cursor = self.head;
-        for _ in 0..self.len {
-            let Some(node) = store.get_slot_mut(cursor) else {
-                return false;
-            };
-            let node_link = link(node);
-            cursor = node_link.next;
-            drop(node_link.detach());
-        }
-        self.head = NONE;
-        self.tail = NONE;
-        self.len = 0;
-        true
     }
 
-    #[inline]
-    fn head_matches<S: SlotStore + ?Sized>(
+    fn chain_matches<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
         &self,
         store: &mut S,
-        link: &mut impl FnMut(&mut S::Item) -> &mut ListLink,
-    ) -> bool {
-        store.get_slot_mut(self.head).is_some_and(|node| {
-            let head = link(node);
-            head.owner.as_ref() == Some(&self.id) && head.prev == NONE
-        })
-    }
-
-    #[inline]
-    fn tail_matches<S: SlotStore + ?Sized>(
-        &self,
-        store: &mut S,
-        link: &mut impl FnMut(&mut S::Item) -> &mut ListLink,
-    ) -> bool {
-        store.get_slot_mut(self.tail).is_some_and(|node| {
-            let tail = link(node);
-            tail.owner.as_ref() == Some(&self.id) && tail.next == NONE
-        })
-    }
-
-    fn chain_matches<S: SlotStore + ?Sized>(
-        &self,
-        store: &mut S,
-        link: &mut impl FnMut(&mut S::Item) -> &mut ListLink,
-    ) -> bool {
+        link: &mut F,
+        Ghost(projection): Ghost<LinkProjection<S::Item>>,
+    ) -> (matches: bool)
+        requires old(store).valid_slots(), projection.selects(*old(link)),
+        ensures final(store).valid_slots(), final(store).slots() == old(store).slots(),
+            projection.selects(*final(link)), matches == (self.selected_chain(old(store).slots(), projection) is Some),
+    {
+        proof { projection.selector_is_field(*old(link)); }
         let mut cursor = self.head;
         let mut previous = NONE;
-        for _ in 0..self.len {
+        let mut remaining = self.len;
+        let ghost original = old(store).slots();
+        while remaining != 0
+            invariant
+                original == store.slots(), original == old(store).slots(),
+                store.valid_slots(), projection.selects(*link), projection.field(),
+                (self.selected_chain(original, projection) is Some)
+                    == (scan(projection, original, self.id, cursor, previous, self.tail, remaining as nat) is Some),
+            decreases remaining,
+        {
+            reveal(scan);
             if cursor >= NONE {
                 return false;
             }
-            let Some(node) = store.get_slot_mut(cursor) else {
+            let Some(current) = selected_link(store, cursor, link, Ghost(projection)) else {
                 return false;
             };
-            let current = link(node);
-            if current.owner.as_ref() != Some(&self.id) || current.prev != previous {
+            proof { projection.restore(original, cursor); }
+            if !current.belongs_to(&self.id) || current.prev != previous {
                 return false;
             }
             previous = cursor;
             cursor = current.next;
+            remaining -= 1;
         }
+        proof { reveal(scan); }
         previous == self.tail && cursor == NONE
     }
 
-    /// Iterates over the linked slot indices from front to back (and supports double-ended
-    /// iteration from back to front).
+    #[inline]
+    #[verifier::rlimit(18)]
+    fn clear_selected<S: SlotStore + ?Sized, F: FnMut(&mut S::Item) -> &mut ListLink>(
+        &mut self,
+        store: &mut S,
+        mut link: F,
+        Ghost(projection): Ghost<LinkProjection<S::Item>>,
+    ) -> (cleared: bool)
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(), final(self).clear_state(old(self), old(store).slots(), final(store).slots(), projection, cleared),
+    {
+        proof { use_type_invariant(&*self); }
+        if !self.chain_matches(store, &mut link, Ghost(projection)) {
+            return false;
+        }
+        if !self.rewrite_chain::<S, F, true>(store, &mut link, &self.id, Ghost(projection)) {
+            return false;
+        }
+        self.head = NONE;
+        self.tail = NONE;
+        self.len = 0;
+        proof { self.order = Ghost(Seq::empty()); }
+        true
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl ListHead {
+    /// Moves all nodes from `other` to the back of `self` and empties `other`.
+    /// Returns false with both lists unchanged when a checked link disagrees with the store.
+    /// An empty destination checks only the source endpoints. A populated destination checks
+    /// its own tail and the full source chain.
+    #[verus_spec(appended =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(), final(self).append_state(
+            final(other), old(self), old(other), old(store).slots(), final(store).slots(), projection, appended),
+    )]
+    pub fn append<S: SlotStore + ?Sized>(
+        &mut self,
+        other: &mut Self,
+        store: &mut S,
+        link: impl FnMut(&mut S::Item) -> &mut ListLink,
+    ) -> bool {
+        verus_exec_expr!(self.append_selected(other, store, link, Ghost(projection)))
+    }
+
+    /// Unlinks every node in `O(len)` time, resetting each node's [`ListLink`].
+    /// Returns false with the state unchanged if its chain does not match the store.
+    #[verus_spec(cleared =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires old(store).valid_slots(), projection.selects(link),
+        ensures final(store).valid_slots(), final(self).clear_state(old(self), old(store).slots(), final(store).slots(), projection, cleared),
+    )]
+    pub fn clear<S: SlotStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+        link: impl FnMut(&mut S::Item) -> &mut ListLink,
+    ) -> bool {
+        verus_exec_expr!(self.clear_selected(store, link, Ghost(projection)))
+    }
+
+    /// Iterates over slot indices from front to back, with double-ended iteration from the back.
+    ///
+    /// Use the store and link selection associated with this list to traverse its contents.
+    /// Iteration reads links lazily. If an index has no link to follow, the iterator yields that
+    /// index and then stops in that direction. The size hint gives an upper bound.
+    #[verus_spec(iter =>
+        with Ghost(projection): Ghost<LinkProjection<S::Item>>
+        requires projection.reads(link),
+        ensures
+            iter.available() == self.spec_len(),
+            iter.recorded_order() == if self.ordered(store.slots(), projection) { Some(self.order()) } else { None },
+    )]
     pub fn iter<'a, S, F>(&self, store: &'a S, link: F) -> ListIter<'a, S, F>
     where
         S: SlotStore + ?Sized,
@@ -648,21 +1522,71 @@ impl ListHead {
         ListIter {
             store,
             link,
-            front: self.head,
-            back: self.tail,
-            remaining: self.len,
+            cursor: ListCursor {
+                front: self.head,
+                back: self.tail,
+                remaining: self.len,
+                order: verus_exec_expr! {
+                    Ghost(if self.ordered(store.slots(), projection) { Some(self.order()) } else { None })
+                },
+            },
+            projection: verus_exec_expr! { Ghost(projection) },
         }
     }
 }
 
+verus! {
+
 /// Double-ended iterator over slot indices in a [`ListHead`].
-pub struct ListIter<'a, S: ?Sized, F> {
+pub struct ListIter<'a, S: SlotStore + ?Sized, F: Fn(&S::Item) -> &ListLink> {
     store: &'a S,
     link: F,
+    cursor: ListCursor,
+    #[allow(dead_code, reason = "the selected projection is only used in proofs")]
+    projection: Ghost<LinkProjection<S::Item>>,
+}
+
+struct ListCursor {
     front: usize,
     back: usize,
     remaining: usize,
+    #[allow(dead_code, reason = "the recorded order is only used in proofs")]
+    order: Ghost<Option<Seq<usize>>>,
 }
+
+impl ListHead {
+    /// The selected stored links describe exactly this list's slot order.
+    pub closed spec fn ordered<T>(&self, slots: Seq<Option<T>>, projection: LinkProjection<T>) -> bool {
+        &&& self.order().no_duplicates()
+        &&& projection.span(slots, self.order(), self.head, self.tail, self.len)
+        &&& forall|i: int| 0 <= i < self.order().len() ==>
+            #[trigger] projection.at(slots, self.order()[i])->0.owner == Some(self.id)
+    }
+}
+
+impl<'a, S: SlotStore + ?Sized, F: Fn(&S::Item) -> &ListLink> ListIter<'a, S, F> {
+    pub closed spec fn available(&self) -> usize { self.cursor.remaining }
+
+    pub closed spec fn recorded_order(&self) -> Option<Seq<usize>> { self.cursor.order@ }
+
+    #[verifier::type_invariant]
+    #[verifier::prophetic]
+    closed spec fn reliable(&self) -> bool {
+        &&& self.projection@.reads(self.link)
+        &&& self.recorded_order() is Some ==>
+            self.projection@.span(self.store.slots(), self.recorded_order()->0, self.cursor.front, self.cursor.back, self.cursor.remaining)
+    }
+
+    pub closed spec fn first_slot(&self) -> Option<usize> {
+        if self.cursor.remaining > 0 && self.cursor.front < NONE { Some(self.cursor.front) } else { None }
+    }
+
+    pub closed spec fn last_slot(&self) -> Option<usize> {
+        if self.cursor.remaining > 0 && self.cursor.back < NONE { Some(self.cursor.back) } else { None }
+    }
+}
+
+
 
 impl<S, F> Iterator for ListIter<'_, S, F>
 where
@@ -671,26 +1595,46 @@ where
 {
     type Item = usize;
 
-    fn next(&mut self) -> Option<usize> {
-        if self.remaining == 0 || self.front >= NONE {
+    fn next(&mut self) -> (value: Option<usize>)
+        ensures value == old(self).first_slot(),
+            final(self).available() + (if value is Some { 1int } else { 0int }) == old(self).available(),
+    {
+        proof { use_type_invariant(&*self); }
+        if self.cursor.remaining == 0 || self.cursor.front >= NONE {
             return None;
         }
-        let current = self.front;
-        self.remaining -= 1;
-        if self.remaining == 0 {
-            self.front = NONE;
-            self.back = NONE;
+        let ghost order = self.recorded_order();
+        let current = self.cursor.front;
+        let remaining = self.cursor.remaining - 1;
+        let (front, back) = if remaining == 0 {
+            (NONE, NONE)
         } else {
-            self.front = self
-                .store
-                .get_slot(current)
-                .map_or(NONE, |item| (self.link)(item).next);
+            let next = match self.store.get_slot(current) {
+                Some(item) => (self.link)(item).next,
+                None => NONE,
+            };
+            (next, self.cursor.back)
+        };
+        let ghost shortened = if order is Some { Some(order->0.drop_first()) } else { None };
+        proof {
+            if order is Some {
+                self.projection@.shorten(self.store.slots(), order->0, true);
+                assert(Seq::new(order->0.len(), |_i: int| true).drop_first()
+                    =~= Seq::new(shortened->0.len(), |_i: int| true));
+            }
         }
+        self.cursor = ListCursor {
+            front, back, remaining,
+            order: Ghost(shortened),
+        };
         Some(current)
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.remaining, Some(self.remaining))
+    fn size_hint(&self) -> (hint: (usize, Option<usize>))
+        ensures hint == (0, Some(self.available())),
+    {
+        proof { use_type_invariant(self); }
+        (0, Some(self.cursor.remaining))
     }
 }
 
@@ -699,31 +1643,43 @@ where
     S: SlotStore + ?Sized,
     F: Fn(&S::Item) -> &ListLink,
 {
-    fn next_back(&mut self) -> Option<usize> {
-        if self.remaining == 0 || self.back >= NONE {
+    fn next_back(&mut self) -> (value: Option<usize>)
+        ensures value == old(self).last_slot(),
+            final(self).available() + (if value is Some { 1int } else { 0int }) == old(self).available(),
+    {
+        proof { use_type_invariant(&*self); }
+        if self.cursor.remaining == 0 || self.cursor.back >= NONE {
             return None;
         }
-        let current = self.back;
-        self.remaining -= 1;
-        if self.remaining == 0 {
-            self.front = NONE;
-            self.back = NONE;
+        let ghost order = self.recorded_order();
+        let current = self.cursor.back;
+        let remaining = self.cursor.remaining - 1;
+        let (back, front) = if remaining == 0 {
+            (NONE, NONE)
         } else {
-            self.back = self
-                .store
-                .get_slot(current)
-                .map_or(NONE, |item| (self.link)(item).prev);
+            let next = match self.store.get_slot(current) {
+                Some(item) => (self.link)(item).prev,
+                None => NONE,
+            };
+            (next, self.cursor.front)
+        };
+        let ghost shortened = if order is Some { Some(order->0.drop_last()) } else { None };
+        proof {
+            if order is Some {
+                self.projection@.shorten(self.store.slots(), order->0, false);
+                assert(Seq::new(order->0.len(), |_i: int| true).drop_last()
+                    =~= Seq::new(shortened->0.len(), |_i: int| true));
+            }
         }
+        self.cursor = ListCursor {
+            front, back, remaining,
+            order: Ghost(shortened),
+        };
         Some(current)
     }
 }
 
-impl<S, F> ExactSizeIterator for ListIter<'_, S, F>
-where
-    S: SlotStore + ?Sized,
-    F: Fn(&S::Item) -> &ListLink,
-{
-}
+} // verus!
 
 #[cfg(test)]
 #[path = "../../tests/unit/collections/intrusive_list.rs"]

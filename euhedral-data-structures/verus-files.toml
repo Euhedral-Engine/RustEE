@@ -7,6 +7,7 @@ proven = [
     "src/atomics/verus/mod.rs",
     "src/collections/index_pool.rs",
     "src/collections/indexed_heap.rs",
+    "src/collections/intrusive_list.rs",
     "src/collections/slab.rs",
     "src/collections/slab/drain.rs",
     "src/collections/slab/iter.rs",
@@ -14,6 +15,7 @@ proven = [
     "src/collections/u32_slot_map.rs",
     "src/collections/verus/index_pool.rs",
     "src/collections/verus/indexed_heap.rs",
+    "src/collections/verus/intrusive_list.rs",
     "src/collections/verus/mod.rs",
     "src/collections/verus/slab.rs",
     "src/collections/verus/u32_slot_map.rs",
@@ -30,6 +32,7 @@ proven = [
 "src/atomics/closable_count/trusted.rs" = "6cb6f218fda665e2f9bace04803afd3f96cb95fc6c5c7743facc57680135d565"
 "src/atomics/mod.rs" = "38f376341980dc1d5c11148e3f9bf4730f6b560901d1d23697a86690e514de3b"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
+"src/collections/intrusive_list/trusted.rs" = "cfb4d5cb44954f3f2b280698ef8e0a3cacf82b0fe8a8412125e21eafbfeb7926"
 "src/collections/mod.rs" = "6da6a78dce2d619d2c056ee725e809983e632db7c98fde863c2f9ec4aeb894fd"
 "src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"
 "src/collections/vec_support.rs" = "d0d07867784acb1a351ea9548c939b19118b005bbdfb5bd2bf0fc5ddcb590784"
