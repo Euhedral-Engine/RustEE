@@ -222,6 +222,24 @@ The [vector capacity boundary](src/collections/vec_support.rs) specifies
 reservation and storage-preserving vector updates. Runtime tests cover allocation reuse, destructor
 unwinding, and operations of the [slab iterators](src/collections/slab/iterators.rs).
 
+## IndexedHeap
+
+The [indexed heap](src/collections/indexed_heap.rs) stores at most one key
+per reserved slot. The position table and heap agree on each live slot.
+Insert, replace, and removal preserve the bindings of other slots and
+restore heap order. Pop returns a minimum and peek returns the root.
+Refused insertions and updates return the supplied key. Iteration follows
+heap order and reports its exact remaining length.
+
+A heap starts with an empty slot range or the exact requested capacity.
+Explicit reservation grows that range, and cloning and clearing preserve
+it. The insertion proof uses the [vector capacity boundary](src/collections/vec_support.rs)
+to keep mutations within reserved storage. The proof assumes stable, lawful
+`Ord` and `PartialOrd` comparisons that return normally.
+The [heap ordering proof](src/collections/verus/indexed_heap.rs) checks the
+lookup table and order after each mutation. Rust tests exercise allocation
+reuse and the standard vector cleanup when a key destructor unwinds.
+
 ## U32SlotMap
 
 The [slot map](src/collections/u32_slot_map.rs) admits any 32-bit key and any
