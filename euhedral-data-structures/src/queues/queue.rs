@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-mod sealed {
+pub(super) mod sealed {
     pub trait Sealed {}
 }
 

@@ -158,3 +158,36 @@ equivalences for release builds.
 The proof relies on Verus's standard leading-zero specification and arithmetic
 lemmas. The [plain tests](tests/queue_utils.rs) also check that the Rust entry
 point rejects zero by panicking.
+
+## PlainQueue
+
+The [single-owner queue](src/queues/plain_queue.rs) appends, moves batches, and
+delivers items in FIFO order. A full queue returns a refused item unchanged.
+Filling takes only the available room and leaves the remaining input in
+order. A drain uses at most its limit, removes an item before handing it to
+the consumer, and leaves the first item accepted by the stop predicate in
+the queue. A zero limit leaves the contents untouched.
+
+The proof uses Rust's `VecDeque` model in Verus. The [standard-library boundary](src/queues/plain_queue/std_glue.rs)
+specifies only cache-padding access, `VecDeque::front`, and the sequence
+effect of extending a deque with `Vec::drain(..count)`. The verified code
+decides how much room to use and which items to deliver. Rust tests cover
+the compiled boundary functions and the bounded constructor's zero-capacity
+panic.
+
+## Partitioned queues
+
+The [traversal](src/queues/partition_traversal.rs) visits each partition at
+most once from the wrapped starting index. It passes the remaining budget to
+each partition, never adds more than the caller's limit, and stops when the
+budget is spent or every partition has been visited. The
+[single- and multi-consumer adapters](src/queues/partitioned/drains.rs)
+prove their part of that contract against the
+[concurrent queue dependency](src/queues/partitioned/trusted.rs).
+
+Each concurrent drain must return a count at most its budget and leave
+consumers in the same slots. The concurrent queue still owns FIFO within
+each partition, each delivery's identity, stop behavior, and role release.
+Those operations and partial acquisition rollback remain covered by the
+[partitioned queue tests](tests/partitioned_queues.rs) pending the concurrent
+queue proofs.

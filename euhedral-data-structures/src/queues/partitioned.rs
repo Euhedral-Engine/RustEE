@@ -3,9 +3,14 @@
 //! Producers pick a partition; consumers visit them in order. There is no ordering between partitions.
 
 use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
+use super::partition_traversal::drain_partitions;
 use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 use super::queue_utils::unsigned_multiply_high;
 use crate::atomics::thread_random;
+use drains::DrainContext;
+
+mod drains;
+mod trusted;
 
 /// Single producer, single consumer.
 pub type PartitionedSpscQueue<T> = PartitionedQueue<T, Single, Single, TaggedSlot<T>>;
@@ -176,7 +181,7 @@ pub struct PartitionedConsumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 macro_rules! partitioned_consumer {
-    ($role:ty, $recv:ty, $get:ident) => {
+    ($role:ty, $recv:ty, $get:ident, $slice:ident) => {
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
             /// Removes the oldest published element, or returns `None` for an absent or empty partition.
             #[inline]
@@ -207,46 +212,38 @@ macro_rules! partitioned_consumer {
                 self.drain(consume, u64::MAX)
             }
 
-            /// Like [`drain`](Self::drain). Each partition stops at its first element for which `stop`
-            /// returns true, leaving it queued, and the budget carries on into the next partition.
+            /// Like [`Self::drain`], stopping before the first matching element of each partition.
             #[inline]
             pub fn drain_while(
                 self: $recv,
-                mut consume: impl FnMut(T),
-                mut stop: impl FnMut(&T) -> bool,
+                consume: impl FnMut(T),
+                stop: impl FnMut(&T) -> bool,
                 limit: u64,
             ) -> u64 {
-                let mut total = 0;
-                for index in 0..self.consumers.len() {
-                    total +=
-                        self.consumers[index].drain_while(&mut consume, &mut stop, limit - total);
-                    if total == limit {
-                        break;
-                    }
-                }
-                total
+                let partitions = self.consumers.len();
+                let mut drain = DrainContext {
+                    consumers: self.consumers.$slice(),
+                    consume,
+                    stop,
+                };
+                drain_partitions(&mut drain, partitions, 0, limit)
             }
 
-            /// Like [`drain`](Self::drain), but starts at `start_partition` (wrapped to the partition
-            /// count) and visits each partition once.
+            /// Like [`Self::drain`], but starts at the wrapped index and visits each partition at most once.
             #[inline]
             pub fn drain_from(
                 self: $recv,
-                mut consume: impl FnMut(T),
+                consume: impl FnMut(T),
                 limit: u64,
                 start_partition: usize,
             ) -> u64 {
                 let partitions = self.consumers.len();
-                let mut index = start_partition % partitions;
-                let mut total = 0;
-                for _ in 0..partitions {
-                    if total >= limit {
-                        break;
-                    }
-                    total += self.consumers[index].drain(&mut consume, limit - total);
-                    index = (index + 1) % partitions;
-                }
-                total
+                let mut drain = DrainContext {
+                    consumers: self.consumers.$slice(),
+                    consume,
+                    stop: |_: &T| false,
+                };
+                drain_partitions(&mut drain, partitions, start_partition, limit)
             }
 
             /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.
@@ -295,8 +292,8 @@ macro_rules! partitioned_consumer {
     };
 }
 
-partitioned_consumer!(Single, &mut Self, get_mut);
-partitioned_consumer!(Multi, &Self, get);
+partitioned_consumer!(Single, &mut Self, get_mut, as_mut_slice);
+partitioned_consumer!(Multi, &Self, get, as_slice);
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     /// The oldest published element of one partition, left in place.

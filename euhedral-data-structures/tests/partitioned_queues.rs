@@ -979,3 +979,22 @@ mod model {
         PartitionedMpmcQueue
     );
 }
+
+#[test]
+fn an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper() {
+    let queue = PartitionedSpscQueue::<u64>::with_partitions(2, 4);
+    let busy = queue.partition(1).unwrap();
+
+    let producer = busy.producer();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.producer())).is_err());
+    drop(queue.partition(0).unwrap().producer());
+    drop(producer);
+
+    let consumer = busy.consumer();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| queue.consumer())).is_err());
+    drop(queue.partition(0).unwrap().consumer());
+    drop(consumer);
+
+    drop(queue.producer());
+    drop(queue.consumer());
+}
