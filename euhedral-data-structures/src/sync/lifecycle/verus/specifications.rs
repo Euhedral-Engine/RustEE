@@ -6,11 +6,10 @@
     reason = "LIFECYCLE(C16): specifications of the standard lifecycle lock primitives"
 )]
 
-use super::{HotScope, mutex_into_inner, rwlock_into_inner};
+use super::HotScope;
 use std::ops::DerefMut;
 use std::sync::{
-    LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    TryLockError, TryLockResult,
+    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
 use vstd::prelude::*;
 
@@ -60,16 +59,6 @@ pub assume_specification<T>[PoisonError::<T>::into_inner](poisoned: PoisonError<
 pub assume_specification<'a, 'b, T: ?Sized>[<MutexGuard<'a, T> as DerefMut>::deref_mut](
     guard: &'b mut MutexGuard<'a, T>,
 ) -> &'b mut T;
-
-pub assume_specification<T: ?Sized>[Mutex::<T>::lock](mutex: &Mutex<T>) -> LockResult<MutexGuard<'_, T>>;
-pub assume_specification<T: ?Sized>[Mutex::<T>::try_lock](mutex: &Mutex<T>) -> TryLockResult<MutexGuard<'_, T>>;
-pub assume_specification<T: ?Sized>[Mutex::<T>::get_mut](mutex: &mut Mutex<T>) -> LockResult<&mut T>;
-pub assume_specification<T>[mutex_into_inner::<T>](mutex: Mutex<T>) -> LockResult<T>;
-
-pub assume_specification<T: ?Sized>[RwLock::<T>::read](lock: &RwLock<T>) -> LockResult<RwLockReadGuard<'_, T>>;
-pub assume_specification<T: ?Sized>[RwLock::<T>::write](lock: &RwLock<T>) -> LockResult<RwLockWriteGuard<'_, T>>;
-pub assume_specification<T: ?Sized>[RwLock::<T>::get_mut](lock: &mut RwLock<T>) -> LockResult<&mut T>;
-pub assume_specification<T>[rwlock_into_inner::<T>](lock: RwLock<T>) -> LockResult<T>;
 
 pub assume_specification[HotScope::check_lifecycle_lock]()
     opens_invariants none

@@ -21,8 +21,10 @@ honest mistakes and proof shortcuts; hiding something on purpose is review's to 
 
 The two parking methods in `euhedral-data-structures/src/sync/waiters/wait.rs` may use
 `#[verifier::exec_allows_no_decreases_clause]`. A caller can wait for a condition that never becomes
-true, and the OS can wake it spuriously. Verus still checks the loop bodies and return contracts.
-The token check accepts this attribute only directly on those methods.
+true, and the OS can wake it spuriously. Their loop isolation setting lets each exit carry
+its checked observation to the return contract. Verus checks the loop bodies, invariants, and
+return contracts. The token check accepts this attribute combination only on those methods
+and only under `verus_keep_ghost`.
 
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no

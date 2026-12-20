@@ -134,7 +134,9 @@ pub(super) fn proven_problems(
                 ""
             };
             let waiter_loop = attribute == "exec_allows_no_decreases_clause"
-                && allows_waiter_loop(path, tokens, at);
+                && at
+                    .checked_sub(13)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start));
             if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop {
                 add(
                     at,
@@ -177,7 +179,11 @@ pub(super) fn proven_problems(
                 .iter()
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
-            if !lint_only && !allows_waiter_loop(path, tokens, at + 4) {
+            if !lint_only
+                && !at
+                    .checked_sub(2)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+            {
                 add(
                     at,
                     "build switch",
@@ -188,7 +194,11 @@ pub(super) fn proven_problems(
             }
         } else if name == "verus_keep_ghost" {
             let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
-            if !keep_ghost && !allows_waiter_loop(path, tokens, at + 2) {
+            if !keep_ghost
+                && !at
+                    .checked_sub(4)
+                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+            {
                 add(
                     at,
                     "build switch",
@@ -233,20 +243,24 @@ pub(super) fn proven_problems(
 }
 
 /// The two parks can wait indefinitely. Every other verified executable loop needs a bound.
-fn allows_waiter_loop(path: &str, tokens: &[Token], verifier: usize) -> bool {
+fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
     if path != "euhedral-data-structures/src/sync/waiters/wait.rs" {
         return false;
     }
     let token = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
-    let Some(start) = verifier.checked_sub(6) else {
-        return false;
-    };
     let prefix = [
         "#",
         "[",
         "cfg_attr",
         "(",
         "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "loop_isolation",
+        "(",
+        "false",
+        ")",
         ",",
         "verifier",
         "::",

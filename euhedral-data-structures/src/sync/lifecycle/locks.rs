@@ -1,7 +1,11 @@
 // verus: proven
 #[cfg(verus_keep_ghost)]
+use super::GrantedAccess;
+use super::LockCall;
+#[cfg(verus_keep_ghost)]
 use super::specifications::poisoned_value;
 use super::{HotScope, LifecycleMutex, LifecycleRwLock, mutex_into_inner, rwlock_into_inner};
+use super::{lock_mutex, mutex_get_mut, read_rwlock, rwlock_get_mut, try_lock_mutex, write_rwlock};
 use std::sync::{
     LockResult, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
@@ -9,14 +13,14 @@ use vstd::prelude::*;
 
 verus! {
 
-spec fn recovered<T>(result: LockResult<T>) -> T {
+pub closed spec fn recovered<T>(result: LockResult<T>) -> T {
     match result {
         Ok(value) => value,
         Err(poisoned) => poisoned_value(poisoned),
     }
 }
 
-spec fn recovered_try<T>(result: Result<T, TryLockError<T>>) -> Option<T> {
+pub closed spec fn recovered_try<T>(result: Result<T, TryLockError<T>>) -> Option<T> {
     match result {
         Ok(guard) => Some(guard),
         Err(TryLockError::Poisoned(poisoned)) => Some(poisoned_value(poisoned)),
@@ -55,56 +59,151 @@ fn recover_try<T>(result: Result<T, TryLockError<T>>) -> (value: Option<T>)
     })
 }
 
+
 impl<T> LifecycleMutex<T> {
-    /// Locks, waiting for the holder. Debug builds report a violation inside a hot scope.
     #[track_caller]
-    pub fn lock(&self) -> MutexGuard<'_, T> {
+    #[allow(clippy::type_complexity, reason = "the raw acquisition receipt is retained beside the recovered guard")]
+    pub(in crate::sync) fn lock_observed<'a>(&'a self) -> (out: (
+        MutexGuard<'a, T>,
+        Ghost<LockCall<&'a std::sync::Mutex<T>, LockResult<MutexGuard<'a, T>>>>,
+    ))
+        ensures
+            out.1@.lock() == self.primitive(),
+            out.0 == recovered(out.1@.outcome()),
+            out.1@.access() == Some(GrantedAccess::Exclusive),
+    {
         HotScope::check_lifecycle_lock();
-        recover(self.0.lock())
-    }
-
-    /// Locks if the mutex is free. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        HotScope::check_lifecycle_lock();
-        recover_try(self.0.try_lock())
-    }
-
-    /// The value, for the mutex's exclusive owner.
-    pub fn get_mut(&mut self) -> &mut T {
-        recover(self.0.get_mut())
-    }
-
-    /// Takes the value out of the mutex.
-    pub fn into_inner(self) -> T {
-        recover(mutex_into_inner(self.0))
-    }
-}
-
-impl<T> LifecycleRwLock<T> {
-    /// Locks for reading, waiting for a writer. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        recover(self.0.read())
-    }
-
-    /// Locks for writing, waiting for the holders. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        recover(self.0.write())
-    }
-
-    /// The value, for the lock's exclusive owner.
-    pub fn get_mut(&mut self) -> &mut T {
-        recover(self.0.get_mut())
-    }
-
-    /// Takes the value out of the lock.
-    pub fn into_inner(self) -> T {
-        recover(rwlock_into_inner(self.0))
+        let (result, receipt) = lock_mutex(&self.0);
+        (recover(result), receipt)
     }
 }
 
 } // verus!
+
+#[verus_verify]
+impl<T> LifecycleMutex<T> {
+    /// Locks, waiting for the holder. Debug builds report a violation inside a hot scope.
+    #[track_caller]
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<&'a std::sync::Mutex<T>, LockResult<MutexGuard<'a, T>>>>
+        ensures receipt@.lock() == self.primitive(), returned == recovered(receipt@.outcome()),
+            receipt@.access() == Some(GrantedAccess::Exclusive),
+    )]
+    pub fn lock<'a>(&'a self) -> MutexGuard<'a, T> {
+        let (returned, _receipt) = self.lock_observed();
+        proof_with! { |= _receipt }
+        returned
+    }
+
+    /// Locks if the mutex is free. Debug builds report a violation inside a hot scope.
+    #[track_caller]
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<&'a std::sync::Mutex<T>, Result<MutexGuard<'a, T>, TryLockError<MutexGuard<'a, T>>>>>
+        ensures receipt@.lock() == self.primitive(), returned == recovered_try(receipt@.outcome()),
+            if returned.is_some() {
+                receipt@.access() == Some(GrantedAccess::Exclusive)
+            } else {
+                receipt@.access().is_none()
+            },
+    )]
+    pub fn try_lock<'a>(&'a self) -> Option<MutexGuard<'a, T>> {
+        HotScope::check_lifecycle_lock();
+        let (result, _receipt) = try_lock_mutex(&self.0);
+        let returned = recover_try(result);
+        proof_with! { |= _receipt }
+        returned
+    }
+
+    /// The value, for the lock's exclusive owner.
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<std::sync::Mutex<T>, LockResult<&'a mut T>>>
+        ensures receipt@.lock() == *old(self).primitive(), *returned == *recovered(receipt@.outcome()),
+            receipt@.access() == Some(GrantedAccess::Owner),
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the Verus receipt names the returned reference lifetime"
+    )]
+    pub fn get_mut<'a>(&'a mut self) -> &'a mut T {
+        let (result, _receipt) = mutex_get_mut(&mut self.0);
+        let returned = recover(result);
+        proof_with! { |= _receipt }
+        returned
+    }
+
+    /// Takes the value out of the lock.
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<std::sync::Mutex<T>, LockResult<T>>>
+        ensures receipt@.lock() == *self.primitive(), returned == recovered(receipt@.outcome()),
+            receipt@.access() == Some(GrantedAccess::Owner),
+    )]
+    pub fn into_inner(self) -> T {
+        let (result, _receipt) = mutex_into_inner(self.0);
+        let returned = recover(result);
+        proof_with! { |= _receipt }
+        returned
+    }
+}
+
+#[verus_verify]
+impl<T> LifecycleRwLock<T> {
+    /// Locks for reading, waiting for a writer. Debug builds report a violation inside a hot scope.
+    #[track_caller]
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<&'a std::sync::RwLock<T>, LockResult<RwLockReadGuard<'a, T>>>>
+        ensures receipt@.lock() == self.primitive(), returned == recovered(receipt@.outcome()),
+            receipt@.access() == Some(GrantedAccess::Shared),
+    )]
+    pub fn read<'a>(&'a self) -> RwLockReadGuard<'a, T> {
+        HotScope::check_lifecycle_lock();
+        let (result, _receipt) = read_rwlock(&self.0);
+        let returned = recover(result);
+        proof_with! { |= _receipt }
+        returned
+    }
+
+    /// Locks for writing, waiting for the holders. Debug builds report a violation inside a hot scope.
+    #[track_caller]
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<&'a std::sync::RwLock<T>, LockResult<RwLockWriteGuard<'a, T>>>>
+        ensures receipt@.lock() == self.primitive(), returned == recovered(receipt@.outcome()),
+            receipt@.access() == Some(GrantedAccess::Exclusive),
+    )]
+    pub fn write<'a>(&'a self) -> RwLockWriteGuard<'a, T> {
+        HotScope::check_lifecycle_lock();
+        let (result, _receipt) = write_rwlock(&self.0);
+        let returned = recover(result);
+        proof_with! { |= _receipt }
+        returned
+    }
+
+    /// The value, for the lock's exclusive owner.
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<std::sync::RwLock<T>, LockResult<&'a mut T>>>
+        ensures receipt@.lock() == *old(self).primitive(), *returned == *recovered(receipt@.outcome()),
+            receipt@.access() == Some(GrantedAccess::Owner),
+    )]
+    #[allow(
+        clippy::needless_lifetimes,
+        reason = "the Verus receipt names the returned reference lifetime"
+    )]
+    pub fn get_mut<'a>(&'a mut self) -> &'a mut T {
+        let (result, _receipt) = rwlock_get_mut(&mut self.0);
+        let returned = recover(result);
+        proof_with! { |= _receipt }
+        returned
+    }
+
+    /// Takes the value out of the lock.
+    #[verus_spec(returned =>
+        with -> receipt: Ghost<LockCall<std::sync::RwLock<T>, LockResult<T>>>
+        ensures receipt@.lock() == *self.primitive(), returned == recovered(receipt@.outcome()),
+            receipt@.access() == Some(GrantedAccess::Owner),
+    )]
+    pub fn into_inner(self) -> T {
+        let (result, _receipt) = rwlock_into_inner(self.0);
+        let returned = recover(result);
+        proof_with! { |= _receipt }
+        returned
+    }
+}

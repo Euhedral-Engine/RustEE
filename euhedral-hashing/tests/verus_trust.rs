@@ -265,7 +265,7 @@ fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
         .problems
     };
     let path = "euhedral-data-structures/src/sync/waiters/wait.rs";
-    let parking = "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub fn park_until() {}";
+    let parking = "#[cfg_attr(verus_keep_ghost, verifier::loop_isolation(false), verifier::exec_allows_no_decreases_clause)] pub fn park_until() {}";
     let waiters = format!("impl Waiters {{ {parking} }}");
     assert!(check_wait(path, &waiters).is_empty());
     assert!(check_wait(path, &waiters.replace("park_until", "park_until_deadline")).is_empty());
@@ -278,7 +278,7 @@ fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
         waiters.replace("#[cfg_attr", "#![cfg_attr"),
         waiters.replace("verus_keep_ghost, ", "other, "),
         waiters.replace(
-            "cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)",
+            "cfg_attr(verus_keep_ghost, verifier::loop_isolation(false), verifier::exec_allows_no_decreases_clause)",
             "verifier::exec_allows_no_decreases_clause",
         ),
     ] {
