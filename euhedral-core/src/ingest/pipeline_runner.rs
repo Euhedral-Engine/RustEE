@@ -33,6 +33,53 @@ impl<I> fmt::Display for AdmissionClosed<I> {
 
 impl<I> Error for AdmissionClosed<I> {}
 
+/// A partitioned submission refused before the runner takes ownership of its input.
+pub enum PartitionAdmissionError<I> {
+    /// The runner no longer admits chains.
+    AdmissionClosed(AdmissionClosed<I>),
+    /// The requested partition is out of range.
+    InvalidPartition {
+        partition: usize,
+        partitions: usize,
+        input: I,
+    },
+}
+
+impl<I> fmt::Debug for PartitionAdmissionError<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AdmissionClosed(closed) => fmt::Debug::fmt(closed, f),
+            Self::InvalidPartition {
+                partition,
+                partitions,
+                ..
+            } => f
+                .debug_struct("InvalidPartition")
+                .field("partition", partition)
+                .field("partitions", partitions)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl<I> fmt::Display for PartitionAdmissionError<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AdmissionClosed(closed) => fmt::Display::fmt(closed, f),
+            Self::InvalidPartition {
+                partition,
+                partitions,
+                ..
+            } => write!(
+                f,
+                "partition {partition} is out of range for {partitions} partitions"
+            ),
+        }
+    }
+}
+
+impl<I> Error for PartitionAdmissionError<I> {}
+
 /// How a submitted chain ended: an [`Outcome`] published once by the chain's last frame. Nothing
 /// waits: [`take`](Self::take) is `None` until the chain has ended. A reader can only check and take.
 /// Thread safe: one chain publishes while any thread checks and takes.
@@ -290,15 +337,14 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
         Ok(())
     }
 
-    /// Runs `data` from `partition`.
-    ///
-    /// # Panics
-    ///
-    /// If `partition` is not below the partition count; no chain is checked out then.
+    /// Runs `data` from `partition`, or returns it untouched if the partition is out of range
+    /// or admission is closed.
     #[inline]
-    pub fn run_on(&mut self, partition: usize, data: I) -> Result<(), AdmissionClosed<I>> {
-        self.check_partition(partition);
-        let root = self.checkout(data, None)?;
+    pub fn run_on(&mut self, partition: usize, data: I) -> Result<(), PartitionAdmissionError<I>> {
+        let data = self.check_partition(partition, data)?;
+        let root = self
+            .checkout(data, None)
+            .map_err(PartitionAdmissionError::AdmissionClosed)?;
         self.publish(root, |source, root| source.offer_to(partition, root));
         Ok(())
     }
@@ -326,19 +372,17 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
     }
 
     /// Like [`run_on`](Self::run_on), and reports how the chain ended.
-    ///
-    /// # Panics
-    ///
-    /// If `partition` is not below the partition count; no chain is checked out then.
     #[inline]
     pub fn submit_on(
         &mut self,
         partition: usize,
         data: I,
-    ) -> Result<Arc<OutcomeSlot>, AdmissionClosed<I>> {
-        self.check_partition(partition);
+    ) -> Result<Arc<OutcomeSlot>, PartitionAdmissionError<I>> {
+        let data = self.check_partition(partition, data)?;
         let outcome = self.slot();
-        let root = self.checkout(data, Some(outcome.clone()))?;
+        let root = self
+            .checkout(data, Some(outcome.clone()))
+            .map_err(PartitionAdmissionError::AdmissionClosed)?;
         self.publish(root, |source, root| source.offer_to(partition, root));
         Ok(outcome)
     }
@@ -350,12 +394,16 @@ impl<I: Send + 'static, C: Chain<Input = I>> PipelineRunner<I, C> {
     }
 
     #[inline]
-    fn check_partition(&self, partition: usize) {
-        assert!(
-            partition < self.partitions(),
-            "partition {partition} is out of range for {} partitions",
-            self.partitions()
-        );
+    fn check_partition(&self, partition: usize, data: I) -> Result<I, PartitionAdmissionError<I>> {
+        let partitions = self.partitions();
+        if partition >= partitions {
+            return Err(PartitionAdmissionError::InvalidPartition {
+                partition,
+                partitions,
+                input: data,
+            });
+        }
+        Ok(data)
     }
 
     /// A chain for `data`, counted in, reporting to `outcome` and the runner's completion.
