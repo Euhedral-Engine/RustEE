@@ -1277,12 +1277,27 @@ fn pool_wake_chooses_the_oldest_eligible_origin_and_skips_canceled_waiters() {
     pool.enqueue_waiter(&old, 3).unwrap();
     pool.enqueue_waiter(&young, 4).unwrap();
     assert_eq!(pool.cancel_waiter(canceled), Some(2));
-    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), Some(3));
-    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), Some(4));
-    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), None);
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        Some(3)
+    );
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        Some(4)
+    );
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        None
+    );
     pool.abort_connect(blocking).unwrap();
-    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), Some(1));
-    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), None);
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        Some(1)
+    );
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        None
+    );
 }
 
 #[test]
@@ -1313,4 +1328,25 @@ fn bounded_origin_index_reuses_its_capacity_during_key_churn() {
         assert!(pool.origin_index.capacity() <= capacity);
     }
     assert_eq!(pool.pop_next_waiter(&origin(2047)), Some(2047));
+}
+
+#[test]
+fn a_pool_wake_pass_does_not_consider_a_waiter_requeued_during_that_pass() {
+    let origin = key(
+        Scheme::Http,
+        "wait.test",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let mut pool = ConnectionPool::<(), u64>::new(PoolConfig::default()).unwrap();
+    pool.enqueue_waiter(&origin, 1).unwrap();
+    let boundary = pool.waiter_wake_boundary();
+    assert_eq!(pool.pop_oldest_eligible_waiter(&origin, boundary), Some(1));
+    pool.enqueue_waiter(&origin, 1).unwrap();
+    assert_eq!(pool.pop_oldest_eligible_waiter(&origin, boundary), None);
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&origin, pool.waiter_wake_boundary()),
+        Some(1)
+    );
 }

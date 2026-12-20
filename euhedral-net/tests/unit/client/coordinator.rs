@@ -497,7 +497,7 @@ fn client_coordinator_pull_retains_peeked_and_request_drains_ordered_and_unorder
 struct ErrorCountingHandler {
     stopped_errors: Arc<AtomicUsize>,
     other_errors: Arc<AtomicUsize>,
-    expect_timer_capacity: bool,
+    expected_error: Option<fn(&NetError) -> bool>,
 }
 
 impl ClientResponseHandler for ErrorCountingHandler {
@@ -526,11 +526,8 @@ impl ClientResponseHandler for ErrorCountingHandler {
     }
 
     fn on_error(&mut self, error: NetError) {
-        if self.expect_timer_capacity {
-            assert!(
-                matches!(error, NetError::TimerCapacity),
-                "expected TimerCapacity, got {error:?}"
-            );
+        if let Some(expected) = self.expected_error {
+            assert!(expected(&error), "unexpected error: {error:?}");
         }
         if matches!(error, NetError::ClientStopped) {
             self.stopped_errors.fetch_add(1, Ordering::AcqRel);
@@ -552,7 +549,7 @@ fn make_pending_call(
         ErrorCountingHandler {
             stopped_errors,
             other_errors,
-            expect_timer_capacity: false,
+            expected_error: None,
         },
     )
 }
@@ -710,7 +707,8 @@ fn timer_test_request(
         ErrorCountingHandler {
             stopped_errors: Arc::default(),
             other_errors: errors,
-            expect_timer_capacity,
+            expected_error: expect_timer_capacity
+                .then_some(|error| matches!(error, NetError::TimerCapacity)),
         },
     );
     NewCallRequest {
@@ -1354,7 +1352,7 @@ fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
         ErrorCountingHandler {
             stopped_errors: Arc::clone(&stopped_errors),
             other_errors: Arc::clone(&other_errors),
-            expect_timer_capacity: false,
+            expected_error: None,
         },
         0x7777,
         kill,
@@ -1748,6 +1746,84 @@ fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
 }
 
 #[cfg(feature = "http3")]
+fn quic_client_config<P: RetryPolicy>(
+    local_limit: usize,
+    pool_limit: usize,
+    policy: P,
+) -> ClientConfig<P> {
+    use crate::tls::{
+        AlpnProtocol, ClientTrust, TlsClientConfig, TlsClientOptions, TlsProtocolVersion,
+    };
+
+    let mut cfg = ClientConfig::with_retry_policy(policy);
+    cfg.pool.max_connections_per_origin = 1;
+    cfg.pool.max_total_connections = pool_limit;
+    cfg.pool.max_idle_per_origin = 1;
+    cfg.pool.max_total_idle = 1;
+    cfg.h3.max_outbound_connections = Some(local_limit);
+    let (ca, _, _) =
+        crate::test_certs::make_test_ca_and_leaf_cert([0x11; 32], [0x22; 32], b"EuhedralTestCA");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca).unwrap();
+    let mut tls = TlsClientOptions::new(ClientTrust::RootStore(Arc::new(roots)));
+    tls.alpn_protocols = vec![AlpnProtocol::Http3];
+    tls.tls_versions = vec![TlsProtocolVersion::Tls13];
+    cfg.quic_tls = Some(Arc::new(TlsClientConfig::new_quic(tls).unwrap()));
+    cfg
+}
+
+#[cfg(feature = "http3")]
+fn h3_test_request(
+    call_id: u64,
+    addr: SocketAddr,
+    authority: &str,
+    errors: Arc<AtomicUsize>,
+    deadline: Option<Duration>,
+    expected_error: Option<fn(&NetError) -> bool>,
+) -> (NewCallRequest, CancelHandle) {
+    use crate::message::Authority;
+
+    let CallState {
+        method,
+        mut request,
+        body,
+        options,
+        cancel_handle,
+        delivery,
+        ..
+    } = make_pending_call_with_handler(
+        call_id,
+        addr,
+        ErrorCountingHandler {
+            stopped_errors: Arc::default(),
+            other_errors: errors,
+            expected_error,
+        },
+    );
+    request.scheme = Some(Scheme::Https);
+    request.authority = Some(Authority::parse_bytes(authority.as_bytes()).unwrap());
+    let cancel = cancel_handle.clone();
+    (
+        NewCallRequest {
+            call_id,
+            method,
+            request,
+            body,
+            options: CallOptions {
+                deadline,
+                ..options.with_alpn(AlpnPreference::Http3Only)
+            },
+            cancel_handle,
+            delivery,
+            outbound_rx: None,
+            byte_budget: None,
+            conn_info: None,
+        },
+        cancel,
+    )
+}
+
+#[cfg(feature = "http3")]
 struct QuicPreflightRig<P: RetryPolicy = NoRetryPolicy> {
     coord: Arc<ClientCoordinator<P>>,
     coord_rx: Arc<TestReceiver>,
@@ -1771,30 +1847,10 @@ impl<P: RetryPolicy> QuicPreflightRig<P> {
     fn with_retry_policy(local_limit: usize, pool_limit: usize, policy: P) -> Self {
         use crate::client::h3::tests::finish_h3_handshake;
         use crate::message::Authority;
-        use crate::tls::{
-            AlpnProtocol, ClientTrust, TlsClientConfig, TlsClientOptions, TlsProtocolVersion,
-        };
         use euhedral_graph::testing::StepClock;
         use euhedral_io::AsyncIoOptions;
 
-        let mut cfg = ClientConfig::with_retry_policy(policy);
-        cfg.pool.max_connections_per_origin = 1;
-        cfg.pool.max_total_connections = pool_limit;
-        cfg.pool.max_idle_per_origin = 1;
-        cfg.pool.max_total_idle = 1;
-        cfg.h3.max_outbound_connections = Some(local_limit);
-        let (ca, _, _) = crate::test_certs::make_test_ca_and_leaf_cert(
-            [0x11; 32],
-            [0x22; 32],
-            b"EuhedralTestCA",
-        );
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(ca).unwrap();
-        let mut tls = TlsClientOptions::new(ClientTrust::RootStore(Arc::new(roots)));
-        tls.alpn_protocols = vec![AlpnProtocol::Http3];
-        tls.tls_versions = vec![TlsProtocolVersion::Tls13];
-        cfg.quic_tls = Some(Arc::new(TlsClientConfig::new_quic(tls).unwrap()));
-        let cfg = Arc::new(cfg);
+        let cfg = Arc::new(quic_client_config(local_limit, pool_limit, policy));
         let counters = Arc::new(ClientCounters::new());
         let stop = ClientStopSource::new();
         let clock = StepClock::new();
@@ -1892,38 +1948,10 @@ impl<P: RetryPolicy> QuicPreflightRig<P> {
         errors: Arc<AtomicUsize>,
         deadline: Option<Duration>,
     ) -> CancelHandle {
-        use crate::message::Authority;
-
-        let CallState {
-            method,
-            mut request,
-            body,
-            options,
-            cancel_handle,
-            delivery,
-            ..
-        } = make_pending_call(call_id, self.addr, Arc::default(), errors);
-        request.scheme = Some(Scheme::Https);
-        request.authority = Some(Authority::parse_static(authority).unwrap());
-        let cancel = cancel_handle.clone();
-        self.coord.on_start_call(
-            &mut self.coord.state.enter(),
-            NewCallRequest {
-                call_id,
-                method,
-                request,
-                body,
-                options: CallOptions {
-                    deadline,
-                    ..options.with_alpn(AlpnPreference::Http3Only)
-                },
-                cancel_handle,
-                delivery,
-                outbound_rx: None,
-                byte_budget: None,
-                conn_info: None,
-            },
-        );
+        let (request, cancel) =
+            h3_test_request(call_id, self.addr, authority, errors, deadline, None);
+        self.coord
+            .on_start_call(&mut self.coord.state.enter(), request);
         cancel
     }
 
@@ -2239,4 +2267,324 @@ fn a_connect_returned_after_quic_exit_keeps_its_deadline_and_delayed_retry_slot(
     assert_eq!(errors.load(Ordering::Acquire), 1);
     assert!(!rig.coord.state.enter().pending_calls.contains_key(&2));
     assert_eq!(rig.coord.state.enter().reserved_timer_slots, 0);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn canceling_or_expiring_a_woken_quic_preparation_wakes_the_next_origin() {
+    use crate::client::h3::tests::closed;
+
+    for expires in [false, true] {
+        let rig = QuicPreflightRig::new(2, 1);
+        let failed = Arc::new(AtomicUsize::new(0));
+        let deadline = Duration::from_millis(1);
+        rig.start(2, "localhost", Arc::default(), None);
+        rig.drive_endpoint();
+        let cancel = rig.start(
+            3,
+            "first.test",
+            Arc::clone(&failed),
+            expires.then_some(deadline),
+        );
+        rig.start(4, "second.test", Arc::default(), None);
+        {
+            let state = rig.coord.state.enter();
+            assert!(matches!(
+                state.pending_calls[&3].phase,
+                PendingPhase::WaitingForPool { .. }
+            ));
+            assert!(matches!(
+                state.pending_calls[&4].phase,
+                PendingPhase::WaitingForPool { .. }
+            ));
+        }
+
+        rig.endpoint.post(QuicEvent::CancelCall {
+            call_id: 2,
+            deadline: false,
+        });
+        rig.drive_endpoint();
+        rig.drive_coord();
+        assert!(matches!(
+            rig.coord.state.enter().pending_calls[&3].phase,
+            PendingPhase::PreparingQuic { .. }
+        ));
+        assert!(matches!(
+            rig.coord.state.enter().pending_calls[&4].phase,
+            PendingPhase::WaitingForPool { .. }
+        ));
+
+        if expires {
+            rig.clock.advance_by(deadline);
+            rig.drive_coord();
+        } else {
+            cancel.cancel();
+            rig.coord.post(CoordEvent::CallWake(3));
+            rig.drive_coord();
+        }
+        assert!(matches!(
+            rig.coord.state.enter().pending_calls[&4].phase,
+            PendingPhase::PreparingQuic { .. }
+        ));
+        rig.drive_endpoint();
+        rig.drive_coord();
+        rig.drive_endpoint();
+        assert_eq!(failed.load(Ordering::Acquire), 1);
+        assert!(closed(&rig.endpoint, rig.victim));
+        assert!(
+            rig.coord
+                .state
+                .enter()
+                .quic_pending_permits
+                .contains_key(&4)
+        );
+        assert_eq!(rig.coord.counters.connections_opened(), 1);
+    }
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn a_late_dispatch_from_an_exited_quic_source_preserves_the_replacement_connection() {
+    use crate::client::h3::tests::{closed, fail_io, finish_h3_handshake};
+    use euhedral_io::AsyncIoOptions;
+
+    let rig = QuicPreflightRig::new(2, 1);
+    let canceled = Arc::new(AtomicUsize::new(0));
+    let cancel = rig.start(2, "localhost", Arc::clone(&canceled), None);
+    assert!(
+        rig.coord.state.enter().quic_conns[&(UdpFamily::V4, 1)]
+            .leases
+            .contains_key(&2)
+    );
+
+    fail_io(&rig.endpoint);
+    rig.drive_coord();
+    assert!(rig.coord.state.enter().h3_v4.is_none());
+
+    let cfg = Arc::clone(&rig.coord.state.enter().config);
+    let io = AsyncIo::unattached(AsyncIoOptions {
+        positional_io: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let stop = Arc::clone(&rig.coord.stop_source);
+    stop.add_component();
+    let replacement = ClientQuicSource::bind_and_new(
+        UdpFamily::V4,
+        cfg,
+        Arc::clone(&rig.coord.counters),
+        &io,
+        Clock::stepped(Arc::clone(&rig.clock)),
+        Arc::downgrade(&rig.coord),
+        stop,
+    )
+    .unwrap();
+    let replacement_rx = TestReceiver::new();
+    Arc::clone(&replacement).add_downstream(replacement_rx.clone());
+    {
+        let mut state = rig.coord.state.enter();
+        state.h3_v4 = Some(Arc::clone(&replacement));
+        let MuxAcquireOutcome::ConnectNew(permit) =
+            state
+                .pool
+                .acquire_mux_stream(&rig.origin, rig.coord.station.now(), |_| {})
+        else {
+            panic!("expected a replacement connection permit");
+        };
+        state
+            .quic_pending_permits
+            .insert(3, (UdpFamily::V4, rig.origin.clone(), permit));
+        state.active_routes.insert(
+            3,
+            ActiveRoute::Quic {
+                family: UdpFamily::V4,
+                addrs: vec![rig.addr],
+            },
+        );
+    }
+    let mut call = make_pending_call(3, rig.addr, Arc::default(), Arc::default());
+    call.request.scheme = Some(Scheme::Https);
+    let handle = finish_h3_handshake(&replacement, call);
+    rig.drive_coord();
+    let replacement_mux = rig.coord.state.enter().quic_conns[&(UdpFamily::V4, 1)]
+        .mux_id
+        .unwrap();
+
+    cancel.cancel();
+    rig.drive_endpoint();
+    rig.drive_coord();
+    drive_frames(replacement.as_ref(), &replacement_rx, 16);
+    rig.drive_coord();
+    assert_eq!(canceled.load(Ordering::Acquire), 1);
+    assert!(!closed(&replacement, handle));
+    let state = rig.coord.state.enter();
+    assert_eq!(
+        state.quic_conns[&(UdpFamily::V4, 1)].mux_id,
+        Some(replacement_mux)
+    );
+    assert!(
+        state.quic_conns[&(UdpFamily::V4, 1)]
+            .leases
+            .contains_key(&3)
+    );
+    assert_eq!(state.pool.origin_mux_connections(&rig.origin), 1);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn synchronous_quic_setup_refusals_drain_cross_origin_waiters_without_recursing() {
+    use crate::message::Authority;
+    use crate::proto::h3::{H3ConfigError, H3ConnectError};
+    use euhedral_core::config::{FragmentConfig, LatticeConfig};
+    use euhedral_core::impls::BaseCloneableObject;
+    use euhedral_graph::testing::StepClock;
+    use euhedral_io::AsyncIoOptions;
+
+    let cfg = Arc::new(quic_client_config(0, 1, NoRetryPolicy));
+    let clock = Clock::stepped(StepClock::new());
+    let stop = ClientStopSource::new();
+    let lattice = ControlPlaneLattice::new(LatticeConfig::new(Arc::new(BaseCloneableObject::new(
+        FragmentConfig::default(),
+        DefaultExecutor::new(),
+    ))))
+    .unwrap();
+    let io = AsyncIo::unattached(AsyncIoOptions {
+        positional_io: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let coord = ClientCoordinator::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Arc::downgrade(&lattice),
+        Arc::downgrade(&io),
+        clock.clone(),
+        None,
+        None,
+        ConnectionPool::new(cfg.pool).unwrap(),
+        Arc::clone(&stop),
+        Timeouts::new(),
+    );
+    let rx = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(rx.clone());
+    let tcp = ClientConnSource::new(
+        1,
+        cfg,
+        Arc::clone(&coord.counters),
+        Arc::downgrade(&io),
+        clock,
+        Arc::downgrade(&coord),
+        stop,
+        Arc::new(AtomicBool::new(false)),
+        Timeouts::with_capacity(1).unwrap(),
+    );
+    let tcp_key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        Default::default(),
+        AlpnPreference::Http1Only,
+    );
+    let addr = SocketAddr::from(([127, 0, 0, 1], 4433));
+    let errors = Arc::new(AtomicUsize::new(0));
+    const WAITERS: u64 = 512;
+    {
+        let mut state = coord.state.enter();
+        let H1AcquireOutcome::ConnectNew(permit) =
+            state
+                .pool
+                .acquire_h1(&tcp_key, coord.station.now(), |_| false, |_| {})
+        else {
+            panic!("expected the only connection permit");
+        };
+        let active = state
+            .pool
+            .activate_h1(permit, PoolConnRef::Tcp(1), coord.station.now())
+            .unwrap();
+        state.live_tcp_conns.insert(
+            1,
+            LiveTcpConn {
+                source: tcp,
+                pool_key: tcp_key,
+                idle_stale: Arc::new(AtomicBool::new(false)),
+                connect_permit: None,
+                h1_active: Some(active),
+                #[cfg(feature = "http2")]
+                mux_id: None,
+                #[cfg(feature = "http2")]
+                h2_leases: BTreeMap::new(),
+            },
+        );
+        for call_id in 2..=WAITERS + 1 {
+            let host = format!("origin-{call_id}.test");
+            let (request, _) = h3_test_request(
+                call_id,
+                addr,
+                &host,
+                Arc::clone(&errors),
+                None,
+                Some(|err| {
+                    matches!(err, NetError::Connect(err) if matches!(
+                        err.get_ref().and_then(|source| source.downcast_ref::<H3ConnectError>()),
+                        Some(H3ConnectError::Capacity(H3ConfigError::ConnectionCapacity(0)))
+                    ))
+                }),
+            );
+            coord.on_start_call(&mut state, request);
+            assert!(matches!(
+                state.pending_calls[&call_id].phase,
+                PendingPhase::WaitingForPool { .. }
+            ));
+        }
+        coord.on_h1_call_done(
+            &mut state,
+            1,
+            1,
+            H1ReleaseKind::Dirty(DirtyH1Reason::IoOrProtocolError),
+            None,
+        );
+        assert!(state.pending_calls.is_empty());
+        assert!(state.quic_pending_permits.is_empty());
+        assert_eq!(state.pool.total_connections(), 0);
+    }
+    drive_frames(coord.as_ref(), &rx, WAITERS * 2);
+    assert_eq!(errors.load(Ordering::Acquire), WAITERS as usize);
+    assert_eq!(coord.counters.connections_opened(), 0);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn a_returned_quic_connect_reports_the_deadline_fired_while_detached() {
+    use crate::client::h3::tests::fail_io;
+
+    let deadline = Duration::from_millis(1);
+    let rig = QuicPreflightRig::new(2, 2);
+    let errors = Arc::new(AtomicUsize::new(0));
+    let (request, _) = h3_test_request(
+        2,
+        rig.addr,
+        "other.test",
+        Arc::clone(&errors),
+        Some(deadline),
+        Some(|err| matches!(err, NetError::DeadlineExceeded(CallStage::Connect))),
+    );
+    rig.coord
+        .on_start_call(&mut rig.coord.state.enter(), request);
+    fail_io(&rig.endpoint);
+    rig.drive_coord();
+    assert!(rig.coord.state.enter().call_timers[&2].deadline.is_some());
+    rig.clock.advance_by(deadline);
+    rig.drive_coord();
+    {
+        let state = rig.coord.state.enter();
+        assert!(state.call_timers[&2].deadline.is_none());
+        assert!(!state.active_routes.contains_key(&2));
+        assert!(!state.pending_calls.contains_key(&2));
+    }
+    assert_eq!(errors.load(Ordering::Acquire), 0);
+    rig.drive_endpoint();
+    rig.drive_coord();
+    rig.drive_coord();
+    assert_eq!(errors.load(Ordering::Acquire), 1);
+    assert_eq!(rig.coord.state.enter().reserved_timer_slots, 0);
+    assert_eq!(rig.coord.counters.calls_started(), 1);
 }

@@ -1681,7 +1681,15 @@ impl<T, W> ConnectionPool<T, W> {
         self.pop_origin_waiter(origin_id)
     }
 
-    pub(crate) fn pop_oldest_eligible_waiter(&mut self, local: &PoolKey) -> Option<W> {
+    pub(crate) fn waiter_wake_boundary(&self) -> u64 {
+        self.next_gen
+    }
+
+    pub(crate) fn pop_oldest_eligible_waiter(
+        &mut self,
+        local: &PoolKey,
+        boundary: u64,
+    ) -> Option<W> {
         if self.waiter_count == 0 {
             return None;
         }
@@ -1693,11 +1701,16 @@ impl<T, W> ConnectionPool<T, W> {
                     .iter()
                     .any(|(_, conn)| conn.active_streams == 0)
             });
+        let boundary_age = self.next_gen.wrapping_sub(boundary);
         let oldest = self
             .origins
             .iter()
             .filter_map(|(origin_id, origin)| {
                 let &(seq, _) = origin.waiters.front()?;
+                let age = self.next_gen.wrapping_sub(seq);
+                if age <= boundary_age {
+                    return None;
+                }
                 let reusable = !origin.idle_h1.is_empty() || origin.mux_heap.peek().is_some();
                 let origin_room = origin.total_conns < self.config.max_connections_per_origin;
                 let origin_idle = !origin.idle_h1.is_empty()
@@ -1712,7 +1725,7 @@ impl<T, W> ConnectionPool<T, W> {
                     } else {
                         origin_idle
                     });
-                eligible.then_some((origin_id, self.next_gen.wrapping_sub(seq)))
+                eligible.then_some((origin_id, age))
             })
             .max_by_key(|&(_, age)| age)?;
         self.pop_origin_waiter(oldest.0)
