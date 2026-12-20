@@ -9,7 +9,7 @@
 
 use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
 use super::queue::Sink;
-use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, SHIFT, round_chunk_size};
+use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, SHIFT, ring_index, round_chunk_size};
 use crate::atomics::CachePadded;
 use std::cell::UnsafeCell;
 use std::ptr;
@@ -219,7 +219,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
     /// The ring slot a counter position maps to.
     #[inline]
     fn index(&self, position: u64) -> usize {
-        ((position & self.config.chunk_mask) >> SHIFT) as usize
+        ring_index(position, self.config.chunk_mask)
     }
 
     /// Returns a reference to the slot at `position` in `chunk` without bounds checking.

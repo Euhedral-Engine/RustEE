@@ -1,3 +1,4 @@
+// verus: trusted
 //! Plain, zero-steady-state-allocation collections for single-owner hot paths.
 //!
 //! - [`IndexedHeap`]: tombstone-free binary min-heap keyed by dense `usize` slot indices (use
@@ -15,6 +16,8 @@ pub mod indexed_heap;
 pub mod intrusive_list;
 pub mod slab;
 pub mod u32_slot_map;
+#[cfg(verus_keep_ghost)]
+mod verus;
 
 pub use index_pool::IndexPool;
 pub use indexed_heap::{IndexedHeap, IndexedHeapIter};

@@ -37,6 +37,19 @@ const UNCHECKED: &[&str] = &[
 /// The `vstd` paths a proven file outside the exempt folder may name, each written whole (no brace group or glob but
 /// `prelude::*`): vstd's sequentially consistent atomics and its raw invariants are not among them.
 const ALLOWED_VSTD: &[&str] = &[
+    "vstd::arithmetic::div_mod::lemma_small_div_converse",
+    "vstd::arithmetic::power2::lemma_pow2_adds",
+    "vstd::arithmetic::power2::lemma_pow2_pos",
+    "vstd::arithmetic::power2::lemma_pow2_strictly_increases",
+    "vstd::arithmetic::power2::lemma_pow2_unfold",
+    "vstd::arithmetic::power2::pow2",
+    "vstd::arithmetic::power::pow",
+    "vstd::bits::lemma_u128_shr_is_div",
+    "vstd::bits::lemma_u64_low_bits_mask_is_mod",
+    "vstd::bits::lemma_u64_pow2_no_overflow",
+    "vstd::bits::lemma_u64_shl_is_mul",
+    "vstd::bits::lemma_u64_shr_is_div",
+    "vstd::bits::low_bits_mask",
     "vstd::cell::CellId",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
@@ -48,6 +61,9 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::prelude::*",
     "vstd::resource::Loc",
     "vstd::resource::ghost_var::GhostVar",
+    "vstd::set_lib::range_set_properties",
+    "vstd::std_specs::bits::axiom_u64_leading_zeros",
+    "vstd::std_specs::bits::u64_leading_zeros",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
     "vstd::wrapping::i64_specs::wrapping_sub",
@@ -99,6 +115,7 @@ pub(super) fn proven_problems(
     tokens: &[Token],
     ghost_only: bool,
     listed_vstd: bool,
+    unit_test_mount: Option<usize>,
 ) -> Vec<(usize, String)> {
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
@@ -145,11 +162,11 @@ pub(super) fn proven_problems(
                 && text(at + 1) == "("
                 && text(at + 2) == "verus_keep_ghost"
                 && text(at + 3) == ")";
-            if !keep_ghost {
+            if !keep_ghost && unit_test_mount != Some(token.line) {
                 add(
                     at,
                     "build switch",
-                    "only `#[cfg(verus_keep_ghost)]` may switch code in a proven file".to_owned(),
+                    "only `#[cfg(verus_keep_ghost)]` and the paired unit-test module may switch code in a proven file".to_owned(),
                 );
             }
         } else if name == "cfg_attr" {
@@ -192,7 +209,10 @@ pub(super) fn proven_problems(
                 "vstd name",
                 format!("`{name}` builds a vstd invariant directly; only the exempt folder may"),
             );
-        } else if (name == "path" && before(at, 1) == "[" && text(at + 1) == "=")
+        } else if (name == "path"
+            && before(at, 1) == "["
+            && text(at + 1) == "="
+            && unit_test_mount.map(|line| line + 1) != Some(token.line))
             || (name.starts_with("include") && text(at + 1) == "!")
         {
             add(

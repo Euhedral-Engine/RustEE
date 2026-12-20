@@ -1,4 +1,17 @@
+// verus: proven
 //! Sizing and indexing helpers shared by the queues (`QueueUtils` upstream).
+
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::verus::queue_utils::{max_size_power, ring_slot, rounding_exponent, rounding_value};
+#[cfg(verus_keep_ghost)]
+use vstd::bits::lemma_u128_shr_is_div;
+
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::power2::pow2;
+
+verus! {
 
 /// Largest ring a queue will allocate.
 pub const MAX_SIZE: u64 = 1 << 30;
@@ -11,8 +24,31 @@ pub(crate) const RESIZING: u64 = INCREMENT >> 1;
 
 /// The high 64 bits of the unsigned 128-bit product, used to map a random seed onto `0..n`.
 #[inline]
-pub fn unsigned_multiply_high(a: u64, b: u64) -> u64 {
-    ((u128::from(a) * u128::from(b)) >> 64) as u64
+pub fn unsigned_multiply_high(a: u64, b: u64) -> (high: u64)
+    ensures
+        high as int == (a as int * b as int) / 0x1_0000_0000_0000_0000,
+        b > 0 ==> high < b,
+{
+    proof {
+        assert((a as int * b as int) <= u128::MAX) by (nonlinear_arith)
+            requires 0 <= a <= u64::MAX, 0 <= b <= u64::MAX;
+    }
+    let product = (a as u128) * (b as u128);
+    let high = product >> 64;
+    proof {
+        lemma_u128_shr_is_div(product, 64);
+        assert(pow2(64) == 0x1_0000_0000_0000_0000) by {
+            vstd::arithmetic::power2::lemma_pow2_adds(32, 32);
+            reveal_with_fuel(vstd::arithmetic::power::pow, 33);
+        }
+        assert(high <= u64::MAX as u128) by (bit_vector)
+            requires high == product >> 64;
+        if b > 0 {
+            assert((a as int * b as int) < 0x1_0000_0000_0000_0000 * b as int)
+                by (nonlinear_arith) requires 0 <= a <= u64::MAX, b > 0;
+        }
+    }
+    high as u64
 }
 
 /// Rounds a chunk size up to a power of two, capped at [`MAX_SIZE`].
@@ -21,16 +57,84 @@ pub fn unsigned_multiply_high(a: u64, b: u64) -> u64 {
 ///
 /// Panics if `chunk_size` is zero.
 #[inline]
-pub fn round_chunk_size(chunk_size: u64) -> u64 {
+pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
+    requires chunk_size > 0,
+    ensures
+        1 <= rounded <= MAX_SIZE,
+        exists|shift: nat| shift <= 30 && rounded == #[trigger] pow2(shift),
+        chunk_size >= MAX_SIZE ==> rounded == MAX_SIZE,
+        chunk_size < MAX_SIZE ==> chunk_size <= rounded && (rounded == 1 || rounded / 2 < chunk_size),
+{
     assert!(chunk_size > 0, "chunk size must be positive");
     if chunk_size >= MAX_SIZE {
+        proof {
+            max_size_power();
+        }
         return MAX_SIZE;
     }
-    chunk_size.next_power_of_two()
+    let below = chunk_size - 1;
+    let width = 64 - below.leading_zeros();
+    proof {
+        rounding_exponent(below, width);
+    }
+    let rounded = 1u64 << width;
+    proof {
+        rounding_value(below, width, rounded);
+    }
+    rounded
 }
 
 /// The mask that wraps a counter onto a ring of `round_chunk_size(chunk_size)` slots, in counter units.
 #[inline]
-pub fn chunk_mask(chunk_size: u64) -> u64 {
-    (round_chunk_size(chunk_size) - 1) << SHIFT
+pub fn chunk_mask(chunk_size: u64) -> (mask: u64)
+    requires chunk_size > 0,
+    ensures
+        exists|shift: nat| shift <= 30
+            && mask as int == 2 * (#[trigger] pow2(shift) - 1)
+            && (if chunk_size >= MAX_SIZE {
+                pow2(shift) == MAX_SIZE
+            } else {
+                chunk_size <= pow2(shift) && (pow2(shift) == 1 || pow2(shift) / 2 < chunk_size)
+            }),
+{
+    let slots = round_chunk_size(chunk_size);
+    let mask = (slots - 1) << SHIFT;
+    proof {
+        let last = (slots - 1) as u64;
+        assert(mask == 2 * last) by (bit_vector)
+            requires mask == last << SHIFT, last < MAX_SIZE;
+    }
+    mask
 }
+
+#[inline]
+pub(crate) fn ring_index(position: u64, mask: u64) -> (slot: usize)
+    requires
+        exists|shift: nat| shift <= 30 && mask as int == 2 * (#[trigger] pow2(shift) - 1),
+    ensures
+        forall|shift: nat| shift <= 30 && mask as int == 2 * (#[trigger] pow2(shift) - 1)
+            ==> slot < pow2(shift) && slot as nat == (position as nat / 2) % pow2(shift),
+{
+    let wrapped = (position & mask) >> SHIFT;
+    proof {
+        assert forall|shift: nat| shift <= 30 && mask as int == 2 * (#[trigger] pow2(shift) - 1)
+            implies wrapped < pow2(shift) && wrapped as nat == (position as nat / 2) % pow2(shift) by {
+            ring_slot(position, mask, shift);
+        }
+        let shift = choose|shift: nat| shift <= 30 && mask as int == 2 * (#[trigger] pow2(shift) - 1);
+        assert(wrapped < 1073741824) by {
+            max_size_power();
+            if shift < 30 {
+                vstd::arithmetic::power2::lemma_pow2_strictly_increases(shift, 30);
+            }
+        }
+        assert(wrapped <= usize::MAX);
+    }
+    let slot = wrapped as usize;
+    proof {
+        assert(slot as u64 == wrapped);
+    }
+    slot
+}
+
+} // verus!

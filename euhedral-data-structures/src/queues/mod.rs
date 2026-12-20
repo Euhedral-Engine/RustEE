@@ -1,9 +1,12 @@
+// verus: trusted
 mod chunk;
 mod core;
 pub mod partitioned;
 pub mod plain_queue;
 pub mod queue;
 pub mod queue_utils;
+#[cfg(verus_keep_ghost)]
+mod verus;
 
 pub use chunk::{CompactPointer, PointerSlot, SlotStorage, TaggedSlot};
 pub use partitioned::{

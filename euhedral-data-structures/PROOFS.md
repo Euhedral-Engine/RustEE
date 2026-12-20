@@ -127,3 +127,34 @@ workspace root to exercise the compiled code.
 ```sh
 cargo test -p euhedral-data-structures --test closable_count
 ```
+
+## IndexPool
+
+The [pool](src/collections/index_pool.rs) starts with every index available
+and hands them out in ascending order. A release puts the index on top of the
+free stack. No index appears twice on the stack and the occupancy bitset
+tracks its complement. An exhausted acquire returns `None`. Out-of-range
+and duplicate releases return false and leave the pool intact. Reset restores
+the initial order.
+
+The bounds and state transitions use the [stack and bitset proof](src/collections/verus/index_pool.rs).
+Acquire, release, and reset keep both backing vectors at fixed lengths. The
+proof relies on Verus's standard `Vec` specifications. The Rust tests exercise
+the compiled allocation paths, including release and reset on a clone.
+
+## Queue sizing and indexing
+
+The [queue helpers](src/queues/queue_utils.rs) prove the following bounds and
+equivalences for release builds.
+
+- For a positive chunk size, the rounded size is the least power of two that
+  fits it, capped at `MAX_SIZE`.
+- The chunk mask wraps an element counter to the same slot as dividing by two
+  and taking the remainder by the ring size. The resulting index is smaller
+  than the ring.
+- Seed routing returns the high half of the unsigned product. For any positive
+  number of partitions, the result is a valid partition index.
+
+The proof relies on Verus's standard leading-zero specification and arithmetic
+lemmas. The [plain tests](tests/queue_utils.rs) also check that the Rust entry
+point rejects zero by panicking.

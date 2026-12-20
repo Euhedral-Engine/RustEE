@@ -63,6 +63,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
+                unit_test_mount(source),
             )),
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
@@ -94,6 +95,16 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
         .map(|(member, files)| (member.clone(), render(member, files)))
         .collect();
     Checked { problems, lists }
+}
+
+/// The line of the conventional, test-only module at the end of a source file.
+fn unit_test_mount(source: &Source) -> Option<usize> {
+    let prefix = format!("{}/src/", source.member);
+    let relative = source.path.strip_prefix(&prefix)?;
+    let parent = "../".repeat(relative.matches('/').count() + 1);
+    let mount = format!("#[cfg(test)]\n#[path = \"{parent}tests/unit/{relative}\"]\nmod tests;");
+    let before = source.text.trim_end().strip_suffix(&mount)?;
+    before.ends_with('\n').then(|| before.lines().count() + 1)
 }
 
 /// The module paths (from the workspace root, without `.rs`) that only Verus compiles: those mounted under
@@ -259,6 +270,34 @@ fn a_proven_file_switches_only_to_code_verus_checks() {
     let allowed = "#[cfg(verus_keep_ghost)]\nuse a::b;\n#[cfg(verus_keep_ghost)]\npub proof fn p() {}\n\
                    #[cfg_attr(not(doc), allow(clippy::unused_unit))]\nfn f() {}\n";
     assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn proven_source_can_mount_its_unit_tests_only_under_test_cfg() {
+    let check_mount = |body: &str| {
+        problems_of(
+            "",
+            MANIFEST,
+            &[("src/collections/pool.rs", &format!("{PROVEN}{body}"))],
+        )
+    };
+    let tests = "#[cfg(test)]\n#[path = \"../../tests/unit/collections/pool.rs\"]\nmod tests;\n";
+    assert_eq!(check_mount(tests), Vec::<String>::new());
+
+    for invalid in [
+        tests.replace("cfg(test)", "cfg(not(test))"),
+        tests.replace("../../tests/unit/collections/pool.rs", "other.rs"),
+        tests.replace("mod tests;", "mod other;"),
+        tests.replace("mod tests;", "mod tests {}"),
+        tests.replace("#[cfg(test)]\n", ""),
+        format!("{tests}#[cfg(test)]\nfn exec_only_in_tests() {{}}"),
+    ] {
+        let problems = check_mount(&invalid);
+        assert!(
+            names(&problems, "build switch") || names(&problems, "other source"),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]
