@@ -219,8 +219,15 @@ slots.
 The [free-list proofs](src/collections/verus/slab.rs) use Verus's vector
 sequence model and the [Rust replacement contract](src/collections/verus/std_specs.rs).
 The [vector capacity boundary](src/collections/vec_support.rs) specifies
-reservation and storage-preserving vector updates. Runtime tests cover allocation reuse, destructor
-unwinding, and operations of the [slab iterators](src/collections/slab/iterators.rs).
+reservation and storage-preserving vector updates. The
+[shared](src/collections/slab/iter.rs), [mutable](src/collections/slab/iter_mut.rs),
+and [draining](src/collections/slab/drain.rs) iterators yield occupied slots in
+index order and report exact remaining lengths. The mutable iterator's borrow
+contract ties the returned value's updates to its source slot. The draining
+iterator leaves the slab empty at the original capacity. Its standard-library
+boundary uses a full-range vector drain, which empties the vector when the
+iterator is created. Rust tests exercise allocation reuse, partial draining, and
+destructor unwinding.
 
 ## IndexedHeap
 
@@ -233,7 +240,8 @@ heap order and reports its exact remaining length.
 
 A heap starts with an empty slot range or the exact requested capacity.
 Explicit reservation grows that range, and cloning and clearing preserve
-it. The insertion proof uses the [vector capacity boundary](src/collections/vec_support.rs)
+it. Cloning relates each key to the source key at the same slot. The clone
+keeps heap order when cloning preserves key comparisons. The insertion proof uses the [vector capacity boundary](src/collections/vec_support.rs)
 to keep mutations within reserved storage. The proof assumes stable, lawful
 `Ord` and `PartialOrd` comparisons that return normally.
 The [heap ordering proof](src/collections/verus/indexed_heap.rs) checks the

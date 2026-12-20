@@ -17,9 +17,14 @@ use super::verus::slab::{coherent, inserted, removed};
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::vec::axiom_spec_len;
 
-mod iterators;
+mod debug;
+mod drain;
+mod iter;
+mod iter_mut;
 
-pub use iterators::{SlabDrain, SlabIter, SlabIterMut};
+pub use drain::SlabDrain;
+pub use iter::SlabIter;
+pub use iter_mut::SlabIterMut;
 
 verus! {
 
