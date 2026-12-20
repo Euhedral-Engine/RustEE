@@ -67,6 +67,22 @@ class VirTrust(unittest.TestCase):
             with self.subTest(forged=forged):
                 self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
 
+    def test_only_inferred_spec_reads_are_accepted_as_direct_resolution(self):
+        before = '(> AssertAssume :is_assume true :expr (@@ "s" (> UnaryOpr (UnaryOpr HasResolved (Typ MutRef T)) '
+        read = '(@@ "r" (> ReadPlace (@@ "p" (Place Local (VarIdent "source" (VarIdentDisambiguate RustcId 2))) (Typ MutRef T)) '
+        kind = '(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)'
+        after = ') (Typ MutRef T))) (Typ Bool)) :msg None)'
+        valid = before + read + kind + after
+        self.assertTrue(vir_trust.is_has_resolved(vir_trust.parse(valid)[0]))
+        for forged in (
+            valid.replace("18446744073709551615", "6057"),
+            valid.replace("(ReadKind Spec)", "(ReadKind Copy)"),
+            valid.replace("(Typ MutRef T))) (Typ Bool)", "(Typ MutRef U))) (Typ Bool)"),
+            valid.replace(":msg None", ':msg "caller"'),
+        ):
+            with self.subTest(forged=forged):
+                self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
+
     def test_every_planted_spelling_is_counted(self):
         found, functions = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE)
         self.assertGreater(functions, 0)
