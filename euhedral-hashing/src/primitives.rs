@@ -1,3 +1,4 @@
+// verus: trusted
 //! xxHash64 (`XXH64`) hasher building blocks (`AbstractHasher` upstream) and the standalone
 //! xxHash32 (`XXH32`) avalanche mixer.
 //!

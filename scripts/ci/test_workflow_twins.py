@@ -44,7 +44,7 @@ def load(path):
 GITEA = load(".gitea/workflows/ci.yml")
 GITHUB = load(".github/workflows/ci.yml")
 CACHE_WARM = load(".github/workflows/cache-warm.yml")
-TWIN_JOBS = ["changes", "cargo-checks", "bazel", "bazel-release", "miri-build", "miri", "ci-ok"]
+TWIN_JOBS = ["changes", "cargo-checks", "bazel", "bazel-release", "miri-build", "miri", "verus", "ci-ok"]
 DOCKER_LABELS = {"arbiter-docker", "arbiter-docker-unconfined", "arbiter-docker-bazel", "arbiter-gpu-bazel"}
 WINDOWS_LABEL = "arbiter-windows"
 ABSOLUTE_SHELL = "/usr/bin/bash --noprofile --norc -eo pipefail {0}"
@@ -492,13 +492,14 @@ class Twins(unittest.TestCase):
         self.assertEqual(merge["if"], "github.event_name != 'pull_request'")
 
     def test_the_lock_scanner_runs_when_any_crate_changes_or_on_comment_only_changes(self):
-        # When `any` is true, `bazel test //... --config=ci` runs `//euhedral-core:lock_scanner_test`;
-        # when only comments changed (`any != 'true' && lint_any == 'true'`), `bazel` runs it explicitly.
+        # When `any` is true, `bazel test //... --config=ci` runs `//euhedral-core:lock_scanner_test` and
+        # `//euhedral-hashing:verus_trust_test`; when only comments changed (`any != 'true' && lint_any == 'true'`),
+        # `bazel` runs both explicitly, so a comment in a vendored Verus file still meets its pinned hash.
         for doc in (GITEA, GITHUB):
             scanner = [s for s in steps(doc, "bazel") if "lock_scanner_test" in s.get("run", "") and not forge_only(s)]
             self.assertEqual(len(scanner), 1)
             self.assertEqual(scanner[0]["if"], "needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'")
-            self.assertEqual(scanner[0]["run"], "bazel test //euhedral-core:lock_scanner_test --config=ci")
+            self.assertEqual(scanner[0]["run"], "bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci")
             bazel_test = step(doc, "bazel", "Bazel test")
             self.assertEqual(bazel_test["if"], "needs.changes.outputs.any == 'true'")
             self.assertEqual(bazel_test["run"], "bazel test //... --config=ci")
@@ -852,8 +853,8 @@ class Gitea(unittest.TestCase):
                     if "needs.changes.outputs.any == 'true'" in cond:
                         continue
                     # Steps that can run when `any != 'true'` never execute unit/integration/loom tests
-                    # (except lock_scanner_test and --no-run loom compiles).
-                    filtered = cmd.replace("bazel test //euhedral-core:lock_scanner_test --config=ci", "")
+                    # (except lock_scanner_test, verus_trust_test and --no-run loom compiles).
+                    filtered = cmd.replace("bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci", "")
                     filtered = "\n".join(line for line in filtered.splitlines() if "--no-run" not in line)
                     for banned in ("cargo test", "bazel test", "miri", "nextest"):
                         self.assertNotIn(banned, filtered, f"{job}: {s.get('name')}")
@@ -861,7 +862,7 @@ class Gitea(unittest.TestCase):
             for wanted in ("cargo fmt --all --check", "cargo doc --no-deps", "--cfg loom"):
                 self.assertIn(wanted, cargo_cmds)
             bazel_cmds = "\n".join(runs(doc, "bazel"))
-            for wanted in ("--config=clippy", "//euhedral-core:lock_scanner_test"):
+            for wanted in ("--config=clippy", "//euhedral-core:lock_scanner_test", "//euhedral-hashing:verus_trust_test"):
                 self.assertIn(wanted, bazel_cmds)
 
     def test_it_runs_for_pull_requests_and_pushes_to_main(self):
@@ -919,6 +920,7 @@ class Gitea(unittest.TestCase):
             "device-bazel": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "miri-build": {"needs", "if", "runs-on", "env", "steps"},
             "miri": {"name", "needs", "if", "strategy", "runs-on", "env", "steps"},
+            "verus": {"needs", "if", "runs-on", "defaults", "env", "steps"},
             "windows-bazel": {"needs", "if", "runs-on", "defaults", "steps"},
             "ci-ok": {"needs", "if", "runs-on", "env", "steps"},
         }
@@ -932,6 +934,7 @@ class Gitea(unittest.TestCase):
             "device-bazel": "needs.changes.outputs.euhedral_memory == 'true' || needs.changes.outputs.euhedral_gpu == 'true' || needs.changes.outputs.euhedral_media == 'true'",
             "miri-build": "needs.changes.outputs.miri == 'true'",
             "miri": "needs.changes.outputs.miri == 'true'",
+            "verus": "needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'",
             "windows-bazel": ANY_OR_LINT,
             "ci-ok": "always()",
         }
@@ -1116,7 +1119,7 @@ class Gitea(unittest.TestCase):
             "changes": "arbiter-docker", "workflows": "arbiter-docker", "ci-ok": "arbiter-docker",
             "cargo-checks": "arbiter-docker",
             "miri-build": "arbiter-docker-unconfined", "miri": "arbiter-docker-unconfined",
-            "device-bazel": "arbiter-gpu-bazel",
+            "verus": "arbiter-docker", "device-bazel": "arbiter-gpu-bazel",
             "check-repo": "arbiter-docker", "bazel": "arbiter-docker-bazel",
             "bazel-release": "arbiter-docker-bazel",
             "windows-bazel": WINDOWS_LABEL,
@@ -1147,6 +1150,50 @@ class Gitea(unittest.TestCase):
         for job, body in local_jobs(GITEA).items():
             self.assertIn("steps", body, job)
             self.assertIn("runs-on", body, job)
+
+    def test_a_failed_proof_fails_the_run(self):
+        # The `verus` job's step has no `continue-on-error` (`test_no_job_or_step_may_fail_without_failing_the_run`), and
+        # `ci-ok` waits for the job on both forges, so a proof Verus rejects reds the check that is required. The proof
+        # covers the release build, so the one pass verifies with the release profile.
+        for doc in (GITEA, GITHUB):
+            verify = [s["run"] for s in steps(doc, "verus") if "cargo verus verify" in s.get("run", "")]
+            self.assertEqual(len(verify), 1)
+            self.assertIn("--release", verify[0])
+            self.assertIn("-p euhedral-data-structures", verify[0])
+            # A run that only compiles exits 0: the step also fails unless the output shows each crate verified.
+            self.assertIn("set -o pipefail", verify[0])
+            self.assertIn("scripts/verus/check_verified.py", verify[0])
+            for crate in ("vstd", "euhedral-weak-memory", "euhedral-data-structures"):
+                self.assertIn(crate, verify[0].splitlines()[-1])
+            self.assertIn("verus", doc["jobs"]["ci-ok"]["needs"])
+
+    def test_the_gitea_verus_job_runs_verus_through_the_images_own_rustup(self):
+        # The image's `rustup` wrapper is a `sh` script that drops the hyphenated variables `cargo verus` passes to
+        # `rust_verify`, which then verifies nothing.
+        names = [s.get("name") for s in steps(GITEA, "verus")]
+        self.assertLess(names.index("Use the image's own rustup (gitea)"), names.index("Install Verus"))
+        step = next(s for s in steps(GITEA, "verus") if s.get("name") == "Use the image's own rustup (gitea)")
+        self.assertIn("CI_RUSTUP", step["run"])
+
+    def test_every_verus_run_checks_the_release_build(self):
+        # Only the release build is proven, so every `cargo verus` line of the job, the logged runs and the probe suites
+        # included, builds with the release profile; a debug run would check other code than the one that ships.
+        for doc in (GITEA, GITHUB):
+            lines = [
+                line
+                for s in steps(doc, "verus")
+                for line in s.get("run", "").splitlines()
+                if "cargo verus" in line
+            ]
+            self.assertEqual(len(lines), 3)
+            for line in lines:
+                self.assertIn("--release", line.split(" -- ")[0], line)
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "verus"))
+        import probes
+
+        self.assertEqual(len(probes.SUITES), 1)
+        for _, args in probes.SUITES:
+            self.assertIn("--release", args[: args.index("--")])
 
     def test_the_windows_bazel_job_is_needed_by_ci_ok(self):
         self.assertNotIn("windows-workspace", GITEA["jobs"])
@@ -1428,7 +1475,7 @@ class Gitea(unittest.TestCase):
         self.assertLessEqual(used, allowed)
 
     def test_the_toolchain_steps_export_mise_to_the_later_steps(self):
-        for job in ("cargo-checks", "miri-build", "miri"):
+        for job in ("cargo-checks", "miri-build", "miri", "verus"):
             step = next(s for s in steps(GITEA, job) if s.get("name") == "Install the toolchain pinned in mise.toml (gitea)")
             for needle in ("mise install rust", "GITHUB_ENV", "GITHUB_PATH", "RUSTUP_TOOLCHAIN", "CARGO_HOME"):
                 self.assertIn(needle, step["run"], job)
@@ -1604,9 +1651,9 @@ BAZEL_STEPS = [
         "run": BAZEL_CLIPPY_RUN,
     },
     {
-        "name": "Workspace lock scanner",
+        "name": "Workspace lock scanner and Verus trust check",
         "if": "needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'",
-        "run": "bazel test //euhedral-core:lock_scanner_test --config=ci",
+        "run": "bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci",
     },
     {
         "name": "Bazel test",

@@ -163,6 +163,10 @@ assert_eq!(classes.pop(0), Some(42));
 
 The padded atomics follow Java's access modes: `get`/`set` are sequentially consistent, `*_acquire`/`*_release` match, and `*_opaque`/`*_plain` are relaxed. Integer arithmetic wraps. `AtomicDouble` compares raw bits, so `NaN` matches itself and `0.0` does not match `-0.0`. An adder's read is not a snapshot.
 
+## Proofs
+
+The closable count is checked with Verus: [PROOFS.md](PROOFS.md) says what is proven, what is trusted and which tests cover the rest. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+
 ## Build and test
 
 ```sh

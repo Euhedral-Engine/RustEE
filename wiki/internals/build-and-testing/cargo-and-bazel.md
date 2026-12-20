@@ -4,12 +4,12 @@ RustEE builds and tests identically under Cargo and Bazel (`9.3.3`). Bazel drive
 
 ## Toolchain Pinning
 
-Rust `1.99.1` (`edition = "2024"`, `resolver = "3"`, `profile = "default"`) is pinned in four places across three files, verified on every test run by [`euhedral-hashing/tests/toolchain_pin.rs`](../../../euhedral-hashing/tests/toolchain_pin.rs):
+Rust `1.100.1` (`edition = "2024"`, `resolver = "3"`, `profile = "default"`) is pinned in four places across three files, verified on every test run by [`euhedral-hashing/tests/toolchain_pin.rs`](../../../euhedral-hashing/tests/toolchain_pin.rs):
 
-1. [`mise.toml`](../../../mise.toml): `rust = { version = "1.99.1", profile = "default" }`
-2. [`rust-toolchain.toml`](../../../rust-toolchain.toml): `channel = "1.99.1"`, `profile = "default"`
-3. [`MODULE.bazel`](../../../MODULE.bazel): `rust.toolchain(versions = ["1.99.1"])`
-4. [`MODULE.bazel`](../../../MODULE.bazel): `rust_host_tools.host_tools(name = "rust_host_tools_pinned", version = "1.99.1")`, referenced by `crate.from_cargo(host_tools = "@rust_host_tools_pinned", ...)`
+1. [`mise.toml`](../../../mise.toml): `rust = { version = "1.100.1", profile = "default" }`
+2. [`rust-toolchain.toml`](../../../rust-toolchain.toml): `channel = "1.100.1"`, `profile = "default"`
+3. [`MODULE.bazel`](../../../MODULE.bazel): `rust.toolchain(versions = ["1.100.1"])`
+4. [`MODULE.bazel`](../../../MODULE.bazel): `rust_host_tools.host_tools(name = "rust_host_tools_pinned", version = "1.100.1")`, referenced by `crate.from_cargo(host_tools = "@rust_host_tools_pinned", ...)`
 
 Bumping the Rust toolchain requires updating all four locations and running `CARGO_BAZEL_REPIN=1 bazel mod deps --lockfile_mode=update`. Miri jobs override `rust-toolchain.toml` via the `RUSTUP_TOOLCHAIN` environment variable read from [`scripts/ci/miri-toolchain`](../../../scripts/ci/miri-toolchain).
 
@@ -77,7 +77,8 @@ MSVC `link.exe` refuses input paths of `260` characters or longer. Doctests link
 3. **`bazel` & `check-repo`:** Verifies vendored `build/module` against forge's registry (`check_vendored_module.py`), verifies lock freshness (`CARGO_BAZEL_REPIN=1`), verifies `bazel run //:gazelle -- -mode=diff`, runs Bazel Clippy (`--config=clippy`, grouping per-crate `clippy.toml` overrides across production, testing, and CUDA worlds), runs `bazel test //... --config=ci` (or `//euhedral-core:lock_scanner_test` on comment-only changes), runs `--config=release` stress tests (`euhedral-core`, `euhedral-graph`, `euhedral-gpu`), and checks that every `gpu`-tagged target is also `external` (C7).
 4. **`device-bazel` (Gitea only, `arbiter-gpu-bazel`):** Runs `bazel test --config=ci --config=gpu --local_test_jobs=1` directly on affected device crates (`//euhedral-memory/...`, `//euhedral-gpu/...`) in parallel with `bazel`; `.bazelrc`'s `test:gpu` sets `EUHEDRAL_DEVICE_REQUIRED=1` so any missing driver, card, or NVRTC panics and fails the test.
 5. **`miri-build` & `miri`:** Compiles all affected Miri test selections once on the pinned nightly (`miri_build.py --check-names` rejects stale test filters), tars `target/miri` + sysroot + Cargo registry index, and fans out offline (`CARGO_NET_OFFLINE=true`) across shards.
-6. **`windows-bazel` / `bazel-windows`:** Runs native Windows Bazel Clippy (`--config=clippy`), `bazel test //... --config=ci` on `windows_x86_64`, and the `euhedral-io` `the_machines_ring_is_reported` ring probe.
-7. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled. When a job fails it cancels the rest of the run, and `ci-ok` reports the canceled run as failed.
+6. **`verus` (when `euhedral-data-structures` is affected):** Installs the Verus release named in `scripts/ci/verus-version` (checked against its SHA-256) and runs `cargo verus verify --locked -p euhedral-data-structures --features verus`, which proves the closable count.
+7. **`windows-bazel` / `bazel-windows`:** Runs native Windows Bazel Clippy (`--config=clippy`), `bazel test //... --config=ci` on `windows_x86_64`, and the `euhedral-io` `the_machines_ring_is_reported` ring probe.
+8. **`ci-ok`:** Single required branch-protection check; fails if any dependency failed or was canceled. When a job fails it cancels the rest of the run, and `ci-ok` reports the canceled run as failed.
 
 **Git history contract:** Repository history is semi-linear (`branch` must contain `main`). Update feature branches via `git fetch gitea && git merge gitea/main` -- never rebase or force-push an open PR branch.

@@ -1,0 +1,49 @@
+// The source of vir_planted.vir: a module, euhedral_data_structures::atomics::plant, added to the crate for one Verus
+// run with `--log vir` and then removed. Each item spells a trusted construct the way a text scan misses it.
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::thread_view::Objective as Obj;
+use euhedral_weak_memory::thread_view::*;
+#[allow(unused_imports)]
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+unsafe impl<T> Obj for PlantBox<T> {}
+
+verus! {
+
+pub struct PlantBox<T> {
+    pub t: T,
+}
+
+proof fn plant_admit() {
+    let _ = ()..admit();
+}
+
+#[verifier::external_body]
+fn plant_unreferenced() {
+}
+
+fn plant_view() {
+    let tracked v = <ViewSeen>::new();
+}
+
+fn plant_needs<T: Obj>(t: T) {
+}
+
+fn plant_uses(b: PlantBox<u8>) {
+    plant_needs(b);
+}
+
+fn plant_relaxed() -> Ordering {
+    Ordering::Relaxed
+}
+
+pub assume_specification[ i64::swap_bytes ](x: i64) -> (r: i64)
+    ensures r == 0;
+
+} // verus!
+
+#[verus_verify]
+fn plant_attr_relaxed() -> Ordering {
+    Ordering::Relaxed
+}

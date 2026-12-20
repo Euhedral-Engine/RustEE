@@ -250,8 +250,7 @@ impl TiledMap {
                 ));
             }
         }
-        for i in 0..rank - 1 {
-            let s = self.strides[i];
+        for (i, &s) in self.strides.iter().enumerate().take(rank - 1) {
             if s == 0 || !s.is_multiple_of(16) || s >= 1 << 40 {
                 return bad(format!(
                     "strides[{i}] = {s} is not a nonzero multiple of 16 under 2^40"
@@ -309,8 +308,8 @@ impl TensorMap {
             put(8 + i, u64::from(description.box_dims[i]));
             put(13 + i, u64::from(description.element_strides[i]));
         }
-        for i in 0..rank - 1 {
-            put(18 + i, description.strides[i]);
+        for (i, &stride) in description.strides.iter().enumerate().take(rank - 1) {
+            put(18 + i, stride);
         }
         put(
             22,

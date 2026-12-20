@@ -1,3 +1,4 @@
+// verus: trusted
 //! Cache-line padded atomics and lock-free queues used by Euhedral.
 //!
 //! Upstream pads fields with dead `long` members; here a `#[repr(align(128))]` wrapper does the same
@@ -16,6 +17,13 @@
         reason = "test fixtures lock their records and run peer threads"
     )
 )]
+
+// Verus requires its prelude at the crate root.
+#[allow(
+    unused_imports,
+    reason = "cargo verus checks that the crate imports the prelude"
+)]
+use vstd::prelude::*;
 
 pub mod atomics;
 pub mod collections;

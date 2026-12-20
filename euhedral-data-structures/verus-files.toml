@@ -1,0 +1,14 @@
+# The Verus labels of this crate's files, written from the first line of each file by
+# euhedral-hashing/tests/verus_trust.rs; set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
+# A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
+proven = [
+    "src/atomics/closable_count.rs",
+    "src/atomics/verus/closable_count.rs",
+    "src/atomics/verus/mod.rs",
+]
+
+[trusted]
+"src/atomics/closable_count/trusted.rs" = "6cb6f218fda665e2f9bace04803afd3f96cb95fc6c5c7743facc57680135d565"
+"src/atomics/mod.rs" = "ba6fc9e672d2f40eaaf6b34e412937f6c1570dd2a66d078457e9675b6e52b995"
+"src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
+"src/lib.rs" = "1a17266453b8320a3be8a4b82d31dd429588e8ae066efa540514044de101bcad"

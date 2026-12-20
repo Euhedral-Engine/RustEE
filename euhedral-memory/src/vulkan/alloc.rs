@@ -387,7 +387,7 @@ impl VulkanSlabPool {
         let mut state = self.state.lock();
         let mut held: Vec<(usize, u64, u64)> = Vec::new();
 
-        for class_idx in 0..MAX_CLASSES {
+        for (class_idx, cold_free) in state.cold_free.iter_mut().enumerate() {
             let Some(shift) = self.align_shift.checked_add(class_idx as u32) else {
                 break;
             };
@@ -401,7 +401,7 @@ impl VulkanSlabPool {
                 self.cached.fetch_sub(class_bytes, Ordering::AcqRel);
                 held.push((class_idx, addr, class_bytes));
             });
-            for addr in state.cold_free[class_idx].drain(..) {
+            for addr in cold_free.drain(..) {
                 held.push((class_idx, addr, class_bytes));
             }
         }

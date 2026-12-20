@@ -1,3 +1,4 @@
+// verus: trusted
 //! Cache-line padded `i64` and `f64` atomics, arrays, and striped adders.
 //!
 //! Access-mode suffixes match Java `VarHandle` orderings: unsuffixed `get`/`set` and default RMW/CAS
@@ -15,6 +16,8 @@ pub mod padded_long_adder;
 mod padded_slots;
 pub mod padding;
 pub mod thread_random;
+#[cfg(verus_keep_ghost)]
+mod verus;
 
 pub use atomic_double::AtomicDouble;
 pub use closable_count::{ClosableCount, Leaving};
@@ -25,3 +28,7 @@ pub use padded_atomic_long_array::PaddedAtomicLongArray;
 pub use padded_double_adder::PaddedDoubleAdder;
 pub use padded_long_adder::PaddedLongAdder;
 pub use padding::CachePadded;
+/// The ghost state machine whose tokens the closable count's ghost arguments carry, an entry token's contents and a
+/// `Leaving`'s ghost handle, for verified callers; only where Verus builds the crate.
+#[cfg(verus_keep_ghost)]
+pub use verus::closable_count::{CountMachine, Entry, LeavingHandle};

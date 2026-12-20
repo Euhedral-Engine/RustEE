@@ -1,6 +1,24 @@
 use euhedral_data_structures::atomics::{ClosableCount, Leaving};
 use std::panic::{self, AssertUnwindSafe};
 
+/// Names one item for every type, and a second one for `Sync` types, so naming it for a `Sync` type is ambiguous and
+/// does not compile.
+trait AmbiguousIfSync<Which> {
+    fn some_item() {}
+}
+
+impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+
+impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+fn assert_send<T: Send>() {}
+
+// A `Leaving` is for one thread at a time: it may move to another thread but is not `Sync`.
+const _: fn() = || {
+    assert_send::<Leaving<'static>>();
+    let _ = <Leaving<'static> as AmbiguousIfSync<_>>::some_item;
+};
+
 #[test]
 fn entries_count_in_and_out() {
     let count = ClosableCount::new();

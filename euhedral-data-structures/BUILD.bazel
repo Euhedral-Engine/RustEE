@@ -10,9 +10,11 @@ rust_lint_config(
     },
     rustc_check_cfg = {
         "docsrs": [],
-        "feature": [],
+        "feature": ["verus"],
         "loom": [],
         "test": [],
+        "verus_keep_ghost": [],
+        "verus_keep_ghost_body": [],
     },
 )
 
@@ -67,7 +69,11 @@ rust_library(
     ),
     crate_name = "euhedral_data_structures",
     crate_root = "src/lib.rs",
-    deps = ["//euhedral-hashing:euhedral_hashing"],
+    deps = [
+        "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
+        "@crates//:vstd",
+    ],
     edition = "2024",
     lint_config = ":lints",
     srcs = glob(["src/**/*.rs"]),
@@ -125,7 +131,9 @@ rust_test(
     crate_root = "tests/atomic_double.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -156,7 +164,9 @@ rust_test(
     crate_root = "tests/closable_count.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -187,7 +197,9 @@ rust_test(
     crate_root = "tests/free_index_stack.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -218,7 +230,9 @@ rust_test(
     crate_root = "tests/mpsc_queue.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -249,7 +263,9 @@ rust_test(
     crate_root = "tests/multi_consumer_queues.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -280,7 +296,9 @@ rust_test(
     crate_root = "tests/object_pool.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -311,7 +329,9 @@ rust_test(
     crate_root = "tests/object_pool_alloc.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -342,7 +362,9 @@ rust_test(
     crate_root = "tests/padded_atomic_double.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -373,7 +395,9 @@ rust_test(
     crate_root = "tests/padded_atomic_double_array.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -404,7 +428,9 @@ rust_test(
     crate_root = "tests/padded_atomic_long.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -435,7 +461,9 @@ rust_test(
     crate_root = "tests/padded_atomic_long_array.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -466,7 +494,9 @@ rust_test(
     crate_root = "tests/padded_double_adder.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -497,7 +527,9 @@ rust_test(
     crate_root = "tests/padded_long_adder.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -528,7 +560,9 @@ rust_test(
     crate_root = "tests/padding.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -559,7 +593,9 @@ rust_test(
     crate_root = "tests/partitioned_queues.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -590,7 +626,9 @@ rust_test(
     crate_root = "tests/plain_queue.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -621,7 +659,9 @@ rust_test(
     crate_root = "tests/public_api.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -652,7 +692,9 @@ rust_test(
     crate_root = "tests/queue_model.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -683,7 +725,9 @@ rust_test(
     crate_root = "tests/queue_transfer.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -714,7 +758,9 @@ rust_test(
     crate_root = "tests/queue_utils.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -745,7 +791,9 @@ rust_test(
     crate_root = "tests/queued_batch.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -776,7 +824,9 @@ rust_test(
     crate_root = "tests/size_class_pool.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -807,7 +857,9 @@ rust_test(
     crate_root = "tests/size_class_pool_alloc.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -838,7 +890,9 @@ rust_test(
     crate_root = "tests/spsc_queue.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -869,7 +923,9 @@ rust_test(
     crate_root = "tests/u32_slot_map_alloc.rs",
     deps = [
         "//euhedral-hashing:euhedral_hashing",
+        "//euhedral-weak-memory:euhedral_weak_memory",
         ":euhedral_data_structures",
+        "@crates//:vstd",
     ],
     edition = "2024",
     lint_config = ":lints",
@@ -885,3 +941,9 @@ rust_test(
     ),
     version = "0.1.0",
 )
+
+# Named by a `#[path]` in another package.
+exports_files(["verus-files.toml"], visibility = [
+    "//:__pkg__",
+    "//euhedral-hashing:__pkg__",
+])

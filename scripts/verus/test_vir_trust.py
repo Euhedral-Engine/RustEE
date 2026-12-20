@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Tests of vir_trust.py on the VIR Verus wrote for testdata/vir_planted.rs.txt, where each item spells a trusted
+construct the way a text scan once missed: `()..admit()`, an `Objective` impl under a renamed import, `<ViewSeen>::new()`
+and `Ordering::Relaxed` in attribute-style code, with an external body nothing calls, and an `assume_specification` of
+another crate's function, which keeps that crate's name; and on small logs written by hand."""
+
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import vir_trust  # noqa: E402
+
+CRATE = "euhedral_data_structures"
+MODULE = "euhedral_data_structures::atomics::plant"
+PLANTED = (pathlib.Path(__file__).resolve().parent / "testdata" / "vir_planted.vir").read_text()
+PLANT_FILE = "euhedral-data-structures/src/atomics/plant.rs"
+
+
+def proven(path=PLANT_FILE, module=MODULE, text="fn f() {}"):
+    return {CRATE: [vir_trust.ProvenFile(path, module, text)]}
+
+
+def function(path, module, external_body=False):
+    attrs = "(FunctionAttrs :is_external_body true)" if external_body else "(FunctionAttrs)"
+    return f'(@ "c/src/m.rs:1:1: 1:2 (#0)" (Function :name (Fun :path {path}) :owning_module {module} :attrs {attrs}))\n'
+
+
+class VirTrust(unittest.TestCase):
+    def test_every_planted_spelling_is_counted(self):
+        found, functions = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE)
+        self.assertGreater(functions, 0)
+        self.assertEqual(
+            found,
+            {
+                (MODULE, "assume"): 1,
+                (MODULE, "external_body"): 1,
+                (MODULE, "fn_specification"): 1,
+                (MODULE, "objective_impl"): 1,
+                (MODULE, "relaxed"): 2,
+                (MODULE, "view_new"): 1,
+            },
+        )
+
+    def test_every_unchecked_use_in_a_proven_file_fails_and_the_rest_pass(self):
+        problems = vir_trust.check({CRATE: PLANTED}, proven())
+        self.assertEqual(
+            sorted(problem.split("`")[1] for problem in problems),
+            ["core::num::impl&%3::swap_bytes", "plant_admit", "plant_unreferenced"],
+        )
+        self.assertEqual(vir_trust.check({CRATE: PLANTED}, {}), [])
+
+    def test_a_proven_file_verus_did_not_see_fails(self):
+        problems = vir_trust.check({CRATE: PLANTED}, proven(path="c/src/elsewhere.rs", module="c::elsewhere"))
+        self.assertEqual(problems, ["c/src/elsewhere.rs: proven, but Verus checked none of its functions"])
+        self.assertEqual(vir_trust.check({CRATE: PLANTED}, proven(path="c/src/e.rs", module="c::e", text="")), [])
+
+    def test_a_proven_file_whose_module_holds_none_of_the_logged_functions_fails(self):
+        log = function("c::t%m::f", "c::t%m")
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::other", "fn f() {}")]}
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: proven, but none of the log's functions is in its module `c::other`, so its code cannot be "
+             "held to it"],
+        )
+
+    def test_a_verus_spec_stub_passes_only_beside_its_verified_twin(self):
+        stub = function("c::t%m::impl&%4::enter", "c::t%m", external_body=True)
+        twin = function("c::t%m::impl&%4::_VERUS_VERIFIED_enter", "c::t%m")
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}")]}
+        self.assertEqual(vir_trust.check({"c": stub + twin}, files), [])
+        self.assertEqual(
+            vir_trust.check({"c": stub + function("c::t%m::other", "c::t%m")}, files),
+            ["c/src/m.rs: `impl&%4::enter` is `external_body`, which a proven file may not hold"],
+        )
+
+    def test_what_a_state_machine_writes_belongs_to_the_machine(self):
+        log = function("c::t%m::t%Machine::impl&%5::value", "c::t%m::t%Machine", external_body=True)
+        log += function("c::t%m::lemma", "c::t%m")
+        machine = "tokenized_state_machine!(Machine { fields {} })\nproof fn lemma() {}"
+        self.assertEqual(vir_trust.check({"c": log}, {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", machine)]}), [])
+        other = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "proof fn lemma() {}")]}
+        self.assertEqual(
+            vir_trust.check({"c": log}, other),
+            ["c/src/m.rs: `impl&%5::value` is `external_body`, which a proven file may not hold"],
+        )
+        self.assertEqual(vir_trust.module_of("c", "src/m.rs"), "c::m")
+        self.assertEqual(vir_trust.module_of("c", "src/a/mod.rs"), "c::a")
+        self.assertEqual(vir_trust.module_of("c", "src/lib.rs"), "c")
+
+    def test_a_file_mounted_by_a_path_attribute_has_the_module_that_mounts_it(self):
+        texts = {
+            "src/lib.rs": "mod t;\n",
+            "src/t.rs": '#[cfg(verus_keep_ghost)]\n#[path = "t/verus/proofs.rs"]\nmod proofs;\n',
+            "src/t/verus/proofs.rs": "proof fn p() {}\n",
+        }
+        modules = vir_trust.modules_of("c", texts)
+        self.assertEqual(modules["src/t/verus/proofs.rs"], "c::t::proofs")
+        self.assertEqual(modules["src/t.rs"], "c::t")
+
+    def test_an_unverified_function_in_a_proven_file_fails_but_the_objective_check_passes(self):
+        log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"
+        log += "(external_fn (Fun :path c::t%m::_))\n"
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}\nx::objective_tokens!(M { t });")]}
+        self.assertEqual(
+            vir_trust.check({"c": log}, files),
+            ["c/src/m.rs: `impl&%1::drop` is `external_fn`, which a proven file may not hold"],
+        )
+
+    def test_an_inline_module_is_its_file_s_and_a_module_with_its_own_file_is_not(self):
+        log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::t%inner::sneak))\n"
+        log += "(external_fn (Fun :path c::t%m::t%trusted::glue))\n"
+        files = {"c": [vir_trust.ProvenFile("c/src/m.rs", "c::m", "fn f() {}")]}
+        self.assertEqual(
+            vir_trust.check({"c": log}, files, sourced={"c": {"c", "c::m", "c::m::trusted"}}),
+            ["c/src/m.rs: `sneak` is `external_fn`, which a proven file may not hold"],
+        )
+
+    def test_a_missing_or_empty_log_fails(self):
+        self.assertIn("no VIR log", vir_trust.check({}, proven())[0])
+        self.assertIn("no VIR log", vir_trust.check({CRATE: ""}, proven())[0])
+        self.assertIn("no VIR log", vir_trust.check({}, {}, {"euhedral_new"})[0])
+
+    def test_a_log_of_another_crate_fails(self):
+        problems = vir_trust.check({"euhedral_hashing": PLANTED}, {})
+        self.assertIn("none of the crate's functions", problems[0])
+
+    def test_the_workspace_s_verified_crates_are_found_from_their_manifests(self):
+        found = vir_trust.verified_members(vir_trust.ROOT)
+        self.assertTrue({"euhedral_weak_memory", "euhedral_data_structures"} <= found, found)
+        self.assertNotIn("euhedral_core", found)
+
+    def test_methods_of_one_name_in_two_impls_are_two_items(self):
+        module = "c::t%m"
+        self.assertEqual(vir_trust.within("c::t%m::impl&%2::enter", module), "impl&%2::enter")
+        self.assertEqual(vir_trust.within("c::t%m::impl&%5::enter", module), "impl&%5::enter")
+        self.assertEqual(vir_trust.within("c::t%m::free", module), "free")
+
+    def test_an_unverified_function_in_or_below_a_module_with_verified_code_is_counted_by_item(self):
+        log = (
+            '(@ "s" (Function :name (Fun :path c::t%m::f) :owning_module c::t%m))\n'
+            "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"
+            "(external_fn (Fun :path c::t%m::t%inner::sneak))\n"
+            "(external_fn (Fun :path c::t%other::helper))\n"
+            "(external_fn (Fun :path std::t%mem::drop))\n"
+        )
+        by_item = {}
+        found, _ = vir_trust.crate_uses(vir_trust.parse(log), "c", by_item)
+        self.assertEqual(found, {("c::m", "external_fn"): 1, ("c::m::inner", "external_fn"): 1})
+        self.assertEqual(by_item[("c::m", "external_fn")], {"impl&%1::drop": 1})
+        self.assertEqual(by_item[("c::m::inner", "external_fn")], {"sneak": 1})
+
+
+if __name__ == "__main__":
+    unittest.main()

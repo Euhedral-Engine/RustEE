@@ -639,10 +639,8 @@ impl ControlPlaneLattice {
                 }
             }
             let mut retired = Vec::new();
-            for socket in 0..self.shards.len() {
-                if !topology.effective_sockets.contains(socket)
-                    && state.handles[socket].take().is_some()
-                {
+            for (socket, handle) in state.handles.iter_mut().enumerate().take(self.shards.len()) {
+                if !topology.effective_sockets.contains(socket) && handle.take().is_some() {
                     retired.push(socket);
                 }
             }

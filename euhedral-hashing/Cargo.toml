@@ -5,8 +5,8 @@ edition = "2024"
 description = "xxHash64-based hashing for Euhedral routing keys and vectors"
 readme = "README.md"
 license = "Apache-2.0"
-# Workspace-level tests check the workspace's pin files and crate layering, so they are not shipped with the crate.
-exclude = ["tests/toolchain_pin.rs", "tests/layering.rs"]
+# Workspace-level tests check the workspace's pin files, crate layering and Verus file labels, so they are not shipped with the crate.
+exclude = ["tests/toolchain_pin.rs", "tests/layering.rs", "tests/verus_trust.rs", "tests/verus_trust/"]
 
 [dependencies]
 
@@ -16,4 +16,7 @@ exclude = ["tests/toolchain_pin.rs", "tests/layering.rs"]
 data = ["//:MODULE.bazel", "//:mise.toml", "//:rust-toolchain.toml"]
 
 [package.metadata.bazel.test.layering]
+workspace_sources = true
+
+[package.metadata.bazel.test.verus_trust]
 workspace_sources = true

@@ -1,6 +1,6 @@
 # Builds and tests the crates a change affects, on Linux and Windows: Bazel drives Clippy with warnings as errors,
 # unit/integration/doc tests (`bazel` and `bazel-windows`), and release stress and replay tests (`bazel-release`); Cargo
-# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, loom models, and Miri shards).
+# runs only checks Bazel does not cover (rustfmt, Android target compile check, rustdoc, loom models, and Miri shards), and Verus checks the proofs of euhedral-data-structures (`verus`).
 # The toolchain is the one pinned in mise.toml; Miri's is the dated nightly in scripts/ci/miri-toolchain (bump the date
 # there, and the caches rebuild once).
 #
@@ -114,6 +114,10 @@ jobs:
           /usr/bin/python3 -I scripts/ci/test_check_vendored_module.py
           /usr/bin/python3 -I scripts/ci/test_publish_wiki.py
           /usr/bin/python3 -I scripts/ci/test_merge_push.py
+          /usr/bin/python3 -I scripts/verus/test_vir_trust.py
+          /usr/bin/python3 -I scripts/verus/test_objective_audit.py
+          /usr/bin/python3 -I scripts/verus/test_probes.py
+          /usr/bin/python3 -I scripts/verus/test_check_verified.py
 
       # A failed job stops the rest of the run at once: the run's other jobs are cancelled and `ci-ok` reports it as failed.
       - name: Cancel the run (github)
@@ -397,6 +401,85 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
+  # The proofs of euhedral-weak-memory and euhedral-data-structures (the closable count so far), checked by Verus, and the probes that check the weak-memory layer's hand-written rules grant no more than the hardware does (proven code has none). It runs when that crate is affected,
+  # and so on any change to the CI, the Rust pin or the Verus version, which affect every crate.
+  verus:
+    needs: changes
+    if: needs.changes.outputs.any == 'true' && needs.changes.outputs.euhedral_data_structures == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain pinned in mise.toml (github)
+        run: |
+          version=$(sed -n 's/^rust = .*version = "\([^"]*\)".*/\1/p' mise.toml)
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+          rustc --version
+          cargo --version
+
+      # Verus's own release, from scripts/ci/verus-version (the release, the SHA-256 of its Linux archive, and where to
+      # fetch it). The release names the Rust toolchain it needs; the step before installed the
+      # one RustEE pins, so a Verus release whose pin differs fails here and the pins move together.
+      - name: Install Verus
+        run: |
+          version=$(sed -n 1p scripts/ci/verus-version)
+          sha=$(sed -n 2p scripts/ci/verus-version)
+          url=$(sed -n 3p scripts/ci/verus-version)
+          dir="$RUNNER_TEMP/verus"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/verus.zip" "${url//@VERSION@/$version}"
+          echo "$sha  $dir/verus.zip" | sha256sum -c -
+          /usr/bin/python3 -I -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$dir/verus.zip" "$dir"
+          chmod +x "$dir/verus-x86-linux/verus" "$dir/verus-x86-linux/cargo-verus" "$dir/verus-x86-linux/rust_verify" "$dir/verus-x86-linux/z3"
+          echo "$dir/verus-x86-linux" >> "$GITHUB_PATH"
+
+      # A proof Verus cannot check fails the step, and so the run. It checks vstd first, then the crates, as the release
+      # build compiles them: the release build is the one the proof covers (code under cfg(debug_assertions), in the
+      # crates or in a macro they call, is not checked).
+      # A run that only compiles the crates exits 0 and verifies nothing, so the step also fails unless the output shows
+      # Verus verified vstd and each crate, with no errors and a nonzero count.
+      - name: Verify euhedral-weak-memory and euhedral-data-structures
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/verus-out"
+          cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus 2>&1 | tee "$RUNNER_TEMP/verus-out/verify.log"
+          /usr/bin/python3 -I scripts/verus/check_verified.py "$RUNNER_TEMP/verus-out/verify.log" vstd euhedral-weak-memory euhedral-data-structures
+
+      # Verus's VIR log of each crate: its code after macro expansion and name resolution, as Verus checked it. Each crate
+      # is verified alone, as Verus writes every crate's log to the same file name.
+      - name: Log what Verus checked
+        run: |
+          rm -rf "$RUNNER_TEMP/vir"
+          cargo verus focus --locked --release -p euhedral-weak-memory -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_weak_memory"
+          cargo verus focus --locked --release -p euhedral-data-structures --features verus -- --log vir --log-dir "$RUNNER_TEMP/vir/euhedral_data_structures"
+
+      # Verus verified every function of every proven file (each crate's verus-files.toml): none has an unchecked body,
+      # an assume or an external specification, and none was left unverified; a missing or empty log fails.
+      - name: Check Verus verified every proven file
+        run: /usr/bin/python3 -I scripts/verus/vir_trust.py "$RUNNER_TEMP/vir"
+
+      # Each probe case must come out as its first line says: the must-fail cases are rejected for their reason. They check
+      # that the weak-memory layer's hand-written rules grant no more than the hardware does.
+      - name: Run the must-fail probes
+        run: /usr/bin/python3 -I scripts/verus/probes.py
+
+      # Every type that can hold a permission or a view is classified, so a new one cannot become objective unseen.
+      - name: Audit the Objective classification
+        run: /usr/bin/python3 -I scripts/verus/objective_audit.py
+
+      - name: Cancel the run (github)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+
   # Bazel Clippy, tests (including the stale test of the BUILD files and lock_scanner), and C7 on Linux, the twin of
   # Gitea's `bazel` job. The runner image's `bazel` is Bazelisk, which runs the version in .bazelversion (checked first);
   # `euhedral_build` resolves from the vendored copy, the rest from the BCR.
@@ -460,10 +543,11 @@ jobs:
             bazel build "${root_targets[@]}" --config=ci --config=clippy "--@rules_rust//rust/settings:clippy.toml=//:clippy.toml"
           fi
 
-      # Comment-only changes skip `bazel test //...`; run lock_scanner_test explicitly so lock-policy comments stay checked.
-      - name: Workspace lock scanner
+      # Comment-only changes skip `bazel test //...`; run lock_scanner_test and verus_trust_test explicitly so lock-policy
+      # comments stay checked and a comment change in a trusted Verus file still meets its pinned hash.
+      - name: Workspace lock scanner and Verus trust check
         if: needs.changes.outputs.any != 'true' && needs.changes.outputs.lint_any == 'true'
-        run: bazel test //euhedral-core:lock_scanner_test --config=ci
+        run: bazel test //euhedral-core:lock_scanner_test //euhedral-hashing:verus_trust_test --config=ci
 
       - name: Bazel test
         if: needs.changes.outputs.any == 'true'
@@ -631,7 +715,7 @@ jobs:
   # Always runs, and fails only if a job failed or was cancelled: a job skipped because no crate it covers
   # was affected counts as success. This is the one check to require on a branch.
   ci-ok:
-    needs: [changes, cargo-checks, bazel, bazel-release, bazel-windows, miri-build, miri]
+    needs: [changes, cargo-checks, bazel, bazel-release, bazel-windows, miri-build, miri, verus]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
