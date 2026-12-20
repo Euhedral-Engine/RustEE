@@ -176,9 +176,9 @@ impl<T> Slab<T> {
     /// Drops all occupied values and resets the slab to empty while keeping its allocated
     /// capacity.
     pub fn clear(&mut self) {
-        self.slots.clear();
         self.free_head = NONE;
         self.len = 0;
+        self.slots.clear();
     }
 
     /// Iterates over `(index, &T)` for every occupied slot in increasing index order.

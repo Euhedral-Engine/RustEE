@@ -137,3 +137,25 @@ fn reserve_accounts_for_vacant_slots() {
     slab.reserve(2);
     assert_eq!(slab.capacity(), cap);
 }
+
+#[test]
+fn a_slab_is_empty_and_reusable_if_clear_unwinds() {
+    struct Value(bool);
+
+    impl Drop for Value {
+        fn drop(&mut self) {
+            assert!(!self.0, "the value's destructor failed");
+        }
+    }
+
+    let mut slab = Slab::new();
+    let vacant = slab.insert(Value(false));
+    slab.insert(Value(true));
+    drop(slab.remove(vacant));
+
+    let clear = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slab.clear()));
+    assert!(clear.is_err());
+    assert!(slab.is_empty());
+    assert_eq!(slab.next_index(), 0);
+    assert_eq!(slab.insert(Value(false)), 0);
+}
