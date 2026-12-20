@@ -24,15 +24,15 @@ pub(in crate::collections) open spec fn swapped<T>(values: Seq<T>, first: int, s
     values.update(first, values[second]).update(second, values[first])
 }
 
-pub(in crate::collections) open spec fn parent(i: int) -> int {
+pub open spec fn parent(i: int) -> int {
     (i - 1) / 2
 }
 
-pub(in crate::collections) open spec fn edge<K: Ord>(entries: Seq<(usize, K)>, i: int) -> bool {
+pub open spec fn edge<K: Ord>(entries: Seq<(usize, K)>, i: int) -> bool {
     le(entries[parent(i)].1, entries[i].1)
 }
 
-pub(in crate::collections) open spec fn heap_order<K: Ord>(entries: Seq<(usize, K)>) -> bool {
+pub open spec fn heap_order<K: Ord>(entries: Seq<(usize, K)>) -> bool {
     forall|i: int| 0 < i < entries.len() ==> #[trigger] edge(entries, i)
 }
 

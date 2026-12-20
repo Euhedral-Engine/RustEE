@@ -81,6 +81,11 @@ impl<K: Clone> Clone for IndexedHeap<K> {
             heap.position_count() == self.position_count(),
             heap.entry_order().len() == self.entry_order().len(),
             heap.view().dom() == self.view().dom(),
+            forall|i: int| 0 <= i < self.entry_order().len() ==>
+                (#[trigger] heap.entry_order()[i]).0 == self.entry_order()[i].0
+                && cloned(self.entry_order()[i].1, heap.entry_order()[i].1),
+            self.well_formed() ==> forall|slot: usize| self.view().dom().contains(slot) ==>
+                cloned(self.view()[slot], #[trigger] heap.view()[slot]),
     {
         let slots = self.positions.len();
         let len = self.entries.len();
@@ -93,12 +98,14 @@ impl<K: Clone> Clone for IndexedHeap<K> {
                 idx <= len, idx == entries@.len(),
                 allocated_capacity(entries) >= reserved,
                 reserved >= slots, reserved >= len,
-                forall|i: int| 0 <= i < idx ==> (#[trigger] entries@[i]).0 == self.entries@[i].0,
+                forall|i: int| 0 <= i < idx ==>
+                    (#[trigger] entries@[i]).0 == self.entries@[i].0
+                    && cloned(self.entries@[i].1, entries@[i].1),
             decreases len - idx,
         {
             let (slot, key) = &self.entries[idx];
-            let cloned = key.clone();
-            vec_push_reserved(&mut entries, (*slot, cloned));
+            let key_copy = key.clone();
+            vec_push_reserved(&mut entries, (*slot, key_copy));
             idx += 1;
         }
         let heap = Self {
@@ -107,12 +114,25 @@ impl<K: Clone> Clone for IndexedHeap<K> {
         };
         assert(heap.positions@ =~= self.positions@);
         assert(heap.view().dom() =~= self.view().dom());
+        proof {
+            if self.well_formed() {
+                assert forall|slot: usize| self.view().dom().contains(slot)
+                    implies cloned(self.view()[slot], #[trigger] heap.view()[slot]) by {
+                    let index = self.positions@[slot as int];
+                    assert(cloned(self.entries@[index as int].1, heap.entries@[index as int].1));
+                }
+            }
+        }
         heap
     }
 }
 
 impl<K> Default for IndexedHeap<K> {
-    fn default() -> Self {
+    fn default() -> (heap: Self)
+        ensures
+            heap.well_formed(), heap.entry_order().len() == 0,
+            heap.view() == IMap::<usize, K>::empty(), heap.position_count() == 0,
+    {
         Self::new()
     }
 }
@@ -135,6 +155,31 @@ impl<K> IndexedHeap<K> {
             && self.positions@.len() <= usize::MAX
             && self.entries@.len() <= self.positions@.len()
             && allocated_capacity(self.entries) >= self.positions@.len()
+    }
+
+    pub proof fn entries_match_bindings(&self)
+        requires self.well_formed(),
+        ensures
+            forall|i: int| 0 <= i < self.entry_order().len() ==> {
+                let entry = #[trigger] self.entry_order()[i];
+                self.view().dom().contains(entry.0) && self.view()[entry.0] == entry.1
+            },
+            forall|slot: usize| #[trigger] self.view().dom().contains(slot) ==>
+                exists|i: int| 0 <= i < self.entry_order().len() && (#[trigger] self.entry_order()[i]).0 == slot,
+            forall|i: int, j: int| 0 <= i < j < self.entry_order().len()
+                ==> (#[trigger] self.entry_order()[i]).0 != (#[trigger] self.entry_order()[j]).0,
+    {
+        let entries = self.entry_order();
+        assert forall|slot: usize| #[trigger] self.view().dom().contains(slot)
+            implies exists|i: int| 0 <= i < entries.len() && (#[trigger] entries[i]).0 == slot by {
+            let index = self.positions@[slot as int] as int;
+            assert(entries[index].0 == slot);
+        }
+        assert forall|i: int, j: int| 0 <= i < j < entries.len()
+            implies (#[trigger] entries[i]).0 != (#[trigger] entries[j]).0 by {
+            assert(self.positions@[entries[i].0 as int] == i);
+            assert(self.positions@[entries[j].0 as int] == j);
+        }
     }
 
     /// Creates an empty heap without preallocating.
@@ -290,6 +335,7 @@ impl<K> IndexedHeap<K> {
         requires old(self).well_formed(),
         ensures
             final(self).well_formed(), final(self).entry_order().len() == 0,
+            final(self).position_count() == old(self).position_count(),
             final(self).view() == IMap::<usize, K>::empty(),
     {
         let ghost prior = self.positions@;
@@ -321,7 +367,11 @@ impl<K> IndexedHeap<K> {
     /// Iterates over all `(slot, &key)` pairs currently in the heap in arbitrary heap order.
     pub fn iter(&self) -> (iter: IndexedHeapIter<'_, K>)
         ensures
-            iter.inner_remaining().unref() == self.entry_order(),
+            iter.remaining_pairs().len() == self.entry_order().len(),
+            forall|i: int| 0 <= i < self.entry_order().len() ==> {
+                let pair = #[trigger] iter.remaining_pairs()[i];
+                (pair.0, *pair.1) == self.entry_order()[i]
+            },
             iter.inner_decrease().is_some(),
     {
         IndexedHeapIter {
@@ -330,12 +380,40 @@ impl<K> IndexedHeap<K> {
     }
 }
 
-impl<K: Ord> IndexedHeap<K> {
-    pub closed spec fn ordered(&self) -> bool {
-        heap_order(self.entries@)
+impl<K: Clone + Ord> IndexedHeap<K> {
+    #[verifier::prophetic]
+    pub open spec fn clones_preserve_key_order() -> bool {
+        forall|a: K, b: K, a_copy: K, b_copy: K|
+            #[trigger] cloned(a, a_copy) && #[trigger] cloned(b, b_copy) && Self::key_at_most(a, b)
+                ==> Self::key_at_most(a_copy, b_copy)
     }
 
-    pub closed spec fn key_at_most(a: K, b: K) -> bool {
+    pub proof fn cloned_heap_is_ordered(&self, heap: &Self)
+        requires
+            self.ordered(), Self::clones_preserve_key_order(),
+            self.entry_order().len() == heap.entry_order().len(),
+            forall|i: int| 0 <= i < self.entry_order().len()
+                ==> cloned(self.entry_order()[i].1, (#[trigger] heap.entry_order()[i]).1),
+        ensures heap.ordered(),
+    {
+        let before = self.entry_order();
+        let after = heap.entry_order();
+        assert forall|i: int| 0 < i < after.len() implies #[trigger] edge(after, i) by {
+            let p = parent(i);
+            assert(0 <= p < i);
+            assert(edge(before, i));
+            assert(cloned(before[p].1, after[p].1));
+            assert(cloned(before[i].1, after[i].1));
+        }
+    }
+}
+
+impl<K: Ord> IndexedHeap<K> {
+    pub open spec fn ordered(&self) -> bool {
+        heap_order(self.entry_order())
+    }
+
+    pub open spec fn key_at_most(a: K, b: K) -> bool {
         le(a, b)
     }
 
@@ -365,6 +443,7 @@ impl<K: Ord> IndexedHeap<K> {
         requires old(self).well_formed(), old(self).ordered(), Self::lawful_key_order(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             result.is_ok() == (slot < old(self).position_count() && !old(self).view().dom().contains(slot)),
             match result {
                 Ok(()) => !old(self).view().dom().contains(slot)
@@ -387,6 +466,7 @@ impl<K: Ord> IndexedHeap<K> {
         requires old(self).well_formed(), old(self).ordered(), Self::lawful_key_order(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             result.is_ok() == old(self).view().dom().contains(slot),
             match result {
                 Ok(previous) => previous == old(self).view()[slot]
@@ -412,6 +492,7 @@ impl<K: Ord> IndexedHeap<K> {
         requires old(self).well_formed(), old(self).ordered(), Self::lawful_key_order(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             result.is_ok() == (slot < old(self).position_count()),
             match result {
                 Ok(previous) => previous.is_some() == old(self).view().dom().contains(slot)
@@ -437,6 +518,7 @@ impl<K: Ord> IndexedHeap<K> {
         requires old(self).well_formed(), old(self).ordered(), Self::lawful_key_order(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             match removed {
                 Some((slot, key)) => (slot, key) == old(self).entry_order()[0]
                     && old(self).entry_order().len() > 0
@@ -459,6 +541,7 @@ impl<K: Ord> IndexedHeap<K> {
         requires old(self).well_formed(), old(self).ordered(), Self::lawful_key_order(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             removed.is_some() == old(self).view().dom().contains(slot),
             match removed {
                 Some(key) => key == old(self).view()[slot]
@@ -481,6 +564,7 @@ impl<K: Ord> IndexedHeap<K> {
             slot < old(self).position_count(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             final(self).view() == old(self).view().insert(slot, key),
     {
         let ghost prior = self.entries@;
@@ -506,6 +590,7 @@ impl<K: Ord> IndexedHeap<K> {
             idx < old(self).entries@.len(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             previous == old(self).entries@[idx as int].1,
             final(self).view() == old(self).view().insert(old(self).entries@[idx as int].0, key),
     {
@@ -539,6 +624,7 @@ impl<K: Ord> IndexedHeap<K> {
             idx < old(self).entries@.len(),
         ensures
             final(self).well_formed(), final(self).ordered(),
+            final(self).position_count() == old(self).position_count(),
             removed == old(self).entries@[idx as int],
             final(self).view() == old(self).view().remove(removed.0),
     {
@@ -582,6 +668,7 @@ impl<K: Ord> IndexedHeap<K> {
             first != second,
         ensures
             final(self).well_formed(),
+            final(self).position_count() == old(self).position_count(),
             final(self).view() == old(self).view(),
             final(self).entries@ == swapped(old(self).entries@, first as int, second as int),
     {
@@ -604,6 +691,7 @@ impl<K: Ord> IndexedHeap<K> {
             repairable(old(self).entries@, idx as int),
         ensures
             final(self).well_formed(),
+            final(self).position_count() == old(self).position_count(),
             final(self).view() == old(self).view(),
             end <= idx,
             repairable(final(self).entries@, end as int),
@@ -614,17 +702,20 @@ impl<K: Ord> IndexedHeap<K> {
         let ghost start = idx;
         let ghost initial = self.entries@;
         let ghost model = self.view();
+        let ghost slots = self.position_count();
         while idx > 0
             invariant
                 self.well_formed(),
                 lawful_keys::<K>(),
                 self.view() == model,
+                self.position_count() == slots,
                 idx <= start,
                 repairable(self.entries@, idx as int),
                 idx < start || below(initial, start as int) ==> below(self.entries@, idx as int),
             ensures
                 self.well_formed(),
                 self.view() == model,
+                self.position_count() == slots,
                 idx <= start,
                 repairable(self.entries@, idx as int),
                 idx == 0 || edge(self.entries@, idx as int),
@@ -656,22 +747,26 @@ impl<K: Ord> IndexedHeap<K> {
             idx == 0 || edge(old(self).entries@, idx as int),
         ensures
             final(self).well_formed(),
+            final(self).position_count() == old(self).position_count(),
             final(self).view() == old(self).view(),
             final(self).ordered(),
     {
         let len = self.entries.len();
         let ghost model = self.view();
+        let ghost slots = self.position_count();
         loop
             invariant
                 self.well_formed(),
                 lawful_keys::<K>(),
                 self.view() == model,
+                self.position_count() == slots,
                 self.entries@.len() == len,
                 repairable(self.entries@, idx as int),
                 idx == 0 || edge(self.entries@, idx as int),
             ensures
                 self.well_formed(),
                 self.view() == model,
+                self.position_count() == slots,
                 self.ordered(),
             decreases len - idx,
         {
@@ -748,7 +843,9 @@ impl<'a, K> Iterator for IndexedHeapIter<'a, K> {
         Some((*slot, key))
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
+    fn size_hint(&self) -> (hint: (usize, Option<usize>))
+        ensures hint.0 == self.remaining_pairs().len(), hint.1 == Some(hint.0),
+    {
         let remaining = self.inner.len();
         (remaining, Some(remaining))
     }
