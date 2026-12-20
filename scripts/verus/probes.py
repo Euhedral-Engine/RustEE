@@ -8,8 +8,8 @@ defines a machine with `tokenized_state_machine!` and expects to verify: Verus r
 assumptions the macro emits under `--no-cheating`, so it runs without the flag and with `--log vir`, and the trusted
 items its VIR holds (counted as `vir_trust.py` counts them) must equal, both ways, the rows pinned for it in its
 suite's `cases/machine-vir-trusted.toml`, each in the module of a machine the case defines (or an `Objective` impl
-or the check beside it written by `objective_tokens!`). A case that expects to verify may not name `Objective` outside comments: a hand impl
-of it outside `verus!` is code Verus does not read. A machine case with no
+or the check beside it written by `objective_tokens!`). A case that expects to verify may not name `Objective` outside
+comments. Only `objective_tokens!` may introduce those implementations. A machine case with no
 row, a row of no case run and a missing log fail. A suite whose manifest tells cargo-verus anything but
 `verify = true` is refused: `trusted_crates` or a workspace table could skip checks the cases rely on.
 
@@ -23,11 +23,15 @@ Usage: probes.py [case ...]   (a path as above or a file name without `.rs`; no 
 on PATH.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -124,13 +128,15 @@ def expectation(source):
     return "error", found.group(2)
 
 
-def outcome(output):
+def outcome(output, case_rs):
     """('verified', '') or ('error', the first error line) of one run's output."""
     lines = output.splitlines()
     for at, line in enumerate(lines):
         if line.startswith("error") and not line.startswith(("error: could not compile", "error: aborting")):
             place = next((l for l in lines[at + 1:at + 4] if l.lstrip().startswith("-->")), "")
-            return "error", line if "src/case.rs" in place else f"{line} (not in the case: {place.strip()})"
+            span = re.fullmatch(r"\s*--> (.+):\d+:\d+\s*", place)
+            local = span and pathlib.Path(span[1]) == case_rs
+            return "error", line if local else f"{line} (not in the case: {place.strip()})"
     if re.search(r"verification results:: \d+ verified, 0 errors", output):
         return "verified", ""
     return "error", "no verification result in the output"
@@ -141,44 +147,115 @@ def name(probes, case):
     return case.relative_to(probes / "cases").with_suffix("").as_posix()
 
 
-def run(probes, args, case, pins):
-    source = case.read_text()
+NO_CHEATING = "__VERUS_DRIVER_ARGS_SEP__--no-cheating"
+
+
+def template(command, crate):
+    args, env = command
+    prefix = " __VERUS_DRIVER_ARGS_FOR_" + env.get("CARGO_PKG_NAME", "") + "-"
+    options = [a.removeprefix("-C") for a in args]
+    optimization = [a for a in options if a.startswith("opt-level=")]
+    overflow = [a for a in options if a.startswith(("overflow-checks", "debug-assertions"))]
+    keys = [k for k in env if k.startswith(prefix)]
+    if (args[:-1].count("--crate-name") != 1 or args[args.index("--crate-name") + 1] != crate
+            or args.count("src/lib.rs") != 1 or args[:-1].count("--out-dir") != 1
+            or optimization != ["opt-level=3"] or "-o" in args
+            or any(not a.endswith(("=off", "=no")) for a in overflow)
+            or len(keys) != 1 or not env[keys[0]].endswith(NO_CHEATING)):
+        raise SystemExit(f"FAIL {crate}: expected a release Verus invocation with --no-cheating")
+    # Ask for the same human diagnostics that Cargo normally renders from JSON.
+    args = [a for a in args if not a.startswith(("--json=", "--error-format="))]
+    return args, env, keys[0]
+
+
+def prepare(probes, args, crate, work):
+    # cargo-verus finds its driver beside its executable. Record the real argument vector
+    # and the per-crate flags, including the ones Cargo never prints with -vv.
+    cargo = shutil.which("cargo-verus")
+    if not cargo:
+        raise SystemExit("FAIL: cargo-verus not found on PATH")
+    driver = pathlib.Path(cargo).resolve().with_name("verus")
+    plugin = shutil.copy(cargo, work / "cargo-verus")
+    shutil.copy(pathlib.Path(__file__).with_name("capture_probe.py"), work / "verus")
+    command = work / "command.json"
+    env = dict(os.environ, PROBE_DRIVER=str(driver), PROBE_COMMAND=str(command))
+    stub = probes / "src" / "case.rs"
+    source = stub.open("x")
+    try:
+        with source:
+            source.write("vstd::prelude::verus! {}\n")
+        done = subprocess.run([plugin, "verus", *args], cwd=probes, env=env, capture_output=True, text=True)
+    finally:
+        stub.unlink()
+    if done.returncode or not command.is_file() or outcome(done.stdout + done.stderr, stub)[0] != "verified":
+        raise SystemExit(f"FAIL {crate}: could not capture a verified cargo-verus invocation\n{done.stdout}{done.stderr}")
+    return template(json.loads(command.read_text()), crate)
+
+
+def validate(source, case):
     want, text = expectation(source)
-    defined = machines(source)
-    logged = bool(defined) and want == "verified"
-    logs = probes / "target" / "machine-vir"
-    note = ""
-    if logged:
-        shutil.rmtree(logs, ignore_errors=True)
-        args = [a for a in args if a != "--no-cheating"] + ["--log", "vir", "--log-dir", str(logs)]
-        note = " (machine: without --no-cheating, VIR trust pinned)"
     code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
     if want == "verified" and NAMES_OBJECTIVE.search(code):
-        # Verus does not read an impl outside `verus!`, so neither the VIR pins nor `--no-cheating` would see a
-        # hand-written one, under any name it is imported as.
-        print(f"FAIL {name(probes, case)}: names `Objective`, which a case that verifies may not (`objective_tokens!` may)")
-        return False
+        raise SystemExit(f"FAIL {case}: names `Objective`, which a case that verifies may not (`objective_tokens!` may)")
     if want == "verified" and NAMES_VERIFIER.search(code):
-        print(f"FAIL {name(probes, case)}: names `verifier`, whose attributes a case that verifies may not use")
-        return False
-    (probes / "src" / "case.rs").write_text(source)
-    done = subprocess.run(["cargo", "verus", *args], cwd=probes, capture_output=True, text=True, check=False)
-    got, line = outcome(done.stdout + done.stderr)
-    ok = got == want and (want == "verified" or text == line)
-    print(f"{'ok  ' if ok else 'FAIL'} {name(probes, case)}: wanted {want} {text}; got {got} {line}".rstrip() + note)
+        raise SystemExit(f"FAIL {case}: names `verifier`, whose attributes a case that verifies may not use")
+    return case, source, want, text, machines(source)
+
+
+def run(probes, command, crate, lib, pins, work, case):
+    label, source, want, text, defined = case
+    work.mkdir()
+    (work / "lib.rs").write_bytes(lib)
+    case_rs = work / "case.rs"
+    case_rs.write_text(source)
+    out = work / "out"
+    out.mkdir()
+    args, env, key = command
+    args = args.copy()
+    args[args.index("src/lib.rs")] = str(work / "lib.rs")
+    args[args.index("--out-dir") + 1] = str(out)
+    logged = bool(defined) and want == "verified"
+    logs = work / "vir"
+    note = ""
     if logged:
-        crate = tomllib.loads((probes / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
+        env = env | {key: env[key].removesuffix(NO_CHEATING)}
+        args += ["--log", "vir", "--log-dir", str(logs)]
+        note = " (machine: without --no-cheating, VIR trust pinned)"
+    done = subprocess.run(args, cwd=probes, env=os.environ | env, capture_output=True, text=True)
+    got, line = outcome(done.stdout + done.stderr, case_rs)
+    ok = got == want and (done.returncode == 0 if want == "verified" else done.returncode > 0 and text == line)
+    lines = [f"{'ok  ' if ok else 'FAIL'} {label}: wanted {want} {text}; got {got} {line}".rstrip() + note]
+    if logged:
         log = logs / "crate.vir"
         if not log.is_file() or not log.read_text():
             problems = ["no VIR log: its trust cannot be checked"]
         else:
             by_item = {}
             found, _ = vir_trust.crate_uses(vir_trust.parse(log.read_text()), crate, by_item)
-            problems = pin_problems(crate, defined, found, by_item, pins.get(name(probes, case), {}))
-        for problem in problems:
-            print(f"FAIL {name(probes, case)}: {problem}")
+            problems = pin_problems(crate, defined, found, by_item, pins.get(label, {}))
+        lines.extend(f"FAIL {label}: {problem}" for problem in problems)
         ok = ok and not problems
-    return ok
+    return ok, lines
+
+
+def run_suite(probes, args, cases, pins):
+    selected = [validate(c.read_text(), name(probes, c)) for c in cases]
+    crate = tomllib.loads((probes / "Cargo.toml").read_text())["package"]["name"].replace("-", "_")
+    lib = (probes / "src" / "lib.rs").read_bytes()
+    target = probes / "target"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target) as directory:
+        work = pathlib.Path(directory)
+        command = prepare(probes, args, crate, work)
+        # Leave room for Z3 alongside each verifier under CI's 4 GiB grant.
+        workers = min(len(cases), os.cpu_count() or 1, 4096 // 512)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = [pool.submit(run, probes, command, crate, lib, pins, work / str(i), case)
+                    for i, case in enumerate(selected)]
+            for job in jobs:
+                ok, lines = job.result()
+                print(*lines, sep="\n")
+                yield ok
 
 
 def main(names):
@@ -202,10 +279,8 @@ def main(names):
             if not names or case in names:
                 print(f"FAIL {case}: {PINS} pins the VIR of a case that is not a machine case run here")
                 results.append(False)
-        try:
-            results += [run(probes, args, c, pins) for c in cases]
-        finally:
-            (probes / "src" / "case.rs").unlink(missing_ok=True)
+        if cases:
+            results.extend(run_suite(probes, args, cases, pins))
     missing = set(names) - found
     for wanted in sorted(missing):
         print(f"FAIL {wanted}: no such case")
