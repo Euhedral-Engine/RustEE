@@ -406,9 +406,11 @@ fn a_retained_link_keeps_its_original_list_identity_alive() {
         &identity.upgrade().unwrap(),
         &replacement.id.0
     ));
-    assert!(replacement.push_back(&mut nodes, 1, |node| &mut node.primary));
+    let mut replacement_nodes = [Node::new()];
+    assert!(replacement.push_back(&mut replacement_nodes[..], 0, |node| &mut node.primary));
     assert!(!replacement.unlink(&mut nodes, 0, |node| &mut node.primary));
     assert!(!replacement.push_back(&mut nodes, 0, |node| &mut node.primary));
+    assert_eq!(replacement.back(), Some(0));
 
     nodes[0].primary = ListLink::new();
     assert!(identity.upgrade().is_none());

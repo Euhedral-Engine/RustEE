@@ -95,6 +95,13 @@ impl<T> LinkProjection<T> {
         assert(self.rewrite(slots, Seq::empty(), transform) =~= slots);
     }
 
+    pub(in crate::collections) proof fn rewrite_keeps_unselected(
+        self, slots: Seq<Option<T>>, indices: Seq<usize>, transform: spec_fn(ListLink) -> ListLink, slot: usize,
+    )
+        requires !indices.contains(slot),
+        ensures self.at(self.rewrite(slots, indices, transform), slot) == self.at(slots, slot),
+    {}
+
     pub(in crate::collections) proof fn rewritten_at(
         self, slots: Seq<Option<T>>, indices: Seq<usize>, transform: spec_fn(ListLink) -> ListLink, slot: usize,
     )
