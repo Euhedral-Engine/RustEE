@@ -2788,7 +2788,11 @@ impl H3EndpointCore {
             .and_then(|s| s.quic.poll_timeout());
         match timeout {
             Some(deadline) => {
-                let _ = self.timers.set(handle.0, deadline);
+                let indexed = self.timers.set(handle.0, deadline);
+                debug_assert!(
+                    indexed.is_ok(),
+                    "live QUIC connection index must fit the heap"
+                );
             }
             None => {
                 let _ = self.timers.remove(handle.0);

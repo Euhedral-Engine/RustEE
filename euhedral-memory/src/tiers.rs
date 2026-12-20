@@ -932,15 +932,23 @@ impl ResidentIndex {
     ) {
         match (self.cell_evict_tier[index], target_evict) {
             (Some(old_t), Some((new_t, prio))) if old_t == new_t => {
-                let _ = self.evictable[new_t].set(index, (prio, index));
+                let updated = self.evictable[new_t].set(index, (prio, index));
+                debug_assert!(
+                    updated.is_ok(),
+                    "validated resident index must fit the heap"
+                );
             }
             (old, new) => {
                 if let Some(old_t) = old {
                     let _ = self.evictable[old_t].remove(index);
                 }
                 if let Some((new_t, prio)) = new {
-                    let _ = self.evictable[new_t].set(index, (prio, index));
-                    self.cell_evict_tier[index] = Some(new_t);
+                    let inserted = self.evictable[new_t].set(index, (prio, index));
+                    debug_assert!(
+                        inserted.is_ok(),
+                        "validated resident index must fit the heap"
+                    );
+                    self.cell_evict_tier[index] = inserted.ok().map(|_| new_t);
                 } else {
                     self.cell_evict_tier[index] = None;
                 }
@@ -949,15 +957,23 @@ impl ResidentIndex {
 
         match (self.cell_spilled_home[index], target_spilled) {
             (Some(old_h), Some((new_h, prio))) if old_h == new_h => {
-                let _ = self.spilled[new_h].set(index, Reverse((prio, index)));
+                let updated = self.spilled[new_h].set(index, Reverse((prio, index)));
+                debug_assert!(
+                    updated.is_ok(),
+                    "validated resident index must fit the heap"
+                );
             }
             (old, new) => {
                 if let Some(old_h) = old {
                     let _ = self.spilled[old_h].remove(index);
                 }
                 if let Some((new_h, prio)) = new {
-                    let _ = self.spilled[new_h].set(index, Reverse((prio, index)));
-                    self.cell_spilled_home[index] = Some(new_h);
+                    let inserted = self.spilled[new_h].set(index, Reverse((prio, index)));
+                    debug_assert!(
+                        inserted.is_ok(),
+                        "validated resident index must fit the heap"
+                    );
+                    self.cell_spilled_home[index] = inserted.ok().map(|_| new_h);
                 } else {
                     self.cell_spilled_home[index] = None;
                 }
