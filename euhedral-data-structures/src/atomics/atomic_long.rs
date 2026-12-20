@@ -1,0 +1,368 @@
+// verus: proven
+use core::sync::atomic::Ordering;
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, LoadData, PAtomicWeakI64, StoreData, UpdateData,
+};
+use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::cell::CellId;
+use vstd::invariant::InvariantPredicate;
+use vstd::open_atomic_invariant;
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{
+    group_view_history, load_acquire, load_relaxed, seqcst_as_acquire, seqcst_as_release,
+    store_relaxed, store_release, update_fail, update_success,
+};
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::i64_specs::wrapping_add;
+
+verus! {
+
+broadcast use group_view_history;
+
+pub type LoadWitness<T> = (AtomicPointsTo<T>, LoadData);
+pub type StoreWitness<T> = (AtomicPointsTo<T>, AtomicPointsTo<T>, StoreData);
+pub type UpdateWitness<T> = (AtomicPointsTo<T>, AtomicPointsTo<T>, UpdateData);
+
+pub struct WordInvariant;
+
+impl<T> InvariantPredicate<(CellId, nat, T), AtomicPointsTo<T>> for WordInvariant {
+    open spec fn inv(initial: (CellId, nat, T), points_to: AtomicPointsTo<T>) -> bool {
+        &&& points_to.loc() == initial.0
+        &&& points_to.hist().get_value(initial.1) == Some(initial.2)
+    }
+}
+
+/// The callback state and operands from the attempt that actually wrote the new word.
+#[allow(dead_code, reason = "receipt fields are read only by proofs")]
+pub ghost struct CallbackWitness<T, F> {
+    pub load: LoadWitness<T>,
+    pub before_exchange: ThreadView,
+    pub callback: F,
+    pub previous: T,
+    pub next: T,
+    pub exchange: UpdateWitness<T>,
+}
+
+
+type WordState = ObjectiveInvariant<(CellId, nat, i64), AtomicPointsTo<i64>, WordInvariant>;
+
+/// A word and its proof-only memory history.
+pub struct AtomicLong {
+    atomic: PAtomicWeakI64,
+    #[allow(dead_code, reason = "ghost field, read only by the proofs")]
+    inv: Tracked<WordState>,
+}
+
+impl AtomicLong {
+    pub closed spec fn location(&self) -> CellId {
+        self.atomic.loc()
+    }
+
+    pub closed spec fn namespace(&self) -> int {
+        self.inv@.namespace()
+    }
+
+    pub closed spec fn initial_value(&self) -> i64 {
+        self.inv@.constant().2
+    }
+
+    #[verifier::type_invariant]
+    closed spec fn bound_to_location(&self) -> bool {
+        self.inv@.constant().0 == self.location()
+    }
+
+    #[inline]
+    pub fn new(value: i64, Ghost(namespace): Ghost<int>) -> (word: Self)
+        ensures word.initial_value() == value, word.namespace() == namespace,
+    {
+        let (atomic, Tracked(permission), _, Ghost(timestamp)) = PAtomicWeakI64::new(value);
+        let ghost initial = (atomic.loc(), timestamp, value);
+        let tracked inv = ObjectiveInvariant::<_, _, WordInvariant>::new(initial, permission, namespace);
+        Self { atomic, inv: Tracked(inv) }
+    }
+
+    #[inline]
+    pub fn load(
+        &self,
+        order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((value, receipt): (i64, Ghost<LoadWitness<i64>>))
+        requires order matches Ordering::Acquire || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
+        ensures
+            receipt@.0.loc() == self.location(),
+            receipt@.1.order == order,
+            match seqcst_as_acquire(order) {
+                Ordering::Acquire => load_acquire(
+                    receipt@.0, old(view)@, final(view)@, value, receipt@.1.timestamp, receipt@.1.message_view,
+                ),
+                Ordering::Relaxed => load_relaxed(
+                    receipt@.0, old(view)@, final(view)@, value, receipt@.1.timestamp, receipt@.1.message_view,
+                ),
+                _ => false,
+            },
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let value;
+        let ghost receipt;
+        open_atomic_invariant!(self.inv.borrow().inner() => permission => {
+            let (observed, Ghost(data)) = self.atomic.load(order, Tracked(view), Tracked(&permission));
+            value = observed;
+            proof { receipt = (permission, data); }
+        });
+        (value, Ghost(receipt))
+    }
+
+    #[inline]
+    pub fn store(
+        &self,
+        value: i64,
+        order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> (receipt: Ghost<StoreWitness<i64>>)
+        requires order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
+        ensures
+            receipt@.0.loc() == self.location(),
+            receipt@.2.order == order,
+            match seqcst_as_release(order) {
+                Ordering::Release => store_release(
+                    receipt@.0, receipt@.1, old(view)@, final(view)@, value, receipt@.2.timestamp, receipt@.2.message_view,
+                ),
+                Ordering::Relaxed => store_relaxed(
+                    receipt@.0, receipt@.1, old(view)@, final(view)@, value, receipt@.2.timestamp, receipt@.2.message_view,
+                ),
+                _ => false,
+            },
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let ghost receipt;
+        open_atomic_invariant!(self.inv.borrow().inner() => permission => {
+            let ghost before = permission;
+            let Ghost(data) = self.atomic.store(value, order, Tracked(view), Tracked(&mut permission));
+            proof { receipt = (before, permission, data); }
+        });
+        Ghost(receipt)
+    }
+
+    #[inline]
+    pub fn swap(
+        &self,
+        value: i64,
+        order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((previous, receipt): (i64, Ghost<UpdateWitness<i64>>))
+        requires order matches Ordering::AcqRel || order matches Ordering::Acquire
+            || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
+        ensures
+            receipt@.0.loc() == self.location(),
+            receipt@.2.success_order == order,
+            update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, previous, value, order, receipt@.2),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let previous;
+        let ghost receipt;
+        open_atomic_invariant!(self.inv.borrow().inner() => permission => {
+            let ghost before = permission;
+            let (observed, Ghost(data)) = self.atomic.swap(value, order, Tracked(view), Tracked(&mut permission));
+            previous = observed;
+            proof { receipt = (before, permission, data); }
+        });
+        (previous, Ghost(receipt))
+    }
+
+    #[inline]
+    pub fn compare_exchange<const WEAK: bool>(
+        &self,
+        current: i64,
+        next: i64,
+        success: Ordering,
+        failure: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((result, receipt): (Result<i64, i64>, Ghost<UpdateWitness<i64>>))
+        requires
+            success matches Ordering::AcqRel || success matches Ordering::Acquire
+                || success matches Ordering::Release || success matches Ordering::Relaxed || success matches Ordering::SeqCst,
+            failure matches Ordering::Acquire || failure matches Ordering::Relaxed || failure matches Ordering::SeqCst,
+        ensures
+            receipt@.0.loc() == self.location(),
+            receipt@.2.success_order == success,
+            receipt@.2.failure_order == Some(failure),
+            receipt@.2.weak == Some(WEAK),
+            match result {
+                Ok(value) => value == current && update_success(
+                    receipt@.0, receipt@.1, old(view)@, final(view)@, current, next, success, receipt@.2,
+                ),
+                Err(witness) => (WEAK || witness != current) && update_fail(
+                    receipt@.0, receipt@.1, old(view)@, final(view)@, witness, failure, receipt@.2,
+                ),
+            },
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let result;
+        let ghost receipt;
+        if WEAK {
+            open_atomic_invariant!(self.inv.borrow().inner() => permission => {
+                let ghost before = permission;
+                let (outcome, Ghost(data)) = self.atomic.compare_exchange_weak(
+                    current, next, success, failure, Tracked(view), Tracked(&mut permission),
+                );
+                result = outcome;
+                proof { receipt = (before, permission, data); }
+            });
+        } else {
+            open_atomic_invariant!(self.inv.borrow().inner() => permission => {
+                let ghost before = permission;
+                let (outcome, Ghost(data)) = self.atomic.compare_exchange(
+                    current, next, success, failure, Tracked(view), Tracked(&mut permission),
+                );
+                result = outcome;
+                proof { receipt = (before, permission, data); }
+            });
+        }
+        (result, Ghost(receipt))
+    }
+
+
+    #[inline]
+    pub fn fetch_add(
+        &self,
+        delta: i64,
+        order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((previous, receipt): (i64, Ghost<UpdateWitness<i64>>))
+        requires order matches Ordering::AcqRel || order matches Ordering::Acquire
+            || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
+        ensures
+            receipt@.0.loc() == self.location(),
+            receipt@.2.success_order == order,
+            update_success(
+                receipt@.0, receipt@.1, old(view)@, final(view)@, previous, wrapping_add(previous, delta),
+                order, receipt@.2,
+            ),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let previous;
+        let ghost receipt;
+        open_atomic_invariant!(self.inv.borrow().inner() => permission => {
+            let ghost before = permission;
+            let (observed, Ghost(data)) = self.atomic.fetch_add_wrapping(
+                delta, order, Tracked(view), Tracked(&mut permission),
+            );
+            previous = observed;
+            proof { receipt = (before, permission, data); }
+        });
+        (previous, Ghost(receipt))
+    }
+
+    #[inline]
+    #[verifier::exec_allows_no_decreases_clause]
+    pub fn transform<const WEAK: bool, F: FnMut(i64) -> i64>(
+        &self,
+        mut update: F,
+        load_order: Ordering,
+        failure_order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((previous, next, receipt): (i64, i64, Ghost<CallbackWitness<i64, F>>))
+        requires
+            load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+            failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
+            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+        ensures
+            receipt@.previous == previous,
+            receipt@.next == next,
+            call_ensures(receipt@.callback, (previous,), next),
+            receipt@.load.0.loc() == self.location(),
+            receipt@.load.1.order == load_order,
+            receipt@.exchange.0.loc() == self.location(),
+            receipt@.exchange.2.success_order == Ordering::SeqCst,
+            receipt@.exchange.2.failure_order == Some(failure_order),
+            receipt@.exchange.2.weak == Some(WEAK),
+            update_success(
+                receipt@.exchange.0, receipt@.exchange.1, receipt@.before_exchange,
+                final(view)@, previous, next, Ordering::SeqCst, receipt@.exchange.2,
+            ),
+    {
+        loop
+            invariant
+                load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+                failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
+                forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+        {
+            let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
+            let ghost callback = update;
+            let next = update(previous);
+            let ghost before_exchange = view@;
+            let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
+                previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
+            );
+            if outcome.is_ok() {
+                return (previous, next, Ghost(CallbackWitness {
+                    load, before_exchange, callback, previous, next, exchange,
+                }));
+            }
+        }
+    }
+
+    #[inline]
+    #[verifier::exec_allows_no_decreases_clause]
+    pub fn combine<const WEAK: bool, F: FnMut(i64, i64) -> i64>(
+        &self,
+        value: i64, mut update: F,
+        load_order: Ordering,
+        failure_order: Ordering,
+        Tracked(view): Tracked<&mut ViewSeen>,
+    ) -> ((previous, next, receipt): (i64, i64, Ghost<CallbackWitness<i64, F>>))
+        requires
+            load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+            failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
+            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+        ensures
+            receipt@.previous == previous,
+            receipt@.next == next,
+            call_ensures(receipt@.callback, (previous, value), next),
+            receipt@.load.0.loc() == self.location(),
+            receipt@.load.1.order == load_order,
+            receipt@.exchange.0.loc() == self.location(),
+            receipt@.exchange.2.success_order == Ordering::SeqCst,
+            receipt@.exchange.2.failure_order == Some(failure_order),
+            receipt@.exchange.2.weak == Some(WEAK),
+            update_success(
+                receipt@.exchange.0, receipt@.exchange.1, receipt@.before_exchange,
+                final(view)@, previous, next, Ordering::SeqCst, receipt@.exchange.2,
+            ),
+    {
+        loop
+            invariant
+                load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
+                failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
+                forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+        {
+            let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
+            let ghost callback = update;
+            let next = update(previous, value);
+            let ghost before_exchange = view@;
+            let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
+                previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
+            );
+            if outcome.is_ok() {
+                return (previous, next, Ghost(CallbackWitness {
+                    load, before_exchange, callback, previous, next, exchange,
+                }));
+            }
+        }
+    }
+}
+
+} // verus!

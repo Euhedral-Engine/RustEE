@@ -3,7 +3,6 @@
 //! stand-ins, two bodies Verus does not check, the axiom on how many entries are in at once, and the `Drop` of
 //! `Leaving`. Everything here is reviewed by hand (see PROOFS.md).
 
-use super::super::padding::CachePadded;
 #[cfg(verus_keep_ghost)]
 pub(super) use super::super::verus::closable_count::*;
 #[cfg(verus_keep_ghost)]
@@ -18,17 +17,6 @@ pub(super) use euhedral_weak_memory::thread_view::*;
 use vstd::prelude::*;
 
 verus! {
-
-/// Borrows the value a `CachePadded` wraps.
-#[verifier::external_body]
-pub(super) fn padded_get<T>(padded: &CachePadded<T>) -> (inner: &T)
-    ensures
-        *inner == padded_inner(*padded),
-    opens_invariants none
-    no_unwind
-{
-    &padded.0
-}
 
 /// Axiom: fewer than 2^63 entries are in the count at once. A time bound, not provable: with `keep` an entry holds
 /// no memory, and 2^63 enters take centuries.

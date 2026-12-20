@@ -60,6 +60,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         match found {
             Label::Proven => lines.extend(proven_problems(
+                &source.path,
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
@@ -247,6 +248,41 @@ fn a_proven_file_takes_nothing_unchecked() {
     ));
     let allowed = "#[verifier::type_invariant]\nspec fn inv(&self) -> bool { true }\n// assume(false) in a comment\n";
     assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
+    let check_retry = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
+    let retry = "#[verifier::exec_allows_no_decreases_clause] pub fn transform() {}";
+    let word = format!("impl AtomicLong {{ {retry} }}");
+    assert!(check_retry(path, &word).is_empty());
+    assert!(check_retry(path, &word.replace("transform", "combine")).is_empty());
+
+    for invalid in [
+        retry.to_owned(),
+        word.replace("AtomicLong", "Other"),
+        word.replace("transform", "store"),
+        word.replace("#[", "#!["),
+        format!("impl AtomicLong {{ pub fn outer() {{ {retry} }} }}"),
+    ] {
+        assert!(names(&check_retry(path, &invalid), "unchecked code"));
+    }
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/atomics/other.rs", &word),
+        "unchecked code",
+    ));
 }
 
 #[test]

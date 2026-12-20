@@ -128,6 +128,45 @@ workspace root to exercise the compiled code.
 cargo test -p euhedral-data-structures --test closable_count
 ```
 
+## Padded integer atomics and array geometry
+
+The [scalar](src/atomics/padded_atomic_long.rs) and
+[integer array](src/atomics/padded_atomic_long_array.rs) prove which atomic
+word each operation reads or writes, what it returns, and the exact ordering
+passed to the native operation. Integer adds wrap. A strong exchange writes
+exactly on a match. A weak exchange may fail on a match. Update and
+accumulate calls return the old value or the callback's result from the
+attempt that won the exchange. The verified caller must supply a callback
+that accepts every possible observed value. The proof covers completed
+calls. Contention and spurious failure can extend a retry indefinitely.
+
+The [layout](src/atomics/padded_index.rs) and
+[storage](src/atomics/padded_slots.rs) proofs apply to both array types.
+Logical mode addresses the cache-spaced elements. Physical mode can read
+and write any slot in the backing allocation. Mapping a raw index uses a
+mask for power-of-two lengths and the Euclidean remainder after signed
+32-bit truncation otherwise. The existing bounds panics precede any
+callback or atomic mutation. Verified callers establish bounds and use
+nonempty arrays for raw mapping.
+
+Every integer physical slot starts at zero. A fill visits each logical
+element once in order, and a distinct padding namespace prevents the
+fill from writing padding. The slot methods borrow from fixed storage
+and the atomic operations themselves allocate no memory. A caller's
+callback can allocate or unwind. The separate owned-update operations
+perform a relaxed load followed by a release store and require a
+single writer for the slot.
+
+The proofs use the [weak-memory layer](../euhedral-weak-memory/PROOFS.md)
+and the reviewed shared cache-padding accessor. The atomics return proof
+receipts recording their actual native orderings. The weak-memory model
+explains the acquire and release consequences of sequentially consistent
+operations. The [scalar tests](tests/padded_atomic_long.rs) and
+[array tests](tests/padded_atomic_long_array.rs) exercise the plain Rust
+entry points and matching results. Tests for both arrays exercise writes
+to physical padding across fills, including signed zero and a NaN payload
+in the floating-point array.
+
 ## IndexPool
 
 The [pool](src/collections/index_pool.rs) starts with every index available

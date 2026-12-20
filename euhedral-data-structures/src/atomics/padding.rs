@@ -1,5 +1,8 @@
 use std::ops::{Deref, DerefMut};
 
+mod get;
+pub(crate) use get::padded_get;
+
 /// Aligns and pads `T` to 128 bytes so neighbouring values never share a cache line (or the adjacent
 /// line the hardware prefetcher pairs with it).
 #[derive(Debug, Default)]

@@ -3,7 +3,8 @@
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: paths point at the `vstd` crate; the method blocks are wrapped in `verus! { }`; a failed compare-exchange reports the
 // value it read; a SeqCst access is specified as the matching release/acquire ordering (`seqcst_as_*`); the success
-// and failure orderings of a compare-exchange are mapped on their own; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
+// and failure orderings of a compare-exchange are mapped on their own; operation receipts record the actual
+// ordering arguments and distinguish strong and weak compare-exchange; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
 // `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
 pub use weak_atomic_types::*;
 
@@ -541,16 +542,21 @@ mod weak_atomic_types {
     }
 
     pub ghost struct LoadData {
+        pub order: Ordering,
         pub timestamp: nat,
         pub message_view: ThreadView,
     }
 
     pub ghost struct StoreData {
+        pub order: Ordering,
         pub timestamp: nat,
         pub message_view: ThreadView,
     }
 
     pub ghost struct UpdateData {
+        pub success_order: Ordering,
+        pub failure_order: Option<Ordering>,
+        pub weak: Option<bool>,
         pub load_timestamp: nat,
         pub load_message_view: ThreadView,
         pub store_message_view: ThreadView,
@@ -660,6 +666,7 @@ mod weak_atomic_types {
                     self.loc() == pt.loc(),
                     order matches Ordering::Acquire || order matches Ordering::Relaxed || order matches Ordering::SeqCst
                 ensures
+                    ld@.order == order,
                     match seqcst_as_acquire(order) {
                         Ordering::Acquire => load_acquire(*pt, old(vs)@, final(vs)@, val, ld@.timestamp, ld@.message_view),
                         Ordering::Relaxed => load_relaxed(*pt, old(vs)@, final(vs)@, val, ld@.timestamp, ld@.message_view)
@@ -684,6 +691,7 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst
                 ensures
+                    st@.order == order,
                     match seqcst_as_release(order) {
                         Ordering::Release => store_release(*old(pt), *final(pt), old(vs)@, final(vs)@, v, st@.timestamp, st@.message_view),
                         Ordering::Relaxed => store_relaxed(*old(pt), *final(pt), old(vs)@, final(vs)@, v, st@.timestamp, st@.message_view)
@@ -713,6 +721,9 @@ mod weak_atomic_types {
                     success matches Ordering::AcqRel || success matches Ordering::Acquire || success matches Ordering::Release || success matches Ordering::Relaxed || success matches Ordering::SeqCst,
                     failure matches Ordering::Acquire || failure matches Ordering::Relaxed || failure matches Ordering::SeqCst
                 ensures
+                    up@.success_order == success,
+                    up@.failure_order == Some(failure),
+                    up@.weak == Some(false),
                     match res {
                         Ok(v) => {
                             &&& current == v
@@ -746,6 +757,9 @@ mod weak_atomic_types {
                     success matches Ordering::AcqRel || success matches Ordering::Acquire || success matches Ordering::Release || success matches Ordering::Relaxed || success matches Ordering::SeqCst,
                     failure matches Ordering::Acquire || failure matches Ordering::Relaxed || failure matches Ordering::SeqCst
                 ensures
+                    up@.success_order == success,
+                    up@.failure_order == Some(failure),
+                    up@.weak == Some(true),
                     match res {
                         Ok(v) => {
                             &&& current == v
@@ -775,6 +789,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, res, v, order, up@)
                 opens_invariants none
                 no_unwind
@@ -804,6 +821,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, $modname::wrapping_add(v, n), order, up@)
                 opens_invariants none
                 no_unwind
@@ -830,6 +850,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, $modname::wrapping_sub(v, n), order, up@)
                 opens_invariants none
                 no_unwind
@@ -851,6 +874,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v & n, order, up@)
                 opens_invariants none
                 no_unwind
@@ -872,6 +898,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v | n, order, up@)
                 opens_invariants none
                 no_unwind
@@ -893,6 +922,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v ^ n, order, up@)
                 opens_invariants none
                 no_unwind
@@ -914,6 +946,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, !(v & n), order, up@)
                 opens_invariants none
                 no_unwind
@@ -935,6 +970,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, if v > n { v } else { n }, order, up@)
                 opens_invariants none
                 no_unwind
@@ -956,6 +994,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, if v < n { v } else { n }, order, up@)
                 opens_invariants none
                 no_unwind
@@ -985,6 +1026,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v && n, order, up@)
                 opens_invariants none
                 no_unwind
@@ -1006,6 +1050,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v || n, order, up@)
                 opens_invariants none
                 no_unwind
@@ -1027,6 +1074,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, (v && !n) || (!v && n), order, up@)
                 opens_invariants none
                 no_unwind
@@ -1048,6 +1098,9 @@ mod weak_atomic_types {
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
+                    up@.success_order == order,
+                    up@.failure_order.is_none(),
+                    up@.weak.is_none(),
                     update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, !(v && n), order, up@)
                 opens_invariants none
                 no_unwind

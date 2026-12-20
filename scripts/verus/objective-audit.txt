@@ -144,3 +144,5 @@ vstd/tokens.rs ISetToken objective
 vstd/tokens.rs MapToken objective
 vstd/tokens.rs MultisetToken objective
 vstd/tokens.rs SetToken objective
+
+euhedral-data-structures/src/atomics/atomic_long.rs CallbackWitness objective

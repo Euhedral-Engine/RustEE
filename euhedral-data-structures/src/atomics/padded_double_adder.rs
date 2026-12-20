@@ -54,7 +54,7 @@ impl PaddedDoubleAdder {
         self.add_at(idx, -1.0);
     }
 
-    /// Adds `value` (`Release` CAS loop) to a uniformly chosen slot.
+    /// Adds `value` (`Release` CAS loop) to a slot selected from the per-thread random stream.
     #[inline]
     pub fn add(&self, value: f64) {
         self.random_slot().get_and_add_release(value);
@@ -95,9 +95,8 @@ impl PaddedDoubleAdder {
 
     /// Returns the sum of the finite slots and zeroes every slot, finite or not.
     pub fn sum_and_reset(&self) -> f64 {
-        self.array
-            .slots
-            .logical_slots()
+        (0..self.length())
+            .map(|idx| self.array.slots.logical_slot(idx))
             .map(|slot| slot.get_and_set(0.0))
             .filter(|value| value.is_finite())
             .fold(0.0, |sum, value| sum + value)
@@ -109,18 +108,18 @@ impl PaddedDoubleAdder {
     }
 
     fn finite_slots(&self) -> impl Iterator<Item = f64> + '_ {
-        self.array
-            .slots
-            .logical_slots()
+        (0..self.length())
+            .map(|idx| self.array.slots.logical_slot(idx))
             .map(AtomicDouble::get_acquire)
             .filter(|value| value.is_finite())
     }
 
-    /// A uniformly chosen slot, reached by physical index so it works with or without bounds checks.
+    /// A physical slot selected from the per-thread random stream.
     #[inline]
     fn random_slot(&self) -> &AtomicDouble {
-        let slots = &self.array.slots;
-        &slots.array[slots.physical_idx_for_raw(thread_random::next_u64() as i64)]
+        self.array
+            .slots
+            .physical_slot_for_raw(thread_random::next_u64() as i64)
     }
 }
 

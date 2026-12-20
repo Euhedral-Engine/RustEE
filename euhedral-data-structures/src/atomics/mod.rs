@@ -6,12 +6,15 @@
 //! `*_release` (`lazy_set`) use `Acquire`/`Release`, and `*_opaque`/`*_plain` use `Relaxed`.
 
 pub mod atomic_double;
+mod atomic_long;
 pub mod closable_count;
+mod formatting;
 pub mod padded_atomic_double;
 pub mod padded_atomic_double_array;
 pub mod padded_atomic_long;
 pub mod padded_atomic_long_array;
 pub mod padded_double_adder;
+mod padded_index;
 pub mod padded_long_adder;
 mod padded_slots;
 pub mod padding;

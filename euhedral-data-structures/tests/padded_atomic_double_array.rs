@@ -96,15 +96,22 @@ fn fill_variants_write_every_logical_element() {
 fn fill_leaves_the_padding_slots_untouched() {
     let array = PaddedAtomicDoubleArray::with_options(3, false, false);
 
+    let padding_bits = 0x7ff8_0000_0000_2345;
+    assert_eq!(array.get(0).to_bits(), 0);
+    assert_eq!(array.get(14).to_bits(), 0);
+    array.set(0, -0.0);
+    array.set(14, f64::from_bits(padding_bits));
     array.fill(7.0);
 
     for logical in 0..3 {
         assert_eq!(array.get(array.physical_idx_for_raw(logical)), 7.0);
     }
+    assert_eq!(array.get(0).to_bits(), (-0.0f64).to_bits());
+    assert_eq!(array.get(14).to_bits(), padding_bits);
     assert!(
-        (0..7)
-            .chain(8..15)
-            .all(|physical| array.get(physical) == 0.0)
+        (1..7)
+            .chain(8..14)
+            .all(|physical| array.get(physical).to_bits() == 0)
     );
 }
 

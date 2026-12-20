@@ -1,7 +1,6 @@
 use super::PaddedAtomicLongArray;
 use super::thread_random;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 /// A striped `i64` counter (`PaddedLongAdder` upstream): writers spread over cache-line padded slots
 /// and readers combine them. All [`PaddedAtomicLongArray`] operations are reached through `Deref`.
@@ -56,10 +55,11 @@ impl PaddedLongAdder {
         self.add_at(idx, -1);
     }
 
-    /// Wrapping `Release` add of `value` to a uniformly chosen slot.
+    /// Wrapping `Release` add of `value` to a slot selected from the per-thread random stream.
     #[inline]
     pub fn add(&self, value: i64) {
-        self.random_slot().fetch_add(value, Ordering::Release);
+        self.array
+            .add_raw_release(thread_random::next_u64() as i64, value);
     }
 
     /// Wrapping `Release` add of `value` to slot `idx`.
@@ -78,7 +78,8 @@ impl PaddedLongAdder {
         self.slots().fold(i64::MIN, i64::max)
     }
 
-    /// The exact mean of the slots, or `0.0` when there are none.
+    /// Adds the observed slots as integers, then converts the exact sum to `f64` and divides by
+    /// the number of slots. The conversion and division can round. Returns `0.0` when empty.
     pub fn mean(&self) -> f64 {
         let (sum, count) = self.slots().fold((0_i128, 0_u32), |(sum, count), v| {
             (sum + i128::from(v), count + 1)
@@ -97,8 +98,8 @@ impl PaddedLongAdder {
     /// Atomically swaps `0` (`SeqCst`) into each logical slot and returns their wrapping sum (not a
     /// point-in-time snapshot across concurrent writers).
     pub fn sum_and_reset(&self) -> i64 {
-        self.array.slots.logical_slots().fold(0, |sum, slot| {
-            sum.wrapping_add(slot.swap(0, Ordering::SeqCst))
+        (0..self.length()).fold(0, |sum, idx| {
+            sum.wrapping_add(self.array.swap_logical(idx, 0))
         })
     }
 
@@ -108,17 +109,7 @@ impl PaddedLongAdder {
     }
 
     fn slots(&self) -> impl Iterator<Item = i64> + '_ {
-        self.array
-            .slots
-            .logical_slots()
-            .map(|slot| slot.load(Ordering::Acquire))
-    }
-
-    /// A uniformly chosen slot, reached by physical index so it works with or without bounds checks.
-    #[inline]
-    fn random_slot(&self) -> &AtomicI64 {
-        let slots = &self.array.slots;
-        &slots.array[slots.physical_idx_for_raw(thread_random::next_u64() as i64)]
+        (0..self.length()).map(|idx| self.array.load_logical(idx))
     }
 }
 

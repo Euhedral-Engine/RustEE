@@ -2,9 +2,15 @@
 # euhedral-hashing/tests/verus_trust.rs; set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
+    "src/atomics/atomic_long.rs",
     "src/atomics/closable_count.rs",
+    "src/atomics/padded_atomic_long.rs",
+    "src/atomics/padded_atomic_long_array.rs",
+    "src/atomics/padded_index.rs",
+    "src/atomics/padded_slots.rs",
     "src/atomics/verus/closable_count.rs",
     "src/atomics/verus/mod.rs",
+    "src/atomics/verus/padded_index.rs",
     "src/collections/index_pool.rs",
     "src/collections/indexed_heap.rs",
     "src/collections/slab.rs",
@@ -24,8 +30,9 @@ proven = [
 ]
 
 [trusted]
-"src/atomics/closable_count/trusted.rs" = "6cb6f218fda665e2f9bace04803afd3f96cb95fc6c5c7743facc57680135d565"
-"src/atomics/mod.rs" = "38f376341980dc1d5c11148e3f9bf4730f6b560901d1d23697a86690e514de3b"
+"src/atomics/closable_count/trusted.rs" = "36db73a4f47cb5b27347fe95a439849595bd5501de5c35e2410d8d0897ddc762"
+"src/atomics/mod.rs" = "69e54a232b3d1528c7d7d2e6da9dfb2ce978ec68b85bad39ac1928a29a0412f7"
+"src/atomics/padding/get.rs" = "57c5c3e6ce8c0127ddf955b21c145668048caa35ea08fc8e551ecca5804b701b"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
 "src/collections/mod.rs" = "6da6a78dce2d619d2c056ee725e809983e632db7c98fde863c2f9ec4aeb894fd"
 "src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"

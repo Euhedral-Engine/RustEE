@@ -6,8 +6,8 @@ use std::fmt;
 /// (`PaddedAtomicDoubleArray` upstream).
 ///
 /// With `bounds_check` on, indexes are logical (`0..length`). With it off, indexes are physical slots,
-/// as returned by [`physical_idx_for_raw`](Self::physical_idx_for_raw); the unused padding slots
-/// between elements stay zero and are reachable. Compare-and-set compares raw bits.
+/// as returned by [`physical_idx_for_raw`](Self::physical_idx_for_raw); padding starts at zero. Physical mode permits access to every
+/// backing slot, including padding. Fill updates only logical elements. Compare-and-set compares raw bits.
 pub struct PaddedAtomicDoubleArray {
     pub(crate) slots: PaddedSlots<AtomicDouble>,
 }
@@ -23,7 +23,7 @@ impl PaddedAtomicDoubleArray {
     /// logical vs. physical indexing; `pad128`: 128-byte vs. 64-byte slot stride).
     pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
         Self {
-            slots: PaddedSlots::new(length, bounds_check, pad128),
+            slots: PaddedSlots::new(length, bounds_check, pad128, |_| AtomicDouble::default()),
         }
     }
 
@@ -93,7 +93,9 @@ impl PaddedAtomicDoubleArray {
 
     /// Stores `val` into every logical slot with `SeqCst` ordering.
     pub fn fill(&self, val: f64) {
-        self.slots.logical_slots().for_each(|slot| slot.set(val));
+        (0..self.length())
+            .map(|idx| self.slots.logical_slot(idx))
+            .for_each(|slot| slot.set(val));
     }
 
     /// Stores `val` into every logical slot with `Release` ordering (alias for [`fill_release`](Self::fill_release)).
@@ -103,22 +105,22 @@ impl PaddedAtomicDoubleArray {
 
     /// Stores `val` into every logical slot with `Release` ordering.
     pub fn fill_release(&self, val: f64) {
-        self.slots
-            .logical_slots()
+        (0..self.length())
+            .map(|idx| self.slots.logical_slot(idx))
             .for_each(|slot| slot.set_release(val));
     }
 
     /// Stores `val` into every logical slot with `Relaxed` ordering (Java opaque write).
     pub fn fill_opaque(&self, val: f64) {
-        self.slots
-            .logical_slots()
+        (0..self.length())
+            .map(|idx| self.slots.logical_slot(idx))
             .for_each(|slot| slot.set_opaque(val));
     }
 
     /// Stores `val` into every logical slot with `Relaxed` ordering (Java plain write).
     pub fn fill_plain(&self, val: f64) {
-        self.slots
-            .logical_slots()
+        (0..self.length())
+            .map(|idx| self.slots.logical_slot(idx))
             .for_each(|slot| slot.set_plain(val));
     }
 
@@ -274,8 +276,12 @@ impl fmt::Debug for PaddedAtomicDoubleArray {
     /// Lists the logical elements, or every physical slot when bounds checks are off.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut list = f.debug_list();
-        if self.slots.bounds_check {
-            list.entries(self.slots.logical_slots().map(AtomicDouble::get_acquire));
+        if self.slots.logical_indexing() {
+            list.entries(
+                (0..self.length())
+                    .map(|idx| self.slots.logical_slot(idx))
+                    .map(AtomicDouble::get_acquire),
+            );
         } else {
             list.entries(self.slots.array.iter().map(AtomicDouble::get_acquire));
         }
