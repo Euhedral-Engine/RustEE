@@ -24,6 +24,7 @@ pub(crate) fn finish_h3_handshake<P: RetryPolicy>(
     let call_id = call.call_id;
     state.handle_to_id.insert(handle.0, 1);
     state.id_to_handle.insert(1, handle);
+    state.next_quic_conn_id = 2;
     state.pending_connects.insert(handle.0, call_id);
     state.calls.insert(
         call_id,

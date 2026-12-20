@@ -1713,3 +1713,370 @@ fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
     coord.complete();
     stop_source.complete();
 }
+
+#[cfg(feature = "http3")]
+struct QuicPreflightRig {
+    coord: Arc<ClientCoordinator<NoRetryPolicy>>,
+    coord_rx: Arc<TestReceiver>,
+    endpoint: Arc<ClientQuicSource<NoRetryPolicy>>,
+    endpoint_rx: Arc<TestReceiver>,
+    victim: quinn_proto::ConnectionHandle,
+    origin: PoolKey,
+    clock: Arc<euhedral_graph::testing::StepClock>,
+    addr: SocketAddr,
+}
+
+#[cfg(feature = "http3")]
+impl QuicPreflightRig {
+    fn new(local_limit: usize, pool_limit: usize) -> Self {
+        use crate::client::h3::tests::finish_h3_handshake;
+        use crate::message::Authority;
+        use crate::tls::{
+            AlpnProtocol, ClientTrust, TlsClientConfig, TlsClientOptions, TlsProtocolVersion,
+        };
+        use euhedral_graph::testing::StepClock;
+        use euhedral_io::AsyncIoOptions;
+
+        let mut cfg = ClientConfig::default();
+        cfg.pool.max_connections_per_origin = 1;
+        cfg.pool.max_total_connections = pool_limit;
+        cfg.pool.max_idle_per_origin = 1;
+        cfg.pool.max_total_idle = 1;
+        cfg.h3.max_outbound_connections = Some(local_limit);
+        let (ca, _, _) = crate::test_certs::make_test_ca_and_leaf_cert(
+            [0x11; 32],
+            [0x22; 32],
+            b"EuhedralTestCA",
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).unwrap();
+        let mut tls = TlsClientOptions::new(ClientTrust::RootStore(Arc::new(roots)));
+        tls.alpn_protocols = vec![AlpnProtocol::Http3];
+        tls.tls_versions = vec![TlsProtocolVersion::Tls13];
+        cfg.quic_tls = Some(Arc::new(TlsClientConfig::new_quic(tls).unwrap()));
+        let cfg = Arc::new(cfg);
+        let counters = Arc::new(ClientCounters::new());
+        let stop = ClientStopSource::new();
+        let clock = StepClock::new();
+        let io = AsyncIo::unattached(AsyncIoOptions {
+            positional_io: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let coord = ClientCoordinator::new(
+            Arc::clone(&cfg),
+            Arc::clone(&counters),
+            Weak::new(),
+            Arc::downgrade(&io),
+            Clock::stepped(Arc::clone(&clock)),
+            None,
+            None,
+            ConnectionPool::new(cfg.pool).unwrap(),
+            Arc::clone(&stop),
+            Timeouts::new(),
+        );
+        let coord_rx = TestReceiver::new();
+        Arc::clone(&coord).add_downstream(coord_rx.clone());
+        stop.add_component();
+        let endpoint = ClientQuicSource::bind_and_new(
+            UdpFamily::V4,
+            cfg,
+            counters,
+            &io,
+            Clock::stepped(Arc::clone(&clock)),
+            Arc::downgrade(&coord),
+            stop,
+        )
+        .unwrap();
+        let endpoint_rx = TestReceiver::new();
+        Arc::clone(&endpoint).add_downstream(endpoint_rx.clone());
+        let addr = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let origin = PoolKey::from_authority(
+            Scheme::Https,
+            &Authority::parse_static("localhost").unwrap(),
+            Default::default(),
+            AlpnPreference::Http3Only,
+        );
+        {
+            let mut state = coord.state.enter();
+            state.h3_v4 = Some(Arc::clone(&endpoint));
+            let MuxAcquireOutcome::ConnectNew(permit) =
+                state
+                    .pool
+                    .acquire_mux_stream(&origin, coord.station.now(), |_| {})
+            else {
+                panic!("expected an initial connection permit");
+            };
+            state
+                .quic_pending_permits
+                .insert(1, (UdpFamily::V4, origin.clone(), permit));
+            state.active_routes.insert(
+                1,
+                ActiveRoute::Quic {
+                    family: UdpFamily::V4,
+                    addrs: vec![addr],
+                },
+            );
+        }
+        let mut initial = make_pending_call(1, addr, Arc::default(), Arc::default());
+        initial.request.scheme = Some(Scheme::Https);
+        let victim = finish_h3_handshake(&endpoint, initial);
+        drive_frames(coord.as_ref(), &coord_rx, 16);
+        endpoint.post(QuicEvent::CancelCall {
+            call_id: 1,
+            deadline: false,
+        });
+        drive_frames(endpoint.as_ref(), &endpoint_rx, 16);
+        drive_frames(coord.as_ref(), &coord_rx, 16);
+        assert!(
+            coord.state.enter().quic_conns[&(UdpFamily::V4, 1)]
+                .leases
+                .is_empty()
+        );
+        Self {
+            coord,
+            coord_rx,
+            endpoint,
+            endpoint_rx,
+            victim,
+            origin,
+            clock,
+            addr,
+        }
+    }
+
+    fn start(
+        &self,
+        call_id: u64,
+        authority: &'static str,
+        errors: Arc<AtomicUsize>,
+        deadline: Option<Duration>,
+    ) -> CancelHandle {
+        use crate::message::Authority;
+
+        let CallState {
+            method,
+            mut request,
+            body,
+            options,
+            cancel_handle,
+            delivery,
+            ..
+        } = make_pending_call(call_id, self.addr, Arc::default(), errors);
+        request.scheme = Some(Scheme::Https);
+        request.authority = Some(Authority::parse_static(authority).unwrap());
+        let cancel = cancel_handle.clone();
+        self.coord.on_start_call(
+            &mut self.coord.state.enter(),
+            NewCallRequest {
+                call_id,
+                method,
+                request,
+                body,
+                options: CallOptions {
+                    deadline,
+                    ..options.with_alpn(AlpnPreference::Http3Only)
+                },
+                cancel_handle,
+                delivery,
+                outbound_rx: None,
+                byte_budget: None,
+                conn_info: None,
+            },
+        );
+        cancel
+    }
+
+    fn drive_endpoint(&self) {
+        drive_frames(self.endpoint.as_ref(), &self.endpoint_rx, 16);
+    }
+
+    fn drive_coord(&self) {
+        drive_frames(self.coord.as_ref(), &self.coord_rx, 16);
+    }
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn a_full_quic_endpoint_leaves_the_idle_pool_connection_reusable() {
+    use crate::client::h3::tests::closed;
+
+    let rig = QuicPreflightRig::new(1, 1);
+    let errors = Arc::new(AtomicUsize::new(0));
+    rig.start(2, "other.test", Arc::clone(&errors), None);
+    assert!(matches!(
+        rig.coord.state.enter().pending_calls[&2].phase,
+        PendingPhase::PreparingQuic { .. }
+    ));
+    rig.drive_endpoint();
+    rig.drive_coord();
+    rig.drive_endpoint();
+    rig.drive_coord();
+    assert_eq!(errors.load(Ordering::Acquire), 1);
+    assert_eq!(rig.coord.counters.connections_opened(), 0);
+    assert!(!closed(&rig.endpoint, rig.victim));
+    assert_eq!(
+        rig.coord.state.enter().pool.origin_connections(&rig.origin),
+        1
+    );
+
+    rig.start(3, "localhost", Arc::default(), None);
+    let state = rig.coord.state.enter();
+    assert!(!state.pending_calls.contains_key(&3));
+    assert!(
+        state.quic_conns[&(UdpFamily::V4, 1)]
+            .leases
+            .contains_key(&3)
+    );
+    assert!(state.quic_pending_permits.is_empty());
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn quic_preflight_evicts_the_idle_connection_only_after_reserving_capacity() {
+    use crate::client::h3::tests::closed;
+
+    let rig = QuicPreflightRig::new(2, 1);
+    rig.start(2, "other.test", Arc::default(), None);
+    rig.drive_endpoint();
+    assert!(!closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 0);
+
+    rig.drive_coord();
+    assert!(
+        rig.coord
+            .state
+            .enter()
+            .quic_pending_permits
+            .contains_key(&2)
+    );
+    assert_eq!(
+        rig.coord.state.enter().pool.origin_connections(&rig.origin),
+        0
+    );
+    rig.drive_endpoint();
+    assert!(closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 1);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn canceling_a_prepared_quic_call_returns_its_capacity_without_evicting() {
+    use crate::client::h3::tests::closed;
+
+    let rig = QuicPreflightRig::new(2, 1);
+    let canceled_errors = Arc::new(AtomicUsize::new(0));
+    let cancel = rig.start(2, "first.test", Arc::clone(&canceled_errors), None);
+    rig.drive_endpoint();
+
+    let full_errors = Arc::new(AtomicUsize::new(0));
+    rig.start(3, "second.test", Arc::clone(&full_errors), None);
+    rig.drive_endpoint();
+    cancel.cancel();
+    rig.drive_coord();
+    rig.drive_endpoint();
+    rig.drive_coord();
+    assert_eq!(canceled_errors.load(Ordering::Acquire), 1);
+    assert_eq!(full_errors.load(Ordering::Acquire), 1);
+    assert!(!closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 0);
+
+    rig.start(4, "third.test", Arc::default(), None);
+    rig.drive_endpoint();
+    rig.drive_coord();
+    rig.drive_endpoint();
+    assert!(closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 1);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn a_quic_call_with_available_pool_capacity_connects_without_preflight() {
+    use crate::client::h3::tests::closed;
+
+    let rig = QuicPreflightRig::new(2, 2);
+    rig.start(2, "other.test", Arc::default(), None);
+    assert!(
+        rig.coord
+            .state
+            .enter()
+            .quic_pending_permits
+            .contains_key(&2)
+    );
+    rig.drive_endpoint();
+    assert!(!closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 1);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn an_expired_quic_preparation_releases_capacity_for_the_next_call() {
+    use crate::client::h3::tests::closed;
+
+    let rig = QuicPreflightRig::new(2, 1);
+    let failed = Arc::new(AtomicUsize::new(0));
+    let deadline = Duration::from_millis(1);
+    rig.start(2, "expired.test", Arc::clone(&failed), Some(deadline));
+    rig.drive_endpoint();
+    rig.clock.advance_by(deadline);
+    rig.drive_coord();
+    rig.drive_endpoint();
+    rig.drive_coord();
+    assert_eq!(failed.load(Ordering::Acquire), 1);
+    assert!(!closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 0);
+
+    rig.start(3, "fresh.test", Arc::default(), None);
+    rig.drive_endpoint();
+    rig.drive_coord();
+    rig.drive_endpoint();
+    assert!(closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 1);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn stopping_a_quic_endpoint_disarms_an_outstanding_preparation() {
+    let rig = QuicPreflightRig::new(2, 1);
+    let failed = Arc::new(AtomicUsize::new(0));
+    rig.start(2, "other.test", Arc::clone(&failed), None);
+    rig.drive_endpoint();
+    rig.endpoint.post(QuicEvent::Stop);
+    rig.drive_endpoint();
+    rig.drive_coord();
+    rig.drive_endpoint();
+    rig.drive_coord();
+    assert_eq!(failed.load(Ordering::Acquire), 1);
+    let state = rig.coord.state.enter();
+    assert!(state.h3_v4.is_none());
+    assert!(state.quic_pending_permits.is_empty());
+    assert!(!state.pending_calls.contains_key(&2));
+    assert_eq!(rig.coord.counters.connections_opened(), 0);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn a_quic_preparation_rechecks_whether_the_pool_connection_is_still_idle() {
+    use crate::client::h3::tests::closed;
+
+    let rig = QuicPreflightRig::new(2, 1);
+    rig.start(2, "other.test", Arc::default(), None);
+    rig.drive_endpoint();
+    rig.start(3, "localhost", Arc::default(), None);
+    rig.drive_coord();
+    rig.drive_endpoint();
+
+    let state = rig.coord.state.enter();
+    assert!(
+        state.quic_conns[&(UdpFamily::V4, 1)]
+            .leases
+            .contains_key(&3)
+    );
+    assert!(matches!(
+        state.pending_calls[&2].phase,
+        PendingPhase::WaitingForPool { .. }
+    ));
+    assert!(state.quic_pending_permits.is_empty());
+    assert!(!closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 0);
+}

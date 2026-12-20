@@ -46,7 +46,8 @@ fn a_refused_transport_preparation_leaves_the_idle_connection_available() {
             now,
             |_| false,
             |_| panic!("unexpected eviction"),
-            || {
+            |will_evict| {
+                assert!(will_evict);
                 preparations += 1;
                 false
             }
@@ -58,7 +59,8 @@ fn a_refused_transport_preparation_leaves_the_idle_connection_available() {
             &other,
             now,
             |_| panic!("unexpected eviction"),
-            || {
+            |will_evict| {
+                assert!(will_evict);
                 preparations += 1;
                 false
             }

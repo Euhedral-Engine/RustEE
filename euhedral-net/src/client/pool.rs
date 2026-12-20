@@ -954,7 +954,7 @@ impl<T, W> ConnectionPool<T, W> {
         is_stale: impl FnMut(&T) -> bool,
         on_evict: impl FnMut(T),
     ) -> H1AcquireOutcome<T> {
-        self.acquire_h1_prepared(key, now, is_stale, on_evict, || true)
+        self.acquire_h1_prepared(key, now, is_stale, on_evict, |_| true)
     }
 
     pub(crate) fn acquire_h1_prepared(
@@ -963,7 +963,7 @@ impl<T, W> ConnectionPool<T, W> {
         now: Instant,
         mut is_stale: impl FnMut(&T) -> bool,
         mut on_evict: impl FnMut(T),
-        prepare: impl FnOnce() -> bool,
+        prepare: impl FnOnce(bool) -> bool,
     ) -> H1AcquireOutcome<T> {
         if self.config.connections_disabled() {
             return H1AcquireOutcome::Refused;
@@ -1242,7 +1242,7 @@ impl<T, W> ConnectionPool<T, W> {
         now: Instant,
         on_evict: impl FnMut(T),
     ) -> MuxAcquireOutcome {
-        self.acquire_mux_stream_prepared(key, now, on_evict, || true)
+        self.acquire_mux_stream_prepared(key, now, on_evict, |_| true)
     }
 
     pub(crate) fn acquire_mux_stream_prepared(
@@ -1250,7 +1250,7 @@ impl<T, W> ConnectionPool<T, W> {
         key: &PoolKey,
         now: Instant,
         mut on_evict: impl FnMut(T),
-        prepare: impl FnOnce() -> bool,
+        prepare: impl FnOnce(bool) -> bool,
     ) -> MuxAcquireOutcome {
         if self.config.connections_disabled() {
             return MuxAcquireOutcome::Refused;
@@ -1700,7 +1700,7 @@ impl<T, W> ConnectionPool<T, W> {
         &mut self,
         key: &PoolKey,
         on_evict: &mut impl FnMut(T),
-        prepare: impl FnOnce() -> bool,
+        prepare: impl FnOnce(bool) -> bool,
     ) -> Option<ConnectPermit> {
         let origin_id = self.get_or_create_origin(key)?;
         let origin = self.origins.get(origin_id)?;
@@ -1720,7 +1720,8 @@ impl<T, W> ConnectionPool<T, W> {
         };
         let can_connect =
             !(origin_full || pool_full) || h1_victim.is_some() || mux_victim.is_some();
-        if !can_connect || !prepare() {
+        // Preparation can refuse a replacement while its idle victim is still available.
+        if !can_connect || !prepare(h1_victim.is_some() || mux_victim.is_some()) {
             self.cleanup_origin_if_empty(origin_id);
             return None;
         }

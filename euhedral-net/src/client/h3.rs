@@ -31,8 +31,8 @@ use crate::message::{HeaderList, KnownHeader, Scheme, Version};
 use crate::piece::PieceChain;
 use crate::proto::h3::frame::H3ErrorCode;
 use crate::proto::h3::{
-    H3ConfigError, H3ConnectError, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3SendError,
-    H3Transmit,
+    H3ConfigError, H3Conn, H3ConnectError, H3EndpointCore, H3EndpointEvent, H3Event, H3Role,
+    H3SendError, H3Transmit,
 };
 use crate::station::{Drive, Station};
 use crate::timeouts::{Timeouts, Timer};
@@ -88,10 +88,13 @@ impl UdpFamily {
 /// Events processed by [`ClientQuicSource`].
 pub(crate) enum QuicEvent {
     KickStart,
+    PrepareConnect(u64),
+    DiscardPreparation(u64),
     ConnectAndStart {
         remote: SocketAddr,
         sni_host: String,
         call: Box<CallState>,
+        prepared: bool,
     },
     DispatchStream {
         quic_conn_id: u64,
@@ -293,6 +296,7 @@ struct QuicState<P: RetryPolicy> {
     handle_to_id: BTreeMap<usize, u64>,
     id_to_handle: BTreeMap<u64, ConnectionHandle>,
     pending_connects: BTreeMap<usize, u64>,
+    prepared_connects: Vec<(u64, H3Conn)>,
     live_handles: BTreeSet<usize>,
     draining_handles: BTreeSet<usize>,
     streams: BTreeMap<(usize, u64), u64>,
@@ -306,6 +310,14 @@ struct QuicState<P: RetryPolicy> {
 }
 
 impl<P: RetryPolicy> QuicState<P> {
+    fn take_prepared(&mut self, call_id: u64) -> Option<H3Conn> {
+        let index = self
+            .prepared_connects
+            .iter()
+            .position(|(id, _)| *id == call_id)?;
+        Some(self.prepared_connects.swap_remove(index).1)
+    }
+
     #[inline]
     fn post_coord(&self, event: CoordEvent) {
         if let Some(coord) = self.coordinator.upgrade() {
@@ -318,6 +330,7 @@ impl<P: RetryPolicy> QuicState<P> {
 pub(crate) struct ClientQuicSource<P: RetryPolicy> {
     stop_source: Arc<ClientStopSource>,
     stop_notified: AtomicBool,
+    closing: AtomicBool,
     frame_seed: AtomicU64,
     state: SourceCell<QuicState<P>>,
     station: Station<Self>,
@@ -370,6 +383,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             Self {
                 stop_source,
                 stop_notified: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
                 frame_seed: AtomicU64::new(seed),
                 state: SourceCell::new(QuicState {
                     family,
@@ -389,6 +403,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     handle_to_id: BTreeMap::new(),
                     id_to_handle: BTreeMap::new(),
                     pending_connects: BTreeMap::new(),
+                    prepared_connects: Vec::new(),
                     live_handles: BTreeSet::new(),
                     draining_handles: BTreeSet::new(),
                     streams: BTreeMap::new(),
@@ -449,11 +464,16 @@ impl<P: RetryPolicy> Drive for ClientQuicSource<P> {
         let mut state = self.state.enter();
         match event {
             QuicEvent::KickStart => self.arm_udp_rx(&mut state),
+            QuicEvent::PrepareConnect(call_id) => self.on_prepare_connect(&mut state, call_id),
+            QuicEvent::DiscardPreparation(call_id) => {
+                state.take_prepared(call_id);
+            }
             QuicEvent::ConnectAndStart {
                 remote,
                 sni_host,
                 call,
-            } => self.on_connect_and_start(&mut state, remote, sni_host, *call),
+                prepared,
+            } => self.on_connect_and_start(&mut state, remote, sni_host, *call, prepared),
             QuicEvent::DispatchStream { quic_conn_id, call } => {
                 self.on_dispatch_stream(&mut state, quic_conn_id, *call);
             }
@@ -531,14 +551,54 @@ impl<P: RetryPolicy> LatticeSource for ClientQuicSource<P> {
 // ============================================================================
 
 impl<P: RetryPolicy> ClientQuicSource<P> {
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    fn on_prepare_connect(&self, state: &mut QuicState<P>, call_id: u64) {
+        let Some(coord) = state.coordinator.upgrade() else {
+            return;
+        };
+        let result = if state.closing {
+            Err(NetError::Connect(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "QUIC endpoint closed",
+            )))
+        } else {
+            state
+                .core
+                .prepare_outbound(state.prepared_connects.len())
+                .map_err(|err| NetError::Connect(io::Error::new(io::ErrorKind::InvalidInput, err)))
+                .and_then(|h3| {
+                    state
+                        .prepared_connects
+                        .try_reserve(1)
+                        .map_err(|err| NetError::Connect(io::Error::other(err)))?;
+                    state.prepared_connects.push((call_id, h3));
+                    Ok(())
+                })
+        };
+        coord.post(CoordEvent::QuicConnectPrepared {
+            family: state.family,
+            call_id,
+            result,
+        });
+    }
+
     fn on_connect_and_start(
         self: &Arc<Self>,
         state: &mut QuicState<P>,
         remote: SocketAddr,
         sni_host: String,
         call: CallState,
+        prepared: bool,
     ) {
         let call_id = call.call_id;
+        let preparation = if prepared {
+            state.take_prepared(call_id)
+        } else {
+            None
+        };
         if state.closing {
             let (failure, net_err) = if state.stopped {
                 (None, NetError::ClientStopped)
@@ -603,14 +663,33 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         let now = self.station.now();
         let mut events = Vec::new();
         let mut transmits = Vec::new();
-        let handle = match state.core.connect(
-            now,
-            quinn_cfg,
-            remote,
-            &sni_host,
-            &mut events,
-            &mut transmits,
-        ) {
+        let h3 = if prepared {
+            preparation.ok_or_else(|| {
+                NetError::Connect(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "QUIC connection preparation unavailable",
+                ))
+            })
+        } else {
+            state
+                .core
+                .prepare_outbound(state.prepared_connects.len())
+                .map_err(|err| NetError::Connect(io::Error::new(io::ErrorKind::InvalidInput, err)))
+        };
+        let handle = match h3.and_then(|h3| {
+            state
+                .core
+                .connect_prepared(
+                    now,
+                    quinn_cfg,
+                    remote,
+                    &sni_host,
+                    h3,
+                    &mut events,
+                    &mut transmits,
+                )
+                .map_err(|err| NetError::Connect(io::Error::new(io::ErrorKind::InvalidInput, err)))
+        }) {
             Ok(h) => h,
             Err(err) => {
                 state.post_coord(CoordEvent::QuicConnectFailed {
@@ -618,10 +697,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     call_id,
                     call: Some(Box::new(call)),
                     failure: Some(TransportFailure::Connect),
-                    net_err: NetError::Connect(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        err.to_string(),
-                    )),
+                    net_err: err,
                 });
                 return;
             }
@@ -2007,7 +2083,9 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         if state.closing {
             return;
         }
+        self.closing.store(true, Ordering::Release);
         state.closing = true;
+        state.prepared_connects.clear();
         self.cancel_quic_timer(state);
 
         let calls: Vec<ActiveQuicCall> = take(&mut state.calls).into_values().collect();

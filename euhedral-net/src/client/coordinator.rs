@@ -331,6 +331,12 @@ pub(crate) enum CoordEvent {
         conn_id: u64,
     },
     #[cfg(feature = "http3")]
+    QuicConnectPrepared {
+        family: UdpFamily,
+        call_id: u64,
+        result: Result<(), NetError>,
+    },
+    #[cfg(feature = "http3")]
     QuicConnActivated {
         family: UdpFamily,
         quic_conn_id: u64,
@@ -491,6 +497,12 @@ enum PendingPhase {
     WaitingForPool {
         pool_key: PoolKey,
         waiter_id: WaiterId,
+        addrs: Vec<SocketAddr>,
+    },
+    #[cfg(feature = "http3")]
+    PreparingQuic {
+        family: UdpFamily,
+        pool_key: PoolKey,
         addrs: Vec<SocketAddr>,
     },
     WaitingRetry {
@@ -783,6 +795,14 @@ impl<P: RetryPolicy> Drive for ClientCoordinator<P> {
                 action,
             } => self.on_h2_call_restart(&mut state, conn_id, *call, action),
             CoordEvent::TcpConnExited { conn_id } => self.on_tcp_conn_exited(&mut state, conn_id),
+            #[cfg(feature = "http3")]
+            CoordEvent::QuicConnectPrepared {
+                family,
+                call_id,
+                result,
+            } => {
+                self.on_quic_connect_prepared(&mut state, family, call_id, result);
+            }
             #[cfg(feature = "http3")]
             CoordEvent::QuicConnActivated {
                 family,
@@ -1402,39 +1422,13 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         // ---- HTTP/3 over QUIC ----
         #[cfg(feature = "http3")]
         if want_h3 {
-            let mut evicted = Vec::new();
-            let outcome = state
-                .pool
-                .acquire_mux_stream(&pool_key, now, |c| evicted.push(c));
-            self.close_evicted_conns(state, evicted);
-            match outcome {
-                MuxAcquireOutcome::Stream(lease) => {
-                    state.counters.inc_connections_reused();
-                    self.dispatch_h3_on_lease(state, call_id, lease, addrs);
-                }
-                MuxAcquireOutcome::ConnectNew(permit) => {
-                    self.start_quic_connect(
-                        state,
-                        call_id,
-                        permit,
-                        pool_key,
-                        addrs,
-                        authority.host_unbracketed().to_owned(),
-                    );
-                }
-                MuxAcquireOutcome::AtCapacity => {
-                    self.enqueue_pool_waiter(state, call_id, pool_key, addrs);
-                }
-                MuxAcquireOutcome::Refused => {
-                    self.finish_pending_call_error(state, call_id, NetError::PoolExhausted);
-                }
-            }
+            self.acquire_h3_for_call(state, call_id, pool_key, addrs, false);
             return;
         }
 
         let mut tcp_timeouts = None;
         let tcp_timer_limit = usize::from(state.config.read_timeout.is_some());
-        let prepare_tcp = || {
+        let prepare_tcp = |_| {
             tcp_timeouts = Some(Timeouts::with_capacity(tcp_timer_limit));
             tcp_timeouts.as_ref().is_some_and(Result::is_ok)
         };
@@ -2295,6 +2289,138 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
     }
 
     #[cfg(feature = "http3")]
+    fn acquire_h3_for_call(
+        self: &Arc<Self>,
+        state: &mut CoordinatorState<P>,
+        call_id: u64,
+        pool_key: PoolKey,
+        addrs: Vec<SocketAddr>,
+        prepared: bool,
+    ) {
+        let family = UdpFamily::from_addr(addrs[0]);
+        let now = self.station.now();
+        let mut evicted = Vec::new();
+        let mut needs_preparation = false;
+        let outcome = state.pool.acquire_mux_stream_prepared(
+            &pool_key,
+            now,
+            |conn| evicted.push(conn),
+            |will_evict| {
+                needs_preparation = will_evict && !prepared;
+                !needs_preparation
+            },
+        );
+        self.close_evicted_conns(state, evicted);
+        if prepared
+            && !matches!(outcome, MuxAcquireOutcome::ConnectNew(_))
+            && let Some(ep) = quic_source_ref(state, family)
+        {
+            ep.post(QuicEvent::DiscardPreparation(call_id));
+        }
+        match outcome {
+            MuxAcquireOutcome::Stream(lease) => {
+                state.counters.inc_connections_reused();
+                self.dispatch_h3_on_lease(state, call_id, lease, addrs);
+            }
+            MuxAcquireOutcome::ConnectNew(permit) => {
+                self.start_quic_connect(state, call_id, permit, pool_key, addrs, prepared);
+            }
+            MuxAcquireOutcome::AtCapacity if needs_preparation => {
+                let ep = match self.ensure_quic_source(state, family) {
+                    Ok(ep) => ep,
+                    Err(err) => {
+                        self.handle_transport_failure(
+                            state,
+                            call_id,
+                            RetryCallStage::Connect,
+                            true,
+                            TransportFailure::Connect,
+                            NetError::Connect(err),
+                        );
+                        return;
+                    }
+                };
+                let Some(pending) = state.pending_calls.get_mut(&call_id) else {
+                    return;
+                };
+                pending.phase = PendingPhase::PreparingQuic {
+                    family,
+                    pool_key,
+                    addrs,
+                };
+                ep.post(QuicEvent::PrepareConnect(call_id));
+            }
+            MuxAcquireOutcome::AtCapacity => {
+                self.enqueue_pool_waiter(state, call_id, pool_key, addrs)
+            }
+            MuxAcquireOutcome::Refused => {
+                self.finish_pending_call_error(state, call_id, NetError::PoolExhausted)
+            }
+        }
+    }
+
+    #[cfg(feature = "http3")]
+    fn on_quic_connect_prepared(
+        self: &Arc<Self>,
+        state: &mut CoordinatorState<P>,
+        family: UdpFamily,
+        call_id: u64,
+        result: Result<(), NetError>,
+    ) {
+        let Some(pending) = state.pending_calls.get_mut(&call_id) else {
+            return;
+        };
+        if !matches!(pending.phase, PendingPhase::PreparingQuic { family: expected, .. } if expected == family)
+        {
+            return;
+        }
+        if pending.call.cancel_handle.is_canceled() {
+            self.cancel_pending_call(state, call_id, NetError::Canceled);
+            return;
+        }
+        if pending
+            .call
+            .deadline_at
+            .is_some_and(|at| self.station.now() >= at)
+        {
+            self.cancel_pending_call(
+                state,
+                call_id,
+                NetError::DeadlineExceeded(CallStage::Connect),
+            );
+            return;
+        }
+        let PendingPhase::PreparingQuic {
+            pool_key, addrs, ..
+        } = replace(&mut pending.phase, PendingPhase::Init)
+        else {
+            return;
+        };
+        let result = result.and_then(|()| {
+            if quic_source_ref(state, family).is_some_and(|ep| !ep.is_closing()) {
+                Ok(())
+            } else {
+                Err(NetError::Connect(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "QUIC endpoint closed",
+                )))
+            }
+        });
+        if let Err(err) = result {
+            self.handle_transport_failure(
+                state,
+                call_id,
+                RetryCallStage::Connect,
+                true,
+                TransportFailure::Connect,
+                err,
+            );
+            return;
+        }
+        self.acquire_h3_for_call(state, call_id, pool_key, addrs, true);
+    }
+
+    #[cfg(feature = "http3")]
     fn start_quic_connect(
         self: &Arc<Self>,
         state: &mut CoordinatorState<P>,
@@ -2302,7 +2428,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         permit: ConnectPermit,
         pool_key: PoolKey,
         addrs: Vec<SocketAddr>,
-        sni_host: String,
+        prepared: bool,
     ) {
         let remote = addrs[0];
         let family = UdpFamily::from_addr(remote);
@@ -2323,10 +2449,20 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             }
         };
         let Some(pending) = state.pending_calls.remove(&call_id) else {
+            if prepared {
+                ep.post(QuicEvent::DiscardPreparation(call_id));
+            }
             let _ = state.pool.abort_connect(permit);
             self.wake_next_waiter(state, &pool_key);
             return;
         };
+        let sni_host = pending
+            .call
+            .request
+            .authority
+            .as_ref()
+            .map(|authority| authority.host_unbracketed().to_owned())
+            .unwrap_or_default();
         state
             .quic_pending_permits
             .insert(call_id, (family, pool_key, permit));
@@ -2337,6 +2473,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             remote,
             sni_host,
             call: Box::new(pending.call),
+            prepared,
         });
     }
 
@@ -2669,6 +2806,26 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             UdpFamily::V4 => state.h3_v4.take(),
             UdpFamily::V6 => state.h3_v6.take(),
         };
+        let preparing_calls: Vec<u64> = state
+            .pending_calls
+            .iter()
+            .filter_map(|(&id, pending)| {
+                matches!(pending.phase,
+                    PendingPhase::PreparingQuic { family: preparing, .. } if preparing == family
+                )
+                .then_some(id)
+            })
+            .collect();
+        for call_id in preparing_calls {
+            self.finish_pending_call_error(
+                state,
+                call_id,
+                NetError::Connect(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "QUIC endpoint closed",
+                )),
+            );
+        }
         let mut wake_keys = Vec::new();
         let now = self.station.now();
 
@@ -3004,6 +3161,12 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                 let _ = state.pool.cancel_waiter(waiter_id);
                 wake_key = Some(pool_key);
             }
+            #[cfg(feature = "http3")]
+            PendingPhase::PreparingQuic { family, .. } => {
+                if let Some(ep) = quic_source_ref(state, family) {
+                    ep.post(QuicEvent::DiscardPreparation(call_id));
+                }
+            }
             PendingPhase::WaitingRetry { timer, .. } => {
                 self.station.cancel(timer);
             }
@@ -3183,6 +3346,8 @@ fn pending_stage_of(pending: &PendingCall) -> CallStage {
     match pending.phase {
         PendingPhase::Init | PendingPhase::ResolvingDns { .. } => CallStage::ResolveDns,
         PendingPhase::WaitingForPool { .. } => CallStage::Connect,
+        #[cfg(feature = "http3")]
+        PendingPhase::PreparingQuic { .. } => CallStage::Connect,
         PendingPhase::WaitingRetry { .. } => CallStage::ReceiveHead,
     }
 }

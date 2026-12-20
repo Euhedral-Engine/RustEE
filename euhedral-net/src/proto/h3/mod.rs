@@ -2325,13 +2325,39 @@ impl H3EndpointCore {
         events: &mut Vec<H3EndpointEvent>,
         transmits: &mut Vec<H3Transmit>,
     ) -> Result<ConnectionHandle, H3ConnectError> {
-        let h3 = self
-            .prepare_connection(H3Role::Client)
-            .map_err(H3ConnectError::Capacity)?;
+        let h3 = self.prepare_outbound(0)?;
+        self.connect_prepared(
+            now,
+            client_config,
+            remote,
+            server_name,
+            h3,
+            events,
+            transmits,
+        )
+        .map_err(H3ConnectError::Transport)
+    }
+
+    /// `pending` includes every preparation held by the client source for this endpoint.
+    pub(crate) fn prepare_outbound(&mut self, pending: usize) -> Result<H3Conn, H3ConnectError> {
+        self.prepare_connection(H3Role::Client, pending)
+            .map_err(H3ConnectError::Capacity)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect_prepared(
+        &mut self,
+        now: Instant,
+        client_config: QuinnClientConfig,
+        remote: SocketAddr,
+        server_name: &str,
+        h3: H3Conn,
+        events: &mut Vec<H3EndpointEvent>,
+        transmits: &mut Vec<H3Transmit>,
+    ) -> Result<ConnectionHandle, ConnectError> {
         let (handle, quic) = self
             .endpoint
-            .connect(now, client_config, remote, server_name)
-            .map_err(H3ConnectError::Transport)?;
+            .connect(now, client_config, remote, server_name)?;
         self.install_slot(handle, quic, h3);
         self.drive_connection(handle, now, 1, events, transmits);
         Ok(handle)
@@ -2369,7 +2395,7 @@ impl H3EndpointCore {
                     self.push_transmit(t, true, transmits);
                     return;
                 }
-                let Ok(h3) = self.prepare_connection(H3Role::Server) else {
+                let Ok(h3) = self.prepare_connection(H3Role::Server, 0) else {
                     self.resp_scratch.clear();
                     let t = self.endpoint.refuse(incoming, &mut self.resp_scratch);
                     self.push_transmit(t, true, transmits);
@@ -2796,7 +2822,11 @@ impl H3EndpointCore {
         self.sync_slot_timer(handle);
     }
 
-    fn prepare_connection(&mut self, role: H3Role) -> Result<H3Conn, H3ConfigError> {
+    fn prepare_connection(
+        &mut self,
+        role: H3Role,
+        pending: usize,
+    ) -> Result<H3Conn, H3ConfigError> {
         let (active, limit) = match role {
             H3Role::Server => (
                 self.active_conns - self.outbound_conns,
@@ -2805,14 +2835,15 @@ impl H3EndpointCore {
             H3Role::Client => (self.outbound_conns, self.h3_config.max_outbound_connections),
         };
         if let Some(limit) = limit
-            && active >= limit
+            && pending >= limit.saturating_sub(active)
         {
             return Err(H3ConfigError::ConnectionCapacity(limit));
         }
         let required = self
             .endpoint
             .open_connections()
-            .checked_add(1)
+            .checked_add(pending)
+            .and_then(|slots| slots.checked_add(1))
             .ok_or(H3ConfigError::ConnectionCapacity(usize::MAX))?;
         if required > self.timers.slot_capacity() {
             self.conns
