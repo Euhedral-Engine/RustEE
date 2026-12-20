@@ -271,6 +271,8 @@ pub struct PoolConfig {
     /// Global cap on total (active + connecting + idle) connections across all origins (`0` refuses
     /// all), preventing file-descriptor exhaustion across many distinct origins.
     pub max_total_connections: usize,
+    /// Maximum live origins, including waiter-only origins. `None` permits growth.
+    pub max_origins: Option<usize>,
     /// Maximum concurrent streams per active HTTP/2 connection (clamped to peer `SETTINGS`).
     pub max_h2_streams_per_conn: u32,
     /// Maximum concurrent streams per active HTTP/3 connection (clamped to QUIC peer credits).
@@ -290,6 +292,7 @@ impl Default for PoolConfig {
             max_total_idle: 64,
             max_connections_per_origin: 16,
             max_total_connections: 128,
+            max_origins: None,
             max_h2_streams_per_conn: 100,
             max_h3_streams_per_conn: 100,
             idle_timeout: Some(Duration::from_secs(90)),
@@ -302,6 +305,8 @@ impl Default for PoolConfig {
 /// Validation failure returned by [`PoolConfig::validate`] and [`ConnectionPool::new`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PoolConfigError {
+    /// The configured pool storage could not be allocated.
+    StorageCapacity(usize),
     /// `max_h2_streams_per_conn` must be at least `1`.
     ZeroMaxH2Streams,
     /// `max_h3_streams_per_conn` must be at least `1`.
@@ -330,6 +335,7 @@ pub enum PoolConfigError {
 impl fmt::Display for PoolConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Self::StorageCapacity(capacity) => write!(f, "cannot reserve {capacity} pool slots"),
             Self::ZeroMaxH2Streams => {
                 f.write_str("PoolConfig.max_h2_streams_per_conn must be >= 1, got 0")
             }
@@ -799,18 +805,22 @@ struct OriginState<T, W> {
 }
 
 impl<T, W> OriginState<T, W> {
-    fn new(key: PoolKey, generation: u64) -> Self {
-        Self {
+    fn new(key: PoolKey, mux_capacity: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut mux_slab = Slab::new();
+        let mut mux_heap = IndexedHeap::new();
+        mux_slab.reserve(mux_capacity)?;
+        mux_heap.reserve_slots(mux_capacity)?;
+        Ok(Self {
             key,
-            generation,
+            generation: 0,
             idle_h1: ListHead::new(),
-            mux_slab: Slab::new(),
-            mux_heap: IndexedHeap::new(),
+            mux_slab,
+            mux_heap,
             waiters: VecDeque::new(),
             active_h1_conns: 0,
             connecting_conns: 0,
             total_conns: 0,
-        }
+        })
     }
 
     #[inline]
@@ -828,6 +838,7 @@ pub struct ConnectionPool<T, W = ()> {
     config: PoolConfig,
     origin_index: HashMap<PoolKey, usize>,
     origins: Slab<OriginState<T, W>>,
+    spare_origins: Vec<OriginState<T, W>>,
     idle_slab: Slab<IdleH1Entry<T>>,
     /// Global LRU list of all idle H1 entries across origins (front = oldest/LRU, back = newest).
     global_lru: ListHead,
@@ -844,12 +855,31 @@ impl<T, W> ConnectionPool<T, W> {
         } else {
             config.max_total_idle
         };
+        let mut origin_index = HashMap::new();
+        let mut origins = Slab::new();
+        let mut spare_origins = Vec::new();
+        let mut idle_slab = Slab::new();
+        idle_slab
+            .reserve(idle_cap)
+            .map_err(|_| PoolConfigError::StorageCapacity(idle_cap))?;
+        if let Some(limit) = config.max_origins {
+            origins
+                .reserve(limit)
+                .map_err(|_| PoolConfigError::StorageCapacity(limit))?;
+            origin_index
+                .try_reserve(limit)
+                .map_err(|_| PoolConfigError::StorageCapacity(limit))?;
+            spare_origins
+                .try_reserve_exact(limit)
+                .map_err(|_| PoolConfigError::StorageCapacity(limit))?;
+        }
         Ok(Self {
             pool_id: next_pool_id(),
             config,
-            origin_index: HashMap::new(),
-            origins: Slab::new(),
-            idle_slab: Slab::with_capacity(idle_cap),
+            origin_index,
+            origins,
+            spare_origins,
+            idle_slab,
             global_lru: ListHead::new(),
             total_conns: 0,
             next_gen: 1,
@@ -1106,7 +1136,7 @@ impl<T, W> ConnectionPool<T, W> {
         let Some(origin) = self.origins.get_mut(origin_id) else {
             return Ok(Some(conn.conn));
         };
-        let slot = self.idle_slab.insert(IdleH1Entry {
+        let inserted = self.idle_slab.insert(IdleH1Entry {
             origin_id,
             conn: conn.conn,
             created_at: conn.created_at,
@@ -1114,6 +1144,16 @@ impl<T, W> ConnectionPool<T, W> {
             origin_link: ListLink::new(),
             global_lru_link: ListLink::new(),
         });
+        let slot = match inserted {
+            Ok(slot) => slot,
+            Err(entry) => {
+                debug_assert!(evicted.is_none(), "eviction must free one idle slot");
+                origin.total_conns -= 1;
+                self.total_conns -= 1;
+                self.cleanup_origin_if_empty(origin_id);
+                return Ok(Some(entry.conn));
+            }
+        };
         let pushed_origin = origin
             .idle_h1
             .push_front(&mut self.idle_slab, slot, |e| &mut e.origin_link);
@@ -1267,9 +1307,7 @@ impl<T, W> ConnectionPool<T, W> {
         let Some(origin) = Self::permit_origin(self.pool_id, &mut self.origins, &permit) else {
             return Err((permit, conn));
         };
-        let conn_gen = Self::alloc_gen(&mut self.next_gen);
-        origin.connecting_conns -= 1;
-
+        let conn_gen = self.next_gen;
         let entry = MuxEntry {
             conn_gen,
             protocol,
@@ -1281,7 +1319,12 @@ impl<T, W> ConnectionPool<T, W> {
             retiring: false,
         };
         let effective_cap = entry.effective_cap(&self.config);
-        let slot = origin.mux_slab.insert(entry);
+        let slot = match origin.mux_slab.insert(entry) {
+            Ok(slot) => slot,
+            Err(entry) => return Err((permit, entry.conn)),
+        };
+        let _ = Self::alloc_gen(&mut self.next_gen);
+        origin.connecting_conns -= 1;
         if effective_cap > 0 {
             let pushed = origin.mux_heap.push(slot, 0);
             debug_assert!(pushed.is_ok(), "fresh mux slot must not already be in heap");
@@ -1588,7 +1631,9 @@ impl<T, W> ConnectionPool<T, W> {
             return Err(WaiterRefused { waiter });
         }
 
-        let origin_id = self.get_or_create_origin(key);
+        let Some(origin_id) = self.get_or_create_origin(key) else {
+            return Err(WaiterRefused { waiter });
+        };
         let Some(origin) = self.origins.get_mut(origin_id) else {
             return Err(WaiterRefused { waiter });
         };
@@ -1635,6 +1680,7 @@ impl<T, W> ConnectionPool<T, W> {
         key: &PoolKey,
         on_evict: &mut impl FnMut(T),
     ) -> Option<ConnectPermit> {
+        let prospective_origin = self.get_or_create_origin(key)?;
         if let Some(&origin_id) = self.origin_index.get(key)
             && let Some(origin) = self.origins.get(origin_id)
             && origin.total_conns >= self.config.max_connections_per_origin
@@ -1652,12 +1698,15 @@ impl<T, W> ConnectionPool<T, W> {
             if let Some(evicted) = self.evict_one_global_lru_h1() {
                 on_evict(evicted);
             } else {
-                let evicted = self.evict_one_idle_mux_conn()?;
+                let Some(evicted) = self.evict_one_idle_mux_conn() else {
+                    self.cleanup_origin_if_empty(prospective_origin);
+                    return None;
+                };
                 on_evict(evicted);
             }
         }
 
-        let origin_id = self.get_or_create_origin(key);
+        let origin_id = self.get_or_create_origin(key)?;
         let origin = self.origins.get_mut(origin_id)?;
         if origin.total_conns >= self.config.max_connections_per_origin {
             self.cleanup_origin_if_empty(origin_id);
@@ -1673,16 +1722,34 @@ impl<T, W> ConnectionPool<T, W> {
         })
     }
 
-    fn get_or_create_origin(&mut self, key: &PoolKey) -> usize {
+    fn get_or_create_origin(&mut self, key: &PoolKey) -> Option<usize> {
         if let Some(&origin_id) = self.origin_index.get(key) {
-            return origin_id;
+            return Some(origin_id);
         }
-        let generation = Self::alloc_gen(&mut self.next_gen);
-        let origin_id = self
-            .origins
-            .insert(OriginState::new(key.clone(), generation));
+        if self.origins.len() == self.origins.capacity() {
+            if self.config.max_origins.is_some() {
+                return None;
+            }
+            self.origin_index.try_reserve(1).ok()?;
+            self.origins.reserve(1).ok()?;
+        }
+        let mut origin = if let Some(mut spare) = self.spare_origins.pop() {
+            spare.key = key.clone();
+            spare
+        } else {
+            self.spare_origins
+                .try_reserve(self.origins.len().checked_add(1)?)
+                .ok()?;
+            let mux_capacity = self
+                .config
+                .max_connections_per_origin
+                .min(self.config.max_total_connections);
+            OriginState::new(key.clone(), mux_capacity).ok()?
+        };
+        origin.generation = Self::alloc_gen(&mut self.next_gen);
+        let origin_id = self.origins.insert(origin).ok()?;
         self.origin_index.insert(key.clone(), origin_id);
-        origin_id
+        Some(origin_id)
     }
 
     fn cleanup_origin_if_empty(&mut self, origin_id: usize) {
@@ -1692,6 +1759,7 @@ impl<T, W> ConnectionPool<T, W> {
             .is_some_and(OriginState::is_empty);
         if should_remove && let Some(removed) = self.origins.remove(origin_id) {
             let _ = self.origin_index.remove(&removed.key);
+            self.spare_origins.push(removed);
         }
     }
 

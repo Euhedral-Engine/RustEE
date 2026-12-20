@@ -310,7 +310,14 @@ impl Rig {
     fn arm_drain_limit(&self) {
         let mut state = self.source.state.enter();
         let at = state.now() + Duration::from_secs(10);
-        state.drain_limit = Some(state.timeouts.arm(at, QuicTimer::DrainLimit).generation);
+        state.drain_limit = Some(
+            state
+                .timeouts
+                .arm(at, QuicTimer::DrainLimit)
+                .ok()
+                .unwrap()
+                .generation,
+        );
         self.source.timer_armed.store(true, Ordering::Release);
     }
 }

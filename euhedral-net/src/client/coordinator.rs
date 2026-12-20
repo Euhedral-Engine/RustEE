@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use euhedral_core::control_plane::ControlPlaneLattice;
 use euhedral_core::frames::{Frame, FrameBox, FrameError, FrameHeader};
@@ -39,7 +39,7 @@ use crate::message::{RequestHead, Scheme};
 use crate::piece::PieceChain;
 use crate::station::{Drive, Post, ReadyQueue, Station, WeakReadySink};
 use crate::stream_state::StreamState;
-use crate::timeouts::Timer;
+use crate::timeouts::{Timeouts, Timer};
 
 use super::conn::{ClientConnSource, ConnEvent};
 use super::delivery::{
@@ -504,6 +504,12 @@ struct PendingCall {
     phase: PendingPhase,
 }
 
+struct CallTimers {
+    deadline: Option<Timer>,
+    delayed_retry: bool,
+    slots: usize,
+}
+
 struct CoordinatorState<P: RetryPolicy> {
     config: Arc<ClientConfig<P>>,
     counters: Arc<ClientCounters>,
@@ -525,7 +531,8 @@ struct CoordinatorState<P: RetryPolicy> {
     #[cfg(feature = "http3")]
     quic_conns: BTreeMap<(UdpFamily, u64), LiveQuicConn>,
     pending_calls: BTreeMap<u64, PendingCall>,
-    deadlines: BTreeMap<u64, Timer>,
+    call_timers: BTreeMap<u64, CallTimers>,
+    reserved_timer_slots: usize,
     active_routes: BTreeMap<u64, ActiveRoute>,
     draining_deliveries: BTreeMap<u64, Box<dyn ResponseDelivery>>,
     pending_finish_acks: usize,
@@ -573,6 +580,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         owned_dns: Option<AsyncDnsResolver>,
         pool: ConnectionPool<PoolConnRef, u64>,
         stop_source: Arc<ClientStopSource>,
+        timeouts: Timeouts<CoordEvent>,
     ) -> Arc<Self> {
         let max_pending_send_bytes = config.max_pending_send_bytes;
         let default_alpn = config.default_alpn;
@@ -608,14 +616,15 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                 #[cfg(feature = "http3")]
                 quic_conns: BTreeMap::new(),
                 pending_calls: BTreeMap::new(),
-                deadlines: BTreeMap::new(),
+                call_timers: BTreeMap::new(),
+                reserved_timer_slots: 0,
                 active_routes: BTreeMap::new(),
                 draining_deliveries: BTreeMap::new(),
                 pending_finish_acks: 0,
                 stopping: false,
                 exited: false,
             }),
-            station: Station::new(me.clone(), clock),
+            station: Station::with_timeouts(me.clone(), clock, timeouts),
         })
     }
 
@@ -676,9 +685,12 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
     }
 
     #[inline]
-    fn cancel_deadline(&self, state: &mut CoordinatorState<P>, call_id: u64) {
-        if let Some(timer) = state.deadlines.remove(&call_id) {
-            self.station.cancel(timer);
+    fn release_call_timers(&self, state: &mut CoordinatorState<P>, call_id: u64) {
+        if let Some(timers) = state.call_timers.remove(&call_id) {
+            if let Some(timer) = timers.deadline {
+                self.station.cancel(timer);
+            }
+            state.reserved_timer_slots -= timers.slots;
         }
     }
 }
@@ -912,7 +924,11 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         }
 
         let now = self.station.now();
-        let deadline_at = req.options.deadline.and_then(|d| now.checked_add(d));
+        let deadline_at = req
+            .options
+            .deadline
+            .map(|d| now.checked_add(d).ok_or(NetError::TimerCapacity))
+            .transpose();
 
         if let Err(err) = normalize_call_request(&mut req.request, &req.options, &state.config) {
             state.counters.inc_calls_failed();
@@ -925,15 +941,31 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             return;
         }
 
-        let call_id = req.call_id;
-        if let Some(at) = deadline_at {
-            let timer = self
-                .station
-                .arm(at, |_| CoordEvent::CallDeadlineFired(call_id));
-            state.deadlines.insert(call_id, timer);
-        }
-
         let body_replayable = !req.method.is_client_streaming();
+        let call_id = req.call_id;
+        let redirects = req
+            .options
+            .redirect
+            .as_ref()
+            .unwrap_or(&state.config.redirect);
+        // A redirect can drop a streaming body and make the call replayable.
+        let delayed_retry = (body_replayable || redirects.max_redirects != 0)
+            && state.config.retry_policy.may_delay_retry();
+        let timers = deadline_at.and_then(|deadline_at| {
+            self.reserve_call_timers(state, call_id, deadline_at, delayed_retry)
+                .ok_or(NetError::TimerCapacity)
+                .map(|()| deadline_at)
+        });
+        let Ok(deadline_at) = timers else {
+            state.counters.inc_calls_failed();
+            self.deliver_terminal(
+                state,
+                call_id,
+                req.delivery,
+                ClientResponseEvent::Error(NetError::TimerCapacity),
+            );
+            return;
+        };
         state.counters.inc_calls_started();
         state.pending_calls.insert(
             call_id,
@@ -965,6 +997,41 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         );
 
         self.begin_call_attempt(state, call_id);
+    }
+
+    fn reserve_call_timers(
+        &self,
+        state: &mut CoordinatorState<P>,
+        call_id: u64,
+        deadline: Option<Instant>,
+        delayed_retry: bool,
+    ) -> Option<()> {
+        let slots = usize::from(deadline.is_some()) + usize::from(delayed_retry);
+        if slots == 0 {
+            return Some(());
+        }
+        let total = state.reserved_timer_slots.checked_add(slots)?;
+        if !self.station.reserve_timer_slots(total) {
+            return None;
+        }
+        let deadline = match deadline {
+            Some(at) => Some(
+                self.station
+                    .arm_reserved(at, |_| CoordEvent::CallDeadlineFired(call_id))
+                    .ok()?,
+            ),
+            None => None,
+        };
+        state.call_timers.insert(
+            call_id,
+            CallTimers {
+                deadline,
+                delayed_retry,
+                slots,
+            },
+        );
+        state.reserved_timer_slots = total;
+        Some(())
     }
 
     fn on_call_wake(self: &Arc<Self>, state: &mut CoordinatorState<P>, call_id: u64) {
@@ -1002,7 +1069,9 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
     }
 
     fn on_call_deadline(self: &Arc<Self>, state: &mut CoordinatorState<P>, call_id: u64) {
-        state.deadlines.remove(&call_id);
+        if let Some(timers) = state.call_timers.get_mut(&call_id) {
+            timers.deadline = None;
+        }
         if let Some(route) = state.active_routes.get(&call_id) {
             match route {
                 ActiveRoute::Tcp { conn_id, .. } => {
@@ -1530,9 +1599,8 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         };
 
         let conn_id = state.next_conn_id;
-        state.next_conn_id = state.next_conn_id.wrapping_add(1).max(1);
         let idle_stale = Arc::new(AtomicBool::new(false));
-        let source = ClientConnSource::new(
+        let Ok(source) = ClientConnSource::new(
             conn_id,
             Arc::clone(&state.config),
             Arc::clone(&state.counters),
@@ -1541,7 +1609,13 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             Arc::downgrade(self),
             Arc::clone(&self.stop_source),
             Arc::clone(&idle_stale),
-        );
+        ) else {
+            let _ = state.pool.abort_connect(permit);
+            self.finish_owned_call_error(state, pending.call, NetError::TimerCapacity);
+            self.wake_next_waiter(state, &pool_key);
+            return;
+        };
+        state.next_conn_id = state.next_conn_id.wrapping_add(1).max(1);
 
         self.stop_source.add_component();
         if lattice.add_upstream(source.clone()).is_err() {
@@ -1804,7 +1878,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                 .collect();
             for cid in stale_cids {
                 state.active_routes.remove(&cid);
-                self.cancel_deadline(state, cid);
+                self.release_call_timers(state, cid);
             }
         }
 
@@ -1887,7 +1961,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         draining_delivery: Option<Box<dyn ResponseDelivery>>,
     ) {
         state.active_routes.remove(&call_id);
-        self.cancel_deadline(state, call_id);
+        self.release_call_timers(state, call_id);
         if let Some(d) = draining_delivery {
             Self::attach_draining_delivery(state, call_id, d);
         }
@@ -2062,7 +2136,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         draining_delivery: Option<Box<dyn ResponseDelivery>>,
     ) {
         state.active_routes.remove(&call_id);
-        self.cancel_deadline(state, call_id);
+        self.release_call_timers(state, call_id);
         if let Some(d) = draining_delivery {
             Self::attach_draining_delivery(state, call_id, d);
         }
@@ -2401,7 +2475,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                 self.finish_owned_call_error(state, *call_box, net_err);
             }
         } else {
-            self.cancel_deadline(state, call_id);
+            self.release_call_timers(state, call_id);
         }
         if let Some(key) = pool_key {
             self.wake_next_waiter(state, &key);
@@ -2523,7 +2597,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         draining_delivery: Option<Box<dyn ResponseDelivery>>,
     ) {
         state.active_routes.remove(&call_id);
-        self.cancel_deadline(state, call_id);
+        self.release_call_timers(state, call_id);
         if let Some(d) = draining_delivery {
             Self::attach_draining_delivery(state, call_id, d);
         }
@@ -2584,7 +2658,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                 let _ = state.pool.abort_connect(permit);
                 wake_keys.push(key);
             }
-            self.cancel_deadline(state, cid);
+            self.release_call_timers(state, cid);
         }
 
         let conn_keys: Vec<(UdpFamily, u64)> = state
@@ -2620,7 +2694,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             .collect();
         for cid in route_ids {
             state.active_routes.remove(&cid);
-            self.cancel_deadline(state, cid);
+            self.release_call_timers(state, cid);
         }
 
         if let Some(ep) = ep {
@@ -2823,6 +2897,15 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         call_id: u64,
         delay: Duration,
     ) {
+        if !delay.is_zero()
+            && !state
+                .call_timers
+                .get(&call_id)
+                .is_some_and(|timers| timers.delayed_retry)
+        {
+            self.finish_pending_call_error(state, call_id, NetError::TimerCapacity);
+            return;
+        }
         let now = self.station.now();
         state.counters.inc_retries_attempted();
         let next_attempt = {
@@ -2851,12 +2934,16 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             );
             return;
         };
-        let timer = self
+        let Ok(timer) = self
             .station
-            .arm(fire_at, |_| CoordEvent::RetryBackoffFired {
+            .arm_reserved(fire_at, |_| CoordEvent::RetryBackoffFired {
                 call_id,
                 attempt: next_attempt,
-            });
+            })
+        else {
+            self.finish_pending_call_error(state, call_id, NetError::TimerCapacity);
+            return;
+        };
         if let Some(pending) = state.pending_calls.get_mut(&call_id) {
             pending.phase = PendingPhase::WaitingRetry {
                 attempt: next_attempt,
@@ -2876,7 +2963,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         let Some(pending) = state.pending_calls.remove(&call_id) else {
             return;
         };
-        self.cancel_deadline(state, call_id);
+        self.release_call_timers(state, call_id);
         pending.call.cancel_handle.cancel();
         let mut wake_key = None;
 
@@ -2924,6 +3011,9 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         let Some(pending) = state.pending_calls.remove(&call_id) else {
             return;
         };
+        if let PendingPhase::WaitingRetry { timer, .. } = pending.phase {
+            self.station.cancel(timer);
+        }
         self.finish_owned_call_error(state, pending.call, err);
     }
 
@@ -2934,7 +3024,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         err: NetError,
     ) {
         let call_id = call.call_id;
-        self.cancel_deadline(state, call_id);
+        self.release_call_timers(state, call_id);
         if matches!(err, NetError::Canceled) {
             state.counters.inc_calls_canceled();
         } else {
@@ -3036,9 +3126,12 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         for (_, mut d) in take(&mut state.draining_deliveries) {
             d.abort_on_stop();
         }
-        for (_, timer) in take(&mut state.deadlines) {
-            self.station.cancel(timer);
+        for (_, timers) in take(&mut state.call_timers) {
+            if let Some(timer) = timers.deadline {
+                self.station.cancel(timer);
+            }
         }
+        state.reserved_timer_slots = 0;
         state.active_routes.clear();
         state.dns = None;
         state.owned_dns = None;
@@ -3132,6 +3225,10 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
         let pool = ConnectionPool::new(config.pool)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
 
+        let timeouts = match config.max_call_timers {
+            Some(limit) => Timeouts::with_capacity(limit).map_err(io::Error::other)?,
+            None => Timeouts::new(),
+        };
         let stop_source = ClientStopSource::new();
         let cancel_sink = stop_source.cancel_sink();
 
@@ -3168,6 +3265,7 @@ impl<P: RetryPolicy> EuhedralHttpClient<P> {
             owned_dns,
             pool,
             Arc::clone(&stop_source),
+            timeouts,
         );
 
         if lattice.add_upstream(coordinator.clone()).is_err() {

@@ -240,7 +240,8 @@ fn client_conn_source_pull_retains_peeked_and_request_drains_ordered_and_unorder
         Weak::new(),
         Arc::clone(&stop_source),
         idle_stale,
-    );
+    )
+    .unwrap();
     let receiver = TestReceiver::new();
     Arc::clone(&conn).add_downstream(receiver.clone());
 
@@ -440,6 +441,7 @@ fn client_coordinator_pull_retains_peeked_and_request_drains_ordered_and_unorder
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let receiver = TestReceiver::new();
     Arc::clone(&coord).add_downstream(receiver.clone());
@@ -636,6 +638,179 @@ impl RetryPolicy for RetryImmediately {
 }
 
 #[cfg(feature = "http2")]
+fn timer_test_coordinator<P: RetryPolicy>(
+    retry_policy: P,
+    timer_limit: usize,
+) -> (Arc<ClientCoordinator<P>>, Arc<TestReceiver>, PoolKey) {
+    use crate::message::Authority;
+    use euhedral_graph::testing::StepClock;
+
+    let mut cfg = ClientConfig::with_retry_policy(retry_policy);
+    cfg.pool.max_connections_per_origin = 1;
+    cfg.pool.max_idle_per_origin = 1;
+    cfg.max_call_timers = Some(timer_limit);
+    let pool = ConnectionPool::new(cfg.pool).unwrap();
+    let coord = ClientCoordinator::new(
+        Arc::new(cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::stepped(StepClock::new()),
+        None,
+        None,
+        pool,
+        ClientStopSource::new(),
+        Timeouts::with_capacity(timer_limit).unwrap(),
+    );
+    let rx = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(rx.clone());
+    let key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        Default::default(),
+        AlpnPreference::Http1Only,
+    );
+    (coord, rx, key)
+}
+
+#[cfg(feature = "http2")]
+fn timer_test_request(
+    call_id: u64,
+    deadline: Option<Duration>,
+    errors: Arc<AtomicUsize>,
+) -> NewCallRequest {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 80));
+    let CallState {
+        method,
+        request,
+        body,
+        options,
+        cancel_handle,
+        delivery,
+        ..
+    } = make_pending_call(call_id, addr, Arc::new(AtomicUsize::new(0)), errors);
+    NewCallRequest {
+        call_id,
+        method,
+        request,
+        body,
+        options: CallOptions {
+            deadline,
+            ..options.with_alpn(AlpnPreference::Http1Only)
+        },
+        cancel_handle,
+        delivery,
+        outbound_rx: None,
+        byte_budget: None,
+        conn_info: None,
+    }
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn an_admitted_call_keeps_its_unarmed_retry_slot_until_terminal() {
+    let (coord, rx, key) = timer_test_coordinator(RetryImmediately, 2);
+    let denied = Arc::new(AtomicUsize::new(0));
+    let deadline = Some(Duration::from_secs(32));
+    {
+        let mut state = coord.state.enter();
+        let H1AcquireOutcome::ConnectNew(permit) =
+            state
+                .pool
+                .acquire_h1(&key, coord.station.now(), |_| false, |_| {})
+        else {
+            panic!("pool must grant its only connection");
+        };
+        coord.on_start_call(
+            &mut state,
+            timer_test_request(1, deadline, Arc::new(AtomicUsize::new(0))),
+        );
+        assert!(matches!(
+            state.pending_calls[&1].phase,
+            PendingPhase::WaitingForPool { .. }
+        ));
+        assert_eq!(state.reserved_timer_slots, 2);
+        coord.on_start_call(&mut state, timer_test_request(2, None, Arc::clone(&denied)));
+        assert!(!state.pending_calls.contains_key(&2));
+        assert_eq!(coord.counters.calls_started(), 1);
+        assert_eq!(state.pool.total_connections(), 1);
+        assert_eq!(state.pool.pending_waiters(&key), 1);
+        coord.cancel_pending_call(&mut state, 1, NetError::Canceled);
+        assert_eq!(state.reserved_timer_slots, 0);
+        coord.on_start_call(
+            &mut state,
+            timer_test_request(3, deadline, Arc::new(AtomicUsize::new(0))),
+        );
+        assert!(matches!(
+            state.pending_calls[&3].phase,
+            PendingPhase::WaitingForPool { .. }
+        ));
+        assert_eq!(state.reserved_timer_slots, 2);
+        coord.cancel_pending_call(&mut state, 3, NetError::Canceled);
+        state.pool.abort_connect(permit).unwrap();
+    }
+    drive_frames(coord.as_ref(), &rx, 16);
+    assert_eq!(denied.load(Ordering::Acquire), 1);
+}
+
+#[cfg(feature = "http2")]
+#[test]
+fn streaming_calls_reserve_delayed_retry_capacity_when_redirects_can_drop_the_body() {
+    check_streaming_call_timer_admission(RetryImmediately, 1, 1, false);
+    check_streaming_call_timer_admission(RetryImmediately, 0, 1, true);
+    check_streaming_call_timer_admission(NoRetryPolicy, 1, 1, true);
+    check_streaming_call_timer_admission(RetryImmediately, 1, 2, true);
+}
+
+#[cfg(feature = "http2")]
+fn check_streaming_call_timer_admission<P: RetryPolicy>(
+    retry_policy: P,
+    max_redirects: usize,
+    timer_limit: usize,
+    accepted: bool,
+) {
+    use crate::client::RedirectConfig;
+
+    let (coord, rx, key) = timer_test_coordinator(retry_policy, timer_limit);
+    let errors = Arc::new(AtomicUsize::new(0));
+    let call_id = 1;
+    let mut req = timer_test_request(call_id, Some(Duration::from_secs(32)), Arc::clone(&errors));
+    req.method = CommunicationMethod::Bidi;
+    req.options = req.options.with_redirect(RedirectConfig {
+        max_redirects,
+        ..RedirectConfig::default()
+    });
+    {
+        let mut state = coord.state.enter();
+        let H1AcquireOutcome::ConnectNew(permit) =
+            state
+                .pool
+                .acquire_h1(&key, coord.station.now(), |_| false, |_| {})
+        else {
+            panic!("pool must grant its only connection");
+        };
+        coord.on_start_call(&mut state, req);
+        assert_eq!(coord.counters.calls_started(), u64::from(accepted));
+        assert_eq!(state.pool.pending_waiters(&key), usize::from(accepted));
+        assert_eq!(state.pool.total_connections(), 1);
+        assert_eq!(state.pending_calls.contains_key(&call_id), accepted);
+        assert_eq!(
+            state.reserved_timer_slots,
+            timer_limit * usize::from(accepted)
+        );
+        if accepted {
+            assert!(!state.pending_calls[&call_id].call.body_replayable);
+            assert_eq!(state.call_timers[&call_id].delayed_retry, timer_limit == 2);
+            coord.cancel_pending_call(&mut state, call_id, NetError::Canceled);
+        }
+        assert_eq!(state.reserved_timer_slots, 0);
+        state.pool.abort_connect(permit).unwrap();
+    }
+    drive_frames(coord.as_ref(), &rx, 16);
+    assert_eq!(errors.load(Ordering::Acquire), 1);
+}
+
+#[cfg(feature = "http2")]
 #[test]
 fn first_h2_send_failure_retries_after_valid_activation() {
     check_first_h2_send_failure(true);
@@ -674,6 +849,7 @@ fn check_first_h2_send_failure(valid: bool) {
         None,
         ConnectionPool::new(cfg.pool).unwrap(),
         Arc::clone(&stop),
+        crate::timeouts::Timeouts::new(),
     );
     let coord_rx = TestReceiver::new();
     Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -688,7 +864,8 @@ fn check_first_h2_send_failure(valid: bool) {
         Arc::downgrade(&coord),
         stop,
         Arc::clone(&stale),
-    );
+    )
+    .unwrap();
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
@@ -767,6 +944,7 @@ fn tcp_activation_refusal_closes_the_transport_and_fails_a_returned_call_once() 
         None,
         ConnectionPool::new(cfg.pool).unwrap(),
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let coord_rx = TestReceiver::new();
     Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -792,7 +970,8 @@ fn tcp_activation_refusal_closes_the_transport_and_fails_a_returned_call_once() 
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         Arc::clone(&idle_stale),
-    );
+    )
+    .unwrap();
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
     {
@@ -892,6 +1071,7 @@ fn stop_fails_queued_pool_waiters_without_waking_or_opening_connections() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let receiver = TestReceiver::new();
     Arc::clone(&coord).add_downstream(receiver.clone());
@@ -995,6 +1175,7 @@ fn on_tcp_conn_exited_evicts_idle_h1_from_pool_and_posts_finish() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let coord_rx = TestReceiver::new();
     Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -1009,7 +1190,8 @@ fn on_tcp_conn_exited_evicts_idle_h1_from_pool_and_posts_finish() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         Arc::clone(&idle_stale),
-    );
+    )
+    .unwrap();
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
 
@@ -1106,6 +1288,7 @@ fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let receiver = TestReceiver::new();
     Arc::clone(&coord).add_downstream(receiver.clone());
@@ -1208,6 +1391,7 @@ fn quic_handshake_orders_activation_before_reset_and_closes_refusals() {
             None,
             ConnectionPool::new(cfg.pool).unwrap(),
             Arc::clone(&stop),
+            crate::timeouts::Timeouts::new(),
         );
         let coord_rx = TestReceiver::new();
         Arc::clone(&coord).add_downstream(coord_rx.clone());
@@ -1336,6 +1520,7 @@ fn quic_activation_refusal_returns_failure_without_retrying_a_bounced_call() {
         None,
         ConnectionPool::new(cfg.pool).unwrap(),
         stop_source,
+        crate::timeouts::Timeouts::new(),
     );
     let receiver = TestReceiver::new();
     Arc::clone(&coord).add_downstream(receiver.clone());
@@ -1424,6 +1609,7 @@ fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
         None,
         pool,
         Arc::clone(&stop_source),
+        crate::timeouts::Timeouts::new(),
     );
     let receiver = TestReceiver::new();
     Arc::clone(&coord).add_downstream(receiver.clone());

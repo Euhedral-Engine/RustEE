@@ -63,7 +63,7 @@ pub use server::{
     HttpServerHandle, ServerConfig, ServerCounters, ServerHandle, StopPolicy,
 };
 pub use station::{Drive, Post, ReadyQueue, Station, WeakReadySink};
-pub use timeouts::{Timeouts, Timer};
+pub use timeouts::{TimeoutCapacityError, Timeouts, Timer};
 #[cfg(feature = "tls")]
 pub use tls::{
     AlpnProtocol, ClientTrust, ServerCertSource, TlsClientConfig, TlsClientOptions, TlsOffloadMode,

@@ -349,8 +349,14 @@ bounds):
 - `max_pending_send_bytes`: `1 MiB` (`DEFAULT_CLIENT_MAX_PENDING_SEND_BYTES`)
 - `max_interim_responses`: `4` (`DEFAULT_CLIENT_MAX_INTERIM_RESPONSES`)
 - `source_queue_capacity`: `64` (`DEFAULT_CLIENT_SOURCE_QUEUE_CAPACITY`, per `ClientResponseSource`)
+- `max_call_timers`: `None` (unbounded)
 - `tcp_nodelay`: `true`
 - `retry_policy`: `NoRetryPolicy`
+
+The client reserves the call's deadline and any possible delayed retry before starting transport.
+`NetError::TimerCapacity` reports an unavailable reservation. The connection pool's
+`PoolConfig::max_origins` can also bound the number of tracked origins and defaults to `None`.
+For HTTP/3, `H3Config::max_outbound_connections` and `max_tracked_streams` default to `None`.
 
 ```no_run
 use std::net::SocketAddr;
@@ -424,12 +430,17 @@ threads or requiring a separate ingest sink. `AsyncDnsResolver` (`Clone`) and `D
 Key `DnsResolverConfig` defaults (validated by `AsyncDnsResolver::start`):
 
 - `query_timeout`: `2 s`
+- `max_attempt_timers`: `None` (unbounded)
 - `max_attempts_per_server`: `2`
 - `edns_udp_payload_size`: `1232` (range `512..=4096`)
 - `max_cname_hops`: `8`
 - `cache_capacity`: `1024` (`0` disables caching)
 - `min_ttl`: `1 s`, `max_ttl`: `3600 s`
 - `clear_cache_on_reload`: `true`
+
+The resolver reserves an attempt timer for each requested address family before starting a
+network query. `DnsError::Io` reports unavailable capacity. A reload applies the new limit to
+subsequent queries and preserves in-flight reservations.
 
 ```no_run
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

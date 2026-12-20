@@ -293,6 +293,10 @@ pub enum H3ConfigError {
     ZeroMaxConnections,
     /// `initial_stream_recv_credit_bytes` was `0`.
     ZeroInitialStreamRecvCredit,
+    /// The configured stream storage could not be reserved.
+    StreamCapacity(usize),
+    /// The configured connection storage could not be reserved.
+    ConnectionCapacity(usize),
 }
 
 impl fmt::Display for H3ConfigError {
@@ -306,11 +310,40 @@ impl fmt::Display for H3ConfigError {
             Self::ZeroInitialStreamRecvCredit => {
                 f.write_str("initial_stream_recv_credit_bytes must be > 0, got 0")
             }
+            Self::StreamCapacity(limit) => write!(f, "cannot reserve {limit} HTTP/3 streams"),
+            Self::ConnectionCapacity(limit) => write!(f, "cannot reserve {limit} QUIC connections"),
         }
     }
 }
 
 impl Error for H3ConfigError {}
+
+/// An outbound QUIC connection could not be started.
+#[derive(Debug)]
+pub enum H3ConnectError {
+    /// Local connection or stream storage could not be reserved.
+    Capacity(H3ConfigError),
+    /// The QUIC endpoint refused the connection.
+    Transport(ConnectError),
+}
+
+impl fmt::Display for H3ConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity(err) => fmt::Display::fmt(err, f),
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl Error for H3ConnectError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Capacity(err) => Some(err),
+            Self::Transport(err) => Some(err),
+        }
+    }
+}
 
 /// Caller-configurable bounds and protocol settings for HTTP/3 (`H3Conn` and `H3EndpointCore`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,6 +366,10 @@ pub struct H3Config {
     pub max_interim_responses: usize,
     /// Maximum concurrent QUIC connections accepted by [`H3EndpointCore`] (default 1024).
     pub max_connections: usize,
+    /// Maximum outbound connections tracked by a client endpoint. `None` permits growth.
+    pub max_outbound_connections: Option<usize>,
+    /// Maximum bidirectional streams tracked per connection. `None` permits growth.
+    pub max_tracked_streams: Option<usize>,
     /// Initial per-stream receive credit bytes before downstream `credit_stream_recv` (default 64 KiB).
     pub initial_stream_recv_credit_bytes: usize,
     /// Whether 0-RTT early data is accepted for safe idempotent methods (default `false`).
@@ -352,6 +389,8 @@ impl Default for H3Config {
             max_body_bytes: 16 * 1024 * 1024,
             max_interim_responses: 4,
             max_connections: 1024,
+            max_outbound_connections: None,
+            max_tracked_streams: None,
             initial_stream_recv_credit_bytes: 64 * 1024,
             enable_0rtt: false,
             alt_svc: None,
@@ -593,6 +632,16 @@ impl H3Conn {
     /// Creates a new HTTP/3 state machine after validating `config`.
     pub fn new(role: H3Role, config: H3Config) -> Result<Self, H3ConfigError> {
         config.validate()?;
+        let mut streams = Slab::new();
+        let mut stream_map = HashMap::new();
+        if let Some(limit) = config.max_tracked_streams {
+            streams
+                .reserve(limit)
+                .map_err(|_| H3ConfigError::StreamCapacity(limit))?;
+            stream_map
+                .try_reserve(limit)
+                .map_err(|_| H3ConfigError::StreamCapacity(limit))?;
+        }
         let peer_control_parser = H3FrameParser::new(config.frame_parser_config())
             .expect("validated H3Config yields valid parser config");
         Ok(Self {
@@ -616,8 +665,8 @@ impl H3Conn {
             peer_settings: H3Settings::default(),
             peer_qpack_enc: None,
             peer_qpack_dec: None,
-            streams: Slab::new(),
-            stream_map: HashMap::new(),
+            streams,
+            stream_map,
             blocked_streams: ListHead::new(),
             highest_accepted_client_bidi: None,
             goaway_phase: H3GoAwayPhase::None,
@@ -726,6 +775,9 @@ impl H3Conn {
         {
             return Err(H3SendError::InvalidStreamState(0));
         }
+        if !self.reserve_stream_slot() {
+            return Err(H3SendError::StreamsExhausted);
+        }
 
         self.ensure_critical_streams(quic);
         let id = quic
@@ -753,11 +805,30 @@ impl H3Conn {
             .frame_enc
             .encode_headers(header_block, &mut stream.outbound);
 
-        let slot = self.streams.insert(stream);
+        let Ok(slot) = self.streams.insert(stream) else {
+            self.reject_request_stream(quic, id);
+            return Err(H3SendError::StreamsExhausted);
+        };
         self.stream_map.insert(id.into(), slot);
         self.flush_critical_streams(quic);
         self.flush_bidi_stream(quic, id);
         Ok(id.into())
+    }
+
+    fn reserve_stream_slot(&mut self) -> bool {
+        if self.streams.len() < self.streams.capacity() {
+            return true;
+        }
+        self.config.max_tracked_streams.is_none()
+            && self.stream_map.try_reserve(1).is_ok()
+            && self.streams.reserve(1).is_ok()
+    }
+
+    fn reject_request_stream(&mut self, quic: &mut QuinnConnection, id: StreamId) {
+        let code = H3ErrorCode::RequestRejected.to_varint();
+        let _ = quic.send_stream(id).reset(code);
+        let _ = quic.recv_stream(id).stop(code);
+        self.emit_qpack_stream_cancellation(quic, id.into());
     }
 
     /// Server-only: queues an informational `1xx` (`status != 101`) response head on `stream_id`.
@@ -1111,19 +1182,12 @@ impl H3Conn {
                         return;
                     }
                     let raw_id: u64 = id.into();
-                    if let H3GoAwayPhase::Phase2FinalSent { reject_ge_id } = self.goaway_phase
-                        && raw_id >= reject_ge_id
+                    if matches!(self.goaway_phase, H3GoAwayPhase::Phase2FinalSent { reject_ge_id } if raw_id >= reject_ge_id)
+                        || !self.reserve_stream_slot()
                     {
-                        let code = H3ErrorCode::RequestRejected.to_varint();
-                        let _ = quic.send_stream(id).reset(code);
-                        let _ = quic.recv_stream(id).stop(code);
-                        self.emit_qpack_stream_cancellation(quic, raw_id);
+                        self.reject_request_stream(quic, id);
                         continue;
                     }
-                    self.highest_accepted_client_bidi = Some(
-                        self.highest_accepted_client_bidi
-                            .map_or(raw_id, |prev| prev.max(raw_id)),
-                    );
                     let is_early_data = quic.is_handshaking();
                     let stream = H3Stream::new(
                         id,
@@ -1132,7 +1196,14 @@ impl H3Conn {
                         false,
                         is_early_data,
                     );
-                    let slot = self.streams.insert(stream);
+                    let Ok(slot) = self.streams.insert(stream) else {
+                        self.reject_request_stream(quic, id);
+                        continue;
+                    };
+                    self.highest_accepted_client_bidi = Some(
+                        self.highest_accepted_client_bidi
+                            .map_or(raw_id, |prev| prev.max(raw_id)),
+                    );
                     self.stream_map.insert(id.into(), slot);
                     self.read_bidi_stream(quic, id, now, events);
                     if self.closed_error.is_some() {
@@ -2146,6 +2217,7 @@ pub struct H3EndpointCore {
     /// Zero-allocation multiplexed deadline heap keyed by `ConnectionHandle.0`.
     timers: IndexedHeap<Instant>,
     active_conns: usize,
+    outbound_conns: usize,
     draining: bool,
     tx_scratch: Vec<u8>,
     resp_scratch: Vec<u8>,
@@ -2163,7 +2235,30 @@ impl H3EndpointCore {
         rng_seed: Option<[u8; 32]>,
     ) -> Result<Self, H3ConfigError> {
         h3_config.validate()?;
-        let cap = h3_config.max_connections;
+        let tracks_inbound = role == H3Role::Server || server_config.is_some();
+        let inbound = if tracks_inbound {
+            h3_config.max_connections
+        } else {
+            0
+        };
+        let outbound = h3_config.max_outbound_connections.unwrap_or_else(|| {
+            if role == H3Role::Client {
+                h3_config.max_connections.min(256)
+            } else {
+                0
+            }
+        });
+        let cap = inbound
+            .checked_add(outbound)
+            .ok_or(H3ConfigError::ConnectionCapacity(usize::MAX))?;
+        let mut conns = Vec::new();
+        let mut timers = IndexedHeap::new();
+        conns
+            .try_reserve_exact(cap)
+            .map_err(|_| H3ConfigError::ConnectionCapacity(cap))?;
+        timers
+            .reserve_slots(cap)
+            .map_err(|_| H3ConfigError::ConnectionCapacity(cap))?;
         let endpoint =
             QuinnEndpoint::new(endpoint_config, server_config.clone(), allow_mtud, rng_seed);
         Ok(Self {
@@ -2171,9 +2266,10 @@ impl H3EndpointCore {
             endpoint,
             server_config,
             h3_config,
-            conns: Vec::with_capacity(cap.min(256)),
-            timers: IndexedHeap::with_capacity(cap.min(256)),
+            conns,
+            timers,
             active_conns: 0,
+            outbound_conns: 0,
             draining: false,
             tx_scratch: Vec::with_capacity(64 * 1024),
             resp_scratch: Vec::with_capacity(2048),
@@ -2228,11 +2324,15 @@ impl H3EndpointCore {
         server_name: &str,
         events: &mut Vec<H3EndpointEvent>,
         transmits: &mut Vec<H3Transmit>,
-    ) -> Result<ConnectionHandle, ConnectError> {
+    ) -> Result<ConnectionHandle, H3ConnectError> {
+        let h3 = self
+            .prepare_connection(H3Role::Client)
+            .map_err(H3ConnectError::Capacity)?;
         let (handle, quic) = self
             .endpoint
-            .connect(now, client_config, remote, server_name)?;
-        self.install_slot(handle, quic, H3Role::Client);
+            .connect(now, client_config, remote, server_name)
+            .map_err(H3ConnectError::Transport)?;
+        self.install_slot(handle, quic, h3);
         self.drive_connection(handle, now, 1, events, transmits);
         Ok(handle)
     }
@@ -2263,12 +2363,18 @@ impl H3EndpointCore {
                 self.push_transmit(t, true, transmits);
             }
             DatagramEvent::NewConnection(incoming) => {
-                if self.draining || self.active_conns >= self.h3_config.max_connections {
+                if self.draining {
                     self.resp_scratch.clear();
                     let t = self.endpoint.refuse(incoming, &mut self.resp_scratch);
                     self.push_transmit(t, true, transmits);
                     return;
                 }
+                let Ok(h3) = self.prepare_connection(H3Role::Server) else {
+                    self.resp_scratch.clear();
+                    let t = self.endpoint.refuse(incoming, &mut self.resp_scratch);
+                    self.push_transmit(t, true, transmits);
+                    return;
+                };
                 self.resp_scratch.clear();
                 match self.endpoint.accept(
                     incoming,
@@ -2277,7 +2383,7 @@ impl H3EndpointCore {
                     self.server_config.clone(),
                 ) {
                     Ok((handle, quic)) => {
-                        self.install_slot(handle, quic, H3Role::Server);
+                        self.install_slot(handle, quic, h3);
                         self.drive_connection(handle, now, 1, events, transmits);
                     }
                     Err(accept_err) => {
@@ -2690,7 +2796,36 @@ impl H3EndpointCore {
         self.sync_slot_timer(handle);
     }
 
-    fn install_slot(&mut self, handle: ConnectionHandle, quic: QuinnConnection, role: H3Role) {
+    fn prepare_connection(&mut self, role: H3Role) -> Result<H3Conn, H3ConfigError> {
+        let (active, limit) = match role {
+            H3Role::Server => (
+                self.active_conns - self.outbound_conns,
+                Some(self.h3_config.max_connections),
+            ),
+            H3Role::Client => (self.outbound_conns, self.h3_config.max_outbound_connections),
+        };
+        if let Some(limit) = limit
+            && active >= limit
+        {
+            return Err(H3ConfigError::ConnectionCapacity(limit));
+        }
+        let required = self
+            .endpoint
+            .open_connections()
+            .checked_add(1)
+            .ok_or(H3ConfigError::ConnectionCapacity(usize::MAX))?;
+        if required > self.timers.slot_capacity() {
+            self.conns
+                .try_reserve(required.saturating_sub(self.conns.len()))
+                .map_err(|_| H3ConfigError::ConnectionCapacity(required))?;
+            self.timers
+                .reserve_slots(required)
+                .map_err(|_| H3ConfigError::ConnectionCapacity(required))?;
+        }
+        H3Conn::new(role, self.h3_config.clone())
+    }
+
+    fn install_slot(&mut self, handle: ConnectionHandle, quic: QuinnConnection, h3: H3Conn) {
         if handle.0 >= self.conns.len() {
             self.conns.resize_with(handle.0 + 1, || None);
         }
@@ -2699,7 +2834,7 @@ impl H3EndpointCore {
             "ConnectionHandle {} collided with live slot",
             handle.0
         );
-        let h3 = H3Conn::new(role, self.h3_config.clone()).expect("validated H3Config");
+        self.outbound_conns += usize::from(h3.role == H3Role::Client);
         self.conns[handle.0] = Some(H3QuicSlot { quic, h3 });
         self.active_conns += 1;
     }
@@ -2724,7 +2859,11 @@ impl H3EndpointCore {
             let drained = ep_ev.is_drained();
             let conn_ev = self.endpoint.handle_event(handle, ep_ev);
             if drained {
-                self.conns[handle.0] = None;
+                if let Some(slot) = self.conns[handle.0].take()
+                    && slot.h3.role == H3Role::Client
+                {
+                    self.outbound_conns -= 1;
+                }
                 let _ = self.timers.remove(handle.0);
                 self.active_conns = self.active_conns.saturating_sub(1);
                 events.push(H3EndpointEvent::ConnectionDrained { handle });

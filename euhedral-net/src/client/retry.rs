@@ -166,6 +166,12 @@ pub enum RetryDecision {
 
 /// Caller-supplied retry policy hook evaluated by [`evaluate_retry`].
 pub trait RetryPolicy: Send + Sync + 'static {
+    /// Whether this policy may request a nonzero retry delay.
+    /// A policy returning `false` may retry immediately. Returning a delay fails the call.
+    fn may_delay_retry(&self) -> bool {
+        true
+    }
+
     /// Decides whether to retry the call given factual wire and timing context `ctx`.
     fn decide(&self, ctx: &RetryContext<'_>) -> RetryDecision;
 }
@@ -175,6 +181,10 @@ pub trait RetryPolicy: Send + Sync + 'static {
 pub struct NoRetryPolicy;
 
 impl RetryPolicy for NoRetryPolicy {
+    fn may_delay_retry(&self) -> bool {
+        false
+    }
+
     #[inline]
     fn decide(&self, _ctx: &RetryContext<'_>) -> RetryDecision {
         RetryDecision::DoNotRetry

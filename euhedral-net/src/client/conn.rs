@@ -37,7 +37,7 @@ use crate::proto::h2::frame::H2ErrorCode;
 #[cfg(feature = "http2")]
 use crate::proto::h2::{H2Conn, H2Event, H2Role, H2SendError};
 use crate::station::{Drive, Station};
-use crate::timeouts::Timer;
+use crate::timeouts::{TimeoutCapacityError, Timeouts, Timer};
 #[cfg(feature = "tls")]
 use crate::tls::{
     AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsError, TlsPhase,
@@ -215,8 +215,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         coordinator: Weak<ClientCoordinator<P>>,
         stop_source: Arc<ClientStopSource>,
         idle_stale_flag: Arc<AtomicBool>,
-    ) -> Arc<Self> {
-        Arc::new_cyclic(|me: &Weak<Self>| {
+    ) -> Result<Arc<Self>, TimeoutCapacityError> {
+        let timeouts = Timeouts::with_capacity(usize::from(config.read_timeout.is_some()))?;
+        Ok(Arc::new_cyclic(|me: &Weak<Self>| {
             let seed = mix_with_zero_check(
                 (me.as_ptr().cast::<()>().addr() as u64) ^ conn_id.wrapping_add(1),
             );
@@ -259,9 +260,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                     exit_notified: false,
                     finished: false,
                 }),
-                station: Station::new(me.clone(), clock),
+                station: Station::with_timeouts(me.clone(), clock, timeouts),
             }
-        })
+        }))
     }
 
     #[inline]
@@ -1399,7 +1400,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         }
     }
 
-    fn reset_read_timer(&self, state: &mut ConnState<P>) {
+    fn reset_read_timer(self: &Arc<Self>, state: &mut ConnState<P>) {
         self.cancel_read_timer(state);
         let Some(timeout) = state.config.read_timeout else {
             return;
@@ -1407,18 +1408,24 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         if !Self::has_active_read_work(state) {
             return;
         }
-        let Some(deadline) = self.station.now().checked_add(timeout) else {
-            return;
-        };
         state.read_timer_gen = state.read_timer_gen.wrapping_add(1);
         let expected_gen = state.read_timer_gen;
-        let timer = self
-            .station
-            .arm(deadline, move |_| ConnEvent::ReadTimeoutFired(expected_gen));
-        state.read_timer = Some(timer);
+        state.read_timer = self.station.now().checked_add(timeout).and_then(|at| {
+            self.station
+                .arm_reserved(at, move |_| ConnEvent::ReadTimeoutFired(expected_gen))
+                .ok()
+        });
+        if state.read_timer.is_none() {
+            self.abort_conn_calls(
+                state,
+                CallStage::ReceiveHead,
+                TransportFailure::Io,
+                NetError::TimerCapacity,
+            );
+        }
     }
 
-    fn sync_read_timer(&self, state: &mut ConnState<P>) {
+    fn sync_read_timer(self: &Arc<Self>, state: &mut ConnState<P>) {
         if !Self::has_active_read_work(state) || state.config.read_timeout.is_none() {
             self.cancel_read_timer(state);
             return;

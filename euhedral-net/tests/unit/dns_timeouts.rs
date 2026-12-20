@@ -41,6 +41,106 @@ fn ordered_count_frame(id: u64, hits: Arc<AtomicUsize>) -> FrameBox {
 }
 
 #[test]
+fn dns_reload_preserves_family_timer_reservations_until_the_query_finishes() {
+    let clock = StepClock::new();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let mut config = DnsResolverConfig {
+        servers: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9))],
+        max_attempt_timers: Some(2),
+        ..DnsResolverConfig::default()
+    };
+    let actor = AsyncDnsResolver::new_actor(&io, Clock::stepped(clock), config.clone()).unwrap();
+    let resolver = AsyncDnsResolver {
+        inner: Arc::new(ResolverHandleInner {
+            actor: Arc::clone(&actor),
+        }),
+    };
+    let queue = MpscQueue::<FrameBox>::with_pool(16, 2);
+    let mut frames = queue.consumer();
+    Arc::clone(&actor).add_downstream(Arc::new(Capture {
+        producer: queue.producer(),
+    }));
+    let mut visit = || {
+        actor.request(16);
+        let exec = DefaultExecutor::new();
+        while let Some(frame) = frames.poll() {
+            exec.run(frame);
+        }
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _first = resolver
+        .resolve(
+            "first.test",
+            80,
+            &cancel,
+            None,
+            Box::new(|_| FrameBox::new(FrameHeader::new(1), Delivered)),
+        )
+        .ok()
+        .unwrap();
+    visit();
+    let first = {
+        let state = actor.state.enter();
+        assert_eq!(state.reserved_timer_slots, 2);
+        *state.active_queries.keys().next().unwrap()
+    };
+
+    config.family_preference = IpFamilyPreference::V4Only;
+    config.max_attempt_timers = Some(1);
+    resolver.reload_config(DnsConfigSnapshot::new(config).unwrap());
+    let refused = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&refused);
+    let _second = resolver
+        .resolve(
+            "second.test",
+            80,
+            &cancel,
+            None,
+            Box::new(move |result| {
+                assert!(matches!(result, Err(DnsError::Io(_))));
+                FrameBox::new(FrameHeader::new(2), CountFrame { hits: seen })
+            }),
+        )
+        .ok()
+        .unwrap();
+    visit();
+    visit();
+    assert_eq!(refused.load(Ordering::Acquire), 1);
+    {
+        let mut state = actor.state.enter();
+        assert_eq!(state.active_queries.len(), 1);
+        assert_eq!(state.reserved_timer_slots, 2);
+        actor.finish_subquery(
+            &mut state,
+            first,
+            FAMILY_A_IDX,
+            SubQueryOutcome::Error(DnsError::Canceled),
+        );
+        actor.finish_subquery(
+            &mut state,
+            first,
+            FAMILY_AAAA_IDX,
+            SubQueryOutcome::Error(DnsError::Canceled),
+        );
+        assert_eq!(state.reserved_timer_slots, 0);
+    }
+    let _third = resolver
+        .resolve(
+            "third.test",
+            80,
+            &cancel,
+            None,
+            Box::new(|_| FrameBox::new(FrameHeader::new(3), Delivered)),
+        )
+        .ok()
+        .unwrap();
+    visit();
+    let state = actor.state.enter();
+    assert_eq!(state.active_queries.len(), 1);
+    assert_eq!(state.reserved_timer_slots, 1);
+}
+
+#[test]
 fn an_attempt_timeout_fires_at_its_deadline_and_not_before() {
     const TIMEOUT: Duration = Duration::from_secs(5);
     let clock = StepClock::new();

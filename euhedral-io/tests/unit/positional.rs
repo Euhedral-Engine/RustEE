@@ -148,28 +148,102 @@ fn epoll_sets_cloexec_and_closes_on_drop() {
 }
 
 #[test]
-fn epoll_reregistration_reuses_list_heads_and_rejects_old_events() {
-    let (ours, _theirs) = UnixStream::pair().unwrap();
-    let fd = ours.as_raw_fd();
-    let mut state = EpollState::new(Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap());
-    let slot = state.waiters.insert(Waiter {
-        slot: 0,
-        token: 2,
-        kind: WaiterKind::Recv { fd },
-        buf: Buf::Vec(IoBuf::default()),
-        target: WaiterTarget::Direct(DirectCompletion {
-            then: Then::Io(Box::new(|_| unreachable!())),
+fn full_epoll_waiter_storage_returns_input_until_a_waiter_completes() {
+    let limit = crate::MIN_OPS_PER_SLAB;
+    let options = AsyncIoOptions {
+        max_ops_per_slab: limit,
+        slab_max_chunk: limit,
+        poll_pacing_base: Duration::ZERO,
+        poll_pacing_max: Duration::ZERO,
+        ..AsyncIoOptions::default()
+    };
+    let transport = EpollTransport::new(&options).unwrap();
+    let (ours, mut theirs) = UnixStream::pair().unwrap();
+    let sock = ours.as_raw_fd() as usize;
+    let target = || {
+        CompletionTarget::Direct(DirectCompletion {
             kind: DirectKind::SingleFills,
+            then: Then::Io(Box::new(|done| {
+                FrameBox::new(FrameHeader::new(1), DoneFrame(done))
+            })),
             deadline: None,
             hash: None,
             cancel: None,
-        }),
-        deadline: None,
-        fd,
-        dir: Dir::Read,
-        in_epoll: false,
-        link: ListLink::new(),
-    });
+        })
+    };
+    for _ in 0..limit {
+        assert!(
+            transport
+                .try_submit_primitive(
+                    PrimitiveOp::Recv { sock },
+                    IoBuf {
+                        bytes: vec![0],
+                        filled: 0
+                    }
+                    .into(),
+                    None,
+                    None,
+                    target(),
+                )
+                .is_ok()
+        );
+    }
+
+    let bytes = vec![0xAB];
+    let address = bytes.as_ptr();
+    let Err(SubmitPrimitiveError::Busy { op, buf, target }) = transport.try_submit_primitive(
+        PrimitiveOp::Recv { sock },
+        IoBuf { bytes, filled: 0 }.into(),
+        None,
+        None,
+        target(),
+    ) else {
+        panic!("a full waiter slab must refuse the receive");
+    };
+    assert!(matches!(op, PrimitiveOp::Recv { sock: returned } if returned == sock));
+    assert!(
+        matches!(&buf, Buf::Vec(buf) if buf.bytes.as_ptr() == address && buf.bytes == [0xAB] && buf.filled == 0)
+    );
+    assert_eq!(transport.state.enter().waiters.len(), limit as usize);
+
+    theirs.write_all(b"a").unwrap();
+    let mut sink = NoopSink::new();
+    assert_eq!(transport.poll_partition(0, 1, &mut sink), 1);
+    assert!(
+        transport
+            .try_submit_primitive(op, buf, None, None, target)
+            .is_ok()
+    );
+    assert_eq!(transport.state.enter().waiters.len(), limit as usize);
+}
+
+#[test]
+fn epoll_reregistration_reuses_list_heads_and_rejects_old_events() {
+    let (ours, _theirs) = UnixStream::pair().unwrap();
+    let fd = ours.as_raw_fd();
+    let mut state = EpollState::new(Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap(), 1).unwrap();
+    let slot = state
+        .waiters
+        .insert(Waiter {
+            slot: 0,
+            token: 2,
+            kind: WaiterKind::Recv { fd },
+            buf: Buf::Vec(IoBuf::default()),
+            target: WaiterTarget::Direct(DirectCompletion {
+                then: Then::Io(Box::new(|_| unreachable!())),
+                kind: DirectKind::SingleFills,
+                deadline: None,
+                hash: None,
+                cancel: None,
+            }),
+            deadline: None,
+            fd,
+            dir: Dir::Read,
+            in_epoll: false,
+            link: ListLink::new(),
+        })
+        .ok()
+        .unwrap();
     state.attach_epoll(slot, fd, Dir::Read);
     let mut generation = state.fd_table[&fd].generation;
     let mut waiter = state.remove_waiter(slot).unwrap();
@@ -177,7 +251,7 @@ fn epoll_reregistration_reuses_list_heads_and_rejects_old_events() {
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..16 {
         assert!(state.fd_table.is_empty());
-        let slot = state.waiters.insert(waiter);
+        let slot = state.waiters.insert(waiter).ok().unwrap();
         state.attach_epoll(slot, fd, Dir::Read);
         let current = state.fd_table[&fd].generation;
         assert_ne!(current, generation);

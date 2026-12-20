@@ -13,6 +13,68 @@ fn key(scheme: Scheme, host: &str, port: Option<u16>, tls: u64, alpn: AlpnPrefer
 }
 
 #[test]
+fn bounded_origin_admission_refuses_a_new_origin_and_reuses_vacant_storage() {
+    let config = PoolConfig {
+        max_origins: Some(1),
+        ..PoolConfig::default()
+    };
+    let mut pool = ConnectionPool::<u32, u32>::new(config).unwrap();
+    let left = key(
+        Scheme::Http,
+        "left.test",
+        None,
+        0,
+        AlpnPreference::Http2Only,
+    );
+    let right = key(
+        Scheme::Http,
+        "right.test",
+        None,
+        0,
+        AlpnPreference::Http2Only,
+    );
+    let now = Instant::now();
+    let MuxAcquireOutcome::ConnectNew(permit) = pool.acquire_mux_stream(&left, now, |_| {}) else {
+        panic!("first origin must be admitted");
+    };
+    let first = pool
+        .activate_mux(permit, MuxProtocol::Http2, 7, 1, now)
+        .unwrap();
+    let storage = std::ptr::from_ref(pool.get_mux_entry(first).unwrap());
+    assert_eq!(
+        pool.enqueue_waiter(&right, 19).unwrap_err().into_waiter(),
+        19
+    );
+    assert!(matches!(
+        pool.acquire_mux_stream(&right, now, |_| panic!("refusal cannot evict")),
+        MuxAcquireOutcome::AtCapacity
+    ));
+    assert_eq!(pool.mux_conn(first), Some(&7));
+    assert_eq!(pool.retire_mux(first), Some(7));
+    assert_eq!(pool.spare_origins.len(), 1);
+
+    let MuxAcquireOutcome::ConnectNew(permit) = pool.acquire_mux_stream(&right, now, |_| {}) else {
+        panic!("the returned origin slot must be available");
+    };
+    let second = pool
+        .activate_mux(permit, MuxProtocol::Http2, 19, 1, now)
+        .unwrap();
+    assert_eq!(
+        std::ptr::from_ref(pool.get_mux_entry(second).unwrap()),
+        storage
+    );
+    assert_eq!(pool.mux_conn(second), Some(&19));
+    let impossible = PoolConfig {
+        max_origins: Some(usize::MAX),
+        ..config
+    };
+    assert!(matches!(
+        ConnectionPool::<u32>::new(impossible),
+        Err(PoolConfigError::StorageCapacity(usize::MAX))
+    ));
+}
+
+#[test]
 fn a_foreign_mux_lease_can_still_release_at_its_owning_pool() {
     let mut owner = ConnectionPool::<u32>::new(PoolConfig::default()).unwrap();
     let mut other = ConnectionPool::<u32>::new(PoolConfig::default()).unwrap();

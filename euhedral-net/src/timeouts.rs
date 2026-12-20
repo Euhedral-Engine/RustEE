@@ -5,6 +5,7 @@
 //! generation instead ignores the event when it reaches the top. Plain state: only the holder of the source's key
 //! touches it.
 
+use std::collections::TryReserveError;
 use std::fmt;
 use std::time::Instant;
 
@@ -32,6 +33,34 @@ pub struct Timeouts<E> {
     due: IndexedHeap<(Instant, u64)>,
     events: Slab<E>,
     next_generation: u64,
+    limit: Option<usize>,
+}
+
+/// A timeout slot could not be reserved.
+#[derive(Debug)]
+pub enum TimeoutCapacityError {
+    /// The requested slots exceed the configured limit.
+    Limit(usize),
+    /// Storage could not be reserved.
+    Allocation(TryReserveError),
+}
+
+impl fmt::Display for TimeoutCapacityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Limit(limit) => write!(f, "timeout capacity is limited to {limit}"),
+            Self::Allocation(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for TimeoutCapacityError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Limit(_) => None,
+            Self::Allocation(err) => Some(err),
+        }
+    }
 }
 
 impl<E> Default for Timeouts<E> {
@@ -56,17 +85,65 @@ impl<E> Timeouts<E> {
             due: IndexedHeap::new(),
             events: Slab::new(),
             next_generation: 0,
+            limit: None,
         }
     }
 
-    /// Arms `event_of(generation)` for `at`; the generation is never reused.
-    pub fn arm(&mut self, at: Instant, event_of: impl FnOnce(u64) -> E) -> Timer {
+    /// Allocates a timeout heap with a hard bound on pending timers.
+    pub fn with_capacity(capacity: usize) -> Result<Self, TimeoutCapacityError> {
+        let mut timeouts = Self::new();
+        timeouts.reserve_slots(capacity)?;
+        timeouts.limit = Some(capacity);
+        Ok(timeouts)
+    }
+
+    /// Reserves room to keep at least `capacity` timers concurrently armed.
+    pub fn reserve_slots(&mut self, capacity: usize) -> Result<(), TimeoutCapacityError> {
+        if let Some(limit) = self.limit
+            && capacity > limit
+        {
+            return Err(TimeoutCapacityError::Limit(limit));
+        }
+        self.due
+            .reserve_slots(capacity)
+            .map_err(TimeoutCapacityError::Allocation)?;
+        self.events
+            .reserve(capacity.saturating_sub(self.events.len()))
+            .map_err(TimeoutCapacityError::Allocation)
+    }
+
+    /// Arms `event_of(generation)` for `at`, or returns the uncalled factory on capacity refusal.
+    pub fn arm<F: FnOnce(u64) -> E>(&mut self, at: Instant, event_of: F) -> Result<Timer, F> {
+        let Some(needed) = self.len().checked_add(1) else {
+            return Err(event_of);
+        };
+        if needed > self.capacity() && self.reserve_slots(needed).is_err() {
+            return Err(event_of);
+        }
+        self.arm_reserved(at, event_of)
+    }
+
+    /// Arms only from already reserved capacity.
+    pub(crate) fn arm_reserved<F: FnOnce(u64) -> E>(
+        &mut self,
+        at: Instant,
+        event_of: F,
+    ) -> Result<Timer, F> {
+        if self.len() >= self.capacity() {
+            return Err(event_of);
+        }
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
-        let slot = self.events.insert(event_of(generation));
+        let Ok(slot) = self.events.insert(event_of(generation)) else {
+            unreachable!("timer slot has already been reserved");
+        };
         let pushed = self.due.push(slot, (at, generation));
         debug_assert!(pushed.is_ok(), "a slab slot is in the heap once");
-        Timer { generation, slot }
+        Ok(Timer { generation, slot })
+    }
+
+    fn capacity(&self) -> usize {
+        self.due.slot_capacity().min(self.events.capacity())
     }
 
     /// Takes the event of `timer` out if it is still armed: false once it came out or was cancelled.

@@ -30,9 +30,12 @@ use crate::frame::OutboundCmd;
 use crate::message::{HeaderList, KnownHeader, Scheme, Version};
 use crate::piece::PieceChain;
 use crate::proto::h3::frame::H3ErrorCode;
-use crate::proto::h3::{H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3SendError, H3Transmit};
+use crate::proto::h3::{
+    H3ConfigError, H3ConnectError, H3EndpointCore, H3EndpointEvent, H3Event, H3Role, H3SendError,
+    H3Transmit,
+};
 use crate::station::{Drive, Station};
-use crate::timeouts::Timer;
+use crate::timeouts::{Timeouts, Timer};
 
 use super::coordinator::{
     ClientCoordinator, ClientStopSource, CoordEvent, activation_refused_error,
@@ -331,6 +334,12 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         coordinator: Weak<ClientCoordinator<P>>,
         stop_source: Arc<ClientStopSource>,
     ) -> io::Result<Arc<Self>> {
+        if config.h3.max_outbound_connections == Some(0) {
+            return Err(io::Error::other(H3ConnectError::Capacity(
+                H3ConfigError::ConnectionCapacity(0),
+            )));
+        }
+        let timeouts = Timeouts::with_capacity(1).map_err(io::Error::other)?;
         let bind_addr = match family {
             UdpFamily::V4 => config
                 .quic_bind_v4
@@ -348,18 +357,11 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             enable_ecn: true,
             enable_gro: true,
         };
-        let (sock, caps) = io.udp_socket_bind(bind_addr, opts)?;
         let ep_cfg = Arc::new(QuinnEndpointConfig::default());
         let core =
-            match H3EndpointCore::new(H3Role::Client, ep_cfg, None, config.h3.clone(), false, None)
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    io.forget_socket(raw_sock(&sock));
-                    drop(sock);
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, e.to_string()));
-                }
-            };
+            H3EndpointCore::new(H3Role::Client, ep_cfg, None, config.h3.clone(), false, None)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let (sock, caps) = io.udp_socket_bind(bind_addr, opts)?;
 
         let gso_disabled = caps.max_gso_segments <= 1;
         let io_weak = Arc::downgrade(io);
@@ -398,7 +400,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     events_scratch: Vec::with_capacity(16),
                     transmits_scratch: Vec::with_capacity(16),
                 }),
-                station: Station::new(me.clone(), clock),
+                station: Station::with_timeouts(me.clone(), clock, timeouts),
             }
         }))
     }
@@ -1403,8 +1405,10 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
             (Some(deadline), Some((armed, _))) if deadline >= armed => {}
             (Some(deadline), _) => {
                 self.cancel_quic_timer(state);
-                let timer = self.station.arm(deadline, QuicEvent::TimeoutFired);
-                state.quic_timer = Some((deadline, timer));
+                match self.station.arm_reserved(deadline, QuicEvent::TimeoutFired) {
+                    Ok(timer) => state.quic_timer = Some((deadline, timer)),
+                    Err(_) => self.abort_endpoint(state, NetError::TimerCapacity),
+                }
             }
         }
     }

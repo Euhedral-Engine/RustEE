@@ -1252,7 +1252,8 @@ fn graph_cache_lru_and_lfu_with_vulkan_gpu() {
     let mut lfu = GraphCache::<VulkanGpu, u64, _>::with_capacity_and_eviction(
         2,
         LfuEviction::with_capacity(2),
-    );
+    )
+    .unwrap();
     let mut body_lru = AddBody {
         kernel: add_k.clone(),
         buf: buf_lru.addr,
@@ -1354,7 +1355,8 @@ fn graph_cache_lru_and_lfu_with_vulkan_gpu() {
     let shared_lfu = SharedGraphCache::<VulkanGpu, u64, _>::with_capacity_and_eviction(
         2,
         LfuEviction::with_capacity(2),
-    );
+    )
+    .unwrap();
     shared_lfu.set_replay_as_recorded(true);
 
     let drops = Arc::new(AtomicUsize::new(0));

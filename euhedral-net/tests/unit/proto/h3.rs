@@ -177,6 +177,226 @@ fn make_h3_request(method: Method, path: &'static str) -> RequestHead {
 }
 
 #[test]
+fn bounded_h3_stream_admission_reuses_a_slot_without_consuming_a_stream_id() {
+    let config = H3Config {
+        max_tracked_streams: Some(1),
+        ..H3Config::default()
+    };
+    let (mut client, mut server, quic_config) = make_quic_pair(config, H3Config::default());
+    let mut now = Instant::now();
+    let mut client_events = Vec::new();
+    let mut client_transmits = Vec::new();
+    let handle = client
+        .connect(
+            now,
+            quic_config,
+            SERVER_ADDR,
+            "localhost",
+            &mut client_events,
+            &mut client_transmits,
+        )
+        .unwrap();
+    pump_udp(
+        &mut client,
+        &mut server,
+        &mut now,
+        &mut client_transmits,
+        &mut Vec::new(),
+        &mut client_events,
+        &mut Vec::new(),
+        None,
+        false,
+    );
+    let request = make_h3_request(Method::Get, "/capacity");
+    let first = client
+        .open_request(
+            handle,
+            now,
+            &request,
+            true,
+            &mut client_events,
+            &mut client_transmits,
+        )
+        .unwrap();
+    assert_eq!(
+        client.open_request(
+            handle,
+            now,
+            &request,
+            true,
+            &mut client_events,
+            &mut client_transmits
+        ),
+        Err(H3SendError::StreamsExhausted),
+    );
+    client
+        .reset_stream(
+            handle,
+            now,
+            first,
+            H3ErrorCode::RequestCanceled,
+            &mut client_events,
+            &mut client_transmits,
+        )
+        .unwrap();
+    let second = client
+        .open_request(
+            handle,
+            now,
+            &request,
+            true,
+            &mut client_events,
+            &mut client_transmits,
+        )
+        .unwrap();
+    assert_eq!(second, first + 4);
+}
+
+#[test]
+fn outbound_h3_capacity_refusal_starts_no_transport() {
+    use super::{H3ConfigError, H3ConnectError};
+
+    let config = H3Config {
+        max_outbound_connections: Some(0),
+        ..H3Config::default()
+    };
+    let (mut client, _, quic_config) = make_quic_pair(config, H3Config::default());
+    let mut events = Vec::new();
+    let mut transmits = Vec::new();
+    assert!(matches!(
+        client.connect(
+            Instant::now(),
+            quic_config,
+            SERVER_ADDR,
+            "localhost",
+            &mut events,
+            &mut transmits
+        ),
+        Err(H3ConnectError::Capacity(H3ConfigError::ConnectionCapacity(
+            0
+        )))
+    ));
+    assert_eq!(client.active_connections(), 0);
+    assert!(events.is_empty());
+    assert!(transmits.is_empty());
+}
+
+#[test]
+fn h3_inbound_and_outbound_limits_admit_the_other_direction_independently() {
+    use super::H3ConnectError;
+
+    for outbound_first in [false, true] {
+        let config = H3Config {
+            max_connections: 1,
+            max_outbound_connections: Some(1),
+            ..H3Config::default()
+        };
+        let (mut client, mut endpoint, quic_config) = make_quic_pair(H3Config::default(), config);
+        let mut now = Instant::now();
+        let mut client_events = Vec::new();
+        let mut client_transmits = Vec::new();
+        let mut endpoint_events = Vec::new();
+        let mut endpoint_transmits = Vec::new();
+        let other = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4434);
+        let open_outbound = |endpoint: &mut H3EndpointCore, now| {
+            endpoint.connect(
+                now,
+                quic_config.clone(),
+                other,
+                "localhost",
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+        };
+        if outbound_first {
+            open_outbound(&mut endpoint, now).unwrap();
+        }
+        client
+            .connect(
+                now,
+                quic_config.clone(),
+                SERVER_ADDR,
+                "localhost",
+                &mut client_events,
+                &mut client_transmits,
+            )
+            .unwrap();
+        pump_udp(
+            &mut client,
+            &mut endpoint,
+            &mut now,
+            &mut client_transmits,
+            &mut endpoint_transmits,
+            &mut client_events,
+            &mut endpoint_events,
+            None,
+            false,
+        );
+        assert!(
+            endpoint_events
+                .iter()
+                .any(|event| matches!(event, H3EndpointEvent::Connected { .. }))
+        );
+        if !outbound_first {
+            open_outbound(&mut endpoint, now).unwrap();
+        }
+        assert_eq!(endpoint.active_connections(), 2);
+        assert!(matches!(
+            open_outbound(&mut endpoint, now),
+            Err(H3ConnectError::Capacity(H3ConfigError::ConnectionCapacity(
+                1
+            )))
+        ));
+
+        let refused = client
+            .connect(
+                now,
+                quic_config.clone(),
+                SERVER_ADDR,
+                "localhost",
+                &mut client_events,
+                &mut client_transmits,
+            )
+            .unwrap();
+        pump_udp(
+            &mut client,
+            &mut endpoint,
+            &mut now,
+            &mut client_transmits,
+            &mut endpoint_transmits,
+            &mut client_events,
+            &mut endpoint_events,
+            None,
+            false,
+        );
+        assert!(client_events.iter().any(|event| matches!(
+            event, H3EndpointEvent::ConnectionLost { handle, .. } if *handle == refused
+        )));
+        assert_eq!(endpoint.active_connections(), 2);
+    }
+}
+
+#[test]
+fn h3_rejects_unrepresentable_combined_connection_capacity() {
+    let config = H3Config {
+        max_connections: usize::MAX,
+        max_outbound_connections: Some(1),
+        ..H3Config::default()
+    };
+    assert!(matches!(
+        H3EndpointCore::new(
+            H3Role::Server,
+            Arc::new(EndpointConfig::default()),
+            None,
+            config,
+            false,
+            Some([1; 32]),
+        ),
+        Err(H3ConfigError::ConnectionCapacity(usize::MAX))
+    ));
+}
+
+#[test]
 fn role_discriminants_config_validation_and_alt_svc_parser() {
     for r in [H3Role::Client, H3Role::Server] {
         assert_eq!(H3Role::from_u8(r as u8), Some(r));
@@ -571,8 +791,13 @@ fn simulated_packet_loss_and_reorder_complete_via_indexed_heap_virtual_timers() 
 
 #[test]
 fn out_of_order_connection_close_reclaims_handles_in_lockstep_with_endpoint() {
-    let (mut client, mut server, client_cfg) =
-        make_quic_pair(H3Config::default(), H3Config::default());
+    use super::H3ConnectError;
+
+    let config = H3Config {
+        max_outbound_connections: Some(3),
+        ..H3Config::default()
+    };
+    let (mut client, mut server, client_cfg) = make_quic_pair(config, H3Config::default());
     let mut now = Instant::now();
     let mut c_tx = Vec::new();
     let mut s_tx = Vec::new();
@@ -608,6 +833,19 @@ fn out_of_order_connection_close_reclaims_handles_in_lockstep_with_endpoint() {
     }
     assert_eq!(client.active_connections(), 3);
     assert_eq!(server.active_connections(), 3);
+    assert!(matches!(
+        client.connect(
+            now,
+            client_cfg.clone(),
+            SERVER_ADDR,
+            "localhost",
+            &mut c_ev,
+            &mut c_tx
+        ),
+        Err(H3ConnectError::Capacity(H3ConfigError::ConnectionCapacity(
+            3
+        )))
+    ));
 
     // Close out-of-order: #1 first, then #0, then #2, advancing virtual time through drain!
     for &h in &[handles[1], handles[0], handles[2]] {

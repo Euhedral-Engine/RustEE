@@ -40,7 +40,7 @@ use crate::proto::h2::frame::{CLIENT_PREFACE, H2ErrorCode};
 use crate::proto::h2::{H2Conn, H2Event, H2Role};
 use crate::station::{ReadyQueue, WeakReadySink};
 use crate::stream_state::{StateSlot, StreamState};
-use crate::timeouts::Timeouts;
+use crate::timeouts::{TimeoutCapacityError, Timeouts};
 #[cfg(feature = "tls")]
 use crate::tls::{TlsPhase, TlsServerConfig};
 
@@ -446,7 +446,8 @@ impl<H: HttpService> TcpConnSource<H> {
         clock: Clock,
         counters: Arc<HttpServerCounters>,
         barrier: Arc<StopBarrier>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, TimeoutCapacityError> {
+        let timeouts = Timeouts::with_capacity(2)?;
         let control_q = MpscQueue::<ConnControl>::with_pool(16, 2);
         let frame_control_q = MpscQueue::<ControlEvent>::with_pool(16, 2);
         let outbound_q = MpscQueue::<OutboundCmd>::with_pool(64, 4);
@@ -460,7 +461,7 @@ impl<H: HttpService> TcpConnSource<H> {
         let ready = Arc::new(ReadyQueue::new());
         let ready_sink: Arc<dyn FrameSink> = Arc::new(WeakReadySink::new(&ready));
 
-        Arc::new_cyclic(|me: &Weak<Self>| {
+        Ok(Arc::new_cyclic(|me: &Weak<Self>| {
             let seed = mix_with_zero_check(
                 (me.as_ptr().cast::<()>().addr() as u64) ^ u64::from(conn_id).wrapping_add(1),
             );
@@ -488,7 +489,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     service: Some(service),
                     io,
                     clock,
-                    timeouts: Timeouts::new(),
+                    timeouts,
                     counters,
                     control_rx: control_q.consumer(),
                     frame_control_rx: frame_control_q.consumer(),
@@ -507,7 +508,7 @@ impl<H: HttpService> TcpConnSource<H> {
                     completed: false,
                 }),
             }
-        })
+        }))
     }
 
     #[inline]
@@ -777,12 +778,17 @@ impl<H: HttpService> TcpConnSource<H> {
         }
 
         if h2_phase1 {
-            let at = now + policy.goaway_rtt_grace;
             debug_assert!(
                 self.stop.stop_started(),
                 "a timeout was armed before a stop began"
             );
-            state.goaway_grace = Some(state.timeouts.arm(at, ConnTimer::GoAwayGrace).generation);
+            state.goaway_grace = now
+                .checked_add(policy.goaway_rtt_grace)
+                .and_then(|at| state.timeouts.arm_reserved(at, ConnTimer::GoAwayGrace).ok())
+                .map(|timer| timer.generation);
+            if state.goaway_grace.is_none() {
+                self.on_goaway_grace_expired(state);
+            }
         } else {
             self.notify_intake_done();
         }
@@ -791,12 +797,17 @@ impl<H: HttpService> TcpConnSource<H> {
             if limit.is_zero() {
                 self.on_escalate_now(state);
             } else if state.conn.is_some() {
-                let at = now + limit;
                 debug_assert!(
                     self.stop.stop_started(),
                     "a timeout was armed before a stop began"
                 );
-                state.drain_limit = Some(state.timeouts.arm(at, ConnTimer::DrainLimit).generation);
+                state.drain_limit = now
+                    .checked_add(limit)
+                    .and_then(|at| state.timeouts.arm_reserved(at, ConnTimer::DrainLimit).ok())
+                    .map(|timer| timer.generation);
+                if state.drain_limit.is_none() {
+                    self.on_escalate_now(state);
+                }
             }
         }
     }
