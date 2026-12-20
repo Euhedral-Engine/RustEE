@@ -139,21 +139,21 @@ pub(super) fn partition_seed() -> u64 {
     thread_random::next_u64()
 }
 
-type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T)>);
+type ObservedOffer<T, P> = (Result<(), T>, Ghost<(P, T, Result<(), T>)>);
 
 #[verifier::external_body]
 #[inline]
 pub(super) fn offer_single<T, S: SlotStorage<T>>(producer: &mut Producer<T, Single, S>, item: T)
     -> ((result, observation): ObservedOffer<T, Producer<T, Single, S>>)
     ensures
-        observation@ == (*old(producer), item),
+        observation@ == (*old(producer), item, result),
         *final(producer) == *old(producer),
         result matches Err(refused) ==> refused == item,
 {
     let ghost selected = *producer;
     let ghost supplied = item;
     let result = producer.offer(item);
-    (result, Ghost((selected, supplied)))
+    (result, Ghost((selected, supplied, result)))
 }
 
 #[verifier::external_body]
@@ -161,13 +161,13 @@ pub(super) fn offer_single<T, S: SlotStorage<T>>(producer: &mut Producer<T, Sing
 pub(super) fn offer_multi<T, S: SlotStorage<T>>(producer: &Producer<T, Multi, S>, item: T)
     -> ((result, observation): ObservedOffer<T, Producer<T, Multi, S>>)
     ensures
-        observation@ == (*producer, item),
+        observation@ == (*producer, item, result),
         result matches Err(refused) ==> refused == item,
 {
     let ghost selected = *producer;
     let ghost supplied = item;
     let result = producer.offer(item);
-    (result, Ghost((selected, supplied)))
+    (result, Ghost((selected, supplied, result)))
 }
 
 #[cfg(verus_keep_ghost)]
@@ -179,11 +179,17 @@ pub(super) fn offer_multi<T, S: SlotStorage<T>>(producer: &Producer<T, Multi, S>
 #[verifier::reject_recursive_types(S)]
 pub struct ExQueue<T, P: Role, C: Role, S: SlotStorage<T>>(Queue<T, P, C, S>);
 
+pub uninterp spec fn queue_parameters<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: Queue<T, P, C, S>,
+) -> (usize, usize);
+
 #[verifier::external_body]
 #[inline]
 pub(super) fn make_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
     chunk_size: usize, max_pooled_chunks: usize,
-) -> Queue<T, P, C, S> {
+) -> (queue: Queue<T, P, C, S>)
+    ensures queue_parameters(queue) == (chunk_size, max_pooled_chunks),
+{
     Queue::with_pool(chunk_size, max_pooled_chunks)
 }
 
@@ -234,6 +240,7 @@ pub(super) fn peek_single<T, S: SlotStorage<T>>(consumer: &mut Consumer<T, Singl
 pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     consumer: &Consumer<T, Multi, S>, look: F,
 ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+    requires forall|value: &T| #[trigger] call_requires(look, (value,)),
     ensures observation@ == (*consumer, look, value),
 {
     let ghost supplied = look;
@@ -246,7 +253,10 @@ pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
 pub(super) fn peek_multi_once<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
     consumer: &Consumer<T, Multi, S>, look: &mut Option<F>,
 ) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
-    requires old(look).is_some(),
+    requires
+        old(look).is_some(),
+        forall|value: &T| #[trigger] call_requires(old(look).unwrap(), (value,)),
+
     ensures
         observation@ == (*consumer, old(look).unwrap(), value),
         value.is_some() ==> final(look).is_none(),
@@ -287,7 +297,9 @@ pub(super) fn clear_multi<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S>
 #[inline]
 pub(super) fn queue_max_pool<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
     -> ((capacity, observation): QueueSample<usize, Queue<T, P, C, S>>)
-    ensures observation@ == (*queue, capacity),
+    ensures
+        observation@ == (*queue, capacity),
+        capacity == queue_parameters(*queue).1,
 {
     let capacity = queue.max_pooled_chunks();
     (capacity, Ghost((*queue, capacity)))

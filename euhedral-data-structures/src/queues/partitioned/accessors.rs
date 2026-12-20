@@ -193,6 +193,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     #[inline]
     fn look_selected<R, F: FnOnce(&T) -> R>(&self, partition: usize, look: F)
         -> ((value, observation): CallbackResult<Consumer<T, Multi, S>, F, R>)
+        requires
+            partition < self.consumer_partitions().len() ==>
+                forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
             selected_consumer(self.consumer_partitions(), partition, lookup_consumer(observation@)),
             observed_callback(observation@, look, value),
@@ -208,6 +211,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     #[inline]
     fn find_with<R, F: FnOnce(&T) -> R>(&self, look: F)
         -> ((value, observation): CallbackLookupResult<R, Consumer<T, Multi, S>, F>)
+        requires forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
             first_match(self.consumer_partitions(), observation@.0, value.is_some()),
             observation@.1 == look,
@@ -225,6 +229,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
                 self.consumer_partitions() == configured,
                 self.consumers@ == configured,
                 callback == Some(look),
+                forall|value: &T| #[trigger] call_requires(look, (value,)),
                 forall|i: int| 0 <= i < lookups.len() ==> (#[trigger] lookups[i]) == (i as usize, configured[i], false),
             decreases len - index,
         {
@@ -294,6 +299,9 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     /// Runs `look` on the oldest published element of one partition.
     #[verus_spec(value =>
         with -> observation: Ghost<CallbackObservation<Consumer<T, Multi, S>, F, R>>
+        requires
+            partition < self.consumer_partitions().len() ==>
+                forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
             selected_consumer(self.consumer_partitions(), partition, lookup_consumer(observation@)),
             observed_callback(observation@, look, value),
@@ -312,6 +320,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
     /// Runs `look` on the oldest published element of the first partition that has one.
     #[verus_spec(value =>
         with -> observation: Ghost<(Seq<Lookup<Consumer<T, Multi, S>>>, F)>
+        requires forall|value: &T| #[trigger] call_requires(look, (value,)),
         ensures
             first_match(self.consumer_partitions(), observation@.0, value.is_some()),
             observation@.1 == look,

@@ -14,7 +14,7 @@ pub struct PartitionedProducer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) producers: Vec<Producer<T, P, S>>,
 }
 
-pub type OfferObservation<T, H> = Option<(usize, H, T)>;
+pub type OfferObservation<T, H> = Option<(usize, H, T, Result<(), T>)>;
 
 impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
     pub closed spec fn producer_partitions(&self) -> Seq<Producer<T, P, S>> {
@@ -32,7 +32,7 @@ pub open spec fn observed_offer<T, P: Role, S: SlotStorage<T>>(
     observation: OfferObservation<T, Producer<T, P, S>>,
 ) -> bool {
     &&& if partition < configured.len() {
-        observation == Some((partition, configured[partition as int], item))
+        observation == Some((partition, configured[partition as int], item, result))
     } else {
         observation.is_none() && result == Err(item)
     }
@@ -56,7 +56,7 @@ macro_rules! partition_offers {
                     return (Err(item), Ghost(None));
                 }
                 let (result, Ghost(offered)) = $offer(&$($borrow)? self.producers[partition], item);
-                (result, Ghost(Some((partition, offered.0, offered.1))))
+                (result, Ghost(Some((partition, offered.0, offered.1, offered.2))))
             }
 
             #[inline]

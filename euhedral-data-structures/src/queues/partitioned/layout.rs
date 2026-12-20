@@ -1,4 +1,6 @@
 // verus: proven
+#[cfg(verus_keep_ghost)]
+use super::trusted::queue_parameters;
 use super::trusted::{make_queue, queue_is_empty, queue_max_pool, queue_size};
 use super::{Queue, Role, SlotStorage, TaggedSlot};
 use std::slice::Iter;
@@ -24,9 +26,14 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         self.queues@
     }
 
+    pub open spec fn has_parameters(&self, chunk_size: usize, max_pooled_chunks: usize) -> bool {
+        forall|i: int| 0 <= i < self.configured().len() ==>
+            queue_parameters(#[trigger] self.configured()[i]) == (chunk_size, max_pooled_chunks)
+    }
+
     /// One partition whose chunks hold `chunk_size` slots, with no chunk pooling.
     pub fn new(chunk_size: usize) -> (queue: Self)
-        ensures queue.configured().len() == 1,
+        ensures queue.configured().len() == 1, queue.has_parameters(chunk_size, 0),
     {
         Self::with_pool(1, chunk_size, 0)
     }
@@ -34,7 +41,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// `partitions` partitions, without chunk pooling.
     pub fn with_partitions(partitions: usize, chunk_size: usize) -> (queue: Self)
         requires partitions > 0,
-        ensures queue.configured().len() == partitions,
+        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, 0),
     {
         Self::with_pool(partitions, chunk_size, 0)
     }
@@ -46,12 +53,16 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// Panics if `partitions` is zero.
     pub fn with_pool(partitions: usize, chunk_size: usize, max_pooled_chunks: usize) -> (queue: Self)
         requires partitions > 0,
-        ensures queue.configured().len() == partitions,
+        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, max_pooled_chunks),
     {
         assert!(partitions > 0, "partitions must be positive");
         let mut queues = Vec::with_capacity(partitions);
         while queues.len() < partitions
-            invariant queues@.len() <= partitions,
+            invariant
+                queues@.len() <= partitions,
+                forall|i: int| 0 <= i < queues@.len() ==>
+                    queue_parameters(#[trigger] queues@[i]) == (chunk_size, max_pooled_chunks),
+
             decreases partitions - queues@.len(),
         {
             queues.push(make_queue(chunk_size, max_pooled_chunks));
@@ -253,7 +264,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     #[verus_spec(capacity =>
         with -> observation: Ghost<(Queue<T, P, C, S>, usize)>
         requires self.configured().len() > 0,
-        ensures observation@ == (self.configured()[0], capacity),
+        ensures
+            observation@ == (self.configured()[0], capacity),
+            capacity == queue_parameters(self.configured()[0]).1,
     )]
     pub fn max_pooled_chunks(&self) -> usize {
         let (capacity, _observation) = queue_max_pool(&self.queues[0]);

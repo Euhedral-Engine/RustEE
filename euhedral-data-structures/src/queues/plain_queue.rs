@@ -3,6 +3,9 @@ use super::queue::Sink;
 use super::queue_utils::RingLayout;
 use vstd::prelude::*;
 
+use callbacks::Callbacks;
+#[cfg(verus_keep_ghost)]
+use callbacks::stop_observation;
 use ring::RingChunk;
 use std_glue::{
     ChunkList, chain_back_mut, chain_front, chain_front_mut, chain_len, chain_new, chain_pop_front,
@@ -11,17 +14,13 @@ use std_glue::{
 #[cfg(verus_keep_ghost)]
 use std_glue::{chain, pending, saved_suffix, source_after_borrow};
 
+mod callbacks;
 mod ring;
 mod std_glue;
 
 verus! {
 
 type DrainPrefixResult<T, S> = (u64, Ghost<(Seq<T>, Seq<(S, T, bool)>)>);
-
-#[verifier::prophetic]
-pub open spec fn stop_observation<T, S: FnMut(&T) -> bool>(observed: (S, T, bool)) -> bool {
-    exists|value: &T| *value == observed.1 && #[trigger] call_ensures(observed.0, (value,), observed.2)
-}
 
 #[verifier::prophetic]
 pub open spec fn observed_drain<T, S: FnMut(&T) -> bool>(
@@ -284,6 +283,11 @@ impl<T> PlainQueue<T> {
         self.items.contents()
     }
 
+    /// The length of each ring, including its spare slot.
+    pub closed spec fn ring_slots(&self) -> usize {
+        self.items._slots@
+    }
+
     pub closed spec fn limit(&self) -> u64 {
         self.capacity
     }
@@ -320,7 +324,11 @@ impl<T> PlainQueue<T> {
     /// Panics if `capacity` is zero or the ring cannot be allocated.
     pub fn bounded(capacity: usize) -> (queue: Self)
         requires 0 < capacity < usize::MAX,
-        ensures queue.well_formed(), queue.limit() == capacity, queue.contents().len() == 0,
+        ensures
+            queue.well_formed(),
+            queue.limit() == capacity,
+            queue.ring_slots() == capacity + 1,
+            queue.contents().len() == 0,
     {
         assert!(capacity > 0, "capacity must be positive");
         assert!(capacity < usize::MAX, "capacity must leave room for the spare slot");
@@ -459,13 +467,13 @@ impl<T> PlainQueue<T> {
     }
 
     #[inline]
-    fn drain_prefix<C, S>(&mut self, mut consume: C, stop: Option<S>, limit: u64)
+    fn drain_prefix<C, S>(&mut self, consume: C, stop: Option<S>, limit: u64)
         -> ((count, trace): DrainPrefixResult<T, S>)
     where C: FnMut(T), S: FnMut(&T) -> bool,
         requires
             old(self).well_formed(),
             forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
-            stop is Some ==> forall|value: &T| #[trigger] call_requires(stop.unwrap(), (value,)),
+            stop.is_some() ==> forall|f: S, value: &T| #[trigger] call_requires(f, (value,)),
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
@@ -474,9 +482,7 @@ impl<T> PlainQueue<T> {
     {
         let ghost original = self.contents();
         let ghost capacity = self.limit();
-        let ghost mut delivered = Seq::<T>::empty();
-        let ghost mut checked = Seq::<(S, T, bool)>::empty();
-        let mut predicate = stop;
+        let mut callbacks = Callbacks::new(consume, stop);
         let mut total = 0;
         while total < limit
             invariant
@@ -487,50 +493,35 @@ impl<T> PlainQueue<T> {
                 total <= limit,
                 total <= original.len(),
                 self.contents() == original.skip(total as int),
-                delivered == original.take(total as int),
-                predicate.is_some() == stop.is_some(),
-                checked.len() == if stop.is_some() { total as nat } else { 0 },
-                forall|i: int| 0 <= i < checked.len() ==> {
-                    let entry = #[trigger] checked[i];
+                callbacks.delivered() == original.take(total as int),
+                callbacks.has_predicate() == stop.is_some(),
+                callbacks.checked().len() == if stop.is_some() { total as nat } else { 0 },
+                forall|i: int| 0 <= i < callbacks.checked().len() ==> {
+                    let entry = #[trigger] callbacks.checked()[i];
                     i < original.len() && entry.1 == original[i] && !entry.2 && stop_observation(entry)
                 },
                 forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
-                predicate is Some ==> forall|value: &T| #[trigger] call_requires(predicate.unwrap(), (value,)),
+                stop.is_some() ==> forall|f: S, value: &T| #[trigger] call_requires(f, (value,)),
             decreases limit - total,
         {
             let Some(front) = self.peek() else {
-                return (total, Ghost((delivered, checked)));
+                return (total, Ghost((callbacks.delivered(), callbacks.checked())));
             };
-            if let Some(test) = &mut predicate {
-                let ghost observer = *test;
-                let stopped = test(front);
-                proof {
-                    assert(call_ensures(observer, (front,), stopped));
-                    assert(*front == original[total as int]);
-                    let entry = (observer, *front, stopped);
-                    assert(entry.0 == observer && entry.1 == *front && entry.2 == stopped);
-                    assert(exists|value: &T| *value == entry.1
-                        && #[trigger] call_ensures(entry.0, (value,), entry.2)) by {
-                        assert(*front == entry.1);
-                        assert(call_ensures(entry.0, (front,), entry.2));
-                    }
-                    assert(stop_observation(entry));
-                    checked = checked.push(entry);
-                }
-                if stopped {
-                    return (total, Ghost((delivered, checked)));
-                }
+            proof { callbacks.remain_ready(); }
+            if callbacks.test(front) {
+                return (total, Ghost((callbacks.delivered(), callbacks.checked())));
             }
             let item = self.poll().expect("the front was just seen");
             let ghost handed = item;
-            consume(item);
+            proof { callbacks.remain_ready(); }
+            callbacks.deliver(item);
             proof {
                 assert(handed == original[total as int]);
-                delivered = delivered.push(handed);
+                assert(original.take(total as int).push(handed) =~= original.take(total as int + 1));
             }
             total += 1;
         }
-        (total, Ghost((delivered, checked)))
+        (total, Ghost((callbacks.delivered(), callbacks.checked())))
     }
 
     pub fn clear(&mut self)
@@ -622,7 +613,7 @@ impl<T> PlainQueue<T> {
         requires
             old(self).well_formed(),
             forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
-            forall|value: &T| #[trigger] call_requires(stop, (value,)),
+            forall|f: S, value: &T| #[trigger] call_requires(f, (value,)),
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
