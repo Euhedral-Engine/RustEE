@@ -3,12 +3,145 @@ use std::time::{Duration, Instant};
 use crate::message::{Authority, Scheme};
 
 use super::{
-    AlpnPreference, ConnectionPool, DirtyH1Reason, H1AcquireOutcome, MuxAcquireOutcome,
-    MuxProtocol, PoolConfig, PoolConfigError, PoolKey, TlsProfileId, WaiterRefused,
+    AlpnPreference, ConnectPermit, ConnectionPool, DirtyH1Reason, H1AcquireOutcome,
+    MuxAcquireOutcome, MuxProtocol, PoolConfig, PoolConfigError, PoolKey, TlsProfileId,
+    WaiterRefused,
 };
 
 fn key(scheme: Scheme, host: &str, port: Option<u16>, tls: u64, alpn: AlpnPreference) -> PoolKey {
     PoolKey::new(scheme, host, port, TlsProfileId::new(tls), alpn).expect("valid key")
+}
+
+#[test]
+fn a_foreign_connect_permit_can_still_activate_at_its_owning_pool() {
+    let mut owner = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
+    let mut foreign = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
+    let origin = key(
+        Scheme::Http,
+        "origin.test",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let now = Instant::now();
+    let H1AcquireOutcome::ConnectNew(permit) = owner.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("owner must grant a connection");
+    };
+    let H1AcquireOutcome::ConnectNew(foreign_permit) =
+        foreign.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("other pool must grant its own connection");
+    };
+
+    let transport = Box::new(42);
+    let ptr = std::ptr::from_ref(transport.as_ref());
+    let permit = foreign.abort_connect(permit).unwrap_err();
+    let (permit, transport) = foreign.activate_h1(permit, transport, now).unwrap_err();
+    let (permit, transport) = foreign
+        .activate_mux(permit, MuxProtocol::Http2, transport, 1, now)
+        .unwrap_err();
+    assert_eq!(std::ptr::from_ref(transport.as_ref()), ptr);
+    assert_eq!(foreign.total_connections(), 1);
+
+    let live = owner
+        .activate_mux(permit, MuxProtocol::Http2, transport, 1, now)
+        .unwrap();
+    let conn = owner.retire_mux(live).unwrap();
+    assert_eq!(std::ptr::from_ref(conn.as_ref()), ptr);
+    foreign.abort_connect(foreign_permit).unwrap();
+    assert_eq!(foreign.total_connections(), 0);
+}
+
+#[test]
+fn an_old_origin_permit_cannot_modify_a_vacant_or_reused_slot() {
+    let mut pool = ConnectionPool::<u32>::new(PoolConfig::default()).unwrap();
+    let origin = key(
+        Scheme::Http,
+        "origin.test",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let now = Instant::now();
+    let H1AcquireOutcome::ConnectNew(permit) = pool.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("pool must grant a connection");
+    };
+    let stale = ConnectPermit {
+        pool_id: permit.pool_id,
+        origin_id: permit.origin_id,
+        origin_gen: permit.origin_gen,
+    };
+    pool.abort_connect(permit).unwrap();
+    let (stale, conn) = pool.activate_h1(stale, 8, now).unwrap_err();
+    assert_eq!(pool.total_connections(), 0);
+
+    let H1AcquireOutcome::ConnectNew(live) = pool.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("pool must grant another connection");
+    };
+    assert_eq!(live.origin_id, stale.origin_id);
+    assert_ne!(live.origin_gen, stale.origin_gen);
+    let (stale, conn) = pool
+        .activate_mux(stale, MuxProtocol::Http2, conn, 1, now)
+        .unwrap_err();
+    assert_eq!(conn, 8);
+    assert_eq!(
+        pool.abort_connect(stale).unwrap_err().origin_id,
+        live.origin_id
+    );
+    assert_eq!(pool.total_connections(), 1);
+    pool.abort_connect(live).unwrap();
+    assert_eq!(pool.total_connections(), 0);
+}
+
+#[test]
+fn foreign_h1_handles_can_still_release_and_close_at_their_owning_pool() {
+    let mut owner = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
+    let mut foreign = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
+    let origin = key(
+        Scheme::Http,
+        "origin.test",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let now = Instant::now();
+    let H1AcquireOutcome::ConnectNew(permit) = owner.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("owner must grant a connection");
+    };
+    let H1AcquireOutcome::ConnectNew(foreign_permit) =
+        foreign.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("other pool must grant its own connection");
+    };
+    let transport = Box::new(42);
+    let ptr = std::ptr::from_ref(transport.as_ref());
+    let active = owner.activate_h1(permit, transport, now).unwrap();
+    let foreign_active = foreign
+        .activate_h1(foreign_permit, Box::new(7), now)
+        .unwrap();
+    let clean = active.into_clean_idle(true, true, true, true).unwrap();
+    let clean = foreign.release_h1(clean, now).unwrap_err();
+    assert_eq!(std::ptr::from_ref(clean.conn().as_ref()), ptr);
+    assert_eq!(foreign.total_idle_h1(), 0);
+    assert!(owner.release_h1(clean, now).unwrap().is_none());
+
+    let H1AcquireOutcome::Reused(active) = owner.acquire_h1(&origin, now, |_| false, |_| {}) else {
+        panic!("owner must reuse its idle connection");
+    };
+    let dirty = active.into_dirty_close(DirtyH1Reason::Canceled);
+    let dirty = foreign.close_dirty_h1(dirty).unwrap_err();
+    assert_eq!(dirty.reason(), DirtyH1Reason::Canceled);
+    assert_eq!(foreign.total_connections(), 1);
+    let closed = owner.close_dirty_h1(dirty).unwrap();
+    assert_eq!(std::ptr::from_ref(closed.as_ref()), ptr);
+    assert_eq!(owner.total_connections(), 0);
+
+    let dirty = foreign_active.into_dirty_close(DirtyH1Reason::Canceled);
+    assert_eq!(*foreign.close_dirty_h1(dirty).unwrap(), 7);
 }
 
 #[test]
@@ -270,7 +403,7 @@ fn h1_lifo_reuse_per_origin_cap_and_global_lru_eviction() {
             H1AcquireOutcome::ConnectNew(p) => p,
             other => panic!("expected ConnectNew, got {other:?}"),
         };
-        conns.push(pool.activate_h1(p, id, t0));
+        conns.push(pool.activate_h1(p, id, t0).unwrap());
     }
     // 4th on k1 hits max_connections_per_origin == 3.
     assert!(matches!(
@@ -283,16 +416,19 @@ fn h1_lifo_reuse_per_origin_cap_and_global_lru_eviction() {
     let c20 = conns.pop().unwrap();
     let c10 = conns.pop().unwrap();
     assert_eq!(
-        pool.release_h1(c10.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(c10.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
     assert_eq!(
-        pool.release_h1(c20.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(c20.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
     // Releasing 30 evicts 10 (oldest on k1) while retaining [30, 20] (LIFO top = 30).
     assert_eq!(
-        pool.release_h1(c30.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(c30.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         Some(10)
     );
     assert_eq!(pool.origin_idle_h1(&k1), 2);
@@ -305,7 +441,8 @@ fn h1_lifo_reuse_per_origin_cap_and_global_lru_eviction() {
     };
     assert_eq!(*reused.conn(), 30);
     assert_eq!(
-        pool.release_h1(reused.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(reused.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
     // Global LRU order is now: 20 (oldest), 30 (newest).
@@ -315,20 +452,22 @@ fn h1_lifo_reuse_per_origin_cap_and_global_lru_eviction() {
         H1AcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew, got {other:?}"),
     };
-    let b1 = pool.activate_h1(p_b1, 100, t0);
+    let b1 = pool.activate_h1(p_b1, 100, t0).unwrap();
     let p_b2 = match pool.acquire_h1(&k2, t0, |_| false, |_| {}) {
         H1AcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew, got {other:?}"),
     };
-    let b2 = pool.activate_h1(p_b2, 200, t0);
+    let b2 = pool.activate_h1(p_b2, 200, t0).unwrap();
 
     assert_eq!(
-        pool.release_h1(b1.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(b1.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
     assert_eq!(pool.total_idle_h1(), 3);
     assert_eq!(
-        pool.release_h1(b2.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(b2.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         Some(20)
     );
     assert_eq!(pool.total_idle_h1(), 3);
@@ -369,12 +508,12 @@ fn h1_into_clean_idle_rejects_every_dirty_condition() {
             H1AcquireOutcome::ConnectNew(p) => p,
             other => panic!("expected ConnectNew, got {other:?}"),
         };
-        let active = pool.activate_h1(permit, idx as u32, t0);
+        let active = pool.activate_h1(permit, idx as u32, t0).unwrap();
         let dirty = active
             .into_clean_idle(req_done, resp_done, keep_alive, buf_empty)
             .expect_err("dirty state must never construct CleanH1Conn");
         assert_eq!(dirty.reason(), expected_reason);
-        let closed = pool.close_dirty_h1(dirty);
+        let closed = pool.close_dirty_h1(dirty).unwrap();
         assert_eq!(closed, idx as u32);
         assert_eq!(pool.total_connections(), 0);
         assert_eq!(pool.total_idle_h1(), 0);
@@ -424,9 +563,9 @@ fn zero_caps_disable_idle_pooling_and_refuse_connections_cleanly() {
         H1AcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew, got {other:?}"),
     };
-    let active = pool.activate_h1(p, 42, t0);
+    let active = pool.activate_h1(p, 42, t0).unwrap();
     let clean = active.into_clean_idle(true, true, true, true).unwrap();
-    assert_eq!(pool.release_h1(clean, t0), Some(42));
+    assert_eq!(pool.release_h1(clean, t0).unwrap(), Some(42));
     assert_eq!(pool.total_connections(), 0);
     assert_eq!(pool.total_idle_h1(), 0);
 }
@@ -464,19 +603,21 @@ fn stale_idle_h1_is_evicted_before_reuse_and_global_cap_evicts_other_origin_idle
         H1AcquireOutcome::ConnectNew(p) => p,
         _ => panic!("expected permit"),
     };
-    let c1 = pool.activate_h1(p1, (1, false), t0);
+    let c1 = pool.activate_h1(p1, (1, false), t0).unwrap();
     let p2 = match pool.acquire_h1(&k1, t0, |_| false, |_| {}) {
         H1AcquireOutcome::ConnectNew(p) => p,
         _ => panic!("expected permit"),
     };
-    let c2 = pool.activate_h1(p2, (2, true), t0);
+    let c2 = pool.activate_h1(p2, (2, true), t0).unwrap();
 
     assert_eq!(
-        pool.release_h1(c1.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(c1.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
     assert_eq!(
-        pool.release_h1(c2.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(c2.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
 
@@ -489,7 +630,8 @@ fn stale_idle_h1_is_evicted_before_reuse_and_global_cap_evicts_other_origin_idle
     assert_eq!(evicted, vec![2]);
     assert_eq!(reused.conn().0, 1);
     assert_eq!(
-        pool.release_h1(reused.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(reused.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
 
@@ -498,7 +640,7 @@ fn stale_idle_h1_is_evicted_before_reuse_and_global_cap_evicts_other_origin_idle
         H1AcquireOutcome::ConnectNew(p) => p,
         _ => panic!("expected permit"),
     };
-    let _b1 = pool.activate_h1(p_b1, (10, false), t0);
+    let _b1 = pool.activate_h1(p_b1, (10, false), t0).unwrap();
 
     let mut global_evicted = Vec::new();
     let p_b2 = match pool.acquire_h1(&k2, t0, |_| false, |c| global_evicted.push(c.0)) {
@@ -506,7 +648,7 @@ fn stale_idle_h1_is_evicted_before_reuse_and_global_cap_evicts_other_origin_idle
         other => panic!("expected ConnectNew after LRU evict, got {other:?}"),
     };
     assert_eq!(global_evicted, vec![1]);
-    pool.abort_connect(p_b2);
+    pool.abort_connect(p_b2).unwrap();
     assert_eq!(pool.total_connections(), 1);
 }
 
@@ -538,7 +680,9 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
         MuxAcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew, got {other:?}"),
     };
-    let id_a = pool.activate_mux(p1, MuxProtocol::Http2, 100, 2, t0);
+    let id_a = pool
+        .activate_mux(p1, MuxProtocol::Http2, 100, 2, t0)
+        .unwrap();
 
     // Saturate conn A (2 streams) so a second connection permit is granted.
     let s1 = match pool.acquire_mux_stream(&k, t0, |_| {}) {
@@ -558,7 +702,9 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
         MuxAcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew, got {other:?}"),
     };
-    let id_b = pool.activate_mux(p2, MuxProtocol::Http2, 200, 10, t0);
+    let id_b = pool
+        .activate_mux(p2, MuxProtocol::Http2, 200, 10, t0)
+        .unwrap();
 
     // Release one stream on conn A -> load is A=1, B=0. Next acquire MUST pick B (least loaded).
     assert_eq!(pool.release_mux_stream(s1, t0), None);
@@ -633,9 +779,10 @@ fn idle_timeout_and_max_connection_age_evict_via_virtual_clock() {
         H1AcquireOutcome::ConnectNew(p) => p,
         _ => panic!("expected permit"),
     };
-    let c = pool.activate_h1(p, 1, t0);
+    let c = pool.activate_h1(p, 1, t0).unwrap();
     assert_eq!(
-        pool.release_h1(c.into_clean_idle(true, true, true, true).unwrap(), t0),
+        pool.release_h1(c.into_clean_idle(true, true, true, true).unwrap(), t0)
+            .unwrap(),
         None
     );
 
@@ -661,7 +808,9 @@ fn idle_timeout_and_max_connection_age_evict_via_virtual_clock() {
         MuxAcquireOutcome::ConnectNew(p) => p,
         _ => panic!("expected permit"),
     };
-    let h3_id = pool.activate_mux(pm, MuxProtocol::Http3, 77, 10, t0);
+    let h3_id = pool
+        .activate_mux(pm, MuxProtocol::Http3, 77, 10, t0)
+        .unwrap();
     let lease = match pool.acquire_mux_stream(&k_h3, t0, |_| {}) {
         MuxAcquireOutcome::Stream(s) => s,
         _ => panic!("expected stream"),
@@ -774,11 +923,12 @@ fn explicit_evict_stale_h1_and_release_max_age_and_h3_stream_cap() {
             H1AcquireOutcome::ConnectNew(p) => p,
             other => panic!("expected ConnectNew, got {other:?}"),
         };
-        active.push(pool.activate_h1(p, (id, stale), t0));
+        active.push(pool.activate_h1(p, (id, stale), t0).unwrap());
     }
     for c in active {
         assert_eq!(
-            pool.release_h1(c.into_clean_idle(true, true, true, true).unwrap(), t0),
+            pool.release_h1(c.into_clean_idle(true, true, true, true).unwrap(), t0)
+                .unwrap(),
             None
         );
     }
@@ -799,7 +949,8 @@ fn explicit_evict_stale_h1_and_release_max_age_and_h3_stream_cap() {
         pool.release_h1(
             reused.into_clean_idle(true, true, true, true).unwrap(),
             t0 + Duration::from_secs(60),
-        ),
+        )
+        .unwrap(),
         Some((2, false))
     );
     assert_eq!(pool.total_connections(), 0);
@@ -809,7 +960,9 @@ fn explicit_evict_stale_h1_and_release_max_age_and_h3_stream_cap() {
         MuxAcquireOutcome::ConnectNew(p) => p,
         _ => panic!("expected permit"),
     };
-    let id = pool.activate_mux(p, MuxProtocol::Http3, (99, false), 100, t0);
+    let id = pool
+        .activate_mux(p, MuxProtocol::Http3, (99, false), 100, t0)
+        .unwrap();
     let s1 = match pool.acquire_mux_stream(&k_h3, t0, |_| {}) {
         MuxAcquireOutcome::Stream(s) => s,
         _ => panic!("expected stream 1"),
@@ -824,7 +977,7 @@ fn explicit_evict_stale_h1_and_release_max_age_and_h3_stream_cap() {
         MuxAcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew at H3 cap, got {other:?}"),
     };
-    pool.abort_connect(p2);
+    pool.abort_connect(p2).unwrap();
     assert_eq!(pool.release_mux_stream(s1, t0), None);
     assert_eq!(pool.release_mux_stream(s2, t0), None);
     assert_eq!(pool.retire_mux(id), Some((99, false)));
@@ -859,13 +1012,17 @@ fn per_origin_cap_evicts_oldest_idle_mux_when_no_idle_h1_exists() {
         MuxAcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew 1, got {other:?}"),
     };
-    let id1 = pool.activate_mux(p1, MuxProtocol::Http2, 10, 0, t0);
+    let id1 = pool
+        .activate_mux(p1, MuxProtocol::Http2, 10, 0, t0)
+        .unwrap();
 
     let p2 = match pool.acquire_mux_stream(&k, t1, |_| {}) {
         MuxAcquireOutcome::ConnectNew(p) => p,
         other => panic!("expected ConnectNew 2, got {other:?}"),
     };
-    let id2 = pool.activate_mux(p2, MuxProtocol::Http2, 20, 0, t1);
+    let id2 = pool
+        .activate_mux(p2, MuxProtocol::Http2, 20, 0, t1)
+        .unwrap();
     assert_eq!(pool.origin_connections(&k), 2);
     assert_eq!(pool.origin_idle_h1(&k), 0);
 
@@ -881,7 +1038,9 @@ fn per_origin_cap_evicts_oldest_idle_mux_when_no_idle_h1_exists() {
 
     // Activate conn 30 with an active stream, and acquire H1 on the same origin -> evicts
     // remaining idle mux conn 20 while preserving active conn 30.
-    let id3 = pool.activate_mux(p3, MuxProtocol::Http2, 30, 1, t1);
+    let id3 = pool
+        .activate_mux(p3, MuxProtocol::Http2, 30, 1, t1)
+        .unwrap();
     let s3 = match pool.acquire_mux_stream(&k, t1, |_| {}) {
         MuxAcquireOutcome::Stream(s) => s,
         other => panic!("expected Stream on 30, got {other:?}"),
@@ -904,7 +1063,7 @@ fn per_origin_cap_evicts_oldest_idle_mux_when_no_idle_h1_exists() {
         MuxAcquireOutcome::AtCapacity
     ));
 
-    pool.abort_connect(p_h1);
+    pool.abort_connect(p_h1).unwrap();
     assert_eq!(pool.release_mux_stream(s3, t1), None);
     assert_eq!(pool.retire_mux(id3), Some(30));
     assert_eq!(pool.total_connections(), 0);

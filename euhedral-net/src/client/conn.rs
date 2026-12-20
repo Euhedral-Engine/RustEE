@@ -43,7 +43,9 @@ use crate::tls::{
     AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsError, TlsPhase,
 };
 
-use super::coordinator::{ClientCoordinator, ClientStopSource, CoordEvent};
+use super::coordinator::{
+    ClientCoordinator, ClientStopSource, CoordEvent, activation_refused_error,
+};
 #[cfg(feature = "http2")]
 use super::delivery::clone_net_error_lossy;
 use super::delivery::{
@@ -82,6 +84,10 @@ pub(crate) enum ConnEvent {
     CancelCall {
         call_id: u64,
         deadline: bool,
+    },
+    /// Fail the original call if still owned here and close the unregistered connection.
+    ActivationRefused {
+        call_id: u64,
     },
     /// Gracefully close this connection (for example, pool eviction).
     Close,
@@ -332,6 +338,9 @@ impl<P: RetryPolicy> Drive for ClientConnSource<P> {
             ConnEvent::CallWake(call_id) => self.on_call_wake(&mut state, call_id),
             ConnEvent::CancelCall { call_id, deadline } => {
                 self.on_cancel_call(&mut state, call_id, deadline);
+            }
+            ConnEvent::ActivationRefused { call_id } => {
+                self.on_activation_refused(&mut state, call_id);
             }
             ConnEvent::Close => self.close_conn_graceful(&mut state),
             ConnEvent::Stop => self.on_stop(&mut state),
@@ -1138,6 +1147,27 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 self.cancel_h2_stream(state, stream_id, err);
             }
         }
+    }
+
+    fn on_activation_refused(self: &Arc<Self>, state: &mut ConnState<P>, call_id: u64) {
+        if state
+            .h1_call
+            .as_ref()
+            .is_some_and(|active| active.call.call_id == call_id)
+        {
+            self.cancel_h1_call(state, activation_refused_error());
+            return;
+        }
+        #[cfg(feature = "http2")]
+        if let Some(&stream_id) = state.h2_call_to_stream.get(&call_id) {
+            self.reset_and_fail_h2_stream(
+                state,
+                stream_id,
+                H2ErrorCode::Cancel,
+                activation_refused_error(),
+            );
+        }
+        self.abort_conn_now(state);
     }
 
     fn drain_call_outbound(self: &Arc<Self>, state: &mut ConnState<P>, call_id: u64) {

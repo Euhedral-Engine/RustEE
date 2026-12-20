@@ -147,62 +147,6 @@ fn epoll_sets_cloexec_and_closes_on_drop() {
     );
 }
 
-/// Buffered events carrying an older generation are skipped without touching a reused descriptor.
-#[test]
-fn stale_buffered_event_with_mismatched_generation_is_skipped() {
-    let epoll = Epoll::new(DEFAULT_EPOLL_EVENTS).unwrap();
-    let mut state = EpollState::new(epoll);
-
-    let fd: RawFd = 42;
-    let old_gen = EpollState::alloc_fd_gen(&mut state.next_fd_gen);
-    let new_gen = EpollState::alloc_fd_gen(&mut state.next_fd_gen);
-    assert_ne!(old_gen, new_gen);
-
-    let slot = state.waiters.insert(Waiter {
-        slot: 0,
-        token: 2,
-        kind: WaiterKind::Recv { fd },
-        buf: Buf::Vec(IoBuf::default()),
-        target: WaiterTarget::Direct(DirectCompletion {
-            then: Then::Io(Box::new(|_| unreachable!())),
-            kind: DirectKind::SingleFills,
-            deadline: None,
-            hash: None,
-            cancel: None,
-        }),
-        deadline: None,
-        fd,
-        dir: Dir::Read,
-        in_epoll: true,
-        link: ListLink::new(),
-    });
-    let mut entry = FdEntry::new(new_gen);
-    assert!(
-        entry
-            .readers
-            .push_back(&mut state.waiters, slot, |w| &mut w.link)
-    );
-    state.fd_table.insert(fd, entry);
-
-    state.epoll.events[0] = libc::epoll_event {
-        events: MASK_IN,
-        u64: pack_epoll_data(fd, old_gen),
-    };
-    state.epoll.events[1] = libc::epoll_event {
-        events: MASK_IN,
-        u64: pack_epoll_data(fd, new_gen),
-    };
-    state.epoll.events_len = 2;
-    state.epoll.events_cursor = 0;
-    state.epoll.cursor_dirs = DIR_READ;
-
-    assert_eq!(state.peek_buffered_ready(), Some((fd, new_gen, Dir::Read)));
-    assert_eq!(state.epoll.events_cursor, 1);
-    state.clear_buffered_dir(Dir::Read);
-    assert_eq!(state.epoll.events_cursor, 2);
-    assert_eq!(state.peek_buffered_ready(), None);
-}
-
 #[test]
 fn epoll_reregistration_reuses_list_heads_and_rejects_old_events() {
     let (ours, _theirs) = UnixStream::pair().unwrap();
@@ -250,6 +194,10 @@ fn epoll_reregistration_reuses_list_heads_and_rejects_old_events() {
         state.epoll.events_cursor = 0;
         state.epoll.cursor_dirs = DIR_READ;
         assert_eq!(state.peek_buffered_ready(), Some((fd, current, Dir::Read)));
+        assert_eq!(state.epoll.events_cursor, 1);
+        state.clear_buffered_dir(Dir::Read);
+        assert_eq!(state.epoll.events_cursor, 2);
+        assert_eq!(state.peek_buffered_ready(), None);
 
         generation = current;
         waiter = state.remove_waiter(slot).unwrap();

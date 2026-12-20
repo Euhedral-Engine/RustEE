@@ -612,6 +612,119 @@ fn buffered_source_delivery_abort_on_stop_completes_undrained_source() {
 }
 
 #[test]
+fn tcp_activation_refusal_closes_the_transport_and_fails_a_returned_call_once() {
+    use crate::message::Authority;
+
+    let cfg = Arc::new(ClientConfig::default());
+    let counters = Arc::new(ClientCounters::new());
+    let stop_source = ClientStopSource::new();
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::clone(&counters),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        ConnectionPool::new(cfg.pool).unwrap(),
+        Arc::clone(&stop_source),
+    );
+    let coord_rx = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(coord_rx.clone());
+    let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+    let key = PoolKey::from_authority(
+        Scheme::Http,
+        &Authority::parse_static("localhost").unwrap(),
+        Default::default(),
+        AlpnPreference::Http1Only,
+    );
+    let mut other = ConnectionPool::<PoolConnRef>::new(cfg.pool).unwrap();
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let now = coord.station.now();
+    let idle_stale = Arc::new(AtomicBool::new(false));
+    stop_source.add_component();
+    let conn = ClientConnSource::new(
+        5,
+        Arc::clone(&cfg),
+        Arc::clone(&counters),
+        Weak::new(),
+        Clock::wall(),
+        Arc::downgrade(&coord),
+        Arc::clone(&stop_source),
+        Arc::clone(&idle_stale),
+    );
+    let conn_rx = TestReceiver::new();
+    Arc::clone(&conn).add_downstream(conn_rx.clone());
+    {
+        let mut state = coord.state.enter();
+        let H1AcquireOutcome::ConnectNew(permit) = other.acquire_h1(&key, now, |_| false, |_| {})
+        else {
+            panic!("other pool must grant a connection");
+        };
+        state.live_tcp_conns.insert(
+            5,
+            LiveTcpConn {
+                source: Arc::clone(&conn),
+                pool_key: key.clone(),
+                idle_stale: Arc::clone(&idle_stale),
+                connect_permit: Some(permit),
+                h1_active: None,
+                #[cfg(feature = "http2")]
+                mux_id: None,
+                #[cfg(feature = "http2")]
+                h2_leases: BTreeMap::new(),
+            },
+        );
+        state.active_routes.insert(
+            9,
+            ActiveRoute::Tcp {
+                conn_id: 5,
+                addrs: vec![addr],
+            },
+        );
+        coord.on_tcp_conn_activated(
+            &mut state,
+            5,
+            #[cfg(feature = "http2")]
+            false,
+            9,
+            #[cfg(feature = "http2")]
+            true,
+        );
+        assert!(matches!(
+            state.active_routes.get(&9),
+            Some(ActiveRoute::ActivationRefused(PoolConnRef::Tcp(5)))
+        ));
+        assert!(state.live_tcp_conns[&5].connect_permit.is_none());
+        assert_eq!(state.pool.total_connections(), 0);
+        assert_eq!(other.total_connections(), 1);
+        coord.on_h1_stale_bounce(
+            &mut state,
+            5,
+            make_pending_call(9, addr, Arc::clone(&stopped), Arc::clone(&failed)),
+        );
+        assert!(!state.active_routes.contains_key(&9));
+        assert!(!state.pending_calls.contains_key(&9));
+    }
+
+    let exec = DefaultExecutor::new();
+    for _ in 0..2 {
+        conn.request(8);
+        for frame in conn_rx.pop_all() {
+            exec.run(frame);
+        }
+        coord.request(8);
+        for frame in coord_rx.pop_all() {
+            exec.run(frame);
+        }
+    }
+    assert!(idle_stale.load(Ordering::Acquire));
+    assert_eq!(failed.load(Ordering::Acquire), 1);
+    assert_eq!(stopped.load(Ordering::Acquire), 0);
+}
+
+#[test]
 fn stop_fails_queued_pool_waiters_without_waking_or_opening_connections() {
     use crate::client::PoolConfig;
     use crate::client::pool::TlsProfileId;
@@ -663,7 +776,10 @@ fn stop_fails_queued_pool_waiters_without_waking_or_opening_connections() {
         let H1AcquireOutcome::ConnectNew(permit) = outcome else {
             panic!("expected ConnectNew permit");
         };
-        let active = st.pool.activate_h1(permit, PoolConnRef::Tcp(1), now);
+        let active = st
+            .pool
+            .activate_h1(permit, PoolConnRef::Tcp(1), now)
+            .unwrap();
         // Release it dirty later via stop cleanup? Keep it checked out on a synthetic pool slot
         // by closing it dirty after verifying waiter cancellation; here keep active inside pool.
         let w1 = st.pool.enqueue_waiter(&pool_key, 10).expect("waiter 1");
@@ -703,7 +819,7 @@ fn stop_fails_queued_pool_waiters_without_waking_or_opening_connections() {
         // Free the single slot so a buggy `wake_next_waiter` during `on_stop` WOULD have
         // immediately popped waiter 2 and tried to open a new connection / fail with another error!
         let dirty = active.into_dirty_close(DirtyH1Reason::Canceled);
-        let _ = st.pool.close_dirty_h1(dirty);
+        let _ = st.pool.close_dirty_h1(dirty).unwrap();
     }
 
     coord.post(CoordEvent::Stop);
@@ -773,11 +889,14 @@ fn on_tcp_conn_exited_evicts_idle_h1_from_pool_and_posts_finish() {
         else {
             panic!("expected ConnectNew");
         };
-        let active = st.pool.activate_h1(permit, PoolConnRef::Tcp(55), now);
+        let active = st
+            .pool
+            .activate_h1(permit, PoolConnRef::Tcp(55), now)
+            .unwrap();
         let clean = active
             .into_clean_idle(true, true, true, true)
             .expect("clean idle");
-        assert!(st.pool.release_h1(clean, now).is_none());
+        assert!(st.pool.release_h1(clean, now).unwrap().is_none());
         assert_eq!(st.pool.total_connections(), 1);
 
         st.live_tcp_conns.insert(
@@ -921,6 +1040,91 @@ fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
 
 #[cfg(feature = "http3")]
 #[test]
+fn quic_activation_refusal_returns_failure_without_retrying_a_bounced_call() {
+    use crate::message::Authority;
+
+    let cfg = Arc::new(ClientConfig::default());
+    let stop_source = ClientStopSource::new();
+    let coord = ClientCoordinator::<NoRetryPolicy>::new(
+        Arc::clone(&cfg),
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Weak::new(),
+        Clock::wall(),
+        None,
+        None,
+        ConnectionPool::new(cfg.pool).unwrap(),
+        stop_source,
+    );
+    let receiver = TestReceiver::new();
+    Arc::clone(&coord).add_downstream(receiver.clone());
+    let addr = SocketAddr::from(([127, 0, 0, 1], 4433));
+    let key = PoolKey::from_authority(
+        Scheme::Https,
+        &Authority::parse_static("localhost").unwrap(),
+        Default::default(),
+        AlpnPreference::Http3Only,
+    );
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicUsize::new(0));
+    let mut other = ConnectionPool::<PoolConnRef>::new(cfg.pool).unwrap();
+    {
+        let mut state = coord.state.enter();
+        let MuxAcquireOutcome::ConnectNew(permit) =
+            other.acquire_mux_stream(&key, coord.station.now(), |_| {})
+        else {
+            panic!("other pool must grant a connection");
+        };
+        state
+            .quic_pending_permits
+            .insert(9, (UdpFamily::V4, key, permit));
+        state.active_routes.insert(
+            9,
+            ActiveRoute::Quic {
+                family: UdpFamily::V4,
+                addrs: vec![addr],
+            },
+        );
+        coord.on_quic_conn_activated(&mut state, UdpFamily::V6, 4, 9, false);
+        assert!(state.quic_pending_permits.contains_key(&9));
+        assert!(matches!(
+            state.active_routes.get(&9),
+            Some(ActiveRoute::Quic {
+                family: UdpFamily::V4,
+                ..
+            })
+        ));
+        coord.on_quic_conn_activated(&mut state, UdpFamily::V4, 5, 9, false);
+        let call = make_pending_call(9, addr, Arc::clone(&stopped), Arc::clone(&failed));
+        let call = coord
+            .resume_returned_call(
+                &mut state,
+                PoolConnRef::Quic {
+                    family: UdpFamily::V4,
+                    quic_conn_id: 4,
+                },
+                call,
+            )
+            .expect("an older connection cannot consume this refusal");
+        coord.on_quic_pre_wire_bounce(&mut state, UdpFamily::V4, 5, call, false);
+        assert!(state.active_routes.is_empty());
+        assert!(state.quic_pending_permits.is_empty());
+        assert!(state.pending_calls.is_empty());
+        assert!(state.quic_conns.is_empty());
+        assert_eq!(state.pool.total_connections(), 0);
+        assert_eq!(other.total_connections(), 1);
+    }
+    coord.request(8);
+    let exec = DefaultExecutor::new();
+    for frame in receiver.pop_all() {
+        exec.run(frame);
+    }
+    assert_eq!(failed.load(Ordering::Acquire), 1);
+    assert_eq!(stopped.load(Ordering::Acquire), 0);
+}
+
+#[cfg(feature = "http3")]
+#[test]
 fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
     use crate::client::pool::TlsProfileId;
     use crate::message::Authority;
@@ -967,16 +1171,19 @@ fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
         else {
             panic!("expected permit1");
         };
-        let mux_id = st.pool.activate_mux(
-            permit1,
-            MuxProtocol::Http3,
-            PoolConnRef::Quic {
-                family: UdpFamily::V4,
-                quic_conn_id: 1,
-            },
-            10,
-            now,
-        );
+        let mux_id = st
+            .pool
+            .activate_mux(
+                permit1,
+                MuxProtocol::Http3,
+                PoolConnRef::Quic {
+                    family: UdpFamily::V4,
+                    quic_conn_id: 1,
+                },
+                10,
+                now,
+            )
+            .unwrap();
         let lease = st
             .pool
             .acquire_lease_on_mux(mux_id, now)

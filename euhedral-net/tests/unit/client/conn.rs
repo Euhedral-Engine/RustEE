@@ -826,6 +826,51 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
 }
 
 #[test]
+fn activation_refusal_fails_the_tcp_owned_call_once_and_aborts_the_transport() {
+    let stop_source = ClientStopSource::new();
+    let cfg = Arc::new(ClientConfig::<NoRetryPolicy>::default());
+    let conn = ClientConnSource::new(
+        5,
+        cfg,
+        Arc::new(ClientCounters::new()),
+        Weak::new(),
+        Clock::wall(),
+        Weak::new(),
+        stop_source,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let conn_rx = TestReceiver::new();
+    Arc::clone(&conn).add_downstream(conn_rx.clone());
+    let errors = MpscQueue::<(u64, NetError)>::with_pool(4, 1);
+    let mut err_rx = errors.consumer();
+    conn.state.enter().h1_call = Some(ActiveH1Call {
+        call: make_recording_call(9, false, errors.producer()),
+        request_body_done: true,
+        response_keep_alive: true,
+        is_read_to_close: false,
+        accounting: BodyAccounting::unbounded(),
+    });
+    conn.post(ConnEvent::ActivationRefused { call_id: 9 });
+    conn.post(ConnEvent::ActivationRefused { call_id: 9 });
+
+    let exec = DefaultExecutor::new();
+    for _ in 0..2 {
+        conn.request(8);
+        for frame in conn_rx.pop_all() {
+            exec.run(frame);
+        }
+    }
+    let Some((9, NetError::Connect(error))) = err_rx.poll() else {
+        panic!("the pending call must receive a connection error");
+    };
+    assert_eq!(error.to_string(), "connection pool refused activation");
+    assert!(err_rx.poll().is_none());
+    let state = conn.state.enter();
+    assert!(state.h1_call.is_none());
+    assert!(state.abort_now);
+}
+
+#[test]
 fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
     for (head_delivered, input_stage, expected_stage) in [
         (false, CallStage::ReceiveBody, CallStage::ReceiveHead),

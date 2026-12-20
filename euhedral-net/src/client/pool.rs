@@ -552,9 +552,9 @@ impl<T> H1ActiveConn<T> {
     ///     H1AcquireOutcome::ConnectNew(p) => p,
     ///     _ => unreachable!(),
     /// };
-    /// let active = pool.activate_h1(permit, 7u32, now);
+    /// let active = pool.activate_h1(permit, 7u32, now).unwrap();
     /// let clean = active.into_clean_idle(true, true, true, true).unwrap();
-    /// assert_eq!(pool.release_h1(clean, now), None);
+    /// assert_eq!(pool.release_h1(clean, now).unwrap(), None);
     /// ```
     #[inline]
     pub fn into_clean_idle(
@@ -980,35 +980,39 @@ impl<T, W> ConnectionPool<T, W> {
     /// Converts a [`ConnectPermit`] into an exclusive [`H1ActiveConn`] once the transport handshake
     /// completes.
     ///
-    /// # Panics
-    ///
-    /// Panics if `permit` was not issued by this pool or refers to a stale origin generation.
-    pub fn activate_h1(&mut self, permit: ConnectPermit, conn: T, now: Instant) -> H1ActiveConn<T> {
-        let origin = Self::permit_origin(self.pool_id, &mut self.origins, &permit);
-        debug_assert!(origin.connecting_conns > 0);
+    /// Returns an unrecognized `permit` and `conn` untouched.
+    pub fn activate_h1(
+        &mut self,
+        permit: ConnectPermit,
+        conn: T,
+        now: Instant,
+    ) -> Result<H1ActiveConn<T>, (ConnectPermit, T)> {
+        let Some(origin) = Self::permit_origin(self.pool_id, &mut self.origins, &permit) else {
+            return Err((permit, conn));
+        };
         origin.connecting_conns -= 1;
         origin.active_h1_conns += 1;
-        H1ActiveConn {
+        Ok(H1ActiveConn {
             pool_id: self.pool_id,
             origin_id: permit.origin_id,
             origin_gen: permit.origin_gen,
             created_at: now,
             conn,
-        }
+        })
     }
 
     /// Releases a [`ConnectPermit`] back to the pool when an outbound connect fails or is canceled.
     ///
-    /// # Panics
-    ///
-    /// Panics if `permit` was not issued by this pool or refers to a stale origin generation.
-    pub fn abort_connect(&mut self, permit: ConnectPermit) {
-        let origin = Self::permit_origin(self.pool_id, &mut self.origins, &permit);
-        debug_assert!(origin.connecting_conns > 0);
+    /// Returns an unrecognized `permit` untouched.
+    pub fn abort_connect(&mut self, permit: ConnectPermit) -> Result<(), ConnectPermit> {
+        let Some(origin) = Self::permit_origin(self.pool_id, &mut self.origins, &permit) else {
+            return Err(permit);
+        };
         origin.connecting_conns -= 1;
         origin.total_conns -= 1;
         self.total_conns -= 1;
         self.cleanup_origin_if_empty(permit.origin_id);
+        Ok(())
     }
 
     /// Returns a verified [`CleanH1Conn`] to the idle pool (per-origin LIFO stack + global LRU).
@@ -1037,30 +1041,32 @@ impl<T, W> ConnectionPool<T, W> {
     ///     H1AcquireOutcome::ConnectNew(p) => p,
     ///     _ => unreachable!(),
     /// };
-    /// let active = pool.activate_h1(permit, 7u32, now);
+    /// let active = pool.activate_h1(permit, 7u32, now).unwrap();
     /// // Compile error: `release_h1` requires `CleanH1Conn<T>`, not `H1ActiveConn<T>`.
     /// let _ = pool.release_h1(active, now);
     /// ```
     ///
-    /// Returns `Some(evicted_conn)` if either the returned socket itself could not be pooled (idle
+    /// Returns `Ok(Some(evicted_conn))` if either the returned socket itself could not be pooled (idle
     /// pooling disabled or `max_connection_age` reached) or an older idle socket was evicted to
     /// enforce `max_idle_per_origin` or `max_total_idle`.
     ///
-    /// # Panics
-    ///
-    /// Panics if `conn` did not originate from this pool.
-    pub fn release_h1(&mut self, conn: CleanH1Conn<T>, now: Instant) -> Option<T> {
-        assert_eq!(
-            conn.pool_id, self.pool_id,
-            "CleanH1Conn released into a different ConnectionPool"
-        );
+    /// Returns an unrecognized `conn` untouched.
+    pub fn release_h1(
+        &mut self,
+        conn: CleanH1Conn<T>,
+        now: Instant,
+    ) -> Result<Option<T>, CleanH1Conn<T>> {
+        if conn.pool_id != self.pool_id {
+            return Err(conn);
+        }
         let origin_id = conn.origin_id;
-        let origin = self
+        let Some(origin) = self
             .origins
             .get_mut(origin_id)
-            .expect("origin must remain live while CleanH1Conn is held");
-        assert_eq!(origin.generation, conn.origin_gen, "stale CleanH1Conn");
-        debug_assert!(origin.active_h1_conns > 0);
+            .filter(|origin| origin.generation == conn.origin_gen && origin.active_h1_conns > 0)
+        else {
+            return Err(conn);
+        };
         origin.active_h1_conns -= 1;
 
         let age_expired = self
@@ -1071,7 +1077,7 @@ impl<T, W> ConnectionPool<T, W> {
             origin.total_conns -= 1;
             self.total_conns -= 1;
             self.cleanup_origin_if_empty(origin_id);
-            return Some(conn.conn);
+            return Ok(Some(conn.conn));
         }
 
         let evicted = if origin.idle_h1.len() >= self.config.max_idle_per_origin {
@@ -1098,7 +1104,7 @@ impl<T, W> ConnectionPool<T, W> {
         };
 
         let Some(origin) = self.origins.get_mut(origin_id) else {
-            return Some(conn.conn);
+            return Ok(Some(conn.conn));
         };
         let slot = self.idle_slab.insert(IdleH1Entry {
             origin_id,
@@ -1117,32 +1123,30 @@ impl<T, W> ConnectionPool<T, W> {
             .push_back(&mut self.idle_slab, slot, |e| &mut e.global_lru_link);
         debug_assert!(pushed_global, "fresh idle slot must push to global LRU");
 
-        evicted
+        Ok(evicted)
     }
 
     /// Retires a dirty HTTP/1.1 connection without returning it to the idle pool, decrementing pool
     /// counts and returning the underlying transport `T` so the caller can close it cleanly.
     ///
-    /// # Panics
-    ///
-    /// Panics if `dirty` did not originate from this pool.
-    pub fn close_dirty_h1(&mut self, dirty: DirtyH1Close<T>) -> T {
-        assert_eq!(
-            dirty.pool_id, self.pool_id,
-            "DirtyH1Close retired into a different ConnectionPool"
-        );
+    /// Returns an unrecognized `dirty` handle untouched.
+    pub fn close_dirty_h1(&mut self, dirty: DirtyH1Close<T>) -> Result<T, DirtyH1Close<T>> {
+        if dirty.pool_id != self.pool_id {
+            return Err(dirty);
+        }
         let origin_id = dirty.origin_id;
-        let origin = self
+        let Some(origin) = self
             .origins
             .get_mut(origin_id)
-            .expect("origin must remain live while DirtyH1Close is held");
-        assert_eq!(origin.generation, dirty.origin_gen, "stale DirtyH1Close");
-        debug_assert!(origin.active_h1_conns > 0);
+            .filter(|origin| origin.generation == dirty.origin_gen && origin.active_h1_conns > 0)
+        else {
+            return Err(dirty);
+        };
         origin.active_h1_conns -= 1;
         origin.total_conns -= 1;
         self.total_conns -= 1;
         self.cleanup_origin_if_empty(origin_id);
-        dirty.conn
+        Ok(dirty.conn)
     }
 
     /// Explicitly scans and evicts stale idle HTTP/1.1 sockets for `key`, passing each evicted
@@ -1251,9 +1255,7 @@ impl<T, W> ConnectionPool<T, W> {
     /// Converts a [`ConnectPermit`] into an active multiplexed HTTP/2 or HTTP/3 connection in the
     /// origin's [`IndexedHeap`], returning its [`MuxConnId`].
     ///
-    /// # Panics
-    ///
-    /// Panics if `permit` was not issued by this pool or refers to a stale origin generation.
+    /// Returns an unrecognized `permit` and `conn` untouched.
     pub fn activate_mux(
         &mut self,
         permit: ConnectPermit,
@@ -1261,10 +1263,11 @@ impl<T, W> ConnectionPool<T, W> {
         conn: T,
         peer_max_streams: u32,
         now: Instant,
-    ) -> MuxConnId {
-        let origin = Self::permit_origin(self.pool_id, &mut self.origins, &permit);
+    ) -> Result<MuxConnId, (ConnectPermit, T)> {
+        let Some(origin) = Self::permit_origin(self.pool_id, &mut self.origins, &permit) else {
+            return Err((permit, conn));
+        };
         let conn_gen = Self::alloc_gen(&mut self.next_gen);
-        debug_assert!(origin.connecting_conns > 0);
         origin.connecting_conns -= 1;
 
         let entry = MuxEntry {
@@ -1284,13 +1287,13 @@ impl<T, W> ConnectionPool<T, W> {
             debug_assert!(pushed.is_ok(), "fresh mux slot must not already be in heap");
         }
 
-        MuxConnId {
+        Ok(MuxConnId {
             pool_id: self.pool_id,
             origin_id: permit.origin_id,
             origin_gen: permit.origin_gen,
             slot,
             conn_gen,
-        }
+        })
     }
 
     /// Acquires one [`MuxStreamLease`] directly on a specific live [`MuxConnId`], updating its
@@ -1806,19 +1809,13 @@ impl<T, W> ConnectionPool<T, W> {
         pool_id: u64,
         origins: &'a mut Slab<OriginState<T, W>>,
         permit: &ConnectPermit,
-    ) -> &'a mut OriginState<T, W> {
-        assert_eq!(
-            permit.pool_id, pool_id,
-            "ConnectPermit used with a different ConnectionPool"
-        );
-        let origin = origins
+    ) -> Option<&'a mut OriginState<T, W>> {
+        if permit.pool_id != pool_id {
+            return None;
+        }
+        origins
             .get_mut(permit.origin_id)
-            .expect("origin must remain live while ConnectPermit is held");
-        assert_eq!(
-            origin.generation, permit.origin_gen,
-            "stale ConnectPermit generation"
-        );
-        origin
+            .filter(|origin| origin.generation == permit.origin_gen && origin.connecting_conns > 0)
     }
 
     #[inline]

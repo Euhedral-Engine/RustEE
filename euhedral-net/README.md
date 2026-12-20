@@ -91,6 +91,7 @@ assert_eq!(
 
 `ConnectionPool` keeps connections apart by origin (`PoolKey`). Only a connection proven clean by `H1ActiveConn::into_clean_idle` (a `CleanH1Conn`) can return to the
 idle pool, so pooling a tainted socket does not compile.
+Activation, abort, release, and dirty close return unrecognized permits or handles untouched.
 
 ```rust
 use std::time::Instant;
@@ -113,9 +114,9 @@ let permit = match pool.acquire_h1(&key, now, |_| false, |_| {}) {
     H1AcquireOutcome::ConnectNew(permit) => permit,
     _ => unreachable!(),
 };
-let active = pool.activate_h1(permit, 1u32, now);
+let active = pool.activate_h1(permit, 1u32, now).unwrap();
 let clean = active.into_clean_idle(true, true, true, true).expect("clean keep-alive");
-assert_eq!(pool.release_h1(clean, now), None);
+assert_eq!(pool.release_h1(clean, now).unwrap(), None);
 assert_eq!(pool.origin_idle_h1(&key), 1);
 ```
 
