@@ -240,8 +240,8 @@ fn client_conn_source_pull_retains_peeked_and_request_drains_ordered_and_unorder
         Weak::new(),
         Arc::clone(&stop_source),
         idle_stale,
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let receiver = TestReceiver::new();
     Arc::clone(&conn).add_downstream(receiver.clone());
 
@@ -864,8 +864,8 @@ fn check_first_h2_send_failure(valid: bool) {
         Arc::downgrade(&coord),
         stop,
         Arc::clone(&stale),
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
     let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
@@ -970,8 +970,8 @@ fn tcp_activation_refusal_closes_the_transport_and_fails_a_returned_call_once() 
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         Arc::clone(&idle_stale),
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
     {
@@ -1190,8 +1190,8 @@ fn on_tcp_conn_exited_evicts_idle_h1_from_pool_and_posts_finish() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         Arc::clone(&idle_stale),
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
 

@@ -951,8 +951,19 @@ impl<T, W> ConnectionPool<T, W> {
         &mut self,
         key: &PoolKey,
         now: Instant,
+        is_stale: impl FnMut(&T) -> bool,
+        on_evict: impl FnMut(T),
+    ) -> H1AcquireOutcome<T> {
+        self.acquire_h1_prepared(key, now, is_stale, on_evict, || true)
+    }
+
+    pub(crate) fn acquire_h1_prepared(
+        &mut self,
+        key: &PoolKey,
+        now: Instant,
         mut is_stale: impl FnMut(&T) -> bool,
         mut on_evict: impl FnMut(T),
+        prepare: impl FnOnce() -> bool,
     ) -> H1AcquireOutcome<T> {
         if self.config.connections_disabled() {
             return H1AcquireOutcome::Refused;
@@ -1001,7 +1012,7 @@ impl<T, W> ConnectionPool<T, W> {
             self.cleanup_origin_if_empty(origin_id);
         }
 
-        match self.try_reserve_connect(key, &mut on_evict) {
+        match self.try_reserve_connect(key, &mut on_evict, prepare) {
             Some(permit) => H1AcquireOutcome::ConnectNew(permit),
             None => H1AcquireOutcome::AtCapacity,
         }
@@ -1229,7 +1240,17 @@ impl<T, W> ConnectionPool<T, W> {
         &mut self,
         key: &PoolKey,
         now: Instant,
+        on_evict: impl FnMut(T),
+    ) -> MuxAcquireOutcome {
+        self.acquire_mux_stream_prepared(key, now, on_evict, || true)
+    }
+
+    pub(crate) fn acquire_mux_stream_prepared(
+        &mut self,
+        key: &PoolKey,
+        now: Instant,
         mut on_evict: impl FnMut(T),
+        prepare: impl FnOnce() -> bool,
     ) -> MuxAcquireOutcome {
         if self.config.connections_disabled() {
             return MuxAcquireOutcome::Refused;
@@ -1286,7 +1307,7 @@ impl<T, W> ConnectionPool<T, W> {
             self.cleanup_origin_if_empty(origin_id);
         }
 
-        match self.try_reserve_connect(key, &mut on_evict) {
+        match self.try_reserve_connect(key, &mut on_evict, prepare) {
             Some(permit) => MuxAcquireOutcome::ConnectNew(permit),
             None => MuxAcquireOutcome::AtCapacity,
         }
@@ -1679,39 +1700,52 @@ impl<T, W> ConnectionPool<T, W> {
         &mut self,
         key: &PoolKey,
         on_evict: &mut impl FnMut(T),
+        prepare: impl FnOnce() -> bool,
     ) -> Option<ConnectPermit> {
-        let prospective_origin = self.get_or_create_origin(key)?;
-        if let Some(&origin_id) = self.origin_index.get(key)
-            && let Some(origin) = self.origins.get(origin_id)
-            && origin.total_conns >= self.config.max_connections_per_origin
-        {
-            // Try freeing an idle H1 socket, then an idle mux connection on this origin.
-            if let Some(evicted) = self.evict_one_origin_idle_h1(origin_id) {
-                on_evict(evicted);
-            } else {
-                let evicted = self.evict_one_origin_idle_mux(origin_id)?;
-                on_evict(evicted);
-            }
-        }
-
-        if self.total_conns >= self.config.max_total_connections {
-            if let Some(evicted) = self.evict_one_global_lru_h1() {
-                on_evict(evicted);
-            } else {
-                let Some(evicted) = self.evict_one_idle_mux_conn() else {
-                    self.cleanup_origin_if_empty(prospective_origin);
-                    return None;
-                };
-                on_evict(evicted);
-            }
-        }
-
         let origin_id = self.get_or_create_origin(key)?;
-        let origin = self.origins.get_mut(origin_id)?;
-        if origin.total_conns >= self.config.max_connections_per_origin {
+        let origin = self.origins.get(origin_id)?;
+        let origin_full = origin.total_conns >= self.config.max_connections_per_origin;
+        let pool_full = self.total_conns >= self.config.max_total_connections;
+        let h1_victim = if origin_full {
+            origin.idle_h1.back()
+        } else if pool_full {
+            self.global_lru.front()
+        } else {
+            None
+        };
+        let mux_victim = if (origin_full || pool_full) && h1_victim.is_none() {
+            self.oldest_idle_mux(origin_full.then_some(origin_id))
+        } else {
+            None
+        };
+        let can_connect =
+            !(origin_full || pool_full) || h1_victim.is_some() || mux_victim.is_some();
+        if !can_connect || !prepare() {
             self.cleanup_origin_if_empty(origin_id);
             return None;
         }
+
+        let victim = if let Some(slot) = h1_victim {
+            let victim_origin = self.idle_slab.get(slot)?.origin_id;
+            Some((victim_origin, self.remove_idle_h1_slot(slot)?))
+        } else if let Some((victim_origin, slot)) = mux_victim {
+            let victim = self.origins.get_mut(victim_origin)?;
+            let conn = victim.mux_slab.remove(slot)?.conn;
+            let _ = victim.mux_heap.remove(slot);
+            victim.total_conns -= 1;
+            self.total_conns -= 1;
+            Some((victim_origin, conn))
+        } else {
+            None
+        };
+        if let Some((victim_origin, conn)) = victim {
+            if victim_origin != origin_id {
+                self.cleanup_origin_if_empty(victim_origin);
+            }
+            on_evict(conn);
+        }
+
+        let origin = self.origins.get_mut(origin_id)?;
         origin.connecting_conns += 1;
         origin.total_conns += 1;
         self.total_conns += 1;
@@ -1788,63 +1822,25 @@ impl<T, W> ConnectionPool<T, W> {
         Some(conn)
     }
 
-    fn evict_one_origin_idle_h1(&mut self, origin_id: usize) -> Option<T> {
-        let slot = self.origins.get(origin_id)?.idle_h1.back()?;
-        self.remove_idle_h1_slot(slot)
-    }
-
-    fn evict_one_origin_idle_mux(&mut self, origin_id: usize) -> Option<T> {
-        let origin = self.origins.get_mut(origin_id)?;
-        let mut victim: Option<(usize, Instant)> = None;
-        for (slot, entry) in origin.mux_slab.iter() {
-            if entry.active_streams == 0 {
-                let replace = match victim {
-                    None => true,
-                    Some((_, oldest)) => entry.last_activity_at < oldest,
-                };
-                if replace {
-                    victim = Some((slot, entry.last_activity_at));
-                }
-            }
+    fn oldest_idle_mux(&self, only_origin: Option<usize>) -> Option<(usize, usize)> {
+        let oldest = |origin: &OriginState<T, W>| {
+            origin
+                .mux_slab
+                .iter()
+                .filter(|(_, entry)| entry.active_streams == 0)
+                .map(|(slot, entry)| (slot, entry.last_activity_at))
+                .min_by_key(|&(_, at)| at)
+        };
+        if let Some(origin_id) = only_origin {
+            return oldest(self.origins.get(origin_id)?).map(|(slot, _)| (origin_id, slot));
         }
-        let (slot, _) = victim?;
-        let _ = origin.mux_heap.remove(slot);
-        let removed = origin
-            .mux_slab
-            .remove(slot)
-            .expect("selected idle mux slot must exist");
-        origin.total_conns -= 1;
-        self.total_conns -= 1;
-        self.cleanup_origin_if_empty(origin_id);
-        Some(removed.conn)
-    }
-
-    fn evict_one_idle_mux_conn(&mut self) -> Option<T> {
-        let mut victim: Option<(usize, usize, Instant)> = None;
-        for (origin_id, origin) in self.origins.iter() {
-            for (slot, entry) in origin.mux_slab.iter() {
-                if entry.active_streams == 0 {
-                    let replace = match victim {
-                        None => true,
-                        Some((_, _, oldest)) => entry.last_activity_at < oldest,
-                    };
-                    if replace {
-                        victim = Some((origin_id, slot, entry.last_activity_at));
-                    }
-                }
-            }
-        }
-        let (origin_id, slot, _) = victim?;
-        let origin = self.origins.get_mut(origin_id)?;
-        let _ = origin.mux_heap.remove(slot);
-        let removed = origin
-            .mux_slab
-            .remove(slot)
-            .expect("selected idle mux slot must exist");
-        origin.total_conns -= 1;
-        self.total_conns -= 1;
-        self.cleanup_origin_if_empty(origin_id);
-        Some(removed.conn)
+        self.origins
+            .iter()
+            .filter_map(|(origin_id, origin)| {
+                oldest(origin).map(|(slot, at)| (origin_id, slot, at))
+            })
+            .min_by_key(|&(_, _, at)| at)
+            .map(|(origin_id, slot, _)| (origin_id, slot))
     }
 
     fn get_mux_entry(&self, conn_id: MuxConnId) -> Option<&MuxEntry<T>> {

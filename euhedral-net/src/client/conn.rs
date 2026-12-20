@@ -37,7 +37,7 @@ use crate::proto::h2::frame::H2ErrorCode;
 #[cfg(feature = "http2")]
 use crate::proto::h2::{H2Conn, H2Event, H2Role, H2SendError};
 use crate::station::{Drive, Station};
-use crate::timeouts::{TimeoutCapacityError, Timeouts, Timer};
+use crate::timeouts::{Timeouts, Timer};
 #[cfg(feature = "tls")]
 use crate::tls::{
     AlpnProtocol, CLOSE_NOTIFY_ALERT, CutoverOutcome, KtlsRecordAction, TlsError, TlsPhase,
@@ -215,9 +215,9 @@ impl<P: RetryPolicy> ClientConnSource<P> {
         coordinator: Weak<ClientCoordinator<P>>,
         stop_source: Arc<ClientStopSource>,
         idle_stale_flag: Arc<AtomicBool>,
-    ) -> Result<Arc<Self>, TimeoutCapacityError> {
-        let timeouts = Timeouts::with_capacity(usize::from(config.read_timeout.is_some()))?;
-        Ok(Arc::new_cyclic(|me: &Weak<Self>| {
+        timeouts: Timeouts<ConnEvent>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|me: &Weak<Self>| {
             let seed = mix_with_zero_check(
                 (me.as_ptr().cast::<()>().addr() as u64) ^ conn_id.wrapping_add(1),
             );
@@ -262,7 +262,7 @@ impl<P: RetryPolicy> ClientConnSource<P> {
                 }),
                 station: Station::with_timeouts(me.clone(), clock, timeouts),
             }
-        }))
+        })
     }
 
     #[inline]

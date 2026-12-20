@@ -13,6 +13,68 @@ fn key(scheme: Scheme, host: &str, port: Option<u16>, tls: u64, alpn: AlpnPrefer
 }
 
 #[test]
+fn a_refused_transport_preparation_leaves_the_idle_connection_available() {
+    let config = PoolConfig {
+        max_total_connections: 1,
+        max_connections_per_origin: 1,
+        max_idle_per_origin: 1,
+        max_total_idle: 1,
+        ..PoolConfig::default()
+    };
+    let origin = key(
+        Scheme::Http,
+        "idle.test",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let other = key(Scheme::Http, "new.test", None, 0, AlpnPreference::Http2Only);
+    let mut pool = ConnectionPool::<u32>::new(config).unwrap();
+    let now = Instant::now();
+    let H1AcquireOutcome::ConnectNew(permit) = pool.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("expected one connect permit");
+    };
+    let idle = pool.activate_h1(permit, 7, now).unwrap();
+    let idle = idle.into_clean_idle(true, true, true, true).unwrap();
+    assert!(pool.release_h1(idle, now).unwrap().is_none());
+
+    let mut preparations = 0;
+    assert!(matches!(
+        pool.acquire_h1_prepared(
+            &other,
+            now,
+            |_| false,
+            |_| panic!("unexpected eviction"),
+            || {
+                preparations += 1;
+                false
+            }
+        ),
+        H1AcquireOutcome::AtCapacity
+    ));
+    assert!(matches!(
+        pool.acquire_mux_stream_prepared(
+            &other,
+            now,
+            |_| panic!("unexpected eviction"),
+            || {
+                preparations += 1;
+                false
+            }
+        ),
+        MuxAcquireOutcome::AtCapacity
+    ));
+    assert_eq!(preparations, 2);
+    assert_eq!(pool.origin_connections(&other), 0);
+    assert_eq!(pool.total_connections(), 1);
+    let H1AcquireOutcome::Reused(reused) = pool.acquire_h1(&origin, now, |_| false, |_| {}) else {
+        panic!("the original idle connection must be reusable");
+    };
+    assert_eq!(reused.conn(), &7);
+}
+
+#[test]
 fn bounded_origin_admission_refuses_a_new_origin_and_reuses_vacant_storage() {
     let config = PoolConfig {
         max_origins: Some(1),

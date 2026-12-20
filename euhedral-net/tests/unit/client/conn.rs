@@ -162,8 +162,8 @@ fn stale_idle_h1_dispatch_bounces_pre_wire_call_without_committing_bytes() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         Arc::clone(&idle_stale),
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
 
@@ -245,8 +245,8 @@ fn h2_draining_dispatch_bounces_pre_wire_call_without_committing_bytes() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         idle_stale,
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
 
@@ -316,8 +316,8 @@ fn late_dispatch_after_exit_notified_bounces_before_finish() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         idle_stale,
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
 
@@ -432,8 +432,8 @@ fn h2_open_stream_max_concurrent_bounces_without_retiring_and_closed_retires() {
         Arc::downgrade(&coord),
         Arc::clone(&stop_source),
         idle_stale,
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
 
@@ -538,8 +538,8 @@ fn coalesced_tls_close_notify_prevents_h1_pooling_and_closes_gracefully() {
         Weak::new(),
         Arc::clone(&stop_source),
         idle_stale,
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
 
@@ -763,8 +763,8 @@ fn h2_abort_conn_calls_derives_receive_stage_per_stream_from_head_delivered() {
             Arc::downgrade(&coord),
             Arc::clone(&stop_source),
             idle_stale,
-        )
-        .unwrap();
+            Timeouts::with_capacity(1).unwrap(),
+        );
         let conn_rx = TestReceiver::new();
         Arc::clone(&conn).add_downstream(conn_rx.clone());
 
@@ -869,8 +869,8 @@ fn activation_refusal_fails_the_tcp_owned_call_once_and_aborts_the_transport() {
         Weak::new(),
         stop_source,
         Arc::new(AtomicBool::new(false)),
-    )
-    .unwrap();
+        Timeouts::with_capacity(1).unwrap(),
+    );
     let conn_rx = TestReceiver::new();
     Arc::clone(&conn).add_downstream(conn_rx.clone());
     let errors = MpscQueue::<(u64, NetError)>::with_pool(4, 1);
@@ -941,8 +941,8 @@ fn h1_abort_conn_calls_derives_receive_stage_from_head_delivered() {
             Arc::downgrade(&coord),
             Arc::clone(&stop_source),
             idle_stale,
-        )
-        .unwrap();
+            Timeouts::with_capacity(1).unwrap(),
+        );
         let conn_rx = TestReceiver::new();
         Arc::clone(&conn).add_downstream(conn_rx.clone());
 

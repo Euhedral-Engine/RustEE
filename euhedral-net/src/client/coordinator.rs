@@ -1432,6 +1432,13 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             return;
         }
 
+        let mut tcp_timeouts = None;
+        let tcp_timer_limit = usize::from(state.config.read_timeout.is_some());
+        let prepare_tcp = || {
+            tcp_timeouts = Some(Timeouts::with_capacity(tcp_timer_limit));
+            tcp_timeouts.as_ref().is_some_and(Result::is_ok)
+        };
+
         // ---- HTTP/2 (only, or existing mux connection under Http2OrHttp1) ----
         #[cfg(feature = "http2")]
         {
@@ -1441,9 +1448,12 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                     && state.pool.origin_mux_connections(&pool_key) > 0);
             if try_mux_first {
                 let mut evicted = Vec::new();
-                let outcome = state
-                    .pool
-                    .acquire_mux_stream(&pool_key, now, |c| evicted.push(c));
+                let outcome = state.pool.acquire_mux_stream_prepared(
+                    &pool_key,
+                    now,
+                    |c| evicted.push(c),
+                    prepare_tcp,
+                );
                 self.close_evicted_conns(state, evicted);
                 match outcome {
                     MuxAcquireOutcome::Stream(lease) => {
@@ -1461,10 +1471,15 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                             scheme == Scheme::Https,
                             alpn_pref,
                             authority.host_unbracketed().to_owned(),
+                            tcp_timeouts.and_then(Result::ok),
                         );
                     }
                     MuxAcquireOutcome::AtCapacity => {
-                        self.enqueue_pool_waiter(state, call_id, pool_key, addrs);
+                        if tcp_timeouts.is_some_and(|prepared| prepared.is_err()) {
+                            self.finish_pending_call_error(state, call_id, NetError::TimerCapacity);
+                        } else {
+                            self.enqueue_pool_waiter(state, call_id, pool_key, addrs);
+                        }
                     }
                     MuxAcquireOutcome::Refused => {
                         self.finish_pending_call_error(state, call_id, NetError::PoolExhausted);
@@ -1478,7 +1493,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         let mut evicted = Vec::new();
         let outcome = {
             let live_tcp = &state.live_tcp_conns;
-            state.pool.acquire_h1(
+            state.pool.acquire_h1_prepared(
                 &pool_key,
                 now,
                 |conn_ref| match *conn_ref {
@@ -1489,6 +1504,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                     PoolConnRef::Quic { .. } => true,
                 },
                 |c| evicted.push(c),
+                prepare_tcp,
             )
         };
         self.close_evicted_conns(state, evicted);
@@ -1513,10 +1529,15 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
                     scheme == Scheme::Https,
                     alpn_pref,
                     authority.host_unbracketed().to_owned(),
+                    tcp_timeouts.and_then(Result::ok),
                 );
             }
             H1AcquireOutcome::AtCapacity => {
-                self.enqueue_pool_waiter(state, call_id, pool_key, addrs);
+                if tcp_timeouts.is_some_and(|prepared| prepared.is_err()) {
+                    self.finish_pending_call_error(state, call_id, NetError::TimerCapacity);
+                } else {
+                    self.enqueue_pool_waiter(state, call_id, pool_key, addrs);
+                }
             }
             H1AcquireOutcome::Refused => {
                 self.finish_pending_call_error(state, call_id, NetError::PoolExhausted);
@@ -1585,6 +1606,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
         use_tls: bool,
         alpn_pref: AlpnPreference,
         #[allow(unused_variables)] sni_host: String,
+        timeouts: Option<Timeouts<ConnEvent>>,
     ) {
         let Some(lattice) = state.lattice.upgrade() else {
             let _ = state.pool.abort_connect(permit);
@@ -1600,7 +1622,13 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
 
         let conn_id = state.next_conn_id;
         let idle_stale = Arc::new(AtomicBool::new(false));
-        let Ok(source) = ClientConnSource::new(
+        let Some(timeouts) = timeouts else {
+            let _ = state.pool.abort_connect(permit);
+            self.finish_owned_call_error(state, pending.call, NetError::TimerCapacity);
+            self.wake_next_waiter(state, &pool_key);
+            return;
+        };
+        let source = ClientConnSource::new(
             conn_id,
             Arc::clone(&state.config),
             Arc::clone(&state.counters),
@@ -1609,12 +1637,8 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             Arc::downgrade(self),
             Arc::clone(&self.stop_source),
             Arc::clone(&idle_stale),
-        ) else {
-            let _ = state.pool.abort_connect(permit);
-            self.finish_owned_call_error(state, pending.call, NetError::TimerCapacity);
-            self.wake_next_waiter(state, &pool_key);
-            return;
-        };
+            timeouts,
+        );
         state.next_conn_id = state.next_conn_id.wrapping_add(1).max(1);
 
         self.stop_source.add_component();
