@@ -20,6 +20,10 @@ impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
     pub closed spec fn producer_partitions(&self) -> Seq<Producer<T, P, S>> {
         self.producers@
     }
+
+    pub(super) proof fn producer_view(&self)
+        ensures self.producer_partitions() == self.producers@,
+    {}
 }
 
 pub open spec fn current<T>(value: T) -> T { value }

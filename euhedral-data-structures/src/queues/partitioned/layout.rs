@@ -1,7 +1,10 @@
 // verus: proven
 #[cfg(verus_keep_ghost)]
-use super::trusted::queue_parameters;
-use super::trusted::{make_queue, queue_is_empty, queue_max_pool, queue_size};
+use super::trusted::{consumer_queue, producer_queue, queue_parameters};
+use super::trusted::{
+    make_consumer, make_producer, make_queue, queue_is_empty, queue_max_pool, queue_size,
+};
+use super::{Consumer, PartitionedConsumer, PartitionedProducer, Producer};
 use super::{Queue, Role, SlotStorage, TaggedSlot};
 use std::slice::Iter;
 use vstd::prelude::*;
@@ -68,6 +71,58 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             queues.push(make_queue(chunk_size, max_pooled_chunks));
         }
         Self { queues }
+    }
+
+    /// A producer for every partition. For a single producer, this takes every partition's role.
+    pub fn producer(&self) -> (producer: PartitionedProducer<T, P, S>)
+        ensures
+            producer.producer_partitions().len() == self.configured().len(),
+            forall|i: int| 0 <= i < self.configured().len() ==>
+                producer_queue(#[trigger] producer.producer_partitions()[i]) == self.configured()[i],
+    {
+        let ghost configured = self.configured();
+        let len = self.queues.len();
+        let mut producers = Vec::<Producer<T, P, S>>::with_capacity(len);
+        while producers.len() < len
+            invariant
+                len == configured.len(),
+                configured == self.configured(),
+                producers@.len() <= len,
+                forall|i: int| 0 <= i < producers@.len() ==>
+                    producer_queue(#[trigger] producers@[i]) == configured[i],
+            decreases len - producers@.len(),
+        {
+            producers.push(make_producer(&self.queues[producers.len()]));
+        }
+        let result = PartitionedProducer { producers };
+        proof { result.producer_view(); }
+        result
+    }
+
+    /// A consumer for every partition. For a single consumer, this takes every partition's role.
+    pub fn consumer(&self) -> (consumer: PartitionedConsumer<T, C, S>)
+        ensures
+            consumer.consumer_partitions().len() == self.configured().len(),
+            forall|i: int| 0 <= i < self.configured().len() ==>
+                consumer_queue(#[trigger] consumer.consumer_partitions()[i]) == self.configured()[i],
+    {
+        let ghost configured = self.configured();
+        let len = self.queues.len();
+        let mut consumers = Vec::<Consumer<T, C, S>>::with_capacity(len);
+        while consumers.len() < len
+            invariant
+                len == configured.len(),
+                configured == self.configured(),
+                consumers@.len() <= len,
+                forall|i: int| 0 <= i < consumers@.len() ==>
+                    consumer_queue(#[trigger] consumers@[i]) == configured[i],
+            decreases len - consumers@.len(),
+        {
+            consumers.push(make_consumer(&self.queues[consumers.len()]));
+        }
+        let result = PartitionedConsumer { consumers };
+        proof { result.consumer_view(); }
+        result
     }
 
     /// The queue behind one partition, or `None` if the index is out of bounds.

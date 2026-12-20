@@ -4,6 +4,8 @@
 use super::{Consumer, Multi, SlotStorage};
 use std::mem::replace;
 use trusted::{Claim, discard_claimed, release_claim, retain_claim, singleton};
+#[cfg(verus_keep_ghost)]
+use trusted::{Progress, start_clear};
 use vstd::prelude::*;
 
 mod trusted;
@@ -105,18 +107,26 @@ impl<T, S: SlotStorage<T>> Drop for ConsumerClaims<'_, T, S> {
         };
         let mut index = 0;
         let tracked mut tokens = prefix._tokens.get();
+        let ghost expected = prefix.consumers@.take(prefix.claimed as int);
+        let tracked mut released = Progress::start_release(expected);
         while index < prefix.claimed
             invariant
                 index <= prefix.claimed <= prefix.consumers@.len(),
+                expected == prefix.consumers@.take(prefix.claimed as int),
+                released.expected() == expected,
+                !released.is_clearing(),
+                released.completed() == expected.take(index as int),
                 forall|i: usize| tokens.dom().contains(i) == (index <= i < prefix.claimed),
                 forall|i: usize| index <= i < prefix.claimed ==>
                     (#[trigger] tokens[i]).owner() == prefix.consumers@[i as int],
             decreases prefix.claimed - index,
         {
             let tracked token = tokens.tracked_remove(index);
-            release_claim(&prefix.consumers[index], Tracked(token));
+            release_claim(&prefix.consumers[index], Tracked(token), Tracked(&mut released));
+            proof { assert(released.completed() =~= expected.take(index as int + 1)); }
             index += 1;
         }
+        proof { assert(released.completed() =~= expected); }
     }
 }
 
@@ -142,28 +152,27 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(consumers: &[Consumer<T
     }
     proof { use_type_invariant(&claims); }
     let _prefix = claims.prefix.as_ref().expect("the claims guard is active");
-    let ghost mut cleared = Seq::<Consumer<T, Multi, S>>::empty();
+    let tracked mut cleared = start_clear(consumers@, _prefix._tokens.borrow());
     let mut index = 0;
     while index < len
         invariant
             len == consumers@.len(),
-            index == cleared.len() <= len,
-            cleared == consumers@.take(index as int),
+            index <= len,
+            cleared.expected() == consumers@,
+            cleared.is_clearing(),
+            cleared.completed() == consumers@.take(index as int),
             _prefix.valid(),
             _prefix.consumers == consumers,
             _prefix.claimed == len,
         decreases len - index,
     {
         let tracked token = _prefix._tokens.borrow().tracked_borrow(index);
-        discard_claimed(&consumers[index], Tracked(token));
-        proof {
-            cleared = cleared.push(consumers@[index as int]);
-            assert(cleared =~= consumers@.take(index as int + 1));
-        }
+        discard_claimed(&consumers[index], Tracked(token), Tracked(&mut cleared));
+        proof { assert(cleared.completed() =~= consumers@.take(index as int + 1)); }
         index += 1;
     }
-    proof { assert(cleared =~= consumers@); }
-    (true, Ghost((attempts, cleared)))
+    proof { assert(cleared.completed() =~= consumers@); }
+    (true, Ghost((attempts, cleared.completed())))
 }
 
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {

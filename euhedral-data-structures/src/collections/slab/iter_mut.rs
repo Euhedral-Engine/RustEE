@@ -14,6 +14,7 @@ impl<T> Slab<T> {
         requires old(self).well_formed(),
         ensures
             iter.items() == old(self).entries_in_slot_order(),
+            iter.current_values() == old(self).slots_model(),
             iter.reported_len() == old(self).size(),
             iter.slot_index() == 0,
             final(self).slots_model() == iter.future_values(),

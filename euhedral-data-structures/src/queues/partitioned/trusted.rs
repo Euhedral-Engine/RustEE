@@ -8,6 +8,8 @@ use super::super::partition_traversal::PartitionEvent;
 use super::super::queue::sealed::Sealed as QueueSealed;
 #[cfg(verus_keep_ghost)]
 use super::TaggedSlot;
+#[cfg(verus_keep_ghost)]
+use super::drains::callbacks_ready;
 use super::{Consumer, Multi, Producer, Queue, Role, Single, SlotStorage};
 use crate::atomics::thread_random;
 use vstd::prelude::*;
@@ -62,18 +64,23 @@ type ObservedPoll<T, P> = (Option<T>, Ghost<(P, Option<T>)>);
 pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
     consumer: &mut Consumer<T, Single, S>,
     consume: &mut C,
-    stop: &mut F,
+    stop: &mut Option<F>,
     limit: u64,
-) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Single, S>, C, F>)
+) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Single, S>, C, Option<F>>)
+    requires callbacks_ready::<T, C, F>(*old(stop)),
     ensures
         observation@ == (*old(consumer), limit, count),
         callbacks@ == ((*old(consume), *old(stop)), (*final(consume), *final(stop))),
         *final(consumer) == *old(consumer),
         count <= limit,
+        final(stop).is_some() == old(stop).is_some(),
 {
     let ghost selected = *consumer;
     let ghost supplied = (*consume, *stop);
-    let count = consumer.drain_while(consume, stop, limit);
+    let count = match stop.as_mut() {
+        Some(predicate) => consumer.drain_while(consume, predicate, limit),
+        None => consumer.drain(consume, limit),
+    };
     (count, Ghost((selected, limit, count)), Ghost((supplied, (*consume, *stop))))
 }
 
@@ -82,24 +89,50 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
 pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool>(
     consumer: &Consumer<T, Multi, S>,
     consume: &mut C,
-    stop: &mut F,
+    stop: &mut Option<F>,
     limit: u64,
-) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Multi, S>, C, F>)
+) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Multi, S>, C, Option<F>>)
+    requires callbacks_ready::<T, C, F>(*old(stop)),
     ensures
         observation@ == (*consumer, limit, count),
         callbacks@ == ((*old(consume), *old(stop)), (*final(consume), *final(stop))),
         count <= limit,
+        final(stop).is_some() == old(stop).is_some(),
 {
     let ghost selected = *consumer;
     let ghost supplied = (*consume, *stop);
-    let count = consumer.drain_while(consume, stop, limit);
+    let count = match stop.as_mut() {
+        Some(predicate) => consumer.drain_while(consume, predicate, limit),
+        None => consumer.drain(consume, limit),
+    };
     (count, Ghost((selected, limit, count)), Ghost((supplied, (*consume, *stop))))
+}
+
+#[verifier::reject_recursive_types(P)]
+pub(super) tracked struct PollRequest<P> {
+    ghost _consumer: P,
+}
+
+impl<P> PollRequest<P> {
+    pub(super) closed spec fn consumer(&self) -> P {
+        self._consumer
+    }
+}
+
+pub(super) proof fn request_poll<P>(consumers: Seq<P>, index: usize) -> (tracked request: PollRequest<P>)
+    requires index < consumers.len(),
+    ensures request.consumer() == consumers[index as int],
+{
+    PollRequest { _consumer: consumers[index as int] }
 }
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn poll_single<T, S: SlotStorage<T>>(consumer: &mut Consumer<T, Single, S>)
-    -> ((result, observation): ObservedPoll<T, Consumer<T, Single, S>>)
+pub(super) fn poll_single<T, S: SlotStorage<T>>(
+    consumer: &mut Consumer<T, Single, S>,
+    _request: Tracked<PollRequest<Consumer<T, Single, S>>>,
+) -> ((result, observation): ObservedPoll<T, Consumer<T, Single, S>>)
+    requires _request@.consumer() == *old(consumer),
     ensures
         observation@ == (*old(consumer), result),
         *final(consumer) == *old(consumer),
@@ -111,8 +144,11 @@ pub(super) fn poll_single<T, S: SlotStorage<T>>(consumer: &mut Consumer<T, Singl
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn poll_multi<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S>)
-    -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
+pub(super) fn poll_multi<T, S: SlotStorage<T>>(
+    consumer: &Consumer<T, Multi, S>,
+    _request: Tracked<PollRequest<Consumer<T, Multi, S>>>,
+) -> ((result, observation): ObservedPoll<T, Consumer<T, Multi, S>>)
+    requires _request@.consumer() == *consumer,
     ensures observation@ == (*consumer, result),
 {
     let result = consumer.poll();
@@ -178,6 +214,34 @@ pub(super) fn offer_multi<T, S: SlotStorage<T>>(producer: &Producer<T, Multi, S>
 #[verifier::reject_recursive_types(C)]
 #[verifier::reject_recursive_types(S)]
 pub struct ExQueue<T, P: Role, C: Role, S: SlotStorage<T>>(Queue<T, P, C, S>);
+
+pub uninterp spec fn producer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
+    producer: Producer<T, P, S>,
+) -> Queue<T, P, C, S>;
+
+pub uninterp spec fn consumer_queue<T, P: Role, C: Role, S: SlotStorage<T>>(
+    consumer: Consumer<T, C, S>,
+) -> Queue<T, P, C, S>;
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn make_producer<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: &Queue<T, P, C, S>,
+) -> (producer: Producer<T, P, S>)
+    ensures producer_queue(producer) == *queue,
+{
+    queue.producer()
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn make_consumer<T, P: Role, C: Role, S: SlotStorage<T>>(
+    queue: &Queue<T, P, C, S>,
+) -> (consumer: Consumer<T, C, S>)
+    ensures consumer_queue(consumer) == *queue,
+{
+    queue.consumer()
+}
 
 pub uninterp spec fn queue_parameters<T, P: Role, C: Role, S: SlotStorage<T>>(
     queue: Queue<T, P, C, S>,

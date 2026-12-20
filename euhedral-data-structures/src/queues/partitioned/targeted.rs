@@ -1,8 +1,10 @@
 // verus: proven
 use super::super::partition_traversal::PartitionEvent;
-use super::drains::PartitionedConsumer;
+use super::drains::{PartitionedConsumer, no_stop};
 #[cfg(verus_keep_ghost)]
-use super::drains::current;
+use super::drains::{callbacks_ready, current};
+#[cfg(verus_keep_ghost)]
+use super::trusted::request_poll;
 use super::trusted::{drain_multi, drain_single, poll_multi, poll_single};
 use super::{Consumer, Multi, Single, SlotStorage};
 use vstd::prelude::*;
@@ -91,7 +93,8 @@ macro_rules! partition_access {
                 if index >= self.consumers.len() {
                     return (None, Ghost(None));
                 }
-                let (result, Ghost(polled)) = $poll(&$($borrow)? self.consumers[index]);
+                let tracked request = request_poll(self.consumer_partitions(), index);
+                let (result, Ghost(polled)) = $poll(&$($borrow)? self.consumers[index], Tracked(request));
                 proof { self.consumer_view(); }
                 (result, Ghost(Some((index, polled.0, polled.1))))
             }
@@ -131,9 +134,10 @@ macro_rules! partition_access {
             }
 
             #[inline]
-            fn drain_target<C, F>(self: $recv, index: usize, mut consume: C, mut stop: F, limit: u64)
-                -> ((result, observation): (Option<u64>, Ghost<CheckedDrainWithCallbacks<Consumer<T, $role, S>, C, F>>))
+            fn drain_target<C, F>(self: $recv, index: usize, mut consume: C, mut stop: Option<F>, limit: u64)
+                -> ((result, observation): (Option<u64>, Ghost<CheckedDrainWithCallbacks<Consumer<T, $role, S>, C, Option<F>>>))
                 where C: FnMut(T), F: FnMut(&T) -> bool,
+                requires index < $initial(self).consumer_partitions().len() ==> callbacks_ready::<T, C, F>(stop),
                 ensures
                     selected_drain($initial(self).consumer_partitions(), index, limit, result, selected_call(observation@)),
                     passed_callbacks(observation@, consume, stop),
@@ -184,6 +188,9 @@ macro_rules! partition_access {
             /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.
             #[verus_spec(result =>
                 with -> observation: Ghost<Option<(usize, PartitionEvent<Consumer<T, $role, S>>)>>
+                requires
+                    partition >= $initial(self).consumer_partitions().len() ||
+                        (forall|c: C, value: T| #[trigger] call_requires(c, (value,))),
                 ensures
                     selected_drain($initial(self).consumer_partitions(), partition, limit, result, observation@),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
@@ -192,7 +199,8 @@ macro_rules! partition_access {
             pub fn drain_partition<C: FnMut(T)>(self: $recv, partition: usize, consume: C, limit: u64)
                 -> Option<u64>
             {
-                let (result, _observation) = self.drain_target(partition, consume, |_: &T| false, limit);
+                let (result, _observation) = self.drain_target(partition, consume, no_stop(|_: &T| false), limit);
+                proof! { assert(passed_callbacks(_observation@, consume, None)); }
                 proof_decl! { let ghost call = selected_call(_observation@); }
                 proof_with! { |= Ghost(call) }
                 result
@@ -200,10 +208,12 @@ macro_rules! partition_access {
 
             /// [`drain_partition`](Self::drain_partition) with a stop condition.
             #[verus_spec(result =>
-                with -> observation: Ghost<CheckedDrainWithCallbacks<Consumer<T, $role, S>, C, F>>
+                with -> observation: Ghost<CheckedDrainWithCallbacks<Consumer<T, $role, S>, C, Option<F>>>
+                requires
+                    partition >= $initial(self).consumer_partitions().len() || callbacks_ready::<T, C, F>(Some(stop)),
                 ensures
                     selected_drain($initial(self).consumer_partitions(), partition, limit, result, selected_call(observation@)),
-                    passed_callbacks(observation@, consume, stop),
+                    passed_callbacks(observation@, consume, Some(stop)),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
             )]
             #[inline]
@@ -211,7 +221,7 @@ macro_rules! partition_access {
                 -> Option<u64>
                 where C: FnMut(T), F: FnMut(&T) -> bool,
             {
-                let (result, _observation) = self.drain_target(partition, consume, stop, limit);
+                let (result, _observation) = self.drain_target(partition, consume, Some(stop), limit);
                 proof_with! { |= _observation }
                 result
             }

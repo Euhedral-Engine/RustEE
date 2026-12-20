@@ -41,20 +41,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     ) -> impl ExactSizeIterator<Item = &Queue<T, P, C, S>> + DoubleEndedIterator {
         self.configured_iter()
     }
-
-    /// A producer for every partition. For a [`Single`] producer this takes every partition's role.
-    pub fn producer(&self) -> PartitionedProducer<T, P, S> {
-        PartitionedProducer {
-            producers: self.queues.iter().map(Queue::producer).collect(),
-        }
-    }
-
-    /// A consumer for every partition. For a [`Single`] consumer this takes every partition's role.
-    pub fn consumer(&self) -> PartitionedConsumer<T, C, S> {
-        PartitionedConsumer {
-            consumers: self.queues.iter().map(Queue::consumer).collect(),
-        }
-    }
 }
 
 impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {

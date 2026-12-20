@@ -190,15 +190,16 @@ last ring, allocation only on growth, and release of retired rings.
 ## Partitioned queues
 
 The [partition table](src/queues/partitioned/layout.rs) creates the requested
-number of partitions, visits them in configuration order, and selects a
-queue for each checked size and emptiness query. A missing partition makes
+number of partitions with the requested chunk and pool parameters. It acquires
+producer and consumer handles in configuration order and selects a queue for
+each checked size and emptiness query. A missing partition makes
 no lower-level call.
 
 The [producer entry points](src/queues/partitioned/producers.rs) select the
 named partition or map the supplied seed to the partition range. A named
 offer to an invalid partition returns the original item with no dispatch.
 An offer without a seed uses the queue's thread-local random source. The
-ghost observation records the actual selected producer and input.
+ghost observation records the actual selected producer, input, and returned result.
 
 The [public drain methods](src/queues/partitioned/drains.rs) pass the
 requested start and limit into the [traversal](src/queues/partition_traversal.rs).
@@ -210,12 +211,15 @@ budget is spent or every partition has been visited. The
 prove that each observation records the particular consumer selected,
 the budget it received, and the count it returned. The callback trace
 starts with the supplied callbacks and passes the resulting callback
-state to the next partition. They use the
+state to the next partition. The wrappers require the supplied callback
+preconditions before invoking a concurrent drain. Calls without a predicate
+select the underlying drain operation with no stop. They use the
 [concurrent queue dependency](src/queues/partitioned/trusted.rs).
 
 A [targeted drain](src/queues/partitioned/targeted.rs) records the actual
 consumer, requested budget, and callback arguments sent to that consumer.
-Poll records each attempt and returns the first successful result. Checked
+Poll records each attempt and returns the first successful result. A poll
+request is created only for an in-range partition and consumed by its poll. Checked
 poll, peek, clear, and targeted drain calls refuse an absent partition before
 dispatch. A queue-wide single-consumer peek checks in order and reads again
 from the first partition that reported a value. A multi-consumer peek passes
@@ -229,12 +233,15 @@ refusal, the guard releases precisely the acquired prefix without dispatching
 a clear. The guard also releases those claims during unwinding. Its
 [concurrent boundary](src/queues/queue/consumer_claims/trusted.rs) supplies
 the linear claim from a successful atomic acquisition, releases the
-corresponding claim, and drains one queue under that exclusive claim.
+corresponding claim, and drains one queue under that exclusive claim. The
+proof records releases and discards at those operations and checks their
+complete ordered sequences. Recording a discard requires a full claim set.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the
 same slots. The concurrent queue still owns FIFO within
-each partition, each delivery's identity, stop behavior, and role release.
+each partition, each delivery's identity, the callback's observed result and
+state, and role release.
 Those operations and partial acquisition rollback remain covered by the
 [partitioned queue tests](tests/partitioned_queues.rs) pending the concurrent
 queue proofs.

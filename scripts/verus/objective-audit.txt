@@ -4,9 +4,11 @@ euhedral-data-structures/src/queues/partitioned/trusted.rs ExConsumer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExProducer objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExQueue objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExTaggedSlot objective
+euhedral-data-structures/src/queues/partitioned/trusted.rs PollRequest objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs PrefixDrain objective
 euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Claim objective
+euhedral-data-structures/src/queues/queue/consumer_claims/trusted.rs Progress objective
 euhedral-weak-memory/src/atomic_weak.rs AtomicHistory objective
 euhedral-weak-memory/src/atomic_weak.rs AtomicPointsTo objective
 euhedral-weak-memory/src/atomic_weak.rs LoadData objective

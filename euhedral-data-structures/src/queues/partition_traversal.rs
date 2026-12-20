@@ -67,12 +67,15 @@ pub(crate) trait PartitionDrain {
 
     spec fn partitions(&self) -> Seq<Self::Partition>;
     spec fn callbacks(&self) -> Self::Callbacks;
+    #[verifier::prophetic]
+    spec fn ready(&self) -> bool;
 
     fn take_partition(&mut self, partition: usize, limit: u64)
         -> ((count, observation, callbacks): PartitionResult<Self::Partition, Self::Callbacks>)
-        requires partition < old(self).partitions().len(),
+        requires partition < old(self).partitions().len(), old(self).ready(),
         ensures
             final(self).partitions() == old(self).partitions(),
+            final(self).ready(),
             observation@ == (old(self).partitions()[partition as int], limit, count),
             callbacks@ == (old(self).callbacks(), final(self).callbacks()),
             count <= limit;
@@ -85,7 +88,7 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     start_partition: usize,
     limit: u64,
 ) -> ((total, trace): TraversalResult<D::Partition, D::Callbacks>)
-    requires partitions > 0, partitions == old(drain).partitions().len(),
+    requires partitions > 0, partitions == old(drain).partitions().len(), old(drain).ready(),
     ensures
         drain_visits(trace@.0, partitions, start_partition % partitions, limit, total),
         visits_select(trace@.0, old(drain).partitions()),
@@ -118,6 +121,7 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             configured.len() == partitions,
             visits_select(visits, configured),
             initial == old(drain).callbacks(),
+            drain.ready(),
             callbacks.len() == visits.len(),
             callback_handoffs(callbacks, initial, drain.callbacks()),
         decreases partitions - visited,
