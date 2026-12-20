@@ -73,7 +73,7 @@ vstd/seq.rs SeqInner objective
 vstd/seq.rs Seq objective
 vstd/set.rs Set objective
 vstd/shared.rs Shared objective
-vstd/simple_pptr.rs PointsTo negative
+vstd/simple_pptr.rs PointsTo contains-negative
 vstd/state_machine_internal.rs NoCopy objective
 vstd/state_machine_internal.rs SyncSendIfSyncSend objective
 vstd/std_specs/alloc.rs ExGlobal objective

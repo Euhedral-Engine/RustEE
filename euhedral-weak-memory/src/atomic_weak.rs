@@ -504,7 +504,7 @@ mod weak_atomic_types {
                     up.store_message_view,
                 )
             },
-            _ => false,  // SeqCst ordering not allowed
+            _ => false,
         }
     }
 
@@ -536,7 +536,7 @@ mod weak_atomic_types {
                 up.load_timestamp,
                 up.load_message_view,
             ),
-            _ => false,  // SeqCst ordering not allowed
+            _ => false,
         }
     }
 

@@ -8,12 +8,13 @@ lists those types in vstd and in every workspace crate and compares them with sc
 one line per type: `<scope>/<file> <Name> <class>`, class `negative` (a negative impl in objective_auto.rs names
 it), `contains-negative` (holds a negative type, so is not objective through the auto-trait rule) or `objective`
 (reviewed: it holds nothing that depends on a thread's view). A type that is not listed, a listed type that is gone and a
-`negative` claim without a negative impl all fail. So does an `Objective` impl written by hand outside
+`negative` claim without a negative impl all fail. Each `contains-negative` claim must have a Rust type check
+in objective_auto/verus/exclusions.rs. The audit also rejects an `Objective` impl written by hand outside
 euhedral-weak-memory/src, under its own name or a renamed import (`use ...::Objective as X; unsafe impl X for T {}`):
 other crates get `Objective` only from `objective_tokens!`.
 
-Usage: objective_audit.py [--propose]   (--propose prints the lines for unlisted types, classified by a heuristic that a
-reviewer then checks). vstd's source is found in the cargo registry (CARGO_HOME, else ~/.cargo).
+Usage: objective_audit.py [--propose]   (--propose prints lines for unlisted types for review).
+vstd's source is found in the cargo registry (CARGO_HOME, else ~/.cargo).
 """
 
 import os
@@ -24,6 +25,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 LIST = ROOT / "scripts" / "verus" / "objective-audit.txt"
 NEGATIVES = ROOT / "euhedral-weak-memory" / "src" / "objective_auto.rs"
+INHERITED = NEGATIVES.with_suffix("") / "verus" / "exclusions.rs"
 VSTD_VERSION = re.search(r'vstd = "=([^"]+)"', (ROOT / "euhedral-weak-memory" / "Cargo.toml").read_text()).group(1)
 ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(tracked|ghost)\s+)?(struct|enum)\s+(\w+)")
 SKIP_DIRS = {"target", "probes", ".git", "node_modules"}
@@ -43,7 +45,7 @@ def vstd_dir():
 
 
 def items(path):
-    """(Name, text of the item up to the next blank line) of each tracked, ghost or external_body type in a file."""
+    """The names of tracked, ghost or external_body types in a file."""
     lines = strip_comments(path.read_text(errors="replace")).splitlines()
     for i, line in enumerate(lines):
         found = ITEM.match(line)
@@ -56,25 +58,20 @@ def items(path):
             attrs.append(back)
         external = any("external_body" in a for a in attrs)
         if found.group(1) or external:
-            body = []
-            for later in lines[i:i + 40]:
-                if not later.strip() and body:
-                    break
-                body.append(later)
-            yield found.group(3), "\n".join(body)
+            yield found.group(3)
 
 
 def scan():
-    """{(scope/relative file, name): body} for vstd and every workspace crate."""
-    found = {}
+    """The (scope/relative file, name) pairs for vstd and every workspace crate."""
+    found = set()
     roots = [("vstd", vstd_dir())] + [(d.name, d) for d in sorted(ROOT.glob("euhedral-*")) if d.is_dir()]
     for scope, root in roots:
         for path in sorted(root.rglob("*.rs")):
             rel = path.relative_to(root)
             if SKIP_DIRS & set(rel.parts):
                 continue
-            for name, body in items(path):
-                found[(f"{scope}/{rel.as_posix()}", name)] = body
+            for name in items(path):
+                found.add((f"{scope}/{rel.as_posix()}", name))
     return found
 
 
@@ -102,10 +99,46 @@ def hand_impls():
     return found
 
 
-def negative_names():
-    """The last path segment of each type with a negative `Objective` impl in objective_auto.rs."""
-    text = strip_comments(NEGATIVES.read_text())
-    return {m.group(1) for m in re.finditer(r"impl(?:<[^>]*>)?\s+!Objective\s+for\s+(?:[\w:]+::)?(\w+)", text)}
+def exclusion_paths(text, pattern):
+    """Qualified identities of direct negative impls or inherited type checks."""
+    paths = set()
+    for path in re.findall(pattern, strip_comments(text)):
+        path = path.removeprefix("::")
+        if path.startswith("crate::"):
+            path = "euhedral_weak_memory::" + path.removeprefix("crate::")
+        paths.add(path)
+    return paths
+
+
+def direct_exclusions(text):
+    return exclusion_paths(text, r"\bimpl(?:\s*<[^>]*>)?\s+!Objective\s+for\s+([\w:]+)")
+
+
+def inherited_exclusions(text):
+    return exclusion_paths(text, r"\blet _ = <([\w:]+)(?:<[^;]*>)? as AmbiguousIfObjective<_>>::check;")
+
+
+def qualified_name(key):
+    """Rust path for an inventory entry in the source layout."""
+    file, name = key
+    scope, *modules, leaf = pathlib.PurePosixPath(file).with_suffix("").parts
+    if modules and modules[0] == "src":
+        modules.pop(0)
+    if leaf not in {"lib", "mod"}:
+        modules.append(leaf)
+    return "::".join([scope.replace("-", "_"), *modules, name])
+
+
+def exclusion_problems(listed, direct, inherited):
+    for kind, checked, evidence in [
+        ("negative", direct, "negative impl"),
+        ("contains-negative", inherited, "inherited type check"),
+    ]:
+        claimed = {qualified_name(key) for key, value in listed.items() if value == kind}
+        for name in sorted(claimed - checked):
+            yield f"{name} is listed `{kind}` but has no {evidence}"
+        for name in sorted(checked - claimed):
+            yield f"{name} is missing a `{kind}` entry for its {evidence}"
 
 
 def read_list():
@@ -120,33 +153,37 @@ def read_list():
     return entries
 
 
-def propose(key, body, negatives, known):
-    name = key[1]
-    if name in negatives:
+def propose(key, direct, inherited):
+    name = qualified_name(key)
+    if name in direct:
         return "negative"
-    if any(re.search(rf"\b{n}\b", body) for n in negatives | {k[1] for k, c in known.items() if c != "objective"}):
+    if name in inherited:
         return "contains-negative"
     return "objective"
 
 
 def main(argv):
-    found, listed, negatives = scan(), read_list(), negative_names()
+    found, listed = scan(), read_list()
+    objective_source = NEGATIVES.read_text()
+    direct = direct_exclusions(objective_source)
+    inherited_path = INHERITED.relative_to(NEGATIVES.parent).as_posix()
+    inherited_module = f'#[path = "{inherited_path}"]\nmod exclusions;'
+    inherited = set()
+    if inherited_module in strip_comments(objective_source):
+        inherited = inherited_exclusions(INHERITED.read_text())
+    missing = sorted(found - listed.keys())
+    if "--propose" in argv:
+        for key in missing:
+            print(f"{key[0]} {key[1]} {propose(key, direct, inherited)}")
+        return 0
     problems = []
-    for key in sorted(found.keys() - listed.keys()):
-        problems.append(f"not classified: {key[0]} {key[1]} {propose(key, found[key], negatives, listed)}  (proposed)")
-    for key in sorted(listed.keys() - found.keys()):
+    for key in missing:
+        problems.append(f"not classified: {key[0]} {key[1]} {propose(key, direct, inherited)}  (proposed)")
+    for key in sorted(listed.keys() - found):
         problems.append(f"listed but not found: {key[0]} {key[1]}")
-    claimed = {k[1] for k, c in listed.items() if c == "negative"}
-    for name in sorted(claimed - negatives):
-        problems.append(f"{name} is listed `negative` but objective_auto.rs has no negative impl for it")
-    for name in sorted(negatives - claimed):
-        problems.append(f"objective_auto.rs has a negative impl for {name} that no entry lists as `negative`")
+    problems.extend(exclusion_problems(listed, direct, inherited))
     for place in hand_impls():
         problems.append(f"{place}: an `Objective` impl written by hand; use `objective_tokens!`")
-    if "--propose" in argv:
-        for key in sorted(found.keys() - listed.keys()):
-            print(f"{key[0]} {key[1]} {propose(key, found[key], negatives, listed)}")
-        return 0
     for p in problems:
         print(p)
     print(f"{len(found)} types found, {len(listed)} listed, {len(problems)} problems")

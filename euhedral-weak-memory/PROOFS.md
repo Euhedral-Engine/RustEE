@@ -31,9 +31,37 @@ operation can read and how it changes a thread's view. For `SeqCst`, the proof u
 only the corresponding acquire and release guarantees. It makes no use of a single
 global order of sequentially consistent operations.
 
-The model assumes RC11's restriction on load buffering. On AArch64, rustc and LLVM
-do not guarantee that restriction. Proofs involving relaxed accesses on that target
-depend on this assumption.
+**Initialization and access.** The gpfsl rules `AtomicPtsTo_CON_from_na` and
+`AtomicPtsTo_CON_from_na_rel` in `atomic_preds.v` start the concurrent history from
+an initialized location. The access rules need an observed history fragment and
+authority over the concurrent history. The Rust specifications assume that a live,
+safely initialized reference carries an observation of the initial write and its
+view for the lifetime of that atomic. They also assume that `AtomicPointsTo` holds
+exclusive history authority at a hidden view. A load or failed compare-exchange
+leaves the history intact while that hidden view can grow. Shared borrows of the
+token assume that this bookkeeping can be serialized while exclusive mutation is
+excluded. The Rust reference and borrowing interpretation is a manual assumption.
+
+**Updates.** Dang's thesis *Scaling Up Relaxed Memory Verification with Separation
+Logics* (Definition 3.22, OM-UPDATE) and gpfsl's `AtomicSeen_CON_CAS_int` support the
+successful compare-exchange history rule. At the event level, a native
+read-modify-write reads an old value and writes its operation's result at the same
+location in one step. This uses the successful compare-exchange rule with that old
+value as the expected value and the operation's result as the desired value. The
+event keeps its ordering, reads-from edge, and place in modification order. The
+gpfsl `AtomicSeen_CON_XCHG_aux_int` rule describes an exchange loop with a
+preliminary load. The native update relies on the event correspondence and the
+primitive's value semantics, including wrapping arithmetic modulo `2^width`
+and min/max comparisons with the type's signedness.
+
+A spurious weak compare-exchange failure, including one that reads the expected
+value, is a load under the failure ordering. It follows the AT-READ-SN or
+AT-READ-SN-ACQ rule (Dang, Figure 10.3).
+
+**Target assumption.** The model relies on RC11's requirement that program order and
+reads-from together are acyclic (Dang, Definition 2.14). On AArch64, rustc and LLVM
+do not guarantee the resulting restriction on load buffering. Proofs involving
+relaxed accesses on that target depend on this assumption.
 
 **Views and permissions.** The proof relies on the view axioms and on the
 [`Objective` implementations](src/thread_view.rs) and [auto trait](src/objective_auto.rs)
@@ -44,7 +72,8 @@ as proof state because a reader must establish that view before using the permis
 For a state machine, [`objective_tokens!`](src/objective.rs) asks the Rust compiler to
 check both the state and the instance before marking the named tokens as objective.
 The [audit list](../scripts/verus/objective-audit.txt) records the classifications
-that reviewers have approved.
+that reviewers have approved. It matches direct exclusions by qualified type name.
+Verus builds also compile a Rust trait check for each inherited exclusion.
 
 ## What the probes test
 

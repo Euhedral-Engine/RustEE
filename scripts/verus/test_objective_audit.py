@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of objective_audit.py's search for hand-written `Objective` impls."""
+"""Tests of objective_audit.py's classification and impl checks."""
 
 import pathlib
 import sys
@@ -7,6 +7,43 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import objective_audit  # noqa: E402
+
+
+class ExclusionClassifications(unittest.TestCase):
+    def test_distinct_permissions_require_their_own_negative_impl(self):
+        raw = ("vstd/raw_ptr.rs", "PointsTo")
+        cell = ("vstd/cell/pcell.rs", "PointsTo")
+        direct = objective_audit.direct_exclusions(
+            "impl<T> !Objective for vstd::raw_ptr::PointsTo<T> {}"
+        )
+        listed = {raw: "negative", cell: "negative"}
+        self.assertEqual(
+            list(objective_audit.exclusion_problems(listed, direct, set())),
+            ["vstd::cell::pcell::PointsTo is listed `negative` but has no negative impl"],
+        )
+
+    def test_inherited_exclusion_requires_its_own_type_check(self):
+        raw = ("vstd/raw_ptr.rs", "PointsTo")
+        wrapper = ("vstd/simple_pptr.rs", "PointsTo")
+        direct = objective_audit.direct_exclusions(
+            "impl<T> !Objective for vstd::raw_ptr::PointsTo<T> {}"
+        )
+        check = "let _ = <vstd::simple_pptr::PointsTo<()> as AmbiguousIfObjective<_>>::check;"
+        inherited = objective_audit.inherited_exclusions(check)
+        listed = {raw: "negative", wrapper: "contains-negative"}
+        self.assertEqual(list(objective_audit.exclusion_problems(listed, direct, inherited)), [])
+        self.assertEqual(
+            list(objective_audit.exclusion_problems(listed, direct, set())),
+            ["vstd::simple_pptr::PointsTo is listed `contains-negative` but has no inherited type check"],
+        )
+        direct_only = {raw: "negative", wrapper: "negative"}
+        self.assertEqual(
+            list(objective_audit.exclusion_problems(direct_only, direct, inherited)),
+            [
+                "vstd::simple_pptr::PointsTo is listed `negative` but has no negative impl",
+                "vstd::simple_pptr::PointsTo is missing a `contains-negative` entry for its inherited type check",
+            ],
+        )
 
 
 class HandWrittenImpls(unittest.TestCase):
