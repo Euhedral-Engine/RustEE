@@ -701,6 +701,9 @@ impl Iterator for U32SlotMapIter<'_> {
 
     #[inline]
     fn size_hint(&self) -> (hint: (usize, Option<usize>))
+        ensures
+            hint == (self.reported_len(), Some(self.reported_len())),
+            self.verified_source() ==> hint.0 == self.slot_entries().len(),
     {
         proof { use_type_invariant(self); }
         (self.remaining, Some(self.remaining))
