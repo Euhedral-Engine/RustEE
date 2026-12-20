@@ -1244,3 +1244,73 @@ fn per_origin_cap_evicts_oldest_idle_mux_when_no_idle_h1_exists() {
     assert_eq!(pool.retire_mux(id3), Some(30));
     assert_eq!(pool.total_connections(), 0);
 }
+
+#[test]
+fn pool_wake_chooses_the_oldest_eligible_origin_and_skips_canceled_waiters() {
+    let config = PoolConfig {
+        max_total_connections: 2,
+        max_connections_per_origin: 1,
+        max_total_idle: 2,
+        max_idle_per_origin: 1,
+        ..PoolConfig::default()
+    };
+    let origin = |host| key(Scheme::Http, host, None, 0, AlpnPreference::Http1Only);
+    let blocked = origin("blocked.test");
+    let victim = origin("idle.test");
+    let old = origin("old.test");
+    let young = origin("young.test");
+    let now = Instant::now();
+    let mut pool = ConnectionPool::<u32, u32>::new(config).unwrap();
+    let H1AcquireOutcome::ConnectNew(blocking) = pool.acquire_h1(&blocked, now, |_| false, |_| {})
+    else {
+        panic!("expected the blocking connection permit");
+    };
+    let H1AcquireOutcome::ConnectNew(idle) = pool.acquire_h1(&victim, now, |_| false, |_| {})
+    else {
+        panic!("expected the idle connection permit");
+    };
+    let active = pool.activate_h1(idle, 7, now).unwrap();
+    pool.release_h1(active.into_clean_idle(true, true, true, true).unwrap(), now)
+        .unwrap();
+    pool.enqueue_waiter(&blocked, 1).unwrap();
+    let canceled = pool.enqueue_waiter(&young, 2).unwrap();
+    pool.enqueue_waiter(&old, 3).unwrap();
+    pool.enqueue_waiter(&young, 4).unwrap();
+    assert_eq!(pool.cancel_waiter(canceled), Some(2));
+    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), Some(3));
+    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), Some(4));
+    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), None);
+    pool.abort_connect(blocking).unwrap();
+    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), Some(1));
+    assert_eq!(pool.pop_oldest_eligible_waiter(&victim), None);
+}
+
+#[test]
+fn bounded_origin_index_reuses_its_capacity_during_key_churn() {
+    const LIMIT: usize = 64;
+    let mut pool = ConnectionPool::<(), usize>::new(PoolConfig {
+        max_origins: Some(LIMIT),
+        ..PoolConfig::default()
+    })
+    .unwrap();
+    let capacity = pool.origin_index.capacity();
+    let origin = |i| {
+        key(
+            Scheme::Http,
+            &format!("origin-{i}.test"),
+            None,
+            0,
+            AlpnPreference::Http1Only,
+        )
+    };
+    for i in 0..LIMIT {
+        pool.enqueue_waiter(&origin(i), i).unwrap();
+    }
+    for i in LIMIT..2048 {
+        assert_eq!(pool.pop_next_waiter(&origin(i - LIMIT)), Some(i - LIMIT));
+        pool.enqueue_waiter(&origin(i), i).unwrap();
+        assert_eq!(pool.origin_index.len(), LIMIT);
+        assert!(pool.origin_index.capacity() <= capacity);
+    }
+    assert_eq!(pool.pop_next_waiter(&origin(2047)), Some(2047));
+}

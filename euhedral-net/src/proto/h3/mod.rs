@@ -291,6 +291,8 @@ pub enum H3ConfigError {
     ZeroMaxHeaderCount,
     /// `max_connections` was `0`.
     ZeroMaxConnections,
+    /// `max_tracked_streams` was set to `Some(0)`.
+    ZeroMaxTrackedStreams,
     /// `initial_stream_recv_credit_bytes` was `0`.
     ZeroInitialStreamRecvCredit,
     /// The configured stream storage could not be reserved.
@@ -307,6 +309,7 @@ impl fmt::Display for H3ConfigError {
             }
             Self::ZeroMaxHeaderCount => f.write_str("max_header_count must be > 0, got 0"),
             Self::ZeroMaxConnections => f.write_str("max_connections must be > 0, got 0"),
+            Self::ZeroMaxTrackedStreams => f.write_str("max_tracked_streams must be > 0 when set"),
             Self::ZeroInitialStreamRecvCredit => {
                 f.write_str("initial_stream_recv_credit_bytes must be > 0, got 0")
             }
@@ -410,6 +413,9 @@ impl H3Config {
         if self.max_connections == 0 {
             return Err(H3ConfigError::ZeroMaxConnections);
         }
+        if self.max_tracked_streams == Some(0) {
+            return Err(H3ConfigError::ZeroMaxTrackedStreams);
+        }
         if self.initial_stream_recv_credit_bytes == 0 {
             return Err(H3ConfigError::ZeroInitialStreamRecvCredit);
         }
@@ -451,6 +457,8 @@ pub enum H3SendError {
     ConnectionClosed,
     /// Peer QUIC bidirectional stream concurrency limit exhausted.
     StreamsExhausted,
+    /// Local stream tracking storage is full or could not be reserved.
+    LocalStreamCapacity,
     /// Target stream does not exist or is closed.
     StreamNotFound(u64),
     /// Target stream cannot accept this operation in its current state.
@@ -638,8 +646,13 @@ impl H3Conn {
             streams
                 .reserve(limit)
                 .map_err(|_| H3ConfigError::StreamCapacity(limit))?;
+            // Leave room to recycle deleted buckets without growing a bounded index.
             stream_map
-                .try_reserve(limit)
+                .try_reserve(
+                    limit
+                        .checked_mul(2)
+                        .ok_or(H3ConfigError::StreamCapacity(limit))?,
+                )
                 .map_err(|_| H3ConfigError::StreamCapacity(limit))?;
         }
         let peer_control_parser = H3FrameParser::new(config.frame_parser_config())
@@ -776,7 +789,7 @@ impl H3Conn {
             return Err(H3SendError::InvalidStreamState(0));
         }
         if !self.reserve_stream_slot() {
-            return Err(H3SendError::StreamsExhausted);
+            return Err(H3SendError::LocalStreamCapacity);
         }
 
         self.ensure_critical_streams(quic);
@@ -807,7 +820,7 @@ impl H3Conn {
 
         let Ok(slot) = self.streams.insert(stream) else {
             self.reject_request_stream(quic, id);
-            return Err(H3SendError::StreamsExhausted);
+            return Err(H3SendError::LocalStreamCapacity);
         };
         self.stream_map.insert(id.into(), slot);
         self.flush_critical_streams(quic);
@@ -816,12 +829,12 @@ impl H3Conn {
     }
 
     fn reserve_stream_slot(&mut self) -> bool {
-        if self.streams.len() < self.streams.capacity() {
-            return true;
+        let slab_has_space = self.streams.len() < self.streams.capacity();
+        if !slab_has_space && self.config.max_tracked_streams.is_some() {
+            return false;
         }
-        self.config.max_tracked_streams.is_none()
-            && self.stream_map.try_reserve(1).is_ok()
-            && self.streams.reserve(1).is_ok()
+        self.stream_map.try_reserve(1).is_ok()
+            && (slab_has_space || self.streams.reserve(1).is_ok())
     }
 
     fn reject_request_stream(&mut self, quic: &mut QuinnConnection, id: StreamId) {

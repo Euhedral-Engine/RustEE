@@ -843,6 +843,7 @@ pub struct ConnectionPool<T, W = ()> {
     /// Global LRU list of all idle H1 entries across origins (front = oldest/LRU, back = newest).
     global_lru: ListHead,
     total_conns: usize,
+    waiter_count: usize,
     next_gen: u64,
 }
 
@@ -866,8 +867,13 @@ impl<T, W> ConnectionPool<T, W> {
             origins
                 .reserve(limit)
                 .map_err(|_| PoolConfigError::StorageCapacity(limit))?;
+            // Leave room to recycle deleted buckets without growing a bounded index.
             origin_index
-                .try_reserve(limit)
+                .try_reserve(
+                    limit
+                        .checked_mul(2)
+                        .ok_or(PoolConfigError::StorageCapacity(limit))?,
+                )
                 .map_err(|_| PoolConfigError::StorageCapacity(limit))?;
             spare_origins
                 .try_reserve_exact(limit)
@@ -882,6 +888,7 @@ impl<T, W> ConnectionPool<T, W> {
             idle_slab,
             global_lru: ListHead::new(),
             total_conns: 0,
+            waiter_count: 0,
             next_gen: 1,
         })
     }
@@ -1660,6 +1667,7 @@ impl<T, W> ConnectionPool<T, W> {
         };
         let seq = Self::alloc_gen(&mut self.next_gen);
         origin.waiters.push_back((seq, waiter));
+        self.waiter_count += 1;
         Ok(WaiterId {
             origin_id,
             origin_gen: origin.generation,
@@ -1670,14 +1678,51 @@ impl<T, W> ConnectionPool<T, W> {
     /// Pops the next queued acquire waiter for `key` in FIFO order, or returns `None` if empty.
     pub fn pop_next_waiter(&mut self, key: &PoolKey) -> Option<W> {
         let &origin_id = self.origin_index.get(key)?;
-        let popped = self
+        self.pop_origin_waiter(origin_id)
+    }
+
+    pub(crate) fn pop_oldest_eligible_waiter(&mut self, local: &PoolKey) -> Option<W> {
+        if self.waiter_count == 0 {
+            return None;
+        }
+        let global_room = self.total_conns < self.config.max_total_connections
+            || !self.global_lru.is_empty()
+            || self.origins.iter().any(|(_, origin)| {
+                origin
+                    .mux_slab
+                    .iter()
+                    .any(|(_, conn)| conn.active_streams == 0)
+            });
+        let oldest = self
             .origins
-            .get_mut(origin_id)?
-            .waiters
-            .pop_front()
-            .map(|(_, w)| w);
+            .iter()
+            .filter_map(|(origin_id, origin)| {
+                let &(seq, _) = origin.waiters.front()?;
+                let reusable = !origin.idle_h1.is_empty() || origin.mux_heap.peek().is_some();
+                let origin_room = origin.total_conns < self.config.max_connections_per_origin;
+                let origin_idle = !origin.idle_h1.is_empty()
+                    || (!origin_room
+                        && origin
+                            .mux_slab
+                            .iter()
+                            .any(|(_, conn)| conn.active_streams == 0));
+                let eligible = (reusable && (global_room || &origin.key == local))
+                    || (if origin_room {
+                        global_room
+                    } else {
+                        origin_idle
+                    });
+                eligible.then_some((origin_id, self.next_gen.wrapping_sub(seq)))
+            })
+            .max_by_key(|&(_, age)| age)?;
+        self.pop_origin_waiter(oldest.0)
+    }
+
+    fn pop_origin_waiter(&mut self, origin_id: usize) -> Option<W> {
+        let (_, waiter) = self.origins.get_mut(origin_id)?.waiters.pop_front()?;
+        self.waiter_count -= 1;
         self.cleanup_origin_if_empty(origin_id);
-        popped
+        Some(waiter)
     }
 
     /// Removes and returns a specific queued waiter identified by `waiter_id`, or `None` if already
@@ -1692,6 +1737,7 @@ impl<T, W> ConnectionPool<T, W> {
             .iter()
             .position(|(seq, _)| *seq == waiter_id.seq)?;
         let (_, waiter) = origin.waiters.remove(pos)?;
+        self.waiter_count -= 1;
         self.cleanup_origin_if_empty(waiter_id.origin_id);
         Some(waiter)
     }
@@ -1765,9 +1811,9 @@ impl<T, W> ConnectionPool<T, W> {
             if self.config.max_origins.is_some() {
                 return None;
             }
-            self.origin_index.try_reserve(1).ok()?;
             self.origins.reserve(1).ok()?;
         }
+        self.origin_index.try_reserve(1).ok()?;
         let mut origin = if let Some(mut spare) = self.spare_origins.pop() {
             spare.key = key.clone();
             spare

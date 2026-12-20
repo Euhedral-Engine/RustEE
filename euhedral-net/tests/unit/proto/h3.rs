@@ -227,7 +227,7 @@ fn bounded_h3_stream_admission_reuses_a_slot_without_consuming_a_stream_id() {
             &mut client_events,
             &mut client_transmits
         ),
-        Err(H3SendError::StreamsExhausted),
+        Err(H3SendError::LocalStreamCapacity),
     );
     client
         .reset_stream(
@@ -3313,4 +3313,39 @@ fn stream_cancellation_suppressed_when_recv_finished_or_dynamic_table_disabled()
             "expected zero QPACK decoder bytes when qpack_max_table_capacity == 0, got {read_res:?}"
         );
     }
+}
+
+#[test]
+fn bounded_h3_stream_index_reuses_capacity_during_stream_churn() {
+    use super::{H3Conn, H3Stream};
+    use quinn_proto::{Side, StreamId};
+
+    const LIMIT: u64 = 64;
+    let config = H3Config {
+        max_tracked_streams: Some(LIMIT as usize),
+        ..H3Config::default()
+    };
+    let mut conn = H3Conn::new(H3Role::Client, config.clone()).unwrap();
+    let capacity = conn.stream_map.capacity();
+    let stream_id = |idx| StreamId::new(Side::Client, Dir::Bi, idx);
+    for index in 0..2048 {
+        if index >= LIMIT {
+            conn.remove_stream(stream_id(index - LIMIT));
+        }
+        assert!(conn.reserve_stream_slot());
+        let id = stream_id(index);
+        let stream = H3Stream::new(
+            id,
+            config.frame_parser_config(),
+            config.initial_stream_recv_credit_bytes,
+            false,
+            false,
+        );
+        let slot = conn.streams.insert(stream).ok().unwrap();
+        conn.stream_map.insert(u64::from(id), slot);
+        assert!(conn.stream_map.capacity() <= capacity);
+        assert_eq!(conn.stream_map.get(&u64::from(id)), Some(&slot));
+    }
+    assert_eq!(conn.stream_map.len(), LIMIT as usize);
+    assert!(!conn.reserve_stream_slot());
 }

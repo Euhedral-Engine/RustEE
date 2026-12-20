@@ -497,6 +497,7 @@ fn client_coordinator_pull_retains_peeked_and_request_drains_ordered_and_unorder
 struct ErrorCountingHandler {
     stopped_errors: Arc<AtomicUsize>,
     other_errors: Arc<AtomicUsize>,
+    expect_timer_capacity: bool,
 }
 
 impl ClientResponseHandler for ErrorCountingHandler {
@@ -525,6 +526,12 @@ impl ClientResponseHandler for ErrorCountingHandler {
     }
 
     fn on_error(&mut self, error: NetError) {
+        if self.expect_timer_capacity {
+            assert!(
+                matches!(error, NetError::TimerCapacity),
+                "expected TimerCapacity, got {error:?}"
+            );
+        }
         if matches!(error, NetError::ClientStopped) {
             self.stopped_errors.fetch_add(1, Ordering::AcqRel);
         } else {
@@ -538,6 +545,22 @@ fn make_pending_call(
     addr: SocketAddr,
     stopped_errors: Arc<AtomicUsize>,
     other_errors: Arc<AtomicUsize>,
+) -> CallState {
+    make_pending_call_with_handler(
+        call_id,
+        addr,
+        ErrorCountingHandler {
+            stopped_errors,
+            other_errors,
+            expect_timer_capacity: false,
+        },
+    )
+}
+
+fn make_pending_call_with_handler(
+    call_id: u64,
+    addr: SocketAddr,
+    handler: ErrorCountingHandler,
 ) -> CallState {
     use crate::message::{Authority, Method};
     use std::time::Instant;
@@ -563,15 +586,7 @@ fn make_pending_call(
         outbound_rx: None,
         byte_budget: None,
         conn_info: None,
-        delivery: direct_delivery(
-            ErrorCountingHandler {
-                stopped_errors,
-                other_errors,
-            },
-            call_id ^ 0x55AA,
-            kill,
-            cancel,
-        ),
+        delivery: direct_delivery(handler, call_id ^ 0x55AA, kill, cancel),
         started_at: Instant::now(),
         deadline_at: None,
         attempt: 1,
@@ -678,6 +693,7 @@ fn timer_test_request(
     call_id: u64,
     deadline: Option<Duration>,
     errors: Arc<AtomicUsize>,
+    expect_timer_capacity: bool,
 ) -> NewCallRequest {
     let addr = SocketAddr::from(([127, 0, 0, 1], 80));
     let CallState {
@@ -688,7 +704,15 @@ fn timer_test_request(
         cancel_handle,
         delivery,
         ..
-    } = make_pending_call(call_id, addr, Arc::new(AtomicUsize::new(0)), errors);
+    } = make_pending_call_with_handler(
+        call_id,
+        addr,
+        ErrorCountingHandler {
+            stopped_errors: Arc::default(),
+            other_errors: errors,
+            expect_timer_capacity,
+        },
+    );
     NewCallRequest {
         call_id,
         method,
@@ -723,14 +747,17 @@ fn an_admitted_call_keeps_its_unarmed_retry_slot_until_terminal() {
         };
         coord.on_start_call(
             &mut state,
-            timer_test_request(1, deadline, Arc::new(AtomicUsize::new(0))),
+            timer_test_request(1, deadline, Arc::new(AtomicUsize::new(0)), false),
         );
         assert!(matches!(
             state.pending_calls[&1].phase,
             PendingPhase::WaitingForPool { .. }
         ));
         assert_eq!(state.reserved_timer_slots, 2);
-        coord.on_start_call(&mut state, timer_test_request(2, None, Arc::clone(&denied)));
+        coord.on_start_call(
+            &mut state,
+            timer_test_request(2, None, Arc::clone(&denied), true),
+        );
         assert!(!state.pending_calls.contains_key(&2));
         assert_eq!(coord.counters.calls_started(), 1);
         assert_eq!(state.pool.total_connections(), 1);
@@ -739,7 +766,7 @@ fn an_admitted_call_keeps_its_unarmed_retry_slot_until_terminal() {
         assert_eq!(state.reserved_timer_slots, 0);
         coord.on_start_call(
             &mut state,
-            timer_test_request(3, deadline, Arc::new(AtomicUsize::new(0))),
+            timer_test_request(3, deadline, Arc::new(AtomicUsize::new(0)), false),
         );
         assert!(matches!(
             state.pending_calls[&3].phase,
@@ -774,7 +801,12 @@ fn check_streaming_call_timer_admission<P: RetryPolicy>(
     let (coord, rx, key) = timer_test_coordinator(retry_policy, timer_limit);
     let errors = Arc::new(AtomicUsize::new(0));
     let call_id = 1;
-    let mut req = timer_test_request(call_id, Some(Duration::from_secs(32)), Arc::clone(&errors));
+    let mut req = timer_test_request(
+        call_id,
+        Some(Duration::from_secs(32)),
+        Arc::clone(&errors),
+        !accepted,
+    );
     req.method = CommunicationMethod::Bidi;
     req.options = req.options.with_redirect(RedirectConfig {
         max_redirects,
@@ -1322,6 +1354,7 @@ fn intake_guard_delays_stop_finish_until_in_flight_submitter_leaves() {
         ErrorCountingHandler {
             stopped_errors: Arc::clone(&stopped_errors),
             other_errors: Arc::clone(&other_errors),
+            expect_timer_capacity: false,
         },
         0x7777,
         kill,
@@ -1715,10 +1748,10 @@ fn quic_endpoint_exited_cleans_up_residual_permits_conns_and_routes() {
 }
 
 #[cfg(feature = "http3")]
-struct QuicPreflightRig {
-    coord: Arc<ClientCoordinator<NoRetryPolicy>>,
+struct QuicPreflightRig<P: RetryPolicy = NoRetryPolicy> {
+    coord: Arc<ClientCoordinator<P>>,
     coord_rx: Arc<TestReceiver>,
-    endpoint: Arc<ClientQuicSource<NoRetryPolicy>>,
+    endpoint: Arc<ClientQuicSource<P>>,
     endpoint_rx: Arc<TestReceiver>,
     victim: quinn_proto::ConnectionHandle,
     origin: PoolKey,
@@ -1729,6 +1762,13 @@ struct QuicPreflightRig {
 #[cfg(feature = "http3")]
 impl QuicPreflightRig {
     fn new(local_limit: usize, pool_limit: usize) -> Self {
+        Self::with_retry_policy(local_limit, pool_limit, NoRetryPolicy)
+    }
+}
+
+#[cfg(feature = "http3")]
+impl<P: RetryPolicy> QuicPreflightRig<P> {
+    fn with_retry_policy(local_limit: usize, pool_limit: usize, policy: P) -> Self {
         use crate::client::h3::tests::finish_h3_handshake;
         use crate::message::Authority;
         use crate::tls::{
@@ -1737,7 +1777,7 @@ impl QuicPreflightRig {
         use euhedral_graph::testing::StepClock;
         use euhedral_io::AsyncIoOptions;
 
-        let mut cfg = ClientConfig::default();
+        let mut cfg = ClientConfig::with_retry_policy(policy);
         cfg.pool.max_connections_per_origin = 1;
         cfg.pool.max_total_connections = pool_limit;
         cfg.pool.max_idle_per_origin = 1;
@@ -2079,4 +2119,124 @@ fn a_quic_preparation_rechecks_whether_the_pool_connection_is_still_idle() {
     assert!(state.quic_pending_permits.is_empty());
     assert!(!closed(&rig.endpoint, rig.victim));
     assert_eq!(rig.coord.counters.connections_opened(), 0);
+    drop(state);
+
+    rig.endpoint.post(QuicEvent::CancelCall {
+        call_id: 3,
+        deadline: false,
+    });
+    rig.drive_endpoint();
+    rig.drive_coord();
+    rig.drive_endpoint();
+    rig.drive_coord();
+    assert!(
+        rig.coord
+            .state
+            .enter()
+            .quic_pending_permits
+            .contains_key(&2)
+    );
+    rig.drive_endpoint();
+    assert!(closed(&rig.endpoint, rig.victim));
+    assert_eq!(rig.coord.counters.connections_opened(), 1);
+}
+
+#[cfg(feature = "http3")]
+struct RetryOnceAfter(Duration);
+
+#[cfg(feature = "http3")]
+impl RetryPolicy for RetryOnceAfter {
+    fn decide(&self, ctx: &RetryContext<'_>) -> crate::client::retry::RetryDecision {
+        use crate::client::retry::RetryDecision;
+        if ctx.attempt == 1 {
+            RetryDecision::Retry {
+                delay: self.0,
+                header_updates: None,
+            }
+        } else {
+            RetryDecision::DoNotRetry
+        }
+    }
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn a_connect_returned_after_quic_exit_keeps_its_deadline_and_delayed_retry_slot() {
+    use crate::client::h3::tests::fail_io;
+
+    let delay = Duration::from_secs(1);
+    let deadline = Duration::from_secs(5);
+    let rig = QuicPreflightRig::with_retry_policy(2, 2, RetryOnceAfter(delay));
+    let errors = Arc::new(AtomicUsize::new(0));
+    rig.start(2, "other.test", Arc::clone(&errors), Some(deadline));
+    assert!(
+        rig.coord
+            .state
+            .enter()
+            .quic_pending_permits
+            .contains_key(&2)
+    );
+
+    {
+        let mut state = rig.coord.state.enter();
+        rig.coord
+            .reserve_call_timers(
+                &mut state,
+                99,
+                Some(rig.coord.station.now() + deadline),
+                false,
+            )
+            .unwrap();
+        state.active_routes.insert(
+            99,
+            ActiveRoute::ActivationRefused(PoolConnRef::Quic {
+                family: UdpFamily::V4,
+                quic_conn_id: 7,
+            }),
+        );
+    }
+
+    fail_io(&rig.endpoint);
+    rig.drive_coord();
+    {
+        let state = rig.coord.state.enter();
+        assert!(state.h3_v4.is_none());
+        assert!(state.quic_pending_permits.is_empty());
+        assert_eq!(state.reserved_timer_slots, 3);
+        assert!(state.active_routes.contains_key(&99));
+        assert!(state.call_timers[&2].deadline.is_some());
+    }
+    rig.drive_endpoint();
+    rig.drive_coord();
+    {
+        let state = rig.coord.state.enter();
+        assert_eq!(state.pending_finish_acks, 0);
+        assert!(!state.active_routes.contains_key(&99));
+        assert!(!state.call_timers.contains_key(&99));
+        assert!(matches!(
+            state.pending_calls[&2].phase,
+            PendingPhase::WaitingRetry { .. }
+        ));
+        assert_eq!(state.reserved_timer_slots, 2);
+        assert_eq!(
+            state.pending_calls[&2].call.deadline_at,
+            Some(rig.coord.station.now() + deadline)
+        );
+        assert!(state.call_timers[&2].deadline.is_some());
+    }
+    rig.clock.advance_by(delay - Duration::from_nanos(1));
+    rig.drive_coord();
+    assert!(matches!(
+        rig.coord.state.enter().pending_calls[&2].phase,
+        PendingPhase::WaitingRetry { .. }
+    ));
+    assert_eq!(errors.load(Ordering::Acquire), 0);
+
+    rig.clock.advance_by(Duration::from_nanos(1));
+    rig.drive_coord();
+    rig.drive_coord();
+    // The detached rig cannot bind a replacement endpoint, so the second attempt fails.
+    assert_eq!(errors.load(Ordering::Acquire), 1);
+    assert!(!rig.coord.state.enter().pending_calls.contains_key(&2));
+    assert_eq!(rig.coord.state.enter().reserved_timer_slots, 0);
 }

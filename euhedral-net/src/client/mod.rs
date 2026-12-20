@@ -237,6 +237,8 @@ pub enum ClientConfigError {
     /// A configured timeout (`connect_timeout`, `tls_handshake_timeout`, `read_timeout`, or
     /// `write_timeout`) was `Some(Duration::ZERO)`.
     ZeroTimeout(&'static str),
+    /// `read_timeout` exceeds the startup clock's instant range.
+    ReadTimeoutOutOfRange,
 }
 
 impl fmt::Display for ClientConfigError {
@@ -260,6 +262,7 @@ impl fmt::Display for ClientConfigError {
             Self::ZeroSourceQueueCapacity => {
                 f.write_str("ClientConfig.source_queue_capacity must be >= 1, got 0")
             }
+            Self::ReadTimeoutOutOfRange => f.write_str("read_timeout exceeds the clock range"),
             Self::ZeroTimeout(field) => {
                 write!(f, "ClientConfig.{field} must be non-zero when set, got 0s")
             }

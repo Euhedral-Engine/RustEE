@@ -7263,3 +7263,31 @@ fn h2_intake_closed_waits_for_phase2_goaway_and_refuses_new_streams() {
         rig.teardown_after_stopped();
     }
 }
+
+#[test]
+fn an_accept_backoff_outside_the_startup_clock_range_refuses_server_startup() {
+    let lattice = start_lattice();
+    let io = AsyncIo::unattached(AsyncIoOptions::default()).unwrap();
+    let occupied = TcpListener::bind(loopback_ephemeral()).unwrap();
+    let config = HttpServerConfig {
+        accept_backoff: Duration::MAX,
+        tcp_bind: Some(occupied.local_addr().unwrap()),
+        ..HttpServerConfig::default()
+    };
+    let err = EuhedralHttpServer::serve(
+        config,
+        &lattice,
+        &io,
+        Clock::stepped(euhedral_graph::testing::StepClock::new()),
+        TestService::new(),
+    )
+    .expect_err("unrepresentable backoff must refuse before binding");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        err.get_ref()
+            .and_then(|err| err.downcast_ref::<HttpServerConfigError>()),
+        Some(&HttpServerConfigError::AcceptBackoffOutOfRange),
+    );
+    assert_eq!(io.pending(), 0);
+    lattice.close().wait();
+}

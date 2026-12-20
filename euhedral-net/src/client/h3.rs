@@ -111,7 +111,7 @@ pub(crate) enum QuicEvent {
     },
     CloseConnection(u64),
     Stop,
-    Finish,
+    Finish(Vec<u64>),
     UdpRecvDone(UdpRecvDone),
     UdpSendDone {
         send_id: u64,
@@ -304,6 +304,7 @@ struct QuicState<P: RetryPolicy> {
     closing: bool,
     stopped: bool,
     exit_notified: bool,
+    late_dispatches: Vec<u64>,
     finished: bool,
     events_scratch: Vec<H3EndpointEvent>,
     transmits_scratch: Vec<H3Transmit>,
@@ -411,6 +412,7 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     closing: false,
                     stopped: false,
                     exit_notified: false,
+                    late_dispatches: Vec::new(),
                     finished: false,
                     events_scratch: Vec::with_capacity(16),
                     transmits_scratch: Vec::with_capacity(16),
@@ -496,7 +498,7 @@ impl<P: RetryPolicy> Drive for ClientQuicSource<P> {
                 self.on_close_connection(&mut state, quic_conn_id);
             }
             QuicEvent::Stop => self.on_stop(&mut state),
-            QuicEvent::Finish => self.on_finish(&mut state),
+            QuicEvent::Finish(detached_calls) => self.on_finish(&mut state, detached_calls),
             QuicEvent::UdpRecvDone(done) => self.on_udp_recv_done(&mut state, done),
             QuicEvent::UdpSendDone { send_id, done } => {
                 self.on_udp_send_done(&mut state, send_id, done);
@@ -599,6 +601,9 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         } else {
             None
         };
+        if state.exit_notified {
+            state.late_dispatches.push(call_id);
+        }
         if state.closing {
             let (failure, net_err) = if state.stopped {
                 (None, NetError::ClientStopped)
@@ -727,6 +732,9 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         quic_conn_id: u64,
         call: CallState,
     ) {
+        if state.exit_notified {
+            state.late_dispatches.push(call.call_id);
+        }
         let Some(&handle) = state.id_to_handle.get(&quic_conn_id) else {
             state.post_coord(CoordEvent::QuicPreWireBounce {
                 family: state.family,
@@ -807,6 +815,22 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
                     quic_conn_id,
                     call: returned_call,
                     retire,
+                });
+            }
+            H3SendError::LocalStreamCapacity => {
+                state.counters.inc_calls_failed();
+                let call_id = returned_call.call_id;
+                let error = NetError::Io {
+                    stage: CallStage::SendHead,
+                    error: io::Error::other(err),
+                };
+                let draining_delivery = self
+                    .deliver_terminal(returned_call.delivery, ClientResponseEvent::Error(error));
+                state.post_coord(CoordEvent::QuicCallDone {
+                    family: state.family,
+                    quic_conn_id,
+                    call_id,
+                    draining_delivery,
                 });
             }
             _ => {
@@ -2195,13 +2219,17 @@ impl<P: RetryPolicy> ClientQuicSource<P> {
         }
     }
 
-    fn on_finish(&self, state: &mut QuicState<P>) {
+    fn on_finish(&self, state: &mut QuicState<P>, mut detached_calls: Vec<u64>) {
         if state.finished {
             return;
         }
         self.cancel_quic_timer(state);
         state.finished = true;
-        state.post_coord(CoordEvent::SourceFinishAck);
+        // Returned dispatches can already be owned by a retry when this acknowledgment arrives.
+        state.late_dispatches.sort_unstable();
+        detached_calls.retain(|id| state.late_dispatches.binary_search(id).is_err());
+        state.late_dispatches.clear();
+        state.post_coord(CoordEvent::QuicFinishAck(detached_calls));
         self.station.finish();
         if self.station.is_complete() {
             self.notify_stop_done();

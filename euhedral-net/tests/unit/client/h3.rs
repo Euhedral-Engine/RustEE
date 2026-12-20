@@ -65,3 +65,15 @@ pub(crate) fn closed<P: RetryPolicy>(
             .quic_conn_mut(handle)
             .is_none_or(|conn| conn.is_closed())
 }
+
+pub(crate) fn fail_io<P: RetryPolicy>(source: &ClientQuicSource<P>) {
+    let mut state = source.state.enter();
+    source.abort_endpoint(
+        &mut state,
+        NetError::Io {
+            stage: CallStage::Connect,
+            error: io::Error::other("test socket failure"),
+        },
+    );
+    source.maybe_finish(&mut state);
+}
