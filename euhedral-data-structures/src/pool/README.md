@@ -15,7 +15,7 @@ safe: any thread may return items; `SinglePool` checks out from its owner only, 
 | [`PoolCapacityError`](mod.rs) | Names the rejected `requested` capacity for `SinglePool` and `SharedPool`. |
 | [`FreeIndexStack`](free_index_stack.rs) | Lock-free, fixed-capacity LIFO stack of `u32` indices in `0..capacity` that refuses duplicate or out-of-bounds pushes (`&self` from any thread). |
 | [`FreeIndexStackCapacityError`](free_index_stack.rs) | Names the rejected `requested` capacity for `FreeIndexStack`. |
-| [`SizeClassPool<const CLASSES: usize>`](size_class_pool.rs) | Lock-free, per-class LIFO pool of `u64` values with lazy storage allocation, bounded total entries, and whole-class `drain_class` (`&self` from any thread). |
+| [`SizeClassPool<const CLASSES: usize>`](size_class_pool.rs) | Lock-free, per-class LIFO pool of `u64` values with a preallocated total entry limit and whole-class `drain_class` (`&self` from any thread). |
 | [`SizeClassPoolCapacityError`](size_class_pool.rs) | Names the rejected `requested` entry limit for `SizeClassPool`. |
 
 ## Examples

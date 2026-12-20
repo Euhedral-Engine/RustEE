@@ -1,4 +1,4 @@
-//! Lock-free, lazy per-class `u64` value pool with zero upfront heap allocations.
+//! Lock-free, fixed-capacity per-class `u64` value pool.
 //!
 //! Thread safe: [`SizeClassPool`] is `Send + Sync`, and [`push`](SizeClassPool::push),
 //! [`pop`](SizeClassPool::pop), and [`drain_class`](SizeClassPool::drain_class) may be called
@@ -8,16 +8,12 @@ use std::array;
 use std::error::Error;
 use std::fmt;
 use std::mem::size_of;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::atomics::CachePadded;
 
 use super::{EMPTY_INDEX, pack_tagged, unpack_tagged};
 
-const CHUNK_SHIFT: u32 = 6;
-const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
-const CHUNK_MASK: usize = CHUNK_LEN - 1;
 const EMPTY_HEAD: u64 = pack_tagged(0, EMPTY_INDEX);
 
 struct Node {
@@ -25,12 +21,8 @@ struct Node {
     next: AtomicU32,
 }
 
-type Chunk = Box<[Node; CHUNK_LEN]>;
-type ChunkDir = Box<[OnceLock<Chunk>]>;
-
 const fn max_supported_entries() -> usize {
-    let max_chunks = (isize::MAX as usize) / size_of::<OnceLock<Chunk>>();
-    let max_by_layout = max_chunks.saturating_mul(CHUNK_LEN);
+    let max_by_layout = (isize::MAX as usize) / size_of::<Node>();
     let max_by_index = (EMPTY_INDEX - 1) as usize;
     if max_by_layout < max_by_index {
         max_by_layout
@@ -64,33 +56,17 @@ impl fmt::Display for SizeClassPoolCapacityError {
 
 impl Error for SizeClassPoolCapacityError {}
 
-#[cold]
-fn alloc_dir(max_entries: u32) -> ChunkDir {
-    let num_chunks = (max_entries as usize).div_ceil(CHUNK_LEN);
-    (0..num_chunks).map(|_| OnceLock::new()).collect()
-}
-
-#[cold]
-fn alloc_chunk() -> Chunk {
-    Box::new(array::from_fn(|_| Node {
-        value: AtomicU64::new(0),
-        next: AtomicU32::new(EMPTY_INDEX),
-    }))
-}
-
 /// Lock-free, per-class LIFO pool of `u64` values across `CLASSES` size classes.
 ///
-/// Construction performs zero heap allocations; storage grows lazily in chunks on demand up to
-/// `max_entries` total live entries across all classes, and popped or drained entries recycle
-/// their internal storage without further heap allocations.
+/// Construction allocates storage for the total entry limit across all classes. Push, pop, and
+/// drain use that storage without allocating.
 ///
 /// Thread safe (`Send + Sync`).
 pub struct SizeClassPool<const CLASSES: usize> {
     heads: [CachePadded<AtomicU64>; CLASSES],
     free_nodes: CachePadded<AtomicU64>,
     next_fresh: AtomicU32,
-    chunks: OnceLock<ChunkDir>,
-    max_entries: u32,
+    nodes: Box<[Node]>,
 }
 
 impl<const CLASSES: usize> SizeClassPool<CLASSES> {
@@ -102,7 +78,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 
     /// Creates an empty pool capped at [`DEFAULT_MAX_ENTRIES`](Self::DEFAULT_MAX_ENTRIES) entries.
     ///
-    /// Performs zero heap allocations until the first [`push`](Self::push).
+    /// Allocates storage for all entries at construction.
     pub fn new() -> Self {
         Self::with_max_entries(Self::DEFAULT_MAX_ENTRIES)
             .expect("DEFAULT_MAX_ENTRIES is a valid size-class pool capacity")
@@ -110,7 +86,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 
     /// Creates an empty pool capped at `max_entries` total stored values across all classes.
     ///
-    /// Performs zero heap allocations until the first [`push`](Self::push).
+    /// Allocates storage for all entries at construction.
     ///
     /// # Errors
     ///
@@ -126,8 +102,12 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             heads: array::from_fn(|_| CachePadded::new(AtomicU64::new(EMPTY_HEAD))),
             free_nodes: CachePadded::new(AtomicU64::new(EMPTY_HEAD)),
             next_fresh: AtomicU32::new(0),
-            chunks: OnceLock::new(),
-            max_entries: max_entries as u32,
+            nodes: (0..max_entries)
+                .map(|_| Node {
+                    value: AtomicU64::new(0),
+                    next: AtomicU32::new(EMPTY_INDEX),
+                })
+                .collect(),
         })
     }
 
@@ -247,16 +227,12 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Returns the maximum total number of stored entries across all classes.
     #[inline]
     pub fn max_entries(&self) -> usize {
-        self.max_entries as usize
+        self.nodes.len()
     }
 
     #[inline]
     fn node(&self, idx: u32) -> &Node {
-        let dir = self.chunks.get_or_init(|| alloc_dir(self.max_entries));
-        let chunk_idx = (idx as usize) >> CHUNK_SHIFT;
-        let slot_idx = (idx as usize) & CHUNK_MASK;
-        let chunk = dir[chunk_idx].get_or_init(alloc_chunk);
-        &chunk[slot_idx]
+        &self.nodes[idx as usize]
     }
 
     #[inline]
@@ -282,7 +258,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
 
         let mut fresh = self.next_fresh.load(Ordering::Relaxed);
         loop {
-            if fresh >= self.max_entries {
+            if fresh as usize >= self.nodes.len() {
                 return None;
             }
             match self.next_fresh.compare_exchange_weak(
@@ -344,7 +320,7 @@ impl<const CLASSES: usize> fmt::Debug for SizeClassPool<CLASSES> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SizeClassPool")
             .field("classes", &CLASSES)
-            .field("max_entries", &self.max_entries)
+            .field("max_entries", &self.max_entries())
             .finish_non_exhaustive()
     }
 }
