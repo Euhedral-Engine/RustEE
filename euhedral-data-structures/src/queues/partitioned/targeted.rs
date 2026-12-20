@@ -3,19 +3,17 @@ use super::super::partition_traversal::PartitionEvent;
 use super::drains::{PartitionedConsumer, no_stop};
 #[cfg(verus_keep_ghost)]
 use super::drains::{callbacks_ready, current};
-#[cfg(verus_keep_ghost)]
-use super::trusted::Dispatch;
 use super::trusted::DispatchHistory;
-use super::trusted::{drain_multi, drain_single, poll_multi, poll_single};
+#[cfg(verus_keep_ghost)]
+use super::trusted::{CallbackHistory, Dispatch};
+use super::trusted::{CallbackReceipt, drain_multi, drain_single, poll_multi, poll_single};
 use super::{Consumer, Multi, Single, SlotStorage};
 use vstd::prelude::*;
 
 verus! {
 
 pub type PollEvent<T, P> = (usize, P, Option<T>);
-pub type CheckedDrainWithCallbacks<P, C, F> = Option<(usize, PartitionEvent<P>, (C, F), (C, F))>;
-#[allow(dead_code, reason = "the targeted drain receipt exists only in proofs")]
-pub type CheckedDrain<P, C> = Option<(usize, PartitionEvent<P>, (C, C))>;
+pub type CheckedDrain<P, C> = CallbackReceipt<C, Option<(usize, PartitionEvent<P>)>>;
 
 pub open spec fn poll_effect<T, P>(observation: Option<PollEvent<T, P>>) -> Seq<Dispatch<P, T>> {
     match observation {
@@ -79,43 +77,15 @@ pub open spec fn selected_drain<P>(
     }
 }
 
-pub open spec fn selected_call<P, C, F>(observation: CheckedDrainWithCallbacks<P, C, F>)
-    -> Option<(usize, PartitionEvent<P>)>
-{
-    match observation {
-        Some((index, event, _, _)) => Some((index, event)),
-        None => None,
-    }
+pub open spec fn targeted_callback<C, V>(receipt: &CallbackReceipt<C, Option<V>>, supplied: C) -> bool {
+    &&& receipt.initial() == supplied
+    &&& receipt.handoffs().len() == if receipt.visits().is_some() { 1nat } else { 0nat }
+    &&& receipt.visits().is_some() ==> receipt.handoffs()[0].0 == supplied
 }
 
-pub open spec fn passed_callbacks<P, C, F>(
-    observation: CheckedDrainWithCallbacks<P, C, F>, consume: C, stop: F,
-) -> bool {
-    match observation {
-        Some((_, _, supplied, _)) => supplied == (consume, stop),
-        None => true,
-    }
-}
-
-pub open spec fn projected_call<P, C>(observation: CheckedDrain<P, C>) -> Option<(usize, PartitionEvent<P>)> {
-    match observation {
-        Some((index, event, _)) => Some((index, event)),
-        None => None,
-    }
-}
-
-pub open spec fn projected_consumer<P, C, F>(observation: CheckedDrainWithCallbacks<P, C, F>) -> CheckedDrain<P, C> {
-    match observation {
-        Some((index, event, before, after)) => Some((index, event, (before.0, after.0))),
-        None => None,
-    }
-}
-
-pub open spec fn same_predicate_mode<P, C, F>(observation: CheckedDrainWithCallbacks<P, C, Option<F>>) -> bool {
-    match observation {
-        Some((_, _, before, after)) => before.1.is_some() == after.1.is_some(),
-        None => true,
-    }
+pub open spec fn same_predicate_mode<P, C, F>(receipt: &CheckedDrain<P, (C, Option<F>)>) -> bool {
+    receipt.visits().is_some() ==> receipt.handoffs()[0].0.1.is_some()
+        == receipt.handoffs()[0].1.1.is_some()
 }
 
 } // verus!
@@ -205,7 +175,7 @@ macro_rules! partition_access {
             fn drain_target<C, F>(self: $recv, index: usize, mut consume: C, mut stop: Option<F>, limit: u64,
                 Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>,
             )
-                -> ((result, observation): (Option<u64>, Ghost<CheckedDrainWithCallbacks<Consumer<T, $role, S>, C, Option<F>>>))
+                -> ((result, observation): (Option<u64>, Tracked<CheckedDrain<Consumer<T, $role, S>, (C, Option<F>)>>))
                 where C: FnMut(T), F: FnMut(&T) -> bool,
                 requires
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
@@ -213,21 +183,26 @@ macro_rules! partition_access {
                 ensures
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effect(selected_call(observation@)),
-                    selected_drain($initial(self).consumer_partitions(), index, limit, result, selected_call(observation@)),
-                    passed_callbacks(observation@, consume, stop),
-                    same_predicate_mode(observation@),
+                    final(history).events() == old(history).events() + drain_effect(observation@.visits()),
+                    selected_drain($initial(self).consumer_partitions(), index, limit, result, observation@.visits()),
+                    targeted_callback(&observation@, (consume, stop)),
+                    same_predicate_mode(&observation@),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
             {
                 proof { self.consumer_view(); }
+                let tracked mut callbacks = CallbackHistory::start((consume, stop));
                 if index >= self.consumers.len() {
-                    return (None, Ghost(None));
+                    let tracked receipt = callbacks.finish(None);
+                    return (None, Tracked(receipt));
                 }
                 proof { assert(self.consumer_partitions().contains(self.consumers@[index as int])); }
-                let (count, Ghost(event), Ghost(callbacks)) =
-                    $drain(&$($borrow)? self.consumers[index], &mut consume, &mut stop, limit, Tracked(&mut *history));
+                let (count, Ghost(event)) = $drain(
+                    &$($borrow)? self.consumers[index], &mut consume, &mut stop, limit,
+                    Tracked(&mut *history), Tracked(&mut callbacks),
+                );
+                let tracked receipt = callbacks.finish(Some((index, event)));
                 proof { self.consumer_view(); }
-                (Some(count), Ghost(Some((index, event, callbacks.0, callbacks.1))))
+                (Some(count), Tracked(receipt))
             }
         }
         } // verus!
@@ -275,7 +250,7 @@ macro_rules! partition_access {
             /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.
             #[verus_spec(result =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> observation: Ghost<CheckedDrain<Consumer<T, $role, S>, C>>
+                -> observation: Tracked<CheckedDrain<Consumer<T, $role, S>, C>>
                 requires
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
                     limit == 0 || partition >= $initial(self).consumer_partitions().len() ||
@@ -283,36 +258,35 @@ macro_rules! partition_access {
                 ensures
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effect(projected_call(observation@)),
-                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, projected_call(observation@)),
+                    final(history).events() == old(history).events() + drain_effect(observation@.visits()),
+                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, observation@.visits()),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
-                    observation@.is_none() || observation@.unwrap().2.0 == consume,
+                    targeted_callback(&observation@, consume),
             )]
             #[inline]
             pub fn drain_partition<C: FnMut(T)>(self: $recv, partition: usize, consume: C, limit: u64)
                 -> Option<u64>
             {
                 let (result, _observation) = verus_exec_expr!(self.drain_target(partition, consume, no_stop(|_: &T| false), limit, Tracked(history)));
-                proof! { assert(passed_callbacks(_observation@, consume, None)); }
-                proof_decl! { let ghost call = projected_consumer(_observation@); }
-                proof_with! { |= Ghost(call) }
+                proof_decl! { let tracked receipt = _observation.get().into_consumer(); }
+                proof_with! { |= Tracked(receipt) }
                 result
             }
 
             /// [`drain_partition`](Self::drain_partition) with a stop condition.
             #[verus_spec(result =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> observation: Ghost<CheckedDrainWithCallbacks<Consumer<T, $role, S>, C, Option<F>>>
+                -> observation: Tracked<CheckedDrain<Consumer<T, $role, S>, (C, Option<F>)>>
                 requires
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
                     limit == 0 || partition >= $initial(self).consumer_partitions().len() || callbacks_ready::<T, C, F>(consume, Some(stop)),
                 ensures
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effect(selected_call(observation@)),
-                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, selected_call(observation@)),
-                    passed_callbacks(observation@, consume, Some(stop)),
-                    same_predicate_mode(observation@),
+                    final(history).events() == old(history).events() + drain_effect(observation@.visits()),
+                    selected_drain($initial(self).consumer_partitions(), partition, limit, result, observation@.visits()),
+                    targeted_callback(&observation@, (consume, Some(stop))),
+                    same_predicate_mode(&observation@),
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
             )]
             #[inline]

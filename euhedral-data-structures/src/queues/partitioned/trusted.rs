@@ -121,7 +121,98 @@ pub struct ExMulti(Multi);
 #[verifier::reject_recursive_types(S)]
 pub struct ExConsumer<T, C: Role, S: SlotStorage<T>>(Consumer<T, C, S>);
 
-type ObservedDrain<P, C, F> = (u64, Ghost<PartitionEvent<P>>, Ghost<((C, F), (C, F))>);
+#[verifier::reject_recursive_types(C)]
+pub tracked struct CallbackHistory<C> {
+    tracked _identity: FracGhost<()>,
+    ghost _initial: C,
+    ghost _handoffs: Seq<(C, C)>,
+}
+
+#[verifier::reject_recursive_types(C)]
+#[verifier::reject_recursive_types(V)]
+pub tracked struct CallbackReceipt<C, V> {
+    tracked _history: CallbackHistory<C>,
+    ghost _visits: V,
+}
+
+impl<C, V> CallbackReceipt<C, V> {
+    pub closed spec fn visits(&self) -> V {
+        self._visits
+    }
+
+    pub closed spec fn initial(&self) -> C {
+        self._history.initial()
+    }
+
+    pub closed spec fn handoffs(&self) -> Seq<(C, C)> {
+        self._history.handoffs()
+    }
+}
+
+pub open spec fn consume_handoffs<C, F>(states: Seq<((C, F), (C, F))>) -> Seq<(C, C)> {
+    states.map_values(|state: ((C, F), (C, F))| (state.0.0, state.1.0))
+}
+
+impl<C, F, V> CallbackReceipt<(C, F), V> {
+    pub(super) proof fn into_consumer(tracked self) -> (tracked receipt: CallbackReceipt<C, V>)
+        ensures
+            receipt.initial() == self.initial().0,
+            receipt.visits() == self.visits(),
+            receipt.handoffs() == consume_handoffs(self.handoffs()),
+            receipt.handoffs().len() == self.handoffs().len(),
+    {
+        CallbackReceipt {
+            _history: CallbackHistory {
+                _identity: self._history._identity,
+                _initial: self._history._initial.0,
+                _handoffs: consume_handoffs(self._history._handoffs),
+            },
+            _visits: self._visits,
+        }
+    }
+}
+
+impl<C> CallbackHistory<C> {
+    pub closed spec fn identity(&self) -> Loc {
+        self._identity.id()
+    }
+
+    pub closed spec fn initial(&self) -> C {
+        self._initial
+    }
+
+    pub closed spec fn handoffs(&self) -> Seq<(C, C)> {
+        self._handoffs
+    }
+
+    pub open spec fn current(&self) -> C {
+        if self.handoffs().len() == 0 { self.initial() } else { self.handoffs().last().1 }
+    }
+
+    pub(super) proof fn start(initial: C) -> (tracked history: Self)
+        ensures history.initial() == initial, history.handoffs().len() == 0,
+    {
+        Self { _identity: FracGhost::new(()), _initial: initial, _handoffs: Seq::empty() }
+    }
+
+    pub(super) proof fn finish<V>(tracked self, visits: V) -> (tracked receipt: CallbackReceipt<C, V>)
+        ensures receipt.visits() == visits,
+            receipt.initial() == self.initial(), receipt.handoffs() == self.handoffs(),
+    {
+        CallbackReceipt { _history: self, _visits: visits }
+    }
+
+    proof fn append(tracked &mut self, after: C)
+        ensures
+            final(self).identity() == old(self).identity(),
+            final(self).initial() == old(self).initial(),
+            final(self).handoffs() == old(self).handoffs().push((old(self).current(), after)),
+    {
+        self._handoffs = self._handoffs.push((self.current(), after));
+    }
+}
+
+type ObservedDrain<P> = (u64, Ghost<PartitionEvent<P>>);
 type ObservedPoll<T, P> = (Option<T>, Ghost<(P, Option<T>)>);
 
 #[verifier::external_body]
@@ -132,28 +223,35 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
     stop: &mut Option<F>,
     limit: u64,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Single, S>, T>>,
-) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Single, S>, C, Option<F>>)
+    Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
+) -> ((count, observation): ObservedDrain<Consumer<T, Single, S>>)
     requires
         limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
+        old(callbacks).current() == (*old(consume), *old(stop)),
         old(history).handles().contains(*old(consumer)),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Drain(*old(consumer), limit, count)),
         observation@ == (*old(consumer), limit, count),
-        callbacks@ == ((*old(consume), *old(stop)), (*final(consume), *final(stop))),
+        final(callbacks).identity() == old(callbacks).identity(),
+        final(callbacks).initial() == old(callbacks).initial(),
+        final(callbacks).handoffs() == old(callbacks).handoffs().push(
+            ((*old(consume), *old(stop)), (*final(consume), *final(stop)))),
         *final(consumer) == *old(consumer),
         count <= limit,
         final(stop).is_some() == old(stop).is_some(),
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
     let ghost selected = *consumer;
-    let ghost supplied = (*consume, *stop);
     let count = match stop.as_mut() {
         Some(predicate) => consumer.drain_while(consume, predicate, limit),
         None => consumer.drain(consume, limit),
     };
-    proof { history.append(Dispatch::Drain(selected, limit, count)); }
-    (count, Ghost((selected, limit, count)), Ghost((supplied, (*consume, *stop))))
+    proof {
+        history.append(Dispatch::Drain(selected, limit, count));
+        callbacks.append((*consume, *stop));
+    }
+    (count, Ghost((selected, limit, count)))
 }
 
 #[verifier::external_body]
@@ -164,27 +262,34 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
     stop: &mut Option<F>,
     limit: u64,
     Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, Multi, S>, T>>,
-) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Multi, S>, C, Option<F>>)
+    Tracked(callbacks): Tracked<&mut CallbackHistory<(C, Option<F>)>>,
+) -> ((count, observation): ObservedDrain<Consumer<T, Multi, S>>)
     requires
         limit == 0 || callbacks_ready::<T, C, F>(*old(consume), *old(stop)),
+        old(callbacks).current() == (*old(consume), *old(stop)),
         old(history).handles().contains(*consumer),
     ensures
         final(history).matches(old(history).identity(), old(history).handles()),
         final(history).events() == old(history).events().push(Dispatch::Drain(*consumer, limit, count)),
         observation@ == (*consumer, limit, count),
-        callbacks@ == ((*old(consume), *old(stop)), (*final(consume), *final(stop))),
+        final(callbacks).identity() == old(callbacks).identity(),
+        final(callbacks).initial() == old(callbacks).initial(),
+        final(callbacks).handoffs() == old(callbacks).handoffs().push(
+            ((*old(consume), *old(stop)), (*final(consume), *final(stop)))),
         count <= limit,
         final(stop).is_some() == old(stop).is_some(),
         limit == 0 || callbacks_ready::<T, C, F>(*final(consume), *final(stop)),
 {
     let ghost selected = *consumer;
-    let ghost supplied = (*consume, *stop);
     let count = match stop.as_mut() {
         Some(predicate) => consumer.drain_while(consume, predicate, limit),
         None => consumer.drain(consume, limit),
     };
-    proof { history.append(Dispatch::Drain(selected, limit, count)); }
-    (count, Ghost((selected, limit, count)), Ghost((supplied, (*consume, *stop))))
+    proof {
+        history.append(Dispatch::Drain(selected, limit, count));
+        callbacks.append((*consume, *stop));
+    }
+    (count, Ghost((selected, limit, count)))
 }
 
 #[verifier::external_body]

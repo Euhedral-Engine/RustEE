@@ -5,6 +5,7 @@ use vstd::prelude::*;
 
 mod invocation;
 
+pub use invocation::{Deliveries, DrainHistory};
 #[cfg(verus_keep_ghost)]
 pub use invocation::{consume_ready, prepare_callbacks, stop_observation, stop_ready};
 use invocation::{invoke_consumer, invoke_stop};
@@ -17,21 +18,24 @@ verus! {
 pub(super) struct Callbacks<T, C, S> {
     consume: C,
     predicate: Option<S>,
-    _deliveries: Ghost<Seq<(C, T, C)>>,
-    _checked: Ghost<Seq<(S, T, bool, S)>>,
+    _history: Tracked<DrainHistory<T, C, S>>,
 }
 
 impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
+    pub(super) closed spec fn supplied(&self) -> (C, Option<S>) {
+        self._history@.supplied()
+    }
+
     pub(super) closed spec fn delivered(&self) -> Seq<T> {
-        self._deliveries@.map_values(|call: (C, T, C)| call.1)
+        self._history@.delivered()
     }
 
     pub(super) closed spec fn deliveries(&self) -> Seq<(C, T, C)> {
-        self._deliveries@
+        self._history@.deliveries()
     }
 
     pub(super) closed spec fn checked(&self) -> Seq<(S, T, bool, S)> {
-        self._checked@
+        self._history@.checked()
     }
 
     pub(super) closed spec fn predicate(&self) -> Option<S> {
@@ -55,6 +59,7 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
     #[inline]
     pub(super) fn new(consume: C, predicate: Option<S>) -> (callbacks: Self)
         ensures
+            callbacks.supplied() == (consume, predicate),
             callbacks.consumer() == consume,
             callbacks.predicate() == predicate,
             callbacks.has_predicate() == predicate.is_some(),
@@ -66,13 +71,24 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
                 && (predicate.is_some() ==> stop_ready(predicate.unwrap()))
             ),
     {
-        Self { consume, predicate, _deliveries: Ghost(Seq::empty()), _checked: Ghost(Seq::empty()) }
+        let tracked history = DrainHistory::start(consume, predicate);
+        Self { consume, predicate, _history: Tracked(history) }
+    }
+
+    #[inline]
+    pub(super) fn finish(self) -> (history: Tracked<DrainHistory<T, C, S>>)
+        ensures history@.supplied() == self.supplied(),
+            history@.deliveries() == self.deliveries(), history@.checked() == self.checked(),
+            history@.delivered() == self.delivered(),
+    {
+        self._history
     }
 
     #[inline]
     pub(super) fn test(&mut self, value: &T) -> (stopped: bool)
         requires old(self).ready(),
         ensures
+            final(self).supplied() == old(self).supplied(),
             final(self).has_predicate() == old(self).has_predicate(),
             final(self).delivered() == old(self).delivered(),
             final(self).deliveries() == old(self).deliveries(),
@@ -89,13 +105,14 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
         let Some(test) = &mut self.predicate else {
             return false;
         };
-        invoke_stop(test, value, &mut self._checked)
+        invoke_stop::<T, C, S>(test, value, Tracked(self._history.borrow_mut()))
     }
 
     #[inline]
     pub(super) fn deliver(&mut self, item: T)
         requires old(self).ready(),
         ensures
+            final(self).supplied() == old(self).supplied(),
             final(self).predicate() == old(self).predicate(),
             final(self).has_predicate() == old(self).has_predicate(),
             final(self).ready(),
@@ -104,9 +121,7 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
             final(self).delivered() == old(self).delivered().push(item),
             call_ensures(old(self).consumer(), (item,), ()),
     {
-        let ghost before = self.delivered();
-        invoke_consumer(&mut self.consume, item, &mut self._deliveries);
-        proof { assert(self.delivered() =~= before.push(item)); }
+        invoke_consumer::<T, C, S>(&mut self.consume, item, Tracked(self._history.borrow_mut()));
     }
 
 }

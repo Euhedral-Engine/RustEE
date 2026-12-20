@@ -190,10 +190,13 @@ last ring, allocation only on growth, and release of retired rings.
 Verified PlainQueue callers can import `prepare_callbacks` with
 `broadcast use`. Its lemmas establish the
 sealed readiness conditions for the supplied closures. The drain driver
-records each callback's input, result, and state handoff. The invocation
-helpers update the trace directly and the source trust check requires one
-executable call in each helper. A zero limit
-requires no callable callback and produces an empty trace. The rounded
+records each callback's input, result, and state handoff in a tracked
+history. The invocation helpers update that history directly and the
+source trust check requires one executable call in each helper. The
+drain consumes the history to return its receipt. Both unconditional
+drains prove that the supplied consumer received exactly the removed
+FIFO prefix. A zero limit requires no callable callback and produces an
+empty history. The rounded
 unbounded ring size and the bounded queue's single ring remain stable
 across mutations.
 
@@ -217,12 +220,12 @@ Constructing a verified producer or consumer returns a tracked dispatch
 history bound to that wrapper. Verified calls borrow that same history.
 The concurrent primitives append the handles, inputs, and outcomes they
 actually dispatch. The wrapper proves the complete appended sequence.
-An invalid index appends nothing. The callback trace distinguishes a drain
-using a predicate from an unconditional drain. Every public drain reports
-the supplied consumer's before and after states for each visit. The
-resulting state from one visit is the input to the next. A checked caller
-supplies the erased history in
-`proof_with!`; ordinary Rust uses the same method signatures.
+An invalid index appends nothing. A drain also owns a fresh tracked
+callback history. Each visit advances that same history with the supplied
+callbacks and their resulting states. The drain consumes it to issue a
+receipt. A checked caller supplies the dispatch history and receives the
+drain receipt in `proof_with!`. Ordinary Rust uses the same method
+signatures.
 
 The [public drain methods](src/queues/partitioned/drains.rs) pass the
 requested start and limit into the [traversal](src/queues/partition_traversal.rs).

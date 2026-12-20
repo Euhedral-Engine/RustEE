@@ -8,6 +8,7 @@ use vstd::prelude::*;
 use callbacks::Callbacks;
 #[cfg(verus_keep_ghost)]
 use callbacks::stop_observation;
+pub use callbacks::{Deliveries, DrainHistory};
 #[cfg(verus_keep_ghost)]
 pub use callbacks::{consume_ready, prepare_callbacks, stop_ready};
 use ring::RingChunk;
@@ -25,7 +26,20 @@ mod std_glue;
 verus! {
 
 pub type DrainObservation<T, C, S> = (Seq<T>, Seq<(S, T, bool, S)>, Seq<(C, T, C)>);
-type DrainPrefixResult<T, C, S> = (u64, Ghost<DrainObservation<T, C, S>>);
+type DrainPrefixResult<T, C, S> = (u64, Tracked<DrainHistory<T, C, S>>);
+
+#[verifier::prophetic]
+pub open spec fn delivered_prefix<T, C: FnMut(T)>(
+    calls: Seq<(C, T, C)>, consume: C, original: Seq<T>, count: u64,
+) -> bool {
+    &&& calls.len() == count <= original.len()
+    &&& forall|i: int| 0 <= i < calls.len() ==> {
+        let call = #[trigger] calls[i];
+        &&& call.1 == original[i]
+        &&& call.0 == if i == 0 { consume } else { calls[i - 1].2 }
+        &&& call_ensures(call.0, (call.1,), ())
+    }
+}
 
 #[verifier::prophetic]
 pub open spec fn observed_drain<T, C: FnMut(T), S: FnMut(&T) -> bool>(
@@ -40,15 +54,9 @@ pub open spec fn observed_drain<T, C: FnMut(T), S: FnMut(&T) -> bool>(
     &&& count <= limit
     &&& count <= original.len()
     &&& delivered == original.take(count as int)
-    &&& deliveries.len() == count
+    &&& delivered_prefix(deliveries, consume, original, count)
     &&& limit == 0 ==> checked.len() == 0
     &&& count == limit ==> checked.len() == if stop.is_some() { count as nat } else { 0 }
-    &&& forall|i: int| 0 <= i < deliveries.len() ==> {
-        let call = #[trigger] deliveries[i];
-        &&& call.1 == original[i]
-        &&& call.0 == if i == 0 { consume } else { deliveries[i - 1].2 }
-        &&& call_ensures(call.0, (call.1,), ())
-    }
     &&& if stop.is_some() {
         &&& count <= checked.len() <= count + 1
         &&& forall|i: int| 0 <= i < checked.len() ==> {
@@ -488,41 +496,24 @@ impl<T> PlainQueue<T> {
         self.items.peek()
     }
 
-    /// Hands up to `limit` elements to `consume`, oldest first, and returns how many.
     #[inline]
-    pub fn drain<C>(&mut self, consume: C, limit: u64) -> (count: u64)
-        where C: FnMut(T),
-        requires
-            old(self).well_formed(),
-            limit == 0 || consume_ready(consume),
+    fn drain_unconditional<C: FnMut(T)>(&mut self, consume: C, limit: u64)
+        -> ((count, receipt): (u64, Tracked<Deliveries<T, C>>))
+        requires old(self).well_formed(), limit == 0 || consume_ready(consume),
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
             final(self).ring_slots() == old(self).ring_slots(),
             final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             count <= limit,
-            count <= old(self).contents().len(),
             count == limit || count == old(self).contents().len(),
             final(self).contents() == old(self).contents().skip(count as int),
+            receipt@.consumer() == consume,
+            delivered_prefix(receipt@.calls(), consume, old(self).contents(), count),
     {
-        self.drain_prefix(consume, without_stop(|_: &T| false), limit).0
-    }
-
-    #[inline]
-    pub fn drain_all<C>(&mut self, consume: C) -> (count: u64)
-        where C: FnMut(T),
-        requires
-            old(self).well_formed(),
-            consume_ready(consume),
-        ensures
-            final(self).well_formed(),
-            final(self).limit() == old(self).limit(),
-            final(self).ring_slots() == old(self).ring_slots(),
-            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
-            count == old(self).contents().len(),
-            final(self).contents().len() == 0,
-    {
-        self.drain(consume, u64::MAX)
+        let (count, Tracked(history)) = self.drain_prefix(consume, without_stop(|_: &T| false), limit);
+        let tracked receipt = history.into_deliveries();
+        (count, Tracked(receipt))
     }
 
     #[inline]
@@ -540,7 +531,8 @@ impl<T> PlainQueue<T> {
             final(self).ring_slots() == old(self).ring_slots(),
             final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             final(self).contents() == old(self).contents().skip(count as int),
-            observed_drain(trace@, consume, stop, old(self).contents(), count, limit),
+            trace@.supplied() == (consume, stop),
+            observed_drain((trace@.delivered(), trace@.checked(), trace@.deliveries()), consume, stop, old(self).contents(), count, limit),
     {
         let ghost original = self.contents();
         let ghost capacity = self.limit();
@@ -556,6 +548,7 @@ impl<T> PlainQueue<T> {
                 total <= limit,
                 total <= original.len(),
                 self.contents() == original.skip(total as int),
+                callbacks.supplied() == (consume, stop),
                 callbacks.delivered() == original.take(total as int),
                 callbacks.has_predicate() == stop.is_some(),
                 callbacks.checked().len() == if stop.is_some() { total as nat } else { 0 },
@@ -578,10 +571,10 @@ impl<T> PlainQueue<T> {
             decreases limit - total,
         {
             let Some(front) = self.peek() else {
-                return (total, Ghost((callbacks.delivered(), callbacks.checked(), callbacks.deliveries())));
+                return (total, callbacks.finish());
             };
             if callbacks.test(front) {
-                return (total, Ghost((callbacks.delivered(), callbacks.checked(), callbacks.deliveries())));
+                return (total, callbacks.finish());
             }
             let item = self.poll().expect("the front was just seen");
             let ghost handed = item;
@@ -592,7 +585,7 @@ impl<T> PlainQueue<T> {
             }
             total += 1;
         }
-        (total, Ghost((callbacks.delivered(), callbacks.checked(), callbacks.deliveries())))
+        (total, callbacks.finish())
     }
 
     pub fn clear(&mut self)
@@ -683,9 +676,54 @@ impl<T> Sink<T> for PlainQueue<T> {
 
 #[verus_verify]
 impl<T> PlainQueue<T> {
+    /// Hands up to `limit` elements to `consume`, oldest first, and returns how many.
+    #[verus_spec(count =>
+        with -> trace: Tracked<Deliveries<T, C>>
+        requires
+            old(self).well_formed(),
+            limit == 0 || consume_ready(consume),
+        ensures
+            final(self).well_formed(),
+            final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
+            count <= limit,
+            count == limit || count == old(self).contents().len(),
+            final(self).contents() == old(self).contents().skip(count as int),
+            trace@.consumer() == consume,
+            delivered_prefix(trace@.calls(), consume, old(self).contents(), count),
+    )]
+    #[inline]
+    pub fn drain<C: FnMut(T)>(&mut self, consume: C, limit: u64) -> u64 {
+        let (count, _receipt) = self.drain_unconditional(consume, limit);
+        proof_with! { |= _receipt }
+        count
+    }
+
+    /// Hands all queued elements to `consume` in queue order and returns how many.
+    #[verus_spec(count =>
+        with -> trace: Tracked<Deliveries<T, C>>
+        requires old(self).well_formed(), consume_ready(consume),
+        ensures
+            final(self).well_formed(),
+            final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
+            count == old(self).contents().len(),
+            final(self).contents().len() == 0,
+            trace@.consumer() == consume,
+            delivered_prefix(trace@.calls(), consume, old(self).contents(), count),
+    )]
+    #[inline]
+    pub fn drain_all<C: FnMut(T)>(&mut self, consume: C) -> u64 {
+        let (count, _receipt) = self.drain_unconditional(consume, u64::MAX);
+        proof_with! { |= _receipt }
+        count
+    }
+
     /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true.
     #[verus_spec(count =>
-        with -> trace: Ghost<DrainObservation<T, C, S>>
+        with -> trace: Tracked<DrainHistory<T, C, S>>
         requires
             old(self).well_formed(),
             limit == 0 || consume_ready(consume),
@@ -696,7 +734,8 @@ impl<T> PlainQueue<T> {
             final(self).ring_slots() == old(self).ring_slots(),
             final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             final(self).contents() == old(self).contents().skip(count as int),
-            observed_drain(trace@, consume, Some(stop), old(self).contents(), count, limit),
+            trace@.supplied() == (consume, Some(stop)),
+            observed_drain((trace@.delivered(), trace@.checked(), trace@.deliveries()), consume, Some(stop), old(self).contents(), count, limit),
     )]
     #[inline]
     pub fn drain_while<C, S>(&mut self, consume: C, stop: S, limit: u64) -> u64
