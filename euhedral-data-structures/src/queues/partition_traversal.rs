@@ -2,6 +2,9 @@
 //! Sequential traversal of the partitions under a shared drain budget.
 
 #[cfg(verus_keep_ghost)]
+use super::partitioned::Dispatch;
+use super::partitioned::DispatchHistory;
+#[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::lemma_add_mod_noop_right;
 #[cfg(verus_keep_ghost)]
 use vstd::arithmetic::div_mod::lemma_small_mod;
@@ -45,6 +48,13 @@ pub open spec fn visits_select<P>(
     }
 }
 
+pub open spec fn drain_effects<P, T>(visits: Seq<(usize, PartitionEvent<P>)>) -> Seq<Dispatch<P, T>> {
+    visits.map_values(|visit: (usize, PartitionEvent<P>)| {
+        let (_, (handle, limit, count)) = visit;
+        Dispatch::Drain(handle, limit, count)
+    })
+}
+
 pub open spec fn callback_handoffs<C>(states: Seq<(C, C)>, initial: C, current: C) -> bool {
     &&& if states.len() == 0 {
         current == initial
@@ -63,18 +73,32 @@ pub open spec fn initial_callbacks<C>(states: Seq<(C, C)>, initial: C) -> bool {
 
 pub(crate) trait PartitionDrain {
     type Partition;
+    type Item;
     type Callbacks;
 
     spec fn partitions(&self) -> Seq<Self::Partition>;
+    #[verifier::prophetic]
+    spec fn future_partitions(&self) -> Seq<Self::Partition>;
     spec fn callbacks(&self) -> Self::Callbacks;
     #[verifier::prophetic]
     spec fn ready(&self) -> bool;
 
-    fn take_partition(&mut self, partition: usize, limit: u64)
+    fn take_partition(
+        &mut self, partition: usize, limit: u64,
+        Tracked(history): Tracked<&mut DispatchHistory<Self::Partition, Self::Item>>,
+    )
         -> ((count, observation, callbacks): PartitionResult<Self::Partition, Self::Callbacks>)
-        requires partition < old(self).partitions().len(), old(self).ready(),
+        requires
+            partition < old(self).partitions().len(),
+            limit > 0,
+            old(self).ready(),
+            old(history).handles() == old(self).partitions(),
         ensures
             final(self).partitions() == old(self).partitions(),
+            final(self).future_partitions() == old(self).future_partitions(),
+            final(history).matches(old(history).identity(), old(history).handles()),
+            final(history).events() == old(history).events().push(
+                Dispatch::Drain(old(self).partitions()[partition as int], limit, count)),
             final(self).ready(),
             observation@ == (old(self).partitions()[partition as int], limit, count),
             callbacks@ == (old(self).callbacks(), final(self).callbacks()),
@@ -82,17 +106,22 @@ pub(crate) trait PartitionDrain {
 }
 
 #[inline]
+#[verifier::rlimit(30)]
 pub(crate) fn drain_partitions<D: PartitionDrain>(
     drain: &mut D,
     partitions: usize,
     start_partition: usize,
     limit: u64,
+    Tracked(history): Tracked<&mut DispatchHistory<D::Partition, D::Item>>,
 ) -> ((total, trace): TraversalResult<D::Partition, D::Callbacks>)
-    requires partitions > 0, partitions == old(drain).partitions().len(), old(drain).ready(),
+    requires partitions > 0, partitions == old(drain).partitions().len(), limit == 0 || old(drain).ready(), old(history).handles() == old(drain).partitions(),
     ensures
         drain_visits(trace@.0, partitions, start_partition % partitions, limit, total),
         visits_select(trace@.0, old(drain).partitions()),
         final(drain).partitions() == old(drain).partitions(),
+        final(drain).future_partitions() == old(drain).future_partitions(),
+        final(history).matches(old(history).identity(), old(history).handles()),
+        final(history).events() == old(history).events() + drain_effects(trace@.0),
         trace@.0.len() == partitions || total == limit,
         trace@.1.len() == trace@.0.len(),
         callback_handoffs(trace@.1, old(drain).callbacks(), final(drain).callbacks()),
@@ -102,8 +131,11 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     let mut visited = 0;
     let mut total = 0;
     let ghost configured = drain.partitions();
+    let ghost forecast = drain.future_partitions();
     let ghost mut visits = Seq::<(usize, PartitionEvent<D::Partition>)>::empty();
     let ghost initial = drain.callbacks();
+    let ghost before = history.events();
+    let ghost owner = history.identity();
     let ghost mut callbacks = Seq::<(D::Callbacks, D::Callbacks)>::empty();
     proof {
         lemma_small_mod(start as nat, partitions as nat);
@@ -117,19 +149,29 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             visits.len() == visited <= partitions,
             drain_visits(visits, partitions, start, limit, total),
             drain.partitions() == configured,
+            drain.future_partitions() == forecast,
+            forecast == old(drain).future_partitions(),
             configured == old(drain).partitions(),
             configured.len() == partitions,
+            before == old(history).events(),
+            owner == old(history).identity(),
+            history.matches(owner, configured),
+            history.events() == before + drain_effects(visits),
             visits_select(visits, configured),
             initial == old(drain).callbacks(),
-            drain.ready(),
+            limit == 0 || drain.ready(),
             callbacks.len() == visits.len(),
             callback_handoffs(callbacks, initial, drain.callbacks()),
         decreases partitions - visited,
     {
         let remaining = limit - total;
-        let (count, Ghost(observation), Ghost(states)) = drain.take_partition(index, remaining);
+        let (count, Ghost(observation), Ghost(states)) = drain.take_partition(index, remaining, Tracked(&mut *history));
         proof {
+            let prior_visits = visits;
             visits = visits.push((index, observation));
+            assert(drain_effects::<D::Partition, D::Item>(visits) =~= drain_effects(prior_visits).push(
+                Dispatch::Drain(observation.0, observation.1, observation.2)));
+            assert(history.events() =~= before + drain_effects(visits));
             callbacks = callbacks.push(states);
             lemma_add_mod_noop_right(1, start as int + visited as int, partitions as int);
         }

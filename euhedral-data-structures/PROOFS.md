@@ -187,6 +187,14 @@ routine also runs from a Rust destructor if a payload destructor unwinds.
 Runtime tests exercise the destructor and allocator, including reuse of the
 last ring, allocation only on growth, and release of retired rings.
 
+Verified PlainQueue callers can import `prepare_callbacks` with
+`broadcast use`. Its lemmas establish the
+sealed readiness conditions for the supplied closures. The drain driver
+records each callback's input, result, and state handoff. A zero limit
+requires no callable callback and produces an empty trace. The rounded
+unbounded ring size and the bounded queue's single ring remain stable
+across mutations.
+
 ## Partitioned queues
 
 The [partition table](src/queues/partitioned/layout.rs) creates the requested
@@ -199,7 +207,18 @@ The [producer entry points](src/queues/partitioned/producers.rs) select the
 named partition or map the supplied seed to the partition range. A named
 offer to an invalid partition returns the original item with no dispatch.
 An offer without a seed uses the queue's thread-local random source. The
-ghost observation records the actual selected producer, input, and returned result.
+dispatch history records the actual selected producer, input, and returned
+result. For a random offer it also records the seed supplied by the
+thread-local source.
+
+Constructing a verified producer or consumer returns a tracked dispatch
+history bound to that wrapper. Verified calls borrow that same history.
+The concurrent primitives append the handles, inputs, and outcomes they
+actually dispatch. The wrapper proves the complete appended sequence.
+An invalid index appends nothing. The callback trace distinguishes a drain
+using a predicate from an unconditional drain. A checked caller supplies
+the erased history in
+`proof_with!`; ordinary Rust uses the same method signatures.
 
 The [public drain methods](src/queues/partitioned/drains.rs) pass the
 requested start and limit into the [traversal](src/queues/partition_traversal.rs).
@@ -234,8 +253,10 @@ a clear. The guard also releases those claims during unwinding. Its
 [concurrent boundary](src/queues/queue/consumer_claims/trusted.rs) supplies
 the linear claim from a successful atomic acquisition, releases the
 corresponding claim, and drains one queue under that exclusive claim. The
-proof records releases and discards at those operations and checks their
-complete ordered sequences. Recording a discard requires a full claim set.
+proof records release and discard at those operations and checks their
+complete ordered sequences. Acquisition stores each claim in the guard as
+it succeeds. Normal completion and refusal explicitly release through the
+same checked routine used by Drop. A discard requires a full claim set.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the

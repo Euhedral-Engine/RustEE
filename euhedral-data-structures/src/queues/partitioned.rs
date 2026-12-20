@@ -7,6 +7,8 @@ use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
 pub use drains::PartitionedConsumer;
 pub use layout::PartitionedQueue;
 pub use producers::PartitionedProducer;
+pub use trusted::Dispatch;
+pub use trusted::DispatchHistory;
 
 mod accessors;
 mod drains;
@@ -47,6 +49,7 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {
             producers: self.producers.clone(),
+            _identity: self._identity,
         }
     }
 }
@@ -55,6 +58,7 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedConsumer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {
             consumers: self.consumers.clone(),
+            _identity: self._identity,
         }
     }
 }

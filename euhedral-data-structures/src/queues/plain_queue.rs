@@ -1,11 +1,15 @@
 // verus: proven
 use super::queue::Sink;
 use super::queue_utils::RingLayout;
+#[cfg(verus_keep_ghost)]
+use super::queue_utils::rounded_slots;
 use vstd::prelude::*;
 
 use callbacks::Callbacks;
 #[cfg(verus_keep_ghost)]
 use callbacks::stop_observation;
+#[cfg(verus_keep_ghost)]
+pub use callbacks::{consume_ready, prepare_callbacks, stop_ready};
 use ring::RingChunk;
 use std_glue::{
     ChunkList, chain_back_mut, chain_front, chain_front_mut, chain_len, chain_new, chain_pop_front,
@@ -20,31 +24,44 @@ mod std_glue;
 
 verus! {
 
-type DrainPrefixResult<T, S> = (u64, Ghost<(Seq<T>, Seq<(S, T, bool)>)>);
+pub type DrainObservation<T, C, S> = (Seq<T>, Seq<(S, T, bool, S)>, Seq<(C, T, C)>);
+type DrainPrefixResult<T, C, S> = (u64, Ghost<DrainObservation<T, C, S>>);
 
 #[verifier::prophetic]
-pub open spec fn observed_drain<T, S: FnMut(&T) -> bool>(
-    trace: (Seq<T>, Seq<(S, T, bool)>),
+pub open spec fn observed_drain<T, C: FnMut(T), S: FnMut(&T) -> bool>(
+    trace: DrainObservation<T, C, S>,
+    consume: C,
+    stop: Option<S>,
     original: Seq<T>,
     count: u64,
     limit: u64,
-    has_stop: bool,
 ) -> bool {
-    let (delivered, checked) = trace;
+    let (delivered, checked, deliveries) = trace;
     &&& count <= limit
     &&& count <= original.len()
     &&& delivered == original.take(count as int)
-    &&& if has_stop {
+    &&& deliveries.len() == count
+    &&& limit == 0 ==> checked.len() == 0
+    &&& count == limit ==> checked.len() == if stop.is_some() { count as nat } else { 0 }
+    &&& forall|i: int| 0 <= i < deliveries.len() ==> {
+        let call = #[trigger] deliveries[i];
+        &&& call.1 == original[i]
+        &&& call.0 == if i == 0 { consume } else { deliveries[i - 1].2 }
+        &&& call_ensures(call.0, (call.1,), ())
+    }
+    &&& if stop.is_some() {
         &&& count <= checked.len() <= count + 1
         &&& forall|i: int| 0 <= i < checked.len() ==> {
             let entry = #[trigger] checked[i];
             i < original.len() && entry.1 == original[i] && entry.2 == (i == count)
                 && stop_observation(entry)
+                && entry.0 == if i == 0 { stop.unwrap() } else { checked[i - 1].3 }
+                && (entry.2 ==> count < limit)
         }
     } else {
         checked.len() == 0
     }
-    &&& count < limit && count < original.len() ==> has_stop && checked.len() == count + 1
+    &&& count < limit && count < original.len() ==> stop.is_some() && checked.len() == count + 1
 }
 
 /// A FIFO queue for one thread. Fixed-size rings extend the queue when the tail ring fills.
@@ -85,7 +102,11 @@ impl<T> QueueState<T> {
 
     fn new(slots: usize) -> (state: Self)
         requires slots >= 2,
-        ensures state.valid(), state.contents().len() == 0, state._slots@ == slots,
+        ensures
+            state.valid(),
+            state.contents().len() == 0,
+            state._slots@ == slots,
+            state.rings().len() == 1,
     {
         let mut chunks = chain_new();
         chain_push_back(&mut chunks, RingChunk::new(slots));
@@ -99,7 +120,12 @@ impl<T> QueueState<T> {
     #[inline]
     fn push(&mut self, item: T)
         requires old(self).valid(), old(self).count < u64::MAX,
-        ensures final(self).valid(), final(self).contents() == old(self).contents().push(item),
+        ensures
+            final(self).valid(),
+            final(self).contents() == old(self).contents().push(item),
+            final(self)._slots@ == old(self)._slots@,
+            old(self).rings().len() == 1 && old(self).count + 1 < old(self)._slots@ ==>
+                final(self).rings().len() == 1,
         no_unwind
     {
         let ghost before = self.rings();
@@ -107,6 +133,14 @@ impl<T> QueueState<T> {
         let ghost last = before.len() as int - 1;
         let tail = chain_back_mut(&mut self.chunks);
         if tail.is_full() {
+            proof {
+                if before.len() == 1 {
+                    reveal_with_fuel(chunk_contents, 2);
+                    assert(before.skip(1) =~= Seq::<RingChunk<T>>::empty());
+                    assert(chunk_contents(before) =~= before[0].contents());
+                    assert(before[last].contents().len() + 1 == slots);
+                }
+            }
             assert(before[last].slot_count() >= 2) by { assert(before[last].slot_count() == slots); }
             let mut next = tail.empty_like();
             next.push(item);
@@ -174,6 +208,8 @@ impl<T> QueueState<T> {
         requires old(self).valid(),
         ensures
             final(self).valid(),
+            final(self)._slots@ == old(self)._slots@,
+            final(self).rings().len() <= old(self).rings().len(),
             match item {
                 Some(value) => old(self).contents().len() > 0 && value == old(self).contents()[0]
                     && final(self).contents() == old(self).contents().skip(1),
@@ -292,10 +328,16 @@ impl<T> PlainQueue<T> {
         self.capacity
     }
 
+    pub closed spec fn ring_count(&self) -> nat {
+        self.items.rings().len()
+    }
+
     pub closed spec fn well_formed(&self) -> bool {
         &&& self.items.valid()
         &&& self.limit() > 0
         &&& self.contents().len() <= self.limit()
+        &&& self.limit() < u64::MAX ==>
+            self.ring_count() == 1 && self.ring_slots() == self.limit() + 1
     }
 
     #[verifier::type_invariant]
@@ -305,7 +347,12 @@ impl<T> PlainQueue<T> {
 
     /// An unbounded queue whose fixed rings reserve one slot.
     pub fn new(chunk_size: usize) -> (queue: Self)
-        ensures queue.well_formed(), queue.limit() == u64::MAX, queue.contents().len() == 0,
+        ensures
+            queue.well_formed(),
+            queue.limit() == u64::MAX,
+            queue.contents().len() == 0,
+            queue.ring_count() == 1,
+            queue.ring_slots() == rounded_slots(if chunk_size < 2 { 2 } else { chunk_size as u64 }),
     {
         let requested = chunk_size.max(2);
         proof { assert(requested >= 2); }
@@ -328,6 +375,7 @@ impl<T> PlainQueue<T> {
             queue.well_formed(),
             queue.limit() == capacity,
             queue.ring_slots() == capacity + 1,
+            queue.ring_count() == 1,
             queue.contents().len() == 0,
     {
         assert!(capacity > 0, "capacity must be positive");
@@ -345,6 +393,8 @@ impl<T> PlainQueue<T> {
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             match result {
                 Ok(()) => old(self).contents().len() < old(self).limit()
                     && final(self).contents() == old(self).contents().push(item),
@@ -366,6 +416,8 @@ impl<T> PlainQueue<T> {
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             count <= old(items)@.len(),
             count as int <= old(self).limit() - old(self).contents().len(),
             count == old(items)@.len() || count as int == old(self).limit() - old(self).contents().len(),
@@ -386,6 +438,7 @@ impl<T> PlainQueue<T> {
                 original == old(self).contents(),
                 incoming == old(items)@,
                 self.limit() == capacity == old(self).limit(),
+                self.ring_slots() == old(self).ring_slots(),
                 0 <= moved <= count <= incoming.len(),
                 count <= capacity - original.len(),
                 self.contents() == original + incoming.take(moved as int),
@@ -413,6 +466,8 @@ impl<T> PlainQueue<T> {
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             match item {
                 Some(value) => old(self).contents().len() > 0
                     && value == old(self).contents()[0]
@@ -439,10 +494,12 @@ impl<T> PlainQueue<T> {
         where C: FnMut(T),
         requires
             old(self).well_formed(),
-            forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
+            limit == 0 || consume_ready(consume),
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             count <= limit,
             count <= old(self).contents().len(),
             count == limit || count == old(self).contents().len(),
@@ -456,10 +513,12 @@ impl<T> PlainQueue<T> {
         where C: FnMut(T),
         requires
             old(self).well_formed(),
-            forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
+            consume_ready(consume),
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             count == old(self).contents().len(),
             final(self).contents().len() == 0,
     {
@@ -467,18 +526,21 @@ impl<T> PlainQueue<T> {
     }
 
     #[inline]
+    #[verifier::rlimit(14)]
     fn drain_prefix<C, S>(&mut self, consume: C, stop: Option<S>, limit: u64)
-        -> ((count, trace): DrainPrefixResult<T, S>)
+        -> ((count, trace): DrainPrefixResult<T, C, S>)
     where C: FnMut(T), S: FnMut(&T) -> bool,
         requires
             old(self).well_formed(),
-            forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
-            stop.is_some() ==> forall|f: S, value: &T| #[trigger] call_requires(f, (value,)),
+            limit == 0 || consume_ready(consume),
+            limit > 0 && stop.is_some() ==> stop_ready(stop.unwrap()),
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             final(self).contents() == old(self).contents().skip(count as int),
-            observed_drain(trace@, old(self).contents(), count, limit, stop.is_some()),
+            observed_drain(trace@, consume, stop, old(self).contents(), count, limit),
     {
         let ghost original = self.contents();
         let ghost capacity = self.limit();
@@ -490,6 +552,7 @@ impl<T> PlainQueue<T> {
                 original == old(self).contents(),
                 capacity == old(self).limit(),
                 self.limit() == capacity,
+                self.ring_slots() == old(self).ring_slots(),
                 total <= limit,
                 total <= original.len(),
                 self.contents() == original.skip(total as int),
@@ -499,21 +562,29 @@ impl<T> PlainQueue<T> {
                 forall|i: int| 0 <= i < callbacks.checked().len() ==> {
                     let entry = #[trigger] callbacks.checked()[i];
                     i < original.len() && entry.1 == original[i] && !entry.2 && stop_observation(entry)
+                        && entry.0 == if i == 0 { stop.unwrap() } else { callbacks.checked()[i - 1].3 }
                 },
-                forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
-                stop.is_some() ==> forall|f: S, value: &T| #[trigger] call_requires(f, (value,)),
+                limit == 0 || callbacks.ready(),
+                callbacks.deliveries().len() == total,
+                callbacks.consumer() == if total == 0 { consume } else { callbacks.deliveries().last().2 },
+                stop.is_some() ==> callbacks.predicate().unwrap() ==
+                    if total == 0 { stop.unwrap() } else { callbacks.checked().last().3 },
+                forall|i: int| 0 <= i < callbacks.deliveries().len() ==> {
+                    let call = #[trigger] callbacks.deliveries()[i];
+                    &&& call.1 == original[i]
+                    &&& call.0 == if i == 0 { consume } else { callbacks.deliveries()[i - 1].2 }
+                    &&& call_ensures(call.0, (call.1,), ())
+                },
             decreases limit - total,
         {
             let Some(front) = self.peek() else {
-                return (total, Ghost((callbacks.delivered(), callbacks.checked())));
+                return (total, Ghost((callbacks.delivered(), callbacks.checked(), callbacks.deliveries())));
             };
-            proof { callbacks.remain_ready(); }
             if callbacks.test(front) {
-                return (total, Ghost((callbacks.delivered(), callbacks.checked())));
+                return (total, Ghost((callbacks.delivered(), callbacks.checked(), callbacks.deliveries())));
             }
             let item = self.poll().expect("the front was just seen");
             let ghost handed = item;
-            proof { callbacks.remain_ready(); }
             callbacks.deliver(item);
             proof {
                 assert(handed == original[total as int]);
@@ -521,7 +592,7 @@ impl<T> PlainQueue<T> {
             }
             total += 1;
         }
-        (total, Ghost((callbacks.delivered(), callbacks.checked())))
+        (total, Ghost((callbacks.delivered(), callbacks.checked(), callbacks.deliveries())))
     }
 
     pub fn clear(&mut self)
@@ -529,6 +600,8 @@ impl<T> PlainQueue<T> {
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             final(self).contents() == Seq::<T>::empty(),
     {
         let mut guard = ClearGuard { queue: Some(self) };
@@ -542,6 +615,8 @@ impl<T> PlainQueue<T> {
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             final(self).contents().len() == 0,
     {
         proof { use_type_invariant(&*self); }
@@ -550,6 +625,7 @@ impl<T> PlainQueue<T> {
             invariant
                 self.well_formed(),
                 self.limit() == capacity == old(self).limit(),
+                self.ring_slots() == old(self).ring_slots(),
             decreases self.contents().len(),
         {
             let _discarded = self.poll();
@@ -609,16 +685,18 @@ impl<T> Sink<T> for PlainQueue<T> {
 impl<T> PlainQueue<T> {
     /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true.
     #[verus_spec(count =>
-        with -> trace: Ghost<(Seq<T>, Seq<(S, T, bool)>)>
+        with -> trace: Ghost<DrainObservation<T, C, S>>
         requires
             old(self).well_formed(),
-            forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
-            forall|f: S, value: &T| #[trigger] call_requires(f, (value,)),
+            limit == 0 || consume_ready(consume),
+            limit > 0 ==> stop_ready(stop),
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
+            final(self).ring_slots() == old(self).ring_slots(),
+            final(self).limit() < u64::MAX ==> final(self).ring_count() == 1,
             final(self).contents() == old(self).contents().skip(count as int),
-            observed_drain(trace@, old(self).contents(), count, limit, true),
+            observed_drain(trace@, consume, Some(stop), old(self).contents(), count, limit),
     )]
     #[inline]
     pub fn drain_while<C, S>(&mut self, consume: C, stop: S, limit: u64) -> u64

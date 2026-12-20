@@ -6,6 +6,8 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use super::verus::queue_utils::{max_size_power, ring_slot, rounding_exponent, rounding_value};
 #[cfg(verus_keep_ghost)]
+pub use super::verus::queue_utils::{rounded_power_of_two, rounded_slots};
+#[cfg(verus_keep_ghost)]
 use vstd::bits::lemma_u128_shr_is_div;
 
 #[cfg(verus_keep_ghost)]
@@ -60,6 +62,7 @@ pub fn unsigned_multiply_high(a: u64, b: u64) -> (high: u64)
 pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
     requires chunk_size > 0,
     ensures
+        rounded == rounded_slots(chunk_size),
         1 <= rounded <= MAX_SIZE,
         chunk_size >= 2 ==> rounded >= 2,
         exists|shift: nat| shift <= 30 && rounded == #[trigger] pow2(shift),
@@ -82,6 +85,7 @@ pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
     let rounded = 1u64 << width;
     proof {
         rounding_value(below, width, rounded);
+        assert(width == 64 - vstd::std_specs::bits::u64_leading_zeros(below));
     }
     rounded
 }
@@ -111,6 +115,7 @@ impl RingLayout {
     pub(crate) fn new(chunk_size: u64) -> (ring: Self)
         requires chunk_size > 0,
         ensures
+            ring.slots() == rounded_slots(chunk_size),
             1 <= ring.slots() <= MAX_SIZE,
             chunk_size >= 2 ==> ring.slots() >= 2,
             ring.counter_mask() as int == 2 * (ring.slots() as int - 1),

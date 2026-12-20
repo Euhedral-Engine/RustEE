@@ -1,8 +1,13 @@
 // verus: proven
 use super::super::queue_utils::unsigned_multiply_high;
-use super::trusted::{offer_multi, offer_single, partition_seed};
+#[cfg(verus_keep_ghost)]
+use super::trusted::Dispatch;
+use super::trusted::{DispatchHistory, offer_multi, offer_single, partition_seed};
 use super::{Multi, Producer, Role, Single, SlotStorage, TaggedSlot};
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::resource::Loc;
+use vstd::resource::frac::FracGhost;
 
 verus! {
 
@@ -12,17 +17,29 @@ verus! {
 #[verifier::reject_recursive_types(S)]
 pub struct PartitionedProducer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) producers: Vec<Producer<T, P, S>>,
+    pub(super) _identity: Ghost<FracGhost<()>>,
 }
 
 pub type OfferObservation<T, H> = Option<(usize, H, T, Result<(), T>)>;
 
+pub open spec fn offer_effect<T, H>(observation: OfferObservation<T, H>) -> Seq<Dispatch<H, T>> {
+    match observation {
+        Some((_, handle, item, result)) => seq![Dispatch::Offer(handle, item, result)],
+        None => Seq::empty(),
+    }
+}
+
 impl<T, P: Role, S: SlotStorage<T>> PartitionedProducer<T, P, S> {
+    pub closed spec fn dispatch_identity(&self) -> Loc {
+        self._identity@.id()
+    }
+
     pub closed spec fn producer_partitions(&self) -> Seq<Producer<T, P, S>> {
         self.producers@
     }
 
     pub(super) proof fn producer_view(&self)
-        ensures self.producer_partitions() == self.producers@,
+        ensures self.producer_partitions() == self.producers@, self.dispatch_identity() == self._identity@.id(),
     {}
 }
 
@@ -50,24 +67,35 @@ macro_rules! partition_offers {
         verus! {
         impl<T, S: SlotStorage<T>> PartitionedProducer<T, $role, S> {
             #[inline]
-            fn offer_selected(self: $recv, partition: usize, item: T)
+            fn offer_selected(self: $recv, partition: usize, item: T,
+                Tracked(history): Tracked<&mut DispatchHistory<Producer<T, $role, S>, T>>,
+            )
                 -> ((result, observation): (Result<(), T>, Ghost<OfferObservation<T, Producer<T, $role, S>>>))
+                requires old(history).matches($initial(self).dispatch_identity(), $initial(self).producer_partitions()),
                 ensures
+                    $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
+                    final(history).matches(old(history).identity(), old(history).handles()),
+                    final(history).events() == old(history).events() + offer_effect(observation@),
                     observed_offer($initial(self).producer_partitions(), partition, item, result, observation@),
                     $after(self).producer_partitions() == $initial(self).producer_partitions(),
             {
                 if partition >= self.producers.len() {
                     return (Err(item), Ghost(None));
                 }
-                let (result, Ghost(offered)) = $offer(&$($borrow)? self.producers[partition], item);
+                let (result, Ghost(offered)) = $offer(&$($borrow)? self.producers[partition], item, Tracked(&mut *history));
                 (result, Ghost(Some((partition, offered.0, offered.1, offered.2))))
             }
 
             #[inline]
-            fn offer_seed(self: $recv, seed: u64, item: T)
+            fn offer_seed(self: $recv, seed: u64, item: T,
+                Tracked(history): Tracked<&mut DispatchHistory<Producer<T, $role, S>, T>>,
+            )
                 -> ((result, observation): (Result<(), T>, Ghost<OfferObservation<T, Producer<T, $role, S>>>))
-                requires $initial(self).producer_partitions().len() > 0,
+                requires $initial(self).producer_partitions().len() > 0, old(history).matches($initial(self).dispatch_identity(), $initial(self).producer_partitions()),
                 ensures
+                    $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
+                    final(history).matches(old(history).identity(), old(history).handles()),
+                    final(history).events() == old(history).events() + offer_effect(observation@),
                     observation@.is_some(),
                     observation@.unwrap().0 as int
                         == seed as int * $initial(self).producer_partitions().len() / 0x1_0000_0000_0000_0000,
@@ -75,7 +103,7 @@ macro_rules! partition_offers {
                     $after(self).producer_partitions() == $initial(self).producer_partitions(),
             {
                 let partition = unsigned_multiply_high(seed, self.producers.len() as u64) as usize;
-                self.offer_selected(partition, item)
+                self.offer_selected(partition, item, Tracked(&mut *history))
             }
         }
         } // verus!
@@ -84,23 +112,32 @@ macro_rules! partition_offers {
         impl<T, S: SlotStorage<T>> PartitionedProducer<T, $role, S> {
             /// Appends `item` to the named partition or returns it unchanged if the index is invalid.
             #[verus_spec(result =>
-                with -> observation: Ghost<OfferObservation<T, Producer<T, $role, S>>>
+                with Tracked(history): Tracked<&mut DispatchHistory<Producer<T, $role, S>, T>>
+                -> observation: Ghost<OfferObservation<T, Producer<T, $role, S>>>
+                requires old(history).matches($initial(self).dispatch_identity(), $initial(self).producer_partitions()),
                 ensures
+                    $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
+                    final(history).matches(old(history).identity(), old(history).handles()),
+                    final(history).events() == old(history).events() + offer_effect(observation@),
                     observed_offer($initial(self).producer_partitions(), partition, item, result, observation@),
                     $after(self).producer_partitions() == $initial(self).producer_partitions(),
             )]
             #[inline]
             pub fn offer_to(self: $recv, partition: usize, item: T) -> Result<(), T> {
-                let (result, _observation) = self.offer_selected(partition, item);
+                let (result, _observation) = verus_exec_expr!(self.offer_selected(partition, item, Tracked(&mut *history)));
                 proof_with! { |= _observation }
                 result
             }
 
             /// Appends `item` to the partition `seed` maps to. The same seed always picks the same one.
             #[verus_spec(result =>
-                with -> observation: Ghost<OfferObservation<T, Producer<T, $role, S>>>
-                requires $initial(self).producer_partitions().len() > 0,
+                with Tracked(history): Tracked<&mut DispatchHistory<Producer<T, $role, S>, T>>
+                -> observation: Ghost<OfferObservation<T, Producer<T, $role, S>>>
+                requires $initial(self).producer_partitions().len() > 0, old(history).matches($initial(self).dispatch_identity(), $initial(self).producer_partitions()),
                 ensures
+                    $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
+                    final(history).matches(old(history).identity(), old(history).handles()),
+                    final(history).events() == old(history).events() + offer_effect(observation@),
                     observation@.is_some(),
                     observation@.unwrap().0 as int
                         == seed as int * $initial(self).producer_partitions().len() / 0x1_0000_0000_0000_0000,
@@ -109,16 +146,20 @@ macro_rules! partition_offers {
             )]
             #[inline]
             pub fn offer_seeded(self: $recv, seed: u64, item: T) -> Result<(), T> {
-                let (result, _observation) = self.offer_seed(seed, item);
+                let (result, _observation) = verus_exec_expr!(self.offer_seed(seed, item, Tracked(&mut *history)));
                 proof_with! { |= _observation }
                 result
             }
 
             /// Appends `item` to a randomly chosen partition.
             #[verus_spec(result =>
-                with -> observation: Ghost<(u64, OfferObservation<T, Producer<T, $role, S>>)>
-                requires $initial(self).producer_partitions().len() > 0,
+                with Tracked(history): Tracked<&mut DispatchHistory<Producer<T, $role, S>, T>>
+                -> observation: Ghost<(u64, OfferObservation<T, Producer<T, $role, S>>)>
+                requires $initial(self).producer_partitions().len() > 0, old(history).matches($initial(self).dispatch_identity(), $initial(self).producer_partitions()),
                 ensures
+                    $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
+                    final(history).matches(old(history).identity(), old(history).handles()),
+                    final(history).events() == old(history).events().push(Dispatch::Seed(observation@.0)) + offer_effect(observation@.1),
                     observation@.1.is_some(),
                     observation@.1.unwrap().0 as int
                         == observation@.0 as int * $initial(self).producer_partitions().len() / 0x1_0000_0000_0000_0000,
@@ -127,8 +168,8 @@ macro_rules! partition_offers {
             )]
             #[inline]
             pub fn offer(self: $recv, item: T) -> Result<(), T> {
-                let seed = partition_seed();
-                let (result, _observation) = self.offer_seed(seed, item);
+                let seed = verus_exec_expr!(partition_seed::<Producer<T, $role, S>, T>(Tracked(&mut *history)));
+                let (result, _observation) = verus_exec_expr!(self.offer_seed(seed, item, Tracked(&mut *history)));
                 proof_decl! { let ghost selected = (seed, _observation@); }
                 proof_with! { |= Ghost(selected) }
                 result

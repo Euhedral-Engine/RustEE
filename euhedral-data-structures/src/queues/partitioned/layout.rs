@@ -1,4 +1,5 @@
 // verus: proven
+use super::trusted::DispatchHistory;
 #[cfg(verus_keep_ghost)]
 use super::trusted::{consumer_queue, producer_queue, queue_parameters};
 use super::trusted::{
@@ -12,6 +13,19 @@ use vstd::prelude::*;
 use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
+
+/// Permission to issue dispatch histories while constructing a partition wrapper.
+#[allow(dead_code, reason = "the issuance permission exists only in proofs")]
+pub(super) tracked struct DispatchIssuer {
+    ghost _private: (),
+}
+
+type IssuedProducer<T, P, S> = (
+    PartitionedProducer<T, P, S>, Tracked<DispatchHistory<Producer<T, P, S>, T>>,
+);
+type IssuedConsumer<T, C, S> = (
+    PartitionedConsumer<T, C, S>, Tracked<DispatchHistory<Consumer<T, C, S>, T>>,
+);
 
 /// An unbounded queue made of independent partitions.
 ///
@@ -36,7 +50,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
 
     /// One partition whose chunks hold `chunk_size` slots, with no chunk pooling.
     pub fn new(chunk_size: usize) -> (queue: Self)
-        ensures queue.configured().len() == 1, queue.has_parameters(chunk_size, 0),
+        ensures queue.configured().len() == 1, queue.has_parameters(chunk_size, 0), queue.configured().no_duplicates(),
     {
         Self::with_pool(1, chunk_size, 0)
     }
@@ -44,7 +58,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// `partitions` partitions, without chunk pooling.
     pub fn with_partitions(partitions: usize, chunk_size: usize) -> (queue: Self)
         requires partitions > 0,
-        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, 0),
+        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, 0), queue.configured().no_duplicates(),
     {
         Self::with_pool(partitions, chunk_size, 0)
     }
@@ -56,27 +70,36 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     /// Panics if `partitions` is zero.
     pub fn with_pool(partitions: usize, chunk_size: usize, max_pooled_chunks: usize) -> (queue: Self)
         requires partitions > 0,
-        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, max_pooled_chunks),
+        ensures queue.configured().len() == partitions, queue.has_parameters(chunk_size, max_pooled_chunks), queue.configured().no_duplicates(),
     {
         assert!(partitions > 0, "partitions must be positive");
         let mut queues = Vec::with_capacity(partitions);
         while queues.len() < partitions
             invariant
                 queues@.len() <= partitions,
+                queues@.no_duplicates(),
                 forall|i: int| 0 <= i < queues@.len() ==>
                     queue_parameters(#[trigger] queues@[i]) == (chunk_size, max_pooled_chunks),
 
             decreases partitions - queues@.len(),
         {
-            queues.push(make_queue(chunk_size, max_pooled_chunks));
+            let ghost prior = queues@;
+            let queue = make_queue(chunk_size, max_pooled_chunks, Ghost(prior));
+            queues.push(queue);
+            proof {
+                assert(prior.push(queue).no_duplicates());
+            }
         }
         Self { queues }
     }
 
     /// A producer for every partition. For a single producer, this takes every partition's role.
-    pub fn producer(&self) -> (producer: PartitionedProducer<T, P, S>)
+    fn create_producer(&self) -> ((producer, history): IssuedProducer<T, P, S>)
         ensures
             producer.producer_partitions().len() == self.configured().len(),
+            history@.matches(producer.dispatch_identity(), producer.producer_partitions()),
+            history@.events().len() == 0,
+            self.configured().no_duplicates() ==> producer.producer_partitions().no_duplicates(),
             forall|i: int| 0 <= i < self.configured().len() ==>
                 producer_queue(#[trigger] producer.producer_partitions()[i]) == self.configured()[i],
     {
@@ -94,15 +117,27 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         {
             producers.push(make_producer(&self.queues[producers.len()]));
         }
-        let result = PartitionedProducer { producers };
-        proof { result.producer_view(); }
-        result
+        let tracked history = DispatchHistory::issue(DispatchIssuer { _private: () }, producers@);
+        let result = PartitionedProducer { producers, _identity: Ghost(history.owner()) };
+        proof {
+            result.producer_view();
+            if configured.no_duplicates() {
+                assert forall|i: int, j: int| 0 <= i < j < configured.len() implies
+                    #[trigger] result.producer_partitions()[i] != #[trigger] result.producer_partitions()[j] by {
+                    assert(configured[i] != configured[j]);
+                }
+            }
+        }
+        (result, Tracked(history))
     }
 
     /// A consumer for every partition. For a single consumer, this takes every partition's role.
-    pub fn consumer(&self) -> (consumer: PartitionedConsumer<T, C, S>)
+    fn create_consumer(&self) -> ((consumer, history): IssuedConsumer<T, C, S>)
         ensures
             consumer.consumer_partitions().len() == self.configured().len(),
+            history@.matches(consumer.dispatch_identity(), consumer.consumer_partitions()),
+            history@.events().len() == 0,
+            self.configured().no_duplicates() ==> consumer.consumer_partitions().no_duplicates(),
             forall|i: int| 0 <= i < self.configured().len() ==>
                 consumer_queue(#[trigger] consumer.consumer_partitions()[i]) == self.configured()[i],
     {
@@ -120,9 +155,18 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         {
             consumers.push(make_consumer(&self.queues[consumers.len()]));
         }
-        let result = PartitionedConsumer { consumers };
-        proof { result.consumer_view(); }
-        result
+        let tracked history = DispatchHistory::issue(DispatchIssuer { _private: () }, consumers@);
+        let result = PartitionedConsumer { consumers, _identity: Ghost(history.owner()) };
+        proof {
+            result.consumer_view();
+            if configured.no_duplicates() {
+                assert forall|i: int, j: int| 0 <= i < j < configured.len() implies
+                    #[trigger] result.consumer_partitions()[i] != #[trigger] result.consumer_partitions()[j] by {
+                    assert(configured[i] != configured[j]);
+                }
+            }
+        }
+        (result, Tracked(history))
     }
 
     /// The queue behind one partition, or `None` if the index is out of bounds.
@@ -315,6 +359,40 @@ partition_sample!(
 
 #[verus_verify]
 impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
+    /// A producer for every partition.
+    #[verus_spec(producer =>
+        with -> history: Tracked<DispatchHistory<Producer<T, P, S>, T>>
+        ensures
+            producer.producer_partitions().len() == self.configured().len(),
+            self.configured().no_duplicates() ==> producer.producer_partitions().no_duplicates(),
+            forall|i: int| 0 <= i < self.configured().len() ==>
+                producer_queue(#[trigger] producer.producer_partitions()[i]) == self.configured()[i],
+            history@.matches(producer.dispatch_identity(), producer.producer_partitions()),
+            history@.events().len() == 0,
+    )]
+    pub fn producer(&self) -> PartitionedProducer<T, P, S> {
+        let (producer, _history) = self.create_producer();
+        proof_with! { |= _history }
+        producer
+    }
+
+    /// A consumer for every partition.
+    #[verus_spec(consumer =>
+        with -> history: Tracked<DispatchHistory<Consumer<T, C, S>, T>>
+        ensures
+            consumer.consumer_partitions().len() == self.configured().len(),
+            self.configured().no_duplicates() ==> consumer.consumer_partitions().no_duplicates(),
+            forall|i: int| 0 <= i < self.configured().len() ==>
+                consumer_queue(#[trigger] consumer.consumer_partitions()[i]) == self.configured()[i],
+            history@.matches(consumer.dispatch_identity(), consumer.consumer_partitions()),
+            history@.events().len() == 0,
+    )]
+    pub fn consumer(&self) -> PartitionedConsumer<T, C, S> {
+        let (consumer, _history) = self.create_consumer();
+        proof_with! { |= _history }
+        consumer
+    }
+
     /// Retired chunks each partition may keep.
     #[verus_spec(capacity =>
         with -> observation: Ghost<(Queue<T, P, C, S>, usize)>
