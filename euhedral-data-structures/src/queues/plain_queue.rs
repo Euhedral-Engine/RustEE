@@ -1,14 +1,17 @@
 // verus: proven
 use super::queue::Sink;
-use super::queue_utils::round_chunk_size;
-use crate::atomics::CachePadded;
-use std::collections::VecDeque;
+use super::queue_utils::RingLayout;
 use vstd::prelude::*;
 
+use ring::RingChunk;
+use std_glue::{
+    ChunkList, chain_back_mut, chain_front, chain_front_mut, chain_len, chain_new, chain_pop_front,
+    chain_push_back, drain_next, drain_vec_prefix, finish_vec_prefix,
+};
 #[cfg(verus_keep_ghost)]
-use crate::atomics::verus::padding::padded_inner;
-use std_glue::{append_vec_prefix, deque_front, deque_mut, deque_ref};
+use std_glue::{chain, pending, saved_suffix, source_after_borrow};
 
+mod ring;
 mod std_glue;
 
 verus! {
@@ -45,21 +48,240 @@ pub open spec fn observed_drain<T, S: FnMut(&T) -> bool>(
     &&& count < limit && count < original.len() ==> has_stop && checked.len() == count + 1
 }
 
-/// A FIFO queue for one thread (`PlainQueue` upstream): the same batch API as the concurrent queues,
-/// without any synchronisation.
-///
-/// Upstream backs it with the chunked ring, which never grows and ignores a drain's stop condition.
-/// Here a `VecDeque` holds the elements. The queue's state still sits alone in a 128-byte block, with
-/// the configuration in the next one, as upstream pads its head/tail/chunk holder.
+/// A FIFO queue for one thread. Fixed-size rings extend the queue when the tail ring fills.
 #[repr(C)]
+#[verifier::reject_recursive_types(T)]
 pub struct PlainQueue<T> {
-    items: CachePadded<VecDeque<T>>,
+    items: QueueState<T>,
     capacity: u64,
+}
+
+#[repr(align(128))]
+#[verifier::reject_recursive_types(T)]
+struct QueueState<T> {
+    chunks: ChunkList<RingChunk<T>>,
+    _slots: Ghost<usize>,
+    count: u64,
+}
+
+impl<T> QueueState<T> {
+    closed spec fn rings(&self) -> Seq<RingChunk<T>> {
+        chain(self.chunks)
+    }
+
+    closed spec fn contents(&self) -> Seq<T> {
+        chunk_contents(self.rings())
+    }
+
+    closed spec fn valid(&self) -> bool {
+        &&& self.rings().len() > 0
+        &&& self._slots@ >= 2
+        &&& self.count == self.contents().len()
+        &&& forall|i: int| 0 <= i < self.rings().len() ==> {
+            let ring = #[trigger] self.rings()[i];
+            ring.valid() && ring.slot_count() == self._slots@
+                && (self.rings().len() > 1 ==> ring.contents().len() > 0)
+        }
+    }
+
+    fn new(slots: usize) -> (state: Self)
+        requires slots >= 2,
+        ensures state.valid(), state.contents().len() == 0, state._slots@ == slots,
+    {
+        let mut chunks = chain_new();
+        chain_push_back(&mut chunks, RingChunk::new(slots));
+        let state = Self { chunks, _slots: Ghost(slots), count: 0 };
+        proof {
+            reveal_with_fuel(chunk_contents, 2);
+        }
+        state
+    }
+
+    #[inline]
+    fn push(&mut self, item: T)
+        requires old(self).valid(), old(self).count < u64::MAX,
+        ensures final(self).valid(), final(self).contents() == old(self).contents().push(item),
+        no_unwind
+    {
+        let ghost before = self.rings();
+        let ghost slots = self._slots@;
+        let ghost last = before.len() as int - 1;
+        let tail = chain_back_mut(&mut self.chunks);
+        if tail.is_full() {
+            assert(before[last].slot_count() >= 2) by { assert(before[last].slot_count() == slots); }
+            let mut next = tail.empty_like();
+            next.push(item);
+            assert(self.rings() == before);
+            chain_push_back(&mut self.chunks, next);
+            proof {
+                push_chunk_contents(before, next);
+                assert forall|i: int| 0 <= i < self.rings().len() implies {
+                    let ring = #[trigger] self.rings()[i];
+                    ring.valid() && ring.slot_count() == slots && ring.contents().len() > 0
+                } by {
+                    if i == before.len() {
+                        assert(self.rings()[i] == next);
+                    } else {
+                        assert(self.rings()[i] == before[i]);
+                        if before.len() == 1 {
+                            assert(before[i] == before.last());
+                        }
+                    }
+                }
+            }
+        } else {
+            tail.push(item);
+            proof {
+                let updated = self.rings();
+                assert(updated == before.update(last, updated.last()));
+                append_to_tail_contents(before, updated.last(), item);
+                assert forall|i: int| 0 <= i < updated.len() implies {
+                    let ring = #[trigger] updated[i];
+                    ring.valid() && ring.slot_count() == slots
+                        && (updated.len() > 1 ==> ring.contents().len() > 0)
+                } by {
+                    if i == last {
+                        assert(updated[i] == updated.last());
+                    } else {
+                        assert(updated[i] == before[i]);
+                    }
+                }
+            }
+        }
+        self.count += 1;
+    }
+
+    #[inline]
+    fn peek(&self) -> (item: Option<&T>)
+        requires self.valid(),
+        ensures
+            item.is_some() == (self.contents().len() > 0),
+            item is Some ==> *item.unwrap() == self.contents()[0],
+    {
+        let ring = chain_front(&self.chunks).expect("active chunk chain");
+        proof {
+            reveal_with_fuel(chunk_contents, 2);
+            if self.rings().len() == 1 {
+                assert(self.rings().skip(1) =~= Seq::<RingChunk<T>>::empty());
+            } else {
+                assert(ring.contents().len() > 0);
+            }
+        }
+        ring.front()
+    }
+
+    #[inline]
+    fn pop(&mut self) -> (item: Option<T>)
+        requires old(self).valid(),
+        ensures
+            final(self).valid(),
+            match item {
+                Some(value) => old(self).contents().len() > 0 && value == old(self).contents()[0]
+                    && final(self).contents() == old(self).contents().skip(1),
+                None => old(self).contents().len() == 0 && final(self).contents() == old(self).contents(),
+            },
+        no_unwind
+    {
+        if self.count == 0 {
+            return None;
+        }
+        let ghost before = self.rings();
+        let ghost slots = self._slots@;
+        let head = chain_front_mut(&mut self.chunks);
+        proof {
+            reveal_with_fuel(chunk_contents, 2);
+            if before.len() == 1 {
+                assert(before.skip(1) =~= Seq::<RingChunk<T>>::empty());
+            }
+            assert(head.contents().len() > 0);
+        }
+        let item = head.pop();
+        let empty = head.is_empty();
+        let ghost updated = self.rings();
+        proof {
+            assert(updated.skip(1) =~= before.skip(1));
+            assert(chunk_contents(updated) =~= chunk_contents(before).skip(1));
+        }
+        if empty && chain_len(&self.chunks) > 1 {
+            let _retired = chain_pop_front(&mut self.chunks);
+            proof {
+                assert(self.rings() =~= before.skip(1));
+                assert(self.contents() =~= chunk_contents(updated));
+                assert forall|i: int| 0 <= i < self.rings().len() implies {
+                    let ring = #[trigger] self.rings()[i];
+                    ring.valid() && ring.slot_count() == slots && ring.contents().len() > 0
+                } by {
+                    assert(self.rings()[i] == before[i + 1]);
+                }
+            }
+        } else {
+            proof {
+                assert forall|i: int| 0 <= i < updated.len() implies {
+                    let ring = #[trigger] updated[i];
+                    ring.valid() && ring.slot_count() == slots
+                        && (updated.len() > 1 ==> ring.contents().len() > 0)
+                } by {
+                    if i > 0 {
+                        assert(updated[i] == before[i]);
+                    }
+                }
+            }
+        }
+        self.count -= 1;
+        Some(item)
+    }
+}
+
+closed spec fn chunk_contents<T>(rings: Seq<RingChunk<T>>) -> Seq<T>
+    decreases rings.len(),
+{
+    if rings.len() == 0 {
+        Seq::empty()
+    } else {
+        rings[0].contents() + chunk_contents(rings.skip(1))
+    }
+}
+
+proof fn push_chunk_contents<T>(rings: Seq<RingChunk<T>>, added: RingChunk<T>)
+    ensures chunk_contents(rings.push(added)) == chunk_contents(rings) + added.contents(),
+    decreases rings.len(),
+{
+    reveal_with_fuel(chunk_contents, 2);
+    if rings.len() == 0 {
+        assert(rings.push(added).skip(1) =~= Seq::<RingChunk<T>>::empty());
+        assert(chunk_contents(rings.push(added)) =~= chunk_contents(rings) + added.contents());
+    } else {
+        assert(rings.push(added).skip(1) =~= rings.skip(1).push(added));
+        push_chunk_contents(rings.skip(1), added);
+        assert(chunk_contents(rings.push(added)) =~= chunk_contents(rings) + added.contents());
+    }
+}
+
+proof fn append_to_tail_contents<T>(rings: Seq<RingChunk<T>>, updated: RingChunk<T>, item: T)
+    requires rings.len() > 0, updated.contents() == rings.last().contents().push(item),
+    ensures
+        chunk_contents(rings.update(rings.len() as int - 1, updated))
+            == chunk_contents(rings).push(item),
+    decreases rings.len(),
+{
+    reveal_with_fuel(chunk_contents, 2);
+    let updated_chain = rings.update(rings.len() as int - 1, updated);
+    if rings.len() == 1 {
+        assert(rings.skip(1) =~= Seq::<RingChunk<T>>::empty());
+        assert(updated_chain.skip(1) =~= Seq::<RingChunk<T>>::empty());
+        assert(chunk_contents(updated_chain) =~= updated.contents());
+        assert(chunk_contents(rings) =~= rings.last().contents());
+    } else {
+        assert(updated_chain.skip(1) =~= rings.skip(1).update(rings.len() as int - 2, updated));
+        assert(rings.skip(1).last() == rings.last());
+        append_to_tail_contents(rings.skip(1), updated, item);
+    }
+    assert(chunk_contents(updated_chain) =~= chunk_contents(rings).push(item));
 }
 
 impl<T> PlainQueue<T> {
     pub closed spec fn contents(&self) -> Seq<T> {
-        padded_inner(self.items)@
+        self.items.contents()
     }
 
     pub closed spec fn limit(&self) -> u64 {
@@ -67,16 +289,26 @@ impl<T> PlainQueue<T> {
     }
 
     pub closed spec fn well_formed(&self) -> bool {
-        self.limit() > 0 && self.contents().len() <= self.limit()
+        &&& self.items.valid()
+        &&& self.limit() > 0
+        &&& self.contents().len() <= self.limit()
     }
 
-    /// An unbounded queue; `chunk_size` is a hint for how much room to reserve up front.
+    #[verifier::type_invariant]
+    closed spec fn maintained(&self) -> bool {
+        self.well_formed()
+    }
+
+    /// An unbounded queue whose fixed rings reserve one slot.
     pub fn new(chunk_size: usize) -> (queue: Self)
         ensures queue.well_formed(), queue.limit() == u64::MAX, queue.contents().len() == 0,
     {
-        let room = round_chunk_size(chunk_size.max(2) as u64) as usize;
+        let requested = chunk_size.max(2);
+        proof { assert(requested >= 2); }
+        let layout = RingLayout::new(requested as u64);
+        let room = layout.len();
         Self {
-            items: CachePadded::new(VecDeque::with_capacity(room)),
+            items: QueueState::new(room),
             capacity: u64::MAX,
         }
     }
@@ -85,14 +317,15 @@ impl<T> PlainQueue<T> {
     ///
     /// # Panics
     ///
-    /// Panics if `capacity` is zero.
+    /// Panics if `capacity` is zero or the ring cannot be allocated.
     pub fn bounded(capacity: usize) -> (queue: Self)
-        requires capacity > 0,
+        requires 0 < capacity < usize::MAX,
         ensures queue.well_formed(), queue.limit() == capacity, queue.contents().len() == 0,
     {
         assert!(capacity > 0, "capacity must be positive");
+        assert!(capacity < usize::MAX, "capacity must leave room for the spare slot");
         Self {
-            items: CachePadded::new(VecDeque::with_capacity(capacity)),
+            items: QueueState::new(capacity + 1),
             capacity: capacity as u64,
         }
     }
@@ -100,8 +333,9 @@ impl<T> PlainQueue<T> {
     /// Appends `item`, or returns it if a bounded queue is full.
     #[inline]
     pub fn offer(&mut self, item: T) -> (result: Result<(), T>)
+        requires old(self).well_formed(),
         ensures
-            old(self).well_formed() ==> final(self).well_formed(),
+            final(self).well_formed(),
             final(self).limit() == old(self).limit(),
             match result {
                 Ok(()) => old(self).contents().len() < old(self).limit()
@@ -113,7 +347,7 @@ impl<T> PlainQueue<T> {
         if self.size_long() >= self.capacity {
             return Err(item);
         }
-        deque_mut(&mut self.items).push_back(item);
+        self.items.push(item);
         Ok(())
     }
 
@@ -132,7 +366,36 @@ impl<T> PlainQueue<T> {
     {
         let room = self.capacity.saturating_sub(self.size_long());
         let count = (items.len() as u64).min(room) as usize;
-        append_vec_prefix(deque_mut(&mut self.items), items, count);
+        let ghost original = self.contents();
+        let ghost incoming = items@;
+        let ghost capacity = self.limit();
+        let mut drain = drain_vec_prefix(items, count);
+        let ghost after_borrow = source_after_borrow(drain);
+        let mut moved = 0;
+        while moved < count
+            invariant
+                self.well_formed(),
+                original == old(self).contents(),
+                incoming == old(items)@,
+                self.limit() == capacity == old(self).limit(),
+                0 <= moved <= count <= incoming.len(),
+                count <= capacity - original.len(),
+                self.contents() == original + incoming.take(moved as int),
+                pending(drain) == incoming.subrange(moved as int, count as int),
+                saved_suffix(drain) == incoming.skip(count as int),
+                source_after_borrow(drain) == after_borrow,
+            decreases count - moved,
+        {
+            let item = drain_next(&mut drain).expect("next item in the selected prefix");
+            let _refused = self.offer(item);
+            proof {
+                assert(_refused.is_ok());
+                assert(incoming.take(moved as int).push(item)
+                    =~= incoming.take(moved as int + 1));
+            }
+            moved += 1;
+        }
+        finish_vec_prefix(drain);
         count
     }
 
@@ -149,16 +412,17 @@ impl<T> PlainQueue<T> {
                 None => old(self).contents().len() == 0 && final(self).contents() == old(self).contents(),
             },
     {
-        deque_mut(&mut self.items).pop_front()
+        self.items.pop()
     }
 
     #[inline]
     pub fn peek(&self) -> (item: Option<&T>)
+        requires self.well_formed(),
         ensures
             item.is_some() == (self.contents().len() > 0),
             item is Some ==> *item.unwrap() == self.contents()[0],
     {
-        deque_front(deque_ref(&self.items))
+        self.items.peek()
     }
 
     /// Hands up to `limit` elements to `consume`, oldest first, and returns how many.
@@ -276,18 +540,42 @@ impl<T> PlainQueue<T> {
             final(self).limit() == old(self).limit(),
             final(self).contents() == Seq::<T>::empty(),
     {
-        deque_mut(&mut self.items).clear();
+        let mut guard = ClearGuard { queue: Some(self) };
+        let queue = guard.queue.as_mut().expect("clear guard owns the queue");
+        queue.clear_items();
+        let _empty = guard.queue.take();
+    }
+
+    #[inline]
+    fn clear_items(&mut self)
+        ensures
+            final(self).well_formed(),
+            final(self).limit() == old(self).limit(),
+            final(self).contents().len() == 0,
+    {
+        proof { use_type_invariant(&*self); }
+        let ghost capacity = self.limit();
+        while !self.is_empty()
+            invariant
+                self.well_formed(),
+                self.limit() == capacity == old(self).limit(),
+            decreases self.contents().len(),
+        {
+            let _discarded = self.poll();
+        }
     }
 
     #[inline]
     pub fn size_long(&self) -> (size: u64)
+        requires self.well_formed(),
         ensures size == self.contents().len(),
     {
-        deque_ref(&self.items).len() as u64
+        self.items.count
     }
 
     #[inline]
     pub fn is_empty(&self) -> (empty: bool)
+        requires self.well_formed(),
         ensures empty == (self.contents().len() == 0),
     {
         self.size_long() == 0
@@ -302,6 +590,12 @@ impl<T> PlainQueue<T> {
     }
 }
 
+// Finish clearing if a payload destructor unwinds.
+#[verifier::reject_recursive_types(T)]
+struct ClearGuard<'a, T> {
+    queue: Option<&'a mut PlainQueue<T>>,
+}
+
 // The verifier needs the type of an absent stop predicate.
 #[inline]
 fn without_stop<T, S: FnMut(&T) -> bool>(_: S) -> (stop: Option<S>)
@@ -313,6 +607,7 @@ fn without_stop<T, S: FnMut(&T) -> bool>(_: S) -> (stop: Option<S>)
 impl<T> Sink<T> for PlainQueue<T> {
     #[inline]
     fn push(&mut self, item: T) -> Result<(), T> {
+        proof { use_type_invariant(&*self); }
         self.offer(item)
     }
 }

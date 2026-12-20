@@ -171,12 +171,21 @@ the queue. A zero limit leaves the contents untouched. The ghost trace
 records the items delivered and the stop predicate's state, input, and actual
 result at each invocation.
 
-The proof uses Rust's `VecDeque` model in Verus. The [standard-library boundary](src/queues/plain_queue/std_glue.rs)
-specifies only cache-padding access, `VecDeque::front`, and the sequence
-effect of extending a deque with `Vec::drain(..count)`. The verified code
-decides how much room to use and which items to deliver. Rust tests cover
-the compiled boundary functions and the bounded constructor's zero-capacity
-panic.
+Each fixed-size ring reserves a spare slot to distinguish full from empty.
+An unbounded queue links another ring when its tail ring fills. A bounded
+queue admits exactly its requested capacity. A drain releases an exhausted
+ring when another one follows it and retains the last ring for reuse. The
+[ring proof](src/queues/plain_queue/ring.rs) ties the head and tail positions
+to occupied slots and the FIFO sequence across wraparound.
+
+The [standard-library boundary](src/queues/plain_queue/std_glue.rs)
+specifies linked-list endpoints and node updates, fixed slot storage, and
+the prefix yielded by `Vec::drain`. Finishing an exhausted iterator restores
+the source suffix in order. The verified queue chooses the prefix length,
+every ring transition, and every item handed to each callback. The cleanup
+routine also runs from a Rust destructor if a payload destructor unwinds.
+Runtime tests exercise the destructor and allocator, including reuse of the
+last ring, allocation only on growth, and release of retired rings.
 
 ## Partitioned queues
 

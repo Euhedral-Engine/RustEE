@@ -61,6 +61,7 @@ pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
     requires chunk_size > 0,
     ensures
         1 <= rounded <= MAX_SIZE,
+        chunk_size >= 2 ==> rounded >= 2,
         exists|shift: nat| shift <= 30 && rounded == #[trigger] pow2(shift),
         chunk_size >= MAX_SIZE ==> rounded == MAX_SIZE,
         chunk_size < MAX_SIZE ==> chunk_size <= rounded && (rounded == 1 || rounded / 2 < chunk_size),
@@ -69,6 +70,7 @@ pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
     if chunk_size >= MAX_SIZE {
         proof {
             max_size_power();
+            assert(MAX_SIZE >= 2) by (compute);
         }
         return MAX_SIZE;
     }
@@ -110,6 +112,7 @@ impl RingLayout {
         requires chunk_size > 0,
         ensures
             1 <= ring.slots() <= MAX_SIZE,
+            chunk_size >= 2 ==> ring.slots() >= 2,
             ring.counter_mask() as int == 2 * (ring.slots() as int - 1),
             exists|shift: nat| shift <= 30 && ring.slots() == #[trigger] pow2(shift),
             chunk_size >= MAX_SIZE ==> ring.slots() == MAX_SIZE,

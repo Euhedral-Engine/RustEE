@@ -197,3 +197,60 @@ fn dropping_the_queue_drops_each_remaining_element_once() {
     ids.sort_unstable();
     assert_eq!(ids, (0..20).collect::<Vec<_>>());
 }
+
+#[test]
+fn stop_retains_the_first_matching_item_across_chunk_rollover() {
+    let mut queue = PlainQueue::new(4);
+    let mut input = Vec::with_capacity(100);
+    let mut delivered = Vec::with_capacity(100);
+
+    for _ in 0..3 {
+        input.extend(0..100);
+        assert_eq!(queue.fill(&mut input), 100);
+        assert!(input.is_empty());
+
+        let mut tested = 0;
+        assert_eq!(
+            queue.drain_while(
+                |value| delivered.push(value),
+                |value| {
+                    assert_eq!(*value, tested);
+                    tested += 1;
+                    *value == 25
+                },
+                100,
+            ),
+            25
+        );
+        assert_eq!(tested, 26);
+        assert_eq!(queue.peek(), Some(&25));
+        assert_eq!(queue.drain(|value| delivered.push(value), 10), 10);
+        assert_eq!(queue.drain_all(|value| delivered.push(value)), 65);
+
+        assert!(delivered.iter().copied().eq(0..100));
+        assert_eq!(queue.poll(), None);
+        delivered.clear();
+    }
+}
+
+#[test]
+fn clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds() {
+    struct Payload(bool);
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            assert!(!self.0, "payload destructor failed");
+        }
+    }
+
+    let mut queue = PlainQueue::new(2);
+    assert!(queue.offer(Payload(true)).is_ok());
+    assert!(queue.offer(Payload(false)).is_ok());
+
+    let result = catch_unwind(AssertUnwindSafe(|| queue.clear()));
+
+    assert!(result.is_err());
+    assert!(queue.is_empty());
+    assert!(queue.offer(Payload(false)).is_ok());
+    assert!(queue.poll().is_some());
+}
