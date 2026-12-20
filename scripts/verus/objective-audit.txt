@@ -1,4 +1,5 @@
 euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
+euhedral-data-structures/src/queues/partitioned/trusted.rs ExConsumer objective
 euhedral-weak-memory/src/atomic_weak.rs AtomicHistory objective
 euhedral-weak-memory/src/atomic_weak.rs AtomicPointsTo objective
 euhedral-weak-memory/src/atomic_weak.rs LoadData objective
