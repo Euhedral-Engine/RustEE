@@ -346,8 +346,8 @@ fn append_panics_without_partial_relabel_on_vacant_slot() {
         dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
         vec![d0, d1]
     );
-    assert_eq!(slab[o0].primary.owner, other.id);
-    assert_ne!(slab[o0].primary.owner, dst.id);
+    assert_eq!(slab[o0].primary.owner.as_ref(), Some(&other.id));
+    assert_ne!(slab[o0].primary.owner.as_ref(), Some(&dst.id));
     assert!(!dst.unlink(&mut slab, o0, |n| &mut n.primary));
     assert_eq!(other.len(), 3);
 }
@@ -390,10 +390,20 @@ fn pop_front_and_pop_back_panic_on_mismatched_storage() {
 }
 
 #[test]
-fn an_exhausted_list_id_source_stays_exhausted_after_unwinding() {
-    let next = AtomicU64::new(u64::MAX);
-    assert_eq!(next_list_id(&next), u64::MAX);
+fn a_retained_link_keeps_its_original_list_identity_alive() {
+    let mut nodes = vec![Node::new(), Node::new()];
+    let mut original = ListHead::new();
+    let mut replacement = ListHead::new();
+    assert_ne!(original, replacement);
+    assert!(original.push_back(&mut nodes, 0, |node| &mut node.primary));
+    let identity = Arc::downgrade(&original.id.0);
+    drop(original);
 
-    assert!(std::panic::catch_unwind(|| next_list_id(&next)).is_err());
-    assert!(std::panic::catch_unwind(|| next_list_id(&next)).is_err());
+    assert!(identity.upgrade().is_some());
+    assert!(replacement.push_back(&mut nodes, 1, |node| &mut node.primary));
+    assert!(!replacement.unlink(&mut nodes, 0, |node| &mut node.primary));
+    assert!(!replacement.push_back(&mut nodes, 0, |node| &mut node.primary));
+
+    nodes[0].primary = ListLink::new();
+    assert!(identity.upgrade().is_none());
 }

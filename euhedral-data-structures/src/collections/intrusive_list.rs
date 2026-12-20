@@ -1,6 +1,7 @@
 //! Intrusive index-based doubly-linked list operating over a [`Slab`] or slice.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::mem::swap;
+use std::sync::Arc;
 
 use super::Slab;
 
@@ -8,22 +9,16 @@ use super::Slab;
 const UNLINKED: usize = usize::MAX;
 /// Sentinel marking the absent predecessor of a list head or successor of a list tail.
 const NONE: usize = usize::MAX - 1;
-/// Sentinel owner identity marking an unlinked [`ListLink`] or an unused [`ListHead`].
-const NO_OWNER: u64 = 0;
+#[derive(Clone, Debug)]
+struct ListIdentity(Arc<()>);
 
-/// Monotonic source of distinct non-zero identities for [`ListHead`].
-static NEXT_LIST_ID: AtomicU64 = AtomicU64::new(1);
-
-fn next_list_id(next: &AtomicU64) -> u64 {
-    // Relaxed: list identities only need uniqueness across instances, not inter-thread ordering.
-    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-        if id == NO_OWNER {
-            return None;
-        }
-        Some(id.wrapping_add(1))
-    })
-    .expect("ListHead identity counter exhausted")
+impl PartialEq for ListIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
+
+impl Eq for ListIdentity {}
 
 /// Indexed storage whose elements can be reached by dense `usize` slot index.
 ///
@@ -92,7 +87,7 @@ impl<T> SlotStore for Vec<T> {
 pub struct ListLink {
     prev: usize,
     next: usize,
-    owner: u64,
+    owner: Option<ListIdentity>,
 }
 
 impl Default for ListLink {
@@ -107,14 +102,14 @@ impl ListLink {
         Self {
             prev: UNLINKED,
             next: UNLINKED,
-            owner: NO_OWNER,
+            owner: None,
         }
     }
 
     /// Returns `true` if this link is currently part of a list.
     #[inline]
     pub const fn is_linked(&self) -> bool {
-        self.owner != NO_OWNER
+        self.owner.is_some()
     }
 
     /// Returns the slot index of the predecessor node, or `None` if unlinked or at the head.
@@ -138,10 +133,10 @@ impl ListLink {
     }
 
     #[inline]
-    fn reset(&mut self) {
+    fn detach(&mut self) -> Option<ListIdentity> {
         self.prev = UNLINKED;
         self.next = UNLINKED;
-        self.owner = NO_OWNER;
+        self.owner.take()
     }
 }
 
@@ -152,13 +147,13 @@ impl ListLink {
 /// per-resource waiter lists over a single `Slab<Op>`). Push, pop, unlink, and LRU move operations
 /// run in `O(1)` time; [`clear`](Self::clear) runs in `O(len)` time; [`append`](Self::append) runs
 /// in `O(1)` time when either list is empty and `O(other.len())` time when both are non-empty to
-/// transfer node ownership. All operations perform zero heap allocations.
+/// transfer node ownership. Construction allocates the ownership identity. List operations reuse it.
 ///
 /// # Structural invariant checks
 ///
-/// - Each `ListHead` lazily acquires a unique non-zero identity on its first push and stamps every
-///   linked node's [`ListLink`] with that identity until the node is unlinked or moved via
-///   [`append`](Self::append).
+/// - Each `ListHead` has a distinct identity. Each linked node holds its identity until unlinked,
+///   relabeled by [`append`](Self::append), or dropped. A retained link keeps that identity live
+///   after its head is dropped.
 /// - [`push_back`](Self::push_back) and [`push_front`](Self::push_front) return `false` without
 ///   modifying the list if `slot` is out of bounds, vacant, already linked, or collides with an
 ///   internal sentinel (`>= usize::MAX - 1`).
@@ -175,7 +170,7 @@ pub struct ListHead {
     head: usize,
     tail: usize,
     len: usize,
-    id: u64,
+    id: ListIdentity,
 }
 
 impl Default for ListHead {
@@ -185,21 +180,14 @@ impl Default for ListHead {
 }
 
 impl ListHead {
-    /// Creates an empty list head.
-    pub const fn new() -> Self {
+    /// Creates an empty list head with its own identity.
+    pub fn new() -> Self {
         Self {
             head: NONE,
             tail: NONE,
             len: 0,
-            id: NO_OWNER,
+            id: ListIdentity(Arc::new(())),
         }
-    }
-
-    fn ensure_id(&mut self) -> u64 {
-        if self.id == NO_OWNER {
-            self.id = next_list_id(&NEXT_LIST_ID);
-        }
-        self.id
     }
 
     /// Returns the slot index at the front of the list, or `None` if empty.
@@ -247,6 +235,17 @@ impl ListHead {
         &mut self,
         store: &mut S,
         slot: usize,
+        link: impl FnMut(&mut S::Item) -> &mut ListLink,
+    ) -> bool {
+        self.link_back(store, slot, None, link)
+    }
+
+    #[inline]
+    fn link_back<S: SlotStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+        slot: usize,
+        owner: Option<ListIdentity>,
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         if slot >= NONE {
@@ -261,26 +260,20 @@ impl ListHead {
         }
         let old_tail = self.tail;
         if old_tail == NONE {
-            let id = self.ensure_id();
             node_link.prev = NONE;
             node_link.next = NONE;
-            node_link.owner = id;
+            node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
             self.head = slot;
             self.tail = slot;
             self.len += 1;
             return true;
         }
-        let my_id = self.id;
-        assert!(
-            my_id != NO_OWNER,
-            "non-empty list must have a valid owner id"
-        );
         let tail_node = store
             .get_slot_mut(old_tail)
             .expect("list tail must exist in storage");
         let tail_link = link(tail_node);
         assert!(
-            tail_link.owner == my_id && tail_link.next == NONE,
+            tail_link.owner.as_ref() == Some(&self.id) && tail_link.next == NONE,
             "list tail does not match storage"
         );
         tail_link.next = slot;
@@ -288,7 +281,7 @@ impl ListHead {
         let node_link = link(node);
         node_link.prev = old_tail;
         node_link.next = NONE;
-        node_link.owner = my_id;
+        node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
         self.tail = slot;
         self.len += 1;
         true
@@ -307,6 +300,17 @@ impl ListHead {
         &mut self,
         store: &mut S,
         slot: usize,
+        link: impl FnMut(&mut S::Item) -> &mut ListLink,
+    ) -> bool {
+        self.link_front(store, slot, None, link)
+    }
+
+    #[inline]
+    fn link_front<S: SlotStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+        slot: usize,
+        owner: Option<ListIdentity>,
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         if slot >= NONE {
@@ -321,26 +325,20 @@ impl ListHead {
         }
         let old_head = self.head;
         if old_head == NONE {
-            let id = self.ensure_id();
             node_link.prev = NONE;
             node_link.next = NONE;
-            node_link.owner = id;
+            node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
             self.head = slot;
             self.tail = slot;
             self.len += 1;
             return true;
         }
-        let my_id = self.id;
-        assert!(
-            my_id != NO_OWNER,
-            "non-empty list must have a valid owner id"
-        );
         let head_node = store
             .get_slot_mut(old_head)
             .expect("list head must exist in storage");
         let head_link = link(head_node);
         assert!(
-            head_link.owner == my_id && head_link.prev == NONE,
+            head_link.owner.as_ref() == Some(&self.id) && head_link.prev == NONE,
             "list head does not match storage"
         );
         head_link.prev = slot;
@@ -348,7 +346,7 @@ impl ListHead {
         let node_link = link(node);
         node_link.prev = NONE;
         node_link.next = old_head;
-        node_link.owner = my_id;
+        node_link.owner = Some(owner.unwrap_or_else(|| self.id.clone()));
         self.head = slot;
         self.len += 1;
         true
@@ -398,57 +396,67 @@ impl ListHead {
         &mut self,
         store: &mut S,
         slot: usize,
-        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
+        link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
-        if self.len == 0 || self.id == NO_OWNER || slot >= NONE {
-            return false;
+        self.detach(store, slot, link).is_some()
+    }
+
+    #[inline]
+    fn detach<S: SlotStore + ?Sized>(
+        &mut self,
+        store: &mut S,
+        slot: usize,
+        mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
+    ) -> Option<ListIdentity> {
+        if self.len == 0 || slot >= NONE {
+            return None;
         }
         let Some(node) = store.get_slot_mut(slot) else {
-            return false;
+            return None;
         };
         let (prev, next) = {
             let l = link(node);
-            if !l.is_linked() || l.owner != self.id {
-                return false;
+            if l.owner.as_ref() != Some(&self.id) {
+                return None;
             }
             (l.prev, l.next)
         };
         if prev == NONE {
             if self.head != slot {
-                return false;
+                return None;
             }
         } else if self.head == slot {
-            return false;
+            return None;
         }
         if next == NONE {
             if self.tail != slot {
-                return false;
+                return None;
             }
         } else if self.tail == slot {
-            return false;
+            return None;
         }
         let min_len = 1 + usize::from(prev != NONE) + usize::from(next != NONE);
         if self.len < min_len {
-            return false;
+            return None;
         }
         // Validate neighbor ownership and back-links before mutating so a mismatched call never
         // corrupts state.
         if prev != NONE {
             let Some(prev_node) = store.get_slot_mut(prev) else {
-                return false;
+                return None;
             };
             let prev_link = link(prev_node);
-            if prev_link.owner != self.id || prev_link.next != slot {
-                return false;
+            if prev_link.owner.as_ref() != Some(&self.id) || prev_link.next != slot {
+                return None;
             }
         }
         if next != NONE {
             let Some(next_node) = store.get_slot_mut(next) else {
-                return false;
+                return None;
             };
             let next_link = link(next_node);
-            if next_link.owner != self.id || next_link.prev != slot {
-                return false;
+            if next_link.owner.as_ref() != Some(&self.id) || next_link.prev != slot {
+                return None;
             }
         }
 
@@ -469,9 +477,9 @@ impl ListHead {
             self.tail = prev;
         }
         let node = store.get_slot_mut(slot).expect("validated node must exist");
-        link(node).reset();
+        let owner = link(node).detach();
         self.len -= 1;
-        true
+        owner
     }
 
     /// Moves an already-linked `slot` to the back of this list in `O(1)` time (for example, to
@@ -491,18 +499,15 @@ impl ListHead {
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         if self.len > 0 && self.tail == slot {
-            if self.id == NO_OWNER {
-                return false;
-            }
             return store.get_slot_mut(slot).is_some_and(|node| {
                 let l = link(node);
-                l.is_linked() && l.owner == self.id && l.next == NONE
+                l.owner.as_ref() == Some(&self.id) && l.next == NONE
             });
         }
-        if !self.unlink(store, slot, &mut link) {
+        let Some(owner) = self.detach(store, slot, &mut link) else {
             return false;
-        }
-        let pushed = self.push_back(store, slot, link);
+        };
+        let pushed = self.link_back(store, slot, Some(owner), link);
         assert!(pushed, "unlinked slot must re-push cleanly");
         true
     }
@@ -523,18 +528,15 @@ impl ListHead {
         mut link: impl FnMut(&mut S::Item) -> &mut ListLink,
     ) -> bool {
         if self.len > 0 && self.head == slot {
-            if self.id == NO_OWNER {
-                return false;
-            }
             return store.get_slot_mut(slot).is_some_and(|node| {
                 let l = link(node);
-                l.is_linked() && l.owner == self.id && l.prev == NONE
+                l.owner.as_ref() == Some(&self.id) && l.prev == NONE
             });
         }
-        if !self.unlink(store, slot, &mut link) {
+        let Some(owner) = self.detach(store, slot, &mut link) else {
             return false;
-        }
-        let pushed = self.push_front(store, slot, link);
+        };
+        let pushed = self.link_front(store, slot, Some(owner), link);
         assert!(pushed, "unlinked slot must re-push cleanly");
         true
     }
@@ -558,29 +560,12 @@ impl ListHead {
         if other.is_empty() {
             return;
         }
-        assert!(
-            other.id != NO_OWNER,
-            "non-empty list must have a valid owner id"
-        );
         if self.is_empty() {
-            self.head = other.head;
-            self.tail = other.tail;
-            self.len = other.len;
-            self.id = other.id;
-            other.head = NONE;
-            other.tail = NONE;
-            other.len = 0;
-            other.id = NO_OWNER;
+            swap(self, other);
             return;
         }
-        assert!(
-            self.id != NO_OWNER,
-            "non-empty list must have a valid owner id"
-        );
         let my_tail = self.tail;
         let other_head = other.head;
-        let my_id = self.id;
-        let other_id = other.id;
 
         // Validate `self`'s tail and every node in `other` before mutating so corrupt or
         // mismatched storage panics without leaving partial relabels.
@@ -590,7 +575,7 @@ impl ListHead {
                 .expect("list tail must exist in storage");
             let tail_link = link(tail_node);
             assert!(
-                tail_link.owner == my_id && tail_link.next == NONE,
+                tail_link.owner.as_ref() == Some(&self.id) && tail_link.next == NONE,
                 "list tail does not match storage"
             );
         }
@@ -603,7 +588,7 @@ impl ListHead {
                 .expect("other list node must exist in storage");
             let node_link = link(node);
             assert!(
-                node_link.owner == other_id && node_link.prev == expected_prev,
+                node_link.owner.as_ref() == Some(&other.id) && node_link.prev == expected_prev,
                 "other list linkage does not match storage"
             );
             let next = node_link.next;
@@ -626,7 +611,7 @@ impl ListHead {
                 .get_slot_mut(cursor)
                 .expect("validated other list node must exist");
             let node_link = link(node);
-            node_link.owner = my_id;
+            node_link.owner = Some(self.id.clone());
             cursor = node_link.next;
         }
         let tail_node = store
@@ -642,7 +627,6 @@ impl ListHead {
         other.head = NONE;
         other.tail = NONE;
         other.len = 0;
-        other.id = NO_OWNER;
     }
 
     /// Unlinks every node in the list in `O(len)` time, resetting each node's [`ListLink`].
