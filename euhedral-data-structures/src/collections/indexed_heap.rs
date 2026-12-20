@@ -220,8 +220,14 @@ impl<K> IndexedHeap<K> {
             return Ok(());
         }
         let entry_count = self.entries.len();
-        vec_try_reserve(&mut self.entries, slot_capacity - entry_count)?;
-        vec_try_reserve(&mut self.positions, slot_capacity - current)?;
+        let entries_reserved = vec_try_reserve(&mut self.entries, slot_capacity - entry_count);
+        let Ok(()) = entries_reserved else {
+            return entries_reserved;
+        };
+        let positions_reserved = vec_try_reserve(&mut self.positions, slot_capacity - current);
+        let Ok(()) = positions_reserved else {
+            return positions_reserved;
+        };
         let ghost prior = self.positions@;
         while self.positions.len() < slot_capacity
             invariant
@@ -366,10 +372,11 @@ impl<K: Ord> IndexedHeap<K> {
                 Err(refused) => refused == key && *final(self) == *old(self),
             },
     {
-        if self.contains(slot) {
+        if slot >= self.positions.len() || self.contains(slot) {
             return Err(key);
         }
-        self.insert_absent(slot, key)
+        self.insert_absent(slot, key);
+        Ok(())
     }
 
     /// Replaces the key for an already-present `slot`, restoring heap order.
@@ -417,7 +424,10 @@ impl<K: Ord> IndexedHeap<K> {
             Some(&idx) if idx != NONE => return Ok(Some(self.replace_at(idx, key))),
             _ => {},
         }
-        self.insert_absent(slot, key)?;
+        if slot >= self.positions.len() {
+            return Err(key);
+        }
+        self.insert_absent(slot, key);
         Ok(None)
     }
 
@@ -464,21 +474,15 @@ impl<K: Ord> IndexedHeap<K> {
     }
 
     #[inline]
-    fn insert_absent(&mut self, slot: usize, key: K) -> (result: Result<(), K>)
+    fn insert_absent(&mut self, slot: usize, key: K)
         requires
             old(self).well_formed(), old(self).ordered(), lawful_keys::<K>(),
             !old(self).view().dom().contains(slot),
+            slot < old(self).position_count(),
         ensures
             final(self).well_formed(), final(self).ordered(),
-            match result {
-                Ok(()) => final(self).view() == old(self).view().insert(slot, key),
-                Err(refused) => refused == key && *final(self) == *old(self),
-            },
-            result.is_ok() == (slot < old(self).position_count()),
+            final(self).view() == old(self).view().insert(slot, key),
     {
-        if slot >= self.positions.len() {
-            return Err(key);
-        }
         let ghost prior = self.entries@;
         let idx = self.entries.len();
         proof { assert(idx < self.positions@.len()) by {
@@ -493,7 +497,6 @@ impl<K: Ord> IndexedHeap<K> {
         }
         let _end = self.sift_up(idx);
         proof { repaired(self.entries@, _end as int); }
-        Ok(())
     }
 
     #[inline]
