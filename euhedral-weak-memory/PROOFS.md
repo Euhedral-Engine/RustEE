@@ -17,9 +17,11 @@ rules themselves need manual review.
   in the invariant and let another thread claim to have seen the same writes.
 - A `NamespacedCell` keeps a value and its proof state together on one thread. The
   creator specifies a condition they must satisfy and chooses a namespace for the
-  invariant that enforces it. `replace` returns the old pair and preserves the condition
-  for the new pair. It cannot unwind and opens only the cell's namespace, so a caller
-  can keep an invariant in another namespace open during the call.
+  invariant that enforces it. `get` takes a shared reference to the cell's proof handle
+  and returns a copy of the value it records. The cell's value and ghost state stay
+  unchanged. `replace` returns the old pair and preserves the condition for the new
+  pair. Both methods open only the cell's namespace and cannot unwind, so the caller
+  can keep an invariant in another namespace open during either call.
 
 ## What needs manual review
 
