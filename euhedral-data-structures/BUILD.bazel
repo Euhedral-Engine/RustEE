@@ -63,6 +63,7 @@ rust_library(
             "tests/unit/sync/mailbox.rs",
             "tests/unit/sync/take_all.rs",
             "tests/unit/sync/take_all_loom.rs",
+            "tests/unit/sync/waiters/registrations.rs",
         ],
         exclude = ["src/**/*.rs"],
         allow_empty = True,

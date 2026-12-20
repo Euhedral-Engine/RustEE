@@ -1,3 +1,4 @@
+// verus: trusted
 //! Locks for start, stop and rebalance, and the debug check that keeps them off the hot path.
 //!
 //! Code that runs per unit of work takes no lock. Locks remain for lifecycle work only: start, stop (shutdown, drop,
@@ -18,9 +19,13 @@
 // The wrappers are the one place a standard lock type is named.
 #![allow(clippy::disallowed_types)]
 
-use std::sync::{
-    Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-};
+use std::sync::{LockResult, Mutex, PoisonError, RwLock};
+use vstd::prelude::*;
+
+mod locks;
+#[cfg(verus_keep_ghost)]
+#[path = "lifecycle/verus/specifications.rs"]
+mod specifications;
 
 #[cfg(debug_assertions)]
 use std::cell::Cell;
@@ -278,42 +283,27 @@ impl Drop for ColdGuard {
     }
 }
 
+#[inline]
+fn mutex_into_inner<T>(mutex: Mutex<T>) -> LockResult<T> {
+    mutex.into_inner()
+}
+
+#[inline]
+fn rwlock_into_inner<T>(lock: RwLock<T>) -> LockResult<T> {
+    lock.into_inner()
+}
+
+verus! {
+
 /// A mutex for lifecycle state. Poison is ignored, and in debug builds taking it inside a [`HotScope`] is a
 /// violation.
 pub struct LifecycleMutex<T>(Mutex<T>);
+} // verus!
 
 impl<T> LifecycleMutex<T> {
     /// A mutex holding `value`.
     pub const fn new(value: T) -> Self {
         Self(Mutex::new(value))
-    }
-
-    /// Locks, waiting for the holder. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn lock(&self) -> MutexGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Locks if the mutex is free. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        HotScope::check_lifecycle_lock();
-        match self.0.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// The value, for the mutex's exclusive owner.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Takes the value out of the mutex.
-    pub fn into_inner(self) -> T {
-        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -329,38 +319,17 @@ impl<T: std::fmt::Debug> std::fmt::Debug for LifecycleMutex<T> {
     }
 }
 
+verus! {
+
 /// A read-write lock for lifecycle state. Poison is ignored, and in debug builds taking it inside a [`HotScope`] is
 /// a violation.
 pub struct LifecycleRwLock<T>(RwLock<T>);
+} // verus!
 
 impl<T> LifecycleRwLock<T> {
     /// A lock holding `value`.
     pub const fn new(value: T) -> Self {
         Self(RwLock::new(value))
-    }
-
-    /// Locks for reading, waiting for a writer. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn read(&self) -> RwLockReadGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        self.0.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Locks for writing, waiting for the holders. Debug builds report a violation inside a hot scope.
-    #[track_caller]
-    pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        HotScope::check_lifecycle_lock();
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The value, for the lock's exclusive owner.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Takes the value out of the lock.
-    pub fn into_inner(self) -> T {
-        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
