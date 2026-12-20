@@ -11,7 +11,7 @@ module of a proven file this fails on each use of a construct that makes Verus t
 - `fn_specification` and `type_specification`: an `external_fn_specification` or `assume_specification`, and an
   `external_type_specification`;
 - `assume` and `assume_new`: an `assume` or `admit`, or a call of `Tracked::assume_new` or `Ghost::assume_new` (Verus's
-  own `HasResolved` assumptions about values moved out of are not counted);
+  own `HasResolved` assumptions about values moved out of, including guarded enum-field resolutions, are not counted);
 - `external_fn`: a function Verus compiles and does not verify, such as glue written outside `verus!`.
 
 What a macro writes is the macro's: in a proven file, the plain-named stub `#[verus_spec]` writes beside each
@@ -128,13 +128,63 @@ def view_constructors(items):
     return found
 
 
+def is_resolved_enum_temporary(expr):
+    """Recognize the pinned verifier's conditional resolution for an enum payload."""
+    match expr:
+        case ["@@", _, [">", "Logical", ["LogicalOp", "Implies"],
+                         ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "IsVariant", ":datatype", datatype, ":variant", variant],
+                                    scrutinee_read], ["Typ", "Bool"]],
+                         ["@@", _, [">", "UnaryOpr", ["UnaryOpr", "HasResolved", resolved_type], payload_read],
+                          ["Typ", "Bool"]]], ["Typ", "Bool"]]:
+            pass
+        case _:
+            return False
+    match datatype, variant:
+        case ["Dt", "Path", "core::t%option::t%Option"], '"Some"':
+            arity = 1
+        case ["Dt", "Path", "core::t%ops::t%control_flow::t%ControlFlow"], '"Continue"':
+            arity = 2
+        case _:
+            return False
+    # Source locals lower to RustcId. Only Verus's resolution-inference pass creates ResInfTemp.
+    match scrutinee_read:
+        case ["@@", _, [">", "ReadPlace", ["@@", _, scrutinee,
+                                          ["Typ", "Datatype", enum_type, [*type_arguments], []] as scrutinee_type],
+                        guard_kind], read_type]:
+            match scrutinee:
+                case ["Place", "Local", ["VarIdent", '"tmp"', ["VarIdentDisambiguate", "ResInfTemp", number]]]:
+                    if not isinstance(number, str) or not re.fullmatch(r"0|[1-9][0-9]{0,19}", number):
+                        return False
+                case _:
+                    return False
+            if enum_type != datatype or len(type_arguments) != arity or scrutinee_type != read_type:
+                return False
+        case _:
+            return False
+    match payload_read:
+        case ["@@", _, [">", "ReadPlace", ["@@", _, ["Place", "Field", field_op, ["@@", _, base, base_type]],
+                                          ["Typ", "MutRef", _] as payload_type], payload_kind], read_type]:
+            spec_read = ["UnfinalizedReadKind", ":preliminary_kind", ["ReadKind", "Spec"], ":id", "18446744073709551615"]
+            return (
+                base == scrutinee and base_type == scrutinee_type
+                and guard_kind == payload_kind == spec_read
+                and resolved_type == read_type == payload_type == type_arguments[-1]
+                and field_op == ["FieldOpr", ":datatype", datatype, ":variant", variant, ":field", '"0"',
+                                 ":get_variant", "false", ":check", ["VariantCheck", "None"]]
+            )
+        case _:
+            return False
+
+
 def is_has_resolved(assumption):
     """Whether an `AssertAssume` form is Verus's own assumption that a moved value is resolved."""
     expr = field(assumption, ":expr")
     for node in walk(expr):
         if isinstance(node, list) and len(node) >= 2 and node[0] == ">":
-            return node[1] == "UnaryOpr" and any(
-                isinstance(part, list) and part[:2] == ["UnaryOpr", "HasResolved"] for part in node
+            return (len(assumption) == 8 and field(assumption, ":msg") == "None" and is_resolved_enum_temporary(expr)) or (
+                node[1] == "UnaryOpr" and any(
+                    isinstance(part, list) and part[:2] == ["UnaryOpr", "HasResolved"] for part in node
+                )
             )
     return False
 

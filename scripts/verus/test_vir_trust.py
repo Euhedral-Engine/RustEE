@@ -27,6 +27,46 @@ def function(path, module, external_body=False):
 
 
 class VirTrust(unittest.TestCase):
+    def test_only_the_compilers_enum_temporary_resolution_is_accepted(self):
+        datatype = "(Dt Path core::t%option::t%Option)"
+        mutable_type = "(Typ MutRef (Typ Int (IntRange USize)))"
+        enum_type = f"(Typ Datatype {datatype} ({mutable_type}) ())"
+        scrutinee = f'(@@ "tmp" (Place Local (VarIdent "tmp" (VarIdentDisambiguate ResInfTemp 3))) {enum_type})'
+        spec_read = "(UnfinalizedReadKind :preliminary_kind (ReadKind Spec) :id 18446744073709551615)"
+        read_scrutinee = f'(@@ "guard" (> ReadPlace {scrutinee} {spec_read}) {enum_type})'
+        field = f'(FieldOpr :datatype {datatype} :variant "Some" :field "0" :get_variant false :check (VariantCheck None))'
+        read_field = (f'(@@ "field" (> ReadPlace (@@ "field" (Place Field {field} {scrutinee}) '
+                      f'{mutable_type}) {spec_read}) {mutable_type})')
+        guard = (f'(@@ "guard" (> UnaryOpr (UnaryOpr IsVariant :datatype {datatype} :variant "Some") '
+                 f'{read_scrutinee}) (Typ Bool))')
+        resolution = f'(@@ "field" (> UnaryOpr (UnaryOpr HasResolved {mutable_type}) {read_field}) (Typ Bool))'
+        value = f'(> AssertAssume :is_assume true :expr (@@ "s" (> Logical (LogicalOp Implies) {guard} {resolution}) (Typ Bool)) :msg None)'
+
+        self.assertTrue(vir_trust.is_has_resolved(vir_trust.parse(value)[0]))
+        control_flow = value.replace("core::t%option::t%Option", "core::t%ops::t%control_flow::t%ControlFlow")
+        control_flow = control_flow.replace(f"({mutable_type}) ())", f"((Typ Int (IntRange USize)) {mutable_type}) ())")
+        self.assertTrue(vir_trust.is_has_resolved(vir_trust.parse(control_flow.replace('"Some"', '"Continue"'))[0]))
+        for forged in (
+            value.replace("ResInfTemp", "RustcId"),
+            value.replace('"tmp"', '"source"'),
+            value.replace(scrutinee, scrutinee.replace("ResInfTemp 3", "ResInfTemp source")),
+            value.replace(read_field, read_field.replace("ResInfTemp 3", "ResInfTemp 4")),
+            value.replace(read_field, read_field.replace('"tmp"', '"other"')),
+            value.replace(field, field.replace('"Some"', '"None"')),
+            value.replace('"Some"', '"None"'),
+            value.replace(field, field.replace('"0"', '"1"')),
+            value.replace(field, field.replace(":get_variant false", ":get_variant true")),
+            value.replace(field, field.replace(":check (VariantCheck None)", "")),
+            value.replace("(LogicalOp Implies)", "(LogicalOp And)"),
+            value.replace(resolution, resolution + " (Typ Bool)"),
+            value.replace(resolution, guard),
+            value.replace(":msg None", ':msg "written by the caller"'),
+            value.replace(spec_read, "(ReadKind Move)"),
+            value.replace(enum_type, enum_type.replace(f"({mutable_type})", f"({mutable_type} {mutable_type})")),
+        ):
+            with self.subTest(forged=forged):
+                self.assertFalse(vir_trust.is_has_resolved(vir_trust.parse(forged)[0]))
+
     def test_every_planted_spelling_is_counted(self):
         found, functions = vir_trust.crate_uses(vir_trust.parse(PLANTED), CRATE)
         self.assertGreater(functions, 0)
