@@ -212,10 +212,9 @@ impl ControlPlaneCache {
                 directory: directory.clone(),
                 edge: LatticeEdge::for_node(directory.registry(), Default::default(), node),
                 producer: queue.producer(),
-                partitions: (0..partitions)
-                    .map(|partition| {
-                        CachePadded::new(ClaimCell::new(queue.partition(partition).consumer()))
-                    })
+                partitions: queue
+                    .iter_partitions()
+                    .map(|partition| CachePadded::new(ClaimCell::new(partition.consumer())))
                     .collect(),
                 chunk_size,
                 frame_quota: (chunk_size * partitions) as u64,
@@ -273,8 +272,9 @@ impl ControlPlaneCache {
     /// Retired chunks kept for reuse, over every partition: with pooling configured, the chunks
     /// [`first_touch`](Self::first_touch) wrote.
     pub fn pooled_chunks(&self) -> usize {
-        (0..self.queue.partitions())
-            .map(|partition| self.queue.partition(partition).pooled_chunks())
+        self.queue
+            .iter_partitions()
+            .map(|partition| partition.pooled_chunks())
             .sum()
     }
 
