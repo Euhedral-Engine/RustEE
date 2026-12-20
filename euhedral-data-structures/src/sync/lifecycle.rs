@@ -25,6 +25,13 @@ use std::sync::{
 };
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub(super) use specifications::mutex_value;
+#[cfg(verus_keep_ghost)]
+use specifications::{mutex_owner, poisoned_value, rw_read_owner, rw_write_owner};
+#[cfg(verus_keep_ghost)]
+use std::sync::TryLockError;
+
 mod locks;
 #[cfg(verus_keep_ghost)]
 #[path = "lifecycle/verus/specifications.rs"]
@@ -371,42 +378,55 @@ impl<L, R> LockCall<L, R> {
     }
 }
 
-pub type ObservedLockCall<L, R> = (R, Ghost<LockCall<L, R>>);
+type ObservedLockCall<L, R> = (R, Ghost<LockCall<L, R>>);
 
 #[verifier::external_body]
-pub fn lock_mutex<'a, T>(lock: &'a Mutex<T>) -> (out: ObservedLockCall<&'a Mutex<T>, LockResult<MutexGuard<'a, T>>>)
+fn lock_mutex<'a, T>(lock: &'a Mutex<T>) -> (out: ObservedLockCall<&'a Mutex<T>, LockResult<MutexGuard<'a, T>>>)
     ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
         out.1@.access() == (Some(GrantedAccess::Exclusive)),
+        mutex_owner(if out.0 is Ok { out.0->Ok_0 } else { poisoned_value(out.0->Err_0) }) == lock,
 {
     (lock.lock(), Ghost::assume_new())
 }
 
 #[verifier::external_body]
-pub fn try_lock_mutex<'a, T>(lock: &'a Mutex<T>) -> (out: ObservedLockCall<&'a Mutex<T>, TryLockResult<MutexGuard<'a, T>>>)
-    ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
+fn try_lock_mutex<'a, T>(
+    lock: &'a Mutex<T>,
+    Tracked(held): Tracked<Option<&MutexGuard<'a, T>>>,
+) -> (out: ObservedLockCall<&'a Mutex<T>, TryLockResult<MutexGuard<'a, T>>>)
+    requires held.is_some() ==> mutex_owner(*held.unwrap()) == lock,
+    ensures
+        held.is_some() ==> out.0 is Err && out.0->Err_0 is WouldBlock,
+        match out.0 {
+            Ok(guard) => mutex_owner(guard) == lock,
+            Err(TryLockError::Poisoned(poisoned)) => mutex_owner(poisoned_value(poisoned)) == lock,
+            Err(TryLockError::WouldBlock) => true,
+        }, out.1@.lock() == lock, out.1@.outcome() == out.0,
         out.1@.access() == (if out.0 is Err && out.0->Err_0 is WouldBlock { None } else { Some(GrantedAccess::Exclusive) }),
 {
     (lock.try_lock(), Ghost::assume_new())
 }
 
 #[verifier::external_body]
-pub fn read_rwlock<'a, T>(lock: &'a RwLock<T>) -> (out: ObservedLockCall<&'a RwLock<T>, LockResult<RwLockReadGuard<'a, T>>>)
+fn read_rwlock<'a, T>(lock: &'a RwLock<T>) -> (out: ObservedLockCall<&'a RwLock<T>, LockResult<RwLockReadGuard<'a, T>>>)
     ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
-        out.1@.access() == (Some(GrantedAccess::Shared)),
+        out.1@.access() == Some(GrantedAccess::Shared),
+        rw_read_owner(if out.0 is Ok { out.0->Ok_0 } else { poisoned_value(out.0->Err_0) }) == lock,
 {
     (lock.read(), Ghost::assume_new())
 }
 
 #[verifier::external_body]
-pub fn write_rwlock<'a, T>(lock: &'a RwLock<T>) -> (out: ObservedLockCall<&'a RwLock<T>, LockResult<RwLockWriteGuard<'a, T>>>)
+fn write_rwlock<'a, T>(lock: &'a RwLock<T>) -> (out: ObservedLockCall<&'a RwLock<T>, LockResult<RwLockWriteGuard<'a, T>>>)
     ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
-        out.1@.access() == (Some(GrantedAccess::Exclusive)),
+        out.1@.access() == Some(GrantedAccess::Exclusive),
+        rw_write_owner(if out.0 is Ok { out.0->Ok_0 } else { poisoned_value(out.0->Err_0) }) == lock,
 {
     (lock.write(), Ghost::assume_new())
 }
 
 #[verifier::external_body]
-pub fn mutex_get_mut<T>(lock: &mut Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<&mut T>>)
+fn mutex_get_mut<T>(lock: &mut Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<&mut T>>)
     ensures out.1@.lock() == *old(lock), out.1@.outcome() == out.0,
         out.1@.access() == (Some(GrantedAccess::Owner)),
 {
@@ -414,7 +434,7 @@ pub fn mutex_get_mut<T>(lock: &mut Mutex<T>) -> (out: ObservedLockCall<Mutex<T>,
 }
 
 #[verifier::external_body]
-pub fn rwlock_get_mut<T>(lock: &mut RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<&mut T>>)
+fn rwlock_get_mut<T>(lock: &mut RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<&mut T>>)
     ensures out.1@.lock() == *old(lock), out.1@.outcome() == out.0,
         out.1@.access() == (Some(GrantedAccess::Owner)),
 {
@@ -422,7 +442,7 @@ pub fn rwlock_get_mut<T>(lock: &mut RwLock<T>) -> (out: ObservedLockCall<RwLock<
 }
 
 #[verifier::external_body]
-pub fn mutex_into_inner<T>(lock: Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<T>>)
+fn mutex_into_inner<T>(lock: Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<T>>)
     ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
         out.1@.access() == (Some(GrantedAccess::Owner)),
 {
@@ -430,7 +450,7 @@ pub fn mutex_into_inner<T>(lock: Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, L
 }
 
 #[verifier::external_body]
-pub fn rwlock_into_inner<T>(lock: RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<T>>)
+fn rwlock_into_inner<T>(lock: RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<T>>)
     ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
         out.1@.access() == (Some(GrantedAccess::Owner)),
 {
@@ -438,12 +458,24 @@ pub fn rwlock_into_inner<T>(lock: RwLock<T>) -> (out: ObservedLockCall<RwLock<T>
 }
 
 impl<T> LifecycleMutex<T> {
+    pub open spec fn owns_guard(&self, guard: &MutexGuard<'_, T>) -> bool {
+        mutex_owner(*guard) == self.primitive()
+    }
+
     pub closed spec fn primitive(&self) -> &Mutex<T> {
         &self.0
     }
 }
 
 impl<T> LifecycleRwLock<T> {
+    pub open spec fn owns_read_guard(&self, guard: &RwLockReadGuard<'_, T>) -> bool {
+        rw_read_owner(*guard) == self.primitive()
+    }
+
+    pub open spec fn owns_write_guard(&self, guard: &RwLockWriteGuard<'_, T>) -> bool {
+        rw_write_owner(*guard) == self.primitive()
+    }
+
     pub closed spec fn primitive(&self) -> &RwLock<T> {
         &self.0
     }

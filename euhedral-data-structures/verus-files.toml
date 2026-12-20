@@ -14,6 +14,7 @@ proven = [
     "src/sync/lifecycle/locks.rs",
     "src/sync/owned.rs",
     "src/sync/owned/verus/permission.rs",
+    "src/sync/waiters/attempt.rs",
     "src/sync/waiters/registrations.rs",
     "src/sync/waiters/wait.rs",
 ]
@@ -25,8 +26,8 @@ proven = [
 "src/collections/mod.rs" = "615a636febf5f833658afbb153207c6bef7e534cb44b424734dd94e7c47ff5dd"
 "src/lib.rs" = "1a17266453b8320a3be8a4b82d31dd429588e8ae066efa540514044de101bcad"
 "src/queues/mod.rs" = "c1481ee8bb49a96a3d7f38d357c38eb98636a3a63956342006f903ff9c7f4068"
-"src/sync/lifecycle.rs" = "344add2b900f422ec9fa293c752b57484811e782022c01a3a6763c6d64c6357c"
-"src/sync/lifecycle/verus/specifications.rs" = "979eba3058e185d50e79cd056b33ab972f9153fb86aa1ba7e7dda2df0502fe77"
+"src/sync/lifecycle.rs" = "27a2ea2210d60a56b5056df6ab57c1eb5def345fe25d882d83e310816aa89faa"
+"src/sync/lifecycle/verus/specifications.rs" = "0e58a112bd631fdaacf2c5f24bb158ee3138beca2837b545530df708ad8cbf7d"
 "src/sync/owned/trusted.rs" = "98ce3bd560e55dd67cce4bdb31e7f169562389e346c4770cb5436aa37e8921ef"
-"src/sync/waiters.rs" = "f0fc7fc9124a17607e8e077ec4129f7070686455c5393374e15082cde71c5604"
+"src/sync/waiters.rs" = "5dc98b7ea3f0c220b6cc9230a8a4f54b998aa589a14034ed89cf1f4d4228e5d1"
 "src/sync/waiters/verus/specifications.rs" = "116865f4d595a9a2f03cccf0d02b68b88194f708cabdaad697510c7b0fae42ea"

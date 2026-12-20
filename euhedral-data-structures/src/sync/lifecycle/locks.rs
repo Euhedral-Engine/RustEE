@@ -3,7 +3,7 @@
 use super::GrantedAccess;
 use super::LockCall;
 #[cfg(verus_keep_ghost)]
-use super::specifications::poisoned_value;
+use super::specifications::{disjoint_rw_read_write, disjoint_rw_writers, poisoned_value};
 use super::{HotScope, LifecycleMutex, LifecycleRwLock, mutex_into_inner, rwlock_into_inner};
 use super::{lock_mutex, mutex_get_mut, read_rwlock, rwlock_get_mut, try_lock_mutex, write_rwlock};
 use std::sync::{
@@ -70,12 +70,40 @@ impl<T> LifecycleMutex<T> {
         ensures
             out.1@.lock() == self.primitive(),
             out.0 == recovered(out.1@.outcome()),
+            self.owns_guard(&out.0),
             out.1@.access() == Some(GrantedAccess::Exclusive),
     {
         HotScope::check_lifecycle_lock();
         let (result, receipt) = lock_mutex(&self.0);
         (recover(result), receipt)
     }
+}
+
+impl<T> LifecycleRwLock<T> {
+    /// A live exclusive guard and a live shared guard designate different locks.
+    pub proof fn live_read_excludes_live_writer(
+        self: &Self,
+        tracked reader: &RwLockReadGuard<'_, T>,
+        tracked writer: &RwLockWriteGuard<'_, T>,
+    )
+        ensures !(self.owns_read_guard(reader) && self.owns_write_guard(writer)),
+    {
+        disjoint_rw_read_write(reader, writer);
+    }
+
+    /// Two distinct live exclusive guards designate different locks.
+    pub proof fn live_writer_excludes_live_writer(
+        self: &Self,
+        tracked writer: &mut RwLockWriteGuard<'_, T>,
+        tracked other: &RwLockWriteGuard<'_, T>,
+    )
+        ensures
+            *final(writer) == *old(writer),
+            !(self.owns_write_guard(old(writer)) && self.owns_write_guard(other)),
+    {
+        disjoint_rw_writers(writer, other);
+    }
+
 }
 
 } // verus!
@@ -87,6 +115,7 @@ impl<T> LifecycleMutex<T> {
     #[verus_spec(returned =>
         with -> receipt: Ghost<LockCall<&'a std::sync::Mutex<T>, LockResult<MutexGuard<'a, T>>>>
         ensures receipt@.lock() == self.primitive(), returned == recovered(receipt@.outcome()),
+            self.owns_guard(&returned),
             receipt@.access() == Some(GrantedAccess::Exclusive),
     )]
     pub fn lock<'a>(&'a self) -> MutexGuard<'a, T> {
@@ -98,8 +127,12 @@ impl<T> LifecycleMutex<T> {
     /// Locks if the mutex is free. Debug builds report a violation inside a hot scope.
     #[track_caller]
     #[verus_spec(returned =>
-        with -> receipt: Ghost<LockCall<&'a std::sync::Mutex<T>, Result<MutexGuard<'a, T>, TryLockError<MutexGuard<'a, T>>>>>
+        with Tracked(held): Tracked<Option<&MutexGuard<'a, T>>>
+            -> receipt: Ghost<LockCall<&'a std::sync::Mutex<T>, Result<MutexGuard<'a, T>, TryLockError<MutexGuard<'a, T>>>>>
+        requires held.is_some() ==> self.owns_guard(held.unwrap()),
         ensures receipt@.lock() == self.primitive(), returned == recovered_try(receipt@.outcome()),
+            held.is_some() ==> returned.is_none(),
+            returned.is_some() ==> self.owns_guard(&returned.unwrap()),
             if returned.is_some() {
                 receipt@.access() == Some(GrantedAccess::Exclusive)
             } else {
@@ -108,7 +141,7 @@ impl<T> LifecycleMutex<T> {
     )]
     pub fn try_lock<'a>(&'a self) -> Option<MutexGuard<'a, T>> {
         HotScope::check_lifecycle_lock();
-        let (result, _receipt) = try_lock_mutex(&self.0);
+        let (result, _receipt) = verus_exec_expr! { try_lock_mutex(&self.0, Tracked(held)) };
         let returned = recover_try(result);
         proof_with! { |= _receipt }
         returned
@@ -153,6 +186,7 @@ impl<T> LifecycleRwLock<T> {
         with -> receipt: Ghost<LockCall<&'a std::sync::RwLock<T>, LockResult<RwLockReadGuard<'a, T>>>>
         ensures receipt@.lock() == self.primitive(), returned == recovered(receipt@.outcome()),
             receipt@.access() == Some(GrantedAccess::Shared),
+            self.owns_read_guard(&returned),
     )]
     pub fn read<'a>(&'a self) -> RwLockReadGuard<'a, T> {
         HotScope::check_lifecycle_lock();
@@ -168,6 +202,7 @@ impl<T> LifecycleRwLock<T> {
         with -> receipt: Ghost<LockCall<&'a std::sync::RwLock<T>, LockResult<RwLockWriteGuard<'a, T>>>>
         ensures receipt@.lock() == self.primitive(), returned == recovered(receipt@.outcome()),
             receipt@.access() == Some(GrantedAccess::Exclusive),
+            self.owns_write_guard(&returned),
     )]
     pub fn write<'a>(&'a self) -> RwLockWriteGuard<'a, T> {
         HotScope::check_lifecycle_lock();

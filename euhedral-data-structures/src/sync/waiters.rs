@@ -6,8 +6,8 @@
 
 use super::LifecycleMutex;
 use registrations::{Registrations, RemovalAuthority};
-use wait::ConditionObservation;
 
+mod attempt;
 mod registrations;
 #[cfg(verus_keep_ghost)]
 #[path = "waiters/verus/specifications.rs"]
@@ -68,28 +68,38 @@ fn same_live_registration(left: &Arc<Registration>, right: &Arc<Registration>) -
 }
 } // verus!
 
-verus! {
+mod notification {
+    use super::Registration;
+    use super::registrations::WakeOne;
+    use std::sync::Arc;
+    use vstd::prelude::*;
 
-#[allow(dead_code, reason = "the unpark observation exists only in the proof")]
-ghost struct UnparkObservation {
-    entry: Arc<Registration>,
-}
+    verus! {
 
-impl UnparkObservation {
-    spec fn entry(&self) -> Arc<Registration> {
-        self.entry
+    #[allow(dead_code, reason = "only the proof reads the unpark observation")]
+    pub(super) tracked struct UnparkObservation {
+        ghost entry: Arc<Registration>,
     }
-}
 
-/// Returns the handle observed by the call to the standard unpark primitive.
-#[verifier::external_body]
-fn unpark(entry: &Arc<Registration>) -> (observed: Ghost<UnparkObservation>)
-    ensures observed@.entry() == *entry,
-{
-    entry.thread.unpark();
-    Ghost::assume_new()
+    impl UnparkObservation {
+        pub(super) closed spec fn entry(&self) -> Arc<Registration> {
+            self.entry
+        }
+    }
+
+    /// Notifies the exact thread named by the wake obligation.
+    #[verifier::external_body]
+    pub(super) fn unpark(entry: &Arc<Registration>, Tracked(one): Tracked<WakeOne>)
+        -> (observed: Tracked<UnparkObservation>)
+        requires one.entry() == *entry,
+        ensures observed@.entry() == *entry,
+    {
+        entry.thread.unpark();
+        Tracked::assume_new()
+    }
+
+    } // verus!
 }
-} // verus!
 
 verus! {
 
@@ -114,68 +124,13 @@ impl DeadlineObservation {
     }
 }
 
-#[allow(dead_code, reason = "only the proof reads the observation")]
-pub ghost struct RegistrationObservation {
-    address: Option<usize>,
-    attempt: nat,
-    listed: bool,
-}
-
-impl RegistrationObservation {
-    pub closed spec fn listed(&self) -> bool {
-        self.listed
-    }
-
-    closed spec fn address(&self) -> Option<usize> {
-        self.address
-    }
-
-    closed spec fn attempt(&self) -> nat {
-        self.attempt
-    }
-}
-
-proof fn registration_observation(
-    guard: &WaiterGuard<'_>,
-    attempt: nat,
-    checked: Option<registrations::MembershipObservation>,
-) -> (observed: RegistrationObservation)
-    requires
-        match (guard.registration, checked) {
-            (Some(active), Some(observed)) => observed.checked() == active.entry,
-            (None, None) => true,
-            _ => false,
-        },
-    ensures
-        observed.address() == guard.address(),
-        observed.attempt() == attempt,
-        observed.listed() == match checked {
-            Some(entry) => entry.listed(),
-            None => false,
-        },
-{
-    RegistrationObservation {
-        address: guard.address(),
-        attempt,
-        listed: match checked {
-            Some(entry) => entry.listed(),
-            None => false,
-        },
-    }
-}
-
 #[verifier::external_body]
 fn park(
     _guard: &WaiterGuard<'_>,
-    Ghost(attempt): Ghost<nat>,
-    Ghost(condition): Ghost<ConditionObservation>,
-    Ghost(registration): Ghost<RegistrationObservation>,
+    Ghost(index): Ghost<nat>,
+    Tracked(ready): Tracked<attempt::ParkPermission>,
 )
-    requires
-        !condition.satisfied(),
-        registration.listed(),
-        registration.address() == _guard.address(),
-        registration.attempt() == attempt,
+    requires ready.for_guard(_guard), ready.index() == index, ready.untimed(),
 {
     #[allow(
         clippy::disallowed_methods,
@@ -188,18 +143,10 @@ fn park(
 fn park_timeout(
     left: Duration,
     _guard: &WaiterGuard<'_>,
-    Ghost(attempt): Ghost<nat>,
-    Ghost(condition): Ghost<ConditionObservation>,
-    Ghost(registration): Ghost<RegistrationObservation>,
-    Ghost(deadline): Ghost<DeadlineObservation>,
+    Ghost(index): Ghost<nat>,
+    Tracked(ready): Tracked<attempt::ParkPermission>,
 )
-    requires
-        !condition.satisfied(),
-        registration.listed(),
-        registration.address() == _guard.address(),
-        registration.attempt() == attempt,
-        deadline.remaining() == Some(left),
-        !deadline.elapsed(),
+    requires ready.for_guard(_guard), ready.index() == index, ready.remaining() == Some(left),
 {
     #[allow(
         clippy::disallowed_methods,
@@ -247,9 +194,9 @@ struct WaiterGuard<'a> {
 }
 
 impl WaiterGuard<'_> {
-    spec fn address(&self) -> Option<usize> {
+    spec fn generation(&self) -> Option<Loc> {
         match self.registration {
-            Some(active) => Some(active.entry.id()),
+            Some(active) => Some(active.entry.generation()),
             None => None,
         }
     }

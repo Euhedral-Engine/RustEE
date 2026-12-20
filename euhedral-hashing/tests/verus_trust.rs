@@ -251,6 +251,50 @@ fn a_proven_file_takes_nothing_unchecked() {
 }
 
 #[test]
+fn only_the_owned_write_transition_can_name_its_final_mutable_argument() {
+    let path = "euhedral-data-structures/src/sync/owned.rs";
+    let check_owned = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let declaration = "#[verifier::prophetic] pub open spec fn write_transition<R, F: FnOnce(&mut T) -> R>(f: F, before: T, after: T, result: R) -> bool { true }";
+    let owned = format!("impl<T> Owned<T> {{ {declaration} }}");
+    assert!(check_owned(path, &owned).is_empty());
+    for changed in [
+        declaration.to_owned(),
+        owned.replace("Owned", "Other"),
+        owned.replace("write_transition", "other"),
+        owned.replace("open spec fn", "fn"),
+        owned.replace("open spec fn", "proof fn"),
+        owned.replace("FnOnce(&mut T)", "FnOnce(&T)"),
+        owned.replace("-> bool { true }", "-> bool;"),
+        owned.replace("#[verifier", "#![verifier"),
+        format!("impl<T> Owned<T> {{ fn enclosing() {{ {declaration} }} }}"),
+    ] {
+        assert!(
+            names(&check_owned(path, &changed), "unchecked code"),
+            "{changed}"
+        );
+    }
+    assert!(names(
+        &check_owned("euhedral-data-structures/src/sync/other.rs", &owned),
+        "unchecked code"
+    ));
+    let unchecked = owned.replace("pub open", "#[verifier::external_body] pub open");
+    assert!(names(&check_owned(path, &unchecked), "unchecked code"));
+    let assumption = owned.replace("{ true }", "{ assume(false); true }");
+    assert!(names(&check_owned(path, &assumption), "assumption"));
+}
+
+#[test]
 fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
     let check_wait = |path: &str, body: &str| {
         check(

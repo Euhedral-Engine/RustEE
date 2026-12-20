@@ -1,39 +1,19 @@
 // verus: proven
 #[cfg(verus_keep_ghost)]
-use super::registrations::WakeReceipt;
-use super::registrations::{JoinReceipt, MembershipObservation, Registrations};
-use super::{ActiveRegistration, same_live_registration};
+use super::DeadlineObservation;
 #[cfg(verus_keep_ghost)]
-use super::{DeadlineObservation, registration_observation};
-use super::{RegistrationObservation, WaiterGuard, Waiters, park, park_timeout, remaining};
+use super::attempt::ConditionObservation;
+use super::attempt::{RegisteredAttempt, check_deadline, evaluate, evaluate_registered};
+#[cfg(verus_keep_ghost)]
+use super::registrations::WakeReceipt;
+use super::registrations::{JoinReceipt, Registrations, ReleaseReceipt};
+use super::{ActiveRegistration, same_live_registration};
+use super::{WaiterGuard, Waiters, park, park_timeout, remaining};
 use std::thread;
 use std::time::Instant;
 use vstd::prelude::*;
 
 verus! {
-
-#[allow(dead_code, reason = "only the proof reads the observation")]
-pub ghost struct ConditionObservation {
-    satisfied: bool,
-}
-
-impl ConditionObservation {
-    pub closed spec fn satisfied(&self) -> bool {
-        self.satisfied
-    }
-}
-
-fn evaluate<F: FnMut() -> bool>(mut done: F) -> (after: (F, bool, Ghost<ConditionObservation>))
-    requires done.requires(()),
-    ensures
-        after.0 == done,
-        after.0.requires(()),
-        done.ensures((), after.1),
-        after.1 == after.2@.satisfied(),
-{
-    let satisfied = done();
-    (done, satisfied, Ghost(ConditionObservation { satisfied }))
-}
 
 impl<'a> WaiterGuard<'a> {
     fn new(waiters: &'a Waiters) -> (guard: Self)
@@ -46,16 +26,21 @@ impl<'a> WaiterGuard<'a> {
         }
     }
 
-    fn register(&mut self) -> (joined: Ghost<JoinReceipt>)
+    fn register(&mut self, Ghost(index): Ghost<nat>)
+        -> (out: (Ghost<JoinReceipt>, Tracked<RegisteredAttempt>))
         ensures
+            out.1@.owner() == *final(self).waiters,
+            Some(out.1@.generation()) == final(self).generation(),
+            out.1@.index() == index,
+            out.0@.owner() == Some(*old(self).waiters),
             final(self).registration.is_some(),
-            final(self).registration.unwrap().entry == joined@.entry(),
-            joined@.inserted() && old(self).registration.is_some()
+            final(self).registration.unwrap().entry == out.0@.entry(),
+            out.0@.inserted() && old(self).registration.is_some()
                 && old(self).registration.unwrap().removes
-                ==> joined@.entry().generation() != old(self).registration.unwrap().entry.generation(),
+                ==> out.0@.entry().generation() != old(self).registration.unwrap().entry.generation(),
             final(self).registration.unwrap().removes == (
-                joined@.inserted() || match old(self).registration {
-                    Some(previous) => previous.removes && previous.entry.id() == joined@.entry().id(),
+                out.0@.inserted() || match old(self).registration {
+                    Some(previous) => previous.removes && previous.entry.id() == out.0@.entry().id(),
                     None => false,
                 }
             ),
@@ -63,10 +48,9 @@ impl<'a> WaiterGuard<'a> {
             final(self).current == old(self).current,
     {
         let (mut held, _) = self.waiters.threads.lock_observed();
-        let list = &mut *held;
-        proof { use_type_invariant(&*list); }
         #[allow(unused_mut, reason = "the proof borrows the fresh authority mutably")]
-        let (entry, inserted, joined, mut fresh) = list.register(&self.current);
+        let (entry, inserted, joined, mut fresh) =
+            Registrations::register_locked(self.waiters, &mut held, &self.current);
         let previous = self.registration.take();
         let (removes, authority) = match previous {
             Some(previous) => {
@@ -86,49 +70,53 @@ impl<'a> WaiterGuard<'a> {
             },
             _absent @ None => (inserted, fresh),
         };
+        let tracked registered = RegisteredAttempt::from_join(joined@, index);
         self.registration = Some(ActiveRegistration { entry, removes, authority });
-        joined
+        (joined, Tracked(registered))
     }
 
-    pub(super) fn release_registration(&mut self)
+    pub(super) fn release_registration(&mut self) -> (released: Ghost<Option<ReleaseReceipt>>)
         ensures
+            released@.is_some() == (old(self).registration.is_some() && old(self).registration.unwrap().removes),
+            released@.is_some() ==> released@.unwrap().owner() == *old(self).waiters
+                && released@.unwrap().generation() == old(self).registration.unwrap().entry.generation()
+                && released@.unwrap().precise(),
             final(self).registration.is_none(),
             final(self).waiters == old(self).waiters,
             final(self).current == old(self).current,
     {
         let active = match self.registration.take() {
             Some(active) => active,
-            _absent @ None => return,
+            _absent @ None => return Ghost(None),
         };
         proof { use_type_invariant(&active); }
         if !active.removes {
-            return;
+            return Ghost(None);
         }
         let tracked authority = active.authority.get().tracked_unwrap();
         let (mut held, _) = self.waiters.threads.lock_observed();
-        let list = &mut *held;
-        proof { use_type_invariant(&*list); }
-        list.unregister(&active.entry, Tracked(authority));
+        let _released = Registrations::unregister_locked(
+            self.waiters, &mut held, &active.entry, Tracked(authority),
+        );
+        Ghost(Some(_released@))
     }
 
-    fn observe_registration(&self, Ghost(attempt): Ghost<nat>)
-        -> (observation: (bool, Ghost<RegistrationObservation>))
-        ensures
-            observation.0 == observation.1@.listed(),
-            observation.1@.address() == self.address(),
-            observation.1@.attempt() == attempt,
+
+}
+
+impl Waiters {
+    fn finish_wait(guard: &mut WaiterGuard<'_>)
+        requires old(guard).generation().is_some(),
+        ensures final(guard).generation().is_none(),
     {
-        let (listed, _checked): (bool, Ghost<Option<MembershipObservation>>) = match &self.registration {
-            Some(active) => {
-                let (listed, _membership) = self.waiters.threads.lock_observed().0.contains(&active.entry);
-                (listed, Ghost(Some(_membership@)))
-            },
-            None => (false, Ghost(None)),
-        };
-        let ghost observed = registration_observation(self, attempt, _checked@);
-        (listed, Ghost(observed))
+        let _released = guard.release_registration();
+        assert(_released@.is_some() == old(guard).registration.unwrap().removes);
+        proof {
+            if _released@.is_some() {
+                assert(_released@.unwrap().precise());
+            }
+        }
     }
-
 }
 
 } // verus!
@@ -142,11 +130,17 @@ impl Waiters {
     )]
     #[verus_spec(_ =>
         with -> wake: Ghost<WakeReceipt>
-        ensures wake@.notified() == wake@.drain().before(), wake@.drain().unique_threads(),
+        ensures
+            wake@.drain().owner() == *self,
+            wake@.notified() == wake@.drain().before(),
+            wake@.drain().unique_threads(),
     )]
     pub fn wake_all(&self) {
-        let (entries, drain) = self.threads.lock_observed().0.take();
-        let _wake = Registrations::wake(entries, drain);
+        let (entries, drain, pending) = {
+            let (mut held, _) = self.threads.lock_observed();
+            Registrations::take_locked(self, &mut held)
+        };
+        let _wake = Registrations::wake(entries, drain, pending);
         proof_with! { |= _wake }
         ()
     }
@@ -182,26 +176,29 @@ impl Waiters {
         proof_decl! { let ghost mut attempt = 0nat; }
         let _completed = verus_exec_expr! { loop
             invariant done == initial, done.requires(()),
+                attempt > 0 ==> guard.generation().is_some(),
         {
             proof { attempt = attempt + 1; }
-            guard.register();
-            let (next, ready, _observed) = evaluate(done);
+            let (_, registered) = guard.register(Ghost(attempt));
+            let (next, ready, _observed, checked) = evaluate_registered(done, registered);
             done = next;
             if ready {
                 break _observed;
             }
             // A nested wait can consume the wake that drained our registration.
-            let (registered, _registration) = guard.observe_registration(Ghost(attempt));
+            let (registered, permit) = guard.observe_registration(checked, Ghost(attempt));
             if !registered {
                 continue;
             }
-            park(&guard, Ghost(attempt), _observed, _registration);
+            park(&guard, Ghost(attempt), permit);
             let (next, ready, _observed) = evaluate(done);
             done = next;
             if ready {
                 break _observed;
             }
         } };
+        Self::finish_wait(&mut guard);
+        proof! { assert(guard.generation().is_none()); }
         proof_with! { |= _completed }
         ()
     }
@@ -248,29 +245,32 @@ impl Waiters {
         proof_decl! { let ghost mut attempt = 0nat; }
         let (found, _outcome) = verus_exec_expr! { loop
             invariant done == initial, done.requires(()),
+                attempt > 0 ==> guard.generation().is_some(),
         {
             proof { attempt = attempt + 1; }
-            guard.register();
-            let (next, ready, _observed) = evaluate(done);
+            let (_, registered) = guard.register(Ghost(attempt));
+            let (next, ready, _observed, checked) = evaluate_registered(done, registered);
             done = next;
             if ready {
                 break (true, Ghost(Ok(_observed@)));
             }
-            let (left, _deadline) = remaining(deadline);
+            let (left, _deadline, checked) = check_deadline(deadline, checked);
             let Some(left) = left else {
                 break (false, Ghost(Err(_deadline@)));
             };
-            let (registered, _registration) = guard.observe_registration(Ghost(attempt));
+            let (registered, permit) = guard.observe_registration(checked, Ghost(attempt));
             if !registered {
                 continue;
             }
-            park_timeout(left, &guard, Ghost(attempt), _observed, _registration, _deadline);
+            park_timeout(left, &guard, Ghost(attempt), permit);
             let (next, ready, _observed) = evaluate(done);
             done = next;
             if ready {
                 break (true, Ghost(Ok(_observed@)));
             }
         } };
+        Self::finish_wait(&mut guard);
+        proof! { assert(guard.generation().is_none()); }
         proof_with! { |= _outcome }
         found
     }

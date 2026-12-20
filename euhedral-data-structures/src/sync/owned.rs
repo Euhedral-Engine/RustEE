@@ -33,6 +33,20 @@ impl<T> Owned<T> {
     pub closed spec fn id(&self) -> Loc {
         self.0.id()
     }
+
+    #[verifier::prophetic]
+    pub open spec fn write_transition<R, F: FnOnce(&mut T) -> R>(f: F, before: T, after: T, result: R) -> bool {
+        exists|argument: &mut T| *argument == before && *final(argument) == after
+            && #[trigger] f.ensures((argument,), result)
+    }
+}
+
+#[inline]
+fn apply_write<T, R, F: FnOnce(&mut T) -> R>(value: &mut T, f: F) -> (result: R)
+    requires forall|argument: &mut T| *argument == *old(value) ==> #[trigger] f.requires((argument,)),
+    ensures Owned::<T>::write_transition(f, *old(value), *final(value), result),
+{
+    f(value)
 }
 } // verus!
 
@@ -111,6 +125,7 @@ impl<T> Owned<T> {
             seen@.contains(permission.thread_view()),
             forall|value: &mut T| *value == permission.value() ==> #[trigger] f.requires((value,)),
         ensures
+            Self::write_transition(f, permission.value(), updated@.0.value(), result),
             updated@.0.id() == self.id(),
             updated@.0.fraction() == 1real,
             updated@.0.thread_view() == updated@.1@,
@@ -123,10 +138,11 @@ impl<T> Owned<T> {
         let result = {
             // SAFETY: the caller's contract and the exclusive permission.
             let mut access = verus_exec_expr! { unsafe { self.0.write(Tracked(&held)) } };
-            f(verus_exec_expr! { access.borrow(Tracked(&mut held)) })
+            apply_write(verus_exec_expr! { access.borrow(Tracked(&mut held)) }, f)
         };
         proof_decl! {
             let tracked (updated, after) = OwnedPermission::publish(held, seen);
+            assert(Self::write_transition(f, permission.value(), updated.value(), result));
         }
         proof_with! { |= Tracked((updated, after)) }
         result

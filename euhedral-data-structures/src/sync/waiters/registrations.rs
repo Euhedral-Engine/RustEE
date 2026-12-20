@@ -2,25 +2,96 @@
 use super::FracGhost;
 #[cfg(verus_keep_ghost)]
 use super::Loc;
+use super::notification::unpark;
 #[cfg(verus_keep_ghost)]
 use super::specifications::same_thread_spec;
-use super::{Registration, same_live_registration, same_thread, unpark};
-use std::sync::Arc;
+use super::{Registration, Waiters, same_live_registration, same_thread};
+#[cfg(verus_keep_ghost)]
+use crate::sync::lifecycle::mutex_value;
+#[cfg(verus_keep_ghost)]
+use progress::WakeProgress;
+pub use progress::WakeReceipt;
+use std::sync::{Arc, MutexGuard};
 use std::thread::Thread;
 use vstd::prelude::*;
+
+mod progress {
+    #[cfg(verus_keep_ghost)]
+    use super::super::notification::UnparkObservation;
+    use super::{DrainReceipt, Registration};
+    use std::sync::Arc;
+    use vstd::prelude::*;
+
+    verus! {
+
+    #[allow(dead_code, reason = "only the proof reads the completed notifications")]
+    pub(super) tracked struct WakeProgress {
+        ghost notified: Seq<Arc<Registration>>,
+    }
+
+    impl WakeProgress {
+        pub(super) closed spec fn entries(&self) -> Seq<Arc<Registration>> {
+            self.notified
+        }
+
+        pub(super) proof fn new() -> (tracked result: Self)
+            ensures result.entries().len() == 0,
+        {
+            Self { notified: Seq::empty() }
+        }
+
+        pub(super) proof fn record(tracked &mut self, tracked observed: UnparkObservation)
+            ensures final(self).entries() == old(self).entries().push(observed.entry()),
+        {
+            self.notified = self.notified.push(observed.entry());
+        }
+
+        pub(super) proof fn finish(tracked self, drain: DrainReceipt) -> (receipt: WakeReceipt)
+            requires self.entries() == drain.entries(),
+            ensures receipt.drain() == drain, receipt.notified() == drain.before(),
+        {
+            drain.identify_entries(self.notified);
+            WakeReceipt { drain, notified: self.notified }
+        }
+    }
+
+    #[allow(dead_code, reason = "the wake receipt exists only in the proof")]
+    pub ghost struct WakeReceipt {
+        drain: DrainReceipt,
+        notified: Seq<Arc<Registration>>,
+    }
+
+    impl WakeReceipt {
+        pub closed spec fn drain(&self) -> DrainReceipt {
+            self.drain
+        }
+
+        pub closed spec fn notified(&self) -> Seq<usize> {
+            self.notified.map_values(|entry: Arc<Registration>| entry.id())
+        }
+    }
+
+    } // verus!
+}
 
 verus! {
 
 pub(super) closed spec fn same_registration(left: Arc<Registration>, right: Arc<Registration>) -> bool {
-    left.id() == right.id() && same_thread_spec(left.thread, right.thread)
+    left.generation() == right.generation() && left.id() == right.id()
+        && same_thread_spec(left.thread, right.thread)
 }
 
 #[allow(dead_code, reason = "the drain receipt exists only in the proof")]
 pub ghost struct DrainReceipt {
+    owner: Waiters,
     before: Seq<Arc<Registration>>,
 }
 
 impl DrainReceipt {
+    pub closed spec fn owner(&self) -> Waiters {
+        self.owner
+    }
+
     pub closed spec fn unique_threads(&self) -> bool {
         Registrations::unique(self.before)
     }
@@ -32,31 +103,58 @@ impl DrainReceipt {
     pub closed spec fn before(&self) -> Seq<usize> {
         self.before.map_values(|entry: Arc<Registration>| entry.id())
     }
+
+    pub(super) proof fn identify_entries(&self, entries: Seq<Arc<Registration>>)
+        requires entries == self.entries(),
+        ensures self.before() == entries.map_values(|entry: Arc<Registration>| entry.id()),
+    {}
 }
 
-#[allow(dead_code, reason = "the wake receipt exists only in the proof")]
-pub ghost struct WakeReceipt {
-    drain: DrainReceipt,
-    notified: Seq<Arc<Registration>>,
+#[allow(dead_code, reason = "only the proof consumes each wake obligation")]
+pub(super) tracked struct WakeOne {
+    ghost entry: Arc<Registration>,
 }
 
-impl WakeReceipt {
-    pub closed spec fn drain(&self) -> DrainReceipt {
-        self.drain
+impl WakeOne {
+    pub(super) closed spec fn entry(&self) -> Arc<Registration> {
+        self.entry
+    }
+}
+
+#[allow(dead_code, reason = "only the proof reads the remaining wake obligations")]
+pub(super) tracked struct WakeRemaining {
+    ghost entries: Seq<Arc<Registration>>,
+}
+
+impl WakeRemaining {
+    pub(super) closed spec fn entries(&self) -> Seq<Arc<Registration>> {
+        self.entries
     }
 
-    pub closed spec fn notified(&self) -> Seq<usize> {
-        self.notified.map_values(|entry: Arc<Registration>| entry.id())
+    proof fn take_first(tracked &mut self) -> (tracked one: WakeOne)
+        requires old(self).entries().len() > 0,
+        ensures
+            one.entry() == old(self).entries().first(),
+            final(self).entries() == old(self).entries().drop_first(),
+    {
+        let tracked o = WakeOne { entry: self.entries.first() };
+        self.entries = self.entries.drop_first();
+        o
     }
 }
 
 #[allow(dead_code, reason = "membership observations exist only in the proof")]
-pub(super) ghost struct MembershipObservation {
-    checked: Arc<Registration>,
-    listed: bool,
+pub(super) tracked struct MembershipObservation {
+    ghost owner: Waiters,
+    ghost checked: Arc<Registration>,
+    ghost listed: bool,
 }
 
 impl MembershipObservation {
+    pub(super) closed spec fn owner(&self) -> Waiters {
+        self.owner
+    }
+
     pub(super) closed spec fn checked(&self) -> Arc<Registration> {
         self.checked
     }
@@ -68,17 +166,60 @@ impl MembershipObservation {
 
 #[allow(dead_code, reason = "insertion observations exist only in the proof")]
 pub(super) ghost struct JoinReceipt {
+    owner: Option<Waiters>,
     entry: Arc<Registration>,
     inserted: bool,
 }
 
 impl JoinReceipt {
+    pub(super) closed spec fn owner(&self) -> Option<Waiters> {
+        self.owner
+    }
+
     pub(super) closed spec fn entry(&self) -> Arc<Registration> {
         self.entry
     }
 
     pub(super) closed spec fn inserted(&self) -> bool {
         self.inserted
+    }
+}
+
+#[allow(dead_code, reason = "cleanup observations exist only in the proof")]
+pub(super) ghost struct ReleaseReceipt {
+    owner: Waiters,
+    target: Arc<Registration>,
+    before: Seq<Arc<Registration>>,
+    after: Seq<Arc<Registration>>,
+    removed: Option<int>,
+}
+
+impl ReleaseReceipt {
+    pub(super) closed spec fn owner(&self) -> Waiters {
+        self.owner
+    }
+
+    pub(super) closed spec fn generation(&self) -> Loc {
+        self.target.generation()
+    }
+
+    pub(super) closed spec fn before(&self) -> Seq<Arc<Registration>> {
+        self.before
+    }
+
+    pub(super) closed spec fn after(&self) -> Seq<Arc<Registration>> {
+        self.after
+    }
+
+    pub(super) closed spec fn precise(&self) -> bool {
+        match self.removed {
+            Some(index) => 0 <= index < self.before.len()
+                && same_registration(self.before[index], self.target)
+                && self.after == self.before.remove(index),
+            None => self.after == self.before
+                && (forall|index: int| 0 <= index < self.before.len()
+                    ==> !same_registration(#[trigger] self.before[index], self.target)),
+        }
     }
 }
 
@@ -137,7 +278,7 @@ impl Registrations {
         Self { entries: Vec::new() }
     }
 
-    pub(super) fn register(&mut self, thread: &Thread) -> (out: (Arc<Registration>, bool, Ghost<JoinReceipt>, Tracked<Option<RemovalAuthority>>))
+    fn register(&mut self, thread: &Thread) -> (out: (Arc<Registration>, bool, Ghost<JoinReceipt>, Tracked<Option<RemovalAuthority>>))
         requires old(self).unique_threads(),
         ensures
             final(self).unique_threads(),
@@ -170,7 +311,7 @@ impl Registrations {
                 return (
                     Arc::clone(existing),
                     false,
-                    Ghost(JoinReceipt { entry: *existing, inserted: false }),
+                    Ghost(JoinReceipt { owner: None, entry: *existing, inserted: false }),
                     Tracked(None),
                 );
             }
@@ -195,47 +336,91 @@ impl Registrations {
         self.append_storage(Arc::clone(&entry));
         assert(self.entries().last() == entry);
         assert(self.entries().contains(entry));
-        let ghost observed = JoinReceipt { entry, inserted: true };
+        let ghost observed = JoinReceipt { owner: None, entry, inserted: true };
         let tracked authority = RemovalAuthority { marker };
         (entry, true, Ghost(observed), Tracked(Some(authority)))
     }
 
-    pub(super) fn take(&mut self) -> (out: (Vec<Arc<Registration>>, Ghost<DrainReceipt>))
+    pub(super) fn register_locked(
+        _waiters: &Waiters,
+        guard: &mut MutexGuard<'_, Self>,
+        thread: &Thread,
+    ) -> (out: (Arc<Registration>, bool, Ghost<JoinReceipt>, Tracked<Option<RemovalAuthority>>))
+        requires _waiters.threads.owns_guard(old(guard)),
         ensures
-            out.0@ == old(self).entries(),
-            out.1@.entries() == old(self).entries(),
-            out.1@.unique_threads(),
-            final(self).entries().len() == 0,
-            final(self).unique_threads(),
+            _waiters.threads.owns_guard(final(guard)),
+            out.2@.owner() == Some(*_waiters),
+            out.2@.entry() == out.0,
+            out.2@.inserted() == out.1,
+            out.3@.is_some() == out.1,
+            out.3@.is_some() ==> out.3@.unwrap().generation() == out.0.generation(),
+            mutex_value(final(guard)).entries()
+                == if out.1 {
+                    mutex_value(old(guard)).entries().push(out.0)
+                } else {
+                    mutex_value(old(guard)).entries()
+                },
+            mutex_value(final(guard)).entries().contains(out.0),
     {
-        proof { use_type_invariant(&*self); }
-        let drained = self.drain_storage();
-        let ghost before = drained@;
-        (drained, Ghost(DrainReceipt { before }))
+        let list = &mut **guard;
+        proof { use_type_invariant(&*list); }
+        let (entry, inserted, _, authority) = list.register(thread);
+        let ghost joined = JoinReceipt { owner: Some(*_waiters), entry, inserted };
+        (entry, inserted, Ghost(joined), authority)
     }
 
-    pub(super) fn wake(entries: Vec<Arc<Registration>>, Ghost(drain): Ghost<DrainReceipt>)
-        -> (receipt: Ghost<WakeReceipt>)
-        requires entries@ == drain.entries(), drain.unique_threads(),
+    pub(super) fn take_locked(
+        _waiters: &Waiters,
+        guard: &mut MutexGuard<'_, Self>,
+    ) -> (out: (Vec<Arc<Registration>>, Ghost<DrainReceipt>, Tracked<WakeRemaining>))
+        requires _waiters.threads.owns_guard(old(guard)),
+        ensures
+            _waiters.threads.owns_guard(final(guard)),
+            out.0@ == mutex_value(old(guard)).entries(),
+            out.1@.owner() == *_waiters,
+            out.1@.entries() == out.0@,
+            out.1@.unique_threads(),
+            out.2@.entries() == out.0@,
+            mutex_value(final(guard)).entries().len() == 0,
+    {
+        let list = &mut **guard;
+        proof { use_type_invariant(&*list); }
+        let drained = list.drain_storage();
+        let ghost before = drained@;
+        let tracked pending = WakeRemaining { entries: before };
+        (drained, Ghost(DrainReceipt { owner: *_waiters, before }), Tracked(pending))
+    }
+
+    pub(super) fn wake(
+        entries: Vec<Arc<Registration>>,
+        Ghost(drain): Ghost<DrainReceipt>,
+        Tracked(initial): Tracked<WakeRemaining>,
+    ) -> (receipt: Ghost<WakeReceipt>)
+        requires entries@ == drain.entries(), drain.unique_threads(), initial.entries() == entries@,
         ensures receipt@.drain() == drain, receipt@.notified() == drain.before(), receipt@.drain().unique_threads(),
     {
+        let tracked mut pending = initial;
         let mut index = 0;
-        let ghost mut woken = Seq::<Arc<Registration>>::empty();
+        let tracked mut progress = WakeProgress::new();
         while index < entries.len()
             invariant
                 index <= entries@.len(),
-                woken == entries@.take(index as int),
+                progress.entries() == entries@.take(index as int),
+                pending.entries() == entries@.skip(index as int),
             decreases entries@.len() - index,
         {
-            let _observed = unpark(&entries[index]);
+            let tracked one = pending.take_first();
+            let _observed = unpark(&entries[index], Tracked(one));
             proof {
-                woken = woken.push(_observed@.entry());
-                assert(woken =~= entries@.take(index + 1));
+                progress.record(_observed.get());
+                assert(progress.entries() =~= entries@.take(index + 1));
+                assert(pending.entries() =~= entries@.skip(index + 1));
             }
             index += 1;
         }
-        assert(woken =~= entries@);
-        Ghost(WakeReceipt { drain, notified: woken })
+        assert(progress.entries() =~= entries@);
+        let ghost receipt = progress.finish(drain);
+        Ghost(receipt)
     }
 
     fn find(&self, registration: &Arc<Registration>) -> (index: Option<usize>)
@@ -264,20 +449,56 @@ impl Registrations {
         None
     }
 
-    pub(super) fn contains(&self, registration: &Arc<Registration>)
-        -> (out: (bool, Ghost<MembershipObservation>))
+    pub(super) fn contains_locked(
+        _waiters: &Waiters,
+        guard: &MutexGuard<'_, Self>,
+        registration: &Arc<Registration>,
+    ) -> (out: (bool, Tracked<MembershipObservation>))
+        requires _waiters.threads.owns_guard(guard),
         ensures
+            out.1@.owner() == *_waiters,
             out.1@.checked() == *registration,
             out.1@.listed() == out.0,
-            out.0 == exists|index: int| 0 <= index < self.entries().len()
+            out.0 == exists|index: int| 0 <= index < mutex_value(guard).entries().len()
                 && same_registration(
-                    #[trigger] self.entries()[index], *registration),
+                    #[trigger] mutex_value(guard).entries()[index], *registration),
     {
-        let listed = self.find(registration).is_some();
-        (listed, Ghost(MembershipObservation { checked: *registration, listed }))
+        let listed = guard.find(registration).is_some();
+        (listed, Tracked(MembershipObservation { owner: *_waiters, checked: *registration, listed }))
     }
 
-    pub(super) fn unregister(
+    pub(super) fn unregister_locked(
+        _waiters: &Waiters,
+        guard: &mut MutexGuard<'_, Self>,
+        registration: &Arc<Registration>,
+        Tracked(authority): Tracked<RemovalAuthority>,
+    ) -> (receipt: Ghost<ReleaseReceipt>)
+        requires
+            _waiters.threads.owns_guard(old(guard)),
+            authority.generation() == registration.generation(),
+        ensures
+            receipt@.owner() == *_waiters,
+            receipt@.generation() == registration.generation(),
+            receipt@.precise(),
+            receipt@.before() == mutex_value(old(guard)).entries(),
+            receipt@.after() == mutex_value(final(guard)).entries(),
+            _waiters.threads.owns_guard(final(guard)),
+    {
+        let list = &mut **guard;
+        proof { use_type_invariant(&*list); }
+        let ghost before = list.entries();
+        let _removed = list.unregister(registration, Tracked(authority));
+        let ghost after = list.entries();
+        Ghost(ReleaseReceipt {
+            owner: *_waiters,
+            target: *registration,
+            before,
+            after,
+            removed: _removed@,
+        })
+    }
+
+    fn unregister(
         &mut self,
         registration: &Arc<Registration>,
         Tracked(authority): Tracked<RemovalAuthority>,

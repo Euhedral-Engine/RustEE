@@ -99,3 +99,35 @@ fn a_new_registration_has_its_own_identity_while_an_old_handle_is_live() {
     assert!(same_live_registration(&old, &clone));
     assert!(!same_live_registration(&old, &new));
 }
+
+#[test]
+fn a_wait_that_unwinds_releases_its_registration_and_keeps_the_peer() {
+    use std::sync::Arc;
+    use std::thread;
+
+    let waiters = Waiters::new();
+    let peer = thread::spawn(thread::current)
+        .join()
+        .expect("get the peer thread");
+    let peer_entry = waiters.threads.lock().register(&peer).0;
+    let mut checks = 0;
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        waiters.park_until(|| {
+            checks += 1;
+            if checks == 2 {
+                assert_eq!(waiters.threads.lock().entries.len(), 2);
+                panic!("the registered wait unwinds");
+            }
+            false
+        });
+    }));
+
+    let panic = unwound.expect_err("the registered wait unwinds");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"the registered wait unwinds")
+    );
+    let remaining = waiters.threads.lock();
+    assert_eq!(remaining.entries.len(), 1);
+    assert!(Arc::ptr_eq(&remaining.entries[0], &peer_entry));
+}

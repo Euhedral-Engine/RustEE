@@ -7,7 +7,7 @@
 )]
 
 use super::HotScope;
-use std::ops::DerefMut;
+use std::ops::{Deref, DerefMut};
 use std::sync::{
     Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
 };
@@ -56,9 +56,72 @@ pub assume_specification<T>[PoisonError::<T>::into_inner](poisoned: PoisonError<
     no_unwind
 ;
 
+/// The native mutex retained by a live standard guard.
+pub uninterp spec fn mutex_owner<'a, T: ?Sized>(guard: MutexGuard<'a, T>) -> &'a Mutex<T>;
+
+/// The storage protected by the native mutex while the guard is live.
+pub uninterp spec fn mutex_value<'a, 'b, T: ?Sized>(guard: &'b MutexGuard<'a, T>) -> &'b T;
+
 pub assume_specification<'a, 'b, T: ?Sized>[<MutexGuard<'a, T> as DerefMut>::deref_mut](
     guard: &'b mut MutexGuard<'a, T>,
-) -> &'b mut T;
+) -> (value: &'b mut T)
+    ensures
+        &*value == mutex_value(old(guard)),
+        &*final(value) == mutex_value(final(guard)),
+        mutex_owner(*final(guard)) == mutex_owner(*old(guard)),
+;
+
+pub uninterp spec fn rw_read_owner<'a, T: ?Sized>(guard: RwLockReadGuard<'a, T>) -> &'a RwLock<T>;
+pub uninterp spec fn rw_write_owner<'a, T: ?Sized>(guard: RwLockWriteGuard<'a, T>) -> &'a RwLock<T>;
+pub uninterp spec fn rw_read_value<'a, 'b, T: ?Sized>(guard: &'b RwLockReadGuard<'a, T>) -> &'b T;
+pub uninterp spec fn rw_write_value<'a, 'b, T: ?Sized>(guard: &'b RwLockWriteGuard<'a, T>) -> &'b T;
+
+pub assume_specification<'a, 'b, T: ?Sized>[<MutexGuard<'a, T> as Deref>::deref](
+    guard: &'b MutexGuard<'a, T>,
+) -> (value: &'b T)
+    ensures value == mutex_value(guard),
+;
+
+pub assume_specification<'a, 'b, T: ?Sized>[<RwLockReadGuard<'a, T> as Deref>::deref](
+    guard: &'b RwLockReadGuard<'a, T>,
+) -> (value: &'b T)
+    ensures value == rw_read_value(guard),
+;
+
+pub assume_specification<'a, 'b, T: ?Sized>[<RwLockWriteGuard<'a, T> as Deref>::deref](
+    guard: &'b RwLockWriteGuard<'a, T>,
+) -> (value: &'b T)
+    ensures value == rw_write_value(guard),
+;
+
+pub assume_specification<'a, 'b, T: ?Sized>[<RwLockWriteGuard<'a, T> as DerefMut>::deref_mut](
+    guard: &'b mut RwLockWriteGuard<'a, T>,
+) -> (value: &'b mut T)
+    ensures
+        &*value == rw_write_value(old(guard)),
+        &*final(value) == rw_write_value(final(guard)),
+        rw_write_owner(*final(guard)) == rw_write_owner(*old(guard)),
+;
+
+// Both arguments borrow standard guards that are still live. A native write guard excludes reads.
+#[verifier::external_body]
+pub proof fn disjoint_rw_read_write<T>(
+    tracked reader: &RwLockReadGuard<'_, T>,
+    tracked writer: &RwLockWriteGuard<'_, T>,
+)
+    ensures rw_read_owner(*reader) != rw_write_owner(*writer),
+{}
+
+// The exclusive borrow excludes two arguments designating the same live guard.
+#[verifier::external_body]
+pub proof fn disjoint_rw_writers<T>(
+    tracked writer: &mut RwLockWriteGuard<'_, T>,
+    tracked other: &RwLockWriteGuard<'_, T>,
+)
+    ensures
+        *final(writer) == *old(writer),
+        rw_write_owner(*old(writer)) != rw_write_owner(*other),
+{}
 
 pub assume_specification[HotScope::check_lifecycle_lock]()
     opens_invariants none

@@ -137,7 +137,11 @@ pub(super) fn proven_problems(
                 && at
                     .checked_sub(13)
                     .is_some_and(|start| allows_waiter_loop(path, tokens, start));
-            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop {
+            let owned_transition = attribute == "prophetic"
+                && at
+                    .checked_sub(2)
+                    .is_some_and(|start| allows_owned_write_transition(path, tokens, start));
+            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop && !owned_transition {
                 add(
                     at,
                     "unchecked code",
@@ -281,13 +285,85 @@ fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
     {
         return false;
     }
-    let Some(owner) = tokens[..start].windows(3).rposition(|window| {
-        window[0].text == "impl" && window[1].text == "Waiters" && window[2].text == "{"
+    implementation_item(tokens, start, &["impl", "Waiters", "{"])
+}
+
+/// The callback contract names the final state of its mutable argument.
+fn allows_owned_write_transition(path: &str, tokens: &[Token], start: usize) -> bool {
+    const DECLARATION: &[&str] = &[
+        "#",
+        "[",
+        "verifier",
+        "::",
+        "prophetic",
+        "]",
+        "pub",
+        "open",
+        "spec",
+        "fn",
+        "write_transition",
+        "<",
+        "R",
+        ",",
+        "F",
+        ":",
+        "FnOnce",
+        "(",
+        "&",
+        "mut",
+        "T",
+        ")",
+        "-",
+        ">",
+        "R",
+        ">",
+        "(",
+        "f",
+        ":",
+        "F",
+        ",",
+        "before",
+        ":",
+        "T",
+        ",",
+        "after",
+        ":",
+        "T",
+        ",",
+        "result",
+        ":",
+        "R",
+        ")",
+        "-",
+        ">",
+        "bool",
+        "{",
+    ];
+    path == "euhedral-data-structures/src/sync/owned.rs"
+        && tokens[start..]
+            .iter()
+            .take(DECLARATION.len())
+            .map(|token| token.text.as_str())
+            .eq(DECLARATION.iter().copied())
+        && implementation_item(
+            tokens,
+            start,
+            &["impl", "<", "T", ">", "Owned", "<", "T", ">", "{"],
+        )
+}
+
+fn implementation_item(tokens: &[Token], start: usize, header: &[&str]) -> bool {
+    let Some(owner) = tokens[..start].windows(header.len()).rposition(|window| {
+        window
+            .iter()
+            .map(|token| token.text.as_str())
+            .eq(header.iter().copied())
     }) else {
         return false;
     };
-    close_of(tokens, owner + 2) > start
-        && tokens[owner + 3..start]
+    let body = owner + header.len();
+    close_of(tokens, body - 1) > start
+        && tokens[body..start]
             .iter()
             .map(|t| match t.text.as_str() {
                 "{" => 1,
