@@ -289,7 +289,8 @@ impl ClosableCount {
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
             let tracked (mut pt, (closed, (mut count, (log, mut slog)))) = g;
             let ghost tm = choose|tm: nat|
-                contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                contiguous(pt.hist(), self.first(), tm)
+                    && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
             let ghost old_pt = pt;
             let ghost old_slog = slog.value();
             proof { axiom_fewer_than_max_entries(&count); }
@@ -366,7 +367,8 @@ impl ClosableCount {
             open_atomic_invariant!(self.inv.borrow().inner() => g => {
                 let tracked (mut pt, (closed, (mut count, (log, mut slog)))) = g;
                 let ghost tm = choose|tm: nat|
-                    contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                    contiguous(pt.hist(), self.first(), tm)
+                        && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
                 let ghost old_pt = pt;
                 let ghost old_slog = slog.value();
                 proof { self.instance.borrow().count_covers(held.multiset(), &count, &held); }
@@ -439,7 +441,8 @@ impl ClosableCount {
             open_atomic_invariant!(self.inv.borrow().inner() => g => {
                 let tracked (mut pt, (mut closed, (count, (mut log, mut slog)))) = g;
                 let ghost tm = choose|tm: nat|
-                    contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                    contiguous(pt.hist(), self.first(), tm)
+                        && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
                 let ghost old_pt = pt;
                 let ghost old_slog = slog.value();
                 #[allow(unused_variables, reason = "read by the proof only")]
@@ -517,7 +520,8 @@ impl ClosableCount {
         open_atomic_invariant!(self.inv.borrow().inner() => g => {
             let tracked (mut pt, (mut closed, (count, (mut log, mut slog)))) = g;
             let ghost tm = choose|tm: nat|
-                contiguous(pt.hist(), self.first(), tm) && pt.hist().value(tm) as int == encode(closed.value(), count.value());
+                contiguous(pt.hist(), self.first(), tm)
+                    && #[trigger] pt.hist().value(tm) as int == encode(closed.value(), count.value());
             let ghost old_pt = pt;
             let ghost old_slog = slog.value();
             proof {
@@ -801,25 +805,19 @@ impl<'a> Leaving<'a> {
 
     /// The entries held and not yet left.
     #[verus_spec(n =>
-        with Tracked(handle): Tracked<&mut LeavingHandle>
+        with Tracked(handle): Tracked<&LeavingHandle>
         requires
             self.wf(),
-            old(handle).id() == self.handle_id(),
+            handle.id() == self.handle_id(),
         ensures
-            n == old(handle)@.0,
-            n == old(handle)@.1.multiset().len(),
-            final(handle)@ == old(handle)@,
-            final(handle).id() == old(handle).id(),
+            n == handle@.0,
+            n == handle@.1.multiset().len(),
         opens_invariants [self.held_ns()]
         no_unwind
     )]
     #[inline]
     pub fn held(&self) -> u64 {
-        proof_decl! { let tracked none = self.count.no_entries(); }
-        let (n, tokens) =
-            verus_exec_expr! { self.held.replace(0, Tracked(none), Tracked(&mut *handle)) };
-        let _ = verus_exec_expr! { self.held.replace(n, tokens, Tracked(&mut *handle)) };
-        n
+        verus_exec_expr! { self.held.get(Tracked(handle)) }
     }
 
     /// Leaves the held entries now and holds none, so the drop leaves nothing more.
@@ -898,7 +896,13 @@ impl<'a> Leaving<'a> {
 
 #[verus_verify]
 impl Default for ClosableCount {
-    #[verus_spec(count => ensures count.wf())]
+    #[verus_spec(count =>
+        ensures
+            count.wf(),
+            count.count_ns() == 0,
+            count.authority_ns() == 1,
+            count.issuer_ns() == 2,
+    )]
     fn default() -> Self {
         proof_with! { Ghost(0), Ghost(1), Ghost(2) }
         Self::new()

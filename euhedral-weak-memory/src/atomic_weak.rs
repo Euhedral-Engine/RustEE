@@ -3,7 +3,7 @@
 // License: MIT, Copyright (c) 2021 The Verus Contributors (see LICENSE-MIT in this crate).
 // Changes: paths point at the `vstd` crate; the method blocks are wrapped in `verus! { }`; a failed compare-exchange reports the
 // value it read; a SeqCst access is specified as the matching release/acquire ordering (`seqcst_as_*`); the success
-// and failure orderings of a compare-exchange are mapped on their own; `from_mut`, `get_mut`, `into_inner` and
+// and failure orderings of a compare-exchange are mapped on their own; `from_mut`, `get_mut`, `into_inner`, `store_mut` and
 // `truncate_history` are removed, because no rule of the Rocq development (gpfsl) has the premise they would need.
 pub use weak_atomic_types::*;
 
@@ -410,61 +410,6 @@ mod weak_atomic_types {
         &&& new_view.contains(message_view)
     }
 
-    /// After a store_mut, the locations's AtomicHistory is updated to be a singleton containing only the new store.
-    /// The timestamp of the store must not have previously been an entry in the location's AtomicHistory.
-    pub open spec fn store_mut_truncate_history<T>(
-        old_pt: AtomicPointsTo<T>,
-        new_pt: AtomicPointsTo<T>,
-        val: T,
-        timestamp: nat,
-        message_view: ThreadView,
-    ) -> bool {
-        &&& !old_pt.hist().contains_timestamp(timestamp)
-        &&& new_pt.loc() == old_pt.loc()
-        &&& new_pt.hist().is_singleton(timestamp, (val, message_view))
-    }
-
-    pub open spec fn store_mut_release<T>(
-        old_pt: AtomicPointsTo<T>,
-        new_pt: AtomicPointsTo<T>,
-        old_view: ThreadView,
-        new_view: ThreadView,
-        val: T,
-        timestamp: nat,
-        message_view: ThreadView,
-    ) -> bool {
-        &&& store_timestamp_in_view(old_pt, new_pt, old_view, new_view, message_view, timestamp)
-        &&& store_mut_truncate_history(old_pt, new_pt, val, timestamp, message_view)
-        &&& new_view.contains_strict(
-            old_view,
-        )
-        // because this is a release store, the message view is the thread's current view
-        &&& message_view == new_view
-    }
-
-    pub open spec fn store_mut_relaxed<T>(
-        old_pt: AtomicPointsTo<T>,
-        new_pt: AtomicPointsTo<T>,
-        old_view: ThreadView,
-        new_view: ThreadView,
-        release_view: ThreadView,
-        val: T,
-        timestamp: nat,
-        message_view: ThreadView,
-    ) -> bool {
-        &&& store_timestamp_in_view(old_pt, new_pt, old_view, new_view, message_view, timestamp)
-        &&& store_mut_truncate_history(old_pt, new_pt, val, timestamp, message_view)
-        &&& new_view.contains_strict(
-            old_view,
-        )
-        // because this is a relaxed store, the message view contains the release view
-        &&& message_view.contains(
-            release_view,
-        )
-        // and the thread's current view will now contain the message view
-        &&& new_view.contains(message_view)
-    }
-
     pub open spec fn store_update_release<T>(
         old_pt: AtomicPointsTo<T>,
         new_pt: AtomicPointsTo<T>,
@@ -816,33 +761,6 @@ mod weak_atomic_types {
                 (Ghost::assume_new())
             }
 
-
-            #[inline(always)]
-            #[verifier::external_body]
-            #[verifier::atomic]
-            pub fn store_mut(
-                &mut self,
-                v: $value_ty,
-                order: Ordering,
-                Tracked(v_sn): Tracked<&mut ViewSeen>,
-                Tracked(rel_v_sn): Tracked<ReleaseViewSeen>,
-                Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> (st: (Ghost<StoreData>))
-                requires
-                    old(self).loc() == old(pt).loc(),
-                    order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst
-                ensures
-                    match seqcst_as_release(order) {
-                        Ordering::Release => store_mut_release(*old(pt), *final(pt), old(v_sn)@, final(v_sn)@, v, st@.timestamp, st@.message_view),
-                        Ordering::Relaxed => store_mut_relaxed(*old(pt), *final(pt), old(v_sn)@, final(v_sn)@, rel_v_sn@, v, st@.timestamp, st@.message_view)
-                    },
-                    final(self).loc() == old(self).loc()
-                opens_invariants none
-                no_unwind
-            {
-                self.ato.store(v, order);
-                (Ghost::assume_new())
-            }
 
             #[inline(always)]
             #[verifier::external_body]

@@ -363,15 +363,16 @@ impl<T> ViewAt<T> {
 
 }
 
-} // verus!
-
-// ---- Layer additions (ours) ----
-// Verus sees Objective only through explicit impls; ghost variables and pairs of objective things are objective.
+// SAFETY: Both handles expose T only as a spec value. Neither can yield a tracked permission of type T.
 #[cfg(verus_keep_ghost)]
 unsafe impl<T> Objective for vstd::resource::ghost_var::GhostVar<T> {}
 #[cfg(verus_keep_ghost)]
 unsafe impl<T> Objective for vstd::resource::ghost_var::GhostVarAuth<T> {}
+
+// SAFETY: Pairs and options hold only objective values.
 #[cfg(verus_keep_ghost)]
 unsafe impl<A: Objective, B: Objective> Objective for (A, B) {}
 #[cfg(verus_keep_ghost)]
 unsafe impl<T: Objective> Objective for Option<T> {}
+
+} // verus!
