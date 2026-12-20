@@ -1,5 +1,5 @@
 // verus: proven
-use super::super::partition_traversal::PartitionDrain;
+use super::super::partition_traversal::{PartitionDrain, PartitionResult};
 use super::trusted::{drain_multi, drain_single};
 use super::{Consumer, Multi, Single, SlotStorage};
 use vstd::prelude::*;
@@ -15,12 +15,16 @@ pub(super) struct DrainContext<R, C, F> {
 impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
     for DrainContext<&mut [Consumer<T, Single, S>], C, F>
 {
-    closed spec fn partition_count(&self) -> nat {
-        self.consumers@.len()
+    type Partition = Consumer<T, Single, S>;
+
+    closed spec fn partitions(&self) -> Seq<Self::Partition> {
+        self.consumers@
     }
 
     #[inline]
-    fn take_partition(&mut self, partition: usize, limit: u64) -> (count: u64) {
+    fn take_partition(&mut self, partition: usize, limit: u64)
+        -> PartitionResult<Self::Partition>
+    {
         drain_single(
             &mut self.consumers[partition],
             &mut self.consume,
@@ -33,12 +37,16 @@ impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
 impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
     for DrainContext<&[Consumer<T, Multi, S>], C, F>
 {
-    closed spec fn partition_count(&self) -> nat {
-        self.consumers@.len()
+    type Partition = Consumer<T, Multi, S>;
+
+    closed spec fn partitions(&self) -> Seq<Self::Partition> {
+        self.consumers@
     }
 
     #[inline]
-    fn take_partition(&mut self, partition: usize, limit: u64) -> (count: u64) {
+    fn take_partition(&mut self, partition: usize, limit: u64)
+        -> PartitionResult<Self::Partition>
+    {
         drain_multi(
             &self.consumers[partition],
             &mut self.consume,

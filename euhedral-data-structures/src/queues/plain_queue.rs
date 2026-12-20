@@ -13,6 +13,38 @@ mod std_glue;
 
 verus! {
 
+type DrainPrefixResult<T, S> = (u64, Ghost<(Seq<T>, Seq<(S, T, bool)>)>);
+
+#[verifier::prophetic]
+pub open spec fn stop_observation<T, S: FnMut(&T) -> bool>(observed: (S, T, bool)) -> bool {
+    exists|value: &T| *value == observed.1 && #[trigger] call_ensures(observed.0, (value,), observed.2)
+}
+
+#[verifier::prophetic]
+pub open spec fn observed_drain<T, S: FnMut(&T) -> bool>(
+    trace: (Seq<T>, Seq<(S, T, bool)>),
+    original: Seq<T>,
+    count: u64,
+    limit: u64,
+    has_stop: bool,
+) -> bool {
+    let (delivered, checked) = trace;
+    &&& count <= limit
+    &&& count <= original.len()
+    &&& delivered == original.take(count as int)
+    &&& if has_stop {
+        &&& count <= checked.len() <= count + 1
+        &&& forall|i: int| 0 <= i < checked.len() ==> {
+            let entry = #[trigger] checked[i];
+            i < original.len() && entry.1 == original[i] && entry.2 == (i == count)
+                && stop_observation(entry)
+        }
+    } else {
+        checked.len() == 0
+    }
+    &&& count < limit && count < original.len() ==> has_stop && checked.len() == count + 1
+}
+
 /// A FIFO queue for one thread (`PlainQueue` upstream): the same batch API as the concurrent queues,
 /// without any synchronisation.
 ///
@@ -144,7 +176,7 @@ impl<T> PlainQueue<T> {
             count == limit || count == old(self).contents().len(),
             final(self).contents() == old(self).contents().skip(count as int),
     {
-        self.drain_prefix(consume, without_stop(|_: &T| false), limit)
+        self.drain_prefix(consume, without_stop(|_: &T| false), limit).0
     }
 
     #[inline]
@@ -162,40 +194,10 @@ impl<T> PlainQueue<T> {
         self.drain(consume, u64::MAX)
     }
 
-    /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true.
     #[inline]
-    pub fn drain_while<C, S>(
-        &mut self,
-        consume: C,
-        stop: S,
-        limit: u64,
-    ) -> (count: u64)
-        where C: FnMut(T), S: FnMut(&T) -> bool,
-        requires
-            old(self).well_formed(),
-            forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
-            forall|value: &T| #[trigger] call_requires(stop, (value,)),
-        ensures
-            final(self).well_formed(),
-            final(self).limit() == old(self).limit(),
-            count <= limit,
-            count <= old(self).contents().len(),
-            final(self).contents() == old(self).contents().skip(count as int),
-            count < limit && final(self).contents().len() > 0 ==>
-                exists|f: S, value: &T| *value == final(self).contents()[0]
-                    && #[trigger] call_ensures(f, (value,), true),
-    {
-        self.drain_prefix(consume, Some(stop), limit)
-    }
-
-    #[inline]
-    fn drain_prefix<C, S>(
-        &mut self,
-        mut consume: C,
-        stop: Option<S>,
-        limit: u64,
-    ) -> (count: u64)
-        where C: FnMut(T), S: FnMut(&T) -> bool,
+    fn drain_prefix<C, S>(&mut self, mut consume: C, stop: Option<S>, limit: u64)
+        -> ((count, trace): DrainPrefixResult<T, S>)
+    where C: FnMut(T), S: FnMut(&T) -> bool,
         requires
             old(self).well_formed(),
             forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
@@ -203,15 +205,13 @@ impl<T> PlainQueue<T> {
         ensures
             final(self).well_formed(),
             final(self).limit() == old(self).limit(),
-            count <= limit,
-            count <= old(self).contents().len(),
             final(self).contents() == old(self).contents().skip(count as int),
-            count < limit && final(self).contents().len() > 0 ==>
-                stop is Some && exists|f: S, value: &T| *value == final(self).contents()[0]
-                    && #[trigger] call_ensures(f, (value,), true),
+            observed_drain(trace@, old(self).contents(), count, limit, stop.is_some()),
     {
         let ghost original = self.contents();
         let ghost capacity = self.limit();
+        let ghost mut delivered = Seq::<T>::empty();
+        let ghost mut checked = Seq::<(S, T, bool)>::empty();
         let mut predicate = stop;
         let mut total = 0;
         while total < limit
@@ -223,31 +223,50 @@ impl<T> PlainQueue<T> {
                 total <= limit,
                 total <= original.len(),
                 self.contents() == original.skip(total as int),
-                forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
+                delivered == original.take(total as int),
                 predicate.is_some() == stop.is_some(),
+                checked.len() == if stop.is_some() { total as nat } else { 0 },
+                forall|i: int| 0 <= i < checked.len() ==> {
+                    let entry = #[trigger] checked[i];
+                    i < original.len() && entry.1 == original[i] && !entry.2 && stop_observation(entry)
+                },
+                forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
                 predicate is Some ==> forall|value: &T| #[trigger] call_requires(predicate.unwrap(), (value,)),
             decreases limit - total,
         {
             let Some(front) = self.peek() else {
-                return total;
+                return (total, Ghost((delivered, checked)));
             };
             if let Some(test) = &mut predicate {
                 let ghost observer = *test;
-                if test(front) {
-                    proof {
-                        assert(call_ensures(observer, (front,), true));
+                let stopped = test(front);
+                proof {
+                    assert(call_ensures(observer, (front,), stopped));
+                    assert(*front == original[total as int]);
+                    let entry = (observer, *front, stopped);
+                    assert(entry.0 == observer && entry.1 == *front && entry.2 == stopped);
+                    assert(exists|value: &T| *value == entry.1
+                        && #[trigger] call_ensures(entry.0, (value,), entry.2)) by {
+                        assert(*front == entry.1);
+                        assert(call_ensures(entry.0, (front,), entry.2));
                     }
-                    return total;
+                    assert(stop_observation(entry));
+                    checked = checked.push(entry);
+                }
+                if stopped {
+                    return (total, Ghost((delivered, checked)));
                 }
             }
             let item = self.poll().expect("the front was just seen");
+            let ghost handed = item;
+            consume(item);
             proof {
-                assert(item == original[total as int]);
+                assert(handed == original[total as int]);
+                delivered = delivered.push(handed);
             }
             total += 1;
-            consume(item);
         }
-        total
+        (total, Ghost((delivered, checked)))
     }
 
     pub fn clear(&mut self)
@@ -299,6 +318,33 @@ impl<T> Sink<T> for PlainQueue<T> {
 }
 
 } // verus!
+
+#[verus_verify]
+impl<T> PlainQueue<T> {
+    /// Like [`drain`](Self::drain), but stops before the first element for which `stop` returns true.
+    #[verus_spec(count =>
+        with -> trace: Ghost<(Seq<T>, Seq<(S, T, bool)>)>
+        requires
+            old(self).well_formed(),
+            forall|f: C, value: T| #[trigger] call_requires(f, (value,)),
+            forall|value: &T| #[trigger] call_requires(stop, (value,)),
+        ensures
+            final(self).well_formed(),
+            final(self).limit() == old(self).limit(),
+            final(self).contents() == old(self).contents().skip(count as int),
+            observed_drain(trace@, old(self).contents(), count, limit, true),
+    )]
+    #[inline]
+    pub fn drain_while<C, S>(&mut self, consume: C, stop: S, limit: u64) -> u64
+    where
+        C: FnMut(T),
+        S: FnMut(&T) -> bool,
+    {
+        let (count, _observed) = self.drain_prefix(consume, Some(stop), limit);
+        proof_with! { |= _observed }
+        count
+    }
+}
 
 #[cfg(test)]
 #[path = "../../tests/unit/queues/plain_queue.rs"]

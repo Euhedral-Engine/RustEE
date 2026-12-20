@@ -84,6 +84,77 @@ pub fn round_chunk_size(chunk_size: u64) -> (rounded: u64)
     rounded
 }
 
+/// The length used to allocate a ring and the counter mask that indexes it.
+pub(crate) struct RingLayout {
+    len: usize,
+    mask: u64,
+}
+
+impl RingLayout {
+    pub(crate) closed spec fn slots(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) closed spec fn counter_mask(&self) -> u64 {
+        self.mask
+    }
+
+    #[verifier::type_invariant]
+    closed spec fn valid(&self) -> bool {
+        &&& self.mask as int == 2 * (self.len as int - 1)
+        &&& exists|shift: nat| shift <= 30 && self.len == #[trigger] pow2(shift)
+    }
+
+    #[inline]
+    pub(crate) fn new(chunk_size: u64) -> (ring: Self)
+        requires chunk_size > 0,
+        ensures
+            1 <= ring.slots() <= MAX_SIZE,
+            ring.counter_mask() as int == 2 * (ring.slots() as int - 1),
+            exists|shift: nat| shift <= 30 && ring.slots() == #[trigger] pow2(shift),
+            chunk_size >= MAX_SIZE ==> ring.slots() == MAX_SIZE,
+            chunk_size < MAX_SIZE ==> chunk_size <= ring.slots()
+                && (ring.slots() == 1 || ring.slots() / 2 < chunk_size),
+    {
+        let slots = round_chunk_size(chunk_size);
+        let mask = (slots - 1) << SHIFT;
+        proof {
+            let last = (slots - 1) as u64;
+            max_size_power();
+            assert(mask == 2 * last) by (bit_vector)
+                requires mask == last << SHIFT, last < MAX_SIZE;
+            assert(slots <= usize::MAX);
+        }
+        Self { len: slots as usize, mask }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> (slots: usize)
+        ensures slots == self.slots(),
+    {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn mask(&self) -> (mask: u64)
+        ensures mask == self.counter_mask(),
+    {
+        self.mask
+    }
+
+    #[inline]
+    pub(crate) fn index(&self, position: u64) -> (index: usize)
+        ensures
+            index < self.slots(),
+            index as nat == (position as nat / 2) % self.slots() as nat,
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        ring_index(position, self.mask)
+    }
+}
+
 /// The mask that wraps a counter onto a ring of `round_chunk_size(chunk_size)` slots, in counter units.
 #[inline]
 pub fn chunk_mask(chunk_size: u64) -> (mask: u64)
@@ -97,18 +168,11 @@ pub fn chunk_mask(chunk_size: u64) -> (mask: u64)
                 chunk_size <= pow2(shift) && (pow2(shift) == 1 || pow2(shift) / 2 < chunk_size)
             }),
 {
-    let slots = round_chunk_size(chunk_size);
-    let mask = (slots - 1) << SHIFT;
-    proof {
-        let last = (slots - 1) as u64;
-        assert(mask == 2 * last) by (bit_vector)
-            requires mask == last << SHIFT, last < MAX_SIZE;
-    }
-    mask
+    RingLayout::new(chunk_size).mask()
 }
 
 #[inline]
-pub(crate) fn ring_index(position: u64, mask: u64) -> (slot: usize)
+fn ring_index(position: u64, mask: u64) -> (slot: usize)
     requires
         exists|shift: nat| shift <= 30 && mask as int == 2 * (#[trigger] pow2(shift) - 1),
     ensures

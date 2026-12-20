@@ -3,6 +3,7 @@
 
 #[cfg(verus_keep_ghost)]
 use super::super::chunk::sealed::Sealed as SlotSealed;
+use super::super::partition_traversal::PartitionResult;
 #[cfg(verus_keep_ghost)]
 use super::super::queue::sealed::Sealed as QueueSealed;
 #[cfg(verus_keep_ghost)]
@@ -59,10 +60,15 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
     consume: &mut C,
     stop: &mut F,
     limit: u64,
-) -> (count: u64)
-    ensures count <= limit,
+) -> ((count, observation): PartitionResult<Consumer<T, Single, S>>)
+    ensures
+        observation@ == (*old(consumer), limit, count),
+        *final(consumer) == *old(consumer),
+        count <= limit,
 {
-    consumer.drain_while(consume, stop, limit)
+    let ghost selected = *consumer;
+    let count = consumer.drain_while(consume, stop, limit);
+    (count, Ghost((selected, limit, count)))
 }
 
 #[verifier::external_body]
@@ -72,10 +78,14 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
     consume: &mut C,
     stop: &mut F,
     limit: u64,
-) -> (count: u64)
-    ensures count <= limit,
+) -> ((count, observation): PartitionResult<Consumer<T, Multi, S>>)
+    ensures
+        observation@ == (*consumer, limit, count),
+        count <= limit,
 {
-    consumer.drain_while(consume, stop, limit)
+    let ghost selected = *consumer;
+    let count = consumer.drain_while(consume, stop, limit);
+    (count, Ghost((selected, limit, count)))
 }
 
 } // verus!

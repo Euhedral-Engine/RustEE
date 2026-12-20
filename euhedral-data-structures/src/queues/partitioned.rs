@@ -226,7 +226,7 @@ macro_rules! partitioned_consumer {
                     consume,
                     stop,
                 };
-                drain_partitions(&mut drain, partitions, 0, limit)
+                drain_partitions(&mut drain, partitions, 0, limit).0
             }
 
             /// Like [`Self::drain`], but starts at the wrapped index and visits each partition at most once.
@@ -243,7 +243,7 @@ macro_rules! partitioned_consumer {
                     consume,
                     stop: |_: &T| false,
                 };
-                drain_partitions(&mut drain, partitions, start_partition, limit)
+                drain_partitions(&mut drain, partitions, start_partition, limit).0
             }
 
             /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.

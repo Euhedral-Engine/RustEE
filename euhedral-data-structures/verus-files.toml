@@ -6,8 +6,10 @@ proven = [
     "src/atomics/verus/closable_count.rs",
     "src/atomics/verus/mod.rs",
     "src/collections/index_pool.rs",
+    "src/collections/slab.rs",
     "src/collections/verus/index_pool.rs",
     "src/collections/verus/mod.rs",
+    "src/collections/verus/slab.rs",
     "src/queues/partition_traversal.rs",
     "src/queues/partitioned/drains.rs",
     "src/queues/plain_queue.rs",
@@ -21,7 +23,9 @@ proven = [
 "src/atomics/mod.rs" = "38f376341980dc1d5c11148e3f9bf4730f6b560901d1d23697a86690e514de3b"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
 "src/collections/mod.rs" = "615a636febf5f833658afbb153207c6bef7e534cb44b424734dd94e7c47ff5dd"
+"src/collections/slab/std_glue.rs" = "bc10ba585c3a85a3e25aa900a575594413eacdd897344a95a3b0792822d80d05"
+"src/collections/verus/std_specs.rs" = "59bc64e91c72a254e8eda989ac56ba14d491dce683650f5a5e2b6ddefd85f87e"
 "src/lib.rs" = "1a17266453b8320a3be8a4b82d31dd429588e8ae066efa540514044de101bcad"
 "src/queues/mod.rs" = "7430224f717c0e6bcb7ccbe556e39fd86ad927f5834f39f53516f690f39a0b48"
-"src/queues/partitioned/trusted.rs" = "e58a88f1919f7a20ceec5b6194c62b773acd124ff0ed061b1c2c50542413958c"
+"src/queues/partitioned/trusted.rs" = "35b46e4405b431ec91d30072425d6544e983c429b58544720985701bbef8d631"
 "src/queues/plain_queue/std_glue.rs" = "244b6e0248535a27edf80080aad4ec6f360e47f6f87a57d3cb1762d035a995ad"

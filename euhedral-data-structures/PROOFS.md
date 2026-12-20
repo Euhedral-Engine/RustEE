@@ -149,9 +149,10 @@ equivalences for release builds.
 
 - For a positive chunk size, the rounded size is the least power of two that
   fits it, capped at `MAX_SIZE`.
-- The chunk mask wraps an element counter to the same slot as dividing by two
-  and taking the remainder by the ring size. The resulting index is smaller
-  than the ring.
+- A ring layout provides both the length used for allocation and the mask
+  used for indexing. The mask wraps an element counter to the same slot as
+  dividing by two and taking the remainder by the ring size. The index is
+  smaller than the layout's length.
 - Seed routing returns the high half of the unsigned product. For any positive
   number of partitions, the result is a valid partition index.
 
@@ -166,7 +167,9 @@ delivers items in FIFO order. A full queue returns a refused item unchanged.
 Filling takes only the available room and leaves the remaining input in
 order. A drain uses at most its limit, removes an item before handing it to
 the consumer, and leaves the first item accepted by the stop predicate in
-the queue. A zero limit leaves the contents untouched.
+the queue. A zero limit leaves the contents untouched. The ghost trace
+records the items delivered and the stop predicate's state, input, and actual
+result at each invocation.
 
 The proof uses Rust's `VecDeque` model in Verus. The [standard-library boundary](src/queues/plain_queue/std_glue.rs)
 specifies only cache-padding access, `VecDeque::front`, and the sequence
@@ -182,7 +185,8 @@ most once from the wrapped starting index. It passes the remaining budget to
 each partition, never adds more than the caller's limit, and stops when the
 budget is spent or every partition has been visited. The
 [single- and multi-consumer adapters](src/queues/partitioned/drains.rs)
-prove their part of that contract against the
+prove that each observation records the particular consumer selected,
+the budget it received, and the count it returned. They use the
 [concurrent queue dependency](src/queues/partitioned/trusted.rs).
 
 Each concurrent drain must return a count at most its budget and leave
@@ -191,3 +195,19 @@ each partition, each delivery's identity, stop behavior, and role release.
 Those operations and partial acquisition rollback remain covered by the
 [partitioned queue tests](tests/partitioned_queues.rs) pending the concurrent
 queue proofs.
+
+## Slab
+
+The [slab](src/collections/slab.rs) proves that each live value keeps its index
+until removal. Empty slots form a LIFO sequence with no duplicates, and that
+sequence agrees with the physical links. A successful insertion reuses its
+head or appends a new slot. A checked lookup returns the corresponding value
+or reports absence. Mutable access can change only the returned value.
+Reserve preserves the values and vacancy order, and clear leaves no live
+slots.
+
+The [free-list proofs](src/collections/verus/slab.rs) use Verus's vector
+sequence model and the [Rust replacement contract](src/collections/verus/std_specs.rs).
+The [capacity adapter](src/collections/slab/std_glue.rs) uses the standard
+allocator's capacity. Runtime tests cover allocation reuse, destructor
+unwinding, and operations of the [slab iterators](src/collections/slab/iterators.rs).

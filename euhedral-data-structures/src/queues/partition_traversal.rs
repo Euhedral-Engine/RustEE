@@ -9,8 +9,12 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(crate) open spec fn drain_visits(
-    visits: Seq<(usize, u64, u64)>,
+pub(crate) type PartitionEvent<P> = (P, u64, u64);
+pub(crate) type PartitionResult<P> = (u64, Ghost<PartitionEvent<P>>);
+type TraversalResult<P> = (u64, Ghost<Seq<(usize, PartitionEvent<P>)>>);
+
+pub(crate) open spec fn drain_visits<P>(
+    visits: Seq<(usize, PartitionEvent<P>)>,
     partitions: usize,
     start: usize,
     limit: u64,
@@ -19,24 +23,28 @@ pub(crate) open spec fn drain_visits(
     &&& visits.len() <= partitions
     &&& total <= limit
     &&& (visits.len() == 0 ==> total == 0)
-    &&& (visits.len() > 0 ==> visits[0].1 == limit
-        && total == limit - visits.last().1 + visits.last().2)
+    &&& (visits.len() > 0 ==> visits[0].1.1 == limit
+        && total == limit - visits.last().1.1 + visits.last().1.2)
     &&& forall|i: int| 0 <= i < visits.len() ==> {
         let visit = #[trigger] visits[i];
         &&& visit.0 as int == (start as int + i) % partitions as int
-        &&& 0 < visit.1 <= limit
-        &&& visit.2 <= visit.1
-        &&& (i > 0 ==> visit.1 as int == visits[i - 1].1 as int - visits[i - 1].2 as int)
+        &&& 0 < visit.1.1 <= limit
+        &&& visit.1.2 <= visit.1.1
+        &&& (i > 0 ==> visit.1.1 as int == visits[i - 1].1.1 as int - visits[i - 1].1.2 as int)
     }
 }
 
 pub(crate) trait PartitionDrain {
-    spec fn partition_count(&self) -> nat;
+    type Partition;
 
-    fn take_partition(&mut self, partition: usize, limit: u64) -> (count: u64)
-        requires partition < old(self).partition_count(),
+    spec fn partitions(&self) -> Seq<Self::Partition>;
+
+    fn take_partition(&mut self, partition: usize, limit: u64)
+        -> ((count, observation): PartitionResult<Self::Partition>)
+        requires partition < old(self).partitions().len(),
         ensures
-            final(self).partition_count() == old(self).partition_count(),
+            final(self).partitions() == old(self).partitions(),
+            observation@ == (old(self).partitions()[partition as int], limit, count),
             count <= limit;
 }
 
@@ -46,18 +54,22 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     partitions: usize,
     start_partition: usize,
     limit: u64,
-) -> (total: u64)
-    requires partitions > 0, partitions == old(drain).partition_count(),
+) -> ((total, trace): TraversalResult<D::Partition>)
+    requires partitions > 0, partitions == old(drain).partitions().len(),
     ensures
-        exists|visits: Seq<(usize, u64, u64)>| #[trigger] drain_visits(
-            visits, partitions, start_partition % partitions, limit, total,
-        ) && (visits.len() == partitions || total == limit),
+        drain_visits(trace@, partitions, start_partition % partitions, limit, total),
+        forall|i: int| 0 <= i < trace@.len() ==> {
+            let visit = #[trigger] trace@[i];
+            visit.1.0 == old(drain).partitions()[visit.0 as int]
+        },
+        trace@.len() == partitions || total == limit,
 {
     let start = start_partition % partitions;
     let mut index = start;
     let mut visited = 0;
     let mut total = 0;
-    let ghost mut visits = Seq::<(usize, u64, u64)>::empty();
+    let ghost configured = drain.partitions();
+    let ghost mut visits = Seq::<(usize, PartitionEvent<D::Partition>)>::empty();
     proof {
         lemma_small_mod(start as nat, partitions as nat);
     }
@@ -69,20 +81,26 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             index as int == (start as int + visited as int) % partitions as int,
             visits.len() == visited <= partitions,
             drain_visits(visits, partitions, start, limit, total),
-            drain.partition_count() == partitions,
+            drain.partitions() == configured,
+            configured == old(drain).partitions(),
+            configured.len() == partitions,
+            forall|i: int| 0 <= i < visits.len() ==> {
+                let visit = #[trigger] visits[i];
+                visit.1.0 == configured[visit.0 as int]
+            },
         decreases partitions - visited,
     {
         let remaining = limit - total;
-        let count = drain.take_partition(index, remaining);
+        let (count, Ghost(observation)) = drain.take_partition(index, remaining);
         proof {
-            visits = visits.push((index, remaining, count));
+            visits = visits.push((index, observation));
             lemma_add_mod_noop_right(1, start as int + visited as int, partitions as int);
         }
         total += count;
         index = (index + 1) % partitions;
         visited += 1;
     }
-    total
+    (total, Ghost(visits))
 }
 
 } // verus!
