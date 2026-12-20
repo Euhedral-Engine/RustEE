@@ -189,7 +189,15 @@ last ring, allocation only on growth, and release of retired rings.
 
 ## Partitioned queues
 
-The [traversal](src/queues/partition_traversal.rs) visits each partition at
+The [producer entry points](src/queues/partitioned/producers.rs) select the
+named partition or map the supplied seed to the partition range. A named
+offer to an invalid partition returns the original item with no dispatch.
+An offer without a seed uses the queue's thread-local random source. The
+ghost observation records the actual selected producer and input.
+
+The [public drain methods](src/queues/partitioned/drains.rs) pass the
+requested start and limit into the [traversal](src/queues/partition_traversal.rs).
+The traversal visits each partition at
 most once from the wrapped starting index. It passes the remaining budget to
 each partition, never adds more than the caller's limit, and stops when the
 budget is spent or every partition has been visited. The
@@ -198,8 +206,9 @@ prove that each observation records the particular consumer selected,
 the budget it received, and the count it returned. They use the
 [concurrent queue dependency](src/queues/partitioned/trusted.rs).
 
-Each concurrent drain must return a count at most its budget and leave
-consumers in the same slots. The concurrent queue still owns FIFO within
+Each concurrent offer must return a refused item intact. Each concurrent
+drain must return a count at most its budget and leave consumers in the
+same slots. The concurrent queue still owns FIFO within
 each partition, each delivery's identity, stop behavior, and role release.
 Those operations and partial acquisition rollback remain covered by the
 [partitioned queue tests](tests/partitioned_queues.rs) pending the concurrent

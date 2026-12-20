@@ -9,11 +9,11 @@ use vstd::prelude::*;
 
 verus! {
 
-pub(crate) type PartitionEvent<P> = (P, u64, u64);
+pub type PartitionEvent<P> = (P, u64, u64);
 pub(crate) type PartitionResult<P> = (u64, Ghost<PartitionEvent<P>>);
 type TraversalResult<P> = (u64, Ghost<Seq<(usize, PartitionEvent<P>)>>);
 
-pub(crate) open spec fn drain_visits<P>(
+pub open spec fn drain_visits<P>(
     visits: Seq<(usize, PartitionEvent<P>)>,
     partitions: usize,
     start: usize,
@@ -31,6 +31,16 @@ pub(crate) open spec fn drain_visits<P>(
         &&& 0 < visit.1.1 <= limit
         &&& visit.1.2 <= visit.1.1
         &&& (i > 0 ==> visit.1.1 as int == visits[i - 1].1.1 as int - visits[i - 1].1.2 as int)
+    }
+}
+
+pub open spec fn visits_select<P>(
+    visits: Seq<(usize, PartitionEvent<P>)>,
+    configured: Seq<P>,
+) -> bool {
+    forall|i: int| 0 <= i < visits.len() ==> {
+        let visit = #[trigger] visits[i];
+        visit.1.0 == configured[visit.0 as int]
     }
 }
 
@@ -58,10 +68,8 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     requires partitions > 0, partitions == old(drain).partitions().len(),
     ensures
         drain_visits(trace@, partitions, start_partition % partitions, limit, total),
-        forall|i: int| 0 <= i < trace@.len() ==> {
-            let visit = #[trigger] trace@[i];
-            visit.1.0 == old(drain).partitions()[visit.0 as int]
-        },
+        visits_select(trace@, old(drain).partitions()),
+        final(drain).partitions() == old(drain).partitions(),
         trace@.len() == partitions || total == limit,
 {
     let start = start_partition % partitions;
@@ -84,10 +92,7 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             drain.partitions() == configured,
             configured == old(drain).partitions(),
             configured.len() == partitions,
-            forall|i: int| 0 <= i < visits.len() ==> {
-                let visit = #[trigger] visits[i];
-                visit.1.0 == configured[visit.0 as int]
-            },
+            visits_select(visits, configured),
         decreases partitions - visited,
     {
         let remaining = limit - total;

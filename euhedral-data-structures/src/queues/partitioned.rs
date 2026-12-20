@@ -3,13 +3,12 @@
 //! Producers pick a partition; consumers visit them in order. There is no ordering between partitions.
 
 use super::chunk::{PointerSlot, SlotStorage, TaggedSlot};
-use super::partition_traversal::drain_partitions;
 use super::queue::{Consumer, Multi, Producer, Queue, Role, Single};
-use super::queue_utils::unsigned_multiply_high;
-use crate::atomics::thread_random;
-use drains::DrainContext;
+pub use drains::PartitionedConsumer;
+pub use producers::PartitionedProducer;
 
 mod drains;
+mod producers;
 mod trusted;
 
 /// Single producer, single consumer.
@@ -129,44 +128,6 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     }
 }
 
-/// The producing side of a [`PartitionedQueue`].
-pub struct PartitionedProducer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
-    producers: Vec<Producer<T, P, S>>,
-}
-
-macro_rules! partitioned_producer {
-    ($role:ty, $recv:ty, $get:ident) => {
-        impl<T, S: SlotStorage<T>> PartitionedProducer<T, $role, S> {
-            /// Appends `item` to the named partition or returns it unchanged if the index is invalid.
-            #[inline]
-            pub fn offer_to(self: $recv, partition: usize, item: T) -> Result<(), T> {
-                let Some(producer) = self.producers.$get(partition) else {
-                    return Err(item);
-                };
-                producer.offer(item)
-            }
-
-            /// Appends `item` to the partition `seed` maps to: the same seed always picks the same one.
-            #[inline]
-            pub fn offer_seeded(self: $recv, seed: u64, item: T) -> Result<(), T> {
-                let partition = unsigned_multiply_high(seed, self.producers.len() as u64) as usize;
-                self.producers[partition].offer(item)
-            }
-
-            /// Appends `item` to a randomly chosen partition.
-            #[inline]
-            pub fn offer(self: $recv, item: T) -> Result<(), T> {
-                let seed = thread_random::next_u64();
-                let partition = unsigned_multiply_high(seed, self.producers.len() as u64) as usize;
-                self.producers[partition].offer(item)
-            }
-        }
-    };
-}
-
-partitioned_producer!(Single, &mut Self, get_mut);
-partitioned_producer!(Multi, &Self, get);
-
 impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
     fn clone(&self) -> Self {
         Self {
@@ -175,13 +136,8 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
     }
 }
 
-/// The consuming side of a [`PartitionedQueue`].
-pub struct PartitionedConsumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
-    consumers: Vec<Consumer<T, C, S>>,
-}
-
 macro_rules! partitioned_consumer {
-    ($role:ty, $recv:ty, $get:ident, $slice:ident) => {
+    ($role:ty, $recv:ty, $get:ident) => {
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
             /// Removes the oldest published element, or returns `None` for an absent or empty partition.
             #[inline]
@@ -210,40 +166,6 @@ macro_rules! partitioned_consumer {
             #[inline]
             pub fn drain_all(self: $recv, consume: impl FnMut(T)) -> u64 {
                 self.drain(consume, u64::MAX)
-            }
-
-            /// Like [`Self::drain`], stopping before the first matching element of each partition.
-            #[inline]
-            pub fn drain_while(
-                self: $recv,
-                consume: impl FnMut(T),
-                stop: impl FnMut(&T) -> bool,
-                limit: u64,
-            ) -> u64 {
-                let partitions = self.consumers.len();
-                let mut drain = DrainContext {
-                    consumers: self.consumers.$slice(),
-                    consume,
-                    stop,
-                };
-                drain_partitions(&mut drain, partitions, 0, limit).0
-            }
-
-            /// Like [`Self::drain`], but starts at the wrapped index and visits each partition at most once.
-            #[inline]
-            pub fn drain_from(
-                self: $recv,
-                consume: impl FnMut(T),
-                limit: u64,
-                start_partition: usize,
-            ) -> u64 {
-                let partitions = self.consumers.len();
-                let mut drain = DrainContext {
-                    consumers: self.consumers.$slice(),
-                    consume,
-                    stop: |_: &T| false,
-                };
-                drain_partitions(&mut drain, partitions, start_partition, limit).0
             }
 
             /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.
@@ -276,8 +198,8 @@ macro_rules! partitioned_consumer {
     };
 }
 
-partitioned_consumer!(Single, &mut Self, get_mut, as_mut_slice);
-partitioned_consumer!(Multi, &Self, get, as_slice);
+partitioned_consumer!(Single, &mut Self, get_mut);
+partitioned_consumer!(Multi, &Self, get);
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     /// Removes every published element of every partition.
