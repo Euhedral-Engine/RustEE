@@ -1306,6 +1306,7 @@ fn quic_handshake_orders_activation_before_reset_and_closes_refusals() {
                 state
                     .pool
                     .release_mux_stream(next, coord.station.now())
+                    .unwrap()
                     .is_none()
             );
         } else {

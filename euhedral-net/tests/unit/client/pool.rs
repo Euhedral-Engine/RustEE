@@ -13,6 +13,55 @@ fn key(scheme: Scheme, host: &str, port: Option<u16>, tls: u64, alpn: AlpnPrefer
 }
 
 #[test]
+fn a_foreign_mux_lease_can_still_release_at_its_owning_pool() {
+    let mut owner = ConnectionPool::<u32>::new(PoolConfig::default()).unwrap();
+    let mut other = ConnectionPool::<u32>::new(PoolConfig::default()).unwrap();
+    let origin = key(
+        Scheme::Http,
+        "origin.test",
+        None,
+        0,
+        AlpnPreference::Http2Only,
+    );
+    let now = Instant::now();
+    let connect = |pool: &mut ConnectionPool<u32>, transport| {
+        let MuxAcquireOutcome::ConnectNew(permit) = pool.acquire_mux_stream(&origin, now, |_| {})
+        else {
+            panic!("pool must grant its first permit");
+        };
+        let id = pool
+            .activate_mux(permit, MuxProtocol::Http2, transport, 1, now)
+            .unwrap();
+        let MuxAcquireOutcome::Stream(lease) = pool.acquire_mux_stream(&origin, now, |_| {}) else {
+            panic!("pool must grant the only stream");
+        };
+        (id, lease)
+    };
+    let (owner_id, lease) = connect(&mut owner, 41);
+    let (other_id, other_lease) = connect(&mut other, 42);
+    let stale_id = super::MuxConnId {
+        conn_gen: owner_id.conn_gen.wrapping_add(1),
+        ..owner_id
+    };
+    let stale = super::MuxStreamLease { conn_id: stale_id };
+    assert_eq!(
+        owner.release_mux_stream(stale, now).unwrap_err().conn_id(),
+        stale_id
+    );
+    let lease = other.release_mux_stream(lease, now).unwrap_err();
+    assert_eq!(lease.conn_id(), owner_id);
+    assert_eq!(other.mux_active_streams(other_id), Some(1));
+    assert_eq!(owner.mux_active_streams(owner_id), Some(1));
+    assert_eq!(other.total_connections(), 1);
+    assert_eq!(owner.total_connections(), 1);
+
+    assert_eq!(owner.retire_mux(owner_id), None);
+    assert_eq!(owner.release_mux_stream(lease, now).unwrap(), Some(41));
+    assert_eq!(other.release_mux_stream(other_lease, now).unwrap(), None);
+    assert_eq!(other.mux_active_streams(other_id), Some(0));
+}
+
+#[test]
 fn a_foreign_connect_permit_can_still_activate_at_its_owning_pool() {
     let mut owner = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
     let mut foreign = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
@@ -707,7 +756,7 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
         .unwrap();
 
     // Release one stream on conn A -> load is A=1, B=0. Next acquire MUST pick B (least loaded).
-    assert_eq!(pool.release_mux_stream(s1, t0), None);
+    assert_eq!(pool.release_mux_stream(s1, t0).unwrap(), None);
     assert_eq!(pool.mux_active_streams(id_a), Some(1));
     assert_eq!(pool.mux_active_streams(id_b), Some(0));
 
@@ -729,7 +778,7 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
     assert_eq!(s4.conn_id(), id_a);
 
     // Finishing s3 closes retiring conn B immediately.
-    assert_eq!(pool.release_mux_stream(s3, t0), Some(200));
+    assert_eq!(pool.release_mux_stream(s3, t0).unwrap(), Some(200));
     assert_eq!(pool.mux_conn(id_b), None);
     assert_eq!(pool.origin_mux_connections(&k), 1);
 
@@ -743,9 +792,9 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
     assert_eq!(pool.mux_active_streams(id_a), Some(3));
 
     // Clean up remaining streams and retire A.
-    assert_eq!(pool.release_mux_stream(s2, t0), None);
-    assert_eq!(pool.release_mux_stream(s4, t0), None);
-    assert_eq!(pool.release_mux_stream(s5, t0), None);
+    assert_eq!(pool.release_mux_stream(s2, t0).unwrap(), None);
+    assert_eq!(pool.release_mux_stream(s4, t0).unwrap(), None);
+    assert_eq!(pool.release_mux_stream(s5, t0).unwrap(), None);
     assert_eq!(pool.retire_mux(id_a), Some(100));
     assert_eq!(pool.total_connections(), 0);
 }
@@ -833,7 +882,8 @@ fn idle_timeout_and_max_connection_age_evict_via_virtual_clock() {
 
     // Releasing the last stream closes the aged-out H3 connection.
     assert_eq!(
-        pool.release_mux_stream(lease, t0 + Duration::from_secs(121)),
+        pool.release_mux_stream(lease, t0 + Duration::from_secs(121))
+            .unwrap(),
         Some(77)
     );
     assert_eq!(pool.total_connections(), 0);
@@ -978,8 +1028,8 @@ fn explicit_evict_stale_h1_and_release_max_age_and_h3_stream_cap() {
         other => panic!("expected ConnectNew at H3 cap, got {other:?}"),
     };
     pool.abort_connect(p2).unwrap();
-    assert_eq!(pool.release_mux_stream(s1, t0), None);
-    assert_eq!(pool.release_mux_stream(s2, t0), None);
+    assert_eq!(pool.release_mux_stream(s1, t0).unwrap(), None);
+    assert_eq!(pool.release_mux_stream(s2, t0).unwrap(), None);
     assert_eq!(pool.retire_mux(id), Some((99, false)));
 }
 
@@ -1064,7 +1114,7 @@ fn per_origin_cap_evicts_oldest_idle_mux_when_no_idle_h1_exists() {
     ));
 
     pool.abort_connect(p_h1).unwrap();
-    assert_eq!(pool.release_mux_stream(s3, t1), None);
+    assert_eq!(pool.release_mux_stream(s3, t1).unwrap(), None);
     assert_eq!(pool.retire_mux(id3), Some(30));
     assert_eq!(pool.total_connections(), 0);
 }

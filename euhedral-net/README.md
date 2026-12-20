@@ -92,6 +92,7 @@ assert_eq!(
 `ConnectionPool` keeps connections apart by origin (`PoolKey`). Only a connection proven clean by `H1ActiveConn::into_clean_idle` (a `CleanH1Conn`) can return to the
 idle pool, so pooling a tainted socket does not compile.
 Activation, abort, release, and dirty close return unrecognized permits or handles untouched.
+Releasing a multiplexed stream also returns an unrecognized lease untouched.
 
 ```rust
 use std::time::Instant;

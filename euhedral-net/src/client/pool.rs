@@ -1334,33 +1334,37 @@ impl<T, W> ConnectionPool<T, W> {
     /// Releases a [`MuxStreamLease`] after its HTTP/2 or HTTP/3 stream finishes, updating heap
     /// priority in place.
     ///
-    /// Returns `Some(conn)` if the connection is retiring (e.g. `GOAWAY` or `max_connection_age`)
+    /// Returns `Ok(Some(conn))` if the connection is retiring (e.g. `GOAWAY` or `max_connection_age`)
     /// or idle pooling is disabled and this was its last active stream.
     ///
-    /// # Panics
-    ///
-    /// Panics if `lease` did not originate from this pool or refers to an unknown connection.
-    pub fn release_mux_stream(&mut self, lease: MuxStreamLease, now: Instant) -> Option<T> {
+    /// Returns a foreign or stale lease untouched.
+    pub fn release_mux_stream(
+        &mut self,
+        lease: MuxStreamLease,
+        now: Instant,
+    ) -> Result<Option<T>, MuxStreamLease> {
         let id = lease.conn_id;
-        assert_eq!(
-            id.pool_id, self.pool_id,
-            "MuxStreamLease released into a different ConnectionPool"
-        );
+        if id.pool_id != self.pool_id {
+            return Err(lease);
+        }
         let max_age = self.config.max_connection_age;
         let idle_disabled = self.config.idle_pooling_disabled();
         let config = self.config;
 
-        let origin = self
+        let Some(origin) = self
             .origins
             .get_mut(id.origin_id)
-            .expect("origin must remain live while MuxStreamLease is held");
-        assert_eq!(origin.generation, id.origin_gen, "stale MuxStreamLease");
-        let entry = origin
+            .filter(|origin| origin.generation == id.origin_gen)
+        else {
+            return Err(lease);
+        };
+        let Some(entry) = origin
             .mux_slab
             .get_mut(id.slot)
-            .expect("mux connection must remain live while MuxStreamLease is held");
-        assert_eq!(entry.conn_gen, id.conn_gen, "stale MuxStreamLease");
-        debug_assert!(entry.active_streams > 0);
+            .filter(|entry| entry.conn_gen == id.conn_gen && entry.active_streams > 0)
+        else {
+            return Err(lease);
+        };
         entry.active_streams -= 1;
         entry.last_activity_at = now;
 
@@ -1380,7 +1384,7 @@ impl<T, W> ConnectionPool<T, W> {
             origin.total_conns -= 1;
             self.total_conns -= 1;
             self.cleanup_origin_if_empty(id.origin_id);
-            return Some(removed.conn);
+            return Ok(Some(removed.conn));
         }
 
         if !entry.retiring {
@@ -1392,7 +1396,7 @@ impl<T, W> ConnectionPool<T, W> {
                 let _ = origin.mux_heap.remove(id.slot);
             }
         }
-        None
+        Ok(None)
     }
 
     /// Marks a multiplexed connection as retiring (for example upon receiving HTTP/2 or HTTP/3

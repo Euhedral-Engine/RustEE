@@ -1636,13 +1636,13 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             return;
         };
         let Some(pending) = state.pending_calls.remove(&call_id) else {
-            if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
+            if let Ok(Some(evicted)) = state.pool.release_mux_stream(lease, now) {
                 self.close_evicted_conns(state, vec![evicted]);
             }
             return;
         };
         let Some(live) = state.live_tcp_conns.get_mut(&conn_id) else {
-            if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
+            if let Ok(Some(evicted)) = state.pool.release_mux_stream(lease, now) {
                 self.close_evicted_conns(state, vec![evicted]);
             }
             state.pending_calls.insert(
@@ -2105,7 +2105,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             (live.pool_key.clone(), live.h2_leases.remove(&call_id))
         };
         if let Some(lease) = lease
-            && let Some(evicted) = state.pool.release_mux_stream(lease, now)
+            && let Ok(Some(evicted)) = state.pool.release_mux_stream(lease, now)
         {
             self.close_evicted_conns(state, vec![evicted]);
         }
@@ -2265,13 +2265,13 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             return;
         };
         let Some(pending) = state.pending_calls.remove(&call_id) else {
-            if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
+            if let Ok(Some(evicted)) = state.pool.release_mux_stream(lease, now) {
                 self.close_evicted_conns(state, vec![evicted]);
             }
             return;
         };
         let Some(ep) = quic_source_ref(state, family).cloned() else {
-            if let Some(evicted) = state.pool.release_mux_stream(lease, now) {
+            if let Ok(Some(evicted)) = state.pool.release_mux_stream(lease, now) {
                 self.close_evicted_conns(state, vec![evicted]);
             }
             self.finish_owned_call_error(state, pending.call, NetError::ClientStopped);
@@ -2653,7 +2653,7 @@ impl<P: RetryPolicy> ClientCoordinator<P> {
             state.quic_conns.remove(&(family, quic_conn_id));
         }
         if let Some(lease) = lease
-            && let Some(evicted) = state.pool.release_mux_stream(lease, now)
+            && let Ok(Some(evicted)) = state.pool.release_mux_stream(lease, now)
         {
             self.close_evicted_conns(state, vec![evicted]);
         }
