@@ -112,6 +112,7 @@ const FN_HEAD: &[&str] = &[
 /// folder or is mounted under `#[cfg(verus_keep_ghost)]`), so all of it is held to the Verus-only rule. `listed_vstd`:
 /// the file is outside the exempt folder, so it names only the `vstd` paths on `ALLOWED_VSTD`.
 pub(super) fn proven_problems(
+    path: &str,
     tokens: &[Token],
     ghost_only: bool,
     listed_vstd: bool,
@@ -132,7 +133,9 @@ pub(super) fn proven_problems(
             } else {
                 ""
             };
-            if !ALLOWED_VERIFIER.contains(&attribute) {
+            let waiter_loop = attribute == "exec_allows_no_decreases_clause"
+                && allows_waiter_loop(path, tokens, at);
+            if !ALLOWED_VERIFIER.contains(&attribute) && !waiter_loop {
                 add(
                     at,
                     "unchecked code",
@@ -174,7 +177,7 @@ pub(super) fn proven_problems(
                 .iter()
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
-            if !lint_only {
+            if !lint_only && !allows_waiter_loop(path, tokens, at + 4) {
                 add(
                     at,
                     "build switch",
@@ -184,7 +187,8 @@ pub(super) fn proven_problems(
                 );
             }
         } else if name == "verus_keep_ghost" {
-            if before(at, 1) != "(" || before(at, 2) != "cfg" {
+            let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
+            if !keep_ghost && !allows_waiter_loop(path, tokens, at + 2) {
                 add(
                     at,
                     "build switch",
@@ -226,6 +230,58 @@ pub(super) fn proven_problems(
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
+}
+
+/// The two parks can wait indefinitely. Every other verified executable loop needs a bound.
+fn allows_waiter_loop(path: &str, tokens: &[Token], verifier: usize) -> bool {
+    if path != "euhedral-data-structures/src/sync/waiters/wait.rs" {
+        return false;
+    }
+    let token = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
+    let Some(start) = verifier.checked_sub(6) else {
+        return false;
+    };
+    let prefix = [
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        ")",
+        "]",
+        "pub",
+        "fn",
+    ];
+    if !prefix
+        .iter()
+        .enumerate()
+        .all(|(offset, want)| token(start + offset) == *want)
+        || !matches!(
+            token(start + prefix.len()),
+            "park_until" | "park_until_deadline"
+        )
+    {
+        return false;
+    }
+    let Some(owner) = tokens[..start].windows(3).rposition(|window| {
+        window[0].text == "impl" && window[1].text == "Waiters" && window[2].text == "{"
+    }) else {
+        return false;
+    };
+    close_of(tokens, owner + 2) > start
+        && tokens[owner + 3..start]
+            .iter()
+            .map(|t| match t.text.as_str() {
+                "{" => 1,
+                "}" => -1,
+                _ => 0,
+            })
+            .sum::<i32>()
+            == 0
 }
 
 /// The path that starts at the `vstd` token at `at`: its names joined by `::`, up to and including the first token

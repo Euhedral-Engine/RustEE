@@ -60,6 +60,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         match found {
             Label::Proven => lines.extend(proven_problems(
+                &source.path,
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
@@ -247,6 +248,49 @@ fn a_proven_file_takes_nothing_unchecked() {
     ));
     let allowed = "#[verifier::type_invariant]\nspec fn inv(&self) -> bool { true }\n// assume(false) in a comment\n";
     assert_eq!(proven_file(allowed), Vec::<String>::new());
+}
+
+#[test]
+fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
+    let check_wait = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "euhedral-data-structures/src/sync/waiters/wait.rs";
+    let parking = "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] pub fn park_until() {}";
+    let waiters = format!("impl Waiters {{ {parking} }}");
+    assert!(check_wait(path, &waiters).is_empty());
+    assert!(check_wait(path, &waiters.replace("park_until", "park_until_deadline")).is_empty());
+
+    for other in [
+        parking.to_owned(),
+        format!("impl Other {{ {parking} }}"),
+        format!("impl Waiters {{ pub fn other() {{ {parking} }} }}"),
+        waiters.replace("park_until", "wake_all"),
+        waiters.replace("#[cfg_attr", "#![cfg_attr"),
+        waiters.replace("verus_keep_ghost, ", "other, "),
+        waiters.replace(
+            "cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)",
+            "verifier::exec_allows_no_decreases_clause",
+        ),
+    ] {
+        assert!(
+            names(&check_wait(path, &other), "unchecked code"),
+            "{other}"
+        );
+    }
+    assert!(names(
+        &check_wait("euhedral-data-structures/src/sync/other.rs", &waiters),
+        "unchecked code",
+    ));
 }
 
 #[test]
