@@ -20,16 +20,6 @@ pub struct PartitionedConsumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(super) consumers: Vec<Consumer<T, C, S>>,
 }
 
-impl<T, C: Role, S: SlotStorage<T>> PartitionedConsumer<T, C, S> {
-    pub closed spec fn consumer_partitions(&self) -> Seq<Consumer<T, C, S>> {
-        self.consumers@
-    }
-
-    pub(super) proof fn consumer_view(&self)
-        ensures self.consumer_partitions() == self.consumers@,
-    {}
-}
-
 pub(super) struct DrainContext<R, C, F> {
     pub(super) consumers: R,
     pub(super) consume: C,
@@ -189,6 +179,7 @@ macro_rules! partition_drains {
                 -> (u64, Ghost<DrainTrace<Consumer<T, $role, S>, (C, F)>>)
             where C: FnMut(T), F: FnMut(&T) -> bool,
             {
+                proof! { self.consumer_view(); }
                 let partitions = self.consumers.len();
                 let mut drain = DrainContext {
                     consumers: &$($borrow)? self.consumers,

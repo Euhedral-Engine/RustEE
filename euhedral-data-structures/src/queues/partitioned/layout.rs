@@ -1,5 +1,5 @@
 // verus: proven
-use super::trusted::{make_queue, queue_is_empty, queue_size};
+use super::trusted::{make_queue, queue_is_empty, queue_max_pool, queue_size};
 use super::{Queue, Role, SlotStorage, TaggedSlot};
 use std::slice::Iter;
 use vstd::prelude::*;
@@ -83,6 +83,63 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         self.queues.len()
     }
 
+    #[inline]
+    fn total_size(&self) -> ((total, observations): PartitionSamples<Queue<T, P, C, S>, u64>)
+        ensures sampled_total(self.configured(), observations@, total),
+    {
+        let len = self.queues.len();
+        let ghost configured = self.configured();
+        let ghost mut observations = Seq::<(Queue<T, P, C, S>, u64)>::empty();
+        let mut index = 0;
+        let mut total = 0u64;
+        while index < len
+            invariant
+                len == configured.len(),
+                configured == self.configured(),
+                index == observations.len() <= len,
+                sample_prefix(configured, observations),
+                total as nat == min_sample_sum(observations),
+            decreases len - index,
+        {
+            let (size, Ghost(observation)) = queue_size(&self.queues[index]);
+            total = total.saturating_add(size);
+            proof {
+                let prior = observations;
+                observations = observations.push(observation);
+                assert(observations.drop_last() =~= prior);
+            }
+            index += 1;
+        }
+        (total, Ghost(observations))
+    }
+
+    #[inline]
+    fn all_empty(&self) -> ((empty, observations): PartitionSamples<Queue<T, P, C, S>, bool>)
+        ensures sampled_empty(self.configured(), observations@, empty),
+    {
+        let len = self.queues.len();
+        let ghost configured = self.configured();
+        let ghost mut observations = Seq::<(Queue<T, P, C, S>, bool)>::empty();
+        let mut index = 0;
+        while index < len
+            invariant
+                len == configured.len(),
+                configured == self.configured(),
+                index == observations.len() <= len,
+                sample_prefix(configured, observations),
+                forall|i: int| 0 <= i < observations.len() ==> (#[trigger] observations[i]).1,
+            decreases len - index,
+        {
+            let (empty, Ghost(observation)) = queue_is_empty(&self.queues[index]);
+            proof { observations = observations.push(observation); }
+            if !empty {
+                return (false, Ghost(observations));
+            }
+            index += 1;
+        }
+        (true, Ghost(observations))
+    }
+
     /// Always `u64::MAX`: partitions are unbounded.
     #[inline]
     pub fn capacity(&self) -> (capacity: u64)
@@ -93,6 +150,7 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
 }
 
 pub type PartitionSample<P, R> = Option<(P, R)>;
+type PartitionSamples<P, R> = (R, Ghost<Seq<(P, R)>>);
 
 pub open spec fn sampled_partition<P, R>(
     configured: Seq<P>, index: usize, result: Option<R>, observation: PartitionSample<P, R>,
@@ -101,6 +159,39 @@ pub open spec fn sampled_partition<P, R>(
         result.is_some() && observation == Some((configured[index as int], result.unwrap()))
     } else {
         result.is_none() && observation.is_none()
+    }
+}
+
+pub open spec fn sample_prefix<P, R>(configured: Seq<P>, observations: Seq<(P, R)>) -> bool {
+    &&& observations.len() <= configured.len()
+    &&& forall|i: int| 0 <= i < observations.len() ==> (#[trigger] observations[i]).0 == configured[i]
+}
+
+pub open spec fn sample_sum<P>(observations: Seq<(P, u64)>) -> nat
+    decreases observations.len(),
+{
+    if observations.len() == 0 {
+        0
+    } else {
+        sample_sum(observations.drop_last()) + observations.last().1 as nat
+    }
+}
+
+pub open spec fn min_sample_sum<P>(observations: Seq<(P, u64)>) -> nat {
+    if sample_sum(observations) < u64::MAX { sample_sum(observations) } else { u64::MAX as nat }
+}
+
+pub open spec fn sampled_total<P>(configured: Seq<P>, observations: Seq<(P, u64)>, total: u64) -> bool {
+    &&& sample_prefix(configured, observations)
+    &&& observations.len() == configured.len()
+    &&& total as nat == min_sample_sum(observations)
+}
+
+pub open spec fn sampled_empty<P>(configured: Seq<P>, observations: Seq<(P, bool)>, empty: bool) -> bool {
+    &&& sample_prefix(configured, observations)
+    &&& if empty { observations.len() == configured.len() } else { observations.len() > 0 }
+    &&& forall|i: int| 0 <= i < observations.len() ==> {
+        (#[trigger] observations[i]).1 == (empty || i + 1 < observations.len())
     }
 }
 
@@ -155,3 +246,40 @@ partition_sample!(
     bool,
     "Whether a partition is empty, or `None` if the index is out of bounds."
 );
+
+#[verus_verify]
+impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
+    /// Retired chunks each partition may keep.
+    #[verus_spec(capacity =>
+        with -> observation: Ghost<(Queue<T, P, C, S>, usize)>
+        requires self.configured().len() > 0,
+        ensures observation@ == (self.configured()[0], capacity),
+    )]
+    pub fn max_pooled_chunks(&self) -> usize {
+        let (capacity, _observation) = queue_max_pool(&self.queues[0]);
+        proof_with! { |= _observation }
+        capacity
+    }
+
+    /// Reserved slots over every partition.
+    #[verus_spec(total =>
+        with -> observations: Ghost<Seq<(Queue<T, P, C, S>, u64)>>
+        ensures sampled_total(self.configured(), observations@, total),
+    )]
+    pub fn size_long(&self) -> u64 {
+        let (total, _observations) = self.total_size();
+        proof_with! { |= _observations }
+        total
+    }
+
+    /// Reports whether every partition was empty when visited.
+    #[verus_spec(empty =>
+        with -> observations: Ghost<Seq<(Queue<T, P, C, S>, bool)>>
+        ensures sampled_empty(self.configured(), observations@, empty),
+    )]
+    pub fn is_empty(&self) -> bool {
+        let (empty, _observations) = self.all_empty();
+        proof_with! { |= _observations }
+        empty
+    }
+}

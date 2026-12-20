@@ -216,7 +216,20 @@ state to the next partition. They use the
 A [targeted drain](src/queues/partitioned/targeted.rs) records the actual
 consumer, requested budget, and callback arguments sent to that consumer.
 Poll records each attempt and returns the first successful result. Checked
-poll and targeted drain calls refuse an absent partition before dispatch.
+poll, peek, clear, and targeted drain calls refuse an absent partition before
+dispatch. A queue-wide single-consumer peek checks in order and reads again
+from the first partition that reported a value. A multi-consumer peek passes
+the supplied callback forward unchanged across misses. Whole-queue size and
+emptiness reports combine the observations from the partitions visited.
+
+Single-consumer clear records a clear of every configured partition in order.
+Multi-consumer clear [claims the partitions in order](src/queues/queue/consumer_claims.rs).
+It can start clearing only after acquiring every requested claim. On a
+refusal, the guard releases precisely the acquired prefix without dispatching
+a clear. The guard also releases those claims during unwinding. Its
+[concurrent boundary](src/queues/queue/consumer_claims/trusted.rs) supplies
+the linear claim from a successful atomic acquisition, releases the
+corresponding claim, and drains one queue under that exclusive claim.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the

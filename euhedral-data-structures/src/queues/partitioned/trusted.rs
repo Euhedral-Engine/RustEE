@@ -209,4 +209,88 @@ pub(super) fn queue_is_empty<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Que
     (empty, Ghost((*queue, empty)))
 }
 
+type ObservedPeek<T, P> = (Option<T>, Ghost<P>);
+type BorrowedPeek<'a, T, P> = ObservedPeek<&'a T, (P, Option<T>)>;
+type CallbackPeek<R, F, P> = ObservedPeek<R, (P, F, Option<R>)>;
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn peek_single<T, S: SlotStorage<T>>(consumer: &mut Consumer<T, Single, S>)
+    -> ((value, observation): BorrowedPeek<'_, T, Consumer<T, Single, S>>)
+    ensures
+        observation@.0 == *old(consumer),
+        observation@.1.is_some() == value.is_some(),
+        value is Some ==> observation@.1.unwrap() == *value.unwrap(),
+        *final(consumer) == *old(consumer),
+{
+    let ghost selected = *consumer;
+    let value = consumer.peek();
+    let ghost observed = match value { Some(item) => Some(*item), None => None };
+    (value, Ghost((selected, observed)))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn peek_multi<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
+    consumer: &Consumer<T, Multi, S>, look: F,
+) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+    ensures observation@ == (*consumer, look, value),
+{
+    let ghost supplied = look;
+    let value = consumer.peek_with(look);
+    (value, Ghost((*consumer, supplied, value)))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn peek_multi_once<T, S: SlotStorage<T>, R, F: FnOnce(&T) -> R>(
+    consumer: &Consumer<T, Multi, S>, look: &mut Option<F>,
+) -> ((value, observation): CallbackPeek<R, F, Consumer<T, Multi, S>>)
+    requires old(look).is_some(),
+    ensures
+        observation@ == (*consumer, old(look).unwrap(), value),
+        value.is_some() ==> final(look).is_none(),
+        value.is_none() ==> *final(look) == *old(look),
+{
+    let ghost supplied = look.unwrap();
+    let value = consumer.peek_with(|item| look.take().expect("peek invokes its callback once")(item));
+    (value, Ghost((*consumer, supplied, value)))
+}
+
+type ObservedClear<P> = (bool, Ghost<P>);
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn clear_single<T, S: SlotStorage<T>>(consumer: &mut Consumer<T, Single, S>)
+    -> ((cleared, observation): ObservedClear<Consumer<T, Single, S>>)
+    ensures
+        cleared,
+        observation@ == *old(consumer),
+        *final(consumer) == *old(consumer),
+{
+    let ghost selected = *consumer;
+    consumer.clear();
+    (true, Ghost(selected))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn clear_multi<T, S: SlotStorage<T>>(consumer: &Consumer<T, Multi, S>)
+    -> ((cleared, observation): ObservedClear<Consumer<T, Multi, S>>)
+    ensures observation@ == *consumer,
+{
+    let cleared = consumer.clear();
+    (cleared, Ghost(*consumer))
+}
+
+#[verifier::external_body]
+#[inline]
+pub(super) fn queue_max_pool<T, P: Role, C: Role, S: SlotStorage<T>>(queue: &Queue<T, P, C, S>)
+    -> ((capacity, observation): QueueSample<usize, Queue<T, P, C, S>>)
+    ensures observation@ == (*queue, capacity),
+{
+    let capacity = queue.max_pooled_chunks();
+    (capacity, Ghost((*queue, capacity)))
+}
+
 } // verus!
