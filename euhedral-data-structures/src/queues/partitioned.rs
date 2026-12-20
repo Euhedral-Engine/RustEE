@@ -58,10 +58,18 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
         }
     }
 
-    /// The queue behind one partition, for a producer or consumer that owns just that partition.
+    /// The queue behind one partition, or `None` if the index is out of bounds.
     #[inline]
-    pub fn partition(&self, partition: usize) -> &Queue<T, P, C, S> {
-        &self.queues[partition]
+    pub fn partition(&self, partition: usize) -> Option<&Queue<T, P, C, S>> {
+        self.queues.get(partition)
+    }
+
+    /// Visits every partition in its configured order.
+    #[inline]
+    pub fn iter_partitions(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &Queue<T, P, C, S>> + DoubleEndedIterator {
+        self.queues.iter()
     }
 
     /// A producer for every partition. For a [`Single`] producer this takes every partition's role.
@@ -101,17 +109,18 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
             .fold(0, |total, queue| total.saturating_add(queue.size_long()))
     }
 
-    /// Reserved slots in one partition.
-    pub fn size(&self, partition: usize) -> u64 {
-        self.queues[partition].size_long()
+    /// Reserved slots in one partition, or `None` if the index is out of bounds.
+    pub fn size(&self, partition: usize) -> Option<u64> {
+        self.partition(partition).map(Queue::size_long)
     }
 
     pub fn is_empty(&self) -> bool {
         self.queues.iter().all(Queue::is_empty)
     }
 
-    pub fn is_empty_partition(&self, partition: usize) -> bool {
-        self.queues[partition].is_empty()
+    /// Whether a partition is empty, or `None` if the index is out of bounds.
+    pub fn is_empty_partition(&self, partition: usize) -> Option<bool> {
+        self.partition(partition).map(Queue::is_empty)
     }
 }
 
@@ -121,12 +130,15 @@ pub struct PartitionedProducer<T, P: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 macro_rules! partitioned_producer {
-    ($role:ty, $recv:ty) => {
+    ($role:ty, $recv:ty, $get:ident) => {
         impl<T, S: SlotStorage<T>> PartitionedProducer<T, $role, S> {
-            /// Appends `item` to the named partition.
+            /// Appends `item` to the named partition or returns it unchanged if the index is invalid.
             #[inline]
             pub fn offer_to(self: $recv, partition: usize, item: T) -> Result<(), T> {
-                self.producers[partition].offer(item)
+                let Some(producer) = self.producers.$get(partition) else {
+                    return Err(item);
+                };
+                producer.offer(item)
             }
 
             /// Appends `item` to the partition `seed` maps to: the same seed always picks the same one.
@@ -147,8 +159,8 @@ macro_rules! partitioned_producer {
     };
 }
 
-partitioned_producer!(Single, &mut Self);
-partitioned_producer!(Multi, &Self);
+partitioned_producer!(Single, &mut Self, get_mut);
+partitioned_producer!(Multi, &Self, get);
 
 impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
     fn clone(&self) -> Self {
@@ -164,12 +176,12 @@ pub struct PartitionedConsumer<T, C: Role, S: SlotStorage<T> = TaggedSlot<T>> {
 }
 
 macro_rules! partitioned_consumer {
-    ($role:ty, $recv:ty) => {
+    ($role:ty, $recv:ty, $get:ident) => {
         impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
-            /// Removes the oldest published element of one partition.
+            /// Removes the oldest published element, or returns `None` for an absent or empty partition.
             #[inline]
             pub fn poll_partition(self: $recv, partition: usize) -> Option<T> {
-                self.consumers[partition].poll()
+                self.consumers.$get(partition)?.poll()
             }
 
             /// Removes the oldest published element of the first partition that has one.
@@ -237,15 +249,15 @@ macro_rules! partitioned_consumer {
                 total
             }
 
-            /// Hands up to `limit` elements of one partition to `consume`.
+            /// Hands up to `limit` elements to `consume`, or returns `None` for an invalid partition.
             #[inline]
             pub fn drain_partition(
                 self: $recv,
                 partition: usize,
                 consume: impl FnMut(T),
                 limit: u64,
-            ) -> u64 {
-                self.consumers[partition].drain(consume, limit)
+            ) -> Option<u64> {
+                Some(self.consumers.$get(partition)?.drain(consume, limit))
             }
 
             /// [`drain_partition`](Self::drain_partition) with a stop condition.
@@ -256,8 +268,12 @@ macro_rules! partitioned_consumer {
                 consume: impl FnMut(T),
                 stop: impl FnMut(&T) -> bool,
                 limit: u64,
-            ) -> u64 {
-                self.consumers[partition].drain_while(consume, stop, limit)
+            ) -> Option<u64> {
+                Some(
+                    self.consumers
+                        .$get(partition)?
+                        .drain_while(consume, stop, limit),
+                )
             }
 
             /// Removes every published element of every partition.
@@ -267,22 +283,26 @@ macro_rules! partitioned_consumer {
                 }
             }
 
-            /// Removes every published element of one partition.
-            pub fn clear_partition(self: $recv, partition: usize) {
-                self.consumers[partition].clear()
+            /// Removes every published element of one partition. Returns false for an invalid index.
+            pub fn clear_partition(self: $recv, partition: usize) -> bool {
+                let Some(consumer) = self.consumers.$get(partition) else {
+                    return false;
+                };
+                consumer.clear();
+                true
             }
         }
     };
 }
 
-partitioned_consumer!(Single, &mut Self);
-partitioned_consumer!(Multi, &Self);
+partitioned_consumer!(Single, &mut Self, get_mut);
+partitioned_consumer!(Multi, &Self, get);
 
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     /// The oldest published element of one partition, left in place.
     #[inline]
     pub fn peek_partition(&mut self, partition: usize) -> Option<&T> {
-        self.consumers[partition].peek()
+        self.consumers.get_mut(partition)?.peek()
     }
 
     /// The oldest published element of the first partition that has one, left in place.
@@ -302,7 +322,7 @@ impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Multi, S> {
         partition: usize,
         look: impl FnOnce(&T) -> R,
     ) -> Option<R> {
-        self.consumers[partition].peek_with(look)
+        self.consumers.get(partition)?.peek_with(look)
     }
 
     /// Runs `look` on the oldest published element of the first partition that has one.
