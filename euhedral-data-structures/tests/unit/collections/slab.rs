@@ -134,7 +134,7 @@ fn reserve_accounts_for_vacant_slots() {
     }
     slab.remove(1);
     slab.remove(2);
-    slab.reserve(2);
+    assert!(slab.reserve(2).is_ok());
     assert_eq!(slab.capacity(), cap);
 }
 
@@ -158,4 +158,21 @@ fn a_slab_is_empty_and_reusable_if_clear_unwinds() {
     assert!(slab.is_empty());
     assert_eq!(slab.next_index(), 0);
     assert_eq!(slab.insert(Value(false)), 0);
+}
+
+#[test]
+fn an_unreservable_capacity_leaves_the_slab_contents_and_free_slots_intact() {
+    let mut slab = Slab::with_capacity(2);
+    let first = slab.insert("live");
+    let vacant = slab.insert("removed");
+    assert_eq!(slab.remove(vacant), Some("removed"));
+    let capacity = slab.capacity();
+
+    assert!(slab.reserve(usize::MAX).is_err());
+    assert_eq!(slab.capacity(), capacity);
+    assert_eq!(slab.len(), 1);
+    assert_eq!(slab.get(first), Some(&"live"));
+    assert_eq!(slab.next_index(), vacant);
+    assert_eq!(slab.insert("reused"), vacant);
+    assert_eq!(slab.capacity(), capacity);
 }

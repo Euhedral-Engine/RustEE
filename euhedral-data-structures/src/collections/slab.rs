@@ -1,5 +1,6 @@
 //! Dense slot table with an intrusive `O(1)` free list and stable `usize` indices.
 
+use std::collections::TryReserveError;
 use std::iter::Enumerate;
 use std::mem::replace;
 use std::slice::{Iter, IterMut};
@@ -83,11 +84,14 @@ impl<T> Slab<T> {
 
     /// Reserves capacity for at least `additional` more elements to be inserted without
     /// reallocating, taking already-vacant slots in the free list into account.
-    pub fn reserve(&mut self, additional: usize) {
+    ///
+    /// Returns an error without changing the slab if the requested capacity cannot be reserved.
+    pub fn reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
         let vacant = self.slots.len() - self.len;
-        if additional > vacant {
-            self.slots.reserve(additional - vacant);
+        if additional <= vacant {
+            return Ok(());
         }
+        self.slots.try_reserve(additional - vacant)
     }
 
     /// Returns the slot index that the next [`insert`](Self::insert) will assign.
