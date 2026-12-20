@@ -207,3 +207,19 @@ fn a_poisoned_lock_gives_its_exclusive_owner_the_value() {
     assert_eq!(mutex.into_inner(), 17);
     assert_eq!(rw.into_inner(), 28);
 }
+
+#[test]
+fn reacquiring_a_lifecycle_lock_observes_the_last_write() {
+    let mut mutex = LifecycleMutex::new(0);
+    let mut rw = LifecycleRwLock::new(0);
+    *mutex.get_mut() = 73;
+    *rw.get_mut() = 73;
+
+    *mutex.lock() = 42;
+    *rw.write() = 42;
+
+    assert_eq!(*mutex.lock(), 42);
+    assert_eq!(*rw.read(), 42);
+    assert_eq!(mutex.into_inner(), 42);
+    assert_eq!(rw.into_inner(), 42);
+}

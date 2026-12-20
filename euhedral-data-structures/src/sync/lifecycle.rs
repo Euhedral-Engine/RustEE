@@ -425,15 +425,10 @@ fn write_rwlock<'a, T>(lock: &'a RwLock<T>) -> (out: ObservedLockCall<&'a RwLock
     (lock.write(), Ghost::assume_new())
 }
 
-uninterp spec fn mutex_owned_value<T>(lock: Mutex<T>) -> T;
-uninterp spec fn rwlock_owned_value<T>(lock: RwLock<T>) -> T;
-
 #[verifier::external_body]
 fn mutex_get_mut<T>(lock: &mut Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<&mut T>>)
     ensures out.1@.lock() == *old(lock), out.1@.outcome() == out.0,
         out.1@.access() == (Some(GrantedAccess::Owner)),
-        *locks::recovered(out.0) == mutex_owned_value(*old(lock)),
-        *final(locks::recovered(out.0)) == mutex_owned_value(*final(lock)),
 {
     (lock.get_mut(), Ghost::assume_new())
 }
@@ -442,8 +437,6 @@ fn mutex_get_mut<T>(lock: &mut Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, Loc
 fn rwlock_get_mut<T>(lock: &mut RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<&mut T>>)
     ensures out.1@.lock() == *old(lock), out.1@.outcome() == out.0,
         out.1@.access() == (Some(GrantedAccess::Owner)),
-        *locks::recovered(out.0) == rwlock_owned_value(*old(lock)),
-        *final(locks::recovered(out.0)) == rwlock_owned_value(*final(lock)),
 {
     (lock.get_mut(), Ghost::assume_new())
 }
@@ -451,7 +444,6 @@ fn rwlock_get_mut<T>(lock: &mut RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, 
 #[verifier::external_body]
 fn mutex_into_inner<T>(lock: Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockResult<T>>)
     ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
-        locks::recovered(out.0) == mutex_owned_value(lock),
         out.1@.access() == (Some(GrantedAccess::Owner)),
 {
     (lock.into_inner(), Ghost::assume_new())
@@ -460,7 +452,6 @@ fn mutex_into_inner<T>(lock: Mutex<T>) -> (out: ObservedLockCall<Mutex<T>, LockR
 #[verifier::external_body]
 fn rwlock_into_inner<T>(lock: RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, LockResult<T>>)
     ensures out.1@.lock() == lock, out.1@.outcome() == out.0,
-        locks::recovered(out.0) == rwlock_owned_value(lock),
         out.1@.access() == (Some(GrantedAccess::Owner)),
 {
     (lock.into_inner(), Ghost::assume_new())
@@ -469,11 +460,6 @@ fn rwlock_into_inner<T>(lock: RwLock<T>) -> (out: ObservedLockCall<RwLock<T>, Lo
 impl<T> LifecycleMutex<T> {
     pub open spec fn owns_guard(&self, guard: &MutexGuard<'_, T>) -> bool {
         mutex_owner(*guard) == self.primitive()
-    }
-
-    /// The value reached through exclusive access to the entire lock.
-    pub closed spec fn owner_value(&self) -> T {
-        mutex_owned_value(self.0)
     }
 
     pub closed spec fn primitive(&self) -> &Mutex<T> {
@@ -488,11 +474,6 @@ impl<T> LifecycleRwLock<T> {
 
     pub open spec fn owns_write_guard(&self, guard: &RwLockWriteGuard<'_, T>) -> bool {
         rw_write_owner(*guard) == self.primitive()
-    }
-
-    /// The value reached through exclusive access to the entire lock.
-    pub closed spec fn owner_value(&self) -> T {
-        rwlock_owned_value(self.0)
     }
 
     pub closed spec fn primitive(&self) -> &RwLock<T> {

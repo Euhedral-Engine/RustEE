@@ -15,7 +15,246 @@ use std::sync::Arc;
 use std::thread::Thread;
 use vstd::prelude::*;
 
+pub(super) use completion::{DrainReceipt, JoinReceipt, MembershipObservation, ReleaseReceipt};
+
+mod completion {
+    use super::{Arc, Registration, Registrations, Waiters};
+    #[cfg(verus_keep_ghost)]
+    use super::{Loc, same_registration};
+    #[cfg(verus_keep_ghost)]
+    use crate::sync::lifecycle::mutex_value;
+    use std::sync::MutexGuard;
+    use vstd::prelude::*;
+
+    verus! {
+
+    #[allow(dead_code, reason = "the guard keeps the final list locked while the proof publishes it")]
+    pub(super) struct ListEnd<'a> {
+        guard: MutexGuard<'a, Registrations>,
+        owner: Ghost<Waiters>,
+        before: Ghost<Seq<Arc<Registration>>>,
+    }
+
+    impl<'a> ListEnd<'a> {
+        pub(super) closed spec fn owner(&self) -> Waiters {
+            self.owner@
+        }
+
+        pub(super) closed spec fn before(&self) -> Seq<Arc<Registration>> {
+            self.before@
+        }
+
+        pub(super) closed spec fn after(&self) -> Seq<Arc<Registration>> {
+            mutex_value(&self.guard).entries()
+        }
+
+        pub(super) fn freeze(
+            guard: MutexGuard<'a, Registrations>, Ghost(owner): Ghost<Waiters>,
+            Ghost(before): Ghost<Seq<Arc<Registration>>>,
+        ) -> (end: Self)
+            requires owner.threads.owns_guard(&guard),
+            ensures end.owner() == owner, end.before() == before, end.after() == mutex_value(&guard).entries(),
+        {
+            Self { guard, owner: Ghost(owner), before: Ghost(before) }
+        }
+
+        pub(super) fn contains(&self, registration: &Arc<Registration>)
+            -> (out: (bool, Tracked<MembershipObservation>))
+            ensures
+                out.1@.owner() == self.owner(),
+                out.1@.checked() == *registration,
+                out.1@.listed() == out.0,
+                out.0 == exists|index: int| 0 <= index < self.after().len()
+                    && same_registration(#[trigger] self.after()[index], *registration),
+        {
+            let list = &*self.guard;
+            assert(list.entries() == self.after());
+            let index = list.find(registration);
+            let listed = index.is_some();
+            proof {
+                if let Some(index) = index {
+                    assert(same_registration(self.after()[index as int], *registration));
+                }
+            }
+            (listed, Tracked(MembershipObservation { owner: self.owner(), checked: *registration, listed }))
+        }
+    }
+
+    #[allow(dead_code, reason = "membership observations exist only in the proof")]
+    pub(in crate::sync::waiters) tracked struct MembershipObservation {
+        ghost owner: Waiters,
+        ghost checked: Arc<Registration>,
+        ghost listed: bool,
+    }
+
+    impl MembershipObservation {
+        pub(in crate::sync::waiters) closed spec fn owner(&self) -> Waiters {
+            self.owner
+        }
+
+        pub(in crate::sync::waiters) closed spec fn checked(&self) -> Arc<Registration> {
+            self.checked
+        }
+
+        pub(in crate::sync::waiters) closed spec fn listed(&self) -> bool {
+            self.listed
+        }
+    }
+
+    #[allow(dead_code, reason = "the drain receipt exists only in the proof")]
+    pub ghost struct DrainReceipt {
+        owner: Waiters,
+        before: Seq<Arc<Registration>>,
+        after: Seq<Arc<Registration>>,
+    }
+
+    impl DrainReceipt {
+        pub(super) proof fn from_end(tracked end: &ListEnd<'_>) -> (receipt: Self)
+            ensures
+                receipt.owner() == end.owner(),
+                receipt.entries() == end.before(),
+                receipt.unique_threads() == Registrations::unique(end.before()),
+                receipt.cleared() == (end.after().len() == 0),
+        {
+            Self { owner: end.owner(), before: end.before(), after: end.after() }
+        }
+
+        pub closed spec fn owner(&self) -> Waiters {
+            self.owner
+        }
+
+        pub closed spec fn cleared(&self) -> bool {
+            self.after.len() == 0
+        }
+
+        pub closed spec fn unique_threads(&self) -> bool {
+            Registrations::unique(self.before)
+        }
+
+        pub(in crate::sync::waiters) closed spec fn entries(&self) -> Seq<Arc<Registration>> {
+            self.before
+        }
+
+        pub closed spec fn before(&self) -> Seq<usize> {
+            self.before.map_values(|entry: Arc<Registration>| entry.id())
+        }
+
+        pub(in crate::sync::waiters::registrations) proof fn identify_entries(&self, entries: Seq<Arc<Registration>>)
+            requires entries == self.entries(),
+            ensures self.before() == entries.map_values(|entry: Arc<Registration>| entry.id()),
+        {}
+    }
+
+    #[allow(dead_code, reason = "insertion observations exist only in the proof")]
+    pub(in crate::sync::waiters) tracked struct JoinReceipt {
+        ghost owner: Waiters,
+        ghost entry: Arc<Registration>,
+        ghost inserted: bool,
+        ghost before: Seq<Arc<Registration>>,
+        ghost after: Seq<Arc<Registration>>,
+    }
+
+    impl JoinReceipt {
+        pub(super) proof fn from_end(
+            tracked end: &ListEnd<'_>, entry: Arc<Registration>, inserted: bool,
+        ) -> (tracked receipt: Self)
+            ensures
+                receipt.owner() == end.owner(),
+                receipt.before() == end.before(),
+                receipt.entry() == entry,
+                receipt.inserted() == inserted,
+                receipt.precise() == (end.after() == (if inserted { end.before().push(entry) } else { end.before() })
+                    && end.after().contains(entry)),
+        {
+            Self { owner: end.owner(), entry, inserted, before: end.before(), after: end.after() }
+        }
+
+        pub(in crate::sync::waiters) closed spec fn before(&self) -> Seq<Arc<Registration>> {
+            self.before
+        }
+
+        pub(in crate::sync::waiters) closed spec fn precise(&self) -> bool {
+            self.after == (if self.inserted { self.before.push(self.entry) } else { self.before })
+                && self.after.contains(self.entry)
+        }
+
+        pub(in crate::sync::waiters) closed spec fn owner(&self) -> Waiters {
+            self.owner
+        }
+
+        pub(in crate::sync::waiters) closed spec fn entry(&self) -> Arc<Registration> {
+            self.entry
+        }
+
+        pub(in crate::sync::waiters) closed spec fn inserted(&self) -> bool {
+            self.inserted
+        }
+    }
+
+    #[allow(dead_code, reason = "cleanup observations exist only in the proof")]
+    pub(in crate::sync::waiters) ghost struct ReleaseReceipt {
+        owner: Waiters,
+        target: Arc<Registration>,
+        before: Seq<Arc<Registration>>,
+        after: Seq<Arc<Registration>>,
+        removed: Option<int>,
+    }
+
+    impl ReleaseReceipt {
+        pub(super) proof fn from_end(
+            tracked end: &ListEnd<'_>, target: Arc<Registration>, removed: Option<int>,
+        ) -> (receipt: Self)
+            ensures
+                receipt.owner() == end.owner(),
+                receipt.generation() == target.generation(),
+                receipt.before() == end.before(),
+                receipt.after() == end.after(),
+                receipt.precise() == (match removed {
+                    Some(index) => 0 <= index < end.before().len()
+                        && same_registration(end.before()[index], target)
+                        && end.after() == end.before().remove(index),
+                    None => end.after() == end.before()
+                        && (forall|index: int| 0 <= index < end.before().len()
+                            ==> !same_registration(#[trigger] end.before()[index], target)),
+                }),
+        {
+            Self { owner: end.owner(), target, before: end.before(), after: end.after(), removed }
+        }
+
+        pub(in crate::sync::waiters) closed spec fn owner(&self) -> Waiters {
+            self.owner
+        }
+
+        pub(in crate::sync::waiters) closed spec fn generation(&self) -> Loc {
+            self.target.generation()
+        }
+
+        pub(in crate::sync::waiters) closed spec fn before(&self) -> Seq<Arc<Registration>> {
+            self.before
+        }
+
+        pub(in crate::sync::waiters) closed spec fn after(&self) -> Seq<Arc<Registration>> {
+            self.after
+        }
+
+        pub(in crate::sync::waiters) closed spec fn precise(&self) -> bool {
+            match self.removed {
+                Some(index) => 0 <= index < self.before.len()
+                    && same_registration(self.before[index], self.target)
+                    && self.after == self.before.remove(index),
+                None => self.after == self.before
+                    && (forall|index: int| 0 <= index < self.before.len()
+                        ==> !same_registration(#[trigger] self.before[index], self.target)),
+            }
+        }
+    }
+
+
+    } // verus!
+}
+
 mod acquisition {
+    use super::completion::ListEnd;
     #[cfg(verus_keep_ghost)]
     use super::same_registration;
     use super::{
@@ -77,9 +316,8 @@ mod acquisition {
                 let list = &mut *guard;
                 proof { use_type_invariant(&*list); }
                 let (entry, inserted, authority) = list.register(thread);
-                assert(list.entries() == if inserted { before.push(entry) } else { before });
-                assert(list.entries().contains(entry));
-                let tracked joined = JoinReceipt { owner, entry, inserted, before, after: list.entries() };
+                let _end = ListEnd::freeze(guard, Ghost(owner), Ghost(before));
+                let tracked joined = JoinReceipt::from_end(&_end, entry, inserted);
                 (entry, inserted, Tracked(joined), authority)
             }
 
@@ -105,8 +343,10 @@ mod acquisition {
                         && same_registration(#[trigger] self.before()[index], *registration),
             {
                 proof { use_type_invariant(&self); }
-                let listed = self.guard.find(registration).is_some();
-                (listed, Tracked(MembershipObservation { owner: *self.owner(), checked: *registration, listed }))
+                let ghost owner = *self.owner();
+                let ghost before = self.before();
+                let end = ListEnd::freeze(self.guard, Ghost(owner), Ghost(before));
+                end.contains(registration)
             }
 
             pub(in crate::sync::waiters) fn unregister(
@@ -128,14 +368,9 @@ mod acquisition {
                 let list = &mut *guard;
                 proof { use_type_invariant(&*list); }
                 let _removed = list.unregister(registration, Tracked(authority));
-                let ghost after = list.entries();
-                Ghost(ReleaseReceipt {
-                    owner,
-                    target: *registration,
-                    before,
-                    after,
-                    removed: _removed@,
-                })
+                let _end = ListEnd::freeze(guard, Ghost(owner), Ghost(before));
+                let ghost receipt = ReleaseReceipt::from_end(&_end, *registration, _removed@);
+                Ghost(receipt)
             }
         }
 
@@ -144,7 +379,7 @@ mod acquisition {
     pub(in crate::sync::waiters) use notifications::{WakeOne, WakeRemaining};
 
     mod notifications {
-        use super::{Arc, DrainReceipt, LockedList, Registration};
+        use super::{Arc, DrainReceipt, ListEnd, LockedList, Registration};
         use vstd::prelude::*;
 
         verus! {
@@ -167,8 +402,9 @@ mod acquisition {
                 let list = &mut *guard;
                 proof { use_type_invariant(&*list); }
                 let drained = list.drain_storage();
+                let _end = ListEnd::freeze(guard, Ghost(owner), Ghost(before));
                 let tracked pending = WakeRemaining { entries: before };
-                let ghost receipt = DrainReceipt { owner, before, after: list.entries() };
+                let ghost receipt = DrainReceipt::from_end(&_end);
                 (drained, Ghost(receipt), Tracked(pending))
             }
         }
@@ -274,131 +510,6 @@ verus! {
 pub(super) closed spec fn same_registration(left: Arc<Registration>, right: Arc<Registration>) -> bool {
     left.generation() == right.generation() && left.id() == right.id()
         && same_thread_spec(left.thread, right.thread)
-}
-
-#[allow(dead_code, reason = "the drain receipt exists only in the proof")]
-pub ghost struct DrainReceipt {
-    owner: Waiters,
-    before: Seq<Arc<Registration>>,
-    after: Seq<Arc<Registration>>,
-}
-
-impl DrainReceipt {
-    pub closed spec fn owner(&self) -> Waiters {
-        self.owner
-    }
-
-    pub closed spec fn cleared(&self) -> bool {
-        self.after.len() == 0
-    }
-
-    pub closed spec fn unique_threads(&self) -> bool {
-        Registrations::unique(self.before)
-    }
-
-    pub(super) closed spec fn entries(&self) -> Seq<Arc<Registration>> {
-        self.before
-    }
-
-    pub closed spec fn before(&self) -> Seq<usize> {
-        self.before.map_values(|entry: Arc<Registration>| entry.id())
-    }
-
-    pub(super) proof fn identify_entries(&self, entries: Seq<Arc<Registration>>)
-        requires entries == self.entries(),
-        ensures self.before() == entries.map_values(|entry: Arc<Registration>| entry.id()),
-    {}
-}
-
-#[allow(dead_code, reason = "membership observations exist only in the proof")]
-pub(super) tracked struct MembershipObservation {
-    ghost owner: Waiters,
-    ghost checked: Arc<Registration>,
-    ghost listed: bool,
-}
-
-impl MembershipObservation {
-    pub(super) closed spec fn owner(&self) -> Waiters {
-        self.owner
-    }
-
-    pub(super) closed spec fn checked(&self) -> Arc<Registration> {
-        self.checked
-    }
-
-    pub(super) closed spec fn listed(&self) -> bool {
-        self.listed
-    }
-}
-
-#[allow(dead_code, reason = "insertion observations exist only in the proof")]
-pub(super) tracked struct JoinReceipt {
-    ghost owner: Waiters,
-    ghost entry: Arc<Registration>,
-    ghost inserted: bool,
-    ghost before: Seq<Arc<Registration>>,
-    ghost after: Seq<Arc<Registration>>,
-}
-
-impl JoinReceipt {
-    pub(super) closed spec fn before(&self) -> Seq<Arc<Registration>> {
-        self.before
-    }
-
-    pub(super) closed spec fn precise(&self) -> bool {
-        self.after == (if self.inserted { self.before.push(self.entry) } else { self.before })
-            && self.after.contains(self.entry)
-    }
-
-    pub(super) closed spec fn owner(&self) -> Waiters {
-        self.owner
-    }
-
-    pub(super) closed spec fn entry(&self) -> Arc<Registration> {
-        self.entry
-    }
-
-    pub(super) closed spec fn inserted(&self) -> bool {
-        self.inserted
-    }
-}
-
-#[allow(dead_code, reason = "cleanup observations exist only in the proof")]
-pub(super) ghost struct ReleaseReceipt {
-    owner: Waiters,
-    target: Arc<Registration>,
-    before: Seq<Arc<Registration>>,
-    after: Seq<Arc<Registration>>,
-    removed: Option<int>,
-}
-
-impl ReleaseReceipt {
-    pub(super) closed spec fn owner(&self) -> Waiters {
-        self.owner
-    }
-
-    pub(super) closed spec fn generation(&self) -> Loc {
-        self.target.generation()
-    }
-
-    pub(super) closed spec fn before(&self) -> Seq<Arc<Registration>> {
-        self.before
-    }
-
-    pub(super) closed spec fn after(&self) -> Seq<Arc<Registration>> {
-        self.after
-    }
-
-    pub(super) closed spec fn precise(&self) -> bool {
-        match self.removed {
-            Some(index) => 0 <= index < self.before.len()
-                && same_registration(self.before[index], self.target)
-                && self.after == self.before.remove(index),
-            None => self.after == self.before
-                && (forall|index: int| 0 <= index < self.before.len()
-                    ==> !same_registration(#[trigger] self.before[index], self.target)),
-        }
-    }
 }
 
 #[allow(dead_code, reason = "only the proof can use removal authority")]
