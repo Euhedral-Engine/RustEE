@@ -1,3 +1,7 @@
+euhedral-data-structures/src/atomics/atomic_double.rs FloatAddWitness objective
+euhedral-data-structures/src/atomics/atomic_double.rs FloatCallbackWitness objective
+euhedral-data-structures/src/atomics/atomic_long.rs CallbackWitness objective
+euhedral-data-structures/src/atomics/thread_random/state.rs RandomStep objective
 euhedral-data-structures/src/atomics/verus/padding.rs ExCachePadded objective
 euhedral-data-structures/src/queues/partitioned/trusted.rs ExConsumer objective
 euhedral-data-structures/src/queues/plain_queue/std_glue.rs ChunkList objective
@@ -144,5 +148,3 @@ vstd/tokens.rs ISetToken objective
 vstd/tokens.rs MapToken objective
 vstd/tokens.rs MultisetToken objective
 vstd/tokens.rs SetToken objective
-
-euhedral-data-structures/src/atomics/atomic_long.rs CallbackWitness objective

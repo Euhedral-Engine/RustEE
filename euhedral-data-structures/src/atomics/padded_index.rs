@@ -99,7 +99,7 @@ impl PaddedLayout {
 
     #[inline]
     pub(crate) fn len(&self) -> (length: usize)
-        ensures length == self.logical_length(),
+        ensures length == self.logical_length(), self.valid() ==> length <= i32::MAX as usize,
         opens_invariants none
     no_unwind
     {

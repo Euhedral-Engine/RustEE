@@ -7,6 +7,7 @@
 
 pub mod atomic_double;
 mod atomic_long;
+mod binary64;
 pub mod closable_count;
 mod formatting;
 pub mod padded_atomic_double;
@@ -18,6 +19,7 @@ mod padded_index;
 pub mod padded_long_adder;
 mod padded_slots;
 pub mod padding;
+mod parallelism;
 pub mod thread_random;
 #[cfg(verus_keep_ghost)]
 pub(crate) mod verus;
@@ -35,3 +37,12 @@ pub use padding::CachePadded;
 /// `Leaving`'s ghost handle, for verified callers; only where Verus builds the crate.
 #[cfg(verus_keep_ghost)]
 pub use verus::closable_count::{CountMachine, Entry, LeavingHandle};
+/// Binary64 result relations for verified consumers of atomic and striped arithmetic.
+#[cfg(verus_keep_ghost)]
+pub use verus::float::{
+    add_result as binary64_add_result, div_result as binary64_div_result,
+    integer_result as binary64_integer_result,
+};
+/// Atomic observations, publications, and exchange outcomes for verified callers.
+#[cfg(verus_keep_ghost)]
+pub use verus::word::{exchanged_at, read_from, replaced_at, stored_to};

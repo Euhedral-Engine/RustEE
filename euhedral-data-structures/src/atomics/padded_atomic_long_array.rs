@@ -730,9 +730,10 @@ impl PaddedAtomicLongArray {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires self.valid(), self.valid_index(idx),
-            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+            forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
             result == receipt@.previous,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
             receipt@.load.0.loc() == self.location(idx),
             receipt@.load.1.order == Ordering::Acquire,
@@ -760,9 +761,10 @@ impl PaddedAtomicLongArray {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires self.valid(), self.valid_index(idx),
-            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+            forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
             result == receipt@.next,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
             receipt@.load.0.loc() == self.location(idx),
             receipt@.load.1.order == Ordering::Acquire,
@@ -790,9 +792,10 @@ impl PaddedAtomicLongArray {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires self.valid(), self.valid_index(idx),
-            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+            forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
             result == receipt@.previous,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
             receipt@.load.0.loc() == self.location(idx),
             receipt@.load.1.order == Ordering::Acquire,
@@ -825,9 +828,10 @@ impl PaddedAtomicLongArray {
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires self.valid(), self.valid_index(idx),
-            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+            forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
             result == receipt@.next,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
             receipt@.load.0.loc() == self.location(idx),
             receipt@.load.1.order == Ordering::Acquire,
@@ -857,7 +861,7 @@ impl PaddedAtomicLongArray {
     }
 
     /// Returns the number of logical elements in this array.
-    #[verus_spec(length => ensures length == self.layout().logical_length(), opens_invariants none no_unwind)]
+    #[verus_spec(length => ensures length == self.layout().logical_length(), self.valid() ==> length <= i32::MAX as usize, opens_invariants none no_unwind)]
     #[inline]
     pub fn length(&self) -> usize {
         self.slots.length()
@@ -1017,6 +1021,7 @@ impl PaddedAtomicLongArray {
             trace@.0.0.loc() == self.location(idx),
             trace@.0.1.order == Ordering::Relaxed,
             load_relaxed(trace@.0.0, old(view)@, trace@.2, trace@.4, trace@.0.1.timestamp, trace@.0.1.message_view),
+            trace@.5 == update,
             call_ensures(trace@.5, (trace@.4,), next),
             trace@.1.0.loc() == self.location(idx),
             trace@.1.2.order == Ordering::Release,
@@ -1089,45 +1094,5 @@ impl PaddedAtomicLongArray {
         };
         proof_with! { |= _receipt }
         value
-    }
-
-    #[verus_spec(previous =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
-        requires self.valid(), idx < self.layout().logical_length(),
-        ensures
-            receipt@.0.loc() == self.logical_word(idx as int).location(),
-            receipt@.2.success_order == Ordering::SeqCst,
-            update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, previous, value,
-                Ordering::SeqCst, receipt@.2),
-        opens_invariants [self.namespace()]
-        no_unwind
-    )]
-    #[inline]
-    pub(crate) fn swap_logical(&self, idx: usize, value: i64) -> i64 {
-        let (previous, _receipt) = verus_exec_expr! {
-            self.logical_slot(idx).swap(value, Ordering::SeqCst, Tracked(view))
-        };
-        proof_with! { |= _receipt }
-        previous
-    }
-
-    #[verus_spec(previous =>
-        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<UpdateWitness<i64>>
-        requires self.valid(), self.layout().logical_length() > 0,
-        ensures
-            receipt@.0.loc() == self.raw_word(raw).location(),
-            receipt@.2.success_order == Ordering::Release,
-            update_success(receipt@.0, receipt@.1, old(view)@, final(view)@, previous,
-                wrapping_add(previous, delta), Ordering::Release, receipt@.2),
-        opens_invariants [self.namespace()]
-        no_unwind
-    )]
-    #[inline]
-    pub(crate) fn add_raw_release(&self, raw: i64, delta: i64) -> i64 {
-        let (previous, _receipt) = verus_exec_expr! {
-            self.raw_slot(raw).fetch_add(delta, Ordering::Release, Tracked(view))
-        };
-        proof_with! { |= _receipt }
-        previous
     }
 }

@@ -230,3 +230,26 @@ fn debug_lists_the_logical_elements() {
 
     assert_eq!(format!("{array:?}"), "[1.5, 0.0, 3.0]");
 }
+
+#[test]
+fn invalid_indices_panic_before_invoking_the_update_callback() {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    for logical_indexing in [true, false] {
+        let array = PaddedAtomicDoubleArray::with_options(1, logical_indexing, false);
+        array.set(0, -0.0);
+        let callback_called = Cell::new(false);
+        let bad_index = if logical_indexing { 1 } else { usize::MAX };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            array.get_and_update(bad_index, |_| {
+                callback_called.set(true);
+                1.0
+            });
+        }));
+
+        assert!(result.is_err());
+        assert!(!callback_called.get());
+        assert_eq!(array.get(0).to_bits(), (-0.0f64).to_bits());
+    }
+}

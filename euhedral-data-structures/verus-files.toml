@@ -2,15 +2,24 @@
 # euhedral-hashing/tests/verus_trust.rs; set VERUS_FILES_UPDATE=1 when running it to rewrite this file.
 # A proven file is checked by Verus; a trusted file is reviewed by hand, pinned here by its SHA-256.
 proven = [
+    "src/atomics/atomic_double.rs",
     "src/atomics/atomic_long.rs",
+    "src/atomics/binary64.rs",
     "src/atomics/closable_count.rs",
+    "src/atomics/padded_atomic_double.rs",
+    "src/atomics/padded_atomic_double_array.rs",
     "src/atomics/padded_atomic_long.rs",
     "src/atomics/padded_atomic_long_array.rs",
+    "src/atomics/padded_double_adder.rs",
     "src/atomics/padded_index.rs",
+    "src/atomics/padded_long_adder.rs",
     "src/atomics/padded_slots.rs",
+    "src/atomics/thread_random.rs",
     "src/atomics/verus/closable_count.rs",
+    "src/atomics/verus/float.rs",
     "src/atomics/verus/mod.rs",
     "src/atomics/verus/padded_index.rs",
+    "src/atomics/verus/word.rs",
     "src/collections/index_pool.rs",
     "src/collections/indexed_heap.rs",
     "src/collections/slab.rs",
@@ -31,8 +40,11 @@ proven = [
 
 [trusted]
 "src/atomics/closable_count/trusted.rs" = "36db73a4f47cb5b27347fe95a439849595bd5501de5c35e2410d8d0897ddc762"
-"src/atomics/mod.rs" = "69e54a232b3d1528c7d7d2e6da9dfb2ce978ec68b85bad39ac1928a29a0412f7"
+"src/atomics/mod.rs" = "b694e0594817f8c772f382680eb5c9c8d7e1f1b256ac07ce04440fa11a99d2fb"
 "src/atomics/padding/get.rs" = "57c5c3e6ce8c0127ddf955b21c145668048caa35ea08fc8e551ecca5804b701b"
+"src/atomics/parallelism.rs" = "66c138d38f9227323f4202440cfd9c752e57a383eb86bdc620938e9a6537c785"
+"src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
+"src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
 "src/collections/mod.rs" = "6da6a78dce2d619d2c056ee725e809983e632db7c98fde863c2f9ec4aeb894fd"
 "src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"

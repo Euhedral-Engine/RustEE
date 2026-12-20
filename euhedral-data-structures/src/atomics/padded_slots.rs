@@ -27,57 +27,6 @@ impl<A> PaddedSlots<A> {
         self.array@
     }
 
-    pub(crate) fn new<F: Fn(usize) -> A>(
-        length: usize,
-        logical_indexing: bool,
-        pad128: bool,
-        initialize: F,
-    ) -> (slots: Self)
-        requires
-            length <= (i32::MAX as usize) / 2,
-            forall|index: usize| #[trigger] call_requires(initialize, (index,)),
-        ensures
-            slots.valid(),
-            slots.layout().logical_length() == length,
-            slots.layout().uses_logical_indices() == logical_indexing,
-            forall|index: int| 0 <= index < slots.values().len()
-                ==> #[trigger] call_ensures(initialize, (index as usize,), slots.values()[index]),
-    {
-        Self::from_layout(PaddedLayout::new(length, logical_indexing, pad128), initialize)
-    }
-
-    pub(crate) fn from_layout<F: Fn(usize) -> A>(
-        layout: PaddedLayout,
-        initialize: F,
-    ) -> (slots: Self)
-        requires
-            layout.valid(),
-            forall|index: usize| #[trigger] call_requires(initialize, (index,)),
-        ensures
-            slots.valid(),
-            slots.layout() == layout,
-            forall|index: int| 0 <= index < slots.values().len()
-                ==> #[trigger] call_ensures(initialize, (index as usize,), slots.values()[index]),
-    {
-        let physical_length = layout.physical_len();
-        let mut array = Vec::with_capacity(physical_length);
-        let mut index = 0;
-        while index < physical_length
-            invariant
-                array@.len() == index,
-                index <= physical_length,
-                forall|i: usize| #[trigger] call_requires(initialize, (i,)),
-                forall|i: int| 0 <= i < index
-                    ==> #[trigger] call_ensures(initialize, (i as usize,), array@[i]),
-            decreases physical_length - index,
-        {
-            let value = initialize(index);
-            array.push(value);
-            index += 1;
-        }
-        Self { layout, array }
-    }
-
     pub(crate) fn from_initialized(layout: PaddedLayout, array: Vec<A>) -> (slots: Self)
         requires layout.valid(), array@.len() == layout.physical_length(),
         ensures slots.valid(), slots.layout() == layout, slots.values() == array@,
@@ -89,7 +38,7 @@ impl<A> PaddedSlots<A> {
 
     #[inline]
     pub(crate) fn length(&self) -> (length: usize)
-        ensures length == self.layout().logical_length(),
+        ensures length == self.layout().logical_length(), self.valid() ==> length <= i32::MAX as usize,
         opens_invariants none
     no_unwind
     {

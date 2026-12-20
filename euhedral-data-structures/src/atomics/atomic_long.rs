@@ -1,7 +1,7 @@
 // verus: proven
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::atomic_weak::{
-    AtomicPointsTo, LoadData, PAtomicWeakI64, StoreData, UpdateData,
+    AtomicPointsTo, LoadData, PAtomicWeakI64, PAtomicWeakU64, StoreData, UpdateData,
 };
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -47,16 +47,21 @@ pub ghost struct CallbackWitness<T, F> {
 }
 
 
-type WordState = ObjectiveInvariant<(CellId, nat, i64), AtomicPointsTo<i64>, WordInvariant>;
+} // verus!
+
+macro_rules! define_atomic_word {
+    ($name:ident, $state:ident, $native:ident, $value:ty) => {
+        verus! {
+type $state = ObjectiveInvariant<(CellId, nat, $value), AtomicPointsTo<$value>, WordInvariant>;
 
 /// A word and its proof-only memory history.
-pub struct AtomicLong {
-    atomic: PAtomicWeakI64,
+pub struct $name {
+    atomic: $native,
     #[allow(dead_code, reason = "ghost field, read only by the proofs")]
-    inv: Tracked<WordState>,
+    inv: Tracked<$state>,
 }
 
-impl AtomicLong {
+impl $name {
     pub closed spec fn location(&self) -> CellId {
         self.atomic.loc()
     }
@@ -65,7 +70,7 @@ impl AtomicLong {
         self.inv@.namespace()
     }
 
-    pub closed spec fn initial_value(&self) -> i64 {
+    pub closed spec fn initial_value(&self) -> $value {
         self.inv@.constant().2
     }
 
@@ -75,10 +80,10 @@ impl AtomicLong {
     }
 
     #[inline]
-    pub fn new(value: i64, Ghost(namespace): Ghost<int>) -> (word: Self)
+    pub fn new(value: $value, Ghost(namespace): Ghost<int>) -> (word: Self)
         ensures word.initial_value() == value, word.namespace() == namespace,
     {
-        let (atomic, Tracked(permission), _, Ghost(timestamp)) = PAtomicWeakI64::new(value);
+        let (atomic, Tracked(permission), _, Ghost(timestamp)) = $native::new(value);
         let ghost initial = (atomic.loc(), timestamp, value);
         let tracked inv = ObjectiveInvariant::<_, _, WordInvariant>::new(initial, permission, namespace);
         Self { atomic, inv: Tracked(inv) }
@@ -89,7 +94,7 @@ impl AtomicLong {
         &self,
         order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((value, receipt): (i64, Ghost<LoadWitness<i64>>))
+    ) -> ((value, receipt): ($value, Ghost<LoadWitness<$value>>))
         requires order matches Ordering::Acquire || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
         ensures
             receipt@.0.loc() == self.location(),
@@ -120,10 +125,10 @@ impl AtomicLong {
     #[inline]
     pub fn store(
         &self,
-        value: i64,
+        value: $value,
         order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> (receipt: Ghost<StoreWitness<i64>>)
+    ) -> (receipt: Ghost<StoreWitness<$value>>)
         requires order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
         ensures
             receipt@.0.loc() == self.location(),
@@ -153,10 +158,10 @@ impl AtomicLong {
     #[inline]
     pub fn swap(
         &self,
-        value: i64,
+        value: $value,
         order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((previous, receipt): (i64, Ghost<UpdateWitness<i64>>))
+    ) -> ((previous, receipt): ($value, Ghost<UpdateWitness<$value>>))
         requires order matches Ordering::AcqRel || order matches Ordering::Acquire
             || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
         ensures
@@ -181,12 +186,12 @@ impl AtomicLong {
     #[inline]
     pub fn compare_exchange<const WEAK: bool>(
         &self,
-        current: i64,
-        next: i64,
+        current: $value,
+        next: $value,
         success: Ordering,
         failure: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((result, receipt): (Result<i64, i64>, Ghost<UpdateWitness<i64>>))
+    ) -> ((result, receipt): (Result<$value, $value>, Ghost<UpdateWitness<$value>>))
         requires
             success matches Ordering::AcqRel || success matches Ordering::Acquire
                 || success matches Ordering::Release || success matches Ordering::Relaxed || success matches Ordering::SeqCst,
@@ -233,6 +238,18 @@ impl AtomicLong {
     }
 
 
+}
+
+        } // verus!
+    };
+}
+
+define_atomic_word!(AtomicLong, WordState, PAtomicWeakI64, i64);
+define_atomic_word!(AtomicBits, BitsState, PAtomicWeakU64, u64);
+
+verus! {
+
+impl AtomicLong {
     #[inline]
     pub fn fetch_add(
         &self,
@@ -270,7 +287,7 @@ impl AtomicLong {
     #[verifier::exec_allows_no_decreases_clause]
     pub fn transform<const WEAK: bool, F: FnMut(i64) -> i64>(
         &self,
-        mut update: F,
+        update: F,
         load_order: Ordering,
         failure_order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
@@ -278,10 +295,11 @@ impl AtomicLong {
         requires
             load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
             failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
-            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+            forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
             receipt@.previous == previous,
             receipt@.next == next,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (previous,), next),
             receipt@.load.0.loc() == self.location(),
             receipt@.load.1.order == load_order,
@@ -294,15 +312,17 @@ impl AtomicLong {
                 final(view)@, previous, next, Ordering::SeqCst, receipt@.exchange.2,
             ),
     {
+        let mut callable = update;
         loop
             invariant
+                callable == update,
                 load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
                 failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
-                forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+                forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         {
             let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
-            let ghost callback = update;
-            let next = update(previous);
+            let ghost callback = callable;
+            let next = callable(previous);
             let ghost before_exchange = view@;
             let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
                 previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
@@ -319,7 +339,7 @@ impl AtomicLong {
     #[verifier::exec_allows_no_decreases_clause]
     pub fn combine<const WEAK: bool, F: FnMut(i64, i64) -> i64>(
         &self,
-        value: i64, mut update: F,
+        value: i64, update: F,
         load_order: Ordering,
         failure_order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
@@ -327,10 +347,11 @@ impl AtomicLong {
         requires
             load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
             failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
-            forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+            forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
             receipt@.previous == previous,
             receipt@.next == next,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (previous, value), next),
             receipt@.load.0.loc() == self.location(),
             receipt@.load.1.order == load_order,
@@ -343,15 +364,17 @@ impl AtomicLong {
                 final(view)@, previous, next, Ordering::SeqCst, receipt@.exchange.2,
             ),
     {
+        let mut callable = update;
         loop
             invariant
+                callable == update,
                 load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
                 failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
-                forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+                forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         {
             let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
-            let ghost callback = update;
-            let next = update(previous, value);
+            let ghost callback = callable;
+            let next = callable(previous, value);
             let ghost before_exchange = view@;
             let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
                 previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),

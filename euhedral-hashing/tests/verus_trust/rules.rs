@@ -57,6 +57,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::bits::lemma_u64_shr_is_div",
     "vstd::bits::low_bits_mask",
     "vstd::cell::CellId",
+    "vstd::float::FloatBitsProperties",
     "vstd::invariant::InvariantPredicate",
     "vstd::invariant::OpenInvariantCredit",
     "vstd::multiset::Multiset",
@@ -76,6 +77,7 @@ const ALLOWED_VSTD: &[&str] = &[
     "vstd::std_specs::vec::axiom_spec_len",
     "vstd::tokens::InstanceId",
     "vstd::wrapping::i64_specs::wrapping_add",
+    "vstd::wrapping::u64_specs::wrapping_mul",
     "vstd::wrapping::i64_specs::wrapping_sub",
 ];
 
@@ -245,31 +247,45 @@ pub(super) fn proven_problems(
 
 /// Each CAS retry can lose to another writer or fail spuriously.
 fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
-    if path != "euhedral-data-structures/src/atomics/atomic_long.rs" {
-        return false;
-    }
-    let declaration = [
+    const ATTRIBUTE: &[&str] = &[
         "#",
         "[",
         "verifier",
         "::",
         "exec_allows_no_decreases_clause",
         "]",
-        "pub",
-        "fn",
     ];
-    let Some(item) = tokens.get(start..start + declaration.len() + 1) else {
+    let Some(head) = tokens.get(start..start + ATTRIBUTE.len()) else {
         return false;
     };
-    item.iter()
+    if !head
+        .iter()
         .map(|token| token.text.as_str())
-        .take(declaration.len())
-        .eq(declaration)
-        && matches!(
-            item[declaration.len()].text.as_str(),
-            "transform" | "combine"
-        )
-        && implementation_item(tokens, start, &["impl", "AtomicLong", "{"])
+        .eq(ATTRIBUTE.iter().copied())
+    {
+        return false;
+    }
+    let tail = &tokens[start + ATTRIBUTE.len()..];
+    let is_declared = |prefix: &[&str]| {
+        tail.iter()
+            .take(prefix.len())
+            .map(|token| token.text.as_str())
+            .eq(prefix.iter().copied())
+    };
+    let name = |after: usize| tail.get(after).map(|token| token.text.as_str());
+    match path {
+        "euhedral-data-structures/src/atomics/atomic_long.rs" => {
+            is_declared(&["pub", "fn"])
+                && matches!(name(2), Some("transform" | "combine"))
+                && implementation_item(tokens, start, &["impl", "AtomicLong", "{"])
+        }
+        "euhedral-data-structures/src/atomics/atomic_double.rs" => {
+            is_declared(&["pub", "(", "crate", ")", "fn"])
+                && matches!(name(5), Some("add_with" | "transform" | "combine"))
+                && implementation_item(tokens, start, &["impl", "AtomicDouble", "{"])
+        }
+        _ => false,
+    }
 }
 
 /// Whether an item is declared directly inside the named implementation.

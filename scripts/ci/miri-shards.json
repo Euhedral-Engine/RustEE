@@ -33,7 +33,12 @@
    "cargo miri test -p euhedral-data-structures --lib -- atomics::padded_slots::tests",
    "cargo miri test -p euhedral-data-structures --test padded_atomic_long -- --exact arithmetic_wraps_like_a_java_long update_retries_until_it_wins_against_a_concurrent_writer compare_and_exchange_returns_the_witness_value release_store_publishes_prior_writes_to_an_acquire_load",
    "cargo miri test -p euhedral-data-structures --test padded_atomic_long_array -- --exact physical_idx_for_raw_matches_upstream_for_pow2_and_non_pow2_lengths bounds_checked_access_panics_past_the_end fill_leaves_the_padding_slots_untouched owned_release_updates_resolve_slot_once_and_wrap",
-   "cargo miri test -p euhedral-data-structures --test padded_atomic_double_array -- --exact fill_leaves_the_padding_slots_untouched"
+   "cargo miri test -p euhedral-data-structures --test padded_atomic_double_array -- --exact fill_leaves_the_padding_slots_untouched add_follows_ieee_semantics compare_and_set_family_compares_raw_bits invalid_indices_panic_before_invoking_the_update_callback",
+   "cargo miri test -p euhedral-data-structures --test atomic_double -- --exact stores_preserve_the_exact_bit_pattern add_follows_ieee_semantics compare_and_set_compares_raw_bits",
+   "cargo miri test -p euhedral-data-structures --test padded_atomic_double -- --exact exposes_the_full_atomic_double_api occupies_a_full_cache_line_pair",
+   "cargo miri test -p euhedral-data-structures --test padded_long_adder -- --exact reductions_match_upstream_with_bounds_checks_on reductions_ignore_padding_when_bounds_checks_are_off sum_and_reset_returns_the_sum_and_zeroes_every_slot random_updates_on_empty_adders_report_the_bounds_panic",
+   "cargo miri test -p euhedral-data-structures --test padded_double_adder -- --exact reductions_match_upstream_with_bounds_checks_on reductions_ignore_padding_when_bounds_checks_are_off sum_and_reset_sums_finite_slots_and_zeroes_all_of_them random_updates_on_empty_adders_report_the_bounds_panic",
+   "cargo miri test -p euhedral-data-structures --lib -- --exact atomics::thread_random::state::tests::the_random_stream_advances_the_calling_threads_state"
   ]
  },
  {

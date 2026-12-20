@@ -2,13 +2,13 @@ use super::*;
 
 #[test]
 fn stride_shift_layout_matches_64_and_128_byte_padding() {
-    let narrow = PaddedSlots::new(4, true, false, |index| index);
+    let narrow = numbered_slots(4, false);
     assert_eq!(narrow.array.len(), ((4 + 1) << 3) - 1);
     assert_eq!(*narrow.logical_slot(0), 7);
     assert_eq!(*narrow.logical_slot(1), 15);
     assert_eq!(*narrow.logical_slot(3), 31);
 
-    let wide = PaddedSlots::new(4, true, true, |index| index);
+    let wide = numbered_slots(4, true);
     assert_eq!(wide.array.len(), ((4 + 1) << 4) - 1);
     assert_eq!(*wide.logical_slot(0), 15);
     assert_eq!(*wide.logical_slot(1), 31);
@@ -66,4 +66,10 @@ fn layout_lengths(length: usize, pad128: bool) -> (u8, usize) {
     let layout = PaddedLayout::new(length, true, pad128);
     let stride = layout.logical_slot(0) + 1;
     (stride.trailing_zeros() as u8, layout.physical_len())
+}
+
+fn numbered_slots(length: usize, pad128: bool) -> PaddedSlots<usize> {
+    let layout = PaddedLayout::new(length, true, pad128);
+    let values = (0..layout.physical_len()).collect();
+    PaddedSlots::from_initialized(layout, values)
 }

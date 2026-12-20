@@ -270,6 +270,18 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
     assert!(check_retry(path, &word).is_empty());
     assert!(check_retry(path, &word.replace("transform", "combine")).is_empty());
 
+    let double_path = "euhedral-data-structures/src/atomics/atomic_double.rs";
+    let double_retry = "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn add_with() {}";
+    let double_word = format!("impl AtomicDouble {{ {double_retry} }}");
+    assert!(check_retry(double_path, &double_word).is_empty());
+    assert!(check_retry(double_path, &double_word.replace("add_with", "transform")).is_empty());
+    assert!(check_retry(double_path, &double_word.replace("add_with", "combine")).is_empty());
+    assert!(names(
+        &check_retry(double_path, &double_word.replace("add_with", "add_and_get")),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, &double_word), "unchecked code"));
+
     for invalid in [
         retry.to_owned(),
         word.replace("AtomicLong", "Other"),

@@ -1,121 +1,54 @@
-use super::PaddedAtomicLongArray;
-use super::thread_random;
+// verus: proven
+use super::{PaddedAtomicLongArray, binary64, thread_random};
+use core::sync::atomic::Ordering;
 use std::ops::Deref;
+use vstd::prelude::*;
 
-/// A striped `i64` counter (`PaddedLongAdder` upstream): writers spread over cache-line padded slots
-/// and readers combine them. All [`PaddedAtomicLongArray`] operations are reached through `Deref`.
-///
-/// Reads are not a snapshot: each slot is read once while writers may keep going.
+use super::atomic_long::{LoadWitness, UpdateWitness};
+#[cfg(verus_keep_ghost)]
+use super::padded_atomic_long_array::StoreObservation;
+#[cfg(verus_keep_ghost)]
+use super::thread_random::RandomStep;
+#[cfg(verus_keep_ghost)]
+use super::verus::float::{div_result, integer_result};
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{read_from, replaced_at};
+use euhedral_weak_memory::thread_view::ThreadView;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use vstd::float::FloatBitsProperties;
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::i64_specs::wrapping_add;
+
+verus! {
+
+pub type IntegerObservation = (i64, LoadWitness<i64>, ThreadView, ThreadView);
+pub type IntegerReset = (i64, UpdateWitness<i64>, ThreadView, ThreadView);
+
+/// A striped i64 counter. Each reduction observes the slots in order while writers can continue.
 #[derive(Debug)]
 pub struct PaddedLongAdder {
     array: PaddedAtomicLongArray,
 }
 
 impl PaddedLongAdder {
-    /// One slot per available CPU.
-    pub fn new() -> Self {
-        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self::with_length(cpus)
-    }
-
-    /// Creates a striped counter with `length` slots, bounds checks on, and 64-byte slot spacing.
-    pub fn with_length(length: usize) -> Self {
-        Self::with_options(length, true, false)
-    }
-
-    /// Creates a striped counter with `length` slots (`bounds_check`: logical vs. physical
-    /// indexing; `pad128`: 128-byte vs. 64-byte slot stride).
-    pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
-        Self {
-            array: PaddedAtomicLongArray::with_options(length, bounds_check, pad128),
-        }
-    }
-
-    /// Adds to a randomly chosen slot.
-    #[inline]
-    pub fn increment(&self) {
-        self.add(1);
-    }
-
-    /// Wrapping `Release` increment of slot `idx` by `1`.
-    #[inline]
-    pub fn increment_at(&self, idx: usize) {
-        self.add_at(idx, 1);
-    }
-
-    /// Wrapping `Release` decrement of a randomly chosen slot by `1`.
-    #[inline]
-    pub fn decrement(&self) {
-        self.add(-1);
-    }
-
-    /// Wrapping `Release` decrement of slot `idx` by `1`.
-    #[inline]
-    pub fn decrement_at(&self, idx: usize) {
-        self.add_at(idx, -1);
-    }
-
-    /// Wrapping `Release` add of `value` to a slot selected from the per-thread random stream.
-    #[inline]
-    pub fn add(&self, value: i64) {
+    pub closed spec fn array(&self) -> PaddedAtomicLongArray {
         self.array
-            .add_raw_release(thread_random::next_u64() as i64, value);
     }
 
-    /// Wrapping `Release` add of `value` to slot `idx`.
-    #[inline]
-    pub fn add_at(&self, idx: usize, value: i64) {
-        self.array.get_and_add_release(idx, value);
-    }
-
-    /// The smallest slot, or `i64::MAX` when there are no slots.
-    pub fn min(&self) -> i64 {
-        self.slots().fold(i64::MAX, i64::min)
-    }
-
-    /// The largest slot, or `i64::MIN` when there are no slots.
-    pub fn max(&self) -> i64 {
-        self.slots().fold(i64::MIN, i64::max)
-    }
-
-    /// Adds the observed slots as integers, then converts the exact sum to `f64` and divides by
-    /// the number of slots. The conversion and division can round. Returns `0.0` when empty.
-    pub fn mean(&self) -> f64 {
-        let (sum, count) = self.slots().fold((0_i128, 0_u32), |(sum, count), v| {
-            (sum + i128::from(v), count + 1)
-        });
-        if count == 0 {
-            return 0.0;
+    pub open spec fn reads(&self, reads: Seq<IntegerObservation>) -> bool {
+        forall|idx: int| 0 <= idx < reads.len() ==> {
+            let (value, receipt, before, after) = #[trigger] reads[idx];
+            read_from(receipt, self.array().logical_word(idx).location(), before, after, value, Ordering::Acquire)
         }
-        sum as f64 / f64::from(count)
     }
 
-    /// The wrapping sum of the slots.
-    pub fn sum(&self) -> i64 {
-        self.slots().fold(0, i64::wrapping_add)
-    }
-
-    /// Atomically swaps `0` (`SeqCst`) into each logical slot and returns their wrapping sum (not a
-    /// point-in-time snapshot across concurrent writers).
-    pub fn sum_and_reset(&self) -> i64 {
-        (0..self.length()).fold(0, |sum, idx| {
-            sum.wrapping_add(self.array.swap_logical(idx, 0))
-        })
-    }
-
-    /// Stores `0` (`Release`) into every logical slot.
-    pub fn reset(&self) {
-        self.array.fill_release(0);
-    }
-
-    fn slots(&self) -> impl Iterator<Item = i64> + '_ {
-        (0..self.length()).map(|idx| self.array.load_logical(idx))
-    }
-}
-
-impl Default for PaddedLongAdder {
-    fn default() -> Self {
-        Self::new()
+    pub open spec fn resets(&self, writes: Seq<IntegerReset>) -> bool {
+        forall|idx: int| 0 <= idx < writes.len() ==> {
+            let (value, receipt, before, after) = #[trigger] writes[idx];
+            replaced_at(receipt, self.array().logical_word(idx).location(), before, after, value, 0, Ordering::SeqCst)
+        }
     }
 }
 
@@ -123,7 +56,552 @@ impl Deref for PaddedLongAdder {
     type Target = PaddedAtomicLongArray;
 
     #[inline]
-    fn deref(&self) -> &PaddedAtomicLongArray {
+    fn deref(&self) -> (array: &PaddedAtomicLongArray)
+        ensures *array == self.array(),
+    {
         &self.array
+    }
+}
+
+pub open spec fn wrapping_sum(values: Seq<i64>) -> i64
+    decreases values.len(),
+{
+    if values.len() == 0 { 0 }
+    else { wrapping_add(wrapping_sum(values.drop_last()), values.last()) }
+}
+
+pub open spec fn exact_sum(values: Seq<i64>) -> int
+    decreases values.len(),
+{
+    if values.len() == 0 { 0 }
+    else { exact_sum(values.drop_last()) + values.last() as int }
+}
+
+} // verus!
+
+#[verus_verify]
+impl PaddedLongAdder {
+    /// One slot per available CPU, with one slot on query failure.
+    #[verus_spec(adder =>
+        with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
+        requires namespace != padding,
+        ensures adder.array().valid(), adder.array().layout().logical_length() > 0,
+            adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
+    )]
+    pub fn new() -> Self {
+        let length = super::parallelism::available_stripes().unwrap_or(1);
+        proof_with! { Ghost(namespace), Ghost(padding) }
+        Self::with_length(length)
+    }
+
+    /// Creates a striped counter with logical indexing and 64-byte spacing.
+    #[verus_spec(adder =>
+        with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
+        requires length <= (i32::MAX as usize) / 2, namespace != padding,
+        ensures adder.array().valid(), adder.array().layout().logical_length() == length,
+            adder.array().layout().uses_logical_indices(),
+            adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
+    )]
+    pub fn with_length(length: usize) -> Self {
+        proof_with! { Ghost(namespace), Ghost(padding) }
+        Self::with_options(length, true, false)
+    }
+
+    /// Creates a striped counter with the selected indexing mode and spacing.
+    #[verus_spec(adder =>
+        with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
+        requires length <= (i32::MAX as usize) / 2, namespace != padding,
+        ensures adder.array().valid(), adder.array().layout().logical_length() == length,
+            adder.array().layout().uses_logical_indices() == bounds_check,
+            adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
+    )]
+    pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
+        let array = {
+            proof_with! { Ghost(namespace), Ghost(padding) }
+            PaddedAtomicLongArray::with_options(length, bounds_check, pad128)
+        };
+        Self { array }
+    }
+
+    /// Adds with wrapping and release ordering to a per-thread selected logical slot.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<(i64, UpdateWitness<i64>, u64, RandomStep)>
+        requires self.array().valid(), self.array().layout().logical_length() > 0,
+        ensures
+            replaced_at(receipt@.1, self.array().raw_word(thread_random::signed(receipt@.2)).location(), old(view)@, final(view)@,
+                receipt@.0, wrapping_add(receipt@.0, value), Ordering::Release),
+            receipt@.2 == thread_random::mix(receipt@.3.after),
+            receipt@.3.after == receipt@.3.before.wrapping_add(0x9e37_79b9_7f4a_7c15u64),
+        opens_invariants [self.array().namespace()]
+
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
+    #[inline]
+    pub fn add(&self, value: i64) {
+        proof_decl! { let ghost step; }
+        let random = {
+            proof_with! { => Ghost(step) }
+            thread_random::next_u64()
+        };
+        let raw = thread_random::signed_word(random);
+        let (_previous, _write) = verus_exec_expr! {
+            self.array.raw_slot(raw).fetch_add(value, Ordering::Release, Tracked(view))
+        };
+        proof_decl! { let ghost trace = (_previous, _write@, random, step); }
+        proof_with! { |= Ghost(trace) }
+        ()
+    }
+
+    /// Adds with wrapping and release ordering to the indexed slot.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<(i64, UpdateWitness<i64>)>
+        requires self.array().valid(), self.array().valid_index(idx),
+        ensures
+            replaced_at(receipt@.1, self.array().location(idx), old(view)@, final(view)@,
+                receipt@.0, wrapping_add(receipt@.0, value), Ordering::Release),
+
+        opens_invariants [self.array().index_namespace(idx)]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
+    #[inline]
+    pub fn add_at(&self, idx: usize, value: i64) {
+        proof_decl! { let ghost write; }
+        let _previous = {
+            proof_with! { Tracked(view) => Ghost(write) }
+            self.array.get_and_add_release(idx, value)
+        };
+        proof_with! { |= Ghost((_previous, write)) }
+        ()
+    }
+
+    /// Adds with wrapping and release ordering to a per-thread selected logical slot.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<(i64, UpdateWitness<i64>, u64, RandomStep)>
+        requires self.array().valid(), self.array().layout().logical_length() > 0,
+        ensures
+            replaced_at(receipt@.1, self.array().raw_word(thread_random::signed(receipt@.2)).location(), old(view)@, final(view)@,
+                receipt@.0, wrapping_add(receipt@.0, 1), Ordering::Release),
+            receipt@.2 == thread_random::mix(receipt@.3.after),
+            receipt@.3.after == receipt@.3.before.wrapping_add(0x9e37_79b9_7f4a_7c15u64),
+        opens_invariants [self.array().namespace()]
+
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
+    #[inline]
+    pub fn increment(&self) {
+        proof_decl! { let ghost receipt; }
+        proof_with! { Tracked(view) => Ghost(receipt) }
+        self.add(1);
+        proof_with! { |= Ghost(receipt) }
+        ()
+    }
+
+    /// Adds with wrapping and release ordering to the indexed slot.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<(i64, UpdateWitness<i64>)>
+        requires self.array().valid(), self.array().valid_index(idx),
+        ensures
+            replaced_at(receipt@.1, self.array().location(idx), old(view)@, final(view)@,
+                receipt@.0, wrapping_add(receipt@.0, 1), Ordering::Release),
+
+        opens_invariants [self.array().index_namespace(idx)]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
+    #[inline]
+    pub fn increment_at(&self, idx: usize) {
+        proof_decl! { let ghost receipt; }
+        proof_with! { Tracked(view) => Ghost(receipt) }
+        self.add_at(idx, 1);
+        proof_with! { |= Ghost(receipt) }
+        ()
+    }
+
+    /// Adds with wrapping and release ordering to a per-thread selected logical slot.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<(i64, UpdateWitness<i64>, u64, RandomStep)>
+        requires self.array().valid(), self.array().layout().logical_length() > 0,
+        ensures
+            replaced_at(receipt@.1, self.array().raw_word(thread_random::signed(receipt@.2)).location(), old(view)@, final(view)@,
+                receipt@.0, wrapping_add(receipt@.0, -1i64), Ordering::Release),
+            receipt@.2 == thread_random::mix(receipt@.3.after),
+            receipt@.3.after == receipt@.3.before.wrapping_add(0x9e37_79b9_7f4a_7c15u64),
+        opens_invariants [self.array().namespace()]
+
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
+    #[inline]
+    pub fn decrement(&self) {
+        proof_decl! { let ghost receipt; }
+        proof_with! { Tracked(view) => Ghost(receipt) }
+        self.add(-1i64);
+        proof_with! { |= Ghost(receipt) }
+        ()
+    }
+
+    /// Adds with wrapping and release ordering to the indexed slot.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<(i64, UpdateWitness<i64>)>
+        requires self.array().valid(), self.array().valid_index(idx),
+        ensures
+            replaced_at(receipt@.1, self.array().location(idx), old(view)@, final(view)@,
+                receipt@.0, wrapping_add(receipt@.0, -1i64), Ordering::Release),
+
+        opens_invariants [self.array().index_namespace(idx)]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
+    #[inline]
+    pub fn decrement_at(&self, idx: usize) {
+        proof_decl! { let ghost receipt; }
+        proof_with! { Tracked(view) => Ghost(receipt) }
+        self.add_at(idx, -1i64);
+        proof_with! { |= Ghost(receipt) }
+        ()
+    }
+
+    /// Returns the smallest observed value, or i64::MAX for zero slots.
+    #[verus_spec(answer =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> trace: Ghost<(Seq<i64>, Seq<IntegerObservation>)>
+        requires self.array().valid(),
+        ensures
+            trace@.0.len() == self.array().layout().logical_length(),
+            trace@.1.len() == trace@.0.len(),
+            self.reads(trace@.1),
+            forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
+            forall|i: int| 0 <= i < trace@.0.len() ==> answer <= #[trigger] trace@.0[i],
+            if trace@.0.len() == 0 { answer == i64::MAX } else { exists|i: int| 0 <= i < trace@.0.len() && #[trigger] trace@.0[i] == answer },
+        opens_invariants [self.array().namespace()]
+        no_unwind
+    )]
+    pub fn min(&self) -> i64 {
+        let count = self.array.length();
+        let (answer, _trace) = verus_exec_expr! {{
+            let mut result = i64::MAX;
+            let mut idx = 0;
+            let ghost mut values = Seq::empty();
+            let ghost mut observations = Seq::<IntegerObservation>::empty();
+            while idx < count
+                invariant
+                    self.array().valid(),
+                    count == self.array().layout().logical_length(),
+                    count <= i32::MAX as usize,
+                    idx <= count,
+                    values.len() == idx,
+                    observations.len() == idx,
+                    self.reads(observations),
+                    forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
+                    forall|i: int| 0 <= i < values.len() ==> result <= #[trigger] values[i],
+                    if values.len() == 0 { result == i64::MAX } else { exists|i: int| 0 <= i < values.len() && #[trigger] values[i] == result },
+                decreases count - idx,
+            {
+                let ghost before = view@;
+                let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));
+                let ghost best = if idx == 0 || value < result {
+                    idx as int
+                } else {
+                    choose|i: int| 0 <= i < values.len() && #[trigger] values[i] == result
+                };
+                proof {
+                    observations = observations.push((value, receipt, before, view@));
+                    values = values.push(value);
+                }
+
+                result = if value < result { value } else { result };
+                proof {
+                    assert(0 <= best <= idx && values[best] == result);
+                }
+                idx += 1;
+            }
+            (result, Ghost((values, observations)))
+        }};
+        proof_with! { |= _trace }
+        answer
+    }
+
+    /// Returns the largest observed value, or i64::MIN for zero slots.
+    #[verus_spec(answer =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> trace: Ghost<(Seq<i64>, Seq<IntegerObservation>)>
+        requires self.array().valid(),
+        ensures
+            trace@.0.len() == self.array().layout().logical_length(),
+            trace@.1.len() == trace@.0.len(),
+            self.reads(trace@.1),
+            forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
+            forall|i: int| 0 <= i < trace@.0.len() ==> answer >= #[trigger] trace@.0[i],
+            if trace@.0.len() == 0 { answer == i64::MIN } else { exists|i: int| 0 <= i < trace@.0.len() && #[trigger] trace@.0[i] == answer },
+        opens_invariants [self.array().namespace()]
+        no_unwind
+    )]
+    pub fn max(&self) -> i64 {
+        let count = self.array.length();
+        let (answer, _trace) = verus_exec_expr! {{
+            let mut result = i64::MIN;
+            let mut idx = 0;
+            let ghost mut values = Seq::empty();
+            let ghost mut observations = Seq::<IntegerObservation>::empty();
+            while idx < count
+                invariant
+                    self.array().valid(),
+                    count == self.array().layout().logical_length(),
+                    count <= i32::MAX as usize,
+                    idx <= count,
+                    values.len() == idx,
+                    observations.len() == idx,
+                    self.reads(observations),
+                    forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
+                    forall|i: int| 0 <= i < values.len() ==> result >= #[trigger] values[i],
+                    if values.len() == 0 { result == i64::MIN } else { exists|i: int| 0 <= i < values.len() && #[trigger] values[i] == result },
+                decreases count - idx,
+            {
+                let ghost before = view@;
+                let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));
+                let ghost best = if idx == 0 || value > result {
+                    idx as int
+                } else {
+                    choose|i: int| 0 <= i < values.len() && #[trigger] values[i] == result
+                };
+                proof {
+                    observations = observations.push((value, receipt, before, view@));
+                    values = values.push(value);
+                }
+
+                result = if value > result { value } else { result };
+                proof {
+                    assert(0 <= best <= idx && values[best] == result);
+                }
+                idx += 1;
+            }
+            (result, Ghost((values, observations)))
+        }};
+        proof_with! { |= _trace }
+        answer
+    }
+
+    /// Returns the wrapping sum of one observation of each logical slot.
+    #[verus_spec(answer =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> trace: Ghost<(Seq<i64>, Seq<IntegerObservation>)>
+        requires self.array().valid(),
+        ensures
+            trace@.0.len() == self.array().layout().logical_length(),
+            trace@.1.len() == trace@.0.len(),
+            self.reads(trace@.1),
+            forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
+            answer == wrapping_sum(trace@.0),
+        opens_invariants [self.array().namespace()]
+        no_unwind
+    )]
+    pub fn sum(&self) -> i64 {
+        let count = self.array.length();
+        let (answer, _trace) = verus_exec_expr! {{
+            let mut result = 0i64;
+            let mut idx = 0;
+            let ghost mut values = Seq::empty();
+            let ghost mut observations = Seq::<IntegerObservation>::empty();
+            while idx < count
+                invariant
+                    self.array().valid(),
+                    count == self.array().layout().logical_length(),
+                    count <= i32::MAX as usize,
+                    idx <= count,
+                    values.len() == idx,
+                    observations.len() == idx,
+                    self.reads(observations),
+                    forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
+                    result == wrapping_sum(values),
+                decreases count - idx,
+            {
+                let ghost before = view@;
+                let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));
+                proof {
+                    observations = observations.push((value, receipt, before, view@));
+                    let prefix = values;
+                    values = values.push(value);
+                    assert(values.drop_last() =~= prefix);
+                    assert(values.last() == value);
+                    assert(wrapping_sum(values) == wrapping_add(wrapping_sum(prefix), value));
+                }
+
+                result = result.wrapping_add(value);
+                idx += 1;
+            }
+            (result, Ghost((values, observations)))
+        }};
+        proof_with! { |= _trace }
+        answer
+    }
+
+    /// Swaps zero into each logical slot and returns the wrapping sum of the previous values.
+    #[verus_spec(answer =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> trace: Ghost<(Seq<i64>, Seq<IntegerReset>)>
+        requires self.array().valid(),
+        ensures
+            trace@.0.len() == self.array().layout().logical_length(),
+            trace@.1.len() == trace@.0.len(),
+            self.resets(trace@.1),
+            forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
+            answer == wrapping_sum(trace@.0),
+        opens_invariants [self.array().namespace()]
+        no_unwind
+    )]
+    pub fn sum_and_reset(&self) -> i64 {
+        let count = self.array.length();
+        let (answer, _trace) = verus_exec_expr! {{
+            let mut result = 0i64;
+            let mut idx = 0;
+            let ghost mut values = Seq::empty();
+            let ghost mut observations = Seq::<IntegerReset>::empty();
+            while idx < count
+                invariant
+                    self.array().valid(),
+                    count == self.array().layout().logical_length(),
+                    count <= i32::MAX as usize,
+                    idx <= count,
+                    values.len() == idx,
+                    observations.len() == idx,
+                    self.resets(observations),
+                    forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
+                    result == wrapping_sum(values),
+                decreases count - idx,
+            {
+                let ghost before = view@;
+                let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view));
+                proof {
+                    observations = observations.push((value, receipt, before, view@));
+                    let prefix = values;
+                    values = values.push(value);
+                    assert(values.drop_last() =~= prefix);
+                    assert(values.last() == value);
+                    assert(wrapping_sum(values) == wrapping_add(wrapping_sum(prefix), value));
+                }
+
+                result = result.wrapping_add(value);
+                idx += 1;
+            }
+            (result, Ghost((values, observations)))
+        }};
+        proof_with! { |= _trace }
+        answer
+    }
+
+    /// Accumulates exactly as i128, then converts to f64 and divides with rounding. An empty adder returns zero.
+    #[verus_spec(answer =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> trace: Ghost<(Seq<i64>, Seq<IntegerObservation>, f64, f64)>
+        requires self.array().valid(),
+        ensures
+            trace@.0.len() == self.array().layout().logical_length(),
+            trace@.1.len() == trace@.0.len(),
+            self.reads(trace@.1),
+            forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
+            trace@.0.len() == 0 ==> answer.to_bits_spec() == 0,
+            trace@.0.len() > 0 ==> integer_result(exact_sum(trace@.0), trace@.2.to_bits_spec())
+                && integer_result(trace@.0.len() as int, trace@.3.to_bits_spec())
+                && div_result(trace@.2.to_bits_spec(), trace@.3.to_bits_spec(), answer.to_bits_spec()),
+        opens_invariants [self.array().namespace()]
+        no_unwind
+    )]
+    pub fn mean(&self) -> f64 {
+        let count = self.array.length();
+        let (answer, _trace) = verus_exec_expr! {{
+            let mut result = 0i128;
+            let mut idx = 0;
+            let ghost mut values = Seq::empty();
+            let ghost mut observations = Seq::<IntegerObservation>::empty();
+            while idx < count
+                invariant
+                    self.array().valid(),
+                    count == self.array().layout().logical_length(),
+                    count <= i32::MAX as usize,
+                    idx <= count,
+                    values.len() == idx,
+                    observations.len() == idx,
+                    self.reads(observations),
+                    forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
+                    result == exact_sum(values),
+                    (idx as int) * (i64::MIN as int) <= result <= (idx as int) * (i64::MAX as int),
+                decreases count - idx,
+            {
+                let ghost before = view@;
+                let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));
+                proof {
+                    observations = observations.push((value, receipt, before, view@));
+                    let prefix = values;
+                    values = values.push(value);
+                    assert(values.drop_last() =~= prefix);
+                    assert(values.last() == value);
+                    assert(exact_sum(values) == exact_sum(prefix) + value as int);
+                }
+                proof {
+                    assert((idx as int + 1) * (i64::MIN as int) <= result as int + value as int
+                        <= (idx as int + 1) * (i64::MAX as int));
+                    assert((idx as int + 1) * (i64::MIN as int) >= i128::MIN);
+                    assert((idx as int + 1) * (i64::MAX as int) <= i128::MAX);
+                }
+                result += value as i128;
+                idx += 1;
+            }
+            if count == 0 {
+                (0.0, Ghost((values, observations, 0.0, 0.0)))
+            } else {
+                let numerator = binary64::from_i128(result);
+                let denominator = binary64::from_i128(count as i128);
+                let mean = binary64::divide(numerator, denominator);
+                (mean, Ghost((values, observations, numerator, denominator)))
+            }
+        }};
+        proof_with! { |= _trace }
+        answer
+    }
+
+    /// Stores zero with release ordering in every logical slot.
+    #[verus_spec(_ =>
+        with Tracked(view): Tracked<&mut ViewSeen> -> trace: Ghost<Seq<StoreObservation>>
+        requires self.array().valid(),
+        ensures trace@.len() == self.array().layout().logical_length(),
+            self.array().stored_logical(trace@, 0, Ordering::Release),
+        opens_invariants [self.array().namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "Verus returns a proof receipt alongside this unit"
+    )]
+    pub fn reset(&self) {
+        proof_decl! { let ghost trace; }
+        proof_with! { Tracked(view) => Ghost(trace) }
+        self.array.fill_release(0);
+        proof_with! { |= Ghost(trace) }
+        ()
+    }
+}
+
+#[verus_verify]
+impl Default for PaddedLongAdder {
+    #[verus_spec(adder =>
+        ensures adder.array().valid(), adder.array().layout().logical_length() > 0,
+            adder.array().namespace() == 0, adder.array().padding_namespace() == 1,
+    )]
+    fn default() -> Self {
+        proof_with! { Ghost(0), Ghost(1) }
+        Self::new()
     }
 }

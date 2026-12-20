@@ -45,6 +45,7 @@ rust_library(
             "README.md",
             "src/**",
             "tests/unit/atomics/padded_slots.rs",
+            "tests/unit/atomics/thread_random.rs",
             "tests/unit/collections/index_pool.rs",
             "tests/unit/collections/indexed_heap.rs",
             "tests/unit/collections/intrusive_list.rs",

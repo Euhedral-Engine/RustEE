@@ -531,9 +531,10 @@ impl PaddedAtomicLong {
     /// Applies a callback with a `SeqCst` CAS loop, returning the previous value.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+        requires forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
             result == receipt@.previous,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
             receipt@.load.0.loc() == self.location(),
             receipt@.load.1.order == Ordering::SeqCst,
@@ -560,9 +561,10 @@ impl PaddedAtomicLong {
     /// Applies a callback with a `SeqCst` CAS loop, returning the updated value.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed,)),
+        requires forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
             result == receipt@.next,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
             receipt@.load.0.loc() == self.location(),
             receipt@.load.1.order == Ordering::SeqCst,
@@ -589,9 +591,10 @@ impl PaddedAtomicLong {
     /// Applies a callback with a `SeqCst` CAS loop, returning the previous value.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+        requires forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
             result == receipt@.previous,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
             receipt@.load.0.loc() == self.location(),
             receipt@.load.1.order == Ordering::SeqCst,
@@ -618,9 +621,10 @@ impl PaddedAtomicLong {
     /// Applies a callback with a `SeqCst` CAS loop, returning the updated value.
     #[verus_spec(result =>
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
-        requires forall|callback: F, observed: i64| #[trigger] call_requires(callback, (observed, value)),
+        requires forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
             result == receipt@.next,
+            receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
             receipt@.load.0.loc() == self.location(),
             receipt@.load.1.order == Ordering::SeqCst,
