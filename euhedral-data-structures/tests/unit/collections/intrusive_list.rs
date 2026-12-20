@@ -1,5 +1,4 @@
 use super::*;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 struct Node {
     primary: ListLink,
@@ -53,7 +52,7 @@ fn push_pop_unlink_and_double_ended_iter_over_slab() {
 
     // Unlink middle, pop back, pop front.
     assert!(list.unlink(&mut slab, b, |n| &mut n.primary));
-    assert!(!slab[b].primary.is_linked());
+    assert!(!slab.get(b).unwrap().primary.is_linked());
     assert_eq!(list.pop_back(&mut slab, |n| &mut n.primary), Some(d));
     assert_eq!(list.pop_front(&mut slab, |n| &mut n.primary), Some(a));
     assert_eq!(list.front(), Some(c));
@@ -165,7 +164,7 @@ fn multiple_independent_links_and_append_work_over_vec_and_slice() {
     assert!(secondary.push_front(nodes.as_mut_slice(), 0, |n| &mut n.secondary));
     assert!(secondary.push_front(nodes.as_mut_slice(), 3, |n| &mut n.secondary));
 
-    list1.append(&mut list2, &mut nodes, |n| &mut n.primary);
+    assert!(list1.append(&mut list2, &mut nodes, |n| &mut n.primary));
     assert!(list2.is_empty());
     assert_eq!(
         list1.iter(&nodes, |n| &n.primary).collect::<Vec<_>>(),
@@ -178,7 +177,7 @@ fn multiple_independent_links_and_append_work_over_vec_and_slice() {
         vec![3, 0]
     );
 
-    list1.clear(&mut nodes, |n| &mut n.primary);
+    assert!(list1.clear(&mut nodes, |n| &mut n.primary));
     assert!(list1.is_empty());
     for node in &nodes {
         assert!(!node.primary.is_linked());
@@ -227,9 +226,9 @@ fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
         list_b.iter(&slab, |n| &n.primary).rev().collect::<Vec<_>>(),
         vec![b2, b1, b0]
     );
-    assert!(slab[a1].primary.is_linked());
-    assert_eq!(slab[a1].primary.prev(), Some(a0));
-    assert_eq!(slab[a1].primary.next(), Some(a2));
+    assert!(slab.get(a1).unwrap().primary.is_linked());
+    assert_eq!(slab.get(a1).unwrap().primary.prev(), Some(a0));
+    assert_eq!(slab.get(a1).unwrap().primary.next(), Some(a2));
 
     // Even when a separate store holds a linked node at the same slot index as head/tail,
     // move_to_front / move_to_back must verify list ownership.
@@ -243,7 +242,7 @@ fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
 
     // Real owner can still unlink `a1`.
     assert!(list_a.unlink(&mut slab, a1, |n| &mut n.primary));
-    assert!(!slab[a1].primary.is_linked());
+    assert!(!slab.get(a1).unwrap().primary.is_linked());
     assert_eq!(
         list_a.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
         vec![a0, a2]
@@ -269,7 +268,7 @@ fn append_transfers_ownership_for_empty_and_non_empty_targets() {
     for slot in [a0, a1, a2] {
         assert!(src.push_back(&mut slab, slot, |n| &mut n.primary));
     }
-    dst.append(&mut src, &mut slab, |n| &mut n.primary);
+    assert!(dst.append(&mut src, &mut slab, |n| &mut n.primary));
     assert!(src.is_empty());
     assert_eq!(
         dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
@@ -284,7 +283,7 @@ fn append_transfers_ownership_for_empty_and_non_empty_targets() {
     assert!(!dst.unlink(&mut slab, b1, |n| &mut n.primary));
 
     // Append non-empty `src` onto non-empty `dst` (relabels `src` nodes to `dst`'s identity).
-    dst.append(&mut src, &mut slab, |n| &mut n.primary);
+    assert!(dst.append(&mut src, &mut slab, |n| &mut n.primary));
     assert!(src.is_empty());
     assert_eq!(
         dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
@@ -309,7 +308,7 @@ fn append_transfers_ownership_for_empty_and_non_empty_targets() {
 
     // Appending an empty list is a no-op.
     let mut empty = ListHead::new();
-    dst.append(&mut empty, &mut slab, |n| &mut n.primary);
+    assert!(dst.append(&mut empty, &mut slab, |n| &mut n.primary));
     assert_eq!(
         dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
         vec![a0, a2, b0, b2]
@@ -317,7 +316,7 @@ fn append_transfers_ownership_for_empty_and_non_empty_targets() {
 }
 
 #[test]
-fn append_panics_without_partial_relabel_on_vacant_slot() {
+fn append_refuses_a_vacant_slot_without_relabeling_either_chain() {
     let mut slab = Slab::with_capacity(8);
     let d0 = slab.insert(Node::new());
     let d1 = slab.insert(Node::new());
@@ -336,18 +335,19 @@ fn append_panics_without_partial_relabel_on_vacant_slot() {
     // Corrupt storage by removing `other`'s middle node while still linked.
     assert!(slab.remove(o1).is_some());
 
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        dst.append(&mut other, &mut slab, |n| &mut n.primary);
-    }));
-    assert!(result.is_err());
+    assert!(!dst.append(&mut other, &mut slab, |n| &mut n.primary));
+    assert!(!other.clear(&mut slab, |n| &mut n.primary));
 
     // `dst` must stay unchanged and `o0` must not have been partially relabeled to `dst`.
     assert_eq!(
         dst.iter(&slab, |n| &n.primary).collect::<Vec<_>>(),
         vec![d0, d1]
     );
-    assert_eq!(slab[o0].primary.owner.as_ref(), Some(&other.id));
-    assert_ne!(slab[o0].primary.owner.as_ref(), Some(&dst.id));
+    assert_eq!(
+        slab.get(o0).unwrap().primary.owner.as_ref(),
+        Some(&other.id)
+    );
+    assert_ne!(slab.get(o0).unwrap().primary.owner.as_ref(), Some(&dst.id));
     assert!(!dst.unlink(&mut slab, o0, |n| &mut n.primary));
     assert_eq!(other.len(), 3);
 }
@@ -370,7 +370,7 @@ fn iter_stops_at_unlinked_sentinel_on_mismatched_storage() {
 }
 
 #[test]
-fn pop_front_and_pop_back_panic_on_mismatched_storage() {
+fn pop_refuses_mismatched_storage_and_leaves_the_list_intact() {
     let mut store_a = vec![Node::new(), Node::new()];
     let mut store_b = vec![Node::new(), Node::new()];
 
@@ -378,15 +378,12 @@ fn pop_front_and_pop_back_panic_on_mismatched_storage() {
     assert!(list.push_back(&mut store_a, 0, |n| &mut n.primary));
     assert!(list.push_back(&mut store_a, 1, |n| &mut n.primary));
 
-    let front_panic = catch_unwind(AssertUnwindSafe(|| {
-        list.pop_front(&mut store_b, |n| &mut n.primary);
-    }));
-    assert!(front_panic.is_err());
-
-    let back_panic = catch_unwind(AssertUnwindSafe(|| {
-        list.pop_back(&mut store_b, |n| &mut n.primary);
-    }));
-    assert!(back_panic.is_err());
+    assert_eq!(list.pop_front(&mut store_b, |n| &mut n.primary), None);
+    assert_eq!(list.pop_back(&mut store_b, |n| &mut n.primary), None);
+    assert_eq!(
+        list.iter(&store_a, |n| &n.primary).collect::<Vec<_>>(),
+        [0, 1]
+    );
 }
 
 #[test]
@@ -406,4 +403,23 @@ fn a_retained_link_keeps_its_original_list_identity_alive() {
 
     nodes[0].primary = ListLink::new();
     assert!(identity.upgrade().is_none());
+}
+
+#[test]
+fn a_move_refuses_a_missing_destination_without_detaching_the_node() {
+    let mut slab = Slab::new();
+    let mut list = ListHead::new();
+    let slots = [(); 4].map(|()| {
+        let slot = slab.insert(Node::new());
+        assert!(list.push_back(&mut slab, slot, |node| &mut node.primary));
+        slot
+    });
+    let tail = slots[3];
+    let retained_tail = slab.remove(tail).unwrap();
+    assert!(!list.move_to_back(&mut slab, slots[0], |node| &mut node.primary));
+    assert_eq!(slab.insert(retained_tail), tail);
+    assert_eq!(
+        list.iter(&slab, |node| &node.primary).collect::<Vec<_>>(),
+        slots
+    );
 }

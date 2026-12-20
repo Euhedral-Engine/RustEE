@@ -47,7 +47,7 @@ assert!(lru.push_back(&mut slab, a, |e| &mut e.link));
 assert!(lru.push_back(&mut slab, b, |e| &mut e.link));
 assert!(lru.move_to_back(&mut slab, a, |e| &mut e.link));
 assert_eq!(lru.pop_front(&mut slab, |e| &mut e.link), Some(b));
-assert_eq!(slab[a].name, "a");
+assert_eq!(slab.get(a).map(|entry| entry.name), Some("a"));
 
 // Preallocated fixed-capacity free-index pool.
 let mut pool = IndexPool::new(2);

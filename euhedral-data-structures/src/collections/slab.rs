@@ -2,7 +2,6 @@
 
 use std::iter::Enumerate;
 use std::mem::replace;
-use std::ops::{Index, IndexMut};
 use std::slice::{Iter, IterMut};
 use std::vec::Drain;
 
@@ -210,24 +209,6 @@ impl<T> Slab<T> {
             inner: self.slots.drain(..).enumerate(),
             remaining,
         }
-    }
-}
-
-impl<T> Index<usize> for Slab<T> {
-    type Output = T;
-
-    #[inline]
-    fn index(&self, index: usize) -> &Self::Output {
-        self.get(index)
-            .unwrap_or_else(|| panic!("slab index {index} is vacant or out of bounds"))
-    }
-}
-
-impl<T> IndexMut<usize> for Slab<T> {
-    #[inline]
-    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        self.get_mut(index)
-            .unwrap_or_else(|| panic!("slab index {index} is vacant or out of bounds"))
     }
 }
 

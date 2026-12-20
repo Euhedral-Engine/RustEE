@@ -39,8 +39,8 @@ fn insert_remove_reuses_slots_lifo_without_reallocating() {
     assert_eq!(slab.insert("d2"), d);
     assert_eq!(slab.insert("b2"), b);
     assert_eq!(slab.capacity(), cap);
-    assert_eq!(slab[d], "d2");
-    assert_eq!(slab[b], "b2");
+    assert_eq!(slab.get(d), Some(&"d2"));
+    assert_eq!(slab.get(b), Some(&"b2"));
 }
 
 #[test]
@@ -48,8 +48,8 @@ fn insert_with_supplies_assigned_index_and_is_panic_safe() {
     let mut slab = Slab::with_capacity(4);
     let first = slab.insert_with(|idx| (idx, 10));
     let second = slab.insert_with(|idx| (idx, 20));
-    assert_eq!(slab[first], (0, 10));
-    assert_eq!(slab[second], (1, 20));
+    assert_eq!(slab.get(first), Some(&(0, 10)));
+    assert_eq!(slab.get(second), Some(&(1, 20)));
     assert_eq!(slab.remove(first), Some((0, 10)));
 
     let panicked = catch_unwind(AssertUnwindSafe(|| {
@@ -63,7 +63,7 @@ fn insert_with_supplies_assigned_index_and_is_panic_safe() {
     assert_eq!(slab.len(), 1);
     assert!(!slab.contains(0));
     assert_eq!(slab.insert_with(|idx| (idx, 99)), 0);
-    assert_eq!(slab[0], (0, 99));
+    assert_eq!(slab.get(0), Some(&(0, 99)));
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn iter_iter_mut_and_partial_drain_drop_remaining_items_once() {
     for (_, item) in slab.iter_mut() {
         item.0 += 10;
     }
-    assert_eq!(slab[i2].0, 12);
+    assert_eq!(slab.get(i2).map(|value| value.0), Some(12));
 
     {
         let mut drain = slab.drain();
