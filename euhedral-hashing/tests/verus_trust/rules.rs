@@ -327,6 +327,71 @@ fn skip_attributes_and_visibility(tokens: &[Token], mut at: usize) -> usize {
     }
 }
 
+/// FnMut specifications describe a call's effects but do not count calls.
+/// Keep the executable parts of the two trace-writing helpers to one call each.
+pub(super) fn callback_invocation_problems(tokens: &[Token]) -> Vec<(usize, String)> {
+    let mut problems = Vec::new();
+    for (index, pair) in tokens.windows(2).enumerate() {
+        if pair[0].text == "fn"
+            && !matches!(pair[1].text.as_str(), "invoke_stop" | "invoke_consumer")
+            && !index
+                .checked_sub(1)
+                .is_some_and(|prior| matches!(tokens[prior].text.as_str(), "spec" | "proof"))
+        {
+            problems.push((
+                pair[0].line,
+                format!(
+                    "callback invocation: unexpected executable helper `{}`",
+                    pair[1].text
+                ),
+            ));
+        }
+    }
+    for (name, expected) in [
+        ("invoke_stop", "let stopped = callback ( value ) ; stopped"),
+        ("invoke_consumer", "callback ( item ) ;"),
+    ] {
+        let mut definitions = tokens
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == name);
+        let definition = definitions.next().map(|(index, _)| index);
+        let body = definition.and_then(|index| {
+            let open = index + tokens[index..].iter().position(|token| token.text == "{")?;
+            tokens.get(open + 1..close_of(tokens, open))
+        });
+        let valid = body
+            .and_then(executable_callback_body)
+            .is_some_and(|body| body.into_iter().eq(expected.split_whitespace()));
+        if !valid || definitions.next().is_some() {
+            problems.push((
+                definition.map_or(1, |at| tokens[at].line),
+                format!("callback invocation: `{name}` must execute exactly its one callback call"),
+            ));
+        }
+    }
+    problems
+}
+
+/// Removes Verus proof blocks and ghost-local declarations, leaving executable tokens in order.
+fn executable_callback_body(tokens: &[Token]) -> Option<Vec<&str>> {
+    let mut executable = Vec::new();
+    let mut rest = tokens;
+    while let Some(token) = rest.first() {
+        let next = rest.get(1).map(|token| token.text.as_str());
+        let count = match (token.text.as_str(), next) {
+            ("proof", Some("{")) => close_of(rest, 1) + 1,
+            ("let", Some("ghost")) => rest.iter().position(|token| token.text == ";")? + 1,
+            (text, _) => {
+                executable.push(text);
+                1
+            }
+        };
+        rest = rest.get(count..)?;
+    }
+    Some(executable)
+}
+
 /// The index of the bracket that closes the one at `open`, or the last token.
 fn close_of(tokens: &[Token], open: usize) -> usize {
     let mut depth = 0usize;

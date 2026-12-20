@@ -23,6 +23,12 @@ A crate with labelled files depends (in `[dependencies]`) only on path crates wi
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").
 
+The PlainQueue callback boundary also checks the executable shape of its two
+[invocation helpers](../../euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs).
+Verus verifies their callback preconditions, results, and trace updates.
+The source rule requires exactly one executable invocation per recorded
+transition, since the verifier's callback contract does not count calls.
+
 **The lists.** Each crate with labelled files has a `verus-files.toml` beside its `Cargo.toml`: its proven files, and
 its trusted files with the SHA-256 of each. The same test writes them: run normally it fails when a committed list
 differs from what the labels give; run with `VERUS_FILES_UPDATE=1` it rewrites them:

@@ -67,8 +67,8 @@ pub open spec fn callback_handoffs<C>(states: Seq<(C, C)>, initial: C, current: 
     }
 }
 
-pub open spec fn initial_callbacks<C>(states: Seq<(C, C)>, initial: C) -> bool {
-    states.len() > 0 ==> states[0].0 == initial
+pub open spec fn callbacks_follow<C>(states: Seq<(C, C)>, initial: C) -> bool {
+    callback_handoffs(states, initial, if states.len() == 0 { initial } else { states.last().1 })
 }
 
 pub(crate) trait PartitionDrain {
@@ -80,6 +80,7 @@ pub(crate) trait PartitionDrain {
     #[verifier::prophetic]
     spec fn future_partitions(&self) -> Seq<Self::Partition>;
     spec fn callbacks(&self) -> Self::Callbacks;
+    spec fn uses_predicate(callbacks: Self::Callbacks) -> bool;
     #[verifier::prophetic]
     spec fn ready(&self) -> bool;
 
@@ -102,6 +103,7 @@ pub(crate) trait PartitionDrain {
             final(self).ready(),
             observation@ == (old(self).partitions()[partition as int], limit, count),
             callbacks@ == (old(self).callbacks(), final(self).callbacks()),
+            Self::uses_predicate(final(self).callbacks()) == Self::uses_predicate(old(self).callbacks()),
             count <= limit;
 }
 
@@ -125,6 +127,11 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
         trace@.0.len() == partitions || total == limit,
         trace@.1.len() == trace@.0.len(),
         callback_handoffs(trace@.1, old(drain).callbacks(), final(drain).callbacks()),
+        forall|i: int| 0 <= i < trace@.1.len() ==> {
+            let states = #[trigger] trace@.1[i];
+            D::uses_predicate(states.0) == D::uses_predicate(old(drain).callbacks())
+                && D::uses_predicate(states.1) == D::uses_predicate(old(drain).callbacks())
+        },
 {
     let start = start_partition % partitions;
     let mut index = start;
@@ -162,6 +169,12 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             limit == 0 || drain.ready(),
             callbacks.len() == visits.len(),
             callback_handoffs(callbacks, initial, drain.callbacks()),
+            D::uses_predicate(drain.callbacks()) == D::uses_predicate(initial),
+            forall|i: int| 0 <= i < callbacks.len() ==> {
+                let states = #[trigger] callbacks[i];
+                D::uses_predicate(states.0) == D::uses_predicate(initial)
+                    && D::uses_predicate(states.1) == D::uses_predicate(initial)
+            },
         decreases partitions - visited,
     {
         let remaining = limit - total;

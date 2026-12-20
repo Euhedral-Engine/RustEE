@@ -3,40 +3,13 @@
 
 use vstd::prelude::*;
 
+mod invocation;
+
+#[cfg(verus_keep_ghost)]
+pub use invocation::{consume_ready, prepare_callbacks, stop_observation, stop_ready};
+use invocation::{invoke_consumer, invoke_stop};
+
 verus! {
-
-/// The supplied consumer is callable for every payload at its current state.
-#[verifier::prophetic]
-pub closed spec fn consume_ready<T, C: FnMut(T)>(consume: C) -> bool {
-    forall|value: T| #[trigger] call_requires(consume, (value,))
-}
-
-/// The supplied predicate is callable for every front value at its current state.
-#[verifier::prophetic]
-pub closed spec fn stop_ready<T, S: FnMut(&T) -> bool>(stop: S) -> bool {
-    forall|value: &T| #[trigger] call_requires(stop, (value,))
-}
-
-pub broadcast proof fn prepare_consumer<T, C: FnMut(T)>(consume: C)
-    requires forall|value: T| #[trigger] call_requires(consume, (value,)),
-    ensures #[trigger] consume_ready(consume),
-{}
-
-pub broadcast proof fn prepare_stop<T, S: FnMut(&T) -> bool>(stop: S)
-    requires forall|value: &T| #[trigger] call_requires(stop, (value,)),
-    ensures #[trigger] stop_ready(stop),
-{}
-
-#[allow(dead_code, reason = "verified clients import this proof group")]
-pub broadcast group prepare_callbacks {
-    prepare_consumer,
-    prepare_stop,
-}
-
-#[verifier::prophetic]
-pub open spec fn stop_observation<T, S: FnMut(&T) -> bool>(observed: (S, T, bool, S)) -> bool {
-    exists|value: &T| *value == observed.1 && #[trigger] call_ensures(observed.0, (value,), observed.2)
-}
 
 #[verifier::reject_recursive_types(T)]
 #[verifier::reject_recursive_types(C)]
@@ -116,20 +89,7 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
         let Some(test) = &mut self.predicate else {
             return false;
         };
-        let ghost observer = *test;
-        let stopped = test(value);
-        proof {
-            assert(call_ensures(observer, (value,), stopped));
-            let observed = (observer, *value, stopped, *test);
-            assert(exists|input: &T| *input == observed.1
-                && #[trigger] call_ensures(observed.0, (input,), observed.2)) by {
-                assert(*value == observed.1);
-                assert(call_ensures(observed.0, (value,), observed.2));
-            }
-            assert(stop_observation(observed));
-            self._checked = Ghost(self._checked@.push(observed));
-        }
-        stopped
+        invoke_stop(test, value, &mut self._checked)
     }
 
     #[inline]
@@ -144,14 +104,9 @@ impl<T, C: FnMut(T), S: FnMut(&T) -> bool> Callbacks<T, C, S> {
             final(self).delivered() == old(self).delivered().push(item),
             call_ensures(old(self).consumer(), (item,), ()),
     {
-        let ghost observe = self.consume;
-        (self.consume)(item);
-        proof {
-            assert(call_ensures(observe, (item,), ()));
-            let before = self.delivered();
-            self._deliveries = Ghost(self._deliveries@.push((observe, item, self.consume)));
-            assert(self.delivered() =~= before.push(item));
-        }
+        let ghost before = self.delivered();
+        invoke_consumer(&mut self.consume, item, &mut self._deliveries);
+        proof { assert(self.delivered() =~= before.push(item)); }
     }
 
 }

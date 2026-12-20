@@ -4,7 +4,7 @@ use super::super::partition_traversal::{
 };
 #[cfg(verus_keep_ghost)]
 use super::super::partition_traversal::{
-    PartitionEvent, drain_effects, drain_visits, initial_callbacks, visits_select,
+    PartitionEvent, callbacks_follow, drain_effects, drain_visits, visits_select,
 };
 use super::trusted::{DispatchHistory, drain_multi, drain_single};
 use super::{Consumer, Multi, Role, Single, SlotStorage, TaggedSlot};
@@ -46,6 +46,10 @@ impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
 
     closed spec fn callbacks(&self) -> Self::Callbacks {
         (self.consume, self.stop)
+    }
+
+    open spec fn uses_predicate(callbacks: Self::Callbacks) -> bool {
+        callbacks.1.is_some()
     }
 
     #[verifier::prophetic]
@@ -91,6 +95,10 @@ impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
         (self.consume, self.stop)
     }
 
+    open spec fn uses_predicate(callbacks: Self::Callbacks) -> bool {
+        callbacks.1.is_some()
+    }
+
     #[verifier::prophetic]
     closed spec fn ready(&self) -> bool {
         callbacks_ready::<T, C, F>(self.consume, self.stop)
@@ -110,6 +118,35 @@ impl<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bool> PartitionDrain
             limit,
             Tracked(history),
         )
+    }
+}
+
+pub open spec fn predicate_mode<C, F>(
+    states: Seq<((C, Option<F>), (C, Option<F>))>, present: bool,
+) -> bool {
+    forall|i: int| 0 <= i < states.len() ==> {
+        let transition = #[trigger] states[i];
+        transition.0.1.is_some() == present && transition.1.1.is_some() == present
+    }
+}
+
+/// Projects the consumer states from the combined consumer and predicate trace.
+pub open spec fn consume_handoffs<C, F>(states: Seq<((C, Option<F>), (C, Option<F>))>) -> Seq<(C, C)> {
+    states.map_values(|state: ((C, Option<F>), (C, Option<F>))| (state.0.0, state.1.0))
+}
+
+pub proof fn project_consumer<C, F>(states: Seq<((C, Option<F>), (C, Option<F>))>, consume: C, stop: Option<F>)
+    requires callbacks_follow(states, (consume, stop)),
+    ensures consume_handoffs(states).len() == states.len(),
+        callbacks_follow(consume_handoffs(states), consume),
+{
+    let projected = consume_handoffs(states);
+    if states.len() > 0 {
+        assert(projected[0].0 == consume);
+    }
+    assert forall|i: int| 1 <= i < projected.len() implies
+        (#[trigger] projected[i]).0 == projected[i - 1].1 by {
+        assert(states[i].0 == states[i - 1].1);
     }
 }
 
@@ -165,7 +202,8 @@ macro_rules! partition_drains {
                     visits_select(trace@.0, $initial(self).consumer_partitions()),
                     trace@.0.len() == $initial(self).consumer_partitions().len() || count == limit,
                     trace@.1.len() == trace@.0.len(),
-                    initial_callbacks(trace@.1, (consume, Some(stop))),
+                    callbacks_follow(trace@.1, (consume, Some(stop))),
+                    predicate_mode(trace@.1, true),
             )]
             #[inline]
             pub fn drain_while<C, F>(self: $recv, consume: C, stop: F, limit: u64) -> u64
@@ -179,7 +217,7 @@ macro_rules! partition_drains {
             /// Hands up to `limit` elements to `consume`, partition by partition, and returns how many.
             #[verus_spec(count =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> visits: Ghost<Seq<(usize, PartitionEvent<Consumer<T, $role, S>>)>>
+                -> trace: Ghost<DrainTrace<Consumer<T, $role, S>, C>>
                 requires
                     $initial(self).consumer_partitions().len() > 0,
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
@@ -188,26 +226,29 @@ macro_rules! partition_drains {
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effects(visits@),
-                    drain_visits(visits@, $initial(self).consumer_partitions().len() as usize, 0, limit, count),
-                    visits_select(visits@, $initial(self).consumer_partitions()),
-                    visits@.len() == $initial(self).consumer_partitions().len() || count == limit,
+                    final(history).events() == old(history).events() + drain_effects(trace@.0),
+                    drain_visits(trace@.0, $initial(self).consumer_partitions().len() as usize, 0, limit, count),
+                    visits_select(trace@.0, $initial(self).consumer_partitions()),
+                    trace@.0.len() == $initial(self).consumer_partitions().len() || count == limit,
+                    trace@.1.len() == trace@.0.len(),
+                    callbacks_follow(trace@.1, consume),
             )]
             #[inline]
             pub fn drain<C: FnMut(T)>(self: $recv, consume: C, limit: u64) -> u64 {
                 let (count, _trace) = verus_exec_expr!(self.drain_selected(consume, no_stop(|_: &T| false), limit, 0, Tracked(history)));
                 proof! {
-                    assert(_trace@.1.len() > 0 ==> _trace@.1[0].0.1.is_none());
+                    assert(predicate_mode(_trace@.1, false));
+                    project_consumer(_trace@.1, consume, None);
                 }
-                proof_decl! { let ghost visits = _trace@.0; }
-                proof_with! { |= Ghost(visits) }
+                proof_decl! { let ghost reported = (_trace@.0, consume_handoffs(_trace@.1)); }
+                proof_with! { |= Ghost(reported) }
                 count
             }
 
             /// [`drain`](Self::drain) without a limit.
             #[verus_spec(count =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> visits: Ghost<Seq<(usize, PartitionEvent<Consumer<T, $role, S>>)>>
+                -> trace: Ghost<DrainTrace<Consumer<T, $role, S>, C>>
                 requires
                     $initial(self).consumer_partitions().len() > 0,
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
@@ -216,26 +257,29 @@ macro_rules! partition_drains {
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effects(visits@),
-                    drain_visits(visits@, $initial(self).consumer_partitions().len() as usize, 0, u64::MAX, count),
-                    visits_select(visits@, $initial(self).consumer_partitions()),
-                    visits@.len() == $initial(self).consumer_partitions().len() || count == u64::MAX,
+                    final(history).events() == old(history).events() + drain_effects(trace@.0),
+                    drain_visits(trace@.0, $initial(self).consumer_partitions().len() as usize, 0, u64::MAX, count),
+                    visits_select(trace@.0, $initial(self).consumer_partitions()),
+                    trace@.0.len() == $initial(self).consumer_partitions().len() || count == u64::MAX,
+                    trace@.1.len() == trace@.0.len(),
+                    callbacks_follow(trace@.1, consume),
             )]
             #[inline]
             pub fn drain_all<C: FnMut(T)>(self: $recv, consume: C) -> u64 {
                 let (count, _trace) = verus_exec_expr!(self.drain_selected(consume, no_stop(|_: &T| false), u64::MAX, 0, Tracked(history)));
                 proof! {
-                    assert(_trace@.1.len() > 0 ==> _trace@.1[0].0.1.is_none());
+                    assert(predicate_mode(_trace@.1, false));
+                    project_consumer(_trace@.1, consume, None);
                 }
-                proof_decl! { let ghost visits = _trace@.0; }
-                proof_with! { |= Ghost(visits) }
+                proof_decl! { let ghost reported = (_trace@.0, consume_handoffs(_trace@.1)); }
+                proof_with! { |= Ghost(reported) }
                 count
             }
 
             /// Like [`Self::drain`], but starts at the wrapped index and visits each partition at most once.
             #[verus_spec(count =>
                 with Tracked(history): Tracked<&mut DispatchHistory<Consumer<T, $role, S>, T>>
-                -> visits: Ghost<Seq<(usize, PartitionEvent<Consumer<T, $role, S>>)>>
+                -> trace: Ghost<DrainTrace<Consumer<T, $role, S>, C>>
                 requires
                     $initial(self).consumer_partitions().len() > 0,
                     old(history).matches($initial(self).dispatch_identity(), $initial(self).consumer_partitions()),
@@ -244,11 +288,13 @@ macro_rules! partition_drains {
                     $after(self).consumer_partitions() == $initial(self).consumer_partitions(),
                     $after(self).dispatch_identity() == $initial(self).dispatch_identity(),
                     final(history).matches(old(history).identity(), old(history).handles()),
-                    final(history).events() == old(history).events() + drain_effects(visits@),
-                    drain_visits(visits@, $initial(self).consumer_partitions().len() as usize,
+                    final(history).events() == old(history).events() + drain_effects(trace@.0),
+                    drain_visits(trace@.0, $initial(self).consumer_partitions().len() as usize,
                         start_partition % $initial(self).consumer_partitions().len() as usize, limit, count),
-                    visits_select(visits@, $initial(self).consumer_partitions()),
-                    visits@.len() == $initial(self).consumer_partitions().len() || count == limit,
+                    visits_select(trace@.0, $initial(self).consumer_partitions()),
+                    trace@.0.len() == $initial(self).consumer_partitions().len() || count == limit,
+                    trace@.1.len() == trace@.0.len(),
+                    callbacks_follow(trace@.1, consume),
             )]
             #[inline]
             pub fn drain_from<C>(self: $recv, consume: C, limit: u64, start_partition: usize) -> u64
@@ -256,10 +302,11 @@ macro_rules! partition_drains {
             {
                 let (count, _trace) = verus_exec_expr!(self.drain_selected(consume, no_stop(|_: &T| false), limit, start_partition, Tracked(history)));
                 proof! {
-                    assert(_trace@.1.len() > 0 ==> _trace@.1[0].0.1.is_none());
+                    assert(predicate_mode(_trace@.1, false));
+                    project_consumer(_trace@.1, consume, None);
                 }
-                proof_decl! { let ghost visits = _trace@.0; }
-                proof_with! { |= Ghost(visits) }
+                proof_decl! { let ghost reported = (_trace@.0, consume_handoffs(_trace@.1)); }
+                proof_with! { |= Ghost(reported) }
                 count
             }
 
@@ -285,7 +332,8 @@ macro_rules! partition_drains {
                     visits_select(result.1@.0, $initial(self).consumer_partitions()),
                     result.1@.0.len() == $initial(self).consumer_partitions().len() || result.0 == limit,
                     result.1@.1.len() == result.1@.0.len(),
-                    initial_callbacks(result.1@.1, (consume, stop)),
+                    callbacks_follow(result.1@.1, (consume, stop)),
+                    predicate_mode(result.1@.1, stop.is_some()),
 
             {
                 proof { self.consumer_view(); }

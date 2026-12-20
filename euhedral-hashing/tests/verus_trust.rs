@@ -30,13 +30,17 @@ use std::fs;
 use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
-use rules::{ghost_mounts, plain_problems, proven_problems};
+use rules::{callback_invocation_problems, ghost_mounts, plain_problems, proven_problems};
 use tokens::{Token, tokens};
 use workspace::{Source, members, sources, workspace};
 
 /// The folder whose proven files may name any `vstd` path: the layer that wraps vstd's invariants and atomics for the
 /// rest of the workspace.
 const VSTD_EXEMPT: &str = "euhedral-weak-memory/src/";
+
+const PLAIN_QUEUE_CALLBACKS: &str = "euhedral-data-structures/src/queues/plain_queue/callbacks.rs";
+const CALLBACK_INVOCATIONS: &str =
+    "euhedral-data-structures/src/queues/plain_queue/callbacks/invocation.rs";
 
 /// What the check finds: the problems, and the file list each crate with labelled files should have.
 struct Checked {
@@ -68,6 +72,15 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             Label::Plain => lines.extend(plain_problems(tokens)),
             Label::Trusted => {}
         }
+        if source.path == CALLBACK_INVOCATIONS {
+            lines.extend(callback_invocation_problems(tokens));
+            if found != Label::Proven {
+                lines.push((
+                    1,
+                    "callback invocation: the invocation helpers must be proven".to_owned(),
+                ));
+            }
+        }
         problems.extend(
             lines
                 .into_iter()
@@ -87,6 +100,17 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
                 source.path
             ));
         }
+    }
+    if sources
+        .iter()
+        .any(|source| source.path == PLAIN_QUEUE_CALLBACKS)
+        && !sources
+            .iter()
+            .any(|source| source.path == CALLBACK_INVOCATIONS)
+    {
+        problems.push(format!(
+            "{CALLBACK_INVOCATIONS}:1: callback invocation: missing invocation helpers"
+        ));
     }
     let labelled_members: BTreeSet<String> = labelled.keys().cloned().collect();
     problems.extend(crate_problems(root_manifest, manifests, &labelled_members));
@@ -229,6 +253,41 @@ fn proven_file(body: &str) -> Vec<String> {
 
 fn names(problems: &[String], rule: &str) -> bool {
     problems.iter().any(|p| p.contains(rule))
+}
+
+#[test]
+fn recorded_callback_helpers_execute_one_call_each() {
+    let single = "
+        fn invoke_stop(callback: &mut F, value: &T) {
+            let ghost before = *callback;
+            let stopped = callback(value);
+            proof { record(before, stopped); }
+            stopped
+        }
+        fn invoke_consumer(callback: &mut F, item: T) {
+            callback(item);
+            proof { record(item); }
+        }
+    ";
+    assert!(callback_invocation_problems(&tokens(single)).is_empty());
+
+    let double_stop = single.replace(
+        "let stopped = callback(value);",
+        "let stopped = callback(value); let _again = callback(value);",
+    );
+    let problems = callback_invocation_problems(&tokens(&double_stop));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("invoke_stop"));
+
+    let double_consume = single.replace("callback(item);", "callback(item); callback(item);");
+    let problems = callback_invocation_problems(&tokens(&double_consume));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("invoke_consumer"));
+
+    let extra = format!("{single} fn call_again(callback: &mut F, item: T) {{ callback(item); }}");
+    let problems = callback_invocation_problems(&tokens(&extra));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].1.contains("unexpected executable helper"));
 }
 
 #[test]

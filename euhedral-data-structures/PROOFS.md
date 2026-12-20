@@ -190,7 +190,9 @@ last ring, allocation only on growth, and release of retired rings.
 Verified PlainQueue callers can import `prepare_callbacks` with
 `broadcast use`. Its lemmas establish the
 sealed readiness conditions for the supplied closures. The drain driver
-records each callback's input, result, and state handoff. A zero limit
+records each callback's input, result, and state handoff. The invocation
+helpers update the trace directly and the source trust check requires one
+executable call in each helper. A zero limit
 requires no callable callback and produces an empty trace. The rounded
 unbounded ring size and the bounded queue's single ring remain stable
 across mutations.
@@ -216,8 +218,10 @@ history bound to that wrapper. Verified calls borrow that same history.
 The concurrent primitives append the handles, inputs, and outcomes they
 actually dispatch. The wrapper proves the complete appended sequence.
 An invalid index appends nothing. The callback trace distinguishes a drain
-using a predicate from an unconditional drain. A checked caller supplies
-the erased history in
+using a predicate from an unconditional drain. Every public drain reports
+the supplied consumer's before and after states for each visit. The
+resulting state from one visit is the input to the next. A checked caller
+supplies the erased history in
 `proof_with!`; ordinary Rust uses the same method signatures.
 
 The [public drain methods](src/queues/partitioned/drains.rs) pass the
@@ -257,6 +261,8 @@ proof records release and discard at those operations and checks their
 complete ordered sequences. Acquisition stores each claim in the guard as
 it succeeds. Normal completion and refusal explicitly release through the
 same checked routine used by Drop. A discard requires a full claim set.
+Both the single-queue Multi clear entry and the set-clear helper require
+the private permit made by the dispatch-history adapters in verified code.
 
 Each concurrent offer must return a refused item intact. Each concurrent
 drain must return a count at most its budget and leave consumers in the

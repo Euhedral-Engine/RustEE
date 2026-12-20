@@ -119,7 +119,7 @@ pub(super) fn discard_claimed<T, S: SlotStorage<T>>(
 
 #[verifier::external_body]
 #[inline]
-pub(super) fn singleton<T>(value: &T) -> (slice: &[T])
+pub(in crate::queues) fn singleton<T>(value: &T) -> (slice: &[T])
     ensures slice@ == seq![*value],
     opens_invariants none
     no_unwind

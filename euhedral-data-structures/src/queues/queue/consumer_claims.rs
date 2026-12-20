@@ -1,9 +1,11 @@
 // verus: proven
 //! Nonblocking acquisition and release of a prefix of consumer claims.
 
+use super::super::partitioned::ClearPermit;
 use super::{Consumer, Multi, SlotStorage};
 use std::mem::replace;
-use trusted::{Claim, discard_claimed, release_claim, retain_claim, singleton};
+pub(in crate::queues) use trusted::singleton;
+use trusted::{Claim, discard_claimed, release_claim, retain_claim};
 #[cfg(verus_keep_ghost)]
 use trusted::{Progress, start_clear};
 use vstd::prelude::*;
@@ -189,8 +191,12 @@ pub(in crate::queues) type ClearObservation<P> = (Seq<ClaimAttempt<P>>, Seq<P>, 
 type ClearResult<T, S> = (bool, Ghost<ClearObservation<Consumer<T, Multi, S>>>);
 
 #[inline]
-pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(consumers: &[Consumer<T, Multi, S>])
+pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(
+    consumers: &[Consumer<T, Multi, S>],
+    Tracked(permit): Tracked<ClearPermit<Consumer<T, Multi, S>>>,
+)
     -> ((cleared, observed): ClearResult<T, S>)
+    requires permit.consumers() == consumers@,
     ensures
         cleared ==> attempted_claims(consumers@, consumers@.len() as usize, observed@.0),
         cleared ==> observed@.1 == consumers@ && observed@.2 == consumers@,
@@ -233,12 +239,17 @@ pub(in crate::queues) fn clear_all<T, S: SlotStorage<T>>(consumers: &[Consumer<T
     (true, Ghost((attempts, cleared.completed(), released)))
 }
 
+} // verus!
+
+#[verus_verify]
 impl<T, S: SlotStorage<T>> Consumer<T, Multi, S> {
     /// Removes published elements, returning false without draining if a consumer is active.
+    #[verus_spec(
+        with Tracked(permit): Tracked<ClearPermit<Self>>
+        requires permit.consumers() == seq![*self],
+    )]
     #[inline]
     pub fn clear(&self) -> bool {
-        clear_all(singleton(self)).0
+        verus_exec_expr!(clear_all(singleton(self), Tracked(permit)).0)
     }
 }
-
-} // verus!

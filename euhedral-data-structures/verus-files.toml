@@ -27,6 +27,7 @@ proven = [
     "src/queues/partitioned/targeted.rs",
     "src/queues/plain_queue.rs",
     "src/queues/plain_queue/callbacks.rs",
+    "src/queues/plain_queue/callbacks/invocation.rs",
     "src/queues/plain_queue/ring.rs",
     "src/queues/queue/consumer_claims.rs",
     "src/queues/queue_utils.rs",
@@ -47,6 +48,6 @@ proven = [
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
 "src/lib.rs" = "1a17266453b8320a3be8a4b82d31dd429588e8ae066efa540514044de101bcad"
 "src/queues/mod.rs" = "5f4c295be06626ef46fdcc27827e5a01ef0e19ff945131af919eb14bb767b104"
-"src/queues/partitioned/trusted.rs" = "48b5a0d325837c48ddcab13edd044a077284bdb5fbeff1c9b0ae42dd49731129"
+"src/queues/partitioned/trusted.rs" = "ab3952069953abc54fecd843d44c3b92ab3c9908330474d6aad50e0ed5121cc2"
 "src/queues/plain_queue/std_glue.rs" = "8a7609269c9429d89cdc9dc81fbdf9c0bb4f1ccaad50138dff57d653f1b06c05"
-"src/queues/queue/consumer_claims/trusted.rs" = "98412d0ad935dc68b169d6366a6f18838af6aa383b4d32569fd38e2e8fe889e5"
+"src/queues/queue/consumer_claims/trusted.rs" = "6ed476353b113013bae807f56c3e0b99e2478a82c122d2ce3db6a836216b39da"

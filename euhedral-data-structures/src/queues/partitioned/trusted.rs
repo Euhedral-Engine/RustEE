@@ -6,7 +6,7 @@ use super::super::chunk::sealed::Sealed as SlotSealed;
 use super::super::partition_traversal::PartitionEvent;
 #[cfg(verus_keep_ghost)]
 use super::super::queue::consumer_claims::attempted_claims;
-use super::super::queue::consumer_claims::{ClearObservation, clear_all};
+use super::super::queue::consumer_claims::{ClearObservation, clear_all, singleton};
 #[cfg(verus_keep_ghost)]
 use super::super::queue::sealed::Sealed as QueueSealed;
 #[cfg(verus_keep_ghost)]
@@ -479,7 +479,17 @@ pub(super) fn clear_single<T, S: SlotStorage<T>>(
     (true, Ghost(selected))
 }
 
-#[verifier::external_body]
+#[verifier::reject_recursive_types(P)]
+pub tracked struct ClearPermit<P> {
+    ghost _consumers: Seq<P>,
+}
+
+impl<P> ClearPermit<P> {
+    pub closed spec fn consumers(&self) -> Seq<P> {
+        self._consumers
+    }
+}
+
 #[inline]
 pub(super) fn clear_multi<T, S: SlotStorage<T>>(
     consumer: &Consumer<T, Multi, S>,
@@ -492,7 +502,9 @@ pub(super) fn clear_multi<T, S: SlotStorage<T>>(
         final(history).events() == old(history).events().push(Dispatch::Clear(*consumer, cleared)),
         observation@ == *consumer,
 {
-    let cleared = consumer.clear();
+    let consumers = singleton(consumer);
+    let tracked permit = ClearPermit { _consumers: consumers@ };
+    let (cleared, _) = clear_all(consumers, Tracked(permit));
     proof { history.append(Dispatch::Clear(*consumer, cleared)); }
     (cleared, Ghost(*consumer))
 }
@@ -516,7 +528,8 @@ pub(super) fn clear_partition_set<T, S: SlotStorage<T>>(
         !cleared ==> observation@.2 == consumers@.take(observation@.0.len() as int - 1),
         !cleared ==> attempted_claims(consumers@, (observation@.0.len() - 1) as usize, observation@.0),
 {
-    let (cleared, Ghost(actions)) = clear_all(consumers);
+    let tracked permit = ClearPermit { _consumers: consumers@ };
+    let (cleared, Ghost(actions)) = clear_all(consumers, Tracked(permit));
     proof { history.append(Dispatch::ClearAll(actions.0, actions.1, actions.2, cleared)); }
     (cleared, Ghost(actions))
 }
