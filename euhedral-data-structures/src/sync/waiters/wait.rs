@@ -3,10 +3,8 @@
 use super::DeadlineObservation;
 #[cfg(verus_keep_ghost)]
 use super::attempt::ConditionObservation;
-use super::attempt::{RegisteredAttempt, check_deadline, evaluate, evaluate_registered};
-#[cfg(verus_keep_ghost)]
-use super::registrations::WakeReceipt;
-use super::registrations::{JoinReceipt, Registrations, ReleaseReceipt};
+use super::attempt::{Callback, RegisteredAttempt, check_deadline, evaluate_registered};
+use super::registrations::{LockedList, ReleaseReceipt};
 use super::{ActiveRegistration, same_live_registration};
 use super::{WaiterGuard, Waiters, park, park_timeout, remaining};
 use std::thread;
@@ -26,31 +24,30 @@ impl<'a> WaiterGuard<'a> {
         }
     }
 
-    fn register(&mut self, Ghost(index): Ghost<nat>)
-        -> (out: (Ghost<JoinReceipt>, Tracked<RegisteredAttempt>))
+    fn register<F: FnMut() -> bool>(&mut self, _callback: &Callback<F>, Ghost(index): Ghost<nat>)
+        -> (out: Tracked<RegisteredAttempt>)
         ensures
-            out.1@.owner() == *final(self).waiters,
-            Some(out.1@.generation()) == final(self).generation(),
-            out.1@.index() == index,
-            out.0@.owner() == Some(*old(self).waiters),
+            out@.owner() == *final(self).waiters,
+            Some(out@.generation()) == final(self).generation(),
+            out@.index() == index,
+            out@.callback_revision() == _callback.revision(),
             final(self).registration.is_some(),
-            final(self).registration.unwrap().entry == out.0@.entry(),
-            out.0@.inserted() && old(self).registration.is_some()
-                && old(self).registration.unwrap().removes
-                ==> out.0@.entry().generation() != old(self).registration.unwrap().entry.generation(),
+            final(self).registration.unwrap().entry == out@.entry(),
+            out@.inserted() && old(self).registration.is_some() && old(self).registration.unwrap().removes
+                ==> out@.generation() != old(self).registration.unwrap().entry.generation(),
             final(self).registration.unwrap().removes == (
-                out.0@.inserted() || match old(self).registration {
-                    Some(previous) => previous.removes && previous.entry.id() == out.0@.entry().id(),
+                out@.inserted() || match old(self).registration {
+                    Some(previous) => previous.removes && previous.entry.id() == out@.entry().id(),
                     None => false,
                 }
             ),
             final(self).waiters == old(self).waiters,
             final(self).current == old(self).current,
     {
-        let (mut held, _) = self.waiters.threads.lock_observed();
+        let held = LockedList::acquire(self.waiters);
         #[allow(unused_mut, reason = "the proof borrows the fresh authority mutably")]
-        let (entry, inserted, joined, mut fresh) =
-            Registrations::register_locked(self.waiters, &mut held, &self.current);
+        let (entry, inserted, _joined, mut fresh) =
+            held.register(&self.current);
         let previous = self.registration.take();
         let (removes, authority) = match previous {
             Some(previous) => {
@@ -70,9 +67,9 @@ impl<'a> WaiterGuard<'a> {
             },
             _absent @ None => (inserted, fresh),
         };
-        let tracked registered = RegisteredAttempt::from_join(joined@, index);
+        let tracked registered = RegisteredAttempt::from_join(_joined.get(), index, _callback.revision());
         self.registration = Some(ActiveRegistration { entry, removes, authority });
-        (joined, Tracked(registered))
+        Tracked(registered)
     }
 
     pub(super) fn release_registration(&mut self) -> (released: Ghost<Option<ReleaseReceipt>>)
@@ -94,10 +91,8 @@ impl<'a> WaiterGuard<'a> {
             return Ghost(None);
         }
         let tracked authority = active.authority.get().tracked_unwrap();
-        let (mut held, _) = self.waiters.threads.lock_observed();
-        let _released = Registrations::unregister_locked(
-            self.waiters, &mut held, &active.entry, Tracked(authority),
-        );
+        let held = LockedList::acquire(self.waiters);
+        let _released = held.unregister(&active.entry, Tracked(authority));
         Ghost(Some(_released@))
     }
 
@@ -123,28 +118,6 @@ impl Waiters {
 
 #[verus_verify]
 impl Waiters {
-    /// Drains the current registrations and unparks each registered thread once.
-    #[allow(
-        clippy::unused_unit,
-        reason = "Verus attaches the wake receipt to the unit return"
-    )]
-    #[verus_spec(_ =>
-        with -> wake: Ghost<WakeReceipt>
-        ensures
-            wake@.drain().owner() == *self,
-            wake@.notified() == wake@.drain().before(),
-            wake@.drain().unique_threads(),
-    )]
-    pub fn wake_all(&self) {
-        let (entries, drain, pending) = {
-            let (mut held, _) = self.threads.lock_observed();
-            Registrations::take_locked(self, &mut held)
-        };
-        let _wake = Registrations::wake(entries, drain, pending);
-        proof_with! { |= _wake }
-        ()
-    }
-
     /// Parks the calling thread until `done()` returns `true`.
     ///
     /// Releases this wait's registration on return or unwind.
@@ -162,10 +135,9 @@ impl Waiters {
         verifier::loop_isolation(false),
         verifier::exec_allows_no_decreases_clause
     )]
-    pub fn park_until(&self, mut done: impl FnMut() -> bool) {
+    pub fn park_until(&self, done: impl FnMut() -> bool) {
         proof_decl! { let ghost initial = done; }
-        let (next, ready, _observed) = evaluate(done);
-        done = next;
+        let (mut done, ready, _observed) = Callback::new(done).evaluate();
         if ready {
             return {
                 proof_with! { |= _observed }
@@ -175,11 +147,11 @@ impl Waiters {
         let mut guard = WaiterGuard::new(self);
         proof_decl! { let ghost mut attempt = 0nat; }
         let _completed = verus_exec_expr! { loop
-            invariant done == initial, done.requires(()),
+            invariant done.function() == initial, done.function().requires(()),
                 attempt > 0 ==> guard.generation().is_some(),
         {
             proof { attempt = attempt + 1; }
-            let (_, registered) = guard.register(Ghost(attempt));
+            let registered = guard.register(&done, Ghost(attempt));
             let (next, ready, _observed, checked) = evaluate_registered(done, registered);
             done = next;
             if ready {
@@ -190,8 +162,8 @@ impl Waiters {
             if !registered {
                 continue;
             }
-            park(&guard, Ghost(attempt), permit);
-            let (next, ready, _observed) = evaluate(done);
+            park(&guard, &done, Ghost(attempt), permit);
+            let (next, ready, _observed) = done.evaluate();
             done = next;
             if ready {
                 break _observed;
@@ -222,10 +194,9 @@ impl Waiters {
         verifier::loop_isolation(false),
         verifier::exec_allows_no_decreases_clause
     )]
-    pub fn park_until_deadline(&self, deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+    pub fn park_until_deadline(&self, deadline: Instant, done: impl FnMut() -> bool) -> bool {
         proof_decl! { let ghost initial = done; }
-        let (next, ready, _observed) = evaluate(done);
-        done = next;
+        let (mut done, ready, _observed) = Callback::new(done).evaluate();
         if ready {
             proof_decl! { let ghost outcome = Ok(_observed@); }
             return {
@@ -244,11 +215,11 @@ impl Waiters {
         let mut guard = WaiterGuard::new(self);
         proof_decl! { let ghost mut attempt = 0nat; }
         let (found, _outcome) = verus_exec_expr! { loop
-            invariant done == initial, done.requires(()),
+            invariant done.function() == initial, done.function().requires(()),
                 attempt > 0 ==> guard.generation().is_some(),
         {
             proof { attempt = attempt + 1; }
-            let (_, registered) = guard.register(Ghost(attempt));
+            let registered = guard.register(&done, Ghost(attempt));
             let (next, ready, _observed, checked) = evaluate_registered(done, registered);
             done = next;
             if ready {
@@ -262,8 +233,8 @@ impl Waiters {
             if !registered {
                 continue;
             }
-            park_timeout(left, &guard, Ghost(attempt), permit);
-            let (next, ready, _observed) = evaluate(done);
+            park_timeout(left, &guard, &done, Ghost(attempt), permit);
+            let (next, ready, _observed) = done.evaluate();
             done = next;
             if ready {
                 break (true, Ghost(Ok(_observed@)));

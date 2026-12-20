@@ -151,6 +151,8 @@ impl<T> LifecycleMutex<T> {
     #[verus_spec(returned =>
         with -> receipt: Ghost<LockCall<std::sync::Mutex<T>, LockResult<&'a mut T>>>
         ensures receipt@.lock() == *old(self).primitive(), *returned == *recovered(receipt@.outcome()),
+            *returned == old(self).owner_value(),
+            *final(returned) == final(self).owner_value(),
             receipt@.access() == Some(GrantedAccess::Owner),
     )]
     #[allow(
@@ -168,6 +170,7 @@ impl<T> LifecycleMutex<T> {
     #[verus_spec(returned =>
         with -> receipt: Ghost<LockCall<std::sync::Mutex<T>, LockResult<T>>>
         ensures receipt@.lock() == *self.primitive(), returned == recovered(receipt@.outcome()),
+            returned == self.owner_value(),
             receipt@.access() == Some(GrantedAccess::Owner),
     )]
     pub fn into_inner(self) -> T {
@@ -216,6 +219,8 @@ impl<T> LifecycleRwLock<T> {
     #[verus_spec(returned =>
         with -> receipt: Ghost<LockCall<std::sync::RwLock<T>, LockResult<&'a mut T>>>
         ensures receipt@.lock() == *old(self).primitive(), *returned == *recovered(receipt@.outcome()),
+            *returned == old(self).owner_value(),
+            *final(returned) == final(self).owner_value(),
             receipt@.access() == Some(GrantedAccess::Owner),
     )]
     #[allow(
@@ -233,6 +238,7 @@ impl<T> LifecycleRwLock<T> {
     #[verus_spec(returned =>
         with -> receipt: Ghost<LockCall<std::sync::RwLock<T>, LockResult<T>>>
         ensures receipt@.lock() == *self.primitive(), returned == recovered(receipt@.outcome()),
+            returned == self.owner_value(),
             receipt@.access() == Some(GrantedAccess::Owner),
     )]
     pub fn into_inner(self) -> T {

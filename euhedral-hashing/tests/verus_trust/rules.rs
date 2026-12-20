@@ -122,6 +122,15 @@ pub(super) fn proven_problems(
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
     let mut problems = Vec::new();
+    if path == "euhedral-data-structures/src/sync/waiters/registrations.rs"
+        && !single_wake_entry(tokens)
+    {
+        problems.push((
+            1,
+            "waiter wake entry: wake_all must acquire and consume exactly one list lease"
+                .to_owned(),
+        ));
+    }
     let mut add = |at: usize, rule: &str, what: String| {
         problems.push((tokens[at].line, format!("{rule}: {what}")));
     };
@@ -244,6 +253,29 @@ pub(super) fn proven_problems(
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
+}
+
+/// A public wake has one checked acquisition and one consuming transition.
+fn single_wake_entry(tokens: &[Token]) -> bool {
+    let expected = super::tokens::tokens(
+        "pub fn wake_all(&self) { let _wake = LockedList::acquire(self).wake_all(); proof_with! { |= _wake } () }",
+    );
+    let mut entries = tokens.windows(3).enumerate().filter(|(_, window)| {
+        window
+            .iter()
+            .map(|token| token.text.as_str())
+            .eq(["pub", "fn", "wake_all"])
+    });
+    let Some((start, _)) = entries.next() else {
+        return false;
+    };
+    entries.next().is_none()
+        && implementation_item(tokens, start, &["impl", "Waiters", "{"])
+        && tokens[start..]
+            .iter()
+            .take(expected.len())
+            .map(|token| &token.text)
+            .eq(expected.iter().map(|token| &token.text))
 }
 
 /// The two parks can wait indefinitely. Every other verified executable loop needs a bound.

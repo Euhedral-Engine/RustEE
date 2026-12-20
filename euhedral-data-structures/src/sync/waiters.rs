@@ -125,12 +125,15 @@ impl DeadlineObservation {
 }
 
 #[verifier::external_body]
-fn park(
+#[inline]
+fn park<F: FnMut() -> bool>(
     _guard: &WaiterGuard<'_>,
+    _callback: &attempt::Callback<F>,
     Ghost(index): Ghost<nat>,
     Tracked(ready): Tracked<attempt::ParkPermission>,
 )
     requires ready.for_guard(_guard), ready.index() == index, ready.untimed(),
+        ready.callback_revision() == _callback.revision(),
 {
     #[allow(
         clippy::disallowed_methods,
@@ -140,13 +143,16 @@ fn park(
 }
 
 #[verifier::external_body]
-fn park_timeout(
+#[inline]
+fn park_timeout<F: FnMut() -> bool>(
     left: Duration,
     _guard: &WaiterGuard<'_>,
+    _callback: &attempt::Callback<F>,
     Ghost(index): Ghost<nat>,
     Tracked(ready): Tracked<attempt::ParkPermission>,
 )
     requires ready.for_guard(_guard), ready.index() == index, ready.remaining() == Some(left),
+        ready.callback_revision() == _callback.revision(),
 {
     #[allow(
         clippy::disallowed_methods,

@@ -295,6 +295,47 @@ fn only_the_owned_write_transition_can_name_its_final_mutable_argument() {
 }
 
 #[test]
+fn a_wake_call_consumes_exactly_one_acquired_list() {
+    let check_wake = |body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: "euhedral-data-structures/src/sync/waiters/registrations.rs".to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let acquisition = "let _wake = LockedList::acquire(self).wake_all();";
+    let method =
+        format!("pub fn wake_all(&self) {{ {acquisition} proof_with! {{ |= _wake }} () }}");
+    let waiters = format!("impl Waiters {{ {method} }}");
+    assert!(check_wake(&waiters).is_empty());
+    for changed in [
+        method.clone(),
+        waiters.replace("Waiters", "Other"),
+        waiters.replace("pub fn wake_all", "pub fn wake_other"),
+        waiters.replace(
+            acquisition,
+            &format!("let _first = LockedList::acquire(self).wake_all(); {acquisition}"),
+        ),
+        waiters.replace(
+            acquisition,
+            &format!("{acquisition} LockedList::acquire(self).wake_all();"),
+        ),
+        waiters.replace(".wake_all();", ".drain();"),
+        format!("impl Waiters {{ {method} {method} }}"),
+    ] {
+        assert!(
+            names(&check_wake(&changed), "waiter wake entry"),
+            "{changed}"
+        );
+    }
+}
+
+#[test]
 fn only_the_waiter_parking_methods_may_verify_without_a_loop_bound() {
     let check_wait = |path: &str, body: &str| {
         check(
