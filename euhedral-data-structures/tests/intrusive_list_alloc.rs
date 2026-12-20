@@ -51,15 +51,15 @@ fn list_operations_reuse_their_constructed_identities_without_allocating() {
     assert!(original.move_to_front(&mut nodes[..], 0, |link| link));
     assert!(original.move_to_back(&mut nodes[..], 0, |link| link));
 
-    receiver.append(&mut original, &mut nodes[..], |link| link);
+    assert!(receiver.append(&mut original, &mut nodes[..], |link| link));
     assert!(original.is_empty());
     assert_eq!(receiver.front(), Some(1));
     assert!(other.push_back(&mut nodes[..], 2, |link| link));
-    receiver.append(&mut other, &mut nodes[..], |link| link);
+    assert!(receiver.append(&mut other, &mut nodes[..], |link| link));
     assert!(other.is_empty());
     assert_eq!(receiver.back(), Some(2));
     assert!(receiver.unlink(&mut nodes[..], 0, |link| link));
-    receiver.clear(&mut nodes[..], |link| link);
+    assert!(receiver.clear(&mut nodes[..], |link| link));
     assert!(receiver.is_empty());
 
     assert!(receiver.push_back(&mut nodes[..], 0, |link| link));
