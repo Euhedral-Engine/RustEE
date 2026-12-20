@@ -124,6 +124,27 @@ impl<T: Copy, G, Pred: Predicate<(T, G)>> NamespacedCell<T, G, Pred> {
         (NamespacedCell { pcell, perm_inv: Tracked(perm_inv) }, Tracked(handle))
     }
 
+    /// Reads the value without moving the ghost state out of the cell.
+    pub fn get(&self, Tracked(handle): Tracked<&GhostVar<(T, G)>>) -> (value: T)
+        requires
+            handle.id() == self.handle_id(),
+        ensures
+            value == handle@.0,
+            self.predicate().predicate(handle@),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        let value;
+        open_local_invariant!(self.perm_inv.borrow() => v => {
+            proof { v.2.agree(handle); }
+            value = *self.pcell.borrow(Tracked(&v.0));
+        });
+        value
+    }
+
     /// Puts `value` and `ghost` in the cell and returns the value and ghost state it held.
     pub fn replace(&self, value: T, Tracked(ghost): Tracked<G>, Tracked(handle): Tracked<&mut GhostVar<(T, G)>>) -> (prev: (
         T,
