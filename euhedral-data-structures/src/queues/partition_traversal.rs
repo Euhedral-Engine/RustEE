@@ -10,8 +10,9 @@ use vstd::prelude::*;
 verus! {
 
 pub type PartitionEvent<P> = (P, u64, u64);
-pub(crate) type PartitionResult<P> = (u64, Ghost<PartitionEvent<P>>);
-type TraversalResult<P> = (u64, Ghost<Seq<(usize, PartitionEvent<P>)>>);
+pub(crate) type PartitionResult<P, C> = (u64, Ghost<PartitionEvent<P>>, Ghost<(C, C)>);
+pub type DrainTrace<P, C> = (Seq<(usize, PartitionEvent<P>)>, Seq<(C, C)>);
+type TraversalResult<P, C> = (u64, Ghost<DrainTrace<P, C>>);
 
 pub open spec fn drain_visits<P>(
     visits: Seq<(usize, PartitionEvent<P>)>,
@@ -44,17 +45,36 @@ pub open spec fn visits_select<P>(
     }
 }
 
+pub open spec fn callback_handoffs<C>(states: Seq<(C, C)>, initial: C, current: C) -> bool {
+    &&& if states.len() == 0 {
+        current == initial
+    } else {
+        states[0].0 == initial && states.last().1 == current
+    }
+    &&& forall|i: int| 1 <= i < states.len() ==> {
+        let state = #[trigger] states[i];
+        state.0 == states[i - 1].1
+    }
+}
+
+pub open spec fn initial_callbacks<C>(states: Seq<(C, C)>, initial: C) -> bool {
+    states.len() > 0 ==> states[0].0 == initial
+}
+
 pub(crate) trait PartitionDrain {
     type Partition;
+    type Callbacks;
 
     spec fn partitions(&self) -> Seq<Self::Partition>;
+    spec fn callbacks(&self) -> Self::Callbacks;
 
     fn take_partition(&mut self, partition: usize, limit: u64)
-        -> ((count, observation): PartitionResult<Self::Partition>)
+        -> ((count, observation, callbacks): PartitionResult<Self::Partition, Self::Callbacks>)
         requires partition < old(self).partitions().len(),
         ensures
             final(self).partitions() == old(self).partitions(),
             observation@ == (old(self).partitions()[partition as int], limit, count),
+            callbacks@ == (old(self).callbacks(), final(self).callbacks()),
             count <= limit;
 }
 
@@ -64,13 +84,15 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     partitions: usize,
     start_partition: usize,
     limit: u64,
-) -> ((total, trace): TraversalResult<D::Partition>)
+) -> ((total, trace): TraversalResult<D::Partition, D::Callbacks>)
     requires partitions > 0, partitions == old(drain).partitions().len(),
     ensures
-        drain_visits(trace@, partitions, start_partition % partitions, limit, total),
-        visits_select(trace@, old(drain).partitions()),
+        drain_visits(trace@.0, partitions, start_partition % partitions, limit, total),
+        visits_select(trace@.0, old(drain).partitions()),
         final(drain).partitions() == old(drain).partitions(),
-        trace@.len() == partitions || total == limit,
+        trace@.0.len() == partitions || total == limit,
+        trace@.1.len() == trace@.0.len(),
+        callback_handoffs(trace@.1, old(drain).callbacks(), final(drain).callbacks()),
 {
     let start = start_partition % partitions;
     let mut index = start;
@@ -78,6 +100,8 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
     let mut total = 0;
     let ghost configured = drain.partitions();
     let ghost mut visits = Seq::<(usize, PartitionEvent<D::Partition>)>::empty();
+    let ghost initial = drain.callbacks();
+    let ghost mut callbacks = Seq::<(D::Callbacks, D::Callbacks)>::empty();
     proof {
         lemma_small_mod(start as nat, partitions as nat);
     }
@@ -93,19 +117,23 @@ pub(crate) fn drain_partitions<D: PartitionDrain>(
             configured == old(drain).partitions(),
             configured.len() == partitions,
             visits_select(visits, configured),
+            initial == old(drain).callbacks(),
+            callbacks.len() == visits.len(),
+            callback_handoffs(callbacks, initial, drain.callbacks()),
         decreases partitions - visited,
     {
         let remaining = limit - total;
-        let (count, Ghost(observation)) = drain.take_partition(index, remaining);
+        let (count, Ghost(observation), Ghost(states)) = drain.take_partition(index, remaining);
         proof {
             visits = visits.push((index, observation));
+            callbacks = callbacks.push(states);
             lemma_add_mod_noop_right(1, start as int + visited as int, partitions as int);
         }
         total += count;
         index = (index + 1) % partitions;
         visited += 1;
     }
-    (total, Ghost(visits))
+    (total, Ghost((visits, callbacks)))
 }
 
 } // verus!

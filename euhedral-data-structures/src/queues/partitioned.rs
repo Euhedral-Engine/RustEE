@@ -80,27 +80,6 @@ impl<T, S: SlotStorage<T>> Clone for PartitionedProducer<T, Multi, S> {
     }
 }
 
-macro_rules! partitioned_consumer {
-    ($role:ty, $recv:ty) => {
-        impl<T, S: SlotStorage<T>> PartitionedConsumer<T, $role, S> {
-            /// Hands up to `limit` elements to `consume`, partition by partition, and returns how many.
-            #[inline]
-            pub fn drain(self: $recv, consume: impl FnMut(T), limit: u64) -> u64 {
-                self.drain_while(consume, |_| false, limit)
-            }
-
-            /// [`drain`](Self::drain) without a limit.
-            #[inline]
-            pub fn drain_all(self: $recv, consume: impl FnMut(T)) -> u64 {
-                self.drain(consume, u64::MAX)
-            }
-        }
-    };
-}
-
-partitioned_consumer!(Single, &mut Self);
-partitioned_consumer!(Multi, &Self);
-
 impl<T, S: SlotStorage<T>> PartitionedConsumer<T, Single, S> {
     /// Removes every published element of every partition.
     pub fn clear(&mut self) {

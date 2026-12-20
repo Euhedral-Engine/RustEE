@@ -54,7 +54,7 @@ pub struct ExMulti(Multi);
 #[verifier::reject_recursive_types(S)]
 pub struct ExConsumer<T, C: Role, S: SlotStorage<T>>(Consumer<T, C, S>);
 
-type ObservedDrain<P, C, F> = (u64, Ghost<PartitionEvent<P>>, Ghost<(C, F)>);
+type ObservedDrain<P, C, F> = (u64, Ghost<PartitionEvent<P>>, Ghost<((C, F), (C, F))>);
 type ObservedPoll<T, P> = (Option<T>, Ghost<(P, Option<T>)>);
 
 #[verifier::external_body]
@@ -67,14 +67,14 @@ pub(super) fn drain_single<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> bo
 ) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Single, S>, C, F>)
     ensures
         observation@ == (*old(consumer), limit, count),
-        callbacks@ == (*old(consume), *old(stop)),
+        callbacks@ == ((*old(consume), *old(stop)), (*final(consume), *final(stop))),
         *final(consumer) == *old(consumer),
         count <= limit,
 {
     let ghost selected = *consumer;
     let ghost supplied = (*consume, *stop);
     let count = consumer.drain_while(consume, stop, limit);
-    (count, Ghost((selected, limit, count)), Ghost(supplied))
+    (count, Ghost((selected, limit, count)), Ghost((supplied, (*consume, *stop))))
 }
 
 #[verifier::external_body]
@@ -87,13 +87,13 @@ pub(super) fn drain_multi<T, S: SlotStorage<T>, C: FnMut(T), F: FnMut(&T) -> boo
 ) -> ((count, observation, callbacks): ObservedDrain<Consumer<T, Multi, S>, C, F>)
     ensures
         observation@ == (*consumer, limit, count),
-        callbacks@ == (*old(consume), *old(stop)),
+        callbacks@ == ((*old(consume), *old(stop)), (*final(consume), *final(stop))),
         count <= limit,
 {
     let ghost selected = *consumer;
     let ghost supplied = (*consume, *stop);
     let count = consumer.drain_while(consume, stop, limit);
-    (count, Ghost((selected, limit, count)), Ghost(supplied))
+    (count, Ghost((selected, limit, count)), Ghost((supplied, (*consume, *stop))))
 }
 
 #[verifier::external_body]

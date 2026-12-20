@@ -146,7 +146,7 @@ macro_rules! partition_access {
                 let (count, Ghost(event), Ghost(callbacks)) =
                     $drain(&$($borrow)? self.consumers[index], &mut consume, &mut stop, limit);
                 proof { self.consumer_view(); }
-                (Some(count), Ghost(Some((index, event, callbacks.0, callbacks.1))))
+                (Some(count), Ghost(Some((index, event, callbacks.0.0, callbacks.0.1))))
             }
         }
         } // verus!

@@ -208,7 +208,9 @@ each partition, never adds more than the caller's limit, and stops when the
 budget is spent or every partition has been visited. The
 [single- and multi-consumer adapters](src/queues/partitioned/drains.rs)
 prove that each observation records the particular consumer selected,
-the budget it received, and the count it returned. They use the
+the budget it received, and the count it returned. The callback trace
+starts with the supplied callbacks and passes the resulting callback
+state to the next partition. They use the
 [concurrent queue dependency](src/queues/partitioned/trusted.rs).
 
 A [targeted drain](src/queues/partitioned/targeted.rs) records the actual
