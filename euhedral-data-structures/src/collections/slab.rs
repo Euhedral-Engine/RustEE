@@ -6,15 +6,18 @@ use std::mem::replace;
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use super::vec_support::allocated_capacity;
+use super::vec_support::{
+    vec_clear, vec_get_mut, vec_push_reserved, vec_try_reserve, vec_with_capacity,
+};
+#[cfg(verus_keep_ghost)]
 use super::verus::index_pool::room_to_release;
 #[cfg(verus_keep_ghost)]
 use super::verus::slab::{coherent, inserted, removed};
-use std_glue::vec_capacity;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::vec::axiom_spec_len;
 
 mod iterators;
-mod std_glue;
 
 pub use iterators::{SlabDrain, SlabIter, SlabIterMut};
 
@@ -33,9 +36,8 @@ pub(super) enum Slot<T> {
 /// and indexed access.
 ///
 /// Vacant slots form an intrusive LIFO free list stored inside the `Slot<T>` enum itself, avoiding
-/// a second backing allocation. Once the slab reaches its high-water mark (or is preallocated with
-/// [`with_capacity`](Self::with_capacity)), steady-state inserts and removes perform zero heap
-/// allocations.
+/// a second backing allocation. Inserting and removing never allocate. Allocate slots with
+/// [`with_capacity`](Self::with_capacity) or add them with [`reserve`](Self::reserve).
 ///
 /// # Complexity
 ///
@@ -46,12 +48,73 @@ pub(super) enum Slot<T> {
 ///   [`clear`](Self::clear): `O(high_water)`.
 ///
 /// Plain single-owner structure: all mutations require `&mut self`.
-#[derive(Clone)]
 pub struct Slab<T> {
     slots: Vec<Slot<T>>,
     free_head: usize,
     len: usize,
+    capacity: usize,
     vacancies: Ghost<Seq<usize>>,
+}
+
+impl<T: Clone> Clone for Slab<T> {
+    fn clone(&self) -> (copy: Self)
+        ensures
+            self.well_formed() ==> copy.well_formed(),
+            copy.reserved_slots() == self.reserved_slots(),
+            copy.size() == self.size(),
+            copy.vacancy_order() == self.vacancy_order(),
+            copy.slots_model().len() == self.slots_model().len(),
+    {
+        let len = self.slots.len();
+        let capacity = self.capacity.max(len);
+        let mut slots = vec_with_capacity(capacity);
+        let mut index = 0;
+        while index < len
+            invariant
+                index == slots@.len(),
+                len == self.slots@.len(),
+                index <= len <= capacity <= allocated_capacity(slots),
+                forall|i: int| 0 <= i < index ==> {
+                    let copied = #[trigger] slots@[i];
+                    match self.slots@[i] {
+                        Slot::Vacant { next_free } => copied == Slot::<T>::Vacant { next_free },
+                        Slot::Occupied(_) => copied is Occupied,
+                    }
+                },
+            decreases len - index,
+        {
+            let slot = match &self.slots[index] {
+                Slot::Vacant { next_free } => Slot::Vacant { next_free: *next_free },
+                Slot::Occupied(value) => Slot::Occupied(value.clone()),
+            };
+            vec_push_reserved(&mut slots, slot);
+            index += 1;
+        }
+        let copy = Self {
+            slots,
+            free_head: self.free_head,
+            len: self.len,
+            capacity: self.capacity,
+            vacancies: self.vacancies,
+        };
+        proof {
+            if self.well_formed() {
+                let free = self.vacancies@;
+                assert forall|i: int| 0 <= i < free.len() implies {
+                    let slot = #[trigger] free[i];
+                    slot < copy.slots@.len()
+                        && copy.slots@[slot as int] == Slot::<T>::Vacant { next_free: super::verus::slab::next_free(free, i) }
+                } by {
+                    assert(copy.slots@[free[i] as int] == self.slots@[free[i] as int]);
+                }
+                assert forall|i: int| 0 <= i < copy.slots@.len() && (#[trigger] copy.slots@[i]) is Vacant
+                    implies free.contains(i as usize) by {
+                    assert(self.slots@[i] is Vacant);
+                }
+            }
+        }
+        copy
+    }
 }
 
 impl<T> Default for Slab<T> {
@@ -80,41 +143,57 @@ impl<T> Slab<T> {
         if self.free_head == NONE { self.slots@.len() as usize } else { self.free_head }
     }
 
+    pub closed spec fn reserved_slots(&self) -> usize {
+        self.capacity
+    }
+
+    pub closed spec fn has_insert_room(&self) -> bool {
+        self.size() < self.reserved_slots()
+    }
+
     pub closed spec fn well_formed(&self) -> bool {
-        coherent(self.slots@, self.vacancies@, self.len, self.free_head)
+        &&& coherent(self.slots@, self.vacancies@, self.len, self.free_head)
+        &&& self.slots@.len() <= self.capacity <= allocated_capacity(self.slots)
     }
 
     // Synchronizes the erased free-list model for the runtime iterator implementation.
     fn clear_vacant_slots(&mut self)
         ensures
             final(self).vacancy_order().len() == 0,
-            final(self).slots@ == old(self).slots@,
+            final(self).slots == old(self).slots,
             final(self).len == old(self).len,
             final(self).free_head == old(self).free_head,
+            final(self).reserved_slots() == old(self).reserved_slots(),
     {
         self.vacancies = Ghost(Seq::empty());
     }
 
-    /// Creates an empty slab without preallocating.
+    /// Creates an empty slab. Call [`reserve`](Self::reserve) before inserting.
     pub fn new() -> (slab: Self)
-        ensures slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0,
+        ensures
+            slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0,
+            slab.reserved_slots() == 0,
     {
         Self {
             slots: Vec::new(),
             free_head: NONE,
             len: 0,
+            capacity: 0,
             vacancies: Ghost(Seq::empty()),
         }
     }
 
-    /// Creates an empty slab with capacity for at least `capacity` slots without reallocating.
+    /// Creates an empty slab with exactly `capacity` slots available for insertion.
     pub fn with_capacity(capacity: usize) -> (slab: Self)
-        ensures slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0,
+        ensures
+            slab.well_formed(), slab.slots_model().len() == 0, slab.size() == 0,
+            slab.reserved_slots() == capacity,
     {
         Self {
-            slots: Vec::with_capacity(capacity),
+            slots: vec_with_capacity(capacity),
             free_head: NONE,
             len: 0,
+            capacity,
             vacancies: Ghost(Seq::empty()),
         }
     }
@@ -135,12 +214,12 @@ impl<T> Slab<T> {
         self.len == 0
     }
 
-    /// Returns the total number of slots the backing vector can hold without reallocating.
+    /// Returns the total number of occupied and available slots.
     #[inline]
     pub fn capacity(&self) -> (capacity: usize)
-        ensures capacity >= self.slots_model().len(),
+        ensures capacity == self.reserved_slots(),
     {
-        vec_capacity(&self.slots)
+        self.capacity
     }
 
     /// Reserves capacity for at least `additional` more elements to be inserted without
@@ -154,19 +233,27 @@ impl<T> Slab<T> {
             final(self).slots_model() == old(self).slots_model(),
             final(self).size() == old(self).size(),
             final(self).vacancy_order() == old(self).vacancy_order(),
+            final(self).reserved_slots() >= old(self).reserved_slots(),
+            result.is_ok() ==> final(self).reserved_slots()
+                == if old(self).reserved_slots() >= old(self).size() + additional {
+                    old(self).reserved_slots()
+                } else {
+                    (old(self).size() + additional) as usize
+                },
+            result.is_err() ==> final(self).reserved_slots() == old(self).reserved_slots(),
     {
-        let vacant = self.slots.len() - self.len;
-        if additional <= vacant {
+        if additional <= self.capacity() - self.len {
             return Ok(());
         }
-        let result = self.slots.try_reserve(additional - vacant);
-        proof {
-            assert(self.slots@ == old(self).slots@);
+        let vacant = self.slots.len() - self.len;
+        let result = vec_try_reserve(&mut self.slots, additional - vacant);
+        if result.is_ok() {
+            self.capacity = self.len + additional;
         }
         result
     }
 
-    /// Returns the slot index that the next [`insert`](Self::insert) will assign.
+    /// Returns the slot index that the next successful [`insert`](Self::insert) will assign.
     #[inline]
     pub fn next_index(&self) -> (index: usize)
         ensures index == self.next_slot(),
@@ -178,57 +265,84 @@ impl<T> Slab<T> {
         }
     }
 
-    /// Inserts `value` into a vacant slot (or appends a new slot) and returns its stable index.
     #[inline]
-    pub fn insert(&mut self, value: T) -> (index: usize)
+    fn can_insert(&self) -> (room: bool)
+        requires self.well_formed(),
+        ensures room == self.has_insert_room(),
+    {
+        self.len < self.capacity
+    }
+
+    /// Inserts `value` into a vacant or reserved slot and returns its stable index.
+    ///
+    /// Returns `Err(value)` unchanged if all reserved slots are occupied.
+    #[inline]
+    pub fn insert(&mut self, value: T) -> (result: Result<usize, T>)
         requires old(self).well_formed(),
         ensures
             final(self).well_formed(),
-            final(self).size() == old(self).size() + 1,
-            index == old(self).next_slot(),
-            if index == old(self).slots_model().len() {
-                final(self).slots_model() == old(self).slots_model().push(Some(value))
-            } else {
-                final(self).slots_model() == old(self).slots_model().update(index as int, Some(value))
+            final(self).reserved_slots() == old(self).reserved_slots(),
+            result.is_ok() == old(self).has_insert_room(),
+            match result {
+                Ok(index) => final(self).size() == old(self).size() + 1
+                    && index == old(self).next_slot()
+                    && final(self).slots_model() == if index == old(self).slots_model().len() {
+                        old(self).slots_model().push(Some(value))
+                    } else {
+                        old(self).slots_model().update(index as int, Some(value))
+                    },
+                Err(refused) => refused == value && *final(self) == *old(self),
             },
     {
+        if !self.can_insert() {
+            return Err(value);
+        }
         let index = self.next_index();
         self.insert_at_next(index, value);
-        index
+        Ok(index)
     }
 
     /// Constructs a value knowing the slot index it will occupy and inserts it.
     ///
-    /// If `f` panics, the slab is left unchanged.
+    /// Returns the uncalled closure if all reserved slots are occupied. If `f` panics,
+    /// the slab is left unchanged.
     #[inline]
-    pub fn insert_with<F>(&mut self, f: F) -> (index: usize)
+    pub fn insert_with<F>(&mut self, f: F) -> (result: Result<usize, F>)
         where F: FnOnce(usize) -> T,
         requires
             old(self).well_formed(),
-            call_requires(f, (old(self).next_slot(),)),
+            old(self).has_insert_room() ==> call_requires(f, (old(self).next_slot(),)),
         ensures
             final(self).well_formed(),
-            final(self).size() == old(self).size() + 1,
-            index == old(self).next_slot(),
-            call_ensures(f, (index,), final(self).slots_model()[index as int].unwrap()),
-            if index == old(self).slots_model().len() {
-                final(self).slots_model() == old(self).slots_model().push(final(self).slots_model()[index as int])
-            } else {
-                final(self).slots_model() == old(self).slots_model().update(
-                    index as int, final(self).slots_model()[index as int])
+            final(self).reserved_slots() == old(self).reserved_slots(),
+            result.is_ok() == old(self).has_insert_room(),
+            match result {
+                Ok(index) => final(self).size() == old(self).size() + 1
+                    && index == old(self).next_slot()
+                    && call_ensures(f, (index,), final(self).slots_model()[index as int].unwrap())
+                    && final(self).slots_model() == if index == old(self).slots_model().len() {
+                        old(self).slots_model().push(final(self).slots_model()[index as int])
+                    } else {
+                        old(self).slots_model().update(index as int, final(self).slots_model()[index as int])
+                    },
+                Err(refused) => refused == f && *final(self) == *old(self),
             },
     {
+        if !self.can_insert() {
+            return Err(f);
+        }
         let index = self.next_index();
         let value = f(index);
         self.insert_at_next(index, value);
-        index
+        Ok(index)
     }
 
     #[inline]
     fn insert_at_next(&mut self, index: usize, value: T)
-        requires old(self).well_formed(), index == old(self).next_slot(),
+        requires old(self).well_formed(), old(self).has_insert_room(), index == old(self).next_slot(),
         ensures
             final(self).well_formed(),
+            final(self).reserved_slots() == old(self).reserved_slots(),
             final(self).size() == old(self).size() + 1,
             if index == old(self).slots_model().len() {
                 final(self).slots_model() == old(self).slots_model().push(Some(value))
@@ -249,14 +363,14 @@ impl<T> Slab<T> {
                 assert(vacancies.len() > 0);
                 assert(before[index as int] is Vacant);
             }
-            let previous = replace(&mut self.slots[index], Slot::Occupied(value));
+            let previous = replace(vec_get_mut(&mut self.slots, index), Slot::Occupied(value));
             match previous {
                 Slot::Vacant { next_free } => self.free_head = next_free,
                 Slot::Occupied(_) => unreachable!("free list pointed to an occupied slot"),
             }
             self.vacancies = Ghost(vacancies.skip(1));
         } else {
-            self.slots.push(Slot::Occupied(value));
+            vec_push_reserved(&mut self.slots, Slot::Occupied(value));
         }
         proof {
             axiom_spec_len(&self.slots);
@@ -298,7 +412,7 @@ impl<T> Slab<T> {
         if index >= count {
             return None;
         }
-        let slot = &mut self.slots[index];
+        let slot = vec_get_mut(&mut self.slots, index);
         if matches!(slot, Slot::Vacant { .. }) {
             return None;
         }
@@ -364,7 +478,7 @@ impl<T> Slab<T> {
         if index >= self.slots.len() {
             return None;
         }
-        match &mut self.slots[index] {
+        match vec_get_mut(&mut self.slots, index) {
             Slot::Occupied(value) => Some(value),
             Slot::Vacant { .. } => None,
         }
@@ -381,12 +495,17 @@ impl<T> Slab<T> {
     /// Drops all occupied values and resets the slab to empty while keeping its allocated
     /// capacity.
     pub fn clear(&mut self)
-        ensures final(self).well_formed(), final(self).slots_model().len() == 0, final(self).size() == 0,
+        requires old(self).well_formed(),
+        ensures
+            final(self).well_formed(),
+            final(self).slots_model().len() == 0,
+            final(self).size() == 0,
+            final(self).reserved_slots() == old(self).reserved_slots(),
     {
         self.free_head = NONE;
         self.len = 0;
         self.clear_vacant_slots();
-        self.slots.clear();
+        vec_clear(&mut self.slots);
     }
 
 }

@@ -210,15 +210,16 @@ queue proofs.
 The [slab](src/collections/slab.rs) proves that each live value keeps its index
 until removal. Empty slots form a LIFO sequence with no duplicates, and that
 sequence agrees with the physical links. A successful insertion reuses its
-head or appends a new slot. A checked lookup returns the corresponding value
+head or uses a reserved slot. A full slab returns the value or the uncalled
+constructor and keeps its capacity. A checked lookup returns the corresponding value
 or reports absence. Mutable access can change only the returned value.
 Reserve preserves the values and vacancy order, and clear leaves no live
 slots.
 
 The [free-list proofs](src/collections/verus/slab.rs) use Verus's vector
 sequence model and the [Rust replacement contract](src/collections/verus/std_specs.rs).
-The [capacity adapter](src/collections/slab/std_glue.rs) uses the standard
-allocator's capacity. Runtime tests cover allocation reuse, destructor
+The [vector capacity boundary](src/collections/vec_support.rs) specifies
+reservation and storage-preserving vector updates. Runtime tests cover allocation reuse, destructor
 unwinding, and operations of the [slab iterators](src/collections/slab/iterators.rs).
 
 ## U32SlotMap

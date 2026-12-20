@@ -17,10 +17,10 @@ impl Node {
 #[test]
 fn push_pop_unlink_and_double_ended_iter_over_slab() {
     let mut slab = Slab::with_capacity(8);
-    let a = slab.insert(Node::new());
-    let b = slab.insert(Node::new());
-    let c = slab.insert(Node::new());
-    let d = slab.insert(Node::new());
+    let a = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b = slab.insert(Node::new()).ok().expect("reserved slot");
+    let c = slab.insert(Node::new()).ok().expect("reserved slot");
+    let d = slab.insert(Node::new()).ok().expect("reserved slot");
 
     let mut list = ListHead::new();
     assert!(list.is_empty());
@@ -66,9 +66,9 @@ fn push_pop_unlink_and_double_ended_iter_over_slab() {
 #[test]
 fn move_to_back_and_move_to_front_support_lru_order() {
     let mut slab = Slab::with_capacity(4);
-    let a = slab.insert(Node::new());
-    let b = slab.insert(Node::new());
-    let c = slab.insert(Node::new());
+    let a = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b = slab.insert(Node::new()).ok().expect("reserved slot");
+    let c = slab.insert(Node::new()).ok().expect("reserved slot");
 
     let mut lru = ListHead::new();
     assert!(lru.push_back(&mut slab, a, |n| &mut n.primary));
@@ -97,7 +97,7 @@ fn move_to_back_and_move_to_front_support_lru_order() {
     );
 
     // Moving an unlinked node returns false without corrupting the list.
-    let d = slab.insert(Node::new());
+    let d = slab.insert(Node::new()).ok().expect("reserved slot");
     assert!(!lru.move_to_back(&mut slab, d, |n| &mut n.primary));
     assert!(!lru.move_to_front(&mut slab, d, |n| &mut n.primary));
     assert_eq!(
@@ -109,9 +109,9 @@ fn move_to_back_and_move_to_front_support_lru_order() {
 #[test]
 fn guards_refuse_double_push_vacant_slots_and_cross_list_boundary_unlinks() {
     let mut slab = Slab::with_capacity(4);
-    let a = slab.insert(Node::new());
-    let b = slab.insert(Node::new());
-    let vacant = slab.insert(Node::new());
+    let a = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b = slab.insert(Node::new()).ok().expect("reserved slot");
+    let vacant = slab.insert(Node::new()).ok().expect("reserved slot");
     slab.remove(vacant);
 
     let mut list_a = ListHead::new();
@@ -188,12 +188,12 @@ fn multiple_independent_links_and_append_work_over_vec_and_slice() {
 #[test]
 fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
     let mut slab = Slab::with_capacity(8);
-    let a0 = slab.insert(Node::new());
-    let a1 = slab.insert(Node::new());
-    let a2 = slab.insert(Node::new());
-    let b0 = slab.insert(Node::new());
-    let b1 = slab.insert(Node::new());
-    let b2 = slab.insert(Node::new());
+    let a0 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let a1 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let a2 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b0 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b1 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b2 = slab.insert(Node::new()).ok().expect("reserved slot");
 
     let mut list_a = ListHead::new();
     let mut list_b = ListHead::new();
@@ -233,7 +233,7 @@ fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
     // Even when a separate store holds a linked node at the same slot index as head/tail,
     // move_to_front / move_to_back must verify list ownership.
     let mut other_slab = Slab::with_capacity(2);
-    let o0 = other_slab.insert(Node::new());
+    let o0 = other_slab.insert(Node::new()).ok().expect("reserved slot");
     let mut list_c = ListHead::new();
     assert!(list_c.push_back(&mut other_slab, o0, |n| &mut n.primary));
     assert_eq!(o0, a0);
@@ -252,15 +252,15 @@ fn cross_list_interior_unlink_and_moves_are_refused_without_mutation() {
 #[test]
 fn append_transfers_ownership_for_empty_and_non_empty_targets() {
     let mut slab = Slab::with_capacity(12);
-    let a0 = slab.insert(Node::new());
-    let a1 = slab.insert(Node::new());
-    let a2 = slab.insert(Node::new());
-    let b0 = slab.insert(Node::new());
-    let b1 = slab.insert(Node::new());
-    let b2 = slab.insert(Node::new());
-    let c0 = slab.insert(Node::new());
-    let c1 = slab.insert(Node::new());
-    let c2 = slab.insert(Node::new());
+    let a0 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let a1 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let a2 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b0 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b1 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let b2 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let c0 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let c1 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let c2 = slab.insert(Node::new()).ok().expect("reserved slot");
 
     // Append non-empty `src` into empty `dst` (O(1) ownership transfer).
     let mut dst = ListHead::new();
@@ -318,11 +318,11 @@ fn append_transfers_ownership_for_empty_and_non_empty_targets() {
 #[test]
 fn append_refuses_a_vacant_slot_without_relabeling_either_chain() {
     let mut slab = Slab::with_capacity(8);
-    let d0 = slab.insert(Node::new());
-    let d1 = slab.insert(Node::new());
-    let o0 = slab.insert(Node::new());
-    let o1 = slab.insert(Node::new());
-    let o2 = slab.insert(Node::new());
+    let d0 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let d1 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let o0 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let o1 = slab.insert(Node::new()).ok().expect("reserved slot");
+    let o2 = slab.insert(Node::new()).ok().expect("reserved slot");
 
     let mut dst = ListHead::new();
     let mut other = ListHead::new();
@@ -407,17 +407,17 @@ fn a_retained_link_keeps_its_original_list_identity_alive() {
 
 #[test]
 fn a_move_refuses_a_missing_destination_without_detaching_the_node() {
-    let mut slab = Slab::new();
+    let mut slab = Slab::with_capacity(4);
     let mut list = ListHead::new();
     let slots = [(); 4].map(|()| {
-        let slot = slab.insert(Node::new());
+        let slot = slab.insert(Node::new()).ok().expect("reserved slot");
         assert!(list.push_back(&mut slab, slot, |node| &mut node.primary));
         slot
     });
     let tail = slots[3];
     let retained_tail = slab.remove(tail).unwrap();
     assert!(!list.move_to_back(&mut slab, slots[0], |node| &mut node.primary));
-    assert_eq!(slab.insert(retained_tail), tail);
+    assert_eq!(slab.insert(retained_tail).ok(), Some(tail));
     assert_eq!(
         list.iter(&slab, |node| &node.primary).collect::<Vec<_>>(),
         slots

@@ -7,7 +7,7 @@ Plain, single-owner data structures. They are not safe to share across threads.
 | Type | What it provides |
 |---|---|
 | [`IndexedHeap`](indexed_heap.rs) | Binary min-heap keyed by dense `usize` slot indices. Wrap keys in `std::cmp::Reverse` for max-heap ordering. |
-| [`Slab`](slab.rs) | Slot table with stable `usize` indices. |
+| [`Slab`](slab.rs) | Slot table with stable `usize` indices. Insertions use reserved storage and return input when it is full. |
 | [`ListHead`, `ListLink`, `SlotStore`](intrusive_list.rs) | Doubly-linked lists indexing into a `Slab`, `Vec` or slice. Several lists can share one store, and a node can hold several `ListLink`s. |
 | [`IndexPool`](index_pool.rs) | Fixed-capacity stack of free indices over `0..capacity`; refuses a duplicate or out-of-range release. |
 | [`U32SlotMap`](u32_slot_map.rs) | Fixed-capacity `u32 -> usize` hash map; an insert into a full map is refused. |
@@ -40,8 +40,8 @@ struct Entry {
 }
 
 let mut slab = Slab::with_capacity(4);
-let a = slab.insert(Entry { name: "a", link: ListLink::new() });
-let b = slab.insert(Entry { name: "b", link: ListLink::new() });
+let a = slab.insert(Entry { name: "a", link: ListLink::new() }).ok().expect("reserved slot");
+let b = slab.insert(Entry { name: "b", link: ListLink::new() }).ok().expect("reserved slot");
 let mut lru = ListHead::new();
 assert!(lru.push_back(&mut slab, a, |e| &mut e.link));
 assert!(lru.push_back(&mut slab, b, |e| &mut e.link));
