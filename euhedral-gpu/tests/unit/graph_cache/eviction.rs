@@ -227,6 +227,44 @@ fn lfu_eviction_preserves_frequency_across_pin_unpin_and_hits_while_pinned() {
 }
 
 #[test]
+fn lfu_eviction_preserves_tracked_slots_when_an_index_is_refused() {
+    let mut lfu = LfuEviction::<u64>::with_capacity(2);
+    lfu.on_insert(0, &10);
+    lfu.on_insert(1, &20);
+    lfu.on_pin(0);
+
+    for slot in [usize::MAX, isize::MAX as usize / size_of::<(u64, u64)>()] {
+        lfu.on_insert(slot, &30);
+        lfu.on_unpin(slot);
+        assert_eq!(lfu.len(), 1);
+    }
+
+    lfu.on_unpin(0);
+    assert_eq!(lfu.evict_victim(), Some(0));
+    assert_eq!(lfu.evict_victim(), Some(1));
+    assert_eq!(lfu.evict_victim(), None);
+}
+
+#[test]
+fn lru_eviction_preserves_tracked_slots_when_an_index_is_refused() {
+    let mut lru = LruEviction::<u64>::with_capacity(2);
+    lru.on_insert(0, &10);
+    lru.on_insert(1, &20);
+    lru.on_pin(0);
+
+    for slot in [usize::MAX, isize::MAX as usize / size_of::<ListLink>()] {
+        lru.on_insert(slot, &30);
+        lru.on_unpin(slot);
+        assert_eq!(lru.len(), 1);
+    }
+
+    lru.on_unpin(0);
+    assert_eq!(lru.evict_victim(), Some(1));
+    assert_eq!(lru.evict_victim(), Some(0));
+    assert_eq!(lru.evict_victim(), None);
+}
+
+#[test]
 fn lfu_eviction_remove_clears_pinned_and_unpinned_slots_and_resets_reused_slot() {
     let mut lfu = LfuEviction::<u64>::new();
     lfu.on_insert(0, &1);

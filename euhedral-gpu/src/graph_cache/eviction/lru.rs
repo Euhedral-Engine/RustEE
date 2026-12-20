@@ -74,6 +74,9 @@ impl<K> LruEviction<K> {
 
 impl<K> EvictionPolicy<K> for LruEviction<K> {
     fn on_insert(&mut self, slot: usize, _key: &K) {
+        if slot >= isize::MAX as usize / size_of::<ListLink>() {
+            return;
+        }
         self.ensure_slot(slot);
         let linked = if self.links[slot].is_linked() {
             self.order.move_to_back(&mut self.links, slot, |l| l)
