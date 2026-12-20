@@ -1,16 +1,34 @@
-# What Verus proves about the closable count
+# Proofs for euhedral-data-structures
+
+[Verus](https://github.com/verus-lang/verus) verifies the release build. The
+[file manifest](verus-files.toml) lists the proven sources and records a SHA-256
+digest for each trusted file that needs manual review. The workspace
+[trust checks](../docs/verus/trust-checks.md) enforce those labels and check
+which functions Verus verified.
+
+## Running the checks
+
+Install the [pinned Verus release](../scripts/ci/verus-version) and run these
+commands from the workspace root.
+
+```sh
+cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
+cargo test -p euhedral-hashing --test verus_trust
+```
+
+## ClosableCount
 
 `ClosableCount` starts open at zero. **Every call to `enter()` adds one, even when it returns
 `false`.** The return value tells you whether the count was open when you entered. Either way,
 you owe the count one `leave`. You can leave directly or give that responsibility to a
 `Leaving` guard.
 
-[Verus](https://github.com/verus-lang/verus) checks the [count and guard](src/atomics/closable_count.rs)
+Verus checks the [count and guard](src/atomics/closable_count.rs)
 against a [state machine](src/atomics/verus/closable_count.rs) that tracks each entry separately.
 The proof covers all interleavings allowed by the [weak-memory model](../euhedral-weak-memory/PROOFS.md),
 subject to the assumptions below.
 
-## Closing and reading the count
+### Closing and reading the count
 
 - `close()` closes the count permanently. It leaves existing entries in place.
 - `close_if_empty()` returns `true` exactly when this call changes the count from open and
@@ -30,7 +48,7 @@ The proof uses the atomic orderings in the release build. The accounting works e
 relaxed operations. A caller that uses the count to publish other data needs a separate
 proof that readers can see those writes.
 
-## Who owns each entry
+### Who owns each entry
 
 A verified caller gets a proof token for each entry. Only `enter` creates these tokens.
 `leave(n)` consumes exactly `n` tokens for this count, so a caller cannot leave twice for the
@@ -49,7 +67,7 @@ Rust calls `leave_now()` when it drops the guard, including during unwinding. Ve
 including unwinding, and check that a guard can move between threads (`Send`) but cannot be
 shared by reference across threads (`!Sync`).
 
-## Using the count in another proof
+### Using the count in another proof
 
 Proof arguments and results disappear from the compiled program. Verified callers use
 `proof_with!` to pass the extra arguments listed under `with` and receive the proof results.
@@ -82,7 +100,7 @@ Keep any outer invariant in a namespace outside the set the call can open.
 The executable methods in the table cannot unwind under their preconditions.
 `ClosableCount::new` and `Default::default` give no such guarantee.
 
-## What the proof assumes
+### What the proof assumes
 
 - **Caller discipline.** Plain Rust callers have no proof tokens. They must account for each
   entry at most once, including entries handed to a guard. The debug check in `check_left`
@@ -102,17 +120,10 @@ The executable methods in the table cannot unwind under their preconditions.
   executable code exclusive to the plain build in a proven file. They allow the macro's
   unchecked stub only alongside its verified method.
 
-The [file manifest](verus-files.toml) lists the verified sources and records a SHA-256
-digest for each file that needs manual review, including the
-[capacity assumption, helper functions and destructor](src/atomics/closable_count/trusted.rs).
-
-## Running the checks
-
-Install the [pinned Verus release](../scripts/ci/verus-version) and run these commands from
-the workspace root. Verification covers the release build. Debug assertions run in the tests.
+The [capacity assumption, helper functions and destructor](src/atomics/closable_count/trusted.rs)
+are reviewed by hand. Run the [guard and count tests](tests/closable_count.rs) from the
+workspace root to exercise the compiled code.
 
 ```sh
-cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-structures --features verus
 cargo test -p euhedral-data-structures --test closable_count
-cargo test -p euhedral-hashing --test verus_trust
 ```

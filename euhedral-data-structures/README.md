@@ -165,7 +165,7 @@ The padded atomics follow Java's access modes: `get`/`set` are sequentially cons
 
 ## Proofs
 
-The closable count is checked with Verus: [PROOFS.md](PROOFS.md) says what is proven, what is trusted and which tests cover the rest. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
+[PROOFS.md](PROOFS.md) lists the crate's Verus guarantees, trusted dependencies, and runtime tests. Every user of this crate depends on `vstd` at the pinned version; a plain build needs no unstable feature.
 
 ## Build and test
 
