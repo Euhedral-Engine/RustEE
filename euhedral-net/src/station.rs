@@ -499,13 +499,21 @@ impl<T: Drive> fmt::Debug for Station<T> {
 impl<T: Drive> Station<T> {
     /// Creates a new station owned by `owner` using `clock` for deadline checks.
     pub fn new(owner: Weak<T>, clock: Clock) -> Self {
+        Self::with_timeouts(owner, clock, Timeouts::new())
+    }
+
+    pub(crate) fn with_timeouts(
+        owner: Weak<T>,
+        clock: Clock,
+        timeouts: Timeouts<T::Event>,
+    ) -> Self {
         let id = owner_id(&owner);
         let queue = MpscQueue::<T::Event>::with_pool(16, 2);
         Self {
             producer: queue.producer(),
             inbox: SourceCell::new(Inbox {
                 events: queue.consumer(),
-                timeouts: Timeouts::new(),
+                timeouts,
             }),
             ready: ReadyQueue::new(),
             key: KeySlot::with_key(Key::new(owner)),
@@ -554,8 +562,20 @@ impl<T: Drive> Station<T> {
     /// # Panics
     /// Must only be called from [`Drive::run`]; panics if the inbox cell is entered concurrently or
     /// re-entrantly.
-    pub fn arm(&self, at: Instant, event_of: impl FnOnce(u64) -> T::Event) -> Timer {
+    pub fn arm<F: FnOnce(u64) -> T::Event>(&self, at: Instant, event_of: F) -> Result<Timer, F> {
         self.inbox.enter().timeouts.arm(at, event_of)
+    }
+
+    pub(crate) fn reserve_timer_slots(&self, capacity: usize) -> bool {
+        self.inbox.enter().timeouts.reserve_slots(capacity).is_ok()
+    }
+
+    pub(crate) fn arm_reserved<F: FnOnce(u64) -> T::Event>(
+        &self,
+        at: Instant,
+        event_of: F,
+    ) -> Result<Timer, F> {
+        self.inbox.enter().timeouts.arm_reserved(at, event_of)
     }
 
     /// Takes the event of `timer` out of the heap if it is still armed.

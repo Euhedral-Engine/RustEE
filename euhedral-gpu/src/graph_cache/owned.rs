@@ -49,26 +49,31 @@ impl<G: Gpu, K: Copy + Eq + Hash> GraphCache<G, K> {
     /// bound, the least recently used graph moves to the stale list.
     pub fn with_capacity(graphs: usize) -> Self {
         let capacity = graphs.max(1);
-        Self::with_capacity_and_eviction(capacity, LruEviction::with_capacity(capacity))
+        Self::with_capacity_and_eviction(capacity, LruEviction::new())
+            .expect("graph cache capacity must fit")
     }
 }
 
 impl<G: Gpu, K: Copy + Eq + Hash, E: EvictionPolicy<K>> GraphCache<G, K, E> {
     /// Creates a cache with capacity [`DEFAULT_GRAPHS`] and a caller-supplied eviction `policy`.
-    pub fn with_eviction(policy: E) -> Self {
+    pub fn with_eviction(policy: E) -> Result<Self, GpuError> {
         Self::with_capacity_and_eviction(DEFAULT_GRAPHS, policy)
     }
 
     /// Creates a cache of at most `graphs` graphs (clamped to at least 1) with a caller-supplied
     /// eviction `policy`.
-    pub fn with_capacity_and_eviction(graphs: usize, policy: E) -> Self {
+    pub fn with_capacity_and_eviction(graphs: usize, policy: E) -> Result<Self, GpuError> {
         let capacity = graphs.max(1);
-        GraphCache {
-            core: CacheCore::with_policy(capacity, policy, KeyStates::empty()),
-            stale: Vec::with_capacity(capacity),
+        let mut stale = Vec::new();
+        stale.try_reserve(capacity).map_err(|_| {
+            GpuError::Invalid(format!("cannot reserve {capacity} stale graph slots"))
+        })?;
+        Ok(GraphCache {
+            core: CacheCore::with_policy(capacity, policy, KeyStates::empty())?,
+            stale,
             enabled: true,
             stats: GraphStats::default(),
-        }
+        })
     }
 
     /// Turns caching off or on (to compare a sequence's direct launches with its graph).

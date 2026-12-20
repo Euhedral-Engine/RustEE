@@ -371,7 +371,7 @@ fn station_request_drains_ordered_and_unordered_ready_frames_before_pushing_key(
 
     // Timeout due + unordered ready frame: request(2) pushes ready frame then Key.
     let due = owner.station.now() + Duration::from_millis(10);
-    let _timer = owner.station.arm(due, |_| 99);
+    let _timer = owner.station.arm(due, |_| 99).ok().unwrap();
     owner.station.emit(unordered_frame(204, 19)).unwrap();
     clock.advance_by(Duration::from_millis(10));
 

@@ -32,6 +32,8 @@ impl Owner {
         let generation = self
             .station
             .arm(at, |generation| (generation, tag))
+            .ok()
+            .unwrap()
             .generation;
         self.live.store(generation, Ordering::Relaxed);
     }
@@ -262,7 +264,12 @@ fn a_stream_of_posts_does_not_hold_a_timeout_back() {
 fn a_timeout_cancelled_with_its_timer_leaves_nothing_to_wake_the_key() {
     let mut rig = Rig::new();
     let at = rig.owner.station.now() + STEP;
-    let timer = rig.owner.station.arm(at, |generation| (generation, 7));
+    let timer = rig
+        .owner
+        .station
+        .arm(at, |generation| (generation, 7))
+        .ok()
+        .unwrap();
     assert!(rig.owner.station.cancel(timer));
     rig.clock.advance_by(STEP * 2);
 

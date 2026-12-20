@@ -13,6 +13,181 @@ fn key(scheme: Scheme, host: &str, port: Option<u16>, tls: u64, alpn: AlpnPrefer
 }
 
 #[test]
+fn a_refused_transport_preparation_leaves_the_idle_connection_available() {
+    let config = PoolConfig {
+        max_total_connections: 1,
+        max_connections_per_origin: 1,
+        max_idle_per_origin: 1,
+        max_total_idle: 1,
+        ..PoolConfig::default()
+    };
+    let origin = key(
+        Scheme::Http,
+        "idle.test",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let other = key(Scheme::Http, "new.test", None, 0, AlpnPreference::Http2Only);
+    let mut pool = ConnectionPool::<u32>::new(config).unwrap();
+    let now = Instant::now();
+    let H1AcquireOutcome::ConnectNew(permit) = pool.acquire_h1(&origin, now, |_| false, |_| {})
+    else {
+        panic!("expected one connect permit");
+    };
+    let idle = pool.activate_h1(permit, 7, now).unwrap();
+    let idle = idle.into_clean_idle(true, true, true, true).unwrap();
+    assert!(pool.release_h1(idle, now).unwrap().is_none());
+
+    let mut preparations = 0;
+    assert!(matches!(
+        pool.acquire_h1_prepared(
+            &other,
+            now,
+            |_| false,
+            |_| panic!("unexpected eviction"),
+            |will_evict| {
+                assert!(will_evict);
+                preparations += 1;
+                false
+            }
+        ),
+        H1AcquireOutcome::AtCapacity
+    ));
+    assert!(matches!(
+        pool.acquire_mux_stream_prepared(
+            &other,
+            now,
+            |_| panic!("unexpected eviction"),
+            |will_evict| {
+                assert!(will_evict);
+                preparations += 1;
+                false
+            }
+        ),
+        MuxAcquireOutcome::AtCapacity
+    ));
+    assert_eq!(preparations, 2);
+    assert_eq!(pool.origin_connections(&other), 0);
+    assert_eq!(pool.total_connections(), 1);
+    let H1AcquireOutcome::Reused(reused) = pool.acquire_h1(&origin, now, |_| false, |_| {}) else {
+        panic!("the original idle connection must be reusable");
+    };
+    assert_eq!(reused.conn(), &7);
+}
+
+#[test]
+fn bounded_origin_admission_refuses_a_new_origin_and_reuses_vacant_storage() {
+    let config = PoolConfig {
+        max_origins: Some(1),
+        ..PoolConfig::default()
+    };
+    let mut pool = ConnectionPool::<u32, u32>::new(config).unwrap();
+    let left = key(
+        Scheme::Http,
+        "left.test",
+        None,
+        0,
+        AlpnPreference::Http2Only,
+    );
+    let right = key(
+        Scheme::Http,
+        "right.test",
+        None,
+        0,
+        AlpnPreference::Http2Only,
+    );
+    let now = Instant::now();
+    let MuxAcquireOutcome::ConnectNew(permit) = pool.acquire_mux_stream(&left, now, |_| {}) else {
+        panic!("first origin must be admitted");
+    };
+    let first = pool
+        .activate_mux(permit, MuxProtocol::Http2, 7, 1, now)
+        .unwrap();
+    let storage = std::ptr::from_ref(pool.get_mux_entry(first).unwrap());
+    assert_eq!(
+        pool.enqueue_waiter(&right, 19).unwrap_err().into_waiter(),
+        19
+    );
+    assert!(matches!(
+        pool.acquire_mux_stream(&right, now, |_| panic!("refusal cannot evict")),
+        MuxAcquireOutcome::AtCapacity
+    ));
+    assert_eq!(pool.mux_conn(first), Some(&7));
+    assert_eq!(pool.retire_mux(first), Some(7));
+    assert_eq!(pool.spare_origins.len(), 1);
+
+    let MuxAcquireOutcome::ConnectNew(permit) = pool.acquire_mux_stream(&right, now, |_| {}) else {
+        panic!("the returned origin slot must be available");
+    };
+    let second = pool
+        .activate_mux(permit, MuxProtocol::Http2, 19, 1, now)
+        .unwrap();
+    assert_eq!(
+        std::ptr::from_ref(pool.get_mux_entry(second).unwrap()),
+        storage
+    );
+    assert_eq!(pool.mux_conn(second), Some(&19));
+    let impossible = PoolConfig {
+        max_origins: Some(usize::MAX),
+        ..config
+    };
+    assert!(matches!(
+        ConnectionPool::<u32>::new(impossible),
+        Err(PoolConfigError::StorageCapacity(usize::MAX))
+    ));
+}
+
+#[test]
+fn a_foreign_mux_lease_can_still_release_at_its_owning_pool() {
+    let mut owner = ConnectionPool::<u32>::new(PoolConfig::default()).unwrap();
+    let mut other = ConnectionPool::<u32>::new(PoolConfig::default()).unwrap();
+    let origin = key(
+        Scheme::Http,
+        "origin.test",
+        None,
+        0,
+        AlpnPreference::Http2Only,
+    );
+    let now = Instant::now();
+    let connect = |pool: &mut ConnectionPool<u32>, transport| {
+        let MuxAcquireOutcome::ConnectNew(permit) = pool.acquire_mux_stream(&origin, now, |_| {})
+        else {
+            panic!("pool must grant its first permit");
+        };
+        let id = pool
+            .activate_mux(permit, MuxProtocol::Http2, transport, 1, now)
+            .unwrap();
+        let MuxAcquireOutcome::Stream(lease) = pool.acquire_mux_stream(&origin, now, |_| {}) else {
+            panic!("pool must grant the only stream");
+        };
+        (id, lease)
+    };
+    let (owner_id, lease) = connect(&mut owner, 41);
+    let (other_id, other_lease) = connect(&mut other, 42);
+    let stale_id = super::MuxConnId {
+        conn_gen: owner_id.conn_gen.wrapping_add(1),
+        ..owner_id
+    };
+    let stale = super::MuxStreamLease { conn_id: stale_id };
+    assert_eq!(
+        owner.release_mux_stream(stale, now).unwrap_err().conn_id(),
+        stale_id
+    );
+    let lease = other.release_mux_stream(lease, now).unwrap_err();
+    assert_eq!(lease.conn_id(), owner_id);
+    assert_eq!(other.mux_active_streams(other_id), Some(1));
+    assert_eq!(owner.mux_active_streams(owner_id), Some(1));
+    assert_eq!(other.total_connections(), 1);
+    assert_eq!(owner.total_connections(), 1);
+
+    assert_eq!(owner.retire_mux(owner_id), None);
+    assert_eq!(owner.release_mux_stream(lease, now).unwrap(), Some(41));
+    assert_eq!(other.release_mux_stream(other_lease, now).unwrap(), None);
+    assert_eq!(other.mux_active_streams(other_id), Some(0));
+}
+
+#[test]
 fn a_foreign_connect_permit_can_still_activate_at_its_owning_pool() {
     let mut owner = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
     let mut foreign = ConnectionPool::<Box<u32>>::new(PoolConfig::default()).unwrap();
@@ -707,7 +882,7 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
         .unwrap();
 
     // Release one stream on conn A -> load is A=1, B=0. Next acquire MUST pick B (least loaded).
-    assert_eq!(pool.release_mux_stream(s1, t0), None);
+    assert_eq!(pool.release_mux_stream(s1, t0).unwrap(), None);
     assert_eq!(pool.mux_active_streams(id_a), Some(1));
     assert_eq!(pool.mux_active_streams(id_b), Some(0));
 
@@ -729,7 +904,7 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
     assert_eq!(s4.conn_id(), id_a);
 
     // Finishing s3 closes retiring conn B immediately.
-    assert_eq!(pool.release_mux_stream(s3, t0), Some(200));
+    assert_eq!(pool.release_mux_stream(s3, t0).unwrap(), Some(200));
     assert_eq!(pool.mux_conn(id_b), None);
     assert_eq!(pool.origin_mux_connections(&k), 1);
 
@@ -743,9 +918,9 @@ fn mux_indexed_heap_picks_least_loaded_and_handles_goaway_retirement() {
     assert_eq!(pool.mux_active_streams(id_a), Some(3));
 
     // Clean up remaining streams and retire A.
-    assert_eq!(pool.release_mux_stream(s2, t0), None);
-    assert_eq!(pool.release_mux_stream(s4, t0), None);
-    assert_eq!(pool.release_mux_stream(s5, t0), None);
+    assert_eq!(pool.release_mux_stream(s2, t0).unwrap(), None);
+    assert_eq!(pool.release_mux_stream(s4, t0).unwrap(), None);
+    assert_eq!(pool.release_mux_stream(s5, t0).unwrap(), None);
     assert_eq!(pool.retire_mux(id_a), Some(100));
     assert_eq!(pool.total_connections(), 0);
 }
@@ -833,7 +1008,8 @@ fn idle_timeout_and_max_connection_age_evict_via_virtual_clock() {
 
     // Releasing the last stream closes the aged-out H3 connection.
     assert_eq!(
-        pool.release_mux_stream(lease, t0 + Duration::from_secs(121)),
+        pool.release_mux_stream(lease, t0 + Duration::from_secs(121))
+            .unwrap(),
         Some(77)
     );
     assert_eq!(pool.total_connections(), 0);
@@ -978,8 +1154,8 @@ fn explicit_evict_stale_h1_and_release_max_age_and_h3_stream_cap() {
         other => panic!("expected ConnectNew at H3 cap, got {other:?}"),
     };
     pool.abort_connect(p2).unwrap();
-    assert_eq!(pool.release_mux_stream(s1, t0), None);
-    assert_eq!(pool.release_mux_stream(s2, t0), None);
+    assert_eq!(pool.release_mux_stream(s1, t0).unwrap(), None);
+    assert_eq!(pool.release_mux_stream(s2, t0).unwrap(), None);
     assert_eq!(pool.retire_mux(id), Some((99, false)));
 }
 
@@ -1064,7 +1240,113 @@ fn per_origin_cap_evicts_oldest_idle_mux_when_no_idle_h1_exists() {
     ));
 
     pool.abort_connect(p_h1).unwrap();
-    assert_eq!(pool.release_mux_stream(s3, t1), None);
+    assert_eq!(pool.release_mux_stream(s3, t1).unwrap(), None);
     assert_eq!(pool.retire_mux(id3), Some(30));
     assert_eq!(pool.total_connections(), 0);
+}
+
+#[test]
+fn pool_wake_chooses_the_oldest_eligible_origin_and_skips_canceled_waiters() {
+    let config = PoolConfig {
+        max_total_connections: 2,
+        max_connections_per_origin: 1,
+        max_total_idle: 2,
+        max_idle_per_origin: 1,
+        ..PoolConfig::default()
+    };
+    let origin = |host| key(Scheme::Http, host, None, 0, AlpnPreference::Http1Only);
+    let blocked = origin("blocked.test");
+    let victim = origin("idle.test");
+    let old = origin("old.test");
+    let young = origin("young.test");
+    let now = Instant::now();
+    let mut pool = ConnectionPool::<u32, u32>::new(config).unwrap();
+    let H1AcquireOutcome::ConnectNew(blocking) = pool.acquire_h1(&blocked, now, |_| false, |_| {})
+    else {
+        panic!("expected the blocking connection permit");
+    };
+    let H1AcquireOutcome::ConnectNew(idle) = pool.acquire_h1(&victim, now, |_| false, |_| {})
+    else {
+        panic!("expected the idle connection permit");
+    };
+    let active = pool.activate_h1(idle, 7, now).unwrap();
+    pool.release_h1(active.into_clean_idle(true, true, true, true).unwrap(), now)
+        .unwrap();
+    pool.enqueue_waiter(&blocked, 1).unwrap();
+    let canceled = pool.enqueue_waiter(&young, 2).unwrap();
+    pool.enqueue_waiter(&old, 3).unwrap();
+    pool.enqueue_waiter(&young, 4).unwrap();
+    assert_eq!(pool.cancel_waiter(canceled), Some(2));
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        Some(3)
+    );
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        Some(4)
+    );
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        None
+    );
+    pool.abort_connect(blocking).unwrap();
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        Some(1)
+    );
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&victim, pool.waiter_wake_boundary()),
+        None
+    );
+}
+
+#[test]
+fn bounded_origin_index_reuses_its_capacity_during_key_churn() {
+    const LIMIT: usize = 64;
+    let mut pool = ConnectionPool::<(), usize>::new(PoolConfig {
+        max_origins: Some(LIMIT),
+        ..PoolConfig::default()
+    })
+    .unwrap();
+    let capacity = pool.origin_index.capacity();
+    let origin = |i| {
+        key(
+            Scheme::Http,
+            &format!("origin-{i}.test"),
+            None,
+            0,
+            AlpnPreference::Http1Only,
+        )
+    };
+    for i in 0..LIMIT {
+        pool.enqueue_waiter(&origin(i), i).unwrap();
+    }
+    for i in LIMIT..2048 {
+        assert_eq!(pool.pop_next_waiter(&origin(i - LIMIT)), Some(i - LIMIT));
+        pool.enqueue_waiter(&origin(i), i).unwrap();
+        assert_eq!(pool.origin_index.len(), LIMIT);
+        assert!(pool.origin_index.capacity() <= capacity);
+    }
+    assert_eq!(pool.pop_next_waiter(&origin(2047)), Some(2047));
+}
+
+#[test]
+fn a_pool_wake_pass_does_not_consider_a_waiter_requeued_during_that_pass() {
+    let origin = key(
+        Scheme::Http,
+        "wait.test",
+        None,
+        0,
+        AlpnPreference::Http1Only,
+    );
+    let mut pool = ConnectionPool::<(), u64>::new(PoolConfig::default()).unwrap();
+    pool.enqueue_waiter(&origin, 1).unwrap();
+    let boundary = pool.waiter_wake_boundary();
+    assert_eq!(pool.pop_oldest_eligible_waiter(&origin, boundary), Some(1));
+    pool.enqueue_waiter(&origin, 1).unwrap();
+    assert_eq!(pool.pop_oldest_eligible_waiter(&origin, boundary), None);
+    assert_eq!(
+        pool.pop_oldest_eligible_waiter(&origin, pool.waiter_wake_boundary()),
+        Some(1)
+    );
 }

@@ -83,6 +83,13 @@ struct FifoEviction {
 }
 
 impl EvictionPolicy<u64> for FifoEviction {
+    fn reserve_slots(&mut self, capacity: usize) -> Result<(), std::collections::TryReserveError> {
+        self.order
+            .try_reserve(capacity.saturating_sub(self.order.len()))?;
+        self.pinned
+            .try_reserve(capacity.saturating_sub(self.pinned.len()))
+    }
+
     fn on_insert(&mut self, slot: usize, _key: &u64) {
         self.order.push_back(slot);
     }
@@ -122,7 +129,8 @@ fn lfu_keeps_hot_keys_where_lru_evicts_them_in_graph_cache() {
 
     let mut lru = GraphCache::<FakeGpu, u64>::with_capacity(3);
     let mut lfu =
-        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, LfuEviction::with_capacity(3));
+        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(3, LfuEviction::with_capacity(3))
+            .unwrap();
     assert_eq!(lru.capacity(), 3);
     assert_eq!(lfu.capacity(), 3);
 
@@ -186,7 +194,8 @@ fn lfu_keeps_hot_keys_where_lru_evicts_them_in_shared_graph_cache() {
     let lfu = SharedGraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(
         3,
         LfuEviction::with_capacity(3),
-    );
+    )
+    .unwrap();
     assert_eq!(lru.capacity(), 3);
     assert_eq!(lfu.capacity(), 3);
 
@@ -239,12 +248,14 @@ fn bespoke_eviction_policy_works_through_graph_cache_and_shared_graph_cache() {
     let mut body = AddOne { kernel, word };
 
     // Default-capacity constructor with custom policy.
-    let default_cap = GraphCache::<FakeGpu, u64, _>::with_eviction(FifoEviction::default());
+    let default_cap =
+        GraphCache::<FakeGpu, u64, _>::with_eviction(FifoEviction::default()).unwrap();
     assert_eq!(default_cap.capacity(), DEFAULT_GRAPHS);
 
     // FIFO evicts key 1 even after key 1 is replayed repeatedly (unlike LRU/LFU).
     let mut owned =
-        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(2, FifoEviction::default());
+        GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(2, FifoEviction::default())
+            .unwrap();
     assert_eq!(
         owned.run(&gpu, &mut stream, 1, &mut body).unwrap(),
         Ran::Recorded
@@ -285,7 +296,7 @@ fn bespoke_eviction_policy_works_through_graph_cache_and_shared_graph_cache() {
     };
 
     let default_shared =
-        SharedGraphCache::<FakeGpu, u64, _>::with_eviction(FifoEviction::default());
+        SharedGraphCache::<FakeGpu, u64, _>::with_eviction(FifoEviction::default()).unwrap();
     assert_eq!(default_shared.capacity(), DEFAULT_GRAPHS);
 
     let err = SharedGraphCache::<FakeGpu, u64, _>::with_capacity_age_out_and_eviction(
@@ -340,7 +351,8 @@ fn public_modular_building_blocks_compose_and_format_debug() {
 
     // Verify both crate-root and submodule paths name the same public types.
     let mut core: CacheCore<FakeGpu, u64, LfuEviction<u64>> =
-        ModCacheCore::with_policy(2, ModLfuEviction::with_capacity(2), ModKeyStates::new(2, 4));
+        ModCacheCore::with_policy(2, ModLfuEviction::with_capacity(2), ModKeyStates::new(2, 4))
+            .unwrap();
     let _lru_alias: LruEviction<u64> = ModLruEviction::default();
     fn check_policy_trait<P: ModEvictionPolicy<u64>>() {}
     check_policy_trait::<LruEviction<u64>>();

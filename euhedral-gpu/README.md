@@ -192,10 +192,10 @@ drop(copy_lane);
 - **Direct `Graph` API:** `Gpu::record` runs a `Sequence` closure once for real and captures it; `Gpu::fingerprint` computes its shape hash without touching the device; `Gpu::update` patches launch arguments (returning `Err(GpuError::ShapeChanged)` unchanged on any shape difference); `Gpu::rerecord` re-captures (`Rerecorded::Updated` or `Rerecorded::Instantiated`); `Graph::replay` / `Graph::replay_on` launches the executable. Host buffers read by recorded copies must be pinned memory retained with `Enqueue::keep` (or `GraphHold` on shared lanes) until every replay retires.
 - **`GraphCache<G, K, E = LruEviction<K>>`:** Single-owner cache (`&mut self`, not thread safe) for an owned `Stream`. Evicted and `retain`-removed graphs wait in a stale list until `free_stale()` drops them after retirement.
 - **`SharedGraphCache<G, K, E = LruEviction<K>>`:** Thread-safe (`Send + Sync`) cache for shared lanes. Records on second sighting (or immediately via `warm`), runs `run_after(gpu, lane, waits, key, body, hold)` behind cross-lane waits, marks keys failing capture `MAX_FAILED_RECORDINGS` times (or requesting `raw_stream()`) unrecordable until `failed_age_out_uses` uses elapse, and supports `set_replay_as_recorded(true)` when `K` uniquely determines every argument and shape.
-- **Pluggable eviction (`EvictionPolicy<K>`):** Both caches default to `LruEviction<K>`. Pass `LfuEviction<K>` or a custom `EvictionPolicy<K>` to `with_eviction`, `with_capacity_and_eviction`, or `SharedGraphCache::with_capacity_age_out_and_eviction`.
+- **Pluggable eviction (`EvictionPolicy<K>`):** Both caches default to `LruEviction<K>`. Pass `LfuEviction<K>` or a custom `EvictionPolicy<K>` to `with_eviction`, `with_capacity_and_eviction`, or `SharedGraphCache::with_capacity_age_out_and_eviction`. These constructors reserve policy storage for the full cache capacity and return any reservation failure.
 
 ```rust
-use std::collections::VecDeque;
+use std::collections::{TryReserveError, VecDeque};
 
 use euhedral_gpu::fake::FakeGpu;
 use euhedral_gpu::{
@@ -205,12 +205,13 @@ use euhedral_gpu::{
 // Built-in LFU policy (evicts least frequently used, breaking ties by least recently used).
 let lfu_owned = GraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(
     32,
-    LfuEviction::with_capacity(32),
-);
+    LfuEviction::new(),
+)
+.unwrap();
 let lfu_shared = SharedGraphCache::<FakeGpu, u64, _>::with_capacity_age_out_and_eviction(
     32,
     256,
-    LfuEviction::with_capacity(32),
+    LfuEviction::new(),
 )
 .unwrap();
 assert_eq!(lfu_owned.capacity(), 32);
@@ -223,6 +224,10 @@ struct FifoEviction {
 }
 
 impl<K> EvictionPolicy<K> for FifoEviction {
+    fn reserve_slots(&mut self, capacity: usize) -> Result<(), TryReserveError> {
+        self.order.try_reserve(capacity.saturating_sub(self.order.len()))
+    }
+
     fn on_insert(&mut self, slot: usize, _key: &K) {
         self.order.push_back(slot);
     }
@@ -242,7 +247,8 @@ impl<K> EvictionPolicy<K> for FifoEviction {
 }
 
 let custom_shared =
-    SharedGraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(16, FifoEviction::default());
+    SharedGraphCache::<FakeGpu, u64, _>::with_capacity_and_eviction(16, FifoEviction::default())
+        .unwrap();
 assert_eq!(custom_shared.capacity(), 16);
 ```
 
