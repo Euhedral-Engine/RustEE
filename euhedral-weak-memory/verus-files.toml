@@ -7,8 +7,9 @@ proven = [
 ]
 
 [trusted]
-"src/atomic_weak.rs" = "4d86ac61b90b43d8dff65b8a8bbb923ffdf91c3f02095a342115caf584018500"
+"src/atomic_weak.rs" = "522924f790a36ef545b5d961f461cc4c23d4cc19d051c22ad41bf4f994a076db"
 "src/lib.rs" = "2458ad6c0bfc456264eb402112b14f533c27ffa9bc97b040eee7b77517fce623"
 "src/objective.rs" = "26aa52db33ec42ae8ae3f4724a2895445a0845be869dbf3dbbe06818269a8184"
-"src/objective_auto.rs" = "5f467827442c2de28f294f43845b4bfd347c04e3a0cd5dcd2e16caf4f04c36a0"
-"src/thread_view.rs" = "3cb560f313e0b15a6080d2f41c7755a290a7f71ab9e284dbacdfd383aac57810"
+"src/objective_auto.rs" = "1314cfd35c1904f4b0089c4c456e73897bbb90aff2a450a6c6471f8ee89e29c2"
+"src/objective_auto/verus/exclusions.rs" = "fdb7db50ba05a21cb176e58db254487c70af04707f012d9d0cd16bebe43efe99"
+"src/thread_view.rs" = "22b3e75ad597c1807dd96f58a5b1985cef52b68e6691f6852c59646636be44a0"

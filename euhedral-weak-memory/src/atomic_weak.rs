@@ -26,28 +26,6 @@ mod weak_atomic_types {
 
     broadcast use vstd::group_vstd_default;
 
-    #[verifier::external_body]
-    pub fn fence_release(Tracked(vs): Tracked<ViewSeen>) -> (rel_vs: Tracked<ReleaseViewSeen>)
-        ensures
-            vs.view() == rel_vs@.view(),
-        opens_invariants none
-        no_unwind
-    {
-        core::sync::atomic::fence(Ordering::Release);
-        Tracked::assume_new()
-    }
-
-    #[verifier::external_body]
-    pub fn fence_acquire(Tracked(acq_vs): Tracked<AcquireViewSeen>) -> (vs: Tracked<ViewSeen>)
-        ensures
-            acq_vs.view() == vs@.view(),
-        opens_invariants none
-        no_unwind
-    {
-        core::sync::atomic::fence(Ordering::Acquire);
-        Tracked::assume_new()
-    }
-
     #[verifier::ext_equal]
     pub ghost struct AtomicHistory<T>(pub Map<nat, (T, ThreadView)>);
 
@@ -282,7 +260,6 @@ mod weak_atomic_types {
         pt: AtomicPointsTo<T>,
         old_view: ThreadView,
         new_view: ThreadView,
-        acquire_view: ThreadView,
         val: T,
         timestamp: nat,
         message_view: ThreadView,
@@ -292,8 +269,6 @@ mod weak_atomic_types {
         &&& new_view.contains(
             old_view,
         )
-        // because this is a relaxed load, the message view is joined to the thread's acquire view
-        &&& acquire_view.contains(message_view)
     }
 
     pub open spec fn load_update_acquire<T>(
@@ -314,26 +289,6 @@ mod weak_atomic_types {
         // because this is an acquire load in an update, the store message view is joined to the thread's current view
         // note that because this is an update, we also have store_message_view.contains_strict(load_message_view)
         &&& new_view.contains(store_message_view)
-    }
-
-    pub open spec fn load_update_relaxed<T>(
-        pt: AtomicPointsTo<T>,
-        old_view: ThreadView,
-        int_view: ThreadView,
-        acquire_view: ThreadView,
-        val: T,
-        timestamp: nat,
-        load_message_view: ThreadView,
-        store_message_view: ThreadView
-    ) -> bool {
-        &&& load_timestamp_in_view(pt, old_view, int_view, timestamp)
-        &&& load_reads_from_history(pt.hist(), val, timestamp, load_message_view)
-        &&& int_view.contains(
-            old_view,
-        )
-        // because this is a relaxed load in an update, the store message view is joined to the thread's acquire view
-        // note that because this is an update, we also have store_message_view.contains_strict(load_message_view)
-        &&& acquire_view.contains(store_message_view)
     }
 
     /// On a store, the store's timestamp must be greater than that in the thread's old view.
@@ -392,7 +347,6 @@ mod weak_atomic_types {
         new_pt: AtomicPointsTo<T>,
         old_view: ThreadView,
         new_view: ThreadView,
-        release_view: ThreadView,
         val: T,
         timestamp: nat,
         message_view: ThreadView,
@@ -402,11 +356,7 @@ mod weak_atomic_types {
         &&& new_view.contains_strict(
             old_view,
         )
-        // because this is a relaxed store, the message view contains the release view
-        &&& message_view.contains(
-            release_view,
-        )
-        // and the thread's current view will now contain the message view
+        // The thread's current view contains the message view.
         &&& new_view.contains(message_view)
     }
 
@@ -435,7 +385,6 @@ mod weak_atomic_types {
         new_pt: AtomicPointsTo<T>,
         old_view: ThreadView,
         new_view: ThreadView,
-        release_view: ThreadView,
         val: T,
         timestamp: nat,
         message_view: ThreadView,
@@ -444,10 +393,6 @@ mod weak_atomic_types {
         &&& store_insert_history(old_pt, new_pt, val, timestamp, message_view)
         &&& new_view.contains_strict(
             old_view,
-        )
-        // because this is a relaxed store, the message view contains the release view
-        &&& message_view.contains(
-            release_view,
         )
         // in case of a relaxed load, we cannot acquire the store message view into current view, because in an update,
         // the store message view contains the load message view.
@@ -472,8 +417,6 @@ mod weak_atomic_types {
         new_pt: AtomicPointsTo<T>,
         old_view: ThreadView,
         new_view: ThreadView,
-        release_view: ThreadView,
-        acquire_view: ThreadView,
         load_val: T,
         store_val: T,
         order: Ordering,
@@ -518,22 +461,19 @@ mod weak_atomic_types {
                     new_pt,
                     up.intermediate_thread_view,
                     new_view,
-                    release_view,
                     store_val,
                     up.load_timestamp + 1,
                     up.store_message_view,
                 )
             },
             Ordering::Release => {
-                &&& load_update_relaxed(
+                &&& load_relaxed(
                     old_pt,
                     old_view,
                     up.intermediate_thread_view,
-                    acquire_view,
                     load_val,
                     up.load_timestamp,
                     up.load_message_view,
-                    up.store_message_view,
                 )
                 &&& store_update_release(
                     old_pt,
@@ -546,28 +486,25 @@ mod weak_atomic_types {
                 )
             },
             Ordering::Relaxed => {
-                &&& load_update_relaxed(
+                &&& load_relaxed(
                     old_pt,
                     old_view,
                     up.intermediate_thread_view,
-                    acquire_view,
                     load_val,
                     up.load_timestamp,
                     up.load_message_view,
-                    up.store_message_view,
                 )
                 &&& store_update_relaxed(
                     old_pt,
                     new_pt,
                     up.intermediate_thread_view,
                     new_view,
-                    release_view,
                     store_val,
                     up.load_timestamp + 1,
                     up.store_message_view,
                 )
             },
-            _ => false,  // SeqCst ordering not allowed
+            _ => false,
         }
     }
 
@@ -577,7 +514,6 @@ mod weak_atomic_types {
         new_pt: AtomicPointsTo<T>,
         old_view: ThreadView,
         new_view: ThreadView,
-        acquire_view: ThreadView,
         load_val: T,
         order: Ordering,
         up: UpdateData,
@@ -596,12 +532,11 @@ mod weak_atomic_types {
                 old_pt,
                 old_view,
                 new_view,
-                acquire_view,
                 load_val,
                 up.load_timestamp,
                 up.load_message_view,
             ),
-            _ => false,  // SeqCst ordering not allowed
+            _ => false,
         }
     }
 
@@ -720,19 +655,19 @@ mod weak_atomic_types {
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
                 Tracked(pt): Tracked<&AtomicPointsTo<$value_ty>>,
-            ) -> ((val, acq_vs, ld): ($value_ty, Tracked<AcquireViewSeen>, Ghost<LoadData>))
+            ) -> ((val, ld): ($value_ty, Ghost<LoadData>))
                 requires
                     self.loc() == pt.loc(),
                     order matches Ordering::Acquire || order matches Ordering::Relaxed || order matches Ordering::SeqCst
                 ensures
                     match seqcst_as_acquire(order) {
                         Ordering::Acquire => load_acquire(*pt, old(vs)@, final(vs)@, val, ld@.timestamp, ld@.message_view),
-                        Ordering::Relaxed => load_relaxed(*pt, old(vs)@, final(vs)@, acq_vs@@, val, ld@.timestamp, ld@.message_view)
+                        Ordering::Relaxed => load_relaxed(*pt, old(vs)@, final(vs)@, val, ld@.timestamp, ld@.message_view)
                     }
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.load(order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.load(order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -743,7 +678,6 @@ mod weak_atomic_types {
                 v: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
             ) -> (st: (Ghost<StoreData>))
                 requires
@@ -752,7 +686,7 @@ mod weak_atomic_types {
                 ensures
                     match seqcst_as_release(order) {
                         Ordering::Release => store_release(*old(pt), *final(pt), old(vs)@, final(vs)@, v, st@.timestamp, st@.message_view),
-                        Ordering::Relaxed => store_relaxed(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, v, st@.timestamp, st@.message_view)
+                        Ordering::Relaxed => store_relaxed(*old(pt), *final(pt), old(vs)@, final(vs)@, v, st@.timestamp, st@.message_view)
                     }
                 opens_invariants none
                 no_unwind
@@ -772,9 +706,8 @@ mod weak_atomic_types {
                 success: Ordering,
                 failure: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((res, acq_vs, up): (Result<$value_ty, $value_ty>, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((res, up): (Result<$value_ty, $value_ty>, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     success matches Ordering::AcqRel || success matches Ordering::Acquire || success matches Ordering::Release || success matches Ordering::Relaxed || success matches Ordering::SeqCst,
@@ -783,17 +716,17 @@ mod weak_atomic_types {
                     match res {
                         Ok(v) => {
                             &&& current == v
-                            &&& update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, current, new, success, up@)
+                            &&& update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, current, new, success, up@)
                         },
                         Err(v) => {
                             &&& current != v
-                            &&& update_fail(*old(pt), *final(pt), old(vs)@, final(vs)@, acq_vs@@, v, failure, up@)
+                            &&& update_fail(*old(pt), *final(pt), old(vs)@, final(vs)@, v, failure, up@)
                         }
                     }
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.compare_exchange(current, new, success, failure), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.compare_exchange(current, new, success, failure), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -806,9 +739,8 @@ mod weak_atomic_types {
                 success: Ordering,
                 failure: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((res, acq_vs, up): (Result<$value_ty, $value_ty>, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((res, up): (Result<$value_ty, $value_ty>, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     success matches Ordering::AcqRel || success matches Ordering::Acquire || success matches Ordering::Release || success matches Ordering::Relaxed || success matches Ordering::SeqCst,
@@ -817,16 +749,16 @@ mod weak_atomic_types {
                     match res {
                         Ok(v) => {
                             &&& current == v
-                            &&& update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, current, new, success, up@)
+                            &&& update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, current, new, success, up@)
                         },
                         Err(v) => {
-                            &&& update_fail(*old(pt), *final(pt), old(vs)@, final(vs)@, acq_vs@@, v, failure, up@)
+                            &&& update_fail(*old(pt), *final(pt), old(vs)@, final(vs)@, v, failure, up@)
                         }
                     }
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.compare_exchange_weak(current, new, success, failure), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.compare_exchange_weak(current, new, success, failure), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -837,18 +769,17 @@ mod weak_atomic_types {
                 v: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((res, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((res, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, res, v, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, res, v, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.swap(v, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.swap(v, order), Ghost::assume_new());
             }
 
             }
@@ -867,18 +798,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, $modname::wrapping_add(v, n), order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, $modname::wrapping_add(v, n), order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_add(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_add(n, order), Ghost::assume_new());
             }
 
             // NOTE: specifying fetch_add in the weak setting is difficult since the precondition
@@ -894,18 +824,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, $modname::wrapping_sub(v, n), order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, $modname::wrapping_sub(v, n), order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_sub(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_sub(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -916,18 +845,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, v & n, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v & n, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_and(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_and(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -938,18 +866,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, v | n, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v | n, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_or(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_or(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -960,18 +887,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, v ^ n, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v ^ n, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_xor(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_xor(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -982,18 +908,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, !(v & n), order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, !(v & n), order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_nand(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_nand(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -1004,18 +929,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, if v > n { v } else { n }, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, if v > n { v } else { n }, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_max(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_max(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -1026,18 +950,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, if v < n { v } else { n }, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, if v < n { v } else { n }, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_min(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_min(n, order), Ghost::assume_new());
             }
 
             }
@@ -1056,18 +979,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, v && n, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v && n, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_and(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_and(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -1078,18 +1000,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, v || n, order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, v || n, order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_or(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_or(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -1100,18 +1021,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, (v && !n) || (!v && n), order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, (v && !n) || (!v && n), order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_xor(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_xor(n, order), Ghost::assume_new());
             }
 
             #[inline(always)]
@@ -1122,18 +1042,17 @@ mod weak_atomic_types {
                 n: $value_ty,
                 order: Ordering,
                 Tracked(vs): Tracked<&mut ViewSeen>,
-                Tracked(rel_vs): Tracked<ReleaseViewSeen>,
                 Tracked(pt): Tracked<&mut AtomicPointsTo<$value_ty>>,
-            ) -> ((v, acq_vs, up): ($value_ty, Tracked<AcquireViewSeen>, Ghost<UpdateData>))
+            ) -> ((v, up): ($value_ty, Ghost<UpdateData>))
                 requires
                     self.loc() == old(pt).loc(),
                     order matches Ordering::AcqRel || order matches Ordering::Acquire || order matches Ordering::Release || order matches Ordering::Relaxed || order matches Ordering::SeqCst,
                 ensures
-                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, rel_vs@, acq_vs@@, v, !(v && n), order, up@)
+                    update_success(*old(pt), *final(pt), old(vs)@, final(vs)@, v, !(v && n), order, up@)
                 opens_invariants none
                 no_unwind
             {
-                return (self.ato.fetch_nand(n, order), Tracked::assume_new(), Ghost::assume_new());
+                return (self.ato.fetch_nand(n, order), Ghost::assume_new());
             }
 
             }
