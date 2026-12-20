@@ -367,3 +367,45 @@ fn a_failed_reservation_preserves_bounds_and_contents() {
     assert_eq!(heap.pop(), Some((1, 7)));
     assert_eq!(heap.pop(), Some((0, 9)));
 }
+
+#[test]
+fn clone_preserves_keys_at_sparse_slots() {
+    let mut heap = IndexedHeap::with_capacity(16);
+    for (slot, key) in [(12, "third"), (9, "first"), (3, "second")] {
+        assert_eq!(heap.push(slot, String::from(key)), Ok(()));
+    }
+
+    let mut cloned = heap.clone();
+    assert_eq!(cloned.slot_capacity(), 16);
+    assert_eq!(cloned.len(), 3);
+    assert_eq!(cloned.get(3).map(String::as_str), Some("second"));
+    assert_eq!(cloned.get(9).map(String::as_str), Some("first"));
+    assert_eq!(cloned.get(12).map(String::as_str), Some("third"));
+    assert_eq!(cloned.get(8), None);
+
+    assert_eq!(
+        heap.update(9, String::from("replaced")),
+        Ok(String::from("first"))
+    );
+    assert_eq!(cloned.pop(), Some((9, String::from("first"))));
+    assert_eq!(cloned.pop(), Some((3, String::from("second"))));
+    assert_eq!(cloned.pop(), Some((12, String::from("third"))));
+    assert!(cloned.is_empty());
+    assert_eq!(heap.get(9).map(String::as_str), Some("replaced"));
+}
+
+#[test]
+fn iterator_reports_exact_remaining_length() {
+    let mut heap = IndexedHeap::with_capacity(8);
+    assert_eq!(heap.iter().size_hint(), (0, Some(0)));
+    assert_eq!(heap.push(2, 10), Ok(()));
+    assert_eq!(heap.push(7, 20), Ok(()));
+    let mut iter = heap.iter();
+
+    assert_eq!(iter.size_hint(), (2, Some(2)));
+    assert!(iter.next().is_some());
+    assert_eq!(iter.size_hint(), (1, Some(1)));
+    assert!(iter.next().is_some());
+    assert_eq!(iter.size_hint(), (0, Some(0)));
+    assert_eq!(iter.next(), None);
+}
