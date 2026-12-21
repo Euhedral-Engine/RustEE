@@ -9,6 +9,7 @@ use fast::FastHead;
 pub(super) use free_ids::StorageError;
 use free_ids::{FreeIds, FreeWord};
 use link::NextLink;
+use record::{NO_DEBT, Record};
 use references::ReferenceCount;
 pub(super) use word::END;
 use word::{CLOSED, COHORT, cursor};
@@ -21,6 +22,7 @@ mod fast;
 mod free_ids;
 mod gate;
 mod link;
+mod record;
 mod references;
 mod tagged;
 mod trusted;
@@ -28,13 +30,14 @@ mod wide;
 mod word;
 
 const INIT: u32 = END - 1;
-const NO_DEBT: usize = usize::MAX;
 const _: () = assert!(size_of::<NextLink>() == size_of::<AtomicU32>());
 const _: () = assert!(align_of::<NextLink>() == align_of::<AtomicU32>());
 const _: () = assert!(size_of::<FreeWord>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<FreeWord>() == align_of::<AtomicU64>());
 const _: () = assert!(size_of::<ReferenceCount>() == size_of::<AtomicU64>());
 const _: () = assert!(align_of::<ReferenceCount>() == align_of::<AtomicU64>());
+const _: () = assert!(size_of::<Record>() == 4 * size_of::<AtomicU64>());
+const _: () = assert!(align_of::<Record>() == align_of::<AtomicU64>());
 #[cfg(test)]
 const LAST_STAMP: u32 = (FROZEN - 2) >> 1;
 
@@ -64,14 +67,6 @@ impl LifoHead {
             },
         }
     }
-}
-
-struct Record {
-    refs: ReferenceCount,
-    debt: AtomicU64,
-    slot: AtomicU32,
-    birth: AtomicU32,
-    epoch: AtomicU64,
 }
 
 struct Epoch {
@@ -104,17 +99,12 @@ impl BankedLifo {
 
     pub(super) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
         let (_, record_count, epoch_count) = Self::checked_lengths(capacity)?;
+        let (records, free_records) = Record::allocate(record_count)?;
         Ok(Self {
             encoding: Encoding::new(capacity),
-            free_records: FreeIds::new(record_count)?,
+            free_records,
             free_epochs: FreeIds::new(epoch_count)?,
-            records: allocate(record_count, |_| Record {
-                refs: ReferenceCount::new(),
-                debt: AtomicU64::new(NO_DEBT as u64),
-                slot: AtomicU32::new(END),
-                birth: AtomicU32::new(0),
-                epoch: AtomicU64::new(0),
-            })?,
+            records,
             epochs: allocate(epoch_count, |_| Epoch {
                 refs: AtomicU64::new(0),
                 cursor: AtomicU64::new(cursor(INIT, 0)),
@@ -154,7 +144,7 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             head.fast.tagged.load() as u32
         } else {
-            self.records[id].slot.load(Relaxed)
+            self.records[id].slot()
         }
     }
 
@@ -162,7 +152,7 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             FIRST_EPOCH
         } else {
-            self.records[id].epoch.load(Relaxed) as usize
+            self.records[id].epoch() as usize
         }
     }
 
@@ -216,11 +206,7 @@ impl BankedLifo {
     fn write_record(&self, id: usize, slot: u32, epoch: usize, available: u32, debt: usize) {
         let record = &self.records[id];
         self.retain_epoch(epoch);
-        record.debt.store(debt as u64, Relaxed);
-        record.slot.store(slot, Relaxed);
-        record.birth.store(available, Relaxed);
-        record.epoch.store(epoch as u64, Relaxed);
-        record.refs.publish(u64::from(available) + 1);
+        record.write(slot, epoch, available, debt);
     }
 
     fn release_record(&self, id: usize, refs: u64) {
@@ -231,7 +217,7 @@ impl BankedLifo {
         let before = record.refs.release(refs);
         debug_assert!(before >= refs);
         if before == refs {
-            self.release_epoch(record.epoch.load(Relaxed) as usize);
+            self.release_epoch(record.epoch() as usize);
             self.free_records.release(id);
         }
     }
@@ -268,12 +254,12 @@ impl BankedLifo {
             return;
         }
         let record = &self.records[id];
-        if record.debt.load(Relaxed) == NO_DEBT as u64 {
+        if record.debt() == NO_DEBT as u64 {
             return;
         }
-        let debt = record.debt.swap(NO_DEBT as u64, AcqRel) as usize;
+        let debt = record.take_debt() as usize;
         if debt != NO_DEBT {
-            self.release_record(debt, u64::from(record.birth.load(Relaxed)) + 1);
+            self.release_record(debt, u64::from(record.birth()) + 1);
         }
     }
 

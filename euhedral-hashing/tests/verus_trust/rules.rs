@@ -1154,6 +1154,11 @@ fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> boo
         {
             &["chain_length"]
         }
+        "euhedral-data-structures/src/pool/banked_lifo/record.rs"
+            if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "count"]) =>
+        {
+            &["allocate"]
+        }
         METADATA_BITMAP if suffix.starts_with(&[")", ")", "]", "loop", "{"]) => &["claim_word"],
         METADATA_BITMAP
             if suffix.starts_with(&[")", ")", "]", "while", "index", "<", "length"]) =>

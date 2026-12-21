@@ -47,6 +47,10 @@ decreases clauses.
 `pool/banked_lifo/link.rs`. The source check permits the proof-only loop
 attribute there. The invariant and decreasing number of uninitialized
 links are both checked.
+`Record::allocate` uses the same proof-only loop attribute in
+`pool/banked_lifo/record.rs`. Its decreasing count and invariant cover
+the eagerly initialized records, their bitmap keys, and the zero-count
+receipts passed to the allocator.
 
 The two parking methods in `euhedral-data-structures/src/sync/waiters/wait.rs` may use
 `#[verifier::exec_allows_no_decreases_clause]`. A caller can wait for a condition that never becomes

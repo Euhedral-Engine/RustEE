@@ -17,36 +17,68 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen, group_thread_view_
 #[cfg(verus_keep_ghost)]
 use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
 
-use super::super::trusted::WordIds;
 #[cfg(verus_keep_ghost)]
-use super::super::trusted::id_model::{IdLease, advance_stamps, has_bit, toggle, valid_stamps};
+use super::super::trusted::id_model::{
+    IdLease, advance_stamps, has_bit, toggle, toggle_bit, valid_stamps,
+};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::refs_model::ZeroReferenceCount;
+use super::super::trusted::{WordIds, ZeroStorage};
 
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-type Key = (CellId, nat, InstanceId, u64);
-type State = (AtomicPointsTo<u64>, (WordIds::free, WordIds::stamps));
+pub(in crate::pool::banked_lifo) type RefKey = (CellId, InstanceId);
+type Keys = Map<u32, RefKey>;
+type Key = (CellId, nat, InstanceId, u64, Keys, InstanceId);
+type State = (AtomicPointsTo<u64>, (WordIds::free, (WordIds::stamps, ZeroStorage::ready)));
 type WordInvariant = ObjectiveInvariant<Key, State, FreeWordPred>;
 
 pub(in crate::pool::banked_lifo) struct FreeWord {
     atomic: PAtomicWeakU64,
     #[allow(dead_code, reason = "ID ownership is read only by the proofs")]
     ids: Tracked<WordIds::Instance>,
+    #[allow(dead_code, reason = "only proofs transfer zero-count custody")]
+    zero_storage: Tracked<ZeroStorage::Instance>,
     #[allow(dead_code, reason = "physical availability is shared between proof transitions")]
     invariant: Tracked<WordInvariant>,
 }
 
 struct FreeWordPred;
 
+spec fn zeroes_match(
+    keys: Keys, zeroes: Map<u32, ZeroReferenceCount>, bits: u64, point: AtomicPointsTo<u64>, stamps: Seq<nat>,
+) -> bool {
+    &&& forall|bit: u32| #[trigger] zeroes.dom().contains(bit) <==>
+        keys.dom().contains(bit) && has_bit(bits, bit)
+    &&& forall|bit: u32| #[trigger] zeroes.dom().contains(bit) ==> {
+        &&& bit < 64
+        &&& zeroes[bit].ready_at(keys[bit], point.hist().thread_view(stamps[bit as int]))
+    }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn initial_zeroes(
+    keys: Keys, zeroes: Map<u32, ZeroReferenceCount>, bits: u64, view: ThreadView,
+) -> bool {
+    &&& keys.dom() == zeroes.dom()
+    &&& forall|bit: u32| #[trigger] keys.dom().contains(bit) ==> {
+        &&& bit < 64 && has_bit(bits, bit)
+        &&& zeroes[bit].ready_at(keys[bit], view)
+    }
+}
+
 impl InvariantPredicate<Key, State> for FreeWordPred {
     closed spec fn inv(key: Key, state: State) -> bool {
-        let (point, (free, stamps)) = state;
+        let (point, (free, (stamps, zeroes))) = state;
         let last = last_of(point, key.1);
         &&& point.loc() == key.0
         &&& free.instance_id() == key.2
         &&& stamps.instance_id() == key.2
         &&& valid_stamps(point, key.1, last, free.value(), stamps.value())
+        &&& forall|bit: u32| #[trigger] key.4.dom().contains(bit) ==> bit < 64 && has_bit(key.3, bit)
+        &&& zeroes.instance_id() == key.5
+        &&& zeroes_match(key.4, zeroes.value(), free.value(), point, stamps.value())
     }
 }
 
@@ -55,6 +87,7 @@ impl FreeWord {
         &&& self.invariant@.constant().0 == self.atomic.loc()
         &&& self.invariant@.constant().2 == self.ids@.id()
         &&& self.invariant@.constant().3 == self.ids@.allowed()
+        &&& self.invariant@.constant().5 == self.zero_storage@.id()
     }
 
     pub(super) closed spec fn loc(&self) -> CellId {
@@ -69,6 +102,10 @@ impl FreeWord {
         self.ids@.allowed()
     }
 
+    pub(in crate::pool::banked_lifo) closed spec fn keys(&self) -> Keys {
+        self.invariant@.constant().4
+    }
+
     pub(super) closed spec fn namespace(&self) -> int {
         self.invariant@.namespace()
     }
@@ -79,8 +116,11 @@ impl FreeWord {
 #[verus_verify]
 impl FreeWord {
     #[verus_spec(word =>
-        with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen> -> installed: Tracked<ViewSeen>
-        ensures word.wf(), word.allowed() == bits, word.namespace() == ns, installed@@.contains(initial@),
+        with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Keys>,
+            Tracked(zeroes): Tracked<Map<u32, ZeroReferenceCount>> -> installed: Tracked<ViewSeen>
+        requires initial_zeroes(keys, zeroes, bits, initial@),
+        ensures word.wf(), word.allowed() == bits, word.namespace() == ns,
+            word.keys() == keys, installed@@.contains(initial@),
     )]
     #[inline]
     pub(super) fn new(bits: u64) -> Self {
@@ -101,12 +141,21 @@ impl FreeWord {
                 } by {
                     assert(point.hist().get(first) == Some((bits, new_view@)));
                 }
+                assert forall|bit: u32| #[trigger] zeroes.dom().contains(bit) implies {
+                    &&& bit < 64
+                    &&& zeroes[bit].ready_at(keys[bit], point.hist().thread_view(initial_stamps[bit as int]))
+                } by {
+                    assert(keys.dom().contains(bit));
+                    zeroes[bit].forward(keys[bit], initial@, new_view@);
+                    assert(point.hist().get(first) == Some((bits, new_view@)));
+                }
                 installed = new_view;
             }
+            let tracked (Tracked(zero_storage), Tracked(ready)) = ZeroStorage::Instance::initialize(zeroes, zeroes);
             let tracked invariant = WordInvariant::new(
-                (atomic.loc(), first, ids.id(), bits), (point, (free, stamps)), ns,
+                (atomic.loc(), first, ids.id(), bits, keys, zero_storage.id()), (point, (free, (stamps, ready))), ns,
             );
-            Self { atomic, ids: Tracked(ids), invariant: Tracked(invariant) }
+            Self { atomic, ids: Tracked(ids), zero_storage: Tracked(zero_storage), invariant: Tracked(invariant) }
         }};
         proof_with! { |= Tracked(installed) }
         word
@@ -161,7 +210,7 @@ impl FreeWord {
         let bits = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-                let tracked (mut point, (free, stamps)) = state;
+                let tracked (mut point, (free, (stamps, ready))) = state;
                 let ghost before = point;
                 let (bits, Ghost(event)) = self.atomic.fetch_or(0, Ordering::Relaxed, Tracked(vs), Tracked(&mut point));
                 result = bits;
@@ -175,7 +224,7 @@ impl FreeWord {
                     advance_stamps(before, point, first, last, bits, bits, stamps.value(), None);
                     evidence = (before, point, event);
                     receipt = self.ids.borrow().record_sample(last + 1, bits, &free);
-                    state = (point, (free, stamps));
+                    state = (point, (free, (stamps, ready)));
                 }
             });
             result
@@ -187,7 +236,10 @@ impl FreeWord {
     #[inline]
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-            -> receipt: Tracked<(Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
+            -> receipt: Tracked<(
+                Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
+                Option<ZeroReferenceCount>,
+            )>
         requires self.wf(), bit < 64, has_bit(expected, bit),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -204,10 +256,12 @@ impl FreeWord {
                     &&& before.hist().contains_timestamp(lease.released_at)
                     &&& before.hist().thread_view(lease.released_at) == lease.release_view
                     &&& final(vs)@.contains(lease.release_view)
+                    &&& receipt@.2.is_some() == self.keys().dom().contains(bit)
+                    &&& receipt@.2.is_some() ==> receipt@.2.unwrap().ready_at(self.keys()[bit], final(vs)@)
                     &&& update_success(before, after, old(vs)@, final(vs)@, expected,
                         toggle(expected, bit, false), Ordering::AcqRel, event)
                 },
-                Err(actual) => receipt@.0.is_none() && actual != expected
+                Err(actual) => receipt@.0.is_none() && receipt@.2.is_none() && actual != expected
                     && update_fail(receipt@.1@.0, receipt@.1@.1, old(vs)@, final(vs)@, actual, Ordering::Relaxed, receipt@.1@.2),
             },
         opens_invariants [self.namespace()]
@@ -215,11 +269,11 @@ impl FreeWord {
     )]
     pub(super) fn claim(&self, expected: u64, bit: u32) -> Result<u64, u64> {
         let next = expected & !(1u64 << bit);
-        proof_decl! { let tracked lease; let ghost evidence; }
+        proof_decl! { let tracked lease; let tracked returned; let ghost evidence; }
         let result = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-                let tracked (mut point, (mut free, stamps)) = state;
+                let tracked (mut point, (mut free, (stamps, mut ready))) = state;
                 let ghost before = point;
                 let (result_value, Ghost(event)) = self.atomic.compare_exchange(
                     expected, next, Ordering::AcqRel, Ordering::Relaxed, Tracked(vs), Tracked(&mut point),
@@ -237,24 +291,58 @@ impl FreeWord {
                         let tracked token = self.ids.borrow().claim(bit, &mut free);
                         advance_stamps(before, point, first, last, expected, next, prior_stamps, Some((bit, false)));
                         lease = Some(IdLease { token, released_at: at, release_view: before.hist().thread_view(at) });
-                        state = (point, (free, stamps));
+                        let keys = self.keys();
+                        let ghost old_zeroes = ready.value();
+                        if keys.dom().contains(bit) {
+                            assert(old_zeroes.dom().contains(bit));
+                            assert(old_zeroes[bit].ready_at(keys[bit], before.hist().thread_view(at)));
+                            let tracked zero = self.zero_storage.borrow().take(bit, &mut ready);
+                            assert(zero == old_zeroes[bit]);
+                            zero.forward(keys[bit], before.hist().thread_view(at), vs@);
+                            returned = Some(zero);
+                        } else {
+                            returned = None;
+                        }
+                        let zeroes = ready.value();
+                        toggle_bit(expected, bit, false);
+                        assert forall|other: u32| #[trigger] zeroes.dom().contains(other) <==>
+                            keys.dom().contains(other) && has_bit(next, other) by {
+                            if keys.dom().contains(other) && other != bit {
+                                assert(other < 64);
+                                assert(has_bit(next, other) == has_bit(expected, other));
+                            }
+                        }
+                        assert forall|other: u32| #[trigger] zeroes.dom().contains(other) implies {
+                            &&& other < 64
+                            &&& zeroes[other].ready_at(keys[other], point.hist().thread_view(prior_stamps[other as int]))
+                        } by {
+                            assert(old_zeroes.dom().contains(other));
+                            assert(zeroes[other] == old_zeroes[other]);
+                            assert(point.hist().thread_view(prior_stamps[other as int]) ==
+                                before.hist().thread_view(prior_stamps[other as int]));
+                        }
+                        state = (point, (free, (stamps, ready)));
                     } else {
                         lease = None;
-                        state = (point, (free, stamps));
+                        returned = None;
+                        state = (point, (free, (stamps, ready)));
                     }
                     evidence = (before, point, event);
                 }
             });
             result
         }};
-        proof_with! { |= Tracked((lease, Ghost(evidence))) }
+        proof_with! { |= Tracked((lease, Ghost(evidence), returned)) }
         result
     }
 
     #[inline]
     #[verus_spec(before =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>,
+            Tracked(zero): Tracked<Option<ZeroReferenceCount>>
         requires self.wf(), bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
+            zero.is_some() == self.keys().dom().contains(bit),
+            zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], old(vs)@),
         ensures final(vs)@.contains(old(vs)@), !has_bit(before, bit),
         opens_invariants [self.namespace()]
         no_unwind
@@ -264,8 +352,9 @@ impl FreeWord {
         verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => state => {
-                let tracked (mut point, (mut free, mut stamps)) = state;
+                let tracked (mut point, (mut free, (mut stamps, mut ready))) = state;
                 let ghost before = point;
+                let ghost caller = vs@;
                 let (word, Ghost(event)) = self.atomic.fetch_or(mask, Ordering::Release, Tracked(vs), Tracked(&mut point));
                 result = word;
                 proof {
@@ -279,7 +368,40 @@ impl FreeWord {
                     self.ids.borrow().give_back(bit, last + 1, &mut free, lease.token, &mut stamps);
                     ThreadView::contains_strict_contains(event.store_message_view, event.load_message_view);
                     advance_stamps(before, point, first, last, word, next, prior_stamps, Some((bit, true)));
-                    state = (point, (free, stamps));
+                    let keys = self.keys();
+                    let ghost old_zeroes = ready.value();
+                    let ghost added = zero;
+                    if zero.is_some() {
+                        let tracked put = zero.tracked_unwrap();
+                        put.forward(keys[bit], caller, event.store_message_view);
+                        self.zero_storage.borrow().put(bit, put, &mut ready, put);
+                    }
+                    let zeroes = ready.value();
+                    toggle_bit(word, bit, true);
+                    assert forall|other: u32| #[trigger] zeroes.dom().contains(other) <==>
+                        keys.dom().contains(other) && has_bit(next, other) by {
+                        if keys.dom().contains(other) && other != bit {
+                            assert(other < 64);
+                            assert(has_bit(next, other) == has_bit(word, other));
+                        }
+                    }
+                    assert forall|other: u32| #[trigger] zeroes.dom().contains(other) implies {
+                        &&& other < 64
+                        &&& zeroes[other].ready_at(keys[other], point.hist().thread_view(stamps.value()[other as int]))
+                    } by {
+                        if other == bit {
+                            assert(added.is_some());
+                            assert(zeroes[other] == added.unwrap());
+                            assert(point.hist().thread_view(last + 1) == event.store_message_view);
+                        } else {
+                            assert(old_zeroes.dom().contains(other));
+                            assert(zeroes[other] == old_zeroes[other]);
+                            assert(stamps.value()[other as int] == prior_stamps[other as int]);
+                            assert(point.hist().thread_view(prior_stamps[other as int]) ==
+                                before.hist().thread_view(prior_stamps[other as int]));
+                        }
+                    }
+                    state = (point, (free, (stamps, ready)));
                 }
             });
             result

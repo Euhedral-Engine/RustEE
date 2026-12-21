@@ -48,9 +48,16 @@ decrement hands a unique zero-count receipt to the reclaimer. Republishing
 consumes that receipt and requires a view covering the final decrement.
 The count proof distinguishes historical zero samples from the positive
 frontier. A successful pin acquires the view of the publication that
-created its units. The count, snapshot fields and bitmap lease still need
-to be composed in the stack's reclaim and publication paths. Epoch
-references need their own accounting.
+created its units. The checked record constructor installs one matching counter and zero
+receipt per snapshot in the bitmap. The record writer's Release
+publication covers the actual stores of the slot, birth budget, epoch,
+and predecessor debt. The bitmap transfers the current zero receipt at
+the claim and release RMWs for a registered record ID. A successful
+claim acquires the publication view for that receipt. The operation
+proofs still need to connect the record lease to the snapshot's live
+reference budget, return it during reclamation, and use the pinned
+incarnation to authenticate dependent field reads. Epoch references
+need their own accounting.
 
 Positive availability rows admit the required prefix of snapshot IDs
 and the permanent transition ID. The zero row also contains the empty

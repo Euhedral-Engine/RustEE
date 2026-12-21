@@ -30,7 +30,7 @@ pub open spec fn toggle(bits: u64, at: u32, present: bool) -> u64 {
     if present { bits | (1u64 << at as u64) } else { bits & !(1u64 << at as u64) }
 }
 
-proof fn toggle_bit(bits: u64, at: u32, present: bool)
+pub(in crate::pool::banked_lifo) proof fn toggle_bit(bits: u64, at: u32, present: bool)
     requires at < 64,
     ensures
         has_bit(toggle(bits, at, present), at) == present,

@@ -374,6 +374,19 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         ),
         "build switch"
     ));
+    let record_path = "euhedral-data-structures/src/pool/banked_lifo/record.rs";
+    let record = link
+        .replace("capacity", "count")
+        .replace("NextLink", "Record");
+    assert!(check_retry(record_path, &record).is_empty());
+    assert!(names(
+        &check_retry(record_path, &record.replace("fn allocate", "fn write")),
+        "build switch"
+    ));
+    assert!(names(
+        &check_retry(record_path, &record.replace("while index < count", "loop")),
+        "build switch"
+    ));
     assert!(names(&check_retry(bitmap_path, bank), "unchecked code"));
     let metadata_path = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
     let metadata = "impl FreeIds { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn claim_word() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant word.wf()))] loop {} } }";

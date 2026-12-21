@@ -59,6 +59,21 @@ pub(super) mod WordIds {
     pub type stamps = ();
 }
 #[cfg(verus_keep_ghost)]
+#[path = "verus/id_zeroes.rs"]
+pub(super) mod id_zeroes;
+#[cfg(verus_keep_ghost)]
+pub(super) use id_zeroes::zero_storage as ZeroStorage;
+#[cfg(not(verus_keep_ghost))]
+#[allow(
+    non_snake_case,
+    non_camel_case_types,
+    reason = "erased zero-count custody names"
+)]
+pub(super) mod ZeroStorage {
+    pub type Instance = ();
+    pub type ready = ();
+}
+#[cfg(verus_keep_ghost)]
 #[path = "verus/link.rs"]
 pub(super) mod link_model;
 #[cfg(verus_keep_ghost)]
@@ -67,6 +82,9 @@ pub(super) use link_model::link_log::{Instance as LinkLog, writes as LinkWrites}
 pub(super) type LinkLog = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type LinkWrites = ();
+#[cfg(verus_keep_ghost)]
+#[path = "verus/record.rs"]
+pub(super) mod record_fields;
 #[cfg(verus_keep_ghost)]
 #[path = "verus/refs_model.rs"]
 pub(super) mod refs_model;
