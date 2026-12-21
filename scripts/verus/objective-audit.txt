@@ -51,7 +51,9 @@ euhedral-data-structures/src/queues/sp_access/verus/mod.rs EntryWrite objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadCursor objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadFloor objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadRight objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs MpEpochHistory objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs MpQueueWords objective
+euhedral-data-structures/src/queues/sp_access/verus/mod.rs MpTailHistory objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs ProducerPositions objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs ProducerTickets objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs ResizeClaim objective

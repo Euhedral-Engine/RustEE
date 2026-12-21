@@ -5,17 +5,19 @@ use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
 use vstd::prelude::*;
+use vstd::wrapping::i64_specs::wrapping_add;
+use vstd::wrapping::i64_specs::wrapping_sub;
 
 use super::super::sp_access::verus::{TicketEvidence, same_ticket};
-use super::sp_credit::{TICKET_PERIOD, represents};
+use super::sp_credit::{TICKET_PERIOD, exact_ticket_distance, exact_wrapping_credit, represents};
+use crate::queues::queue_utils::INCREMENT;
 
 verus! {
 
-/// Equal ticket bits identify one even position within a strict counter period.
+/// Equal ticket bits identify one logical position within a strict counter period.
 pub(in crate::queues) proof fn same_position_before_recurrence(ticket: i64, older: int, newer: int)
     requires
         represents(ticket, older), represents(ticket, newer),
-        older % 2 == 0, newer % 2 == 0,
         0 <= newer - older < TICKET_PERIOD,
     ensures newer == older,
 {
@@ -37,12 +39,10 @@ pub(in crate::queues) proof fn same_ticket_before_recurrence(
     requires
         receipt.recorded(point, seen),
         positions.contains_key(receipt.observation().stamp),
-        positions[receipt.observation().stamp] % 2 == 0,
         represents(receipt.observation().ticket, positions[receipt.observation().stamp]),
         forall|other: nat| #[trigger] point.hist().get_value(other) == Some(receipt.observation().ticket)
             && receipt.observation().stamp < other ==> {
             &&& positions.contains_key(other)
-            &&& positions[other] % 2 == 0
             &&& represents(receipt.observation().ticket, positions[other])
             &&& 0 < positions[other] - positions[receipt.observation().stamp] < TICKET_PERIOD
         },
@@ -55,6 +55,33 @@ pub(in crate::queues) proof fn same_ticket_before_recurrence(
             same_position_before_recurrence(observed.ticket, positions[observed.stamp], positions[other]);
         }
     };
+}
+
+pub(in crate::queues) proof fn reservation_count<const SINGLE: bool>(
+    tail: i64, limit: i64, positions: (int, int), wanted: i64, count: i64, window: i64,
+)
+    requires
+        represents(tail, positions.0), represents(limit, positions.1),
+        positions.0 % 2 == 0, positions.1 % 2 == 0,
+        0 < positions.1 - positions.0 <= window,
+        0 < wanted, wanted % 2 == 0, SINGLE ==> wanted == INCREMENT,
+        if SINGLE {
+            count == INCREMENT
+        } else {
+            let room = wrapping_sub(limit, tail);
+            0 < room && count == if wanted < room { wanted } else { room }
+        },
+    ensures
+        0 < count <= wanted && positions.0 + count <= positions.1,
+        count % 2 == 0,
+        count as int == if wanted <= positions.1 - positions.0 { wanted as int } else { positions.1 - positions.0 },
+        represents(wrapping_add(tail, count), positions.0 + count),
+{
+    assert(INCREMENT == 2) by (compute);
+    assert(2 <= positions.1 - positions.0);
+    exact_ticket_distance(tail, limit, positions.0, positions.1);
+    assert(0 < count);
+    exact_wrapping_credit(tail, tail, count, positions.0, positions.0);
 }
 
 } // verus!

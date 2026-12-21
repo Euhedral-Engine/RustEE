@@ -1,6 +1,7 @@
 // verus: proven
 use euhedral_weak_memory::atomic_weak::{
     AtomicPointsTo, LoadData, StoreData, UpdateData, group_view_history, store_insert_history,
+    store_timestamp_in_view,
 };
 use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
@@ -8,7 +9,10 @@ use vstd::prelude::*;
 
 use crate::queues::chunk::successor::verus::LinkPublication;
 use crate::queues::queue_utils::RESIZING;
-use crate::queues::verus::sp_credit::{represents, sees_latest};
+use crate::queues::verus::sp_credit::{TICKET_PERIOD, represents, sees_latest};
+use crate::queues::verus::ticket_period::{
+    same_position_before_recurrence, same_ticket_before_recurrence,
+};
 
 verus! {
 
@@ -77,6 +81,401 @@ pub(in crate::queues) open spec fn no_ticket_gaps(point: AtomicPointsTo<i64>) ->
 
 pub(in crate::queues) open spec fn same_ticket(point: AtomicPointsTo<i64>, stamp: nat, ticket: i64) -> bool {
     forall |other: nat| #[trigger] point.hist().get_value(other) == Some(ticket) && stamp <= other ==> other == stamp
+}
+
+/// The MP tail's logical encoding includes the low resize bit.
+pub(in crate::queues) tracked struct MpTailHistory {
+    ghost word: CellId,
+    ghost positions: Map<nat, int>,
+    ghost tip: nat,
+}
+
+impl MpTailHistory {
+    pub(in crate::queues) closed spec fn word(self) -> CellId { self.word }
+
+    pub(in crate::queues) closed spec fn positions(self) -> Map<nat, int> { self.positions }
+
+    pub(in crate::queues) closed spec fn tip(self) -> nat { self.tip }
+
+    pub(in crate::queues) closed spec fn valid(self, point: AtomicPointsTo<i64>) -> bool {
+        &&& self.word() == point.loc()
+        &&& no_ticket_gaps(point)
+        &&& point.hist().is_max_timestamp(self.tip())
+        &&& self.positions().dom() == point.hist().dom()
+        &&& forall |stamp: nat| #[trigger] self.positions().contains_key(stamp)
+            ==> represents(point.hist().value(stamp), self.positions()[stamp])
+        &&& forall |older: nat, newer: nat|
+            #![trigger self.positions()[older], self.positions()[newer]]
+            older < newer && self.positions().contains_key(older) && self.positions().contains_key(newer)
+                ==> self.positions()[older] < self.positions()[newer]
+    }
+
+    pub(in crate::queues) open spec fn before_recurrence(self, stamp: nat) -> bool {
+        &&& self.positions().contains_key(stamp)
+        &&& self.positions()[self.tip()] - self.positions()[stamp] < TICKET_PERIOD
+    }
+
+    proof fn singleton(point: AtomicPointsTo<i64>, stamp: nat, position: int) -> (tracked history: Self)
+        requires
+            point.hist().is_singleton(stamp, (point.hist().value(stamp), point.hist().thread_view(stamp))),
+            represents(point.hist().value(stamp), position),
+        ensures
+            history.valid(point),
+            history.positions() == Map::empty().insert(stamp, position),
+            history.tip() == stamp,
+    {
+        let tracked history = Self {
+            word: point.loc(), positions: Map::empty().insert(stamp, position), tip: stamp,
+        };
+        assert forall |at: nat| #[trigger] point.hist().contains_timestamp(at)
+            implies at == stamp by {};
+        assert(point.hist().dom() =~= history.positions.dom());
+        history
+    }
+
+    pub(super) proof fn observed_before_recurrence(
+        tracked &self, point: AtomicPointsTo<i64>, receipt: TicketEvidence, seen: ThreadView,
+    )
+        requires self.valid(point), receipt.recorded(point, seen), self.before_recurrence(receipt.observation().stamp),
+        ensures same_ticket(point, receipt.observation().stamp, receipt.observation().ticket),
+    {
+        let observed = receipt.observation();
+        let positions = self.positions();
+        assert forall |other: nat| #[trigger] point.hist().get_value(other) == Some(observed.ticket)
+            && observed.stamp < other implies {
+            &&& positions.contains_key(other)
+            &&& represents(observed.ticket, positions[other])
+            &&& 0 < positions[other] - positions[observed.stamp] < TICKET_PERIOD
+        } by {
+            assert(point.hist().contains_timestamp(other));
+            assert(other <= self.tip());
+            if other < self.tip() {
+                assert(positions[other] < positions[self.tip()]);
+            }
+        };
+        same_ticket_before_recurrence(receipt, point, seen, positions);
+    }
+
+    pub(super) proof fn update_is_current(
+        tracked &self, prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>,
+        value: i64, event: UpdateData,
+    )
+        requires
+            self.valid(prior), prior.hist().contains_timestamp(event.load_timestamp),
+            store_insert_history(prior, after, value, event.load_timestamp + 1, event.store_message_view),
+        ensures
+            event.load_timestamp == self.tip(),
+            prior.hist().is_max_timestamp(event.load_timestamp),
+            after.hist().is_max_timestamp(event.load_timestamp + 1),
+    {
+        mp_tail_step(prior, after, value, event);
+    }
+
+    pub(super) proof fn append(
+        tracked &mut self, prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>,
+        value: i64, event: UpdateData, position: int,
+    )
+        requires
+            old(self).valid(prior),
+            prior.hist().contains_timestamp(event.load_timestamp),
+            store_insert_history(prior, after, value, event.load_timestamp + 1, event.store_message_view),
+            represents(value, position),
+            old(self).positions()[old(self).tip()] < position,
+        ensures
+            final(self).valid(after), event.load_timestamp == old(self).tip(),
+            final(self).tip() == event.load_timestamp + 1,
+            final(self).positions() == old(self).positions().insert(event.load_timestamp + 1, position),
+    {
+        mp_tail_step(prior, after, value, event);
+        assert(event.load_timestamp == self.tip());
+        let old_positions = self.positions;
+        let old_tip = self.tip;
+        let write = event.load_timestamp + 1;
+        self.positions = old_positions.insert(write, position);
+        self.tip = write;
+        assert forall |stamp: nat| #[trigger] self.positions.contains_key(stamp)
+            <==> after.hist().contains_timestamp(stamp) by {
+            if stamp != write {
+                assert(old_positions.contains_key(stamp) <==> prior.hist().contains_timestamp(stamp));
+            }
+        };
+        assert(self.positions.dom() =~= after.hist().dom());
+        assert forall |stamp: nat| #[trigger] self.positions.contains_key(stamp)
+            implies represents(after.hist().value(stamp), self.positions[stamp]) by {
+            if stamp != write {
+                assert(old_positions.contains_key(stamp));
+                assert(after.hist().value(stamp) == prior.hist().value(stamp));
+            }
+        };
+        assert forall |older: nat, newer: nat|
+            #![trigger self.positions[older], self.positions[newer]]
+            older < newer && self.positions.contains_key(older) && self.positions.contains_key(newer)
+                implies self.positions[older] < self.positions[newer] by {
+            assert(old_positions.contains_key(older));
+            if newer == write {
+                if older < old_tip {
+                    assert(old_positions[older] < old_positions[old_tip]);
+                }
+            } else {
+                assert(old_positions.contains_key(newer));
+            }
+        };
+    }
+}
+
+/// Epoch writes can share a logical position. CAS writes are consecutive after the last install.
+pub(in crate::queues) tracked struct MpEpochHistory {
+    ghost word: CellId,
+    ghost positions: Map<nat, int>,
+    ghost tip: nat,
+    ghost installed: nat,
+}
+
+impl MpEpochHistory {
+    pub(in crate::queues) closed spec fn word(self) -> CellId { self.word }
+
+    pub(in crate::queues) closed spec fn positions(self) -> Map<nat, int> { self.positions }
+
+    pub(in crate::queues) closed spec fn tip(self) -> nat { self.tip }
+
+    pub(in crate::queues) closed spec fn installed(self) -> nat { self.installed }
+
+    pub(in crate::queues) closed spec fn valid(self, point: AtomicPointsTo<i64>) -> bool {
+        &&& self.word() == point.loc()
+        &&& self.positions().dom() == point.hist().dom()
+        &&& point.hist().is_max_timestamp(self.tip())
+        &&& self.positions().contains_key(self.installed())
+        &&& forall |stamp: nat| #[trigger] self.positions().contains_key(stamp)
+            ==> represents(point.hist().value(stamp), self.positions()[stamp])
+        &&& forall |older: nat, newer: nat|
+            #![trigger self.positions()[older], self.positions()[newer]]
+            older < newer && self.positions().contains_key(older) && self.positions().contains_key(newer)
+                ==> self.positions()[older] <= self.positions()[newer]
+        &&& forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
+            <==> self.positions().contains_key(stamp)
+        &&& forall |stamp: nat| #[trigger] point.hist().contains_timestamp(stamp)
+            || !(self.installed() <= stamp <= self.tip())
+    }
+
+    pub(in crate::queues) open spec fn before_recurrence(self, stamp: nat) -> bool {
+        &&& self.positions().contains_key(stamp)
+        &&& self.positions()[self.tip()] - self.positions()[stamp] < TICKET_PERIOD
+    }
+
+    pub(in crate::queues) open spec fn sees_install(self, point: AtomicPointsTo<i64>, seen: ThreadView) -> bool {
+        point.get_timestamp(seen) matches Some(stamp) && self.installed() <= stamp
+    }
+
+    // A delayed CAS can only insert in a free timestamp immediately after its read.
+    pub(in crate::queues) open spec fn renewal_fits(
+        self, point: AtomicPointsTo<i64>, seen: ThreadView, expected: i64, position: int,
+    ) -> bool {
+        forall |read: nat, later: nat| #![trigger point.hist().get_value(read), self.positions()[later]]
+            point.hist().get_value(read) == Some(expected)
+            && (point.get_timestamp(seen) matches Some(floor) && floor <= read)
+            && !point.hist().contains_timestamp(read + 1)
+            && read < later && self.positions().contains_key(later)
+            ==> position <= self.positions()[later]
+    }
+
+    pub(in crate::queues) proof fn renewal_after_install_fits(
+        tracked &self, point: AtomicPointsTo<i64>, seen: ThreadView, expected: i64, position: int,
+    )
+        requires self.valid(point), self.sees_install(point, seen),
+        ensures self.renewal_fits(point, seen, expected, position),
+    {
+        let floor = point.get_timestamp(seen).unwrap();
+        assert forall |read: nat, later: nat| #![trigger point.hist().get_value(read), self.positions()[later]]
+            point.hist().get_value(read) == Some(expected)
+            && floor <= read
+            && !point.hist().contains_timestamp(read + 1)
+            && read < later && self.positions().contains_key(later)
+            implies position <= self.positions()[later] by {
+            assert(point.hist().contains_timestamp(later));
+            assert(self.installed <= read + 1 <= self.tip);
+            assert(point.hist().contains_timestamp(read + 1));
+        };
+    }
+
+    proof fn singleton(point: AtomicPointsTo<i64>, stamp: nat, position: int) -> (tracked history: Self)
+        requires
+            point.hist().is_singleton(stamp, (point.hist().value(stamp), point.hist().thread_view(stamp))),
+            represents(point.hist().value(stamp), position),
+        ensures
+            history.valid(point),
+            history.positions() == Map::empty().insert(stamp, position),
+            history.installed() == stamp, history.tip() == stamp,
+    {
+        let tracked history = Self {
+            word: point.loc(), positions: Map::empty().insert(stamp, position), tip: stamp, installed: stamp,
+        };
+        assert forall |at: nat| #[trigger] point.hist().contains_timestamp(at)
+            implies at == stamp by {};
+        assert(point.hist().dom() =~= history.positions.dom());
+        history
+    }
+
+    pub(super) proof fn record_renewal(
+        tracked &mut self, prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>, seen: ThreadView,
+        receipt: TicketEvidence, value: i64, event: UpdateData, position: int,
+    )
+        requires
+            old(self).valid(prior),
+            receipt.recorded(prior, seen), old(self).before_recurrence(receipt.observation().stamp),
+            old(self).positions()[receipt.observation().stamp] < position,
+            old(self).renewal_fits(prior, seen, receipt.observation().ticket, position),
+            prior.hist().get_value(event.load_timestamp) == Some(receipt.observation().ticket),
+            prior.get_timestamp(seen) matches Some(floor) && floor <= event.load_timestamp,
+            store_insert_history(prior, after, value, event.load_timestamp + 1, event.store_message_view),
+            represents(value, position),
+        ensures
+            final(self).valid(after),
+            old(self).positions()[event.load_timestamp] == old(self).positions()[receipt.observation().stamp],
+            final(self).installed() == old(self).installed(),
+            final(self).tip() == if old(self).tip() < event.load_timestamp + 1 {
+                event.load_timestamp + 1
+            } else { old(self).tip() },
+            final(self).positions() == old(self).positions().insert(event.load_timestamp + 1, position),
+    {
+        let read = event.load_timestamp;
+        let write = read + 1;
+        let observed = receipt.observation();
+        let positions = self.positions;
+        let tip = self.tip;
+        assert(prior.hist().contains_timestamp(read));
+        assert(positions.contains_key(read));
+        assert(observed.stamp <= read <= tip);
+        if observed.stamp < read {
+            if read < tip {
+                assert(positions[read] <= positions[tip]);
+            }
+            assert(0 <= positions[read] - positions[observed.stamp] < TICKET_PERIOD);
+            same_position_before_recurrence(observed.ticket, positions[observed.stamp], positions[read]);
+        }
+        if self.installed <= read {
+            if write <= tip {
+                assert(prior.hist().contains_timestamp(write));
+            }
+            assert(write == tip + 1);
+        } else {
+            assert(write <= self.installed);
+            if write == self.installed {
+                assert(prior.hist().contains_timestamp(write));
+            }
+        }
+        assert forall |other: nat| #![trigger positions[other]]
+            positions.contains_key(other) implies {
+                &&& other < write ==> positions[other] <= position
+                &&& write < other ==> position <= positions[other]
+            } by {
+            if other < read {
+                assert(positions[other] <= positions[read]);
+            }
+        };
+        self.insert(prior, after, value, write, event.store_message_view, position, false);
+    }
+
+    pub(super) proof fn record_install(
+        tracked &mut self, prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>,
+        before: ThreadView, after_view: ThreadView, value: i64, write: StoreData, position: int,
+    )
+        requires
+            old(self).valid(prior), old(self).sees_install(prior, before),
+            old(self).positions()[old(self).tip()] <= position,
+            store_timestamp_in_view(prior, after, before, after_view, write.message_view, write.timestamp),
+            store_insert_history(prior, after, value, write.timestamp, write.message_view),
+            represents(value, position),
+        ensures
+            final(self).valid(after), final(self).installed() == write.timestamp, final(self).tip() == write.timestamp,
+            final(self).positions() == old(self).positions().insert(write.timestamp, position),
+            after.hist().is_max_timestamp(write.timestamp),
+            old(self).tip() < write.timestamp,
+    {
+        let positions = self.positions;
+        let tip = self.tip;
+        assert(self.installed < write.timestamp);
+        if write.timestamp <= self.tip {
+            assert(prior.hist().contains_timestamp(write.timestamp));
+        }
+        assert forall |other: nat| #![trigger positions[other]]
+            positions.contains_key(other) implies {
+                &&& other < write.timestamp ==> positions[other] <= position
+                &&& write.timestamp < other ==> position <= positions[other]
+            } by {
+            assert(prior.hist().contains_timestamp(other));
+            assert(other <= tip);
+            if other < tip {
+                assert(positions[other] <= positions[tip]);
+            }
+        };
+        self.insert(prior, after, value, write.timestamp, write.message_view, position, true);
+    }
+
+    proof fn insert(
+        tracked &mut self, prior: AtomicPointsTo<i64>, after: AtomicPointsTo<i64>, value: i64,
+        stamp: nat, message: ThreadView, position: int, install: bool,
+    )
+        requires
+            old(self).valid(prior),
+            store_insert_history(prior, after, value, stamp, message),
+            represents(value, position),
+            if install { old(self).tip() < stamp } else { stamp <= old(self).tip() + 1 },
+            forall |other: nat| #![trigger old(self).positions()[other]]
+                old(self).positions().contains_key(other) ==> {
+                    &&& other < stamp ==> old(self).positions()[other] <= position
+                    &&& stamp < other ==> position <= old(self).positions()[other]
+                },
+        ensures
+            final(self).valid(after),
+            final(self).positions() == old(self).positions().insert(stamp, position),
+            final(self).tip() == if old(self).tip() < stamp { stamp } else { old(self).tip() },
+            final(self).installed() == if install { stamp } else { old(self).installed() },
+    {
+        let prior_positions = self.positions;
+        let prior_tip = self.tip;
+        let prior_install = self.installed;
+        self.positions = prior_positions.insert(stamp, position);
+        if self.tip < stamp {
+            self.tip = stamp;
+        }
+        if install {
+            self.installed = stamp;
+        }
+        assert forall |at: nat| #[trigger] self.positions.contains_key(at)
+            <==> after.hist().contains_timestamp(at) by {};
+        assert(self.positions.dom() =~= after.hist().dom());
+        assert forall |at: nat| #[trigger] after.hist().contains_timestamp(at) implies at <= self.tip by {
+            if at != stamp {
+                assert(prior.hist().contains_timestamp(at));
+            }
+        };
+        assert forall |at: nat| #[trigger] after.hist().contains_timestamp(at)
+            || !(self.installed <= at <= self.tip) by {
+            if self.installed <= at <= self.tip && at != stamp {
+                assert(!install);
+                assert(prior_install <= at <= prior_tip);
+                assert(prior.hist().contains_timestamp(at));
+            }
+        };
+        assert forall |at: nat| #[trigger] self.positions.contains_key(at)
+            implies represents(after.hist().value(at), self.positions[at]) by {
+            if at != stamp {
+                assert(prior_positions.contains_key(at));
+                assert(after.hist().value(at) == prior.hist().value(at));
+            }
+        };
+        assert forall |older: nat, newer: nat|
+            #![trigger self.positions[older], self.positions[newer]]
+            older < newer && self.positions.contains_key(older) && self.positions.contains_key(newer)
+                implies self.positions[older] <= self.positions[newer] by {
+            if older != stamp {
+                assert(prior_positions.contains_key(older));
+            }
+            if newer != stamp {
+                assert(prior_positions.contains_key(newer));
+            }
+        };
+    }
 }
 
 pub(super) proof fn mp_tail_step(
@@ -292,18 +691,32 @@ pub(in crate::queues) tracked struct ProducerTickets {
 
 impl ProducerTickets {
     pub(in crate::queues) proof fn into_mp(tracked self)
-        -> (tracked words: (AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>))
-        requires self.valid(), self.positions().pending.is_none(), self.positions().current.is_none(),
+        -> (tracked words: (AtomicPointsTo<i64>, AtomicPointsTo<i64>, Ghost<MpQueueWords>, MpTailHistory, MpEpochHistory))
+        requires
+            self.valid(), self.positions().pending.is_none(), self.positions().current.is_none(),
+            self.tail_word().hist().is_singleton(self.positions().tail_stamp,
+                (self.tail_word().hist().value(self.positions().tail_stamp),
+                 self.tail_word().hist().thread_view(self.positions().tail_stamp))),
+            self.epoch_word().hist().is_singleton(self.positions().epoch_stamp,
+                (self.epoch_word().hist().value(self.positions().epoch_stamp),
+                 self.epoch_word().hist().thread_view(self.positions().epoch_stamp))),
         ensures
             words.0 == self.tail_word(), words.1 == self.epoch_word(),
             words.2@.tail() == words.0.loc(), words.2@.epoch() == words.1.loc(),
             words.2@.head() == self.positions().head, words.2@.window() == self.positions().window,
             0 < words.2@.window(), words.2@.window() % 2 == 0,
+            words.3.valid(words.0), words.3.tip() == self.positions().tail_stamp,
+            words.3.positions() == Map::empty().insert(self.positions().tail_stamp, self.positions().tail),
+            words.4.valid(words.1), words.4.installed() == self.positions().epoch_stamp,
+            words.4.tip() == self.positions().epoch_stamp,
+            words.4.positions() == Map::empty().insert(self.positions().epoch_stamp, self.positions().epoch),
     {
         let words = MpQueueWords {
             tail: self.tail.loc(), epoch: self.epoch.loc(), head: self.positions.head, window: self.positions.window,
         };
-        (self.tail, self.epoch, Ghost(words))
+        let tracked tail = MpTailHistory::singleton(self.tail, self.positions.tail_stamp, self.positions.tail);
+        let tracked epoch = MpEpochHistory::singleton(self.epoch, self.positions.epoch_stamp, self.positions.epoch);
+        (self.tail, self.epoch, Ghost(words), tail, epoch)
     }
 
     pub(in crate::queues) closed spec fn tail_word(self) -> AtomicPointsTo<i64> {

@@ -22,18 +22,27 @@ It is physically implausible for the OS to preempt a producer that long between 
 The checked [ticket receipt](../../src/queues/sp_access/verus/mod.rs)
 identifies the physical atomic word and the exact write stamp. The
 [arithmetic lemma](../../src/queues/verus/ticket_period.rs) proves that equal
-ticket bits denote the same even logical position when the positions
-differ by less than a full cycle. The contracts for epoch renewal, tail
-reservation, and tail freeze require `same_ticket` for the word they update.
+ticket bits denote the same logical position when the positions differ by
+less than a full cycle. Both histories start at the constructor's actual
+writes. Ordinary reservations, freezes, and reopening advance the encoded
+tail strictly. The freeze contributes one counter unit, and reopening
+contributes the second. A matching tail CAS within the bound therefore
+reads exactly the stamp the producer sampled.
 
-The queue-level proof still needs to establish three properties.
+The epoch history is nondecreasing, with each write recorded at its actual
+stamp. A renewal and a resize install can grant the same logical epoch.
+The epoch CAS returns the actual read event and the successful write event.
+A matching read within the bound denotes the sampled logical epoch, even
+if its write stamp differs.
 
-- **Coherence across words.** Relate the actual tail, epoch, and head
-  receipts so the observed epoch and head justify credit at the sampled tail.
-- **Logical ticket progress.** Tie the observed and candidate write stamps
-  to logical positions and establish that every later eligible matching write
-  advances the logical position. With those facts, the arithmetic result
-  gives `same_ticket`.
+The queue-level proof still needs to establish these properties.
+
+- **Coherence across words.** The observed epoch and head must justify credit
+  at the sampled tail. A delayed renewal that can insert into a timestamp gap
+  must fit below later grants. A resize installs credit at or above prior epoch
+  positions and must see the preceding install. CAS writes are consecutive
+  after that install, so the next install follows the whole suffix, including
+  renewals outside the resizer's view.
 - **Chunk and slot custody.** Tie the sampled generation and reserved
   positions to the live chunk and its slots.
 
