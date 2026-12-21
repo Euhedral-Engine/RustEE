@@ -30,6 +30,11 @@ use super::trusted::{IdStart, MetadataKey};
 use super::word::INIT;
 
 #[cfg(verus_keep_ghost)]
+mod retirement;
+#[cfg(verus_keep_ghost)]
+pub(super) use retirement::EpochRetirement;
+
+#[cfg(verus_keep_ghost)]
 use super::trusted::epoch_refs::{EpochLease, EpochZero};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{
@@ -393,6 +398,56 @@ impl Epoch {
 
     #[inline]
     #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<EpochLease>,
+            Tracked(ready): Tracked<&IdStart::ready> -> retired: Tracked<EpochRetirement>
+        requires
+            self.wf(), !self.permanent(), lease.acquired(self.key(), old(vs)@),
+            ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
+            ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            retired@.origin() == lease.origin,
+            retired@.charge().element() == lease.pin.element().0, self.ref_count().accepts(retired@.charge()),
+            retired@.witnessed(self.key().refs.0, ids, id, old(vs)@, final(vs)@),
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the retirement to the unit result"
+    )]
+    pub(super) fn release_pin(&self, ids: &FreeIds, id: usize) {
+        proof_decl! {
+            let tracked origin = lease.origin.clone();
+            let tracked dropped;
+            let ghost entered = vs@;
+            let ghost mut returned = None;
+        }
+        let before = {
+            proof_with! { Tracked(&mut *vs), Tracked(lease) => Tracked(dropped) }
+            self.refs.release()
+        };
+        debug_assert!(before > 0);
+        if before == 1 {
+            proof_decl! {
+                let tracked (zero, slot) = dropped.1.tracked_unwrap();
+                let ghost cleaned = vs@;
+                let ghost released;
+            }
+            proof_with! { Tracked(&mut *vs), Tracked(zero), Tracked(slot), Tracked(ready) => Ghost(released) }
+            self.return_slot(ids, id);
+            proof! { returned = Some((released, cleaned)); }
+        }
+        proof_decl! {
+            let tracked retired = EpochRetirement::new(
+                dropped.0, origin, self.key().refs.0, ids, id, entered, vs@, before, dropped.2@, returned,
+            );
+        }
+        proof_with! { |= Tracked(retired) }
+        ()
+    }
+
+    #[inline]
+    #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<EpochZero>,
             Tracked(slot): Tracked<EpochSlot>, Tracked(ready): Tracked<&IdStart::ready>
             -> released: Ghost<IdRelease>
@@ -408,7 +463,7 @@ impl Epoch {
         clippy::unused_unit,
         reason = "the proof attaches the epoch ID return to the unit result"
     )]
-    pub(super) fn return_slot(&self, ids: &FreeIds, id: usize) {
+    fn return_slot(&self, ids: &FreeIds, id: usize) {
         proof_decl! {
             let tracked (bit, vacancy) = slot.for_return(ids, id, ready, zero, vs@);
             let ghost released;

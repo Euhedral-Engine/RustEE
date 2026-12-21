@@ -38,6 +38,7 @@ proven = [
     "src/pool/banked_lifo/banks.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",
+    "src/pool/banked_lifo/epoch/retirement.rs",
     "src/pool/banked_lifo/epoch_count.rs",
     "src/pool/banked_lifo/fast.rs",
     "src/pool/banked_lifo/free_ids.rs",

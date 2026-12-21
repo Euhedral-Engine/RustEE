@@ -66,7 +66,7 @@ impl InvariantPredicate<Key, State> for EpochPred {
         &&& phase.slot.is_some() ==> {
             let slot = phase.slot.unwrap();
             &&& slot.key() == key.0
-            &&& slot.ready(phase.publication) && slot.reset().live() && slot.reset().live()
+            &&& slot.ready(phase.publication) && slot.reset().live()
         }
     }
 }

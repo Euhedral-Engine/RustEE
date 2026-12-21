@@ -178,12 +178,7 @@ impl BankedLifo {
         if id == FIRST_EPOCH {
             return;
         }
-        let epoch = &self.epochs[id];
-        let before = epoch.refs.release();
-        debug_assert!(before > 0);
-        if before == 1 {
-            epoch.return_slot(&self.free_epochs, id);
-        }
+        self.epochs[id].release_pin(&self.free_epochs, id);
     }
 
     fn write_record(&self, id: usize, slot: u32, epoch: usize, available: u32, debt: usize) {

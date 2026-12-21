@@ -1,0 +1,72 @@
+// verus: proven
+//! Evidence returned after releasing a counted epoch pin.
+
+use core::sync::atomic::Ordering;
+
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, update_success};
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+
+use super::super::free_ids::FreeIds;
+use super::super::trusted::EpochRefs;
+use super::super::trusted::epoch_charges::epoch_charges;
+use super::super::trusted::id_model::IdRelease;
+
+verus! {
+
+pub(in crate::pool::banked_lifo) tracked struct EpochRetirement {
+    tracked charge: epoch_charges::slots,
+    tracked origin: EpochRefs::publications,
+    ghost before: u64,
+    ghost update: (AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData),
+    ghost returned: Option<(IdRelease, ThreadView)>,
+}
+
+impl EpochRetirement {
+    pub(in crate::pool::banked_lifo) closed spec fn origin(self) -> EpochRefs::publications { self.origin }
+
+    pub(in crate::pool::banked_lifo) closed spec fn charge(self) -> epoch_charges::slots { self.charge }
+
+    pub(in crate::pool::banked_lifo) closed spec fn witnessed(
+        self, loc: CellId, ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,
+    ) -> bool {
+        valid(loc, ids, id, entered, finished, self.before, self.update, self.returned)
+    }
+
+    pub(super) proof fn new(
+        tracked charge: epoch_charges::slots, tracked origin: EpochRefs::publications,
+        loc: CellId, ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,
+        before: u64, update: (AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData),
+        returned: Option<(IdRelease, ThreadView)>,
+    ) -> (tracked result: Self)
+        requires valid(loc, ids, id, entered, finished, before, update, returned),
+        ensures
+            result.charge() == charge, result.origin() == origin,
+            result.witnessed(loc, ids, id, entered, finished),
+    {
+        Self { charge, origin, before, update, returned }
+    }
+}
+
+pub(super) open spec fn valid(
+    loc: CellId, ids: &FreeIds, id: usize, entered: ThreadView, finished: ThreadView,
+    before: u64, update: (AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData),
+    returned: Option<(IdRelease, ThreadView)>,
+) -> bool {
+    let (prior, after, event) = update;
+    &&& before > 0
+    &&& returned.is_some() == (before == 1)
+    &&& prior.loc() == loc && after.loc() == loc
+    &&& prior.hist().is_max_timestamp(event.load_timestamp)
+    &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
+    &&& if returned.is_some() {
+        let (released, cleaned) = returned.unwrap();
+        &&& update_success(prior, after, entered, cleaned, before, 0, Ordering::AcqRel, event)
+        &&& ids.released(id, released, cleaned, finished)
+    } else {
+        update_success(prior, after, entered, finished, before, (before - 1) as u64, Ordering::AcqRel, event)
+    }
+}
+
+} // verus!

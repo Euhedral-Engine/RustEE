@@ -131,9 +131,12 @@ Record and epoch bits share that allocator. Their registered keys
 identify which zero receipt and field writer each bit holds. An epoch
 claim takes its exact vacancy, resets the cursor and suffix, and
 publishes the bit lease and writer in the epoch count. The last
-decrement returns those resources with the zero receipt. The actual
-bitmap return publishes them to the same bit after cleanup. It
-returns a unique ID lease below the requested bound or a latest masked-zero
+decrement returns those resources with the zero receipt. Releasing
+an epoch pin returns its charge and identifies the actual decrement.
+If the count drops to zero, the release also requires the actual
+bitmap publication to the same bit before returning the charge.
+A bitmap acquisition returns a unique ID lease below the requested
+bound or a latest masked-zero
 receipt for each word in the prefix. Each receipt identifies its own word's
 Relaxed RMW. Simultaneous emptiness requires a no-interference argument.
 A successful AcqRel claim acquires the view
