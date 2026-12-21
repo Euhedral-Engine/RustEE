@@ -844,6 +844,8 @@ impl Record {
             exchanged@.1.key() == attempt.key(),
             exchanged@.1.value() == (DebtResult { record: self.key(), birth: access.snapshot().unwrap().birth, value: previous, event: exchanged@.0@.2 }),
             commit.value().installed(),
+            previous == NO_DEBT as u64 ==>
+                exchanged@.0@.2.load_timestamp > access.snapshot().unwrap().publication.value().fields.debt.last,
             exchanged@.2 == if previous == NO_DEBT as u64 { None } else { commit.value().units },
             exchanged@.2.is_some() ==> {
                 let units = exchanged@.2.unwrap();
@@ -947,6 +949,10 @@ impl Record {
                                 assert(false);
                             }
                             assert(event.load_timestamp == previous.debt.last);
+                            if event.load_timestamp == previous.first_debt {
+                                assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));
+                                assert(word == commit.value().previous as u64);
+                            }
                             if word != NO_DEBT as u64 {
                                 assert(event.load_timestamp == previous.first_debt);
                                 assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));

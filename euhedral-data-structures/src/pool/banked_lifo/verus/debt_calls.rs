@@ -19,6 +19,7 @@ use super::super::record::NO_DEBT;
 use super::UniqueKeyValueToken;
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
+use super::id_model::IdRelease;
 use super::metadata::{MetadataBinding, MetadataKey};
 use super::record_fields::FieldState;
 use super::refs_model::{DebtDraft, RecordDecrement, RecordPublication, ReferenceUnits, ref_model};
@@ -49,7 +50,10 @@ pub ghost struct DebtSettlement {
     pub subject: Option<(DebtKey, RecordPublication)>,
     pub checked: Option<(AtomicPointsTo<u64>, LoadData, u64, ThreadView)>,
     pub exchanged: Option<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, DebtResult, ThreadView)>,
+    pub birth_read: Option<(AtomicPointsTo<u32>, LoadData, u32, ThreadView)>,
+    pub predecessor: Option<(DebtKey, RecordPublication)>,
     pub decremented: Option<(ThreadView, RecordDecrement)>,
+    pub returned: Option<(IdRelease, ThreadView)>,
 }
 
 pub ghost struct DebtCheckout {
@@ -182,6 +186,21 @@ impl DebtOrigin {
             None
         }
     }
+
+    pub(in crate::pool::banked_lifo) proof fn project_install(self)
+        requires self.installed(),
+        ensures
+            self.install.witnessed(self.candidate),
+            self.previous == self.install.previous && self.view == self.install.finished,
+            self.amount == self.install.available + 2,
+            3 <= self.amount <= self.install.encoding.capacity() + 1,
+            self.previous != NO_DEBT,
+            self.units.is_some() == (self.previous != FIRST_EPOCH),
+            self.install.previous_origin == if self.units.is_some() {
+                let units = self.units.unwrap();
+                Some(((units.publication.instance_id(), units.birth), units.publication.value()))
+            } else { None },
+    {}
 
     pub closed spec fn valid(self, key: DebtKey, registry: InstanceId) -> bool {
         let candidate = self.candidate;

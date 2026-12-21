@@ -56,6 +56,7 @@ pub ghost struct RefState {
 }
 
 pub ghost struct RecordDecrement {
+    pub subject: ((InstanceId, nat), RecordPublication),
     pub before: u64,
     pub prior: AtomicPointsTo<u64>,
     pub after: AtomicPointsTo<u64>,
@@ -67,7 +68,12 @@ impl RecordDecrement {
     pub(in crate::pool::banked_lifo) open spec fn witnessed(
         self, count: &ReferenceCount, amount: u64, entered: ThreadView,
     ) -> bool {
+        let ((id, birth), origin) = self.subject;
         &&& amount <= self.before
+        &&& id == count.id() && origin.binding.key == count.key()
+        &&& self.prior.hist().contains_timestamp(birth)
+        &&& self.prior.hist().thread_view(birth) == origin.view
+        &&& birth <= self.event.load_timestamp
         &&& self.prior.loc() == count.loc() && self.after.loc() == count.loc()
         &&& self.prior.hist().is_max_timestamp(self.event.load_timestamp)
         &&& self.after.hist().is_max_timestamp(self.event.load_timestamp + 1)

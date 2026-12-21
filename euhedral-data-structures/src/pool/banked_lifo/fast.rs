@@ -80,7 +80,7 @@ impl FastHead {
 impl FastHead {
     #[verus_spec(head =>
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
-            Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>,
+            Ghost(directory): Ghost<LinkDirectory>, Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Ghost(epochs): Ghost<Map<nat, MetadataKey>>,
             Tracked(pending): Tracked<PendingEpoch>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
             -> initialized: Tracked<ViewSeen>
         requires
@@ -94,6 +94,7 @@ impl FastHead {
         ensures
             head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
             head.capacity() == capacity, head.tagged.backing_id() == backing, head.tagged.debt_id() == debt,
+            head.tagged.registered_epochs() == epochs,
             head.namespaces() === seq![ns.0, ns.1, ns.2],
             head.tagged.directory() == directory, head.tagged.inline_registration() == inline,
             head.tagged.initial_chain() == chain,
@@ -124,7 +125,7 @@ impl FastHead {
             let tracked models = (zero.model(), one.model());
         }
         let tagged = {
-            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
+            proof_with! { Ghost(registry), Ghost(ns.0), Ghost(capacity), Ghost(inline), Ghost(backing), Ghost(debt), Ghost(epochs), Tracked(pending), Tracked(head_init), Tracked(models), Tracked(activation) }
             TaggedHead::finish(atomic)
         };
         proof_with! { |= Tracked(initialized) }

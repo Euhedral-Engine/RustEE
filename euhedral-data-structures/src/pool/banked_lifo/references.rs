@@ -463,6 +463,9 @@ impl ReferenceCount {
             &&& final(vs)@.contains(old(vs)@)
             &&& amount <= before
             &&& prior.loc() == self.loc() && after.loc() == self.loc()
+            &&& prior.hist().contains_timestamp(held.birth)
+            &&& prior.hist().thread_view(held.birth) == held.publication.value().view
+            &&& held.birth <= event.load_timestamp
             &&& prior.hist().is_max_timestamp(event.load_timestamp)
             &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
             &&& event.success_order == Ordering::AcqRel
@@ -505,6 +508,8 @@ impl ReferenceCount {
                         assert(held.token.multiset().count(held.token.multiset().choose()) > 0);
                         self.model.borrow().live_refs(held.token.multiset(), held.birth, &state, &held.token);
                         assert(old_region.first == held.birth);
+                        self.model.borrow().current_publication(held.birth, held.publication.value(), &state, &held.publication);
+                        assert(before.hist().contains_timestamp(held.birth));
                         held.point.get_timestamp_loc(before, caller);
                         let read = event.load_timestamp;
                         assert(read >= old_region.first);
@@ -534,7 +539,6 @@ impl ReferenceCount {
                             assert(left.len() == 0);
                             super::trusted::lemma_multiset_empty_len(left);
                             assert(debt.seen(event.store_message_view));
-                            self.model.borrow().current_publication(held.birth, held.publication.value(), &state, &held.publication);
                             let published_view = state.value().start_view;
                             let tracked (Tracked(receipt), Tracked(mut lease)) = self.model.borrow().release_last(
                                 held.token.multiset(), region, event.store_message_view, &mut state, held.token,

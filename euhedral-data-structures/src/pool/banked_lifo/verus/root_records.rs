@@ -81,6 +81,29 @@ pub open spec fn exact_debt(receipt: Option<DebtCommitted>, message: CohortMessa
     }
 }
 
+pub(in crate::pool::banked_lifo) open spec fn registered_epoch(
+    record: RecordPublication, keys: Map<nat, MetadataKey>, inline: EpochRegistration,
+) -> bool {
+    let epoch = record.epoch;
+    let index = epoch.index() as nat;
+    if epoch.birth.is_some() {
+        epoch.index() != FIRST_EPOCH && keys.dom().contains(index) && keys[index] == epoch.key
+    } else {
+        epoch == inline.identity && epoch.index() == FIRST_EPOCH
+    }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn debt_on_head(
+    origin: DebtOrigin, encoding: Encoding, keys: Map<nat, MetadataKey>, backing: InstanceId,
+    epochs: Map<nat, MetadataKey>, inline: EpochRegistration,
+) -> bool {
+    &&& origin.install.encoding == encoding
+    &&& origin.install.previous_origin.is_some() ==> {
+        let previous = origin.install.previous_origin.unwrap().1;
+        registered_publication(previous, keys) && previous.backed_by(backing) && registered_epoch(previous, epochs, inline)
+    }
+}
+
 impl CohortMessage {
     pub open spec fn describes_debt(self, loc: vstd::cell::CellId) -> bool {
         &&& self.debt.is_some() == (self.publication.is_some() && has_predecessor(self.publication.unwrap()))
@@ -532,6 +555,31 @@ impl CohortRecords {
         }
     }
 
+    pub(in crate::pool::banked_lifo) open spec fn debts_on_head(
+        self, encoding: Encoding, keys: Map<nat, MetadataKey>, backing: InstanceId,
+        epochs: Map<nat, MetadataKey>, inline: EpochRegistration,
+    ) -> bool {
+        forall|stamp: PublicationKey| #[trigger] self.debts.dom().contains(stamp) ==>
+            debt_on_head(self.debts[stamp].value(), encoding, keys, backing, epochs, inline)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn preserve_debts_on_head(
+        self, previous: Self, receipt: DebtCommitted, encoding: Encoding, keys: Map<nat, MetadataKey>,
+        backing: InstanceId, epochs: Map<nat, MetadataKey>, inline: EpochRegistration,
+    )
+        requires previous.debts_on_head(encoding, keys, backing, epochs, inline),
+            self.debts == previous.debts.insert(receipt.key(), receipt),
+            debt_on_head(receipt.value(), encoding, keys, backing, epochs, inline),
+        ensures self.debts_on_head(encoding, keys, backing, epochs, inline),
+    {
+        assert forall|stamp: PublicationKey| #[trigger] self.debts.dom().contains(stamp)
+            implies debt_on_head(self.debts[stamp].value(), encoding, keys, backing, epochs, inline) by {
+            if stamp != receipt.key() {
+                assert(previous.debts.dom().contains(stamp));
+            }
+        }
+    }
+
     pub open spec fn debt_for(self, identity: Option<PublicationKey>) -> Option<DebtOrigin> {
         if identity.is_some() && self.debts.dom().contains(identity.unwrap()) {
             Some(self.debts[identity.unwrap()].value())
@@ -836,6 +884,7 @@ tokenized_state_machine! {
                 let key = message.identity.unwrap();
                 guard debts >= [key => pre.state.debts[key]];
                 assert(message.identity.is_some());
+                assert(pre.state.debts.dom().contains(key));
                 assert(Some(pre.state.debts[key].value()) == message.debt);
                 assert(pre.state.debts[key].key() == key && pre.state.debts[key].instance_id() == pre.state.debt_registry);
             }
@@ -1100,6 +1149,10 @@ impl cohort_roots::Instance {
     ) -> (tracked debt: Option<DebtCommitted>)
         requires state.instance_id() == self.id(), message.instance_id() == self.id(),
         ensures exact_debt(debt, message.value(), state.value().debt_registry),
+            debt.is_some() ==> {
+                &&& state.value().debts.dom().contains(debt.unwrap().key())
+                &&& state.value().debts[debt.unwrap().key()].value() == debt.unwrap().value()
+            },
     {
         if message.value().debt.is_some() {
             let tracked stored = self.observed_debt(message.key(), message.value(), state, message);

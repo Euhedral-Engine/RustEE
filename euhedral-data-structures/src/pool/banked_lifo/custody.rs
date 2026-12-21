@@ -105,6 +105,7 @@ impl LifoHead {
         &&& self.fast.wf()
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
+        &&& self.fast.tagged.registered_epochs() == lifo.free_epochs.keys()
         &&& self.fast.tagged.backing_id() == lifo.backing_id()
         &&& self.fast.tagged.debt_id() == lifo.debt_id()
         &&& self.initial_epoch.ref_count().owns_backing(lifo.backing@)
@@ -577,7 +578,7 @@ impl BankedLifo {
         }
         let fast = {
             proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
-            Ghost(inline), Ghost(self.backing_id()), Ghost(self.debt_id()), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
+            Ghost(inline), Ghost(self.backing_id()), Ghost(self.debt_id()), Ghost(self.free_epochs.keys()), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
             FastHead::new(slot)
         };
         proof! {
@@ -972,6 +973,7 @@ impl BankedLifo {
             -> result: Tracked<(RecordSupport, Ghost<DebtSettlement>)>
         requires
             held.snapshot().is_some() == (id != FIRST_EPOCH),
+            id == FIRST_EPOCH ==> commit.is_none(),
             self.owns_debt_registry(), held.for_registry(self.backing_id()),
             self.free_records.started(*records), self.free_epochs.started(*epochs),
             held.snapshot().is_some() ==> {
@@ -1018,6 +1020,9 @@ impl BankedLifo {
                 Some(((units.publication.instance_id(), units.birth), units.publication.value()))
             } else { None },
             result@.1@.checked.is_some() == (id != FIRST_EPOCH),
+            result@.1@.predecessor == if commit.is_some() {
+                commit.unwrap().value().install.previous_origin
+            } else { None },
             result@.1@.exchanged.is_some() ==
                 (result@.1@.checked.is_some() && result@.1@.checked.unwrap().2 != NO_DEBT as u64),
             result@.1@.checked.is_some() ==> {
@@ -1042,19 +1047,51 @@ impl BankedLifo {
                     &&& update_success(before, after, sampled, exchanged, paid.value, NO_DEBT as u64,
                         Ordering::AcqRel, paid.event)
                     &&& final(vs)@.contains(exchanged)
-                    &&& paid.value != NO_DEBT as u64 ==> paid.value == proof.previous as u64
+                    &&& result@.1@.birth_read.is_some() == (paid.value != NO_DEBT as u64)
+                    &&& if result@.1@.birth_read.is_some() {
+                        let (born_point, birth_event, birth, read_view) = result@.1@.birth_read.unwrap();
+                        let written = proof.candidate.fields.birth;
+                        &&& paid.value == proof.previous as u64 && paid.event.load_timestamp == initial.last
+                        &&& born_point == written.point && born_point.loc() == self.records@[id as int].birth_loc()
+                        &&& birth_event.order == Ordering::Relaxed && birth_event.timestamp == written.last
+                        &&& load_relaxed(born_point, exchanged, read_view, birth, birth_event.timestamp, birth_event.message_view)
+                        &&& proof.amount == birth as u64 + 1
+                        &&& final(vs)@.contains(read_view)
+                        &&& paid.value == FIRST_EPOCH as u64 ==> final(vs)@ == read_view
+                    } else {
+                        &&& paid.event.load_timestamp > initial.last
+                        &&& final(vs)@ == exchanged
+                    }
                     &&& result@.1@.decremented.is_some() ==
                         (paid.value != NO_DEBT as u64 && paid.value != FIRST_EPOCH as u64)
-                    &&& result@.1@.decremented.is_some() ==> {
+                    &&& if result@.1@.decremented.is_some() {
                         let (entered, decrement) = result@.1@.decremented.unwrap();
                         let predecessor = self.records@[paid.value as int].ref_count();
-                        &&& entered.contains(exchanged)
+                        &&& result@.1@.birth_read.is_some()
+                        &&& entered == result@.1@.birth_read.unwrap().3
                         &&& final(vs)@.contains(decrement.view)
                         &&& decrement.witnessed(predecessor, proof.amount, entered)
-                    }
-                } else { result@.1@.decremented.is_none() }
+                        &&& Some(decrement.subject) == result@.1@.predecessor
+                        &&& result@.1@.returned.is_some() == (decrement.before == proof.amount)
+                        &&& result@.1@.returned.is_some() ==> {
+                            let (returned, returned_view) = result@.1@.returned.unwrap();
+                            &&& returned_view.contains(decrement.view)
+                            &&& self.free_records.released(paid.value as usize, returned, returned_view, final(vs)@)
+                        }
+                    } else { result@.1@.returned.is_none() }
+                } else {
+                    &&& final(vs)@ == sampled
+                    &&& result@.1@.birth_read.is_none()
+                    &&& result@.1@.decremented.is_none()
+                    &&& result@.1@.returned.is_none()
+                }
             },
-            id == FIRST_EPOCH ==> result@.1@.decremented.is_none(),
+            id == FIRST_EPOCH ==> {
+                &&& final(vs)@ == old(vs)@
+                &&& result@.1@.birth_read.is_none()
+                &&& result@.1@.decremented.is_none()
+                &&& result@.1@.returned.is_none()
+            },
         no_unwind
     )]
     #[allow(
@@ -1064,7 +1101,10 @@ impl BankedLifo {
     pub(super) fn settle_debt(&self, id: usize) {
         if id == FIRST_EPOCH {
             return {
-                proof_decl! { let ghost receipt = DebtSettlement { subject: None, checked: None, exchanged: None, decremented: None }; }
+                proof_decl! { let ghost receipt = DebtSettlement {
+                    subject: None, checked: None, exchanged: None, birth_read: None,
+                    predecessor: None, decremented: None, returned: None,
+                }; }
                 proof_with! { |= Tracked((held, Ghost(receipt))) }
                 ()
             };
@@ -1074,6 +1114,7 @@ impl BankedLifo {
             let tracked original = held;
             let ghost units = original.snapshot().unwrap();
             let ghost subject = Some(((units.publication.instance_id(), units.birth), units.publication.value()));
+            let ghost predecessor = if commit.is_some() { commit.unwrap().value().install.previous_origin } else { None };
             let tracked checked;
         }
         let before = {
@@ -1083,7 +1124,9 @@ impl BankedLifo {
         proof_decl! { let ghost check = Some((checked.0@.0, checked.0@.1, before, vs@)); }
         if before == NO_DEBT as u64 {
             return {
-                proof_decl! { let ghost receipt = DebtSettlement { subject, checked: check, exchanged: None, decremented: None }; }
+                proof_decl! { let ghost receipt = DebtSettlement {
+                    subject, checked: check, exchanged: None, birth_read: None, predecessor, decremented: None, returned: None,
+                }; }
                 proof_with! { |= Tracked((original, Ghost(receipt))) }
                 ()
             };
@@ -1101,7 +1144,9 @@ impl BankedLifo {
         proof_decl! {
             let ghost exchanged_view = vs@;
             let ghost exchange = Some((paid.0@.0, paid.0@.1, paid.1.value(), exchanged_view));
+            let ghost mut born = None;
             let ghost mut decremented = None;
+            let ghost mut returned = None;
         }
         if debt != NO_DEBT {
             proof_decl! { let ghost birth_read; }
@@ -1123,9 +1168,11 @@ impl BankedLifo {
                 }
             }
             proof_decl! { let ghost entered = vs@; let ghost released; }
+            proof! { born = Some((birth_read.0, birth_read.1, birth, entered)); }
             proof_with! { Tracked(&mut *vs), Tracked(paid.2), Tracked(records), Tracked(epochs) => Ghost(released) }
             self.release_record(debt, birth as u64 + 1);
             proof! {
+                returned = released.1;
                 if released.0.is_some() {
                     decremented = Some((entered, released.0.unwrap()));
                 }
@@ -1133,7 +1180,9 @@ impl BankedLifo {
         }
         proof_decl! {
             let tracked updated = paid.3;
-            let ghost receipt = DebtSettlement { subject, checked: check, exchanged: exchange, decremented };
+            let ghost receipt = DebtSettlement {
+                subject, checked: check, exchanged: exchange, birth_read: born, predecessor, decremented, returned,
+            };
         }
         proof_with! { |= Tracked((updated, Ghost(receipt))) }
         ()
@@ -1160,6 +1209,10 @@ impl BankedLifo {
             if outcome@.0.is_some() {
                 let dec = outcome@.0.unwrap();
                 &&& dec.witnessed(self.records@[id as int].ref_count(), refs, old(vs)@)
+                &&& {
+                    let units = held.unwrap();
+                    dec.subject == ((units.publication.instance_id(), units.birth), units.publication.value())
+                }
                 &&& outcome@.1.is_some() == (dec.before == refs)
                 &&& if outcome@.1.is_some() {
                     let (returned, entered) = outcome@.1.unwrap();
@@ -1181,7 +1234,11 @@ impl BankedLifo {
             };
         }
         let record = &self.records[id];
-        proof_decl! { let tracked have = held.tracked_unwrap(); let tracked released; }
+        proof_decl! {
+            let tracked have = held.tracked_unwrap();
+            let ghost subject = ((have.publication.instance_id(), have.birth), have.publication.value());
+            let tracked released;
+        }
         let before = {
             proof_with! { Tracked(&mut *vs), Tracked(have), Tracked(self.backing.borrow()) => Tracked(released) }
             record.count().release(refs)
@@ -1189,7 +1246,7 @@ impl BankedLifo {
         debug_assert!(before >= refs);
         proof_decl! {
             let ghost (prior, after, event) = released.1@;
-            let ghost decrement = RecordDecrement { before, prior, after, event, view: vs@ };
+            let ghost decrement = RecordDecrement { subject, before, prior, after, event, view: vs@ };
         }
         if before == refs {
             proof_decl! { let tracked (zero, mut slot) = released.0.tracked_unwrap(); let ghost seen; }

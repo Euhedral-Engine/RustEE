@@ -120,14 +120,17 @@ acquired membership and predecessor debt through cleanup.
 
 A record's predecessor debt is committed at the successful root CAS.
 The commitment identifies the predecessor's exact publication birth and
-the new record's own physical publication. Root samples carry this
-commitment in their immutable history.
+the new record's own physical publication. Root samples carry the
+commitment in their immutable history, tied to the head's capacity and
+the registered record and epoch directories.
 
 A relaxed debt precheck observing a predecessor issues one exchange
 right. The acquire-release exchange consumes that right and records
 its exact previous value. The claimant receives the predecessor's
 reference budget and releases it using the record's published birth
-field. A raw pin or a pending membership covers the debt operations.
+field. The settlement receipt identifies the predecessor generation,
+the birth read, and the bitmap return when the last reference falls.
+A raw pin or a pending membership covers the debt operations.
 The exchange updates one of the updater's references with the new view.
 A membership keeps its backing until it completes or is promoted.
 
