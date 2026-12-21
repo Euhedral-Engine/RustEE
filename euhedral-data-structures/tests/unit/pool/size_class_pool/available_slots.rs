@@ -4,7 +4,7 @@ use super::AvailableSlots;
 fn a_slot_reservation_reduces_capacity_until_its_slot_is_returned() {
     let slots = AvailableSlots::new(2);
 
-    let reservation = slots.reserve();
+    let reservation = slots.credits.reserve();
     assert_ne!(reservation, 0);
     let other = slots
         .acquire()

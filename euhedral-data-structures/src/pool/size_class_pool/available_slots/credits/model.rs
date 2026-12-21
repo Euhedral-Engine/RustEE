@@ -1,5 +1,5 @@
 // verus: proven
-//! The accounting invariant for admission and physical slot ownership.
+//! Refinement of physical word bits to reserved and checked-out slots.
 
 #![allow(
     non_snake_case,
@@ -9,6 +9,114 @@
 use euhedral_weak_memory::objective_tokens;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
+use vstd::set_lib::range_set_properties;
+
+verus! {
+
+pub open spec fn word_of(idx: nat) -> nat {
+    idx / 64
+}
+
+pub open spec fn bit_of(idx: nat) -> u64 {
+    (idx % 64) as u64
+}
+
+pub open spec fn is_free(word: u64, bit: u64) -> bool {
+    (word >> bit) & 1 == 1
+}
+
+pub open spec fn initial_words(words: Map<nat, u64>, capacity: nat) -> bool {
+    &&& forall|word: nat| #[trigger] words.dom().contains(word) <==> word * 64 < capacity
+    &&& forall|idx: nat| idx < capacity ==> #[trigger] is_free(words[word_of(idx)], bit_of(idx))
+    &&& forall|word: nat, bit: u64|
+        words.dom().contains(word) && bit < 64 && word * 64 + bit >= capacity
+            ==> !(#[trigger] is_free(words[word], bit))
+}
+
+pub open spec fn word_count(capacity: nat) -> nat {
+    (capacity + 63) / 64
+}
+
+pub open spec fn configured_bits(capacity: nat, word: nat) -> u32 {
+    if capacity >= (word + 1) * 64 {
+        64
+    } else {
+        (capacity - word * 64) as u32
+    }
+}
+
+pub open spec fn word_value(capacity: nat, word: nat) -> u64 {
+    let count = configured_bits(capacity, word);
+    if count == 64 { u64::MAX } else { ((1u64 << count as u64) - 1) as u64 }
+}
+
+pub open spec fn initial_bitmap(capacity: nat) -> Map<nat, u64> {
+    Map::new(Set::<nat>::range(0, word_count(capacity)), |word: nat| word_value(capacity, word))
+}
+
+proof fn initial_bit_at(capacity: nat, word: nat, bit: u64)
+    requires word < word_count(capacity), bit < 64,
+    ensures is_free(word_value(capacity, word), bit) == (word * 64 + bit < capacity),
+{
+    assert(word * 64 < capacity);
+    let count = configured_bits(capacity, word);
+    let value = word_value(capacity, word);
+    if count != 64 {
+        assert(count < 64);
+        assert(is_free(value, bit) == (bit < count)) by (bit_vector)
+            requires count < 64, bit < 64,
+                value == ((1u64 << count as u64) - 1) as u64;
+    } else {
+        assert(is_free(u64::MAX, bit)) by (bit_vector) requires bit < 64;
+    }
+}
+
+pub proof fn initial_bitmap_valid(capacity: nat)
+    ensures initial_words(initial_bitmap(capacity), capacity),
+{
+    let words = initial_bitmap(capacity);
+    range_set_properties(0nat, word_count(capacity));
+    assert forall|word: nat| #[trigger] words.dom().contains(word)
+        <==> word * 64 < capacity by {}
+    assert forall|idx: nat| idx < capacity
+        implies #[trigger] is_free(words[word_of(idx)], bit_of(idx)) by {
+        let word = word_of(idx);
+        let bit = bit_of(idx);
+        assert(word * 64 + bit == idx);
+        initial_bit_at(capacity, word, bit);
+    }
+    assert forall|word: nat, bit: u64|
+        words.dom().contains(word) && bit < 64 && word * 64 + bit >= capacity
+            implies !(#[trigger] is_free(words[word], bit)) by {
+        initial_bit_at(capacity, word, bit);
+    }
+}
+
+proof fn change_bit(old: u64, new: u64, idx: nat, other: nat, set: bool)
+    requires
+        word_of(idx) == word_of(other),
+        new == if set { old | (1u64 << bit_of(idx)) } else { old & !(1u64 << bit_of(idx)) },
+    ensures is_free(new, bit_of(other))
+        == if idx == other { set } else { is_free(old, bit_of(other)) },
+{
+    let changed = bit_of(idx);
+    let inspect = bit_of(other);
+    assert(changed < 64 && inspect < 64);
+    if idx == other {
+        assert(is_free(new, inspect) == set) by (bit_vector)
+            requires changed == inspect, changed < 64,
+                new == if set { old | (1u64 << changed) } else { old & !(1u64 << changed) };
+    } else {
+        assert(idx == word_of(idx) * 64 + bit_of(idx));
+        assert(other == word_of(other) * 64 + bit_of(other));
+        assert(changed != inspect);
+        assert(is_free(new, inspect) == is_free(old, inspect)) by (bit_vector)
+            requires changed != inspect, changed < 64, inspect < 64,
+                new == if set { old | (1u64 << changed) } else { old & !(1u64 << changed) };
+    }
+}
+
+} // verus!
 
 tokenized_state_machine! {
     Availability {
@@ -25,8 +133,8 @@ tokenized_state_machine! {
             #[sharding(set)]
             pub owned: Set<nat>,
 
-            #[sharding(variable)]
-            pub occupied: Set<nat>,
+            #[sharding(map)]
+            pub words: Map<nat, u64>,
 
             #[sharding(count)]
             pub pending_credit: nat,
@@ -35,12 +143,7 @@ tokenized_state_machine! {
         #[invariant]
         pub fn partition(&self) -> bool {
             self.available + self.reserved + self.pending_credit + self.owned.len()
-                    == self.capacity
-        }
-
-        #[invariant]
-        pub fn ownership_agrees(&self) -> bool {
-            self.occupied == self.owned
+                == self.capacity
         }
 
         #[invariant]
@@ -48,13 +151,34 @@ tokenized_state_machine! {
             forall|idx: nat| #[trigger] self.owned.contains(idx) ==> idx < self.capacity
         }
 
+        #[invariant]
+        pub fn word_range(&self) -> bool {
+            forall|word: nat| #[trigger] self.words.dom().contains(word)
+                <==> word * 64 < self.capacity
+        }
+
+        #[invariant]
+        pub fn bits_are_ownership(&self) -> bool {
+            forall|idx: nat| idx < self.capacity
+                ==> #[trigger] self.owned.contains(idx)
+                    == !is_free(self.words[word_of(idx)], bit_of(idx))
+        }
+
+        #[invariant]
+        pub fn tail_has_no_free_bits(&self) -> bool {
+            forall|word: nat, bit: u64|
+                self.words.dom().contains(word) && bit < 64 && word * 64 + bit >= self.capacity
+                    ==> !(#[trigger] is_free(self.words[word], bit))
+        }
+
         init! {
-            new(capacity: nat) {
+            new(capacity: nat, words: Map<nat, u64>) {
+                require initial_words(words, capacity);
                 init capacity = capacity;
                 init available = capacity;
                 init reserved = 0;
                 init owned = Set::empty();
-                init occupied = Set::empty();
+                init words = words;
                 init pending_credit = 0;
             }
         }
@@ -68,19 +192,21 @@ tokenized_state_machine! {
         }
 
         transition! {
-            claim(idx: nat) {
+            claim(idx: nat, old: u64) {
                 require idx < pre.capacity;
-                require !pre.occupied.contains(idx);
+                require is_free(old, bit_of(idx));
+                remove words -= [word_of(idx) => old];
                 remove reserved -= (1);
                 add owned += set {idx};
-                update occupied = pre.occupied.insert(idx);
+                add words += [word_of(idx) => old & !(1u64 << bit_of(idx))];
             }
         }
 
         transition! {
-            publish_return(idx: nat) {
+            publish_return(idx: nat, old: u64) {
                 remove owned -= set {idx};
-                update occupied = pre.occupied.remove(idx);
+                remove words -= [word_of(idx) => old];
+                add words += [word_of(idx) => old | (1u64 << bit_of(idx))];
                 add pending_credit += (1);
             }
         }
@@ -93,21 +219,29 @@ tokenized_state_machine! {
         }
 
         property! {
+            free_bit_is_valid(word: nat, word_value: u64, bit: u64) {
+                have words >= [word => word_value];
+                require bit < 64;
+                require is_free(word_value, bit);
+                assert(word * 64 + bit < pre.capacity);
+            }
+        }
+
+        property! {
+            credit_count_valid() {
+                assert(pre.available <= pre.capacity);
+            }
+        }
+
+        property! {
             credit_has_room() {
                 have pending_credit >= (1);
                 assert(pre.available < pre.capacity);
             }
         }
 
-        property! {
-            reservation_has_room() {
-                have reserved >= (1);
-                assert(pre.occupied.len() < pre.capacity);
-            }
-        }
-
         #[inductive(new)]
-        fn new_inductive(post: Self, capacity: nat) {
+        fn new_inductive(post: Self, capacity: nat, words: Map<nat, u64>) {
             assert(Set::<nat>::empty().len() == 0);
         }
 
@@ -115,15 +249,55 @@ tokenized_state_machine! {
         fn reserve_inductive(pre: Self, post: Self) {}
 
         #[inductive(claim)]
-        fn claim_inductive(pre: Self, post: Self, idx: nat) {
+        fn claim_inductive(pre: Self, post: Self, idx: nat, old: u64) {
+            let word = word_of(idx);
+            let new = old & !(1u64 << bit_of(idx));
+            assert(post.words =~= pre.words.insert(word, new));
             assert(post.owned =~= pre.owned.insert(idx));
             assert(post.owned.len() == pre.owned.len() + 1);
+            assert forall|other: nat| other < post.capacity implies
+                #[trigger] post.owned.contains(other)
+                    == !is_free(post.words[word_of(other)], bit_of(other)) by {
+                if word_of(other) == word {
+                    change_bit(old, new, idx, other, false);
+                }
+            }
+            assert forall|w: nat, bit: u64|
+                post.words.dom().contains(w) && bit < 64 && w * 64 + bit >= post.capacity
+                    implies !(#[trigger] is_free(post.words[w], bit)) by {
+                if w == word {
+                    let changed = bit_of(idx);
+                    assert(is_free(new, bit) ==> is_free(old, bit)) by (bit_vector)
+                        requires new == old & !(1u64 << changed), bit < 64;
+                }
+            }
         }
 
         #[inductive(publish_return)]
-        fn publish_return_inductive(pre: Self, post: Self, idx: nat) {
+        fn publish_return_inductive(pre: Self, post: Self, idx: nat, old: u64) {
+            let word = word_of(idx);
+            let new = old | (1u64 << bit_of(idx));
+            assert(post.words =~= pre.words.insert(word, new));
             assert(post.owned =~= pre.owned.remove(idx));
             assert(post.owned.len() + 1 == pre.owned.len());
+            assert forall|other: nat| other < post.capacity implies
+                #[trigger] post.owned.contains(other)
+                    == !is_free(post.words[word_of(other)], bit_of(other)) by {
+                if word_of(other) == word {
+                    change_bit(old, new, idx, other, true);
+                }
+            }
+            assert forall|w: nat, bit: u64|
+                post.words.dom().contains(w) && bit < 64 && w * 64 + bit >= post.capacity
+                    implies !(#[trigger] is_free(post.words[w], bit)) by {
+                if w == word {
+                    assert(idx == word * 64 + bit_of(idx));
+                    assert(bit != bit_of(idx));
+                    let changed = bit_of(idx);
+                    assert(is_free(new, bit) == is_free(old, bit)) by (bit_vector)
+                        requires new == old | (1u64 << changed), bit != changed, bit < 64;
+                }
+            }
         }
 
         #[inductive(credit_return)]
@@ -135,5 +309,6 @@ objective_tokens!(Availability {
     available,
     reserved,
     owned,
+    words,
     pending_credit
 });

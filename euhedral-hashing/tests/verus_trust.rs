@@ -233,7 +233,7 @@ fn names(problems: &[String], rule: &str) -> bool {
 }
 
 #[test]
-fn only_the_credit_reservation_loop_may_omit_its_decreases_clause() {
+fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
     let check_retry = |path: &str, body: &str| {
         check(
             "",
@@ -251,6 +251,24 @@ fn only_the_credit_reservation_loop_may_omit_its_decreases_clause() {
         "#[verifier::exec_allows_no_decreases_clause] pub(super) fn reserve_with_progress() {}";
     let credits = format!("impl Credits {{ {retry} }}");
     assert!(check_retry(path, &credits).is_empty());
+    let bitmap_path = "euhedral-data-structures/src/pool/size_class_pool/available_slots.rs";
+    let scan = "impl AvailableSlots { #[verifier::exec_allows_no_decreases_clause] fn scan_after_miss() {} }";
+    assert!(check_retry(bitmap_path, scan).is_empty());
+    assert!(names(&check_retry(path, scan), "unchecked code"));
+    assert!(
+        check_retry(
+            bitmap_path,
+            &scan.replace("scan_after_miss", "claim_from_word")
+        )
+        .is_empty()
+    );
+    assert!(names(
+        &check_retry(
+            bitmap_path,
+            &scan.replace("scan_after_miss", "scan_reserved")
+        ),
+        "unchecked code"
+    ));
     assert!(names(
         &check_retry("euhedral-data-structures/src/other.rs", &credits),
         "unchecked code"

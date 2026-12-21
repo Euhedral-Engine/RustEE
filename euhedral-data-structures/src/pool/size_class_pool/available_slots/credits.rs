@@ -19,7 +19,19 @@ use trusted::{Availability, ViewSeen};
 pub(super) use trusted::axiom_u64_trailing_zeros;
 
 #[cfg(verus_keep_ghost)]
+mod history;
+#[cfg(verus_keep_ghost)]
 mod model;
+#[cfg(verus_keep_ghost)]
+use history::{advance, contiguous, last_is_unique, last_of};
+pub(super) mod physical_word;
+
+#[cfg(verus_keep_ghost)]
+use model::initial_words;
+#[cfg(verus_keep_ghost)]
+pub(super) use model::{initial_bitmap, initial_bitmap_valid, word_of, word_value};
+use trusted::WordTokens;
+pub(super) use trusted::{Availability as SlotState, ViewSeen as SlotView};
 mod trusted;
 
 verus! {
@@ -31,6 +43,7 @@ type Key = (CellId, InstanceId, nat);
 type CountInvariant = ObjectiveInvariant<Key, Contents, CountPred>;
 
 /// The shared credit count and the machine that accounts for each granted credit.
+#[repr(align(128))]
 pub(super) struct Credits {
     count: PAtomicWeakU32,
     #[allow(dead_code, reason = "ghost field, read only by the proofs")]
@@ -42,7 +55,7 @@ pub(super) struct Credits {
 struct CountPred;
 
 impl InvariantPredicate<Key, Contents> for CountPred {
-    open spec fn inv(key: Key, content: Contents) -> bool {
+    closed spec fn inv(key: Key, content: Contents) -> bool {
         &&& content.0.loc() == key.0
         &&& content.1.instance_id() == key.1
         &&& contiguous(content.0.hist(), key.2, last_of(content.0, key.2))
@@ -50,59 +63,6 @@ impl InvariantPredicate<Key, Contents> for CountPred {
     }
 }
 
-pub open spec fn contiguous(h: AtomicHistory<u32>, first: nat, last: nat) -> bool {
-    &&& first <= last
-    &&& forall|t: nat| #[trigger] h.contains_timestamp(t) <==> first <= t <= last
-}
-
-pub closed spec fn last_of(pt: AtomicPointsTo<u32>, first: nat) -> nat {
-    choose|last: nat| contiguous(pt.hist(), first, last)
-}
-
-proof fn last_is_unique(pt: AtomicPointsTo<u32>, first: nat, last: nat)
-    requires contiguous(pt.hist(), first, last),
-    ensures last_of(pt, first) == last,
-{
-    reveal(last_of);
-    let other = last_of(pt, first);
-    assert(contiguous(pt.hist(), first, other));
-    assert(pt.hist().contains_timestamp(other));
-    assert(pt.hist().contains_timestamp(last));
-}
-
-proof fn advance(
-    old: AtomicPointsTo<u32>,
-    new: AtomicPointsTo<u32>,
-    first: nat,
-    last: nat,
-    before: u32,
-    after: u32,
-    up: UpdateData,
-)
-    requires
-        contiguous(old.hist(), first, last),
-        old.hist().contains_timestamp(up.load_timestamp),
-        old.hist().value(up.load_timestamp) == before,
-        store_insert_history(old, new, after, up.load_timestamp + 1, up.store_message_view),
-    ensures
-        up.load_timestamp == last,
-        old.hist().value(last) == before,
-        new.loc() == old.loc(),
-        contiguous(new.hist(), first, last + 1),
-        new.hist().value(last + 1) == after,
-{
-    assert(first <= up.load_timestamp <= last);
-    if up.load_timestamp < last {
-        assert(old.hist().contains_timestamp(up.load_timestamp + 1));
-    }
-    assert(up.load_timestamp == last);
-    assert forall|t: nat| #[trigger] new.hist().contains_timestamp(t)
-        <==> first <= t <= last + 1 by {
-        if t != last + 1 {
-            assert(new.hist().contains_timestamp(t) == old.hist().contains_timestamp(t));
-        }
-    }
-}
 
 impl Credits {
     pub closed spec fn wf(&self) -> bool {
@@ -118,53 +78,16 @@ impl Credits {
     pub closed spec fn identity(&self) -> InstanceId {
         self.instance@.id()
     }
+
+    pub closed spec fn slots(&self) -> nat {
+        self.instance@.capacity()
+    }
 }
 
 } // verus!
 
 #[verus_verify]
 impl Credits {
-    #[verus_spec(result =>
-        with Ghost(ns): Ghost<int> -> occupied: Tracked<Availability::occupied>
-        ensures
-            result.wf(),
-            result.namespace() == ns,
-            occupied@.instance_id() == result.identity(),
-            occupied@.value() == Set::<nat>::empty(),
-    )]
-    pub(super) fn new(capacity: u32) -> Self {
-        let (count, _pt, _view, _timestamp) = PAtomicWeakU32::new(capacity);
-        proof_decl! {
-            let tracked pt = _pt.get();
-            let ghost timestamp = _timestamp@;
-            let tracked (Tracked(instance), Tracked(available), _, _, Tracked(occupied), _) =
-                Availability::Instance::new(capacity as nat);
-            let ghost key: Key = (count.loc(), instance.id(), timestamp);
-        }
-        proof! {
-            assert forall|t: nat| #[trigger] pt.hist().contains_timestamp(t)
-                <==> timestamp <= t <= timestamp by {}
-            assert(contiguous(pt.hist(), timestamp, timestamp));
-            assert(pt.hist().get(timestamp) == Some((capacity, _view@@)));
-            assert(pt.hist().value(timestamp) == capacity);
-            assert(available.value() == capacity as nat);
-            last_is_unique(pt, timestamp, timestamp);
-            assert(CountPred::inv(key, (pt, available)));
-        }
-        proof_decl! {
-            let tracked invariant = CountInvariant::new(key, (pt, available), ns);
-        }
-        let result = verus_exec_expr! {
-            Self {
-                count,
-                instance: Tracked(instance),
-                invariant: Tracked(invariant),
-            }
-        };
-        proof_with! { |= Tracked(occupied) }
-        result
-    }
-
     #[verus_spec(granted =>
         with Tracked(vs): Tracked<&mut ViewSeen>
             -> reservation: Tracked<Option<Availability::reserved>>
@@ -176,6 +99,10 @@ impl Credits {
                 && reservation@.unwrap().instance_id() == self.identity(),
         opens_invariants [self.namespace()]
         no_unwind
+    )]
+    #[allow(
+        dead_code,
+        reason = "the allocator test stages a reservation before claiming a bit"
     )]
     #[inline]
     pub(super) fn reserve(&self) -> u32 {
@@ -222,6 +149,40 @@ impl Credits {
 verus! {
 
 impl Credits {
+    pub(super) fn new(
+        capacity: u32,
+        Ghost(ns): Ghost<int>,
+        Ghost(initial): Ghost<Map<nat, u64>>,
+    ) -> (result: (Self, Tracked<(Availability::Instance, WordTokens)>))
+        requires initial_words(initial, capacity as nat),
+        ensures
+            result.0.wf(),
+            result.0.namespace() == ns,
+            result.1@.0.id() == result.0.identity(),
+            result.1@.0.capacity() == capacity as nat,
+            result.1@.1.map() == initial,
+            result.1@.1.instance_id() == result.0.identity(),
+            result.0.slots() == capacity as nat,
+    {
+        let (count, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU32::new(capacity);
+        let tracked (Tracked(instance), Tracked(available), _, _, Tracked(words), _) =
+            Availability::Instance::new(capacity as nat, initial);
+        let tracked state = (instance.clone(), words);
+        let ghost key: Key = (count.loc(), instance.id(), timestamp);
+        proof {
+            assert forall|t: nat| #[trigger] pt.hist().contains_timestamp(t)
+                <==> timestamp <= t <= timestamp by {}
+            assert(pt.hist().get(timestamp) == Some((capacity, view@)));
+            last_is_unique(pt, timestamp, timestamp);
+        }
+        let tracked invariant = CountInvariant::new(key, (pt, available), ns);
+        (Self {
+            count,
+            instance: Tracked(instance),
+            invariant: Tracked(invariant),
+        }, Tracked(state))
+    }
+
     #[inline]
     #[verifier::exec_allows_no_decreases_clause]
     pub(super) fn reserve_with_progress(&self, Tracked(vs): Tracked<&mut ViewSeen>)
@@ -230,6 +191,7 @@ impl Credits {
         ensures
             final(vs)@.contains(old(vs)@),
             (result.0 != 0) == result.1@.is_some(),
+            result.0 <= self.slots(),
             result.1@.is_some() ==> result.1@.unwrap().count() == 1
                 && result.1@.unwrap().instance_id() == self.identity(),
         opens_invariants [self.namespace()]
@@ -253,6 +215,7 @@ impl Credits {
             ensures
                 vs@.contains(initial_view),
                 (available != 0) == token.is_some(),
+                available <= self.slots(),
                 token.is_some() ==> token.unwrap().count() == 1
                     && token.unwrap().instance_id() == self.identity(),
         {
@@ -271,6 +234,7 @@ impl Credits {
                 proof {
                     if out.is_ok() {
                         advance(prior, pt, key.2, latest, available, next, step);
+                        self.instance.borrow().credit_count_valid(&credits);
                         if available != 0 {
                             let tracked reservation = self.instance.borrow().reserve(&mut credits);
                             token = Some(reservation);

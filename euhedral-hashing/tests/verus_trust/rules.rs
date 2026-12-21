@@ -247,7 +247,7 @@ pub(super) fn proven_problems(
     problems
 }
 
-/// The strong credit CAS may retry when another operation changes the count.
+/// Credit reservation and the fallback sweep retry when another operation moves availability.
 fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
     const ATTRIBUTE: &[&str] = &[
         "#",
@@ -280,6 +280,11 @@ fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
             is_declared(&["pub", "(", "super", ")", "fn"])
                 && name(5) == Some("reserve_with_progress")
                 && implementation_item(tokens, start, &["impl", "Credits", "{"])
+        }
+        "euhedral-data-structures/src/pool/size_class_pool/available_slots.rs" => {
+            is_declared(&["fn"])
+                && matches!(name(1), Some("scan_after_miss" | "claim_from_word"))
+                && implementation_item(tokens, start, &["impl", "AvailableSlots", "{"])
         }
         _ => false,
     }

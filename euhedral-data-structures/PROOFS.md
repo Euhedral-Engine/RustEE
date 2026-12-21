@@ -36,12 +36,20 @@ a failed strong CAS. The
 that a tail word starts with exactly its configured slots and that taking its
 lowest set bit preserves the other bits.
 
-The [bitmap traversal and handoff](src/pool/size_class_pool/available_slots.rs)
-remain subject to review and runtime tests. A successful bitmap CAS acquires the
-slot's release publication through the word's RMW chain. A read-only sweep that
-misses falls back to RMW samples so a stable free bit can be located. The
-class-head push, pop and drain, including rollover and callback unwinding, have
-separate proof obligations.
+Verus checks [bitmap initialization, scans, CAS and return](src/pool/size_class_pool/available_slots.rs)
+against the same model. The bitmap pairs each word with its ownership token.
+A successful word CAS consumes one reservation and yields
+one exclusive token for the selected slot. A release consumes that slot token
+and yields the pending-credit token consumed by the credit count.
+
+The [word proof](src/pool/size_class_pool/available_slots/credits/physical_word.rs)
+shows that the bit CAS acquires the slot's release publication through the RMW
+history. An initial read-only sweep can miss a free word. A fallback RMW sweep
+samples current words and cannot miss a stable free bit. A failed strong CAS
+observes competing activity. The proof checks ownership and outcomes through
+these retry loops. The class-head push, pop and drain must separately establish
+when their operations hold the exclusive slot tokens, including rollover and
+callback unwinding.
 
 ## ClosableCount
 
