@@ -16,7 +16,17 @@ use vstd::bits::lemma_u128_shr_is_div;
 use vstd::arithmetic::power2::pow2;
 
 #[cfg(verus_keep_ghost)]
-use super::verus::sp_credit::credit_epoch;
+use super::core_config::Config;
+#[cfg(verus_keep_ghost)]
+use super::verus::sp_credit::{
+    credit_epoch, exact_ticket_distance, exact_wrapping_credit, represents,
+};
+#[cfg(verus_keep_ghost)]
+use vstd::bits::lemma_u64_shr_is_div;
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::i64_specs::wrapping_add;
+#[cfg(verus_keep_ghost)]
+use vstd::wrapping::i64_specs::wrapping_sub;
 
 verus! {
 
@@ -265,3 +275,83 @@ fn ring_index(position: u64, mask: u64) -> (slot: usize)
 }
 
 } // verus!
+
+#[inline(always)]
+#[verus_spec(exhausted =>
+    with Ghost(config): Ghost<Config>, Ghost(positions): Ghost<(int, int)>
+    requires
+        config.valid_credit_window(),
+        represents(tail, positions.0),
+        represents(epoch, positions.1),
+        0 <= positions.1 - positions.0 <= config.credit_window(),
+    ensures exhausted <==> positions.0 == positions.1,
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn sp_credit_exhausted(epoch: i64, tail: i64) -> bool {
+    proof! { exact_ticket_distance(tail, epoch, positions.0, positions.1); }
+    epoch == tail
+}
+
+#[inline(always)]
+#[verus_spec(room =>
+    with Ghost(config): Ghost<Config>, Ghost(positions): Ghost<(int, int)>
+    requires
+        config.valid_credit_window(),
+        represents(tail, positions.0),
+        represents(epoch, positions.1),
+        0 <= positions.1 - positions.0 <= config.credit_window(),
+    ensures
+        room == wrapping_sub(epoch, tail),
+        room as int == positions.1 - positions.0,
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn sp_room(epoch: i64, tail: i64) -> i64 {
+    proof! { exact_ticket_distance(tail, epoch, positions.0, positions.1); }
+    epoch.wrapping_sub(tail)
+}
+
+#[inline(always)]
+#[verus_spec(count =>
+    with Ghost(config): Ghost<Config>
+    requires config.valid_credit_window(), 0 <= room <= config.credit_window(), room % 2 == 0,
+    ensures
+        count as int == if room as int / 2 <= requested { room as int / 2 } else { requested as int },
+        count <= requested,
+        2 * count as int <= room,
+        (count > 0) <==> room > 0 && requested > 0,
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn sp_batch_count(room: i64, requested: usize) -> usize {
+    let slots = room >> SHIFT;
+    proof! {
+        assert((slots as u64) == (room as u64) >> 1u64) by (bit_vector)
+            requires 0 <= room, slots == room >> 1;
+        lemma_u64_shr_is_div(room as u64, 1);
+        assert(pow2(1) == 2) by (compute);
+        assert(0 <= slots) by (bit_vector) requires 0 <= room, slots == room >> 1;
+        assert(slots as int == room as int / 2);
+        assert(MAX_SIZE <= usize::MAX) by (compute);
+    }
+    let slots = slots as usize;
+    if slots < requested { slots } else { requested }
+}
+
+/// Advances the current slot by one position in the same ticket space.
+#[inline(always)]
+#[verus_spec(next =>
+    with Ghost(position): Ghost<int>
+    requires represents(ticket, position),
+    ensures next == wrapping_add(ticket, INCREMENT), represents(next, position + INCREMENT),
+    opens_invariants none
+    no_unwind
+)]
+pub(super) fn sp_next_ticket(ticket: i64) -> i64 {
+    proof! {
+        assert(INCREMENT == 2) by (compute);
+        exact_wrapping_credit(ticket, ticket, INCREMENT, position, position);
+    }
+    ticket.wrapping_add(INCREMENT)
+}

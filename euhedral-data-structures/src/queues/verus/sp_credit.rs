@@ -1,4 +1,8 @@
 // verus: proven
+use euhedral_weak_memory::atomic_weak::{
+    AtomicPointsTo, StoreData, group_view_history, store_insert_history, store_timestamp_in_view,
+};
+use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 
 use vstd::arithmetic::div_mod::lemma_fundamental_div_mod;
@@ -18,6 +22,76 @@ pub(in crate::queues) open spec fn credit_epoch(head: i64, tail: i64, window: i6
     let next = wrapping_add(head, window);
     let room = wrapping_sub(next, tail);
     if 0 < room <= window { Some(next) } else { None }
+}
+
+pub(in crate::queues) open spec fn sees_latest<T>(
+    point: AtomicPointsTo<T>, seen: ThreadView, latest: nat,
+) -> bool {
+    &&& point.hist().is_max_timestamp(latest)
+    &&& point.get_timestamp(seen).is_some()
+    &&& latest <= point.get_timestamp(seen).unwrap()
+}
+
+pub(in crate::queues) proof fn published_latest<T>(
+    before: AtomicPointsTo<T>, after: AtomicPointsTo<T>, seen_before: ThreadView,
+    seen_after: ThreadView, value: T, latest: nat, publication: StoreData,
+)
+    requires
+        sees_latest(before, seen_before, latest),
+        store_insert_history(before, after, value, publication.timestamp, publication.message_view),
+        store_timestamp_in_view(before, after, seen_before, seen_after,
+            publication.message_view, publication.timestamp),
+    ensures
+        latest < publication.timestamp,
+        sees_latest(after, seen_after, publication.timestamp),
+{
+    broadcast use group_view_history;
+
+    assert forall|stamp: nat| #[trigger] after.hist().contains_timestamp(stamp)
+        implies stamp <= publication.timestamp by {
+        if stamp != publication.timestamp {
+            assert(before.hist().contains_timestamp(stamp));
+        }
+    }
+}
+
+proof fn one_ticket_per_position(a: i64, b: i64, position: int)
+    requires
+        represents(a, position),
+        represents(b, position),
+    ensures a == b,
+{
+    let a_turn = (position - a as int) / TICKET_PERIOD;
+    let b_turn = (position - b as int) / TICKET_PERIOD;
+    lemma_fundamental_div_mod(position - a as int, TICKET_PERIOD);
+    lemma_fundamental_div_mod(position - b as int, TICKET_PERIOD);
+    let turns = a_turn - b_turn;
+    assert(b as int - a as int == turns * TICKET_PERIOD);
+    if turns > 0 {
+        assert(turns * TICKET_PERIOD >= TICKET_PERIOD);
+    } else if turns < 0 {
+        assert(turns * TICKET_PERIOD <= -TICKET_PERIOD);
+    }
+}
+
+pub(in crate::queues) proof fn exact_ticket_distance(
+    tail: i64, epoch: i64, logical_tail: int, logical_epoch: int,
+)
+    requires
+        represents(tail, logical_tail),
+        represents(epoch, logical_epoch),
+        0 <= logical_epoch - logical_tail <= i64::MAX,
+    ensures
+        wrapping_sub(epoch, tail) as int == logical_epoch - logical_tail,
+        (epoch == tail) <==> logical_epoch == logical_tail,
+{
+    let distance = (logical_epoch - logical_tail) as i64;
+    if distance == 0 {
+        one_ticket_per_position(tail, epoch, logical_tail);
+    } else {
+        exact_wrapping_credit(tail, tail, distance, logical_tail, logical_tail);
+        one_ticket_per_position(wrapping_add(tail, distance), epoch, logical_epoch);
+    }
 }
 
 /// The executable calculation has no wrap alias once the sample is in the exhausted window.
