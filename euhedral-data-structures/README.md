@@ -161,7 +161,7 @@ assert_eq!(classes.pop(0), Some(42));
 
 ### Padded atomics
 
-The padded atomics follow Java's access modes: `get`/`set` are sequentially consistent, `*_acquire`/`*_release` match, and `*_opaque`/`*_plain` are relaxed. Integer arithmetic wraps. `AtomicDouble` compares raw bits, so the NaN payload and sign of zero matter. Logical array access addresses cache-spaced elements. Physical mode can access every backing slot, including padding. Fills and striped reductions visit logical elements only. A reduction reads each slot in order while writers can continue.
+The padded atomics follow Java's access modes: `get`/`set` are sequentially consistent, `*_acquire`/`*_release` match, and `*_opaque`/`*_plain` are relaxed. Integer arithmetic wraps. `AtomicDouble` compares raw bits, so `NaN` matches itself and `0.0` does not match `-0.0`. An adder's read is not a snapshot.
 
 ## Proofs
 
