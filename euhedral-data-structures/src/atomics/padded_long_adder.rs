@@ -21,6 +21,9 @@ use vstd::float::FloatBitsProperties;
 #[cfg(verus_keep_ghost)]
 use vstd::wrapping::i64_specs::wrapping_add;
 
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{append_view, chained_views};
+
 verus! {
 
 pub type IntegerObservation = (i64, LoadWitness<i64>, ThreadView, ThreadView);
@@ -86,6 +89,7 @@ impl PaddedLongAdder {
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires namespace != padding,
         ensures adder.array().valid(), adder.array().layout().logical_length() > 0,
+            adder.array().layout().configured_for(adder.array().layout().logical_length(), true, false),
             adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
     )]
     pub fn new() -> Self {
@@ -98,8 +102,7 @@ impl PaddedLongAdder {
     #[verus_spec(adder =>
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires length <= (i32::MAX as usize) / 2, namespace != padding,
-        ensures adder.array().valid(), adder.array().layout().logical_length() == length,
-            adder.array().layout().uses_logical_indices(),
+        ensures adder.array().valid(), adder.array().layout().configured_for(length, true, false),
             adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
     )]
     pub fn with_length(length: usize) -> Self {
@@ -111,8 +114,7 @@ impl PaddedLongAdder {
     #[verus_spec(adder =>
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires length <= (i32::MAX as usize) / 2, namespace != padding,
-        ensures adder.array().valid(), adder.array().layout().logical_length() == length,
-            adder.array().layout().uses_logical_indices() == bounds_check,
+        ensures adder.array().valid(), adder.array().layout().configured_for(length, bounds_check, pad128),
             adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
     )]
     pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
@@ -287,6 +289,7 @@ impl PaddedLongAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: IntegerObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             forall|i: int| 0 <= i < trace@.0.len() ==> answer <= #[trigger] trace@.0[i],
             if trace@.0.len() == 0 { answer == i64::MAX } else { exists|i: int| 0 <= i < trace@.0.len() && #[trigger] trace@.0[i] == answer },
@@ -299,6 +302,7 @@ impl PaddedLongAdder {
             let mut result = i64::MAX;
             let mut idx = 0;
             let ghost mut values = Seq::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<IntegerObservation>::empty();
             while idx < count
                 invariant
@@ -309,6 +313,7 @@ impl PaddedLongAdder {
                     values.len() == idx,
                     observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: IntegerObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     forall|i: int| 0 <= i < values.len() ==> result <= #[trigger] values[i],
                     if values.len() == 0 { result == i64::MAX } else { exists|i: int| 0 <= i < values.len() && #[trigger] values[i] == result },
@@ -322,7 +327,9 @@ impl PaddedLongAdder {
                     choose|i: int| 0 <= i < values.len() && #[trigger] values[i] == result
                 };
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: IntegerObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     values = values.push(value);
                 }
 
@@ -346,6 +353,7 @@ impl PaddedLongAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: IntegerObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             forall|i: int| 0 <= i < trace@.0.len() ==> answer >= #[trigger] trace@.0[i],
             if trace@.0.len() == 0 { answer == i64::MIN } else { exists|i: int| 0 <= i < trace@.0.len() && #[trigger] trace@.0[i] == answer },
@@ -358,6 +366,7 @@ impl PaddedLongAdder {
             let mut result = i64::MIN;
             let mut idx = 0;
             let ghost mut values = Seq::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<IntegerObservation>::empty();
             while idx < count
                 invariant
@@ -368,6 +377,7 @@ impl PaddedLongAdder {
                     values.len() == idx,
                     observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: IntegerObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     forall|i: int| 0 <= i < values.len() ==> result >= #[trigger] values[i],
                     if values.len() == 0 { result == i64::MIN } else { exists|i: int| 0 <= i < values.len() && #[trigger] values[i] == result },
@@ -381,7 +391,9 @@ impl PaddedLongAdder {
                     choose|i: int| 0 <= i < values.len() && #[trigger] values[i] == result
                 };
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: IntegerObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     values = values.push(value);
                 }
 
@@ -405,6 +417,7 @@ impl PaddedLongAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: IntegerObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             answer == wrapping_sum(trace@.0),
         opens_invariants [self.array().namespace()]
@@ -416,6 +429,7 @@ impl PaddedLongAdder {
             let mut result = 0i64;
             let mut idx = 0;
             let ghost mut values = Seq::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<IntegerObservation>::empty();
             while idx < count
                 invariant
@@ -426,6 +440,7 @@ impl PaddedLongAdder {
                     values.len() == idx,
                     observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: IntegerObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     result == wrapping_sum(values),
                 decreases count - idx,
@@ -433,7 +448,9 @@ impl PaddedLongAdder {
                 let ghost before = view@;
                 let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: IntegerObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     let prefix = values;
                     values = values.push(value);
                     assert(values.drop_last() =~= prefix);
@@ -458,6 +475,7 @@ impl PaddedLongAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.resets(trace@.1),
+            chained_views(trace@.1, |event: IntegerReset| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             answer == wrapping_sum(trace@.0),
         opens_invariants [self.array().namespace()]
@@ -469,6 +487,7 @@ impl PaddedLongAdder {
             let mut result = 0i64;
             let mut idx = 0;
             let ghost mut values = Seq::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<IntegerReset>::empty();
             while idx < count
                 invariant
@@ -479,6 +498,7 @@ impl PaddedLongAdder {
                     values.len() == idx,
                     observations.len() == idx,
                     self.resets(observations),
+                    chained_views(observations, |event: IntegerReset| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     result == wrapping_sum(values),
                 decreases count - idx,
@@ -486,7 +506,9 @@ impl PaddedLongAdder {
                 let ghost before = view@;
                 let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view));
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: IntegerReset| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     let prefix = values;
                     values = values.push(value);
                     assert(values.drop_last() =~= prefix);
@@ -511,6 +533,7 @@ impl PaddedLongAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: IntegerObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             trace@.0.len() == 0 ==> answer.to_bits_spec() == 0,
             trace@.0.len() > 0 ==> integer_result(exact_sum(trace@.0), trace@.2.to_bits_spec())
@@ -525,6 +548,7 @@ impl PaddedLongAdder {
             let mut result = 0i128;
             let mut idx = 0;
             let ghost mut values = Seq::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<IntegerObservation>::empty();
             while idx < count
                 invariant
@@ -535,6 +559,7 @@ impl PaddedLongAdder {
                     values.len() == idx,
                     observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: IntegerObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     result == exact_sum(values),
                     (idx as int) * (i64::MIN as int) <= result <= (idx as int) * (i64::MAX as int),
@@ -543,7 +568,9 @@ impl PaddedLongAdder {
                 let ghost before = view@;
                 let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: IntegerObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     let prefix = values;
                     values = values.push(value);
                     assert(values.drop_last() =~= prefix);
@@ -578,6 +605,7 @@ impl PaddedLongAdder {
         requires self.array().valid(),
         ensures trace@.len() == self.array().layout().logical_length(),
             self.array().stored_logical(trace@, 0, Ordering::Release),
+            chained_views(trace@, |event: StoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.array().namespace()]
         no_unwind
     )]
@@ -598,6 +626,7 @@ impl PaddedLongAdder {
 impl Default for PaddedLongAdder {
     #[verus_spec(adder =>
         ensures adder.array().valid(), adder.array().layout().logical_length() > 0,
+            adder.array().layout().configured_for(adder.array().layout().logical_length(), true, false),
             adder.array().namespace() == 0, adder.array().padding_namespace() == 1,
     )]
     fn default() -> Self {

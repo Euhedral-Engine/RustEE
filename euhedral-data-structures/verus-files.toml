@@ -40,7 +40,7 @@ proven = [
 
 [trusted]
 "src/atomics/closable_count/trusted.rs" = "36db73a4f47cb5b27347fe95a439849595bd5501de5c35e2410d8d0897ddc762"
-"src/atomics/mod.rs" = "b694e0594817f8c772f382680eb5c9c8d7e1f1b256ac07ce04440fa11a99d2fb"
+"src/atomics/mod.rs" = "bae6acd22a6de0a860916011a833a6015926ab31716224ec72b8341b776c33be"
 "src/atomics/padding/get.rs" = "57c5c3e6ce8c0127ddf955b21c145668048caa35ea08fc8e551ecca5804b701b"
 "src/atomics/parallelism.rs" = "66c138d38f9227323f4202440cfd9c752e57a383eb86bdc620938e9a6537c785"
 "src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"

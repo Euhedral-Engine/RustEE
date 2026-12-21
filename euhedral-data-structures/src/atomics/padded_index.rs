@@ -45,8 +45,20 @@ impl PaddedLayout {
         self.logical_indexing
     }
 
-    pub closed spec fn logical_index(&self, index: int) -> int {
-        physical_index(index, self.stride_shift)
+    pub open spec fn logical_index(&self, index: int) -> int {
+        physical_index(index, self.shift())
+    }
+
+    /// The exact slot stride and extent selected by the constructor.
+    pub open spec fn configured_for(&self, length: usize, logical_indexing: bool, pad128: bool) -> bool {
+        &&& self.valid()
+        &&& self.logical_length() == length
+        &&& self.uses_logical_indices() == logical_indexing
+        &&& 1 <= self.shift() <= requested_shift(pad128)
+        &&& self.physical_length() == physical_index(length as int, self.shift())
+        &&& self.physical_length() <= i32::MAX as usize
+        &&& self.shift() < requested_shift(pad128)
+            ==> physical_index(length as int, (self.shift() + 1) as u8) > i32::MAX
     }
 
     /// Whether this physical position belongs to a logical element.
@@ -67,13 +79,7 @@ impl PaddedLayout {
     /// Chooses the largest allowed stride for which the padded length fits in i32.
     pub(crate) fn new(length: usize, logical_indexing: bool, pad128: bool) -> (layout: Self)
         requires length <= (i32::MAX as usize) / 2,
-        ensures
-            layout.valid(),
-            layout.logical_length() == length,
-            layout.uses_logical_indices() == logical_indexing,
-            layout.shift() <= requested_shift(pad128),
-            layout.shift() < requested_shift(pad128)
-                ==> physical_index(length as int, (layout.shift() + 1) as u8) > i32::MAX,
+        ensures layout.configured_for(length, logical_indexing, pad128),
     {
         assert!(length <= i32::MAX as usize, "length {length} is too large to pad");
         let mut shift = if pad128 { 4u8 } else { 3u8 };

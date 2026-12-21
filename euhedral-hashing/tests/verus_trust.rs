@@ -30,7 +30,7 @@ use std::fs;
 use crates::crate_problems;
 use labels::{Label, label};
 use lists::{COMMITTED, FILE_LIST, render};
-use rules::{ghost_mounts, plain_problems, proven_problems};
+use rules::{atomic_effect_problems, ghost_mounts, plain_problems, proven_problems};
 use tokens::{Token, tokens};
 use workspace::{Source, members, sources, workspace};
 
@@ -267,15 +267,27 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
     let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
     let retry = "#[verifier::exec_allows_no_decreases_clause] pub fn transform() {}";
     let word = format!("impl AtomicLong {{ {retry} }}");
-    assert!(check_retry(path, &word).is_empty());
-    assert!(check_retry(path, &word.replace("transform", "combine")).is_empty());
+    assert!(!names(&check_retry(path, &word), "unchecked code"));
+    assert!(!names(
+        &check_retry(path, &word.replace("transform", "combine")),
+        "unchecked code"
+    ));
 
     let double_path = "euhedral-data-structures/src/atomics/atomic_double.rs";
     let double_retry = "#[verifier::exec_allows_no_decreases_clause] pub(crate) fn add_with() {}";
     let double_word = format!("impl AtomicDouble {{ {double_retry} }}");
-    assert!(check_retry(double_path, &double_word).is_empty());
-    assert!(check_retry(double_path, &double_word.replace("add_with", "transform")).is_empty());
-    assert!(check_retry(double_path, &double_word.replace("add_with", "combine")).is_empty());
+    assert!(!names(
+        &check_retry(double_path, &double_word),
+        "unchecked code"
+    ));
+    assert!(!names(
+        &check_retry(double_path, &double_word.replace("add_with", "transform")),
+        "unchecked code"
+    ));
+    assert!(!names(
+        &check_retry(double_path, &double_word.replace("add_with", "combine")),
+        "unchecked code"
+    ));
     assert!(names(
         &check_retry(double_path, &double_word.replace("add_with", "add_and_get")),
         "unchecked code",
@@ -295,6 +307,64 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
         &check_retry("euhedral-data-structures/src/atomics/other.rs", &word),
         "unchecked code",
     ));
+}
+
+#[test]
+fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
+    let retry = "fn transform() { loop {
+        let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
+        let next = callable(previous);
+        let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
+            previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
+        );
+    } }
+    fn combine() { loop {
+        let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
+        let next = callable(previous, value);
+        let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
+            previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
+        );
+    } }";
+    let path = "euhedral-data-structures/src/atomics/atomic_long.rs";
+    let check = |body: &str| atomic_effect_problems(path, &tokens(body));
+    assert!(check(retry).is_empty());
+    for changed in [
+        retry.replace("callable(previous);", "callable(0);"),
+        retry.replace(
+            "let next = callable(previous);",
+            "self.load(load_order, Tracked(&mut *view)); let next = callable(previous);",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "unused(Tracked(&mut *view)); let next = callable(previous);",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "{ let next = callable(previous); }",
+        ),
+        retry.replace(
+            "let next = callable(previous);",
+            "loop { let next = callable(previous); }",
+        ),
+    ] {
+        assert_eq!(check(&changed).len(), 1);
+    }
+}
+
+#[test]
+fn the_tls_effect_audit_requires_one_advance_and_its_receipt() {
+    let next = "fn next_u64() -> u64 {
+        let (state, _receipt) = advance();
+        let first = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let second = (first ^ (first >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        proof_with! { |= _receipt }
+        second ^ (second >> 31)
+    }";
+    let path = "euhedral-data-structures/src/atomics/thread_random.rs";
+    let check = |body: &str| atomic_effect_problems(path, &tokens(body));
+    assert!(check(next).is_empty());
+    let double_advance = next.replace("let (state", "let _ = advance(); let (state");
+    assert_eq!(check(&double_advance).len(), 1);
 }
 
 #[test]

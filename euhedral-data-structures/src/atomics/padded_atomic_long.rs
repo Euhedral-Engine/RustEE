@@ -20,6 +20,9 @@ use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use vstd::wrapping::i64_specs::wrapping_add;
 
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{earlier_attempts_failed, read_from, retry_chain};
+
 verus! {
 
 broadcast use group_view_history;
@@ -533,6 +536,20 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input,), output),
+                Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous, Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous,
             result == receipt@.previous,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
@@ -563,6 +580,20 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input,), output),
+                Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous, Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous,
             result == receipt@.next,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
@@ -593,6 +624,20 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input, value), output),
+                Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous, Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous,
             result == receipt@.previous,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
@@ -623,6 +668,20 @@ impl PaddedAtomicLong {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<CallbackWitness<i64, F>>
         requires forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input, value), output),
+                Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous, Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous,
             result == receipt@.next,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),

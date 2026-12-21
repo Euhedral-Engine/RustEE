@@ -26,6 +26,14 @@ matches the file, direct implementation, and method name. The VIR check
 still covers the entire method body, including every attempt's bounds,
 effects, and return contract.
 
+The atomic traversal and callback audit checks the named methods for a
+single loop with the recorded operations directly in its body. An extra
+load can leave a thread view unchanged, so the audit also checks effectful
+call sites and view arguments throughout the method. The `next_u64` body
+check requires a single TLS advance and passes that step to the verified
+mixer and receipt. The scoped source checks run alongside Verus's view and
+result proofs.
+
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").

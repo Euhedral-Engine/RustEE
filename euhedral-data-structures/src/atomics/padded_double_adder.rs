@@ -23,6 +23,9 @@ use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::float::FloatBitsProperties;
 
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{append_view, chained_views};
+
 verus! {
 
 pub type DoubleObservation = (f64, LoadWitness<u64>, ThreadView, ThreadView);
@@ -108,6 +111,7 @@ impl PaddedDoubleAdder {
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires namespace != padding,
         ensures adder.array().valid(), adder.array().layout().logical_length() > 0,
+            adder.array().layout().configured_for(adder.array().layout().logical_length(), true, false),
             adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
     )]
     pub fn new() -> Self {
@@ -120,8 +124,7 @@ impl PaddedDoubleAdder {
     #[verus_spec(adder =>
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires length <= (i32::MAX as usize) / 2, namespace != padding,
-        ensures adder.array().valid(), adder.array().layout().logical_length() == length,
-            adder.array().layout().uses_logical_indices(),
+        ensures adder.array().valid(), adder.array().layout().configured_for(length, true, false),
             adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
     )]
     pub fn with_length(length: usize) -> Self {
@@ -133,8 +136,7 @@ impl PaddedDoubleAdder {
     #[verus_spec(adder =>
         with Ghost(namespace): Ghost<int>, Ghost(padding): Ghost<int>
         requires length <= (i32::MAX as usize) / 2, namespace != padding,
-        ensures adder.array().valid(), adder.array().layout().logical_length() == length,
-            adder.array().layout().uses_logical_indices() == bounds_check,
+        ensures adder.array().valid(), adder.array().layout().configured_for(length, bounds_check, pad128),
             adder.array().namespace() == namespace, adder.array().padding_namespace() == padding,
     )]
     pub fn with_options(length: usize, bounds_check: bool, pad128: bool) -> Self {
@@ -319,6 +321,7 @@ impl PaddedDoubleAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: DoubleObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             trace@.2.len() == trace@.0.len() + 1,
             trace@.2[0].to_bits_spec() == 0x7fef_ffff_ffff_ffffu64,
@@ -336,6 +339,7 @@ impl PaddedDoubleAdder {
             let mut idx = 0;
 
             let ghost mut values = Seq::<f64>::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<DoubleObservation>::empty();
             let ghost mut partial = seq![result];
             while idx < count
@@ -345,6 +349,7 @@ impl PaddedDoubleAdder {
                     count <= i32::MAX as usize, idx <= count,
                     values.len() == idx, observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: DoubleObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     partial.len() == idx + 1, result == partial.last(),
                     partial[0].to_bits_spec() == 0x7fef_ffff_ffff_ffffu64,
@@ -360,7 +365,9 @@ impl PaddedDoubleAdder {
 
                 }
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: DoubleObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     values = values.push(value);
                     partial = partial.push(result);
                 }
@@ -380,6 +387,7 @@ impl PaddedDoubleAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: DoubleObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             trace@.2.len() == trace@.0.len() + 1,
             trace@.2[0].to_bits_spec() == 0xffef_ffff_ffff_ffffu64,
@@ -397,6 +405,7 @@ impl PaddedDoubleAdder {
             let mut idx = 0;
 
             let ghost mut values = Seq::<f64>::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<DoubleObservation>::empty();
             let ghost mut partial = seq![result];
             while idx < count
@@ -406,6 +415,7 @@ impl PaddedDoubleAdder {
                     count <= i32::MAX as usize, idx <= count,
                     values.len() == idx, observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: DoubleObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     partial.len() == idx + 1, result == partial.last(),
                     partial[0].to_bits_spec() == 0xffef_ffff_ffff_ffffu64,
@@ -421,7 +431,9 @@ impl PaddedDoubleAdder {
 
                 }
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: DoubleObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     values = values.push(value);
                     partial = partial.push(result);
                 }
@@ -441,6 +453,7 @@ impl PaddedDoubleAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: DoubleObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             trace@.2.len() == trace@.0.len() + 1,
             trace@.2[0].to_bits_spec() == 0u64,
@@ -457,6 +470,7 @@ impl PaddedDoubleAdder {
             let mut idx = 0;
 
             let ghost mut values = Seq::<f64>::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<DoubleObservation>::empty();
             let ghost mut partial = seq![result];
             while idx < count
@@ -466,6 +480,7 @@ impl PaddedDoubleAdder {
                     count <= i32::MAX as usize, idx <= count,
                     values.len() == idx, observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: DoubleObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     partial.len() == idx + 1, result == partial.last(),
                     partial[0].to_bits_spec() == 0u64,
@@ -481,7 +496,9 @@ impl PaddedDoubleAdder {
 
                 }
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: DoubleObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     values = values.push(value);
                     partial = partial.push(result);
                 }
@@ -501,6 +518,7 @@ impl PaddedDoubleAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.reads(trace@.1),
+            chained_views(trace@.1, |event: DoubleObservation| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             trace@.2.len() == trace@.0.len() + 1,
             trace@.2[0].to_bits_spec() == 0u64,
@@ -520,6 +538,7 @@ impl PaddedDoubleAdder {
             let mut idx = 0;
             let mut finite_slots = 0u32;
             let ghost mut values = Seq::<f64>::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<DoubleObservation>::empty();
             let ghost mut partial = seq![result];
             while idx < count
@@ -529,6 +548,7 @@ impl PaddedDoubleAdder {
                     count <= i32::MAX as usize, idx <= count,
                     values.len() == idx, observations.len() == idx,
                     self.reads(observations),
+                    chained_views(observations, |event: DoubleObservation| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     partial.len() == idx + 1, result == partial.last(),
                     partial[0].to_bits_spec() == 0u64,
@@ -544,7 +564,9 @@ impl PaddedDoubleAdder {
                     finite_slots += 1;
                 }
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: DoubleObservation| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     let prefix = values;
                     values = values.push(value);
                     assert(values.drop_last() =~= prefix);
@@ -575,6 +597,7 @@ impl PaddedDoubleAdder {
             trace@.0.len() == self.array().layout().logical_length(),
             trace@.1.len() == trace@.0.len(),
             self.resets(trace@.1),
+            chained_views(trace@.1, |event: DoubleReset| (event.2, event.3), old(view)@, final(view)@),
             forall|i: int| 0 <= i < trace@.0.len() ==> #[trigger] trace@.0[i] == trace@.1[i].0,
             trace@.2.len() == trace@.0.len() + 1,
             trace@.2[0].to_bits_spec() == 0u64,
@@ -591,6 +614,7 @@ impl PaddedDoubleAdder {
             let mut idx = 0;
 
             let ghost mut values = Seq::<f64>::empty();
+            let ghost entry_view = view@;
             let ghost mut observations = Seq::<DoubleReset>::empty();
             let ghost mut partial = seq![result];
             while idx < count
@@ -600,6 +624,7 @@ impl PaddedDoubleAdder {
                     count <= i32::MAX as usize, idx <= count,
                     values.len() == idx, observations.len() == idx,
                     self.resets(observations),
+                    chained_views(observations, |event: DoubleReset| (event.2, event.3), entry_view, view@),
                     forall|i: int| 0 <= i < idx ==> #[trigger] values[i] == observations[i].0,
                     partial.len() == idx + 1, result == partial.last(),
                     partial[0].to_bits_spec() == 0u64,
@@ -615,7 +640,9 @@ impl PaddedDoubleAdder {
 
                 }
                 proof {
-                    observations = observations.push((value, receipt, before, view@));
+                    let event = (value, receipt, before, view@);
+                    append_view(observations, event, |event: DoubleReset| (event.2, event.3), entry_view, before, view@);
+                    observations = observations.push(event);
                     values = values.push(value);
                     partial = partial.push(result);
                 }
@@ -632,6 +659,7 @@ impl PaddedDoubleAdder {
         requires self.array().valid(),
         ensures trace@.len() == self.array().layout().logical_length(),
             self.array().stored_logical(trace@, 0.0, Ordering::Release),
+            chained_views(trace@, |event: DoubleStoreObservation| (event.1, event.2), old(view)@, final(view)@),
         opens_invariants [self.array().namespace()]
         no_unwind
     )]
@@ -652,6 +680,7 @@ impl PaddedDoubleAdder {
 impl Default for PaddedDoubleAdder {
     #[verus_spec(adder =>
         ensures adder.array().valid(), adder.array().layout().logical_length() > 0,
+            adder.array().layout().configured_for(adder.array().layout().logical_length(), true, false),
             adder.array().namespace() == 0, adder.array().padding_namespace() == 1,
     )]
     fn default() -> Self {

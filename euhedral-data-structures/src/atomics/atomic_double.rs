@@ -1,5 +1,5 @@
 // verus: proven
-use super::atomic_long::{AtomicBits, LoadWitness, StoreWitness, UpdateWitness};
+use super::atomic_long::{AtomicBits, LoadWitness, RetryAttempt, StoreWitness, UpdateWitness};
 use super::binary64;
 use core::sync::atomic::Ordering;
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
@@ -15,6 +15,9 @@ use euhedral_weak_memory::atomic_weak::group_view_history;
 use vstd::cell::CellId;
 #[cfg(verus_keep_ghost)]
 use vstd::float::FloatBitsProperties;
+
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{append_retry, earlier_attempts_failed, retry_chain};
 
 verus! {
 
@@ -32,6 +35,7 @@ pub ghost struct FloatAddWitness {
 /// The callback and operands used by the successful exchange.
 #[allow(dead_code, reason = "receipt fields are read only by proofs")]
 pub ghost struct FloatCallbackWitness<F> {
+    pub attempts: Seq<RetryAttempt<f64, u64>>,
     pub load: LoadWitness<u64>,
     pub before_exchange: ThreadView,
     pub callback: F,
@@ -500,6 +504,20 @@ impl AtomicDouble {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
         requires forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.previous,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
@@ -522,6 +540,20 @@ impl AtomicDouble {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
         requires forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                Ordering::SeqCst, Ordering::SeqCst, true, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.next,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous,), receipt@.next),
@@ -544,6 +576,20 @@ impl AtomicDouble {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
         requires forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.previous,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
@@ -566,6 +612,20 @@ impl AtomicDouble {
         with Tracked(view): Tracked<&mut ViewSeen> -> receipt: Ghost<FloatCallbackWitness<F>>
         requires forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                Ordering::SeqCst, Ordering::SeqCst, false, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), Ordering::SeqCst),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             result == receipt@.next,
             receipt@.callback == update,
             call_ensures(receipt@.callback, (receipt@.previous, value), receipt@.next),
@@ -685,6 +745,20 @@ impl AtomicDouble {
             load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
             forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                load_order, Ordering::SeqCst, WEAK, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), load_order),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             receipt@.previous == previous,
             receipt@.next == next,
             receipt@.callback == update,
@@ -696,12 +770,19 @@ impl AtomicDouble {
                 WEAK, Ok(previous.to_bits_spec())),
     {
         let mut callable = update;
+        let ghost entry = view@;
+        let ghost mut attempts = Seq::<RetryAttempt<f64, u64>>::empty();
         loop
             invariant
+                entry == old(view)@,
                 callable == update,
+                retry_chain(attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                    load_order, Ordering::SeqCst, WEAK, entry, view@),
+                forall|i: int| 0 <= i < attempts.len() ==> (#[trigger] attempts[i]).outcome.is_err(),
                 load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
                 forall|seen: f64| #[trigger] call_requires(update, (seen,)),
         {
+            let ghost before_load = view@;
             let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
             let previous = f64::from_bits(word);
             let ghost callback = callable;
@@ -710,9 +791,19 @@ impl AtomicDouble {
             let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(
                 word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),
             );
+            proof {
+                let attempt = RetryAttempt {
+                    before_load, before_exchange, after_exchange: view@,
+                    load, previous, next, exchange, outcome,
+                };
+                append_retry(attempts, attempt, self.location(),
+                    |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input,), output),
+                    load_order, Ordering::SeqCst, WEAK, entry);
+                attempts = attempts.push(attempt);
+            }
             if outcome.is_ok() {
                 return (previous, next, Ghost(FloatCallbackWitness {
-                    load, before_exchange, callback, previous, next, exchange,
+                    attempts, load, before_exchange, callback, previous, next, exchange,
                 }));
             }
         }
@@ -732,6 +823,20 @@ impl AtomicDouble {
             load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
             forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                load_order, Ordering::SeqCst, WEAK, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous.to_bits_spec()),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous.to_bits_spec(), load_order),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous.to_bits_spec(),
             receipt@.previous == previous,
             receipt@.next == next,
             receipt@.callback == update,
@@ -743,12 +848,19 @@ impl AtomicDouble {
                 WEAK, Ok(previous.to_bits_spec())),
     {
         let mut callable = update;
+        let ghost entry = view@;
+        let ghost mut attempts = Seq::<RetryAttempt<f64, u64>>::empty();
         loop
             invariant
+                entry == old(view)@,
                 callable == update,
+                retry_chain(attempts, self.location(), |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                    load_order, Ordering::SeqCst, WEAK, entry, view@),
+                forall|i: int| 0 <= i < attempts.len() ==> (#[trigger] attempts[i]).outcome.is_err(),
                 load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
                 forall|seen: f64| #[trigger] call_requires(update, (seen, value)),
         {
+            let ghost before_load = view@;
             let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));
             let previous = f64::from_bits(word);
             let ghost callback = callable;
@@ -757,9 +869,19 @@ impl AtomicDouble {
             let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(
                 word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),
             );
+            proof {
+                let attempt = RetryAttempt {
+                    before_load, before_exchange, after_exchange: view@,
+                    load, previous, next, exchange, outcome,
+                };
+                append_retry(attempts, attempt, self.location(),
+                    |value: f64| value.to_bits_spec(), |input: f64, output: f64| call_ensures(update, (input, value), output),
+                    load_order, Ordering::SeqCst, WEAK, entry);
+                attempts = attempts.push(attempt);
+            }
             if outcome.is_ok() {
                 return (previous, next, Ghost(FloatCallbackWitness {
-                    load, before_exchange, callback, previous, next, exchange,
+                    attempts, load, before_exchange, callback, previous, next, exchange,
                 }));
             }
         }

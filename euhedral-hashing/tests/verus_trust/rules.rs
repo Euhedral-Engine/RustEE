@@ -133,7 +133,7 @@ pub(super) fn proven_problems(
     let text = |at: usize| tokens.get(at).map_or("", |t| t.text.as_str());
     let before = |at: usize, back: usize| at.checked_sub(back).map_or("", text);
     let machine = machine_ranges(tokens);
-    let mut problems = Vec::new();
+    let mut problems = atomic_effect_problems(path, tokens);
     let mut add = |at: usize, rule: &str, what: String| {
         problems.push((tokens[at].line, format!("{rule}: {what}")));
     };
@@ -243,6 +243,202 @@ pub(super) fn proven_problems(
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
+}
+
+/// A view is a lower bound on observations, so an extra load can leave it unchanged. Check that
+/// these loops call only the reviewed primitive sites with the view named by their trace.
+pub(super) fn atomic_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usize, String)> {
+    let Some(file) = path.strip_prefix("euhedral-data-structures/src/atomics/") else {
+        return Vec::new();
+    };
+    if file == "thread_random.rs" {
+        let expected = super::tokens::tokens(
+            "let (state, _receipt) = advance();
+             let first = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+             let second = (first ^ (first >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+             proof_with! { |= _receipt }
+             second ^ (second >> 31)",
+        );
+        let valid = method_body(tokens, "next_u64").is_some_and(|body| {
+            body.iter()
+                .map(|token| &token.text)
+                .eq(expected.iter().map(|token| &token.text))
+        });
+        return if valid {
+            Vec::new()
+        } else {
+            vec![(
+                1,
+                "atomic effects: next_u64 must advance the TLS stream once and mix that state"
+                    .to_owned(),
+            )]
+        };
+    }
+
+    const LOAD_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load(Ordering::Acquire, Tracked(&mut *view));";
+    const LOAD_FLOAT_STRIPE: &str = "let (value, Ghost(receipt)) = self.array.logical_slot(idx).load_with(Ordering::Acquire, Tracked(&mut *view));";
+    const INTEGER_LOAD: &str =
+        "let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));";
+    const FLOAT_LOAD: &str =
+        "let (word, Ghost(load)) = self.bits.load(load_order, Tracked(&mut *view));";
+    const TRANSFORM: &str = "let next = callable(previous);";
+    const COMBINE: &str = "let next = callable(previous, value);";
+    const INTEGER_EXCHANGE: &str = "let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),);";
+    const FLOAT_EXCHANGE: &str = "let (outcome, Ghost(exchange)) = self.bits.compare_exchange::<WEAK>(word, next.to_bits(), Ordering::SeqCst, Ordering::SeqCst, Tracked(&mut *view),);";
+    let methods: &[(&str, &[&str])] = match file {
+        "atomic_long.rs" => &[
+            ("transform", &[INTEGER_LOAD, TRANSFORM, INTEGER_EXCHANGE]),
+            ("combine", &[INTEGER_LOAD, COMBINE, INTEGER_EXCHANGE]),
+        ],
+        "atomic_double.rs" => &[
+            ("transform", &[FLOAT_LOAD, TRANSFORM, FLOAT_EXCHANGE]),
+            ("combine", &[FLOAT_LOAD, COMBINE, FLOAT_EXCHANGE]),
+        ],
+        "padded_atomic_long_array.rs" => &[(
+            "fill_with",
+            &[
+                "let Ghost(receipt) = self.logical_slot(idx).store(value, order, Tracked(&mut *view));",
+            ],
+        )],
+        "padded_atomic_double_array.rs" => &[(
+            "fill_with",
+            &[
+                "let Ghost(receipt) = self.logical_slot(idx).store_with(value, order, Tracked(&mut *view));",
+            ],
+        )],
+        "padded_long_adder.rs" => &[
+            ("min", &[LOAD_STRIPE]),
+            ("max", &[LOAD_STRIPE]),
+            ("sum", &[LOAD_STRIPE]),
+            ("mean", &[LOAD_STRIPE]),
+            (
+                "sum_and_reset",
+                &[
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap(0, Ordering::SeqCst, Tracked(&mut *view));",
+                ],
+            ),
+        ],
+        "padded_double_adder.rs" => &[
+            ("min", &[LOAD_FLOAT_STRIPE]),
+            ("max", &[LOAD_FLOAT_STRIPE]),
+            ("sum", &[LOAD_FLOAT_STRIPE]),
+            ("mean", &[LOAD_FLOAT_STRIPE]),
+            (
+                "sum_and_reset",
+                &[
+                    "let (value, Ghost(receipt)) = self.array.logical_slot(idx).swap_with(0.0, Ordering::SeqCst, Tracked(&mut *view));",
+                ],
+            ),
+        ],
+        _ => return Vec::new(),
+    };
+    methods
+        .iter()
+        .filter(|(method, effects)| {
+            !method_body(tokens, method).is_some_and(|body| exact_effect_sites(body, effects))
+        })
+        .map(|(method, _)| {
+            (
+                1,
+                format!("atomic effects: {method} must use the recorded primitive sites in order"),
+            )
+        })
+        .collect()
+}
+
+fn method_body<'a>(tokens: &'a [Token], method: &str) -> Option<&'a [Token]> {
+    let mut declarations = tokens
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == method);
+    let (head, _) = declarations.next()?;
+    if declarations.next().is_some() {
+        return None;
+    }
+    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
+    let end = close_of(tokens, open);
+    tokens.get(open + 1..end)
+}
+
+fn exact_effect_sites(body: &[Token], effects: &[&str]) -> bool {
+    const EFFECT_NAMES: &[&str] = &[
+        "Tracked",
+        "ViewSeen",
+        "advance",
+        "add_with",
+        "callable",
+        "compare_exchange",
+        "compare_exchange_weak",
+        "fetch_add",
+        "fetch_add_wrapping",
+        "get",
+        "get_acquire",
+        "get_and_set",
+        "load",
+        "load_with",
+        "logical_slot",
+        "next_u64",
+        "raw_slot",
+        "set",
+        "set_release",
+        "slot",
+        "store",
+        "store_with",
+        "swap",
+        "swap_with",
+    ];
+    let count_calls = |tokens: &[Token]| {
+        tokens
+            .windows(2)
+            .filter(|pair| {
+                EFFECT_NAMES.contains(&pair[0].text.as_str())
+                    && matches!(pair[1].text.as_str(), "(" | "::")
+            })
+            .count()
+    };
+    let mut loops = body
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| matches!(token.text.as_str(), "loop" | "while" | "for"));
+    let Some((head, keyword)) = loops.next() else {
+        return false;
+    };
+    if loops.next().is_some() || keyword.text == "for" {
+        return false;
+    }
+    let mut opening = body.iter().enumerate().skip(head + 1);
+    if keyword.text == "while" && !opening.any(|(_, token)| token.text == "decreases") {
+        return false;
+    }
+    let Some((open, _)) = opening.find(|(_, token)| token.text == "{") else {
+        return false;
+    };
+    let mut rest = &body[open + 1..close_of(body, open)];
+    let mut covered = 0;
+    for site in effects {
+        let expected = super::tokens::tokens(site);
+        let Some(start) = rest.windows(expected.len()).position(|window| {
+            window
+                .iter()
+                .map(|t| &t.text)
+                .eq(expected.iter().map(|t| &t.text))
+        }) else {
+            return false;
+        };
+        let braces = rest[..start]
+            .iter()
+            .fold(0, |depth, token| match token.text.as_str() {
+                "{" => depth + 1,
+                "}" => depth - 1,
+                _ => depth,
+            });
+        if braces != 0 {
+            return false;
+        }
+        covered += count_calls(&expected);
+        rest = &rest[start + expected.len()..];
+    }
+    count_calls(body) == covered
 }
 
 /// Each CAS retry can lose to another writer or fail spuriously.

@@ -136,14 +136,20 @@ word each operation reads or writes, what it returns, and the exact ordering
 passed to the native operation. Integer adds wrap. A strong exchange writes
 exactly on a match. A weak exchange may fail on a match. Update and
 accumulate calls return the old value or the callback's result from the
-attempt that won the exchange. The verified caller must supply a callback
+attempt that won the exchange. The receipt links each attempt's load,
+callback input and result, and exchange at the same word. It carries the
+failed attempts in order and identifies the observation that the winning
+attempt used. The verified caller must supply a callback
 that accepts every possible observed value. The proof covers completed
 calls. Contention and spurious failure can extend a retry indefinitely.
 
 The [layout](src/atomics/padded_index.rs) and
 [storage](src/atomics/padded_slots.rs) proofs apply to both array types.
 Logical mode addresses the cache-spaced elements. Physical mode can read
-and write any slot in the backing allocation. Mapping a raw index uses a
+and write any slot in the backing allocation. The constructors expose
+which spacing they selected, the physical extent, and the resulting index
+bounds. Spacing starts at the requested width and shrinks only as needed
+for the extent to fit. Mapping a raw index uses a
 mask for power-of-two lengths and the Euclidean remainder after signed
 32-bit truncation otherwise. The existing bounds panics precede any
 callback or atomic mutation. Verified callers establish bounds and use
@@ -185,7 +191,9 @@ elements in increasing index order. Each read is acquire. Sum-and-reset
 swaps zero into every logical element with sequential consistency and
 reduces the previous values from those swaps. Reset publishes zero with
 release ordering. Writers can continue during a reduction. The receipts
-describe one observation or exchange per slot.
+describe one observation or exchange per slot. Each fill and reduction
+receipt connects the caller's starting view through every visited slot to
+the final view. A traversal of an empty array leaves the view unchanged.
 
 - The integer sum wraps, and its mean accumulates into an exact i128 sum
   before rounding the conversion and division.
@@ -217,7 +225,9 @@ The first use of the [thread-local stream](src/atomics/thread_random/state.rs)
 seeds its state through the standard library. The pinned TLS boundary
 reads and advances that thread's state once. The proof ties the returned
 word to that step and checks the mixer and the index selection. The
-[cold platform query](src/atomics/parallelism.rs) provides an optional
+[source audit](../docs/verus/trust-checks.md) checks the single TLS call and
+the recorded atomic and callback call sites in traversal and retry loops.
+The [cold platform query](src/atomics/parallelism.rs) provides an optional
 positive count within the padded layout limit on supported platforms.
 The checked constructors select one stripe when the query reports
 failure. Fixed storage, element traversal, and atomics allocate no

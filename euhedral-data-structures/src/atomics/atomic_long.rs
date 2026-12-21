@@ -18,6 +18,9 @@ use euhedral_weak_memory::atomic_weak::{
 #[cfg(verus_keep_ghost)]
 use vstd::wrapping::i64_specs::wrapping_add;
 
+#[cfg(verus_keep_ghost)]
+use super::verus::word::{append_retry, earlier_attempts_failed, read_from, retry_chain};
+
 verus! {
 
 broadcast use group_view_history;
@@ -35,9 +38,23 @@ impl<T> InvariantPredicate<(CellId, nat, T), AtomicPointsTo<T>> for WordInvarian
     }
 }
 
+/// The actual observation, callback operands, and outcome of one attempt.
+#[allow(dead_code, reason = "attempt fields are read only by proofs")]
+pub ghost struct RetryAttempt<T, W> {
+    pub before_load: ThreadView,
+    pub before_exchange: ThreadView,
+    pub after_exchange: ThreadView,
+    pub load: LoadWitness<W>,
+    pub previous: T,
+    pub next: T,
+    pub exchange: UpdateWitness<W>,
+    pub outcome: Result<W, W>,
+}
+
 /// The callback state and operands from the attempt that actually wrote the new word.
 #[allow(dead_code, reason = "receipt fields are read only by proofs")]
 pub ghost struct CallbackWitness<T, F> {
+    pub attempts: Seq<RetryAttempt<T, T>>,
     pub load: LoadWitness<T>,
     pub before_exchange: ThreadView,
     pub callback: F,
@@ -297,6 +314,20 @@ impl AtomicLong {
             failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
             forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input,), output),
+                load_order, failure_order, WEAK, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous, load_order),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous,
             receipt@.previous == previous,
             receipt@.next == next,
             receipt@.callback == update,
@@ -313,13 +344,20 @@ impl AtomicLong {
             ),
     {
         let mut callable = update;
+        let ghost entry = view@;
+        let ghost mut attempts = Seq::<RetryAttempt<i64, i64>>::empty();
         loop
             invariant
+                entry == old(view)@,
                 callable == update,
+                retry_chain(attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input,), output),
+                    load_order, failure_order, WEAK, entry, view@),
+                forall|i: int| 0 <= i < attempts.len() ==> (#[trigger] attempts[i]).outcome.is_err(),
                 load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
                 failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
                 forall|observed: i64| #[trigger] call_requires(update, (observed,)),
         {
+            let ghost before_load = view@;
             let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
             let ghost callback = callable;
             let next = callable(previous);
@@ -327,9 +365,19 @@ impl AtomicLong {
             let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
                 previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
             );
+            proof {
+                let attempt = RetryAttempt {
+                    before_load, before_exchange, after_exchange: view@,
+                    load, previous, next, exchange, outcome,
+                };
+                append_retry(attempts, attempt, self.location(),
+                    |value: i64| value, |input: i64, output: i64| call_ensures(update, (input,), output),
+                    load_order, failure_order, WEAK, entry);
+                attempts = attempts.push(attempt);
+            }
             if outcome.is_ok() {
                 return (previous, next, Ghost(CallbackWitness {
-                    load, before_exchange, callback, previous, next, exchange,
+                    attempts, load, before_exchange, callback, previous, next, exchange,
                 }));
             }
         }
@@ -349,6 +397,20 @@ impl AtomicLong {
             failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
             forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         ensures
+            receipt@.attempts.len() > 0,
+            retry_chain(receipt@.attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input, value), output),
+                load_order, failure_order, WEAK, old(view)@, final(view)@),
+            earlier_attempts_failed(receipt@.attempts),
+            receipt@.attempts.last().outcome == Ok(receipt@.previous),
+            receipt@.attempts.last().load == receipt@.load,
+            receipt@.attempts.last().exchange == receipt@.exchange,
+            receipt@.attempts.last().previous == receipt@.previous,
+            receipt@.attempts.last().next == receipt@.next,
+            receipt@.attempts.last().before_exchange == receipt@.before_exchange,
+            read_from(receipt@.load, self.location(), receipt@.attempts.last().before_load,
+                receipt@.before_exchange, receipt@.previous, load_order),
+            receipt@.load.0.hist().contains_timestamp(receipt@.load.1.timestamp),
+            receipt@.load.0.hist().value(receipt@.load.1.timestamp) == receipt@.previous,
             receipt@.previous == previous,
             receipt@.next == next,
             receipt@.callback == update,
@@ -365,13 +427,20 @@ impl AtomicLong {
             ),
     {
         let mut callable = update;
+        let ghost entry = view@;
+        let ghost mut attempts = Seq::<RetryAttempt<i64, i64>>::empty();
         loop
             invariant
+                entry == old(view)@,
                 callable == update,
+                retry_chain(attempts, self.location(), |value: i64| value, |input: i64, output: i64| call_ensures(update, (input, value), output),
+                    load_order, failure_order, WEAK, entry, view@),
+                forall|i: int| 0 <= i < attempts.len() ==> (#[trigger] attempts[i]).outcome.is_err(),
                 load_order matches Ordering::Acquire || load_order matches Ordering::SeqCst,
                 failure_order matches Ordering::Relaxed || failure_order matches Ordering::SeqCst,
                 forall|observed: i64| #[trigger] call_requires(update, (observed, value)),
         {
+            let ghost before_load = view@;
             let (previous, Ghost(load)) = self.load(load_order, Tracked(&mut *view));
             let ghost callback = callable;
             let next = callable(previous, value);
@@ -379,9 +448,19 @@ impl AtomicLong {
             let (outcome, Ghost(exchange)) = self.compare_exchange::<WEAK>(
                 previous, next, Ordering::SeqCst, failure_order, Tracked(&mut *view),
             );
+            proof {
+                let attempt = RetryAttempt {
+                    before_load, before_exchange, after_exchange: view@,
+                    load, previous, next, exchange, outcome,
+                };
+                append_retry(attempts, attempt, self.location(),
+                    |value: i64| value, |input: i64, output: i64| call_ensures(update, (input, value), output),
+                    load_order, failure_order, WEAK, entry);
+                attempts = attempts.push(attempt);
+            }
             if outcome.is_ok() {
                 return (previous, next, Ghost(CallbackWitness {
-                    load, before_exchange, callback, previous, next, exchange,
+                    attempts, load, before_exchange, callback, previous, next, exchange,
                 }));
             }
         }
