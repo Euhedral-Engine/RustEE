@@ -5,14 +5,18 @@ use core::sync::atomic::Ordering;
 
 use euhedral_weak_memory::atomic_weak::PAtomicWeakU64;
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 use vstd::prelude::*;
 
 use super::available_slots::AvailableSlots;
 #[cfg(verus_keep_ghost)]
-use super::available_slots::values::{PublishedValue, ValueOwner, initial_values, locations};
+pub(super) use super::available_slots::values::PublishedValue;
 #[cfg(verus_keep_ghost)]
-use super::available_slots::{CreditCall, CreditIssuer, CreditReceipt, PushAdmission, SlotLease};
+use super::available_slots::values::{ValueOwner, initial_values, locations};
+#[cfg(verus_keep_ghost)]
+pub(super) use super::available_slots::{
+    CreditCall, CreditIssuer, PushAdmission, SlotLease, SlotReturn,
+};
 use crate::pool::banked_lifo::StorageError;
 
 verus! {
@@ -55,6 +59,42 @@ impl ValueSlots {
 
     pub(super) closed spec fn credit_ns(&self) -> int {
         self.admission.credit_ns()
+    }
+
+    /// Gives the return path the exact lease after acquiring a published value.
+    pub(super) proof fn lease_for_return(
+        &self, idx: u32, tracked value: PublishedValue, view: ThreadView,
+    ) -> (tracked lease: SlotLease)
+        requires self.published(idx, value), view.contains(value.view),
+        ensures
+            lease == value.lease,
+            self.owns(idx, lease),
+            lease.value_owner().seen(view),
+            view.contains(lease.released_view()),
+    {
+        value.lease.value_owner().seen_after(value.view, view);
+        ThreadView::contains_trans(view, value.view, value.lease.released_view());
+        value.lease
+    }
+
+    /// Relates a newly acquired lease to an earlier return of the same slot.
+    pub(super) proof fn acquire_covers_return(
+        tracked &self,
+        idx: u32,
+        tracked lease: &SlotLease,
+        tracked returned: &SlotReturn,
+        bitmap_ns: int,
+    )
+        requires
+            self.well_formed(bitmap_ns),
+            self.owns(idx, *lease),
+            returned.publication.instance_id() == self.identity(),
+            returned.publication.element().0 == idx,
+        ensures
+            lease.released_at() >= returned.publication.element().1.0,
+            lease.released_view().contains(returned.publication.element().1.1),
+    {
+        self.admission.acquire_covers_return(lease, &returned.publication, bitmap_ns);
     }
 
     pub(super) proof fn issue(
@@ -154,6 +194,7 @@ impl ValueSlots {
     }
 
     #[inline]
+    #[verus_spec(result => ensures result == self.capacity())]
     pub(super) fn len(&self) -> usize {
         self.values.len()
     }
@@ -246,18 +287,24 @@ impl ValueSlots {
     }
 
     #[inline]
-    #[allow(clippy::unused_unit, reason = "the proof returns the credit receipt")]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the credit and publication receipts"
+    )]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(bitmap_ns): Ghost<int>,
             Tracked(lease): Tracked<SlotLease>, Tracked(call): Tracked<CreditCall>
-            -> returned: Tracked<CreditReceipt>
+            -> returned: Tracked<SlotReturn>
         requires self.well_formed(bitmap_ns), self.owns(idx, lease),
             lease.value_owner().seen(old(vs)@), old(vs)@.contains(lease.released_view()),
             call.instance_id() == self.identity(), call.value() == Some(idx as nat),
         ensures
-            returned@.instance_id() == self.identity(),
-            returned@.element().0 == call.key(),
-            returned@.element().2.returned_slot == Some(idx as nat),
+            returned@.receipt.instance_id() == self.identity(),
+            returned@.receipt.element().0 == call.key(),
+            returned@.receipt.element().2.returned_slot == Some(idx as nat),
+            returned@.publication.instance_id() == self.identity(),
+            returned@.publication.element().0 == idx,
+            returned@.publication.element().1.1.contains(old(vs)@),
             final(vs)@.contains(old(vs)@),
         no_unwind
     )]
@@ -265,8 +312,7 @@ impl ValueSlots {
         proof_decl! { let tracked returned; }
         proof_with! { Tracked(vs), Ghost(bitmap_ns), Tracked(lease), Tracked(call) => Tracked(returned) }
         self.admission.release(idx);
-        proof_decl! { let tracked receipt = returned.receipt; }
-        proof_with! { |= Tracked(receipt) }
+        proof_with! { |= Tracked(returned) }
         ()
     }
 }
