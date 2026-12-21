@@ -784,9 +784,11 @@ pub(super) proof fn directory_entry(
     epochs: Seq<Epoch>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int,
     budget: InstanceId, limit: int, backing: InstanceId, id: usize,
 )
-    requires directory(epochs, keys, ns, refs_ns, budget, limit, backing), id < epochs.len(),
+    requires
+        directory(epochs, keys, ns, refs_ns, budget, limit, backing),
+        id < epochs.len() || keys.dom().contains(id as nat),
     ensures
-        keys.dom().contains(id as nat), keys[id as nat] == epochs[id as int].key(),
+        id < epochs.len(), keys.dom().contains(id as nat), keys[id as nat] == epochs[id as int].key(),
         epochs[id as int].wf(), !epochs[id as int].permanent(), epochs[id as int].key().is_epoch,
         epochs[id as int].namespace() == ns, epochs[id as int].ref_count().namespace() == refs_ns,
         epochs[id as int].ref_count().key().1 == budget, epochs[id as int].ref_count().key().2 == limit,

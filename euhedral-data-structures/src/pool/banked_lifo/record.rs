@@ -174,6 +174,18 @@ pub(super) closed spec fn directory(
     }
 }
 
+pub(super) proof fn directory_entry(
+    records: Seq<Record>, keys: Map<nat, MetadataKey>, ns: (int, int, int),
+    budget: (InstanceId, int), backing: InstanceId, id: usize,
+)
+    requires directory(records, keys, ns.0, ns.1, ns.2, budget, backing), id < records.len(),
+    ensures
+        keys.dom().contains(id as nat), keys[id as nat] == records[id as int].key(),
+        records[id as int].wf(), records[id as int].key().budget == budget,
+        records[id as int].ref_count().namespace() == ns.1,
+        records[id as int].ref_count().backing_id() == backing,
+{}
+
 } // verus!
 
 #[verus_verify]
