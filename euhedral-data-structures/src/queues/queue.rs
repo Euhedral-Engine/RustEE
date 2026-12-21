@@ -131,11 +131,20 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     /// Creates an unbounded queue and its initial producer and consumer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     pub fn new_with_handles(chunk_size: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         Self::with_pool_and_handles(chunk_size, 0)
     }
 
     /// Creates an unbounded queue with chunk reuse and its initial handles.
+    ///
+    /// # Panics
+    ///
+    /// Panics if rounding `max_pooled_chunks` up to a power of two would overflow, such as with
+    /// `usize::MAX`, or if the chunk or pool storage exceeds `isize::MAX` bytes.
     pub fn with_pool_and_handles(
         chunk_size: usize,
         max_pooled_chunks: usize,
@@ -144,6 +153,11 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> Queue<T, P, C, S> {
     }
 
     /// Creates a bounded queue and its initial handles.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `1 <= capacity < MAX_SIZE` (`1 << 30`), or if the chunk's slot allocation
+    /// exceeds `isize::MAX` bytes.
     pub fn bounded_with_handles(capacity: usize) -> (Self, Producer<T, P, S>, Consumer<T, C, S>) {
         Self::from_core_with_handles(Core::bounded(capacity))
     }

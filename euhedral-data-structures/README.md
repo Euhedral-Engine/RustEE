@@ -25,7 +25,7 @@ Padded atomics, queues, sync cells and plain collections for RustEE.
 
 A queue hands out **role handles**, so the whole public API is safe:
 
-- A **`Single`** role has at most one live handle at a time, and its methods take `&mut self`.
+- A **`Single`** role has at most one live handle at a time. Its handle uses `&mut self` to produce or consume items.
   `try_producer` and `try_consumer` return `None` while that role is held. Dropping its handle makes it available again.
 - A **`Multi`** role's `producer` or `consumer` returns a cloneable handle that may be used from many threads at once.
 

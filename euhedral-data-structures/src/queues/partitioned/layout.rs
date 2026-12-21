@@ -538,7 +538,9 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     ///
     /// # Panics
     ///
-    /// Panics if `partitions` is zero.
+    /// Panics if `partitions` is zero or rounding `max_pooled_chunks` up to a power of two
+    /// would overflow, such as with `usize::MAX`. The partition, handle, chunk, and pool storage
+    /// allocations must each fit within `isize::MAX` bytes.
     #[verus_spec(roles =>
         with -> histories: Tracked<InitialHistories<T, P, C, S>>
         requires partitions > 0,
@@ -562,7 +564,8 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     ///
     /// # Panics
     ///
-    /// Panics if `partitions` is zero.
+    /// Panics if `partitions` is zero or a partition, handle, or chunk storage allocation
+    /// exceeds `isize::MAX` bytes.
     #[verus_spec(roles =>
         with -> histories: Tracked<InitialHistories<T, P, C, S>>
         requires partitions > 0,
@@ -582,6 +585,10 @@ impl<T, P: Role, C: Role, S: SlotStorage<T>> PartitionedQueue<T, P, C, S> {
     }
 
     /// Creates one partition and issues its initial handles.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the chunk's slot allocation exceeds `isize::MAX` bytes.
     #[verus_spec(roles =>
         with -> histories: Tracked<InitialHistories<T, P, C, S>>
         ensures
