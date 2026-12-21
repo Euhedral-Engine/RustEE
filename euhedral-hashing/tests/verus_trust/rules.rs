@@ -1425,6 +1425,79 @@ fn one_pointer_effect(tokens: &[Token], method: &str, effect: &str) -> bool {
     })
 }
 
+pub(super) fn prefix_fill_source_problems(
+    path: &str,
+    source: &str,
+    tokens: &[Token],
+) -> Vec<(usize, String)> {
+    let native: &[(&[Token], &str, &str)] = match path {
+        "euhedral-data-structures/src/queues/core.rs" => &[
+            (
+                tokens,
+                "sp_fill",
+                "0b16fd7997bda7de990bb610dc530b060e3054c347e1aadab3b025f21cbed7a8",
+            ),
+            (
+                tokens,
+                "mp_fill",
+                "9ecbf657734d07a60543ade8db91368a6ac160dbaaf7236c36d421668a756292",
+            ),
+            (
+                tokens,
+                "mp_reserve",
+                "bcab84e3a54808bd168d72213dcf10e3f342d9c1ffc504663b57164c3522026d",
+            ),
+        ],
+        "euhedral-data-structures/src/queues/queue.rs" => &[
+            (
+                unique_item_body(
+                    tokens,
+                    "impl<T, S: SlotStorage<T>> Producer<T, Single, S> {",
+                )
+                .unwrap_or(&[]),
+                "fill",
+                "cb6c4096c7c938d9d788d819951c90ce5b64178204be3cdce6f8b66782de5432",
+            ),
+            (
+                unique_item_body(tokens, "impl<T, S: SlotStorage<T>> Producer<T, Multi, S> {")
+                    .unwrap_or(&[]),
+                "fill",
+                "cdcddc5bce099e4738681a1c5ef0ef10c59ef1ab58c80b6fddc5d8ceb3617390",
+            ),
+        ],
+        _ => return Vec::new(),
+    };
+    let lines: Vec<_> = source.lines().collect();
+    native
+        .iter()
+        .filter_map(|(tokens, method, pin)| {
+            if native_method_sha(&lines, tokens, method).as_deref() == Some(*pin) {
+                None
+            } else {
+                Some((
+                    1,
+                    format!("vector prefix fill: {method} differs from the audited source"),
+                ))
+            }
+        })
+        .collect()
+}
+
+fn native_method_sha(lines: &[&str], tokens: &[Token], method: &str) -> Option<String> {
+    let mut declarations = tokens
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0].text == "fn" && pair[1].text == method);
+    let (head, _) = declarations.next()?;
+    if declarations.next().is_some() {
+        return None;
+    }
+    let open = (head + 2..tokens.len()).find(|&at| tokens[at].text == "{")?;
+    let end = tokens.get(close_of(tokens, open))?.line;
+    let source = lines.get(tokens[head].line - 1..end)?.join("\n");
+    Some(super::sha256::sha256(source.as_bytes()))
+}
+
 fn required_effects(
     tokens: &[Token],
     methods: &[(&str, &str)],
@@ -1728,6 +1801,7 @@ fn allows_collection_prophecy(path: &str, tokens: &[Token], start: usize) -> boo
         "queues/partition_traversal.rs" => &["future_partitions", "ready"],
         "queues/partitioned/drains.rs" => &["future_partitions", "ready", "callbacks_ready"],
         "queues/plain_queue.rs" => &["delivered_prefix", "observed_drain"],
+        "queues/vec_prefix.rs" => &["restored"],
         "queues/plain_queue/callbacks.rs" => &["ready"],
         "queues/plain_queue/callbacks/invocation.rs" => {
             &["consume_ready", "stop_ready", "stop_observation"]

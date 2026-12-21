@@ -10,6 +10,7 @@ pub mod queue;
 pub mod queue_utils;
 mod role_access;
 mod sp_access;
+mod vec_prefix;
 #[cfg(verus_keep_ghost)]
 mod verus;
 #[cfg(verus_keep_ghost)]
