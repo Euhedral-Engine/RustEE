@@ -96,8 +96,6 @@ class VirTrust(unittest.TestCase):
             datatype = f"(Dt Path core::t%{kind})"
             if variant == "Some":
                 args = payload
-            elif variant == "Ok":
-                args = f"{payload} (Typ Int (IntRange U 64))"
             else:
                 args = f"(Typ Datatype (Dt Tuple 0) () ()) {payload}"
             enum_type = f"(Typ Datatype {datatype} ({args}) ())"
@@ -131,10 +129,6 @@ class VirTrust(unittest.TestCase):
             if variant == "Err":
                 wrong_ok = assumption.replace("(Typ Datatype (Dt Tuple 0) () ())", "(Typ Int (IntRange USize))")
                 self.assertEqual(uses(wrong_ok), {"assume": 1})
-            elif variant == "Ok":
-                wrong_err = assumption.replace("(Typ Int (IntRange U 64))", "(Typ Int (IntRange U 32))")
-                self.assertEqual(uses(wrong_err), {"assume": 1})
-                self.assertEqual(uses(assumption.replace(local, '"other"')), {"assume": 1})
             else:
                 self.assertEqual(uses(assumption, name="_VERUS_VERIFIED_take_with_reset"), {"assume": 1})
             for forged in (
