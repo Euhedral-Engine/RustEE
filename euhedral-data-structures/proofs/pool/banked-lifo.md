@@ -313,7 +313,7 @@ checks decoding, state bounds, and the reserved sentinel at full logical
 capacity. The 64-bit row layout has a monotone bounded lookup when the
 count and snapshot ID exceed the widths of the ordinary packed layout.
 
-The [physical tagged head](../../src/pool/banked_lifo/tagged.rs) checks
+The [physical tagged head](../../src/pool/banked_lifo/tagged/selector.rs) checks
 the actual Acquire observations and strong acquire-release CAS. It
 bounds the index of every recorded head word, distinguishes a historical
 observation from a latest RMW, and identifies the most recent word a
@@ -368,7 +368,7 @@ of that mark and the acquired publication view to the cohort boundary.
 The bounded link walk records the actual relaxed read at each visited
 index. A caller with ownership of the frozen chain and its publication
 view can prove the walk returns that chain's exact order and length.
-The [first cohort CAS](../../src/pool/banked_lifo/tagged.rs) checks that
+The [first cohort CAS](../../src/pool/banked_lifo/tagged/cohort_start.rs) checks that
 walk against the still-owned frozen chain and moves its exact authorities
 to shared cohort custody. An invalid speculative walk confirms the root
 with an AcqRel RMW. The ownership proof rules out a miss while the root

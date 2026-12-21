@@ -1,0 +1,428 @@
+// verus: proven
+//! Physical tagged selector observations and guarded mutations.
+
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::chain::{ChainEdit, ChainEditResult, OwnedChain, publication_in};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::gate_model::publish_bank;
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::tags::{
+    self, DependentRead, FrozenObservation, Generations, HeadMark, LatestSample, MarkObservation,
+    ReadGuard, TaggedMutation,
+};
+#[cfg(verus_keep_ghost)]
+use super::super::trusted::{Activation, StampLog};
+#[cfg(verus_keep_ghost)]
+use super::super::word::{COHORT, FROZEN};
+use super::TaggedHead;
+#[cfg(verus_keep_ghost)]
+use super::{
+    Recent, bank_of, generations, in_range, known_bank, register_top, same_bank, tag, valid_step,
+};
+#[cfg(verus_keep_ghost)]
+use crate::pool::trusted::history::{advance, last_is_unique, last_of};
+use core::sync::atomic::Ordering;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::*;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
+use vstd::open_atomic_invariant;
+use vstd::prelude::*;
+
+verus! {
+
+broadcast use group_view_history;
+
+impl TaggedHead {
+    proof fn guarded_generation(
+        tracked &self,
+        tracked guard: &ReadGuard<'_>,
+        tracked recent: &Recent,
+        tracked ledger: &StampLog::ledger,
+        point: AtomicPointsTo<u64>,
+        before: ThreadView,
+        after: ThreadView,
+        at: nat,
+        last: nat,
+    )
+        requires
+            self.wf(),
+            self.valid_guard(*guard, before),
+            point.loc() == self.loc(),
+            tags::valid(ledger.value(), point.hist(), last, generations(*recent)),
+            ledger.instance_id() == self.history_id(),
+            known_bank(recent.0, self.banks().0),
+            known_bank(recent.1, self.banks().1),
+            point.hist().contains_timestamp(at),
+            load_timestamp_in_view(point, before, after, at),
+            ledger.value().marks[at].generation.is_some(),
+            tags::active_key(ledger.value().marks[at]).0 == guard.bank,
+        ensures
+            ledger.value().marks[at].generation == Some(guard.lease.element().0),
+    {
+        let bank = guard.bank;
+        let mark = ledger.value().marks[at];
+        let key = tags::active_key(mark);
+        let held = guard.lease.element();
+        let tracked model = if bank == 0 { &self.models.borrow().0 } else { &self.models.borrow().1 };
+        let tracked publications = if bank == 0 { &recent.0 } else { &recent.1 };
+        let tracked latest = publications.0.tracked_borrow();
+        let known = generations(*recent);
+        assert(ledger.value().marks.dom().contains(at));
+        assert(ledger.value().issued.dom().contains(key));
+        assert(tags::bounded_stamp(key, ledger.value().marks[last], known));
+        model.reader_publication(held, latest.element(), guard.lease, latest);
+        if key.1 < held.0 {
+            if latest.element() == held.0 {
+                let tracked previous = publications.1.tracked_borrow();
+                assert(key.1 <= previous.element() < held.0);
+                model.reader_publication(held, previous.element(), guard.lease, previous);
+            }
+            assert(held.1.is_some() && key.1 <= held.1.unwrap());
+            let tracked sealed = guard.retired.tracked_borrow();
+            point.get_timestamp_loc(sealed.point, before);
+            assert(sealed.time() <= at);
+            self.stamp_log.borrow().observed(sealed.time(), sealed.mark(), ledger, &sealed.stamp);
+            assert(tags::after_retirement(sealed.mark(), mark));
+        }
+    }
+
+    proof fn matches_dependent_read(
+        tracked &self,
+        tracked dependency: &DependentRead<'_>,
+        tracked permit: &Activation,
+        tracked ledger: &StampLog::ledger,
+        before: AtomicPointsTo<u64>,
+        last: nat,
+        known: Generations,
+    )
+        requires
+            self.wf(),
+            self.valid_dependency(before.hist().value(last), *dependency),
+            permit.instance_id() == bank_of(self.banks(), before.hist().value(last)),
+            permit.value().1,
+            ledger.instance_id() == self.history_id(),
+            tags::valid(ledger.value(), before.hist(), last, known),
+            ledger.value().marks[last].generation == Some(permit.value().0),
+        ensures
+            ledger.value().marks[last] == dependency.observation.element().1,
+    {
+        let (time, read) = dependency.observation.element();
+        let current = ledger.value().marks[last];
+        self.stamp_log.borrow().observed(time, read, ledger, &dependency.observation);
+        let bank = tag(current.word) & 1;
+        let tracked model = if bank == 0 { &self.models.borrow().0 } else { &self.models.borrow().1 };
+        model.reader_incarnation(dependency.lease.element(), permit.value().0, dependency.lease, permit);
+        tags::reuse_same_stamp(ledger.value(), before.hist(), last, known, time, last);
+    }
+}
+
+} // verus!
+
+#[verus_verify]
+impl TaggedHead {
+    #[inline]
+    #[verus_spec(word =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(guard): Tracked<Option<ReadGuard<'_>>>
+            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, MarkObservation)>
+        requires self.wf(), guard.is_some() ==> self.valid_guard(guard.unwrap(), old(vs)@),
+        ensures ({
+            let observation = receipt@.0;
+            let mark = receipt@.1.element().1;
+            &&& in_range(word, self.capacity())
+            &&& final(vs)@.contains(old(vs)@)
+            &&& observation@.0.loc() == self.loc()
+            &&& observation@.1.order == Ordering::Acquire
+            &&& load_acquire(observation@.0, old(vs)@, final(vs)@, word, observation@.1.timestamp, observation@.1.message_view)
+            &&& receipt@.1.instance_id() == self.history_id()
+            &&& receipt@.1.element().0 == observation@.1.timestamp
+            &&& mark.word == word
+            &&& mark.revision <= observation@.1.timestamp
+            &&& mark.generation.is_some() == (tag(word) < FROZEN)
+            &&& mark.cohort_view.is_some() == (tag(word) == COHORT)
+            &&& mark.carries_links(final(vs)@)
+            &&& publication_in(self.directory(), word as u32, mark.successor)
+            &&& guard.is_some() && tag(word) < FROZEN && tag(word) & 1 == guard.unwrap().bank
+                ==> mark.generation == Some(guard.unwrap().lease.element().0)
+        }),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn load(&self) -> u64 {
+        proof_decl! {
+            let ghost point;
+            let ghost sample;
+            let tracked stamp;
+        }
+        let word = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked ((pt, (((_, recent), ledger), _)), _) = &contents;
+                let ghost before = vs@;
+                let (word, Ghost(event)) = self.atomic.load(
+                    Ordering::Acquire, Tracked(vs), Tracked(pt),
+                );
+                result = word;
+                proof {
+                    point = *pt;
+                    sample = event;
+                    let mark = ledger.value().marks[event.timestamp];
+                    mark.preserve_links(event.message_view, vs@);
+                    stamp = self.stamp_log.borrow().observe(event.timestamp, mark, ledger);
+                    if let Some(guard) = &guard {
+                        if mark.generation.is_some() && tags::active_key(mark).0 == guard.bank {
+                            let last = last_of(*pt, self.invariant@.constant().1);
+                            self.guarded_generation(guard, recent, ledger, *pt, before, vs@, event.timestamp, last);
+                        }
+                    }
+                }
+            });
+            result
+        }};
+        proof_with! { |= Tracked((Ghost((point, sample)), stamp)) }
+        word
+    }
+
+    #[inline]
+    #[verus_spec(word =>
+        with Tracked(vs): Tracked<&mut ViewSeen>
+            -> observation: Tracked<LatestSample>
+        requires self.wf(),
+        ensures
+            in_range(word, self.capacity()),
+            final(vs)@.contains(old(vs)@),
+            observation@.witnessed(self.loc(), self.history_id(), word, old(vs)@, final(vs)@),
+            self.observes(word, observation@.stamp, final(vs)@),
+            observation@.stamp.element().1.cohort_view.is_some() == (tag(word) == COHORT),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn sample(&self) -> u64 {
+        proof_decl! {
+            let tracked observation;
+        }
+        let word = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked ((mut pt, ((design, mut ledger), stored)), cohort) = contents;
+                let ghost before = pt;
+                let (word, Ghost(step)) = self.atomic.fetch_or(
+                    0, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
+                );
+                result = word;
+                proof {
+                    let first = self.invariant@.constant().1;
+                    let last = last_of(before, first);
+                    assert(word | 0u64 == word) by (bit_vector);
+                    advance(before, pt, first, last, word, word, step);
+                    last_is_unique(pt, first, last + 1);
+                    let previous = ledger.value();
+                    let mark = previous.marks[last];
+                    let known = generations(design.1);
+                    ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                    mark.preserve_links(step.load_message_view, step.store_message_view);
+                    if stored.value().is_some() {
+                        stored.value().unwrap().preserve_view(self.directory(), step.load_message_view, step.store_message_view);
+                    }
+                    tags::append_valid(previous, before.hist(), last, known, mark, step.store_message_view, known, false);
+                    register_top(self.directory(), previous, last + 1, mark, false);
+                    self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, false), &mut ledger);
+                    let tracked stamp = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
+                    mark.preserve_links(step.store_message_view, vs@);
+                    observation = LatestSample { stamp, before, after: pt, update: step };
+                    contents = ((pt, ((design, ledger), stored)), cohort);
+                }
+            });
+            result
+        }};
+        proof_with! { |= Tracked(observation) }
+        word
+    }
+
+    #[inline]
+    #[verus_spec(result =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(input): Tracked<Option<Activation>>,
+            Tracked(dependency): Tracked<Option<DependentRead<'_>>>, Tracked(edit): Tracked<ChainEdit>
+            -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData, HeadMark)>, Option<Activation>, Option<FrozenObservation>, ChainEditResult, Option<TaggedMutation>)>
+        requires
+            self.wf(),
+            in_range(new, self.capacity()),
+            valid_step(self.banks(), expected, new, input),
+            dependency.is_some() ==> self.valid_dependency(expected, dependency.unwrap()),
+            edit.valid(self.directory(), old(vs)@, expected as u32, new as u32,
+                if dependency.is_some() { dependency.unwrap().observation.element().1.successor } else { None }),
+        ensures ({
+            let observation = receipt@.0;
+            let returned = receipt@.1;
+            let frozen = receipt@.2;
+            let edited = receipt@.3;
+            let mutation = receipt@.4;
+            &&& mutation.is_some() == result.is_ok()
+            &&& frozen.is_some() == (result.is_ok() && tag(new) == FROZEN)
+            &&& observation@.0.loc() == self.loc()
+            &&& observation@.1.loc() == self.loc()
+            &&& final(vs)@.contains(old(vs)@)
+            &&& match result {
+                Ok(loaded) => {
+                    let change = mutation.unwrap();
+                    &&& change.during(self.loc(), self.history_id(), old(vs)@, final(vs)@)
+                    &&& change.event == observation@.2
+                    &&& change.previous.element().1 == observation@.3
+                    &&& change.published.element().1.word == new
+                    &&& (match edit {
+                        ChainEdit::Push(owner) => change.published.element().1.successor == Some(owner.publication()),
+                        _ => true,
+                    })
+                    &&& edited.describes(edit, true, expected as u32, self.directory(), observation@.2.store_message_view)
+                    &&& loaded == expected
+                    &&& observation@.3.word == expected
+                    &&& dependency.is_some() ==> observation@.3 == dependency.unwrap().observation.element().1
+                    &&& observation@.0.hist().is_max_timestamp(observation@.2.load_timestamp)
+                    &&& observation@.1.hist().is_max_timestamp(observation@.2.load_timestamp + 1)
+                    &&& update_success(observation@.0, observation@.1, old(vs)@, final(vs)@, expected, new, Ordering::AcqRel, observation@.2)
+                    &&& (returned.is_some() <==> tag(new) == FROZEN)
+                    &&& returned.is_some() ==> returned.unwrap().instance_id() == bank_of(self.banks(), expected)
+                        && returned.unwrap().value().1
+                    &&& frozen.is_some() ==> {
+                        let frozen = frozen.unwrap();
+                        &&& frozen.stamp.instance_id() == self.history_id()
+                        &&& frozen.point.loc() == self.loc()
+                        &&& frozen.seen(final(vs)@)
+                        &&& frozen.time() == observation@.2.load_timestamp + 1
+                        &&& frozen.mark().retirement == Some((tag(expected) & 1, returned.unwrap().value().0))
+                    }
+                },
+                Err(actual) => {
+                    &&& edited.describes(edit, false, expected as u32, self.directory(), final(vs)@)
+                    &&& actual != expected
+                    &&& in_range(actual, self.capacity())
+                    &&& update_fail(observation@.0, observation@.1, old(vs)@, final(vs)@, actual, Ordering::Acquire, observation@.2)
+                    &&& returned == input
+                },
+            }
+        }),
+        opens_invariants [self.namespace()]
+        no_unwind
+    )]
+    pub(in crate::pool::banked_lifo) fn replace(
+        &self,
+        expected: u64,
+        new: u64,
+    ) -> Result<u64, u64> {
+        proof_decl! {
+            let ghost prior;
+            let ghost post;
+            let ghost event;
+            let ghost previous_mark;
+            let tracked returned;
+            let tracked frozen;
+            let tracked edited;
+            let tracked mutation;
+        }
+        let result = verus_exec_expr! {{
+            let result;
+            open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
+                let tracked ((mut pt, (((mut permit, mut recent), mut ledger), mut stored)), cohort) = contents;
+                let ghost before = pt;
+                let ghost caller = vs@;
+                let (out, Ghost(step)) = self.atomic.compare_exchange(
+                    expected, new, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut pt),
+                );
+                result = out;
+                proof {
+                    let first = self.invariant@.constant().1;
+                    let last = last_of(before, first);
+                    previous_mark = ledger.value().marks[last];
+                    if out.is_ok() {
+                        if let Some(dependency) = &dependency {
+                            self.matches_dependent_read(dependency, permit.tracked_borrow(),
+                                &ledger, before, last, generations(recent));
+                        }
+                        advance(before, pt, first, last, expected, new, step);
+                        last_is_unique(pt, first, last + 1);
+                        let old_known = generations(recent);
+                        let previous = ledger.value();
+                        if tag(new) == FROZEN {
+                            returned = permit;
+                            permit = None;
+                        } else if tag(expected) == FROZEN && tag(new) < FROZEN {
+                            let tracked activation = input.tracked_unwrap();
+                            let new_tag = tag(new);
+                            assert(new_tag < 2);
+                            assert(new_tag & 1 == new_tag) by (bit_vector) requires new_tag < 2,;
+                            if new_tag == 0 {
+                                let tracked (active, published) = publish_bank(
+                                    &self.models.borrow().0, &recent.0.0, activation,
+                                );
+                                permit = Some(active);
+                                recent.0 = (Some(published), recent.0.0);
+                            } else {
+                                let tracked (active, published) = publish_bank(
+                                    &self.models.borrow().1, &recent.1.0, activation,
+                                );
+                                permit = Some(active);
+                                recent.1 = (Some(published), recent.1.0);
+                            }
+                            returned = None;
+                        } else {
+                            returned = None;
+                        }
+                        ThreadView::contains_strict_contains(step.store_message_view, step.load_message_view);
+                        let shape = stored.value().unwrap();
+                        shape.preserve_view(self.directory(), step.load_message_view, step.store_message_view);
+                        let tracked owners = self.chain_storage.borrow().take(shape, &mut stored);
+                        let tracked chain = OwnedChain { order: shape.order, owners };
+                        let tracked (applied, effect) = chain.apply(
+                            edit, self.directory(), caller, step.store_message_view, new as u32,
+                        );
+                        let successor = applied.top_publication();
+                        applied.publish_top(self.directory(), step.store_message_view);
+                        self.chain_storage.borrow().put(applied, &mut stored, applied.owners);
+                        edited = effect;
+                        let mark = HeadMark {
+                            word: new,
+                            generation: if tag(new) < FROZEN { Some(permit.unwrap().value().0) } else { None },
+                            revision: last + 1,
+                            successor,
+                            cohort_view: if tag(new) == COHORT { Some(step.store_message_view) } else { None },
+                            retirement: if tag(new) == FROZEN {
+                                Some((tag(expected) & 1, previous_mark.generation.unwrap()))
+                            } else {
+                                None
+                            },
+                        };
+                        ThreadView::contains_refl(step.store_message_view);
+                        let known = generations(recent);
+                        tags::new_stamp(previous, before.hist(), last, old_known, mark, known);
+                        tags::append_valid(previous, before.hist(), last, old_known, mark, step.store_message_view, known, true);
+                        register_top(self.directory(), previous, last + 1, mark, true);
+                        let tracked observed = self.stamp_log.borrow().observe(last, previous_mark, &ledger);
+                        self.stamp_log.borrow().append(tags::append(previous, last + 1, mark, true), &mut ledger);
+                        let tracked published = self.stamp_log.borrow().observe(last + 1, mark, &ledger);
+                        mutation = Some(TaggedMutation {
+                            previous: observed, published: published.clone(), before, after: pt,
+                            event: step, entered: caller, exited: vs@,
+                        });
+                        if tag(new) == FROZEN {
+                            frozen = Some(FrozenObservation { stamp: published, point: pt });
+                        } else {
+                            frozen = None;
+                        }
+                    } else {
+                        returned = input;
+                        frozen = None;
+                        edited = ChainEditResult::lost(edit);
+                        mutation = None;
+                    }
+                    prior = before;
+                    post = pt;
+                    event = step;
+                    contents = ((pt, (((permit, recent), ledger), stored)), cohort);
+                }
+            });
+            result
+        }};
+        proof_with! { |= Tracked((Ghost((prior, post, event, previous_mark)), returned, frozen, edited, mutation)) }
+        result
+    }
+}
