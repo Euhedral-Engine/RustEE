@@ -221,14 +221,19 @@ Each receipt ties the Relaxed RMW to the allocator's shared revision
 and exact occupied IDs. The word's inventory position follows its atomic
 timestamp, so an earlier receipt cannot account for a later transition.
 Successful AcqRel claims and Release returns advance the common revision
-at their bit transitions. A successful claim
-acquires the view published when its bit most recently became free.
+at their bit transitions and return authenticated revision receipts.
+A successful claim acquires the view published when its bit most
+recently became free. Each physical word operation opens only its bitmap
+word and shared inventory invariants. Callers invoke the enclosing scan and
+return outside open invariants because the standard library specifications
+for indexing and trailing-zero counting leave their invariant masks open.
 
 A sweep that stays at one revision proves that every ID in the requested
 prefix was occupied at that revision. A sweep that spans revisions
 identifies the earlier and later observations and the physical bit
-transition recorded at the later revision. A zero-length prefix uses the
-initial inventory. The stack still needs to compose those receipts with
+transition recorded at the later revision. The transition identifies its
+physical word in the allocator directory and can fall anywhere within
+the allocator's capacity. A zero-length prefix uses the initial inventory. The stack still needs to compose those receipts with
 its record and epoch charges to establish progress across prefix misses.
 
 Verus checks the [live bank counter](../../src/pool/banked_lifo/gate.rs)

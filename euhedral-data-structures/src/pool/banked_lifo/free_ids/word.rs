@@ -27,7 +27,7 @@ use super::super::trusted::id_model::{
 };
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::inventory::{
-    InventoryChange, InventorySample, Revision, bitmap_inventory, occupied_in_word,
+    InventoryChange, InventorySample, bitmap_inventory, occupied_in_word,
 };
 #[cfg(verus_keep_ghost)]
 use super::super::trusted::metadata::MetadataVacancy;
@@ -134,6 +134,8 @@ impl FreeWord {
         &&& inventory.id() == self.inventory_id()
         &&& inventory.capacity() == self.inventory_capacity()
         &&& inventory.namespace() != self.namespace()
+        &&& self.word_index() < inventory.locations().len()
+        &&& inventory.locations()[self.word_index() as int] == self.loc()
     }
 
     pub(super) closed spec fn namespace(&self) -> int {
@@ -148,15 +150,15 @@ impl FreeWord {
     #[verus_spec(word =>
         with Ghost(ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>, Ghost(keys): Ghost<Keys>,
             Tracked(zeroes): Tracked<Map<u32, MetadataVacancy>>, Ghost(start): Ghost<InstanceId>,
-            Tracked(inventory): Tracked<&Inventory>, Tracked(bitmap): Tracked<InventoryWord>, Ghost(index): Ghost<nat>
+            Tracked(inventory): Tracked<&bitmap_inventory::Instance>, Tracked(bitmap): Tracked<InventoryWord>, Ghost(index): Ghost<nat>
             -> installed: Tracked<ViewSeen>
         requires initial_zeroes(keys, zeroes, bits, initial@),
-            inventory.valid(), inventory.namespace() != ns,
             index < ceil_words(inventory.capacity()), bits == prefix_mask(inventory.capacity(), index),
             bitmap.instance_id() == inventory.id(), bitmap.key() == index, bitmap.value() == (None, bits, 0nat),
         ensures word.wf(), word.allowed() == bits, word.namespace() == ns,
             word.keys() == keys, word.start_id() == start, installed@@.contains(initial@),
-            word.matches_inventory(inventory), word.word_index() == index,
+            word.inventory_id() == inventory.id(), word.inventory_capacity() == inventory.capacity(),
+            word.word_index() == index,
     )]
     #[inline]
     pub(super) fn new(bits: u64) -> Self {
@@ -246,6 +248,8 @@ impl FreeWord {
             &&& update_success(evidence.0, evidence.1, old(vs)@, final(vs)@, bits, bits, Ordering::Relaxed, evidence.2)
             &&& seen@.2.instance_id() == inventory.id()
             &&& seen@.2.key() == seen@.2.value().revision && seen@.2.value().valid()
+            &&& seen@.2.value().change.is_some() ==>
+                seen@.2.value().change.unwrap().registered(inventory.capacity(), inventory.locations())
             &&& occupied_in_word(seen@.2.value().occupied, inventory.capacity(), self.word_index(), bits)
             &&& previous.is_some() ==> {
                 let prior = previous.unwrap();
@@ -295,13 +299,16 @@ impl FreeWord {
             Tracked(inventory): Tracked<&Inventory>
             -> receipt: Tracked<(
                 Option<IdLease>, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>,
-                Option<MetadataVacancy>, Ghost<Option<Revision>>,
+                Option<MetadataVacancy>, Option<bitmap_inventory::samples>,
             )>
         requires self.wf(), self.matches_inventory(inventory),
             bit < 64, has_bit(expected, bit), ready.instance_id() == self.start_id(),
         ensures
             final(vs)@.contains(old(vs)@),
             receipt@.1@.0.loc() == self.loc(), receipt@.1@.1.loc() == self.loc(),
+            receipt@.1@.2.success_order == Ordering::AcqRel,
+            receipt@.1@.2.failure_order == Some(Ordering::Relaxed),
+            receipt@.1@.2.weak == Some(false),
             match out {
                 Ok(observed) => {
                     let lease = receipt@.0.unwrap();
@@ -310,22 +317,20 @@ impl FreeWord {
                     &&& receipt@.0.is_some()
                     &&& lease.instance_id() == self.identity()
                     &&& lease.bit() == bit
-                    &&& lease.released_at <= event.load_timestamp
-                    &&& before.hist().contains_timestamp(lease.released_at)
-                    &&& before.hist().thread_view(lease.released_at) == lease.release_view
-                    &&& final(vs)@.contains(lease.release_view)
+                    &&& receipt@.3.unwrap().value().change.unwrap().acquired(lease, old(vs)@, final(vs)@)
                     &&& receipt@.2.is_some() == self.keys().dom().contains(bit)
                     &&& receipt@.2.is_some() ==> receipt@.2.unwrap().ready_at(self.keys()[bit], final(vs)@)
                     &&& update_success(before, after, old(vs)@, final(vs)@, expected,
                         toggle(expected, bit, false), Ordering::AcqRel, event)
-                    &&& receipt@.3@.is_some() && receipt@.3@.unwrap().inventory == inventory.id()
-                    &&& receipt@.3@.unwrap().snapshot.valid()
-                    &&& receipt@.3@.unwrap().snapshot.change == Some(InventoryChange {
+                    &&& receipt@.3.is_some() && receipt@.3.unwrap().instance_id() == inventory.id()
+                    &&& receipt@.3.unwrap().value().valid()
+                    &&& receipt@.3.unwrap().key() == receipt@.3.unwrap().value().revision
+                    &&& receipt@.3.unwrap().value().change == Some(InventoryChange {
                         word: self.word_index(), bit, available: false, prior: expected, before, after, event,
                         entered: old(vs)@, returned: final(vs)@,
                     })
                 },
-                Err(actual) => receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3@.is_none() && actual != expected
+                Err(actual) => receipt@.0.is_none() && receipt@.2.is_none() && receipt@.3.is_none() && actual != expected
                     && update_fail(receipt@.1@.0, receipt@.1@.1, old(vs)@, final(vs)@, actual, Ordering::Relaxed, receipt@.1@.2),
             },
         opens_invariants [self.namespace(), inventory.namespace()]
@@ -333,7 +338,7 @@ impl FreeWord {
     )]
     pub(super) fn claim(&self, expected: u64, bit: u32) -> Result<u64, u64> {
         let next = expected & !(1u64 << bit);
-        proof_decl! { let tracked lease; let tracked returned; let ghost evidence; let ghost revision; }
+        proof_decl! { let tracked lease; let tracked returned; let ghost evidence; let tracked revision; }
         let result = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
             let result;
@@ -362,9 +367,13 @@ impl FreeWord {
                             entered: caller, returned: vs@,
                         };
                         let tracked (bitmap, observed) = inventory.apply(credit, bitmap, change);
-                        revision = Some(Revision::of(observed));
+                        revision = Some(observed);
                         advance_stamps(before, point, first, last, expected, next, prior_stamps, Some((bit, false)));
-                        lease = Some(IdLease { token, released_at: at, release_view: before.hist().thread_view(at) });
+                        let tracked acquired = IdLease { token, released_at: at, release_view: before.hist().thread_view(at) };
+                        assert(first <= at <= event.load_timestamp);
+                        assert(at > 0 && before.hist().contains_timestamp((at - 1) as nat) ==> at != first);
+                        assert(change.acquired(acquired, caller, vs@));
+                        lease = Some(acquired);
                         let keys = self.keys();
                         let ghost old_zeroes = ready.value();
                         if keys.dom().contains(bit) {
@@ -407,7 +416,7 @@ impl FreeWord {
             });
             result
         }};
-        proof_with! { |= Tracked((lease, Ghost(evidence), returned, Ghost(revision))) }
+        proof_with! { |= Tracked((lease, Ghost(evidence), returned, revision)) }
         result
     }
 
@@ -415,19 +424,20 @@ impl FreeWord {
     #[verus_spec(before =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<IdLease>,
             Tracked(zero): Tracked<Option<MetadataVacancy>>, Tracked(inventory): Tracked<&Inventory>
-            -> released: Ghost<(IdRelease, Revision)>
+            -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
         requires self.wf(), self.matches_inventory(inventory), bit < 64, lease.instance_id() == self.identity(), lease.bit() == bit,
             zero.is_some() == self.keys().dom().contains(bit),
             zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@), !has_bit(before, bit),
-            released@.0.prior == before,
-            released@.0.witnessed(self.loc(), self.identity(), bit, old(vs)@, final(vs)@),
-            zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], released@.0.event.store_message_view),
-            released@.1.inventory == inventory.id() && released@.1.snapshot.valid(),
-            released@.1.snapshot.change == Some(InventoryChange {
+            released@.0@.prior == before,
+            released@.0@.witnessed(self.loc(), self.identity(), bit, old(vs)@, final(vs)@),
+            zero.is_some() ==> zero.unwrap().ready_at(self.keys()[bit], released@.0@.event.store_message_view),
+            released@.1.instance_id() == inventory.id() && released@.1.value().valid(),
+            released@.1.key() == released@.1.value().revision,
+            released@.1.value().change == Some(InventoryChange {
                 word: self.word_index(), bit, available: true, prior: before,
-                before: released@.0.before, after: released@.0.after, event: released@.0.event,
+                before: released@.0@.before, after: released@.0@.after, event: released@.0@.event,
                 entered: old(vs)@, returned: final(vs)@,
             }),
         opens_invariants [self.namespace(), inventory.namespace()]
@@ -435,7 +445,7 @@ impl FreeWord {
     )]
     pub(super) fn release(&self, bit: u32) -> u64 {
         let mask = 1u64 << bit;
-        proof_decl! { let ghost released; }
+        proof_decl! { let tracked released; }
         let prior = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
             let result;
@@ -495,14 +505,13 @@ impl FreeWord {
                                 before.hist().thread_view(prior_stamps[other as int]));
                         }
                     }
-                    released = (IdRelease { instance: self.identity(), bit, before, after: point, event, prior: word },
-                        Revision::of(observed));
+                    released = (Ghost(IdRelease { instance: self.identity(), bit, before, after: point, event, prior: word }), observed);
                     state = (point, (free, (stamps, (ready, bitmap))));
                 }
             });
             result
         }};
-        proof_with! { |= Ghost(released) }
+        proof_with! { |= Tracked(released) }
         prior
     }
 }

@@ -9,7 +9,8 @@ use super::trusted::id_model::{IdLease, IdRelease, has_bit};
 use super::trusted::id_start::IdDirectory;
 #[cfg(verus_keep_ghost)]
 use super::trusted::inventory::{
-    Revision, SweepResult, WordObservation, bitmap_inventory, occupied_in_word,
+    InventoryChange, InventorySnapshot, Revision, SweepResult, WordObservation, bitmap_inventory,
+    occupied_in_word,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::metadata::MetadataVacancy;
@@ -80,12 +81,17 @@ impl FreeIds {
 
     pub(super) closed spec fn namespace(&self) -> int { self.ns@ }
 
+    pub(super) closed spec fn locations(&self) -> Seq<CellId> {
+        self.words@.map_values(|word: FreeWord| word.loc())
+    }
+
     pub(super) closed spec fn wf(&self) -> bool {
         &&& self.words@.len() == ceil_words(self.capacity@ as nat)
         &&& self.inventory@.valid()
         &&& self.inventory@.capacity() == self.capacity()
         &&& self.inventory@.namespace() != self.namespace()
-        &&& valid_words(self.words@, self.capacity@, self.ns@, self.keys@, self.start_id(), &self.inventory@)
+        &&& self.inventory@.locations() == self.locations()
+        &&& valid_words(self.words@, self.capacity@, self.ns@, self.keys@, self.start_id(), self.inventory_id())
         &&& registered_keys(self.keys@, self.start_id(), self.capacity())
     }
 
@@ -182,7 +188,7 @@ impl FreeIds {
         requires self.wf(), self.missed(bound, inspected, checks), word < inspected,
         ensures
             checks.dom().contains(word), word < self.directory().1.len(),
-            checks[word].witnessed(self.inventory_id(), self.capacity() as nat, word,
+            checks[word].witnessed(self.inventory_id(), self.capacity() as nat, self.locations(), word,
                 self.directory().1[word as int].0, self.directory().1[word as int].1),
             checks[word].bits() & prefix_mask(bound as nat, word) == 0,
     {
@@ -192,13 +198,19 @@ impl FreeIds {
 
     spec fn masked_zero(&self, bound: usize, index: nat, sample: WordObservation) -> bool {
         &&& index < self.words@.len()
-        &&& sample.witnessed(self.inventory_id(), self.capacity() as nat, index,
+        &&& sample.witnessed(self.inventory_id(), self.capacity() as nat, self.locations(), index,
             self.words@[index as int].loc(), self.words@[index as int].identity())
         &&& sample.bits() & prefix_mask(bound as nat, index) == 0
     }
 
     pub(super) closed spec fn initial_revision(&self) -> Revision {
         Revision::of(self.inventory@.initial())
+    }
+
+    pub(super) open spec fn registered_change(&self, change: InventoryChange) -> bool {
+        &&& change.index() < self.capacity()
+        &&& change.word < self.directory().1.len()
+        &&& change.before.loc() == self.directory().1[change.word as int].0
     }
 
     pub(super) open spec fn completed(
@@ -213,7 +225,9 @@ impl FreeIds {
             if first.snapshot.revision == last.snapshot.revision {
                 outcome == SweepResult::occupied(first)
             } else {
-                outcome == SweepResult::progress(first, last)
+                &&& outcome == SweepResult::progress(first, last)
+                &&& last.snapshot.change.is_some()
+                &&& self.registered_change(last.snapshot.change.unwrap())
             }
         }
     }
@@ -235,6 +249,11 @@ impl FreeIds {
         let first = checks[0].observed();
         let last = checks[(length - 1) as nat].observed();
         if first.snapshot.revision != last.snapshot.revision {
+            let later = checks[(length - 1) as nat];
+            assert(self.masked_zero(bound, (length - 1) as nat, later));
+            let change = last.snapshot.change.unwrap();
+            assert(change.before.loc() == self.locations()[change.word as int]);
+            assert(self.locations()[change.word as int] == self.directory().1[change.word as int].0);
             return SweepResult::progress(first, last);
         }
         assert forall|id: nat| id < bound implies #[trigger] first.snapshot.occupied.contains(id) by {
@@ -342,7 +361,7 @@ proof fn extract_word_zeroes(
 }
 
 spec fn valid_words(
-    words: Seq<FreeWord>, capacity: usize, ns: int, keys: Map<nat, MetadataKey>, start: InstanceId, inventory: &Inventory,
+    words: Seq<FreeWord>, capacity: usize, ns: int, keys: Map<nat, MetadataKey>, start: InstanceId, inventory: InstanceId,
 ) -> bool {
     forall|index: int| 0 <= index < words.len() ==> {
         let word = #[trigger] words[index];
@@ -352,7 +371,8 @@ spec fn valid_words(
         &&& word.keys() == word_keys(keys, index as nat)
         &&& word.start_id() == start
         &&& word.word_index() == index
-        &&& word.matches_inventory(inventory)
+        &&& word.inventory_id() == inventory
+        &&& word.inventory_capacity() == capacity
     }
 }
 
@@ -430,18 +450,20 @@ impl FreeIds {
         proof_decl! {
             let tracked mut view = initial;
             let tracked mut remaining = zeroes;
-            let tracked (inventory, mut shards) = Inventory::new(capacity as nat, inventory_ns);
+            let tracked (machine, current, genesis, mut shards) = Inventory::begin(capacity as nat);
             range_set_properties(0nat, length as nat);
         }
         let mut index = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant length == ceil_words(capacity as nat), index <= length,
-                words@.len() == index, valid_words(words@, capacity, ns, keys, startup.id(), &inventory), view@.contains(initial@),
-                inventory.valid(), inventory.capacity() == capacity, inventory.namespace() == inventory_ns,
+                words@.len() == index, valid_words(words@, capacity, ns, keys, startup.id(), machine.id()), view@.contains(initial@),
+                machine.capacity() == capacity,
+                current.instance_id() == machine.id(), current.value() == InventorySnapshot::initial(),
+                genesis.instance_id() == machine.id(), genesis.key() == 0, genesis.value() == InventorySnapshot::initial(),
                 inventory_ns != ns,
                 forall|word: nat| #[trigger] shards.dom().contains(word) <==> index <= word < length,
                 forall|word: nat| #[trigger] shards.dom().contains(word) ==> {
-                    &&& shards[word].key() == word && shards[word].instance_id() == inventory.id()
+                    &&& shards[word].key() == word && shards[word].instance_id() == machine.id()
                     &&& shards[word].value() == (None, prefix_mask(capacity as nat, word), 0nat)
                 },
                 pending_zeroes(keys, remaining, (64 * index) as nat, capacity, initial@),
@@ -457,7 +479,7 @@ impl FreeIds {
                     let tracked shard = shards.tracked_remove(index as nat);
                 }
                 proof_with! { Ghost(ns), Tracked(view), Ghost(word_keys(keys, index as nat)), Tracked(local), Ghost(startup.id()),
-                Tracked(&inventory), Tracked(shard), Ghost(index as nat) => Tracked(updated) }
+                Tracked(&machine), Tracked(shard), Ghost(index as nat) => Tracked(updated) }
                 FreeWord::new(mask)
             };
             words.push(word);
@@ -467,7 +489,7 @@ impl FreeIds {
                     let word = #[trigger] words@[i];
                     word.wf() && word.namespace() == ns && word.allowed() == prefix_mask(capacity as nat, i as nat)
                         && word.keys() == word_keys(keys, i as nat) && word.start_id() == startup.id()
-                        && word.word_index() == i && word.matches_inventory(&inventory)
+                        && word.word_index() == i && word.inventory_id() == machine.id() && word.inventory_capacity() == capacity
                 } by {
                     if i < index {
                         assert(words@[i] == before[i]);
@@ -475,6 +497,10 @@ impl FreeIds {
                 }
             }
             index += 1;
+        }
+        proof_decl! {
+            let tracked inventory = Inventory::new(machine, current, genesis,
+                words@.map_values(|word: FreeWord| word.loc()), inventory_ns);
         }
         let ids = verus_exec_expr! { Self { words, capacity: Ghost(capacity), ns: Ghost(ns), keys: Ghost(keys), startup: Tracked(startup), inventory: Tracked(inventory) } };
         proof_with! { |= Tracked((view, Some(start))) }
@@ -484,7 +510,7 @@ impl FreeIds {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>
             -> scanned: Tracked<(Option<IdLease>, Map<nat, WordObservation>, Option<MetadataVacancy>,
-                Ghost<Option<Revision>>, Ghost<Option<SweepResult>>)>
+                Option<bitmap_inventory::samples>, Ghost<Option<SweepResult>>)>
         requires self.wf(), bound <= self.capacity(), self.started(*ready),
         ensures
             final(vs)@.contains(old(vs)@),
@@ -495,17 +521,20 @@ impl FreeIds {
                     &&& self.owns(id, scanned@.0.unwrap())
                     &&& final(vs)@.contains(scanned@.0.unwrap().release_view)
                     &&& self.returns_zero(id as nat, scanned@.2, final(vs)@)
-                    &&& scanned@.3@.is_some() && scanned@.4@.is_none()
-                    &&& scanned@.3@.unwrap().inventory == self.inventory_id()
-                    &&& scanned@.3@.unwrap().snapshot.valid()
-                    &&& scanned@.3@.unwrap().snapshot.occupied.contains(id as nat)
-                    &&& scanned@.3@.unwrap().snapshot.change.is_some()
-                    &&& scanned@.3@.unwrap().snapshot.change.unwrap().index() == id
-                    &&& scanned@.3@.unwrap().snapshot.change.unwrap().before.loc() == self.word_at(id).unwrap().0
-                    &&& !scanned@.3@.unwrap().snapshot.change.unwrap().available
+                    &&& scanned@.3.is_some() && scanned@.4@.is_none()
+                    &&& scanned@.3.unwrap().instance_id() == self.inventory_id()
+                    &&& scanned@.3.unwrap().value().valid()
+                    &&& scanned@.3.unwrap().key() == scanned@.3.unwrap().value().revision
+                    &&& scanned@.3.unwrap().value().occupied.contains(id as nat)
+                    &&& scanned@.3.unwrap().value().change.is_some()
+                    &&& scanned@.3.unwrap().value().change.unwrap().index() == id
+                    &&& scanned@.3.unwrap().value().change.unwrap().before.loc() == self.word_at(id).unwrap().0
+                    &&& !scanned@.3.unwrap().value().change.unwrap().available
+                    &&& scanned@.3.unwrap().value().change.unwrap().acquired(
+                        scanned@.0.unwrap(), old(vs)@, final(vs)@)
                 },
                 None => {
-                    &&& scanned@.0.is_none() && scanned@.2.is_none() && scanned@.3@.is_none()
+                    &&& scanned@.0.is_none() && scanned@.2.is_none() && scanned@.3.is_none()
                     &&& self.missed(bound, ceil_words(bound as nat), scanned@.1)
                     &&& scanned@.4@.is_some()
                     &&& self.completed(bound, scanned@.1, scanned@.4@.unwrap())
@@ -529,6 +558,9 @@ impl FreeIds {
         while index < length {
             let mask = mask_for(bound, index);
             let word = &words[index];
+            proof! {
+                assert(self.inventory@.locations()[index as int] == word.loc());
+            }
             proof_decl! {
                 let tracked attempt;
                 let tracked previous = if index == 0 { None } else {
@@ -594,7 +626,7 @@ impl FreeIds {
         }
         proof_decl! {
             let ghost outcome = self.finish_sweep(bound, inspected);
-            let tracked scanned = (None, inspected, None, Ghost(None), Ghost(Some(outcome)));
+            let tracked scanned = (None, inspected, None, None, Ghost(Some(outcome)));
         }
         proof_with! { |= Tracked(scanned) }
         None
@@ -604,7 +636,7 @@ impl FreeIds {
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(inventory): Tracked<&Inventory>, Tracked(prior): Tracked<Option<&bitmap_inventory::samples>>
-            -> held: Tracked<(Option<IdLease>, Option<WordObservation>, Option<MetadataVacancy>, Ghost<Option<Revision>>)>
+            -> held: Tracked<(Option<IdLease>, Option<WordObservation>, Option<MetadataVacancy>, Option<bitmap_inventory::samples>)>
         requires word.wf(), word.matches_inventory(inventory), ready.instance_id() == word.start_id(),
             prior.is_some() ==> prior.unwrap().instance_id() == inventory.id(),
         ensures
@@ -619,18 +651,21 @@ impl FreeIds {
                     &&& final(vs)@.contains(held@.0.unwrap().release_view)
                     &&& held@.2.is_some() == word.keys().dom().contains(bit)
                     &&& held@.2.is_some() ==> held@.2.unwrap().ready_at(word.keys()[bit], final(vs)@)
-                    &&& held@.3@.is_some() && held@.3@.unwrap().inventory == inventory.id()
-                    &&& held@.3@.unwrap().snapshot.valid()
-                    &&& held@.3@.unwrap().snapshot.change.is_some()
-                    &&& held@.3@.unwrap().snapshot.change.unwrap().word == word.word_index()
-                    &&& held@.3@.unwrap().snapshot.change.unwrap().bit == bit
-                    &&& held@.3@.unwrap().snapshot.change.unwrap().before.loc() == word.loc()
-                    &&& !held@.3@.unwrap().snapshot.change.unwrap().available
+                    &&& held@.3.is_some() && held@.3.unwrap().instance_id() == inventory.id()
+                    &&& held@.3.unwrap().value().valid()
+                    &&& held@.3.unwrap().key() == held@.3.unwrap().value().revision
+                    &&& held@.3.unwrap().value().change.is_some()
+                    &&& held@.3.unwrap().value().change.unwrap().word == word.word_index()
+                    &&& held@.3.unwrap().value().change.unwrap().bit == bit
+                    &&& held@.3.unwrap().value().change.unwrap().before.loc() == word.loc()
+                    &&& !held@.3.unwrap().value().change.unwrap().available
+                    &&& held@.3.unwrap().value().change.unwrap().acquired(
+                        held@.0.unwrap(), old(vs)@, final(vs)@)
                 },
                 None => {
                     let observed = held@.1.unwrap();
-                    &&& held@.0.is_none() && held@.2.is_none() && held@.3@.is_none() && held@.1.is_some()
-                    &&& observed.witnessed(inventory.id(), inventory.capacity(), word.word_index(), word.loc(), word.identity())
+                    &&& held@.0.is_none() && held@.2.is_none() && held@.3.is_none() && held@.1.is_some()
+                    &&& observed.witnessed(inventory.id(), inventory.capacity(), inventory.locations(), word.word_index(), word.loc(), word.identity())
                     &&& observed.bits() & mask == 0
                     &&& prior.is_some() ==> {
                         let before = prior.unwrap();
@@ -668,7 +703,7 @@ impl FreeIds {
                                 word_sample: seen.0, snapshot: seen.2, entered, returned: vs@,
                                 before: atomic.0, after: atomic.1, event: atomic.2,
                             };
-                            let tracked held = (None, Some(missed), None, Ghost(None));
+                            let tracked held = (None, Some(missed), None, None);
                         }
                         proof_with! { |= Tracked(held) }
                         None
@@ -683,6 +718,7 @@ impl FreeIds {
                     requires has_bit(options, bit), options == current & mask, bit < 64,;
             }
             proof_decl! { let tracked claim; }
+            proof_decl! { let ghost entered = vs@; }
             let attempt = {
                 proof_with! { Tracked(&mut *vs), Tracked(ready), Tracked(inventory) => Tracked(claim) }
                 word.claim(current, bit)
@@ -691,6 +727,10 @@ impl FreeIds {
                 Ok(_) => {
                     proof_decl! { let tracked lease = claim.0; let tracked zero = claim.2; }
                     return {
+                        proof! {
+                            let change = claim.3.unwrap().value().change.unwrap();
+                            assert(change.acquired(lease.unwrap(), entered, vs@));
+                        }
                         proof_decl! { let tracked held = (lease, None, zero, claim.3); }
                         proof_with! { |= Tracked(held) }
                         Some(bit)
@@ -703,19 +743,22 @@ impl FreeIds {
 
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(token): Tracked<IdLease>,
-            Tracked(zero): Tracked<Option<MetadataVacancy>> -> released: Ghost<(IdRelease, Revision)>
+            Tracked(zero): Tracked<Option<MetadataVacancy>> -> released: Tracked<(Ghost<IdRelease>, bitmap_inventory::samples)>
         requires self.wf(), self.owns(index, token), self.returns_zero(index as nat, zero, old(vs)@),
         ensures
             final(vs)@.contains(old(vs)@),
-            self.released(index, released@.0, old(vs)@, final(vs)@),
-            self.returns_zero(index as nat, zero, released@.0.event.store_message_view),
-            released@.1.inventory == self.inventory_id() && released@.1.snapshot.valid(),
-            released@.1.snapshot.change.is_some(),
-            released@.1.snapshot.change.unwrap().index() == index,
-            released@.1.snapshot.change.unwrap().available,
-            released@.1.snapshot.change.unwrap().event == released@.0.event,
-            released@.1.snapshot.change.unwrap().before == released@.0.before,
-            released@.1.snapshot.change.unwrap().after == released@.0.after,
+            self.released(index, released@.0@, old(vs)@, final(vs)@),
+            self.returns_zero(index as nat, zero, released@.0@.event.store_message_view),
+            released@.1.instance_id() == self.inventory_id() && released@.1.value().valid(),
+            released@.1.key() == released@.1.value().revision,
+            released@.1.value().change.is_some(),
+            released@.1.value().change.unwrap().index() == index,
+            released@.1.value().change.unwrap().available,
+            released@.1.value().change.unwrap().event == released@.0@.event,
+            released@.1.value().change.unwrap().before == released@.0@.before,
+            released@.1.value().change.unwrap().after == released@.0@.after,
+            released@.1.value().change.unwrap().entered == old(vs)@,
+            released@.1.value().change.unwrap().returned == final(vs)@,
         no_unwind
     )]
     #[allow(
@@ -730,14 +773,15 @@ impl FreeIds {
         proof! {
             assert(index == 64 * (index / 64) + bit) by (nonlinear_arith)
                 requires bit == index % 64, index == 64 * (index / 64) + index % 64,;
+            assert(self.inventory@.locations()[(index / 64) as int] == word.loc());
             assert(word.keys() == word_keys(self.keys(), (index / 64) as nat));
             let bits = Seq::new(64, |i: int| i as u32);
             assert(bits[bit as int] == bit);
             assert(bits.contains(bit));
         }
-        proof_decl! { let ghost released; }
+        proof_decl! { let tracked released; }
         let before = {
-            proof_with! { Tracked(vs), Tracked(token), Tracked(zero), Tracked(self.inventory.borrow()) => Ghost(released) }
+            proof_with! { Tracked(vs), Tracked(token), Tracked(zero), Tracked(self.inventory.borrow()) => Tracked(released) }
             word.release(bit)
         };
         proof! {
@@ -746,7 +790,7 @@ impl FreeIds {
                 requires !has_bit(before, bit), bit < 64, mask == 1u64 << bit as u64,;
         }
         debug_assert_eq!(before & (1u64 << bit), 0);
-        proof_with! { |= Ghost(released) }
+        proof_with! { |= Tracked(released) }
         ()
     }
 }

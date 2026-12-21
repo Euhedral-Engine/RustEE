@@ -19,7 +19,7 @@ use vstd::tokens::InstanceId;
 
 use crate::pool::banked_lifo::free_ids::{ceil_words, prefix_mask, prefix_mask_bits};
 use crate::pool::banked_lifo::trusted::WordIds;
-use crate::pool::banked_lifo::trusted::id_model::{has_bit, toggle, toggle_bit};
+use crate::pool::banked_lifo::trusted::id_model::{IdLease, has_bit, toggle, toggle_bit};
 
 euhedral_weak_memory::objective_tokens!(bitmap_inventory {
     Instance,
@@ -49,6 +49,30 @@ pub ghost struct InventoryChange {
 impl InventoryChange {
     pub open spec fn index(self) -> nat {
         (64 * self.word + self.bit) as nat
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn acquired(self, lease: IdLease, invoked: ThreadView, finished: ThreadView) -> bool {
+        &&& self.entered.contains(invoked)
+        &&& self.returned == finished
+        &&& lease.released_at <= self.event.load_timestamp
+        &&& self.before.hist().contains_timestamp(lease.released_at)
+        &&& self.before.hist().thread_view(lease.released_at) == lease.release_view
+        &&& has_bit(self.before.hist().value(lease.released_at), self.bit)
+        &&& forall|time: nat| self.before.hist().contains_timestamp(time)
+            && lease.released_at <= time <= self.event.load_timestamp
+            ==> #[trigger] has_bit(self.before.hist().value(time), self.bit)
+        &&& {
+            let prior = (lease.released_at - 1) as nat;
+            lease.released_at > 0 && self.before.hist().contains_timestamp(prior)
+                ==> !has_bit(self.before.hist().value(prior), self.bit)
+        }
+        &&& self.returned.contains(lease.release_view)
+    }
+
+    pub open spec fn registered(self, capacity: nat, locations: Seq<CellId>) -> bool {
+        &&& self.index() < capacity
+        &&& self.word < locations.len()
+        &&& self.before.loc() == locations[self.word as int]
     }
 
     pub open spec fn next_bits(self) -> u64 {
@@ -281,11 +305,15 @@ tokenized_state_machine! {
 
 verus! {
 
+type InventoryKey = (InstanceId, nat, Seq<CellId>);
+
 struct InventoryPred;
 
-impl InvariantPredicate<InstanceId, bitmap_inventory::current> for InventoryPred {
-    open spec fn inv(id: InstanceId, current: bitmap_inventory::current) -> bool {
-        current.instance_id() == id
+impl InvariantPredicate<InventoryKey, bitmap_inventory::current> for InventoryPred {
+    open spec fn inv(key: InventoryKey, current: bitmap_inventory::current) -> bool {
+        &&& current.instance_id() == key.0
+        &&& current.value().change.is_some() ==>
+            current.value().change.unwrap().registered(key.1, key.2)
     }
 }
 
@@ -316,10 +344,12 @@ impl WordObservation {
     pub open spec fn bits(self) -> u64 { self.word_sample.element().1 }
 
     pub open spec fn witnessed(
-        self, inventory: InstanceId, capacity: nat, word: nat, loc: CellId, word_id: InstanceId,
+        self, inventory: InstanceId, capacity: nat, locations: Seq<CellId>, word: nat, loc: CellId, word_id: InstanceId,
     ) -> bool {
         &&& self.snapshot.instance_id() == inventory
         &&& self.snapshot.key() == self.snapshot.value().revision && self.snapshot.value().valid()
+        &&& self.snapshot.value().change.is_some() ==>
+            self.snapshot.value().change.unwrap().registered(capacity, locations)
         &&& self.word_sample.instance_id() == word_id
         &&& self.word_sample.element().0 == self.event.load_timestamp + 1
         &&& self.before.loc() == loc && self.after.loc() == loc
@@ -364,7 +394,7 @@ impl SweepResult {
 
 pub tracked struct Inventory {
     tracked machine: bitmap_inventory::Instance,
-    tracked invariant: ObjectiveInvariant<InstanceId, bitmap_inventory::current, InventoryPred>,
+    tracked invariant: ObjectiveInvariant<InventoryKey, bitmap_inventory::current, InventoryPred>,
     tracked genesis: bitmap_inventory::samples,
 }
 
@@ -375,10 +405,12 @@ impl Inventory {
 
     pub closed spec fn namespace(&self) -> int { self.invariant.namespace() }
 
+    pub closed spec fn locations(&self) -> Seq<CellId> { self.invariant.constant().2 }
+
     pub closed spec fn initial(&self) -> bitmap_inventory::samples { self.genesis }
 
     pub closed spec fn valid(&self) -> bool {
-        &&& self.invariant.constant() == self.id()
+        &&& self.invariant.constant() == (self.id(), self.capacity(), self.locations())
         &&& self.genesis.instance_id() == self.id()
         &&& self.genesis.key() == 0 && self.genesis.value() == InventorySnapshot::initial()
     }
@@ -389,13 +421,19 @@ impl Inventory {
     {
     }
 
-    pub proof fn new(capacity: nat, namespace: int)
-        -> (tracked result: (Self, Map<nat, bitmap_inventory::words>))
+    pub proof fn begin(capacity: nat) -> (tracked result: (
+        bitmap_inventory::Instance, bitmap_inventory::current,
+        bitmap_inventory::samples, Map<nat, bitmap_inventory::words>,
+    ))
         ensures
-            result.0.valid(), result.0.capacity() == capacity, result.0.namespace() == namespace,
-            result.1.dom() == Set::<nat>::range(0, ceil_words(capacity)),
-            forall|word: nat| #[trigger] result.1.dom().contains(word) ==> {
-                let token = result.1[word];
+            result.0.capacity() == capacity,
+            result.1.instance_id() == result.0.id(),
+            result.1.value() == InventorySnapshot::initial(),
+            result.2.instance_id() == result.0.id(),
+            result.2.key() == 0 && result.2.value() == InventorySnapshot::initial(),
+            result.3.dom() == Set::<nat>::range(0, ceil_words(capacity)),
+            forall|word: nat| #[trigger] result.3.dom().contains(word) ==> {
+                let token = result.3[word];
                 &&& token.instance_id() == result.0.id()
                 &&& token.key() == word
                 &&& token.value() == (None, prefix_mask(capacity, word), 0nat)
@@ -404,26 +442,31 @@ impl Inventory {
         let tracked (Tracked(machine), Tracked(words), Tracked(current), Tracked(samples)) =
             bitmap_inventory::Instance::initialize(capacity);
         let tracked mut samples = samples;
-        let tracked genesis = samples.remove(0);
-        let tracked invariant = ObjectiveInvariant::new(machine.id(), current, namespace);
-        (Self { machine, invariant, genesis }, words.into_map())
+        (machine, current, samples.remove(0), words.into_map())
     }
 
-    pub proof fn bind(
-        tracked &self, word: nat, bits: u64, location: CellId, first: nat, tracked before: bitmap_inventory::words,
-    )
-        -> (tracked after: bitmap_inventory::words)
-        requires before.instance_id() == self.id(), before.key() == word, before.value() == (None, bits, 0nat),
-        ensures after.instance_id() == self.id(), after.key() == word, after.value() == (Some(location), bits, first),
+    pub proof fn new(
+        tracked machine: bitmap_inventory::Instance, tracked current: bitmap_inventory::current,
+        tracked genesis: bitmap_inventory::samples, locations: Seq<CellId>, namespace: int,
+    ) -> (tracked inventory: Self)
+        requires
+            current.instance_id() == machine.id(), current.value() == InventorySnapshot::initial(),
+            genesis.instance_id() == machine.id(), genesis.key() == 0,
+            genesis.value() == InventorySnapshot::initial(),
+        ensures
+            inventory.valid(), inventory.id() == machine.id(), inventory.capacity() == machine.capacity(),
+            inventory.namespace() == namespace, inventory.locations() == locations,
     {
-        self.machine.bind(word, bits, location, first, before)
+        let tracked invariant = ObjectiveInvariant::new((machine.id(), machine.capacity(), locations), current, namespace);
+        Self { machine, invariant, genesis }
     }
+
     pub proof fn apply(
         tracked &self, tracked credit: OpenInvariantCredit, tracked word: bitmap_inventory::words,
         change: InventoryChange,
     ) -> (tracked result: (bitmap_inventory::words, bitmap_inventory::samples))
         requires
-            self.valid(), change.valid(), change.index() < self.capacity(),
+            self.valid(), change.valid(), change.registered(self.capacity(), self.locations()),
             word.instance_id() == self.id(), word.key() == change.word,
             word.value() == (Some(change.before.loc()), change.prior, change.event.load_timestamp),
         ensures
@@ -455,6 +498,8 @@ impl Inventory {
             result.0.value() == (Some(sample.after.loc()), sample.bits, sample.event.load_timestamp + 1),
             result.1.instance_id() == self.id(), result.1.value().valid(),
             result.1.key() == result.1.value().revision,
+            result.1.value().change.is_some() ==>
+                result.1.value().change.unwrap().registered(self.capacity(), self.locations()),
             occupied_in_word(result.1.value().occupied, self.capacity(), word.key(), sample.bits),
             prior.is_some() ==> {
                 let previous = prior.unwrap();
