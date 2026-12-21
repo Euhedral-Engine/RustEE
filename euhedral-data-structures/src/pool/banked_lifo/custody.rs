@@ -47,6 +47,8 @@ use super::trusted::record_fields::{EpochRead, FieldState, FieldWrites, VacantRe
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{RecordDecrement, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::{RootPublication, root_publication};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
@@ -677,7 +679,7 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
             Tracked(ready): Tracked<&IdStart::ready>, Tracked(bit): Tracked<IdLease>,
             Tracked(origin): Tracked<&EpochLifetime>
-            -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>)>
+            -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>, RootPublication)>
         requires
             self.record_at(id), vacant.ready_at(self.records@[id as int].key(), old(vs)@),
             self.free_records.started(*ready), self.free_records.owns(id, bit),
@@ -688,6 +690,7 @@ impl BankedLifo {
             published@.0.acquired(self.records@[id as int].ref_count(), final(vs)@, (available as nat + 1) as u64),
             published@.0.publication.value().epoch == origin.identity(),
             published@.0.publication.value().fields == published@.1@.1,
+            root_publication(published@.2, published@.0),
             published@.1@.0.current(published@.1@.1),
             published@.1@.0.published(&self.records@[id as int], old(vs)@,
                 published@.0.publication_view, slot, available, epoch, debt),

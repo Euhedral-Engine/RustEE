@@ -48,6 +48,8 @@ use super::trusted::refs_model::{
     RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, record_epoch_charge,
     view_covers,
 };
+#[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::{RootPublication, root_publication};
 use super::trusted::{DebtCalls, FieldState};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{RefModel, UniqueKeyValueToken};
@@ -360,7 +362,7 @@ impl Record {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
             Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>
-            -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>)>
+            -> published: Tracked<(ReferenceUnits, Ghost<(FieldWrites, FieldState)>, RootPublication)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
@@ -372,6 +374,7 @@ impl Record {
             published@.0.publication_view == final(vs)@,
             published@.0.publication.value().binding.matches(ids, id),
             published@.0.publication.value().fields == published@.1@.1,
+            root_publication(published@.2, published@.0),
             published@.0.publication.value().epoch == lifetime.identity(),
             published@.1@.1.seen(final(vs)@),
             published@.1@.0.current(published@.1@.1),
@@ -482,7 +485,8 @@ impl Record {
             birth_write.0.get_timestamp_monotonic(vs@, birth_write.2);
             epoch_write.0.get_timestamp_monotonic(vs@, epoch_write.2);
         }
-        proof_with! { |= Tracked((units, Ghost((writes, final_fields)))) }
+        proof_decl! { let tracked (units, right) = units; }
+        proof_with! { |= Tracked((units, Ghost((writes, final_fields)), right)) }
         ()
     }
 

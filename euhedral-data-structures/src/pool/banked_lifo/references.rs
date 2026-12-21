@@ -21,8 +21,8 @@ use vstd::tokens::InstanceId;
 use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
-    RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, preserve_debt_cover,
-    release_debt_cover, units, units_weight,
+    RecordLease, RefUnit, ReferenceUnits, RootPublication, ZeroReferenceCount, debt_covered,
+    preserve_debt_cover, release_debt_cover, root_publication, units, units_weight,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
@@ -128,6 +128,8 @@ impl ReferenceCount {
             lease.fields().same_publication(held.publication.value().fields),
             held.publication.value().fields.seen(held.publication.value().view),
             lease.epoch_identity() == held.publication.value().epoch, lease.owns_epoch(view),
+            reference.1.value().region.first == held.birth,
+            reference.1.value().publication == Some(held.publication.value()),
     {
         let tracked (_, ledger) = reference;
         let publication = held.publication.value();
@@ -158,7 +160,7 @@ impl ReferenceCount {
         proof_decl! { let tracked created; }
         let cell = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _) =
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _) =
                 RefModel::Instance::start(at, view@, debt_source, None, Map::tracked_empty());
             proof {
                 initial_ref_region(point, at, view@);
@@ -175,16 +177,17 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
-            Tracked(lease): Tracked<RecordLease> -> references: Tracked<ReferenceUnits>
+            Tracked(lease): Tracked<RecordLease> -> published: Tracked<(ReferenceUnits, RootPublication)>
         requires
             self.wf(), zero.ready(self, old(vs)@), count > 0,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
             lease.fields().seen(old(vs)@), lease.fields().first_debt == lease.fields().debt.last,
             lease.owns_epoch(old(vs)@),
         ensures
-            final(vs)@.contains(old(vs)@), references@.acquired(self, final(vs)@, count),
-            references@.publication_view == final(vs)@,
-            references@.publication.value() == lease.publication(final(vs)@),
+            final(vs)@.contains(old(vs)@), published@.0.acquired(self, final(vs)@, count),
+            published@.0.publication_view == final(vs)@,
+            published@.0.publication.value() == lease.publication(final(vs)@),
+            root_publication(published@.1, published@.0),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -193,7 +196,7 @@ impl ReferenceCount {
         reason = "the proof attaches the reference units to the unit return"
     )]
     pub(super) fn publish(&self, count: u64) {
-        proof_decl! { let tracked references; }
+        proof_decl! { let tracked published; }
         verus_exec_expr! {{
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
                 let tracked (mut point, mut state) = contents;
@@ -208,18 +211,19 @@ impl ReferenceCount {
                     lease.fields().forward(before, event.message_view);
                     lease.forward_epoch(before, event.message_view);
                     let tracked registry = lease.registration().clone();
-                    let tracked (Tracked(token), Tracked(publication)) = self.model.borrow().publish(
+                    let tracked (Tracked(token), Tracked(publication), Tracked(root)) = self.model.borrow().publish(
                         previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
                     );
                     units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
                     assert(publication.value().binding.key == self.key());
                     assert(publication.value().view == vs@);
-                    references = ReferenceUnits { token, publication, registry, birth: event.timestamp, publication_view: event.message_view, point };
+                    let tracked units = ReferenceUnits { token, publication, registry, birth: event.timestamp, publication_view: event.message_view, point };
+                    published = (units, root);
                     contents = (point, state);
                 }
             });
         }};
-        proof_with! { |= Tracked(references) }
+        proof_with! { |= Tracked(published) }
         ()
     }
 

@@ -77,6 +77,13 @@ uses directory agreement to identify the original bitmap word and bit. Slot and 
 published incarnation. The epoch read can also use the retired record's
 zero receipt and exclusive lease during final cleanup.
 
+The Release store that publishes a record issues one affine root
+publication right tied to its exact count birth and physical metadata.
+Speculative pins receive the observation of that publication. When two
+positive holdings open the same count invariant, the ledger identifies
+their common birth and publication. The root update must still transfer
+the publication right and the corresponding counted references.
+
 The relaxed debt read returns a same-incarnation observation of the
 published predecessor or a later cleared value. A precheck that sees a
 predecessor issues one exchange right. The acquire-release exchange

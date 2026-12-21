@@ -33,7 +33,8 @@ euhedral_weak_memory::objective_tokens!(ref_model {
     Instance,
     state,
     refs,
-    zero
+    zero,
+    root_candidates
 });
 
 verus! {
@@ -392,6 +393,8 @@ tokenized_state_machine! {
             pub stored_lease: Option<RecordLease>,
             #[sharding(persistent_map)]
             pub publications: Map<nat, RecordPublication>,
+            #[sharding(map)]
+            pub root_candidates: Map<nat, RecordPublication>,
             #[sharding(storage_map)]
             pub consumed: Map<nat, debt_calls::issued>,
             #[sharding(persistent_map)]
@@ -424,6 +427,12 @@ tokenized_state_machine! {
                 }
                 &&& current.view == self.state.start_view
             }
+        }
+
+        #[invariant]
+        pub fn root_candidates_are_publications(&self) -> bool {
+            forall|at: nat| #[trigger] self.root_candidates.dom().contains(at) ==>
+                self.publications.dom().contains(at) && self.root_candidates[at] == self.publications[at]
         }
 
         #[invariant]
@@ -467,6 +476,7 @@ tokenized_state_machine! {
                 init refs = Multiset::empty();
                 init stored_lease = None;
                 init publications = Map::empty();
+                init root_candidates = Map::empty();
                 init consumed = Map::empty();
                 init exchanges = Map::empty();
             }
@@ -481,6 +491,7 @@ tokenized_state_machine! {
                 deposit stored_lease += Some(lease);
                 let made = lease.publication(message);
                 add publications (union)= [at => made];
+                add root_candidates += [at => made];
                 update state = RefState {
                     region: RefRegion { first: at, last: at }, count, start_view: message,
                     lease: Some(lease), publication: Some(made), units: introduced, taking_debt: None, attempts: pre.state.attempts,
@@ -640,6 +651,7 @@ tokenized_state_machine! {
             units_weight(RefUnit { birth: at, view: message }, count);
             assert(pre.refs.len() == 0);
             assert(!pre.publications.dom().contains(at));
+            assert(!pre.root_candidates.dom().contains(at));
             lemma_multiset_empty_len(pre.refs);
             assert(post.refs =~= units(RefUnit { birth: at, view: message }, count));
         }
@@ -687,6 +699,16 @@ impl ZeroReferenceCount {
     {
         self.point.get_timestamp_monotonic(after, before);
     }
+}
+
+pub(in crate::pool::banked_lifo) type RootPublication = ref_model::root_candidates;
+
+pub(in crate::pool::banked_lifo) open spec fn root_publication(
+    candidate: RootPublication, units: ReferenceUnits,
+) -> bool {
+    &&& candidate.instance_id() == units.publication.instance_id()
+    &&& candidate.key() == units.birth
+    &&& candidate.value() == units.publication.value()
 }
 
 pub tracked struct ReferenceUnits {
