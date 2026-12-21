@@ -40,17 +40,22 @@ pub ghost struct HeadMark {
     pub revision: nat,
     pub retirement: Option<(u32, nat)>,
     pub successor: Option<LinkPublication>,
+    pub cohort_view: Option<ThreadView>,
 }
 
 impl HeadMark {
     pub(in crate::pool::banked_lifo) open spec fn carries_links(self, view: ThreadView) -> bool {
-        self.successor.is_some() ==> self.successor.unwrap().seen(view)
+        &&& self.successor.is_some() ==> self.successor.unwrap().seen(view)
+        &&& self.cohort_view.is_some() ==> view.contains(self.cohort_view.unwrap())
     }
 
     pub(in crate::pool::banked_lifo) proof fn preserve_links(self, before: ThreadView, after: ThreadView)
         requires self.carries_links(before), after.contains(before),
         ensures self.carries_links(after),
     {
+        if let Some(cohort) = self.cohort_view {
+            ThreadView::contains_trans(after, before, cohort);
+        }
         if let Some(link) = self.successor {
             link.preserve(before, after);
         }
@@ -133,6 +138,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
         &&& mark.carries_links(actual.thread_view(at))
         &&& known_retirement(mark, published)
         &&& mark.generation.is_some() == (tag(mark.word) < FROZEN)
+        &&& mark.cohort_view.is_some() == (tag(mark.word) == COHORT)
         &&& mark.generation.is_some() ==>
             log.issued.dom().contains(active_key(mark))
             && log.issued[active_key(mark)] == mark.revision
@@ -147,7 +153,7 @@ pub(in crate::pool::banked_lifo) open spec fn valid(
 }
 
 pub(in crate::pool::banked_lifo) open spec fn initial(word: u64, at: nat, successor: Option<LinkPublication>) -> TagHistory {
-    let mark = HeadMark { word, generation: Some(0), revision: at, retirement: None, successor };
+    let mark = HeadMark { word, generation: Some(0), revision: at, retirement: None, successor, cohort_view: None };
     TagHistory {
         marks: Map::empty().insert(at, mark),
         issued: Map::empty().insert(active_key(mark), at),
@@ -267,6 +273,7 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
             && (mark.generation.is_some() ==> !previous.issued.dom().contains(active_key(mark))),
         known_retirement(mark, new_known),
         mark.carries_links(view),
+        mark.cohort_view.is_some() == (tag(mark.word) == COHORT),
         publish ==> forall|time: nat| #[trigger] previous.marks.dom().contains(time)
             ==> known_retirement(previous.marks[time], new_known)
                 && after_retirement(previous.marks[time], mark),
@@ -304,6 +311,7 @@ pub(in crate::pool::banked_lifo) proof fn append_valid(
         &&& entry.carries_links(actual.thread_view(time))
         &&& known_retirement(entry, new_known)
         &&& entry.generation.is_some() == (tag(entry.word) < FROZEN)
+        &&& entry.cohort_view.is_some() == (tag(entry.word) == COHORT)
         &&& entry.generation.is_some() ==>
             log.issued.dom().contains(active_key(entry))
             && log.issued[active_key(entry)] == entry.revision

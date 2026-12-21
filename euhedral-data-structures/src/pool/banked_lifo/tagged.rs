@@ -111,6 +111,10 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& chain.valid(key.5, history.thread_view(last))
         &&& top(chain.order) == history.value(last) as u32
         &&& chain.top_publication() == ledger.value().marks[last].successor
+        &&& tag(history.value(last)) == COHORT ==> {
+            let frozen_view = ledger.value().marks[last].cohort_view;
+            frozen_view.is_some() && chain.valid(key.5, frozen_view.unwrap())
+        }
         &&& known_bank(recent.0, key.3.0)
         &&& known_bank(recent.1, key.3.1)
         &&& tag(history.value(last)) < FROZEN ==> {
@@ -205,6 +209,7 @@ impl TaggedHead {
         &&& stamp.instance_id() == self.history_id()
         &&& stamp.element().1.word == word
         &&& stamp.element().1.carries_links(view)
+        &&& stamp.element().1.cohort_view.is_some() == (tag(word) == COHORT)
         &&& publication_in(self.directory(), word as u32, stamp.element().1.successor)
     }
 
@@ -425,6 +430,7 @@ impl TaggedHead {
             &&& mark.word == word
             &&& mark.revision <= observation@.1.timestamp
             &&& mark.generation.is_some() == (tag(word) < FROZEN)
+            &&& mark.cohort_view.is_some() == (tag(word) == COHORT)
             &&& mark.carries_links(final(vs)@)
             &&& publication_in(self.directory(), word as u32, mark.successor)
             &&& guard.is_some() && tag(word) < FROZEN && tag(word) & 1 == guard.unwrap().bank
@@ -478,6 +484,7 @@ impl TaggedHead {
             final(vs)@.contains(old(vs)@),
             observation@.witnessed(self.loc(), self.history_id(), word, old(vs)@, final(vs)@),
             self.observes(word, observation@.stamp, final(vs)@),
+            observation@.stamp.element().1.cohort_view.is_some() == (tag(word) == COHORT),
         opens_invariants [self.namespace()]
         no_unwind
     )]
@@ -650,12 +657,14 @@ impl TaggedHead {
                             generation: if tag(new) < FROZEN { Some(permit.unwrap().value().0) } else { None },
                             revision: last + 1,
                             successor,
+                            cohort_view: if tag(new) == COHORT { Some(step.store_message_view) } else { None },
                             retirement: if tag(new) == FROZEN {
                                 Some((tag(expected) & 1, previous_mark.generation.unwrap()))
                             } else {
                                 None
                             },
                         };
+                        ThreadView::contains_refl(step.store_message_view);
                         let known = generations(recent);
                         tags::new_stamp(previous, before.hist(), last, old_known, mark, known);
                         tags::append_valid(previous, before.hist(), last, old_known, mark, step.store_message_view, known, true);

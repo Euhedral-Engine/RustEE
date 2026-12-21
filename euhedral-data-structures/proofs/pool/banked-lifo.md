@@ -131,6 +131,10 @@ view, and the view at return covers it.
 The tagged history keeps the same permanent cohort mark in all later
 samples. The push, pop, and detach paths forward the actual observation
 of that mark and the acquired publication view to the cohort boundary.
+The bounded link walk records the actual relaxed read at each visited
+index. A caller with ownership of the frozen chain and its publication
+view can prove the walk returns that chain's exact order and length.
+The first cohort CAS still needs to perform that ownership transfer.
 
 Verified tagged construction covers full and empty initial chains.
 The physical blind push writes the reserved link to the observed top.

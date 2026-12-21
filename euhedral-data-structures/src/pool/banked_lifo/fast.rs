@@ -128,10 +128,7 @@ impl FastHead {
         ensures
             final(vs)@.contains(old(vs)@),
             in_range(word, self.capacity()),
-            stamp@.instance_id() == self.tagged.history_id(),
-            stamp@.element().1.word == word,
-            stamp@.element().1.carries_links(final(vs)@),
-            publication_in(self.tagged.directory(), word as u32, stamp@.element().1.successor),
+            self.tagged.observes(word, stamp@, final(vs)@),
             tag(word) < FROZEN && tag(word) & 1 == _reader.bank_id() ==>
                 stamp@.element().1.generation == Some(_reader.generation()),
         opens_invariants [self.tagged.namespace()]

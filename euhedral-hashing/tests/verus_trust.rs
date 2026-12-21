@@ -363,6 +363,17 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
         &check_retry(link_path, &link.replace("fn allocate", "fn store")),
         "build switch"
     ));
+    let link_walk = link
+        .replace("fn allocate", "fn chain_length")
+        .replace("capacity", "bound");
+    assert!(check_retry(link_path, &link_walk).is_empty());
+    assert!(names(
+        &check_retry(
+            link_path,
+            &link_walk.replace("fn chain_length", "fn allocate")
+        ),
+        "build switch"
+    ));
     assert!(names(&check_retry(bitmap_path, bank), "unchecked code"));
     let metadata_path = "euhedral-data-structures/src/pool/banked_lifo/free_ids.rs";
     let metadata = "impl FreeIds { #[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)] fn claim_word() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant word.wf()))] loop {} } }";

@@ -7,7 +7,9 @@ use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::chain::ChainEditResult;
+use super::super::link::NextLink;
+use super::super::word::END;
+use super::chain::{ChainEditResult, LinkDirectory, OwnedChain, owns_write, successor, top};
 
 verus! {
 
@@ -181,6 +183,178 @@ pub(in crate::pool::banked_lifo) proof fn matches_publication(
     written.log.observed_current(
         observed.receipt.element().0, observed.receipt.element().1, &written.write, &observed.receipt,
     );
+}
+
+
+pub tracked struct ChainWalk {
+    pub(in crate::pool::banked_lifo) ghost slots: Seq<u32>,
+    pub(in crate::pool::banked_lifo) tracked reads: Map<nat, SeenLink>,
+}
+
+pub(in crate::pool::banked_lifo) open spec fn describes_links(directory: LinkDirectory, links: Seq<NextLink>) -> bool {
+    forall|slot: nat| slot < links.len() ==> {
+        let link = #[trigger] links[slot as int];
+        &&& directory.dom().contains(slot)
+        &&& directory[slot] == (link.loc(), link.history_id())
+    }
+}
+
+impl ChainWalk {
+    pub(in crate::pool::banked_lifo) open spec fn from_links(
+        self, links: Seq<NextLink>, start: u32, initial: ThreadView,
+    ) -> bool {
+        &&& self.slots.len() > 0
+        &&& self.slots[0] == start
+        &&& forall|at: nat| #[trigger] self.reads.dom().contains(at) <==> at + 1 < self.slots.len()
+        &&& forall|at: nat| #[trigger] self.reads.dom().contains(at) ==> {
+            let slot = self.slots[at as int] as int;
+            let seen = self.reads[at];
+            &&& 0 <= slot < links.len()
+            &&& slot < END
+            &&& seen.point.loc() == links[slot].loc()
+            &&& seen.receipt.instance_id() == links[slot].history_id()
+            &&& seen.witnessed()
+            &&& seen.receipt.element().1 == self.slots[(at + 1) as int]
+            &&& (seen.point.get_timestamp(initial).is_some() ==>
+                seen.point.get_timestamp(initial).unwrap() <= seen.load.timestamp)
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn start(start: u32, links: Seq<NextLink>, initial: ThreadView)
+        -> (tracked trace: Self)
+        ensures trace.from_links(links, start, initial), trace.slots == seq![start],
+    {
+        ChainWalk { slots: seq![start], reads: Map::tracked_empty() }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn extend(
+        tracked &mut self, tracked seen: SeenLink, links: Seq<NextLink>, start: u32,
+        initial: ThreadView, current: ThreadView,
+    )
+        requires
+            old(self).from_links(links, start, initial),
+            old(self).slots.last() < links.len(),
+            old(self).slots.last() < END,
+            seen.point.loc() == links[old(self).slots.last() as int].loc(),
+            seen.receipt.instance_id() == links[old(self).slots.last() as int].history_id(),
+            seen.witnessed(), current.contains(initial),
+            seen.point.get_timestamp(current).is_some() ==> seen.point.get_timestamp(current).unwrap() <= seen.load.timestamp,
+        ensures
+            final(self).from_links(links, start, initial),
+            final(self).slots == old(self).slots.push(seen.receipt.element().1),
+    {
+        let prior = *self;
+        let at = (self.slots.len() - 1) as nat;
+        seen.point.get_timestamp_monotonic(current, initial);
+        self.slots = self.slots.push(seen.receipt.element().1);
+        self.reads.tracked_insert(at, seen);
+        assert forall|i: nat| #[trigger] self.reads.dom().contains(i) <==> i + 1 < self.slots.len() by {
+            assert(prior.reads.dom().contains(i) <==> i + 1 < prior.slots.len());
+        }
+        assert forall|i: nat| #[trigger] self.reads.dom().contains(i) implies {
+            let slot = self.slots[i as int] as int;
+            let read = self.reads[i];
+            &&& 0 <= slot < links.len()
+            &&& slot < END
+            &&& read.point.loc() == links[slot].loc()
+            &&& read.receipt.instance_id() == links[slot].history_id()
+            &&& read.witnessed()
+            &&& read.receipt.element().1 == self.slots[(i + 1) as int]
+            &&& (read.point.get_timestamp(initial).is_some() ==>
+                read.point.get_timestamp(initial).unwrap() <= read.load.timestamp)
+        } by {
+            if i != at {
+                assert(prior.reads.dom().contains(i));
+            }
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn length_result(self, bound: nat, result: Option<u32>) -> bool {
+        &&& self.slots.len() <= bound + 1
+        &&& match result {
+            Some(count) => count + 1 == self.slots.len() && self.slots.last() == END,
+            None => self.slots.last() != END
+                && (self.slots.len() == bound + 1 || self.slots.last() >= bound),
+        }
+    }
+
+    proof fn follows_chain(
+        tracked &self, tracked chain: &OwnedChain, links: Seq<NextLink>, directory: LinkDirectory,
+        initial: ThreadView, depth: nat,
+    )
+        requires
+            self.from_links(links, top(chain.order), initial),
+            chain.valid(directory, initial),
+            describes_links(directory, links),
+            depth < self.slots.len(),
+        ensures
+            depth <= chain.order.len(),
+            forall|at: nat| at <= depth ==> #[trigger] self.slots[at as int]
+                == (if at == chain.order.len() { END } else { chain.order[at as int] }),
+        decreases depth,
+    {
+        if depth == 0 {
+            assert(self.slots[0] == top(chain.order));
+        } else {
+            let index = (depth - 1) as nat;
+            self.follows_chain(chain, links, directory, initial, index);
+            assert(self.reads.dom().contains(index));
+            let slot = self.slots[index as int];
+            assert(slot < END);
+            assert(index < chain.order.len());
+            assert(slot == chain.order[index as int]);
+            assert(owns_write(directory, slot as nat, chain.owners[slot as nat], initial));
+            assert(chain.order.contains(slot));
+            assert(chain.owners.dom().contains(slot as nat));
+            let tracked writer = chain.owners.tracked_borrow(slot as nat);
+            let tracked seen = self.reads.tracked_borrow(index);
+            assert(directory[slot as nat] == (links[slot as int].loc(), links[slot as int].history_id()));
+            seen.point.get_timestamp_loc(writer.point, initial);
+            matches_publication(writer, seen, initial);
+            assert(writer.write.value().successor == successor(chain.order, index as int));
+            assert(self.slots[depth as int] == if depth == chain.order.len() { END } else { chain.order[depth as int] });
+        }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn authenticates(
+        tracked &self, tracked chain: &OwnedChain, links: Seq<NextLink>, directory: LinkDirectory,
+        initial: ThreadView, result: Option<u32>,
+    )
+        requires
+            self.from_links(links, top(chain.order), initial),
+            self.length_result(links.len(), result),
+            chain.valid(directory, initial),
+            chain.order.len() <= links.len() < END,
+            forall|i: int| 0 <= i < chain.order.len() ==> #[trigger] chain.order[i] < links.len(),
+            describes_links(directory, links),
+        ensures
+            result == Some(chain.order.len() as u32),
+            self.slots == chain.order.push(END),
+    {
+        let last = (self.slots.len() - 1) as nat;
+        self.follows_chain(chain, links, directory, initial, last);
+        if result.is_none() {
+            assert(last < chain.order.len());
+            assert(self.slots.last() == chain.order[last as int]);
+            assert(chain.order[last as int] < links.len());
+            assert(false);
+        } else {
+            if last < chain.order.len() {
+                assert(owns_write(directory, chain.order[last as int] as nat,
+                    chain.owners[chain.order[last as int] as nat], initial));
+                assert(chain.order[last as int] < END);
+            }
+            assert(last == chain.order.len());
+            assert(result.unwrap() == last);
+            assert(self.slots =~= chain.order.push(END)) by {
+                assert forall|at: int| 0 <= at < self.slots.len() implies
+                    #[trigger] self.slots[at] == chain.order.push(END)[at] by {
+                    assert(0 <= at <= last);
+                    assert(self.slots[at] == if at == chain.order.len() { END } else { chain.order[at] });
+                }
+            }
+        }
+    }
 }
 
 } // verus!

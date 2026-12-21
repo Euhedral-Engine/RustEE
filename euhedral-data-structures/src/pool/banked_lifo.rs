@@ -164,16 +164,8 @@ impl BankedLifo {
         let _ = Self::replace(head, UNINITIALIZED, initial);
     }
 
-    fn chain_length(&self, mut slot: u32) -> Option<u32> {
-        let mut length = 0;
-        for _ in 0..self.links.len() {
-            if slot == END {
-                return Some(length);
-            }
-            slot = self.links.get(slot as usize)?.load();
-            length += 1;
-        }
-        (slot == END).then_some(length)
+    fn chain_length(&self, slot: u32) -> Option<u32> {
+        NextLink::chain_length(&self.links, slot)
     }
 
     fn record_slot(&self, head: &LifoHead, id: usize) -> u32 {

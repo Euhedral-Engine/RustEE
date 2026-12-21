@@ -12,7 +12,7 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 #[cfg(verus_keep_ghost)]
-use super::trusted::link_model::{LinkOwner, LinkWrite, SeenLink};
+use super::trusted::link_model::{ChainWalk, LinkOwner, LinkWrite, SeenLink};
 use super::trusted::{LinkLog, LinkWrites};
 use super::word::END;
 
@@ -340,5 +340,68 @@ impl NextLink {
         }}
         proof_with! { |= Ghost((before, after, store)) }
         ()
+    }
+
+    #[verus_spec(result =>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(ns): Ghost<int> -> walked: Tracked<ChainWalk>
+        requires
+            links@.len() < END,
+            forall|i: int| 0 <= i < links@.len() ==> {
+                let link = #[trigger] links@[i];
+                link.wf() && link.namespace() == ns
+            },
+        ensures
+            final(vs)@.contains(old(vs)@), walked@.from_links(links@, start, old(vs)@),
+            walked@.length_result(links@.len(), result),
+    )]
+    pub(super) fn chain_length(links: &[Self], start: u32) -> Option<u32> {
+        let mut slot = start;
+        let mut index = 0;
+        let bound = links.len();
+        proof_decl! {
+            let ghost initial = vs@;
+            let tracked mut trace = ChainWalk::start(start, links@, initial);
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                initial == old(vs)@, vs@.contains(initial),
+                bound == links@.len(), bound < END, index <= bound,
+                trace.from_links(links@, start, initial), trace.slots.len() == index + 1,
+                trace.slots.last() == slot,
+                forall|i: int| 0 <= i < links@.len() ==> {
+                    let link = #[trigger] links@[i];
+                    link.wf() && link.namespace() == ns
+                },
+            decreases bound - index,
+        ))]
+        while index < bound {
+            if slot == END {
+                return {
+                    proof_with! { |= Tracked(trace) }
+                    Some(index as u32)
+                };
+            }
+            let Some(link) = links.get(slot as usize) else {
+                return {
+                    proof_with! { |= Tracked(trace) }
+                    None
+                };
+            };
+            proof_decl! { let tracked seen; let ghost before = vs@; }
+            let next = {
+                proof_with! { Tracked(&mut *vs) => Tracked(seen) }
+                link.load()
+            };
+            proof! { trace.extend(seen, links@, start, initial, before); }
+            slot = next;
+            index += 1;
+        }
+        let result = if slot == END {
+            Some(index as u32)
+        } else {
+            None
+        };
+        proof_with! { |= Tracked(trace) }
+        result
     }
 }
