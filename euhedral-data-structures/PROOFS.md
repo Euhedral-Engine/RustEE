@@ -400,6 +400,18 @@ supplies the platform allocation limit and preserves slot order when
 converting the backing vector to a boxed slice. Runtime tests exercise the
 allocation behavior, invalid constructor limits, and colliding keys.
 
+## Collection and queue runtime coverage
+
+Regular Rust and Bazel CI exercise compiled collection and queue entry points.
+The checked arithmetic, collection invariants, and wrapper transitions replace
+duplicate behavior tests. Retained runtime cases exercise native allocation,
+representation, destructor and unwind behavior, and the collection proofs'
+store and selector contracts.
+The concurrent queue tests continue to exercise role admission, contention,
+delivery, and FIFO within partitions. Miri selects those native cases alongside
+its existing concurrent queue coverage. The ClosableCount runtime tests continue
+to exercise Rust destructor dispatch.
+
 ## Owned state
 
 A verified [`Owned`](src/sync/owned.rs) caller holds a permission for the cell

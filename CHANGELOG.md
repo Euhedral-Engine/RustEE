@@ -141,7 +141,7 @@ Compact index of RustEE changes, newest first. Scan [Breaking Changes](#breaking
 
 | Date | Crates | Label | Upgrade Impact | Summary | Details |
 |---|---|---|---|---|---|
-| 2026-12-20 | data-structures | `fix` | Behavior | Verify synchronization contracts and preserve outer waiter registration through a nested wait | [Details](docs/changelog/2026-12.md#verify-synchronization-contracts-euhedral-data-structures-2026-12-20) |
+| 2026-12-20 | data-structures | `fix` | Behavior | Verify synchronization contracts, preserve nested wait registrations, and retire duplicate collection and queue tests | [Details](docs/changelog/2026-12.md#verify-synchronization-contracts-euhedral-data-structures-2026-12-20) |
 | 2026-12-20 | net, gpu, io | `breaking` | Breaking | Reserve caller capacity explicitly and return refused timer factories and stream leases | [Details](docs/changelog/2026-12.md#network-and-gpu-callers-reserve-collection-capacity-euhedral-net-euhedral-gpu-euhedral-io-2026-12-20) |
 | 2026-12-20 | net | `breaking` | Breaking | Return ownership of foreign or stale permits and HTTP/1 connections on refusal | [Details](docs/changelog/2026-12.md#connection-pools-return-foreign-and-stale-handles-euhedral-net-2026-12-20) |
 | 2026-12-20 | data-structures, core | `breaking` | Breaking | Check slab and partition access, return refused slab and heap insertions, report pipeline refusals, and tighten list iterator size claims | [Details](docs/changelog/2026-12.md#collections-and-partitioned-queues-return-refusals-euhedral-data-structures-euhedral-core-2026-12-20) |

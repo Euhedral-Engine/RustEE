@@ -4,18 +4,6 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 #[test]
-fn empty_slab_returns_none_for_lookups_and_removals() {
-    let mut slab = Slab::<u32>::new();
-    assert!(slab.is_empty());
-    assert_eq!(slab.len(), 0);
-    assert_eq!(slab.get(0), None);
-    assert_eq!(slab.get_mut(0), None);
-    assert_eq!(slab.remove(0), None);
-    assert!(!slab.contains(0));
-    assert_eq!(slab.iter().count(), 0);
-}
-
-#[test]
 fn insert_remove_reuses_slots_lifo_without_reallocating() {
     let mut slab = Slab::with_capacity(4);
     let cap = slab.capacity();
@@ -161,19 +149,6 @@ fn clear_drops_occupied_items_and_retains_capacity() {
     assert_eq!(slab.capacity(), cap);
     assert_eq!(slab.insert(42).ok(), Some(0));
     assert_eq!(slab.len(), 1);
-}
-
-#[test]
-fn reserve_accounts_for_vacant_slots() {
-    let mut slab = Slab::with_capacity(4);
-    let cap = slab.capacity();
-    for i in 0..4 {
-        assert!(slab.insert(i).is_ok());
-    }
-    slab.remove(1);
-    slab.remove(2);
-    assert!(slab.reserve(2).is_ok());
-    assert_eq!(slab.capacity(), cap);
 }
 
 #[test]

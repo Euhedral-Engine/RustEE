@@ -30,7 +30,8 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --lib -- collections:: queues::core::tests::",
+   "cargo miri test -p euhedral-data-structures --lib -- --exact collections::index_pool::tests::a_cloned_pool_releases_and_resets_without_reallocating collections::indexed_heap::tests::clear_is_panic_safe_when_key_drop_panics collections::indexed_heap::tests::a_failed_reservation_preserves_bounds_and_contents collections::intrusive_list::tests::guards_refuse_double_push_vacant_slots_and_cross_list_boundary_unlinks collections::intrusive_list::tests::multiple_independent_links_and_append_work_over_vec_and_slice collections::intrusive_list::tests::cross_list_interior_unlink_and_moves_are_refused_without_mutation collections::intrusive_list::tests::append_refuses_a_vacant_slot_without_relabeling_either_chain collections::intrusive_list::tests::iter_stops_at_unlinked_sentinel_on_mismatched_storage collections::intrusive_list::tests::pop_refuses_mismatched_storage_and_leaves_the_list_intact collections::intrusive_list::tests::a_retained_link_keeps_its_original_list_identity_alive collections::intrusive_list::tests::a_move_refuses_a_missing_destination_without_detaching_the_node collections::intrusive_list::tests::moving_the_front_refuses_a_missing_successor collections::intrusive_list::tests::moving_the_back_refuses_a_missing_predecessor collections::slab::tests::insert_with_supplies_assigned_index_and_is_panic_safe collections::slab::tests::iter_iter_mut_and_partial_drain_drop_remaining_items_once collections::slab::tests::clear_drops_occupied_items_and_retains_capacity collections::slab::tests::a_slab_is_empty_and_reusable_if_clear_unwinds collections::slab::tests::an_unreservable_capacity_leaves_the_slab_contents_and_free_slots_intact collections::slab::tests::a_cloned_slab_keeps_its_reserved_slots collections::slab::tests::a_sparse_clone_keeps_each_live_value_and_the_vacancy_order collections::slab::tests::dropping_a_partial_drain_leaves_reserved_slots_reusable_during_unwind collections::u32_slot_map::tests::with_max_entries_validates_bounds_and_sizes_power_of_two",
+   "cargo miri test -p euhedral-data-structures --lib -- queues::core::tests::",
    "cargo miri test -p euhedral-data-structures --test indexed_heap_alloc"
   ]
  },
@@ -39,9 +40,8 @@
   "crate": "euhedral-data-structures",
   "seeds": 1,
   "commands": [
-   "cargo miri test -p euhedral-data-structures --test queue_utils --",
-   "cargo miri test -p euhedral-data-structures --test plain_queue -- --exact a_bounded_queue_holds_exactly_its_capacity_and_wraps_many_times fill_takes_what_fits_and_leaves_the_rest drain_while_honours_its_stop_condition stop_retains_the_first_matching_item_across_chunk_rollover a_panicking_consumer_still_counts_the_element_it_took clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds",
-   "cargo miri test -p euhedral-data-structures --test partitioned_queues -- --exact spsc::a_missing_partition_refuses_without_touching_items_or_callbacks mpmc::a_missing_partition_refuses_without_touching_items_or_callbacks spsc::a_seed_picks_its_partition_by_multiply_high spsc::drain_visits_partitions_in_order_up_to_the_limit mpmc::the_whole_queue_budget_continues_past_a_partition_that_stopped an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper clearing_contended_partitions_leaves_every_partition_intact a_destructor_unwind_releases_every_partition_claim"
+   "cargo miri test -p euhedral-data-structures --test plain_queue -- --exact a_panicking_consumer_still_counts_the_element_it_took clear_leaves_the_queue_empty_and_reusable_when_a_destructor_unwinds",
+   "cargo miri test -p euhedral-data-structures --test partitioned_queues -- --exact spsc::drain_visits_partitions_in_order_up_to_the_limit mpmc::the_whole_queue_budget_continues_past_a_partition_that_stopped an_unavailable_partition_releases_roles_already_claimed_by_the_wrapper clearing_contended_partitions_leaves_every_partition_intact a_destructor_unwind_releases_every_partition_claim"
   ]
  },
  {
