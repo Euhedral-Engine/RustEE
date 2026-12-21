@@ -15,11 +15,26 @@ a clear bit, acquires no owner, and leaves the word's value unchanged.
 Each update checks the physical word, the previous and resulting values,
 the actual ordering, and its position at the end of the word's history.
 
-The proof transfers the same [link owner](banked-lifo.md) that the stack
-uses. Composition with the [public stack adapter](../../src/pool/free_index_stack/stack.rs) is pending. That
-boundary must supply the exact index owner on pop and consume it on
-push. Construction must supply the initialized link owners to the
-bitmap for an empty stack and to the LIFO for a full stack.
+[Construction](../../src/pool/free_index_stack.rs) keeps the linked stack
+head and bitmap on the same link directory. A full stack gives every
+initialized link owner to the head in ascending pop order. An empty
+stack gives every owner to its corresponding bitmap bit. The padded head
+contains the head produced by construction. The bitmap allocation checks
+that its word count fits the layout on the target. A constructor requests
+linked storage exactly when the capacity and bitmap layout checks pass,
+including at zero capacity. Successful construction returns the requested
+capacity. Every failure returns that capacity in its error and publishes
+no stack or startup custody.
+
+The pinned allocation specification allows a reservation to fail even
+when its requested length is zero. The admission proof covers the request
+for linked storage at zero capacity. The native tests check that both
+zero-capacity constructors succeed and yield empty stacks.
+
+The [public mutation adapter](../../src/pool/free_index_stack/stack.rs)
+still depends on the linked stack contracts. A pop must supply the exact
+index owner for checkout, and a push must consume the owner acquired by
+the successful bitmap return.
 
 The existing native integration tests exercise construction, word
 boundaries, duplicate and invalid returns, LIFO order, and concurrent

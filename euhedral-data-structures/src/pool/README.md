@@ -13,8 +13,8 @@ safe: any thread may return items; `SinglePool` checks out from its owner only, 
 | [`PoolRecycler<T>`](recycler.rs) | Cloneable weak return handle; `try_recycle` hands a rejected item back, `recycle` drops it and returns `false`. |
 | [`Pooled<T>`](pooled.rs) | `Box<T>` guard that runs a `fn(&mut T)` reset and returns the box on drop or `recycle`; `into_box` detaches it. |
 | [`PoolCapacityError`](capacity.rs) | Names the rejected `requested` capacity for `SinglePool` and `SharedPool`. |
-| [`FreeIndexStack`](free_index_stack/stack.rs) | Lock-free, fixed-capacity LIFO stack of `u32` indices in `0..capacity` that refuses duplicate or out-of-bounds pushes (`&self` from any thread). |
-| [`FreeIndexStackCapacityError`](free_index_stack/stack.rs) | Names the rejected `requested` capacity for `FreeIndexStack`. |
+| [`FreeIndexStack`](free_index_stack.rs) | Lock-free, fixed-capacity LIFO stack of `u32` indices in `0..capacity` that refuses duplicate or out-of-bounds pushes (`&self` from any thread). |
+| [`FreeIndexStackCapacityError`](free_index_stack.rs) | Names the rejected `requested` capacity for `FreeIndexStack`. |
 | [`SizeClassPool<const CLASSES: usize>`](size_class_pool.rs) | Lock-free, per-class LIFO pool of `u64` values with a preallocated total entry limit and whole-class `drain_class` (`&self` from any thread). |
 | [`SizeClassPoolCapacityError`](size_class_pool.rs) | Names the rejected `requested` entry limit for `SizeClassPool`. |
 
