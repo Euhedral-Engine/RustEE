@@ -62,8 +62,9 @@ The [successor pointer](../../src/queues/chunk/successor/native.rs) seals the
 original Box lease after a Relaxed store. Checked LINK operations issue
 handoff evidence from an Acquire of the exact same-slot Release. They
 model the byte tag `2` and the pointer sentinel at address `1`. Following
-the successor transfers the original lease and activation and yields
-the right to reset the predecessor's pointer to null with Relaxed.
+the successor transfers the original lease and activation and a view
+covering the staged successor. It also yields the right to reset the
+predecessor's pointer to null with Relaxed.
 The native rotation and slot operations are source-audited. Core still
 has to supply the slot authority, the actual chunk-to-marker association,
 and the authority to recycle the predecessor with empty slots.

@@ -291,6 +291,7 @@ impl<T> ChunkNext<T> {
             taken.1@.before() == old(view)@,
             taken.1@.after() == final(view)@,
             result == taken.0@.pointer(), result.addr() != 0,
+            final(view)@.contains(taken.1@.write().cell.stored_at()),
             final(view)@.contains(taken.0@.initialized_at()),
             final(view)@.contains(old(view)@),
         opens_invariants none
