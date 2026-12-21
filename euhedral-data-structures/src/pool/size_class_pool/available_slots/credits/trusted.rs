@@ -63,13 +63,23 @@ pub(in crate::pool::size_class_pool::available_slots) mod Availability {
 #[path = "verus/values.rs"]
 pub(in crate::pool::size_class_pool) mod values;
 #[cfg(verus_keep_ghost)]
-pub(super) use values::{ValueOwner, value_storage as ValueStorage};
+pub(in crate::pool::size_class_pool) use crate::pool::banked_lifo::trusted::{
+    LinkDirectory, LinkOwner,
+};
+#[cfg(verus_keep_ghost)]
+pub(super) use values::{SlotCustody, ValueOwner, slot_storage as SlotStorage};
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::pool::size_class_pool) type LinkDirectory = ();
+#[cfg(not(verus_keep_ghost))]
+pub(in crate::pool::size_class_pool) type LinkOwner = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type SlotCustody = ();
 #[cfg(not(verus_keep_ghost))]
 pub(super) type ValueOwner = ();
 #[cfg(not(verus_keep_ghost))]
-pub(super) use erased_value_storage as ValueStorage;
+pub(super) use erased_slot_storage as SlotStorage;
 #[cfg(not(verus_keep_ghost))]
-pub(in crate::pool::size_class_pool::available_slots) mod erased_value_storage {
+pub(in crate::pool::size_class_pool::available_slots) mod erased_slot_storage {
     pub type Instance = ();
     #[allow(
         non_camel_case_types,

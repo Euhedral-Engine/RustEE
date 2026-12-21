@@ -26,6 +26,9 @@ pub(in crate::pool::size_class_pool) use trusted::values;
 use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
 #[cfg(verus_keep_ghost)]
 use history::{extend_read_log, newer_failure, read_log, record_read};
+pub(in crate::pool::size_class_pool) use trusted::LinkDirectory;
+#[cfg(verus_keep_ghost)]
+pub(in crate::pool::size_class_pool) use trusted::LinkOwner;
 use trusted::ReadLog;
 pub(super) use trusted::Seen;
 pub(super) mod physical_word;

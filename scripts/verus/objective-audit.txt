@@ -112,11 +112,13 @@ euhedral-data-structures/src/pool/banked_lifo/verus/root_records.rs RootDependen
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs SlotReturn objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs CurrentWord objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotCheckout objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotClaim objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs SlotLease objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/history.rs Seen objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/model.rs CreditEvent objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs PublishedValue objective
+euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs SlotCustody objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/verus/values.rs ValueOwner objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedInitial objective
 euhedral-data-structures/src/pool/banked_lifo/verus/startup.rs BankedReady objective

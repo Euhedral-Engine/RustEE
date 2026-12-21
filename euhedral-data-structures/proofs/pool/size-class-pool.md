@@ -51,26 +51,30 @@ this argument. The argument from that evidence to lock-free progress is manual.
 
 Every entry has a preallocated Relaxed atomic value word. Construction
 initializes each word to zero, then puts its exclusive permission in the
-allocation bitmap while its bit is free. The bitmap's initial messages
-contain the initialized value views. Allocation still reserves the bitmap
-before reserving the values.
+allocation bitmap while its bit is free. Each bit also receives the link
+permission for the same index from the empty stack's startup owner map.
+The bitmap's initial messages cover both initialized words. Allocation
+reserves the bitmap before reserving the values.
 
-Claiming a bit transfers the permission with the exclusive slot lease.
-The acquire observes the last return's view or, on first use, the
+Claiming a bit transfers both permissions together with the exclusive slot
+lease. The acquire observes the last return's view or, on first use, the
 initialization view. The slot owner writes through the physical word
 permission and records the new value, timestamp, and publishing thread's
 view. Loading through that same permission in a view that covers the
 write returns exactly the recorded value. No other write can intervene
-while that permission is held. Recycling puts the permission back with
-the bit and publishes a view that covers the last write, including when
-draining a detached slot without reading it during unwinding.
+while that permission is held. The value write hands the same link
+permission onward separately from the published value lease. Recycling
+requires both permissions for the same index in the same pool directory.
+It puts them back together with the bit and publishes a view that covers
+the last writes, including when draining a detached slot without reading
+its value during unwinding.
 
 The [physical value operations](../../src/pool/size_class_pool/value_slots.rs)
 are shared by push, pop, and drain. The remaining
 [class stack](banked-lifo.md) obligation is to move the exact published
-lease with its index. Push must consume it at insertion. Pop must return
-it once with a view covering the recorded write. Detach must acquire and
-transfer each matching lease into the detached chain exactly once. Each
-lease remains with the drain guard until it is returned, including if the
-callback unwinds. These obligations also apply when the head changes
-representation while an operation is delayed.
+value lease together with the link for its index. Push takes both at
+insertion. Pop returns both once with a view covering their writes. Detach
+transfers each pair to the detached chain exactly once. The drain guard
+holds each pair until it is returned, including if the callback unwinds.
+These obligations also apply when the head changes representation while
+an operation is delayed.
