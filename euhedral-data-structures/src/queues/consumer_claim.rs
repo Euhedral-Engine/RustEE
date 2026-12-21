@@ -47,7 +47,7 @@ pub open spec fn closed_free_messages(history: AtomicHistory<bool>, latest: nat)
         ==> history.contains_timestamp(at + 1)
 }
 
-pub(super) struct ConsumerClaim {
+pub(super) struct QueueClaim {
     native: PAtomicWeakBool,
     #[allow(dead_code, reason = "only the proof accesses the claim invariant")]
     invariant: Tracked<ObjectiveInvariant<(CellId, Loc), State, ClaimPredicate>>,
@@ -60,7 +60,7 @@ pub(super) closed spec fn belongs_to(right: ConsumerRight, id: Loc) -> bool {
 }
 
 pub(crate) struct ConsumerLock<'a> {
-    cell: &'a ConsumerClaim,
+    cell: &'a QueueClaim,
     #[allow(dead_code, reason = "only the proof accesses the release right")]
     right: Tracked<Option<ConsumerRight>>,
 }
@@ -111,7 +111,7 @@ impl<'a> ConsumerLock<'a> {
     }
 }
 
-impl ConsumerClaim {
+impl QueueClaim {
     #[verifier::type_invariant]
     closed spec fn wf(&self) -> bool {
         self.invariant@.constant().0 == self.native.loc()
@@ -150,15 +150,31 @@ impl ConsumerClaim {
         no_unwind
     {
         proof { use_type_invariant(self); }
-        let tracked mut view = ViewSeen::new();
-        let (acquired, Tracked(claim)) = self.try_acquire(Tracked(&mut view));
+        let (acquired, right) = self.try_take();
         if acquired {
-            let tracked claim = claim.tracked_unwrap();
-            let tracked right = (claim, view);
-            Some(ConsumerLock { cell: self, right: Tracked(Some(right)) })
+            Some(ConsumerLock { cell: self, right })
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn try_take(&self) -> ((acquired, right): (bool, Tracked<Option<ConsumerRight>>))
+        ensures
+            acquired == right@.is_some(),
+            acquired ==> belongs_to(right@.unwrap(), self.id()),
+        opens_invariants [self.namespace()]
+        no_unwind
+    {
+        proof { use_type_invariant(self); }
+        let tracked mut view = ViewSeen::new();
+        let (acquired, Tracked(claim)) = self.try_acquire(Tracked(&mut view));
+        let tracked right = if acquired {
+            Some((claim.tracked_unwrap(), view))
+        } else {
+            None
+        };
+        (acquired, Tracked(right))
     }
 
     #[inline(always)]

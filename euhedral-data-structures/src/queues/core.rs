@@ -8,7 +8,7 @@
 //! enforce: one single-producer (`sp_*`) caller at a time, one single-consumer (`sc_*`) caller at a time.
 
 use super::chunk::{Chunk, ChunkPool, FULL, LINK, SlotStorage, TaggedSlot};
-use super::consumer_claim::{ConsumerClaim, ConsumerLock};
+use super::consumer_claim::{ConsumerLock, QueueClaim};
 use super::queue::Sink;
 use super::queue_utils::{INCREMENT, MAX_SIZE, RESIZING, RingLayout, SHIFT};
 use crate::atomics::CachePadded;
@@ -78,7 +78,7 @@ pub(crate) struct Core<T, S: SlotStorage<T> = TaggedSlot<T>> {
     config: CachePadded<Config>,
     pub(crate) shared: CachePadded<Shared<T, S>>,
     /// Whether a consumer currently holds this multi-consumer queue.
-    mc_lock: CachePadded<ConsumerClaim>,
+    mc_lock: CachePadded<QueueClaim>,
 }
 
 unsafe impl<T: Send, S: SlotStorage<T>> Send for Core<T, S> {}
@@ -134,7 +134,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
                 capacity,
                 max_consume_batch: u64::MAX,
             }),
-            mc_lock: CachePadded::new(ConsumerClaim::new()),
+            mc_lock: CachePadded::new(QueueClaim::new()),
         }
     }
 
@@ -173,7 +173,7 @@ impl<T, S: SlotStorage<T>> Core<T, S> {
         self.mc_lock.try_lock()
     }
 
-    pub(super) fn consumer_claim(&self) -> &ConsumerClaim {
+    pub(super) fn consumer_claim(&self) -> &QueueClaim {
         &self.mc_lock
     }
 
