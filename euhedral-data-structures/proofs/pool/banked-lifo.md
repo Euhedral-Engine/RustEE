@@ -96,8 +96,10 @@ A counted root holds its available count plus one
 structural reference. The structural reference keeps the root's epoch
 charge registered. Admission transfers one reference and drain transfers
 the remaining availability into the same membership registry, at the
-physical root CAS. Replacing or clearing a counted root returns its
-structural reference with any unreserved units. A failed comparison hands back the proposal's own budget.
+physical root CAS. A clearing or removing CAS returns the former root's
+structural reference with any unreserved units. A pushing CAS transfers
+these references and the caller's pin to the new record's predecessor
+debt. A failed comparison returns the proposed inputs.
 Dependent comparisons borrow the caller's positive references and the
 root's references through the same registered count invariant. A winning
 comparison therefore identifies the exact protected birth, including
@@ -116,19 +118,24 @@ at the root RMW. The first cursor CAS takes the rooted chain and its
 actual membership ledger. Native callers still need to carry the
 acquired membership and predecessor debt through cleanup.
 
-The relaxed debt read returns a same-incarnation observation of the
-published predecessor or a later cleared value. A precheck that sees a
-predecessor issues one exchange right. The acquire-release exchange
-consumes that right as it borrows the live writer and advances the
-cleared suffix by one physical update. The receipt records that exact
-exchange and its old value. The exchange attaches the new view to one
-of the updater's retained references. A physical decrement folds the views of its released units into
-the count message. The last decrement covers the newest debt stamp, even
-when a different caller cleared the debt. A later reuse acquires that
-view through the bitmap. The root CAS still needs to prove the transfer
-of the predecessor's reference budget to a successful proposal. While
-the debt field and count are checked, settling that numeric debt has no
-complete ownership proof yet.
+A record's predecessor debt is committed at the successful root CAS.
+The commitment identifies the predecessor's exact publication birth and
+the new record's own physical publication. Root samples carry this
+commitment in their immutable history.
+
+A relaxed debt precheck observing a predecessor issues one exchange
+right. The acquire-release exchange consumes that right and records
+its exact previous value. The claimant receives the predecessor's
+reference budget and releases it using the record's published birth
+field. A raw pin or a pending membership covers the debt operations.
+The exchange updates one of the updater's references with the new view.
+A membership keeps its backing until it completes or is promoted.
+
+A decrement folds the views of its released references into the count
+message. The last decrement covers the newest debt stamp. Reuse
+acquires that view through the bitmap. The fallback callers still need
+to carry the debt observation and discharge receipts through the
+operation's retry and retirement paths.
 
 The [epoch reference count](../../src/pool/banked_lifo/epoch_count.rs)
 matches its native count to a set of unique charges. A retain requires a

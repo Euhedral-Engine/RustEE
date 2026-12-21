@@ -41,6 +41,7 @@ impl BankedInitial {
 impl BankedLifo {
     pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
         &&& self.free_records.started(ready.records)
+        &&& self.debt_custody@.constant().0 == self.free_records.start_id()
         &&& self.free_epochs.started(ready.epochs)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
         &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
@@ -104,6 +105,7 @@ impl BankedLifo {
         &&& self.links@.len() == capacity
         &&& initial_links(self.links@, initial.owners, view, capacity, full, link_ns)
         &&& self.free_records.wf() && self.free_records.capacity() == record_count
+        &&& self.debt_custody@.constant().0 == self.free_records.start_id()
         &&& self.free_epochs.wf() && self.free_epochs.capacity() == epoch_count
         &&& self.free_records.namespace() == record_ns.3 && self.free_epochs.namespace() == epoch_ns.2
         &&& record::directory(self.records@, self.free_records.keys(), record_ns.0, record_ns.1, record_ns.2,

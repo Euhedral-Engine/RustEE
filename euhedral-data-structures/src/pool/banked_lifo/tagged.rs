@@ -24,6 +24,10 @@ use super::epoch::Epoch;
 #[cfg(verus_keep_ghost)]
 use super::epoch::FieldsPred;
 use super::link::NextLink;
+#[cfg(verus_keep_ghost)]
+use super::references::ReferenceCount;
+#[cfg(verus_keep_ghost)]
+use super::trusted::DebtInvariant;
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::{
@@ -41,6 +45,8 @@ use super::trusted::chain::{
 #[cfg(verus_keep_ghost)]
 use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
+use super::trusted::debt_calls::{DebtCommitted, DebtInstall};
+#[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{
     EpochAccess, EpochBinding, EpochRegion, advance_epoch_word, epoch_last,
 };
@@ -55,7 +61,8 @@ use super::trusted::refs_model::ReferenceUnits;
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{
     CohortAction, CohortCas, CohortMessage, CohortRecords, CohortSample, RootClosure,
-    RootDependency, RootProposal, candidate_key, registered_publication,
+    RootDependency, RootProposal, candidate_key, commit_predecessor, exact_debt,
+    registered_publication,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{
@@ -75,7 +82,7 @@ use super::word::{END, INIT, UNINITIALIZED, cursor, low_index};
 verus! {
 
 type BankIds = (InstanceId, InstanceId);
-type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, EpochRegistration, (InstanceId, Map<nat, MetadataKey>), InstanceId, InstanceId, InstanceId);
+type Key = (CellId, nat, u32, BankIds, InstanceId, LinkDirectory, InstanceId, CellId, nat, EpochRegistration, (InstanceId, Map<nat, MetadataKey>), InstanceId, InstanceId, InstanceId, InstanceId);
 type BankModels = (GateModel::Instance, GateModel::Instance);
 type BankHistory = (Option<Published>, Option<Published>);
 type Recent = (BankHistory, BankHistory);
@@ -152,6 +159,7 @@ spec fn observed_message(
     &&& records.messages.dom().contains(at)
     &&& records.messages[at].word == point.hist().value(at)
     &&& records.messages[at].view == point.hist().thread_view(at)
+    &&& records.messages[at].describes_debt(point.loc())
 }
 
 spec fn cohort_record_history(point: AtomicPointsTo<u64>, records: CohortRecords, last: nat) -> bool {
@@ -168,6 +176,7 @@ proof fn append_cohort_record(
         cohort_record_history(before, previous, last),
         store_insert_history(before, after, next, last + 1, step.store_message_view),
         current.messages == previous.messages.insert(last + 1, current.snapshot(next, step.store_message_view)),
+        current.snapshot(next, step.store_message_view).describes_debt(after.loc()),
     ensures cohort_record_history(after, current, last + 1),
 {
     assert(current.messages.dom() =~= after.hist().dom());
@@ -312,6 +321,8 @@ spec fn cohort_valid(key: Key, state: CohortState) -> bool {
     &&& contiguous(history, key.8, last)
     &&& records.instance_id() == key.11
     &&& records.value().backing == key.13
+    &&& records.value().debt_registry == key.14
+    &&& records.value().cohort_location == key.7
     &&& records.value().matches_word(cohort_encoding(key.2), key.10.0, history.value(last))
     &&& records.value().seen(history.thread_view(last))
     &&& history.value(last) == UNINITIALIZED ==> records.value().inline_tip.is_none() && records.value().adoptions.dom().is_empty()
@@ -527,6 +538,9 @@ proof fn advance_cohort(
         old(held).1.instance_id() == preceding.1.instance_id(),
         roots.id() == key.11,
         old(held).1.value().registered(key.10.1), old(held).1.value().backing == key.13,
+        old(held).1.value().debt_registry == key.14 && old(held).1.value().cohort_location == key.7,
+        *old(held) == preceding && current == next
+            || old(held).1.value().snapshot(next, step.store_message_view).describes_debt(key.7),
         old(held).0.0.value().unwrap().dormant.is_some() ==>
             old(held).0.0.value().unwrap().dormant.unwrap().covered(key.13),
         old(held).1.value().messages == preceding.1.value().messages,
@@ -556,6 +570,7 @@ proof fn advance_cohort(
         },
         observed.0.value().publication.is_some() ==> registered_publication(observed.0.value().publication.unwrap(), key.10.1),
         observed.1.value() == old(held).1.value().snapshot(next, step.store_message_view),
+        observed.0.value().describes_debt(key.7), observed.1.value().describes_debt(key.7),
         final(held).1.value() == (CohortRecords { messages: final(held).1.value().messages, ..old(held).1.value() }),
         before.hist().is_max_timestamp(step.load_timestamp),
         after.hist().is_max_timestamp(step.load_timestamp + 1),
@@ -584,6 +599,11 @@ proof fn advance_cohort(
         }
     }
     let prior = preceding.1.value();
+    assert(prior.messages[last] == prior.snapshot(current, step.load_message_view));
+    assert(prior.snapshot(current, step.load_message_view).describes_debt(key.7));
+    if *held == preceding && current == next {
+        assert(held.1.value().snapshot(next, step.store_message_view).debt == prior.snapshot(current, step.load_message_view).debt);
+    }
     if current != UNINITIALIZED {
         prior.describe_word(cohort_encoding(key.2), key.10.0, current, step.load_message_view);
         describe_chain_tip(key, preceding.0.0.value().unwrap(), prior, current, step.load_message_view);
@@ -843,6 +863,10 @@ impl TaggedHead {
         self.invariant@.constant().13
     }
 
+    pub(super) closed spec fn debt_id(&self) -> InstanceId {
+        self.invariant@.constant().14
+    }
+
     pub(super) closed spec fn capacity(&self) -> u32 {
         self.invariant@.constant().2
     }
@@ -1093,7 +1117,7 @@ impl TaggedHead {
 
     #[verus_spec(head =>
         with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>,
-            Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Tracked(pending): Tracked<PendingEpoch>, Tracked(init): Tracked<HeadInit>,
+            Ghost(inline): Ghost<EpochRegistration>, Ghost(backing): Ghost<InstanceId>, Ghost(debt): Ghost<InstanceId>, Tracked(pending): Tracked<PendingEpoch>, Tracked(init): Tracked<HeadInit>,
             Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>
         requires
             init.matches(atomic, capacity),
@@ -1105,7 +1129,7 @@ impl TaggedHead {
             activation.value() == (0nat, false),
         ensures
             head.wf(), head.record_registry() == registry.0, head.registered_records() == registry.1,
-            head.capacity() == capacity, head.backing_id() == backing,
+            head.capacity() == capacity, head.backing_id() == backing, head.debt_id() == debt,
             head.namespace() == ns,
             head.banks() == (models.0.id(), models.1.id()),
             head.history_id() == init.identity(),
@@ -1142,7 +1166,7 @@ impl TaggedHead {
             let tracked (Tracked(chain_storage), Tracked(stored)) = ChainStorage::Instance::initialize(chain, chain.owners);
             let tracked pending_root = RootChain { dormant: Some(pending), active: None, detached: None };
             let tracked (Tracked(rooted_chain), Tracked(cohort_held)) = RootChainStorage::Instance::initialize(pending_root, Some(pending_root));
-            let tracked (Tracked(record_roots), Tracked(mut records), _, _) = CohortRoots::Instance::start(backing, Map::tracked_empty(), None, Map::tracked_empty());
+            let tracked (Tracked(record_roots), Tracked(mut records), _, _) = CohortRoots::Instance::start(backing, debt, cohort.loc(), Map::tracked_empty(), None, Map::tracked_empty(), Map::tracked_empty());
             proof {
                 let view = cohort_point.hist().thread_view(cohort_first);
                 let tracked _first = record_roots.write_message(cohort_first, UNINITIALIZED, view, &mut records);
@@ -1161,7 +1185,7 @@ impl TaggedHead {
                 assert(cohort_record_history(cohort_point, records.value(), cohort_first));
             }
             let tracked invariant = Inv::new(
-                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing),
+                (atomic.loc(), time, capacity, banks, stamp_log.id(), directory, chain_storage.id(), cohort.loc(), cohort_first, inline, registry, record_roots.id(), rooted_chain.id(), backing, debt),
                 ((pt, (((Some(active), ((Some(published), None), (None, None))), ledger), stored)),
                     (cohort_point, ((cohort_held, cohort_started), records))),
                 ns,
@@ -1533,6 +1557,8 @@ impl TaggedHead {
             evidence@.message.value().publication.is_some() ==>
                 registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
             final(vs)@.contains(evidence@.message.value().view),
+            evidence@.message.value().describes_debt(self.cohort_loc()),
+            exact_debt(evidence@.debt, evidence@.message.value(), self.debt_id()),
             evidence@.before.loc() == self.cohort_loc(),
             evidence@.after.loc() == self.cohort_loc(),
             evidence@.event.success_order == order, evidence@.event.failure_order.is_none(), evidence@.event.weak.is_none(),
@@ -1561,7 +1587,8 @@ impl TaggedHead {
                     let ghost preceding = held;
                     let tracked messages = advance_cohort(self.record_roots.borrow(), self.invariant@.constant(),
                         before, &point, &mut held, preceding, word, word, step);
-                    evidence = CohortSample { message: messages.0, before, after: point, event: step };
+                    let tracked debt = self.record_roots.borrow().read_debt(&held.1, &messages.0);
+                    evidence = CohortSample { message: messages.0, debt, before, after: point, event: step };
                     contents = (tagged, (point, held));
                 }
             });
@@ -1570,17 +1597,25 @@ impl TaggedHead {
         proof_with! { |= Tracked(evidence) }
         word
     }
+}
 
+impl TaggedHead {
     #[inline]
+    #[verus_verify(rlimit(30))]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(proposal): Tracked<Option<RootProposal>>,
             Tracked(dependency): Tracked<Option<RootDependency<'_>>>,
             Ghost(previous): Ghost<(u32, usize)>, Ghost(next): Ghost<(u32, usize)>, Ghost(action): Ghost<CohortAction>,
-            Tracked(edit): Tracked<RootEdit>, Tracked(backing): Tracked<&BackingInvariant>
-            -> evidence: Tracked<(CohortCas, Option<RootProposal>, Option<ReferenceUnits>, Option<RootEdit>, Option<RootEffect>)>
+            Tracked(edit): Tracked<RootEdit>, Tracked(backing): Tracked<&BackingInvariant>,
+            Tracked(debts): Tracked<&DebtInvariant>,
+            Tracked(push_pin): Tracked<Option<(&ReferenceCount, ReferenceUnits)>>
+            -> evidence: Tracked<(CohortCas, Option<RootProposal>, Option<ReferenceUnits>, Option<RootEdit>,
+                Option<RootEffect>, Option<ReferenceUnits>, Option<DebtCommitted>)>
         requires
             self.wf(), expected != UNINITIALIZED, new != UNINITIALIZED,
             backing.constant().1 == self.backing_id(), backing.namespace() != self.namespace(),
+            debts.constant() == (self.record_registry(), self.debt_id()),
+            debts.namespace() != self.namespace() && debts.namespace() != backing.namespace(),
             edit.fresh.is_some() ==> edit.fresh.unwrap().covered(self.backing_id()),
             edit.ticket.is_some() ==> {
                 let (pop, handle) = edit.ticket.unwrap();
@@ -1594,7 +1629,20 @@ impl TaggedHead {
                 &&& CohortRecords::proposed_root(encoding, previous, next, self.record_registry(), action, proposal, old(vs)@, self.backing_id())
                 &&& edit.offered(action, self.inline_registration(), previous, encoding, self.record_log_id(), self.record_registry(), proposal, old(vs)@)
                 &&& proposal.is_some() ==> registered_publication(proposal.unwrap().0.value(), self.registered_records())
-                &&& dependency.is_some() == action.dependent(encoding, previous.1)
+                &&& dependency.is_some() == (action != CohortAction::Push && action.dependent(encoding, previous.1))
+                &&& push_pin.is_some() == (action == CohortAction::Push && encoding.record_id(previous.1))
+                &&& push_pin.is_some() ==> {
+                    let (count, units) = push_pin.unwrap();
+                    &&& count.wf() && count.backing_id() == self.backing_id()
+                    &&& count.namespace() != self.namespace() && count.namespace() != backing.namespace()
+                    &&& self.registered_records().dom().contains(previous.1 as nat)
+                    &&& self.registered_records()[previous.1 as nat] == count.key()
+                    &&& count.key().index == previous.1 && count.key().registry == self.record_registry()
+                    &&& units.acquired(count, old(vs)@, 1)
+                    &&& edit.observed.is_some()
+                    &&& edit.observed.unwrap().value().identity == Some((units.publication.instance_id(), units.birth))
+                    &&& edit.observed.unwrap().value().publication == Some(units.publication.value())
+                }
                 &&& dependency.is_some() ==> {
                     let guarded = dependency.unwrap();
                     &&& guarded.acquired(self.record_registry(), previous.1, old(vs)@)
@@ -1615,9 +1663,11 @@ impl TaggedHead {
             evidence@.0.before.get_timestamp(old(vs)@).is_some() ==>
                 evidence@.0.before.get_timestamp(old(vs)@).unwrap() <= evidence@.0.event.load_timestamp,
             if result.is_ok() {
-                evidence@.1.is_none() && evidence@.3.is_none() && evidence@.4.is_some()
+                evidence@.1.is_none() && evidence@.3.is_none() && evidence@.4.is_some() && evidence@.5.is_none()
             } else {
                 evidence@.1 == proposal && evidence@.2.is_none() && evidence@.3 == Some(edit) && evidence@.4.is_none()
+                    && evidence@.5 == if push_pin.is_some() { Some(push_pin.unwrap().1) } else { None }
+                    && evidence@.6.is_none() && evidence@.0.prior_debt.is_none()
             },
             evidence@.0.roots.is_some() == result.is_ok(),
             result.is_ok() ==> {
@@ -1639,8 +1689,8 @@ impl TaggedHead {
                     &&& registered_publication(following.value().publication.unwrap(), self.registered_records())
                     &&& following.value().publication.unwrap().backed_by(self.backing_id())
                 }
-                &&& dependency.is_some() ==> {
-                    let held = *dependency.unwrap().units;
+                &&& (dependency.is_some() || push_pin.is_some()) ==> {
+                    let held = if dependency.is_some() { *dependency.unwrap().units } else { push_pin.unwrap().1 };
                     &&& prior.value().identity == Some((held.publication.instance_id(), held.birth))
                     &&& prior.value().publication == Some(held.publication.value())
                 }
@@ -1694,7 +1744,24 @@ impl TaggedHead {
                 &&& proposal.is_none() && encoding.record_id(next.1) ==>
                     roots.1 == roots.0 && following.value().identity == prior.value().identity
                 &&& !encoding.record_id(next.1) ==> roots.1.is_none()
-                &&& evidence@.2.is_some() == (cohort_encoding(self.capacity()).record_id(previous.1) && previous.1 != next.1)
+                &&& prior.value().describes_debt(self.cohort_loc()) && following.value().describes_debt(self.cohort_loc())
+                &&& exact_debt(evidence@.0.prior_debt, prior.value(), self.debt_id())
+                &&& evidence@.6.is_some() == (action == CohortAction::Push && previous.1 != encoding.empty_id())
+                &&& evidence@.6.is_some() ==> {
+                    let receipt = evidence@.6.unwrap();
+                    &&& receipt.instance_id() == self.debt_id()
+                    &&& Some(receipt.key()) == following.value().identity
+                    &&& Some(receipt.value()) == following.value().debt
+                    &&& receipt.value().install.before == evidence@.0.before
+                    &&& receipt.value().install.after == evidence@.0.after
+                    &&& receipt.value().install.event == evidence@.0.event
+                    &&& receipt.value().install.entered == old(vs)@
+                    &&& receipt.value().install.finished == final(vs)@
+                    &&& receipt.value().install.previous_origin == if prior.value().identity.is_some() {
+                        Some((prior.value().identity.unwrap(), prior.value().publication.unwrap()))
+                    } else { None }
+                }
+                &&& evidence@.2.is_some() == (action != CohortAction::Push && encoding.record_id(previous.1) && previous.1 != next.1)
                 &&& evidence@.2.is_some() ==> {
                     let retired = evidence@.2.unwrap();
                     let start = roots.0.unwrap();
@@ -1718,14 +1785,16 @@ impl TaggedHead {
                     && (actual == UNINITIALIZED || cohort_encoding(self.capacity()).valid_word(actual))
                     && update_fail(evidence@.0.before, evidence@.0.after, old(vs)@, final(vs)@, actual, Ordering::Acquire, evidence@.0.event),
             },
-        opens_invariants [self.namespace(), backing.namespace(),
-            if dependency.is_some() { dependency.unwrap().count.namespace() } else { self.namespace() }]
+        opens_invariants [self.namespace(), backing.namespace(), debts.namespace(),
+            if dependency.is_some() { dependency.unwrap().count.namespace() }
+                else if push_pin.is_some() { push_pin.unwrap().0.namespace() } else { self.namespace() }]
         no_unwind
     )]
     pub(super) fn compare_cohort(&self, expected: u64, new: u64) -> Result<u64, u64> {
         proof_decl! { let tracked evidence; }
         let out = verus_exec_expr! {{
             let tracked credit = create_open_invariant_credit();
+            let tracked debt_credit = create_open_invariant_credit();
             let result;
             open_atomic_invariant!(backing.inner() => registered => {
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
@@ -1752,12 +1821,24 @@ impl TaggedHead {
                         assert(step.store_message_view.contains(caller));
                         records.value().recover_budget(encoding, expected, previous, step.load_message_view);
                         if proposal.is_some() {
-                            let (right, budget) = proposal.unwrap();
+                            let (right, budget, _) = proposal.unwrap();
                             budget.forward(right.value(), right.key(), key.13, next.0, caller, step.store_message_view);
                         }
-                        if dependency.is_some() {
-                            let tracked pinned = dependency.tracked_unwrap();
-                            let tracked count = pinned.count;
+                        if dependency.is_some() || push_pin.is_some() {
+                            let tracked count;
+                            let tracked pin;
+                            let ghost amount;
+                            if dependency.is_some() {
+                                let tracked pinned = dependency.tracked_unwrap();
+                                count = pinned.count;
+                                pin = pinned.units;
+                                amount = pinned.amount;
+                            } else {
+                                let tracked pinned = push_pin.tracked_borrow();
+                                count = pinned.0;
+                                pin = &pinned.1;
+                                amount = 1;
+                            }
                             let tracked budget = self.record_roots.borrow().live_budget(records.value().budget.unwrap(), &records);
                             let published = records.value().publication().unwrap();
                             let birth = records.value().root.unwrap().1;
@@ -1765,12 +1846,12 @@ impl TaggedHead {
                             assert(held.publication.value().binding.key == count.key());
                             let tracked reference = count.proof_invariant();
                             open_atomic_invariant_in_proof!(credit => reference.inner() => live => {
-                                pinned.units.forward(count, caller, vs@, pinned.amount);
+                                pin.forward(count, caller, vs@, amount);
                                 held.forward_for(count.key(), step.load_message_view, vs@, weight);
                                 let tracked _current = count.live_record(&live, held, vs@, weight);
-                                let tracked _prior = count.live_record(&live, pinned.units, vs@, pinned.amount);
-                                assert(held.birth == pinned.units.birth);
-                                assert(held.publication.value() == pinned.units.publication.value());
+                                let tracked _prior = count.live_record(&live, pin, vs@, amount);
+                                assert(held.birth == pin.birth);
+                                assert(held.publication.value() == pin.publication.value());
                             });
                         }
                         let ghost previous_chain = chain.value().unwrap();
@@ -1817,8 +1898,36 @@ impl TaggedHead {
                             step.load_message_view, caller, step.store_message_view, &mut registered, member_unit, hold);
                         let ghost tip = updated.tip();
                         self.rooted_chain.borrow().put(updated, &mut chain, updated);
-                        let tracked retired = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
+                        let tracked (mut retired, draft) = self.record_roots.borrow().edit_root(&mut records, encoding, registry,
                             previous, next, action, proposal, tip, step.load_message_view, step.store_message_view, &mut registered);
+                        let tracked mut committed = None;
+                        if action == CohortAction::Push && previous.1 != encoding.empty_id() {
+                            let tracked proposal = draft.tracked_unwrap();
+                            let prior = preceding.1.value();
+                            let ghost previous_origin = if prior.root.is_some() {
+                                Some((prior.root.unwrap(), prior.publication().unwrap()))
+                            } else { None };
+                            let tracked pin;
+                            if push_pin.is_some() {
+                                let tracked (count, units) = push_pin.tracked_unwrap();
+                                let tracked bundle = retired.tracked_borrow();
+                                let amount = (previous.0 + 1) as u64;
+                                units.forward(count, caller, vs@, 1);
+                                bundle.forward_for(count.key(), step.store_message_view, vs@, amount);
+                                pin = Some(units);
+                            } else {
+                                pin = None;
+                            }
+                            let install = DebtInstall {
+                                encoding, available: previous.0, previous: previous.1, previous_origin,
+                                before, after: point, event: step, entered: caller, finished: vs@,
+                            };
+                            let tracked receipt = commit_predecessor(debt_credit, debts, self.record_roots.borrow(),
+                                &mut records, proposal, retired, pin, install);
+                            retired = None;
+                            assert(records.value().snapshot(new, step.store_message_view).describes_debt(key.7));
+                            committed = Some(receipt);
+                        }
                         if next.0 == 0 && next.1 != encoding.empty_id() {
                             let epoch = root_epoch(key.9, records.value().publication());
                             let cut = if action == CohortAction::Drain { previous.0 } else { 0 };
@@ -1830,6 +1939,7 @@ impl TaggedHead {
                         records.value().record_budget(encoding, new, next, step.store_message_view);
                         let following = records.value();
                         assert(following.current_tip() == tip);
+                        assert(following.snapshot(new, step.store_message_view).describes_debt(key.7));
                         if next.1 != encoding.empty_id() {
                             let epoch = root_epoch(key.9, following.publication());
                             assert(updated.ready(epoch, next.0, step.store_message_view));
@@ -1859,10 +1969,11 @@ impl TaggedHead {
                         assert(roots.0.value().describes(encoding, registry, previous));
                         assert(roots.1.value().describes(encoding, registry, next));
                         assert(roots.1.value().publication == held.1.value().publication());
-                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots) }, None, retired, None, Some(effect));
+                        let tracked prior_debt = self.record_roots.borrow().read_debt(&held.1, &roots.0);
+                        evidence = (CohortCas { before, after: point, event: step, roots: Some(roots), prior_debt }, None, retired, None, Some(effect), None, committed);
                         contents = (tagged, (point, held));
                     } else {
-                        evidence = (CohortCas { before, after: point, event: step, roots: None }, proposal, None, Some(edit), None);
+                        evidence = (CohortCas { before, after: point, event: step, roots: None, prior_debt: None }, proposal, None, Some(edit), None, if push_pin.is_some() { Some(push_pin.tracked_unwrap().1) } else { None }, None);
                         contents = (tagged, (point, ((chain, started), records)));
                     }
                 }
@@ -1873,7 +1984,9 @@ impl TaggedHead {
         proof_with! { |= Tracked(evidence) }
         out
     }
-
+}
+#[verus_verify]
+impl TaggedHead {
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&EpochAccess>,
@@ -2240,6 +2353,8 @@ impl TaggedHead {
             evidence@.message.value().publication.is_some() ==>
                 registered_publication(evidence@.message.value().publication.unwrap(), self.registered_records()),
             final(vs)@.contains(evidence@.message.value().view),
+            evidence@.message.value().describes_debt(self.cohort_loc()),
+            exact_debt(evidence@.debt, evidence@.message.value(), self.debt_id()),
             word != UNINITIALIZED && cohort_encoding(self.capacity()).valid_word(word),
             evidence@.before.loc() == self.cohort_loc(),
             evidence@.after.loc() == self.cohort_loc(),

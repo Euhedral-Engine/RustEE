@@ -5,19 +5,22 @@ use super::UniqueKeyValueToken;
 use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
+use vstd::invariant::OpenInvariantCredit;
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
-use super::super::encoding::Encoding;
+use super::super::encoding::{Encoding, FIRST_EPOCH};
 use super::super::references::ReferenceCount;
 use super::super::word::{END, UNINITIALIZED};
 use super::active_chain::{EpochRegistration, root_epoch};
 use super::backings::{BackingPred, BackingState, RootHold};
 use super::chain::{LinkDirectory, publication_in};
+use super::debt_calls::{DebtCommitted, DebtCustody, DebtInstall, DebtInvariant, DebtOrigin};
 use super::epoch_word::EpochAdoption;
 use super::link_model::LinkPublication;
 use super::metadata::MetadataKey;
-use super::refs_model::{RecordPublication, ReferenceUnits, RootPublication};
+use super::refs_model::{DebtDraft, RecordPublication, ReferenceUnits, RootPublication};
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
     Instance,
@@ -46,10 +49,12 @@ pub(in crate::pool::banked_lifo) tracked struct CohortCas {
     pub ghost after: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,
     pub tracked roots: Option<(cohort_roots::messages, cohort_roots::messages)>,
+    pub tracked prior_debt: Option<DebtCommitted>,
 }
 
 pub(in crate::pool::banked_lifo) tracked struct CohortSample {
     pub tracked message: cohort_roots::messages,
+    pub tracked debt: Option<DebtCommitted>,
     pub ghost before: AtomicPointsTo<u64>,
     pub ghost after: AtomicPointsTo<u64>,
     pub ghost event: UpdateData,
@@ -63,9 +68,32 @@ pub ghost struct CohortMessage {
     pub tip: CohortTip,
     pub inline: bool,
     pub closure: Option<RootClosure>,
+    pub debt: Option<DebtOrigin>,
+}
+
+pub open spec fn exact_debt(receipt: Option<DebtCommitted>, message: CohortMessage, registry: InstanceId) -> bool {
+    &&& receipt.is_some() == message.debt.is_some()
+    &&& receipt.is_some() ==> {
+        let commit = receipt.unwrap();
+        &&& Some(commit.value()) == message.debt
+        &&& Some(commit.key()) == message.identity
+        &&& commit.instance_id() == registry
+    }
 }
 
 impl CohortMessage {
+    pub open spec fn describes_debt(self, loc: vstd::cell::CellId) -> bool {
+        &&& self.debt.is_some() == (self.publication.is_some() && has_predecessor(self.publication.unwrap()))
+        &&& self.debt.is_some() ==> {
+            let origin = self.debt.unwrap();
+            &&& self.identity.is_some()
+            &&& origin.candidate == self.publication.unwrap()
+            &&& origin.install.before.loc() == loc && origin.install.after.loc() == loc
+            &&& self.view.contains(origin.view)
+            &&& origin.installed()
+        }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn decoded(self, encoding: Encoding, registry: InstanceId) -> bool {
         exists|pair: (u32, usize)| encoding.valid(pair.0, pair.1)
             && #[trigger] encoding.word(pair.0, pair.1) == self.word && self.describes(encoding, registry, pair)
@@ -221,7 +249,7 @@ impl RootDependency<'_> {
     }
 }
 
-pub(in crate::pool::banked_lifo) type RootProposal = (RootPublication, RootBudget);
+pub(in crate::pool::banked_lifo) type RootProposal = (RootPublication, RootBudget, DebtDraft);
 
 /// The structural reference of a counted epoch keeps its backing charge live.
 pub tracked struct RootBudget {
@@ -355,6 +383,14 @@ pub ghost struct CohortRecords {
     pub adoptions: Map<EpochRegistration, (nat, EpochAdoption)>,
     pub closure: Option<RootClosure>,
     pub messages: Map<nat, CohortMessage>,
+    pub debts: Map<PublicationKey, DebtCommitted>,
+    pub debt_registry: InstanceId,
+    pub cohort_location: vstd::cell::CellId,
+}
+
+pub open spec fn has_predecessor(record: RecordPublication) -> bool {
+    record.fields.debt.point.hist().get_value(record.fields.debt.last)
+        != Some(super::super::record::NO_DEBT as u64)
 }
 
 pub open spec fn candidate_key(candidate: RootPublication) -> PublicationKey {
@@ -404,8 +440,15 @@ impl CohortRecords {
         &&& Self::new_record(encoding, previous.1, next, registry,
             if proposal.is_some() { Some(proposal.unwrap().0) } else { None }, view)
         &&& proposal.is_some() ==> {
-            let (right, budget) = proposal.unwrap();
-            budget.describes(right.value(), right.key(), backing, next.0, view)
+            let (right, budget, draft) = proposal.unwrap();
+            &&& budget.describes(right.value(), right.key(), backing, next.0, view)
+            &&& draft.instance_id() == right.instance_id() && draft.key() == right.key()
+            &&& draft.value() == right.value()
+            &&& right.value().fields.debt.point.hist().get_value(right.value().fields.debt.last) ==
+                Some(if action == CohortAction::Push && previous.1 != encoding.empty_id() {
+                    previous.1 as u64
+                } else { super::super::record::NO_DEBT as u64 })
+            &&& right.value().fields.birth.point.hist().contains_timestamp(right.value().fields.birth.last)
         }
     }
 
@@ -489,10 +532,16 @@ impl CohortRecords {
         }
     }
 
+    pub open spec fn debt_for(self, identity: Option<PublicationKey>) -> Option<DebtOrigin> {
+        if identity.is_some() && self.debts.dom().contains(identity.unwrap()) {
+            Some(self.debts[identity.unwrap()].value())
+        } else { None }
+    }
+
     pub open spec fn snapshot(self, word: u64, view: ThreadView) -> CohortMessage {
         CohortMessage {
             word, view, identity: self.root, publication: self.publication(),
-            inline: self.inline, tip: self.current_tip(), closure: self.closure,
+            inline: self.inline, tip: self.current_tip(), closure: self.closure, debt: self.debt_for(self.root),
         }
     }
 
@@ -635,11 +684,24 @@ tokenized_state_machine! {
             pub adopted: Map<EpochRegistration, nat>,
             #[sharding(storage_map)]
             pub bindings: Map<EpochRegistration, EpochAdoption>,
+            #[sharding(storage_map)]
+            pub debts: Map<PublicationKey, DebtCommitted>,
         }
 
         #[invariant]
         pub fn exact_rights(&self) -> bool {
             &&& self.consumed == self.state.used
+            &&& self.debts == self.state.debts
+            &&& forall|key: PublicationKey| #[trigger] self.debts.dom().contains(key) ==> {
+                let receipt = self.debts[key];
+                &&& receipt.key() == key
+                &&& receipt.instance_id() == self.state.debt_registry
+                &&& self.consumed.dom().contains(key)
+                &&& receipt.value().candidate == self.consumed[key].value()
+                &&& receipt.value().install.before.loc() == self.state.cohort_location
+                &&& receipt.value().install.after.loc() == self.state.cohort_location
+                &&& receipt.value().installed()
+            }
             &&& self.budget == self.state.budget
             &&& self.messages == self.state.messages
             &&& self.adopted.dom() == self.state.adoptions.dom()
@@ -661,12 +723,16 @@ tokenized_state_machine! {
         pub fn tips_are_immutable(&self) -> bool {
             forall|at: nat| #[trigger] self.messages.dom().contains(at) ==>
                 self.state.binds_tip(self.messages[at])
+                && (self.messages[at].identity.is_some() ==> self.consumed.dom().contains(self.messages[at].identity.unwrap()))
+                && self.messages[at].describes_debt(self.state.cohort_location)
+                && self.messages[at].debt == self.state.debt_for(self.messages[at].identity)
         }
 
         init! {
-            start(backing: InstanceId) {
+            start(backing: InstanceId, debt_registry: InstanceId, cohort_location: vstd::cell::CellId) {
                 let records = CohortRecords {
                     used: Map::empty(), root: None, budget: None, messages: Map::empty(), backing,
+                    debts: Map::empty(), debt_registry, cohort_location,
                     inline: false, inline_tip: None, tips: Map::empty(), adoptions: Map::empty(), closure: None,
                 };
                 init state = records;
@@ -675,6 +741,7 @@ tokenized_state_machine! {
                 init messages = Map::empty();
                 init adopted = Map::empty();
                 init bindings = Map::empty();
+                init debts = Map::empty();
             }
         }
 
@@ -729,9 +796,56 @@ tokenized_state_machine! {
         fn put_budget_inductive(pre: Self, post: Self, units: RootBudget) {}
 
         transition! {
+            remember_debt(receipt: DebtCommitted) {
+                let key = receipt.key();
+                require(pre.state.root == Some(key) && !pre.state.debts.dom().contains(key));
+                require(pre.state.used.dom().contains(key));
+                require(receipt.instance_id() == pre.state.debt_registry);
+                require(receipt.value().candidate == pre.state.used[key].value());
+                require(receipt.value().installed());
+                require(receipt.value().install.before.loc() == pre.state.cohort_location);
+                require(receipt.value().install.after.loc() == pre.state.cohort_location);
+                require forall|at: nat| #[trigger] pre.state.messages.dom().contains(at) ==>
+                    pre.state.messages[at].identity != Some(key);
+                deposit debts += [key => receipt];
+                update state = CohortRecords { debts: pre.state.debts.insert(key, receipt), ..pre.state };
+            }
+        }
+
+        #[inductive(remember_debt)]
+        fn remember_debt_inductive(pre: Self, post: Self, receipt: DebtCommitted) {
+            assert forall|at: nat| #[trigger] post.messages.dom().contains(at) implies
+                post.messages[at].debt == post.state.debt_for(post.messages[at].identity) by {
+                assert(pre.state.messages.dom().contains(at));
+            }
+        }
+
+        property! {
+            unused_publication(key: PublicationKey) {
+                require(!pre.state.used.dom().contains(key));
+                assert(!pre.state.debts.dom().contains(key));
+                assert forall|at: nat| #[trigger] pre.state.messages.dom().contains(at) ==>
+                    pre.state.messages[at].identity != Some(key);
+            }
+        }
+
+        property! {
+            observed_debt(at: nat, message: CohortMessage) {
+                have messages >= [at => message];
+                require(message.debt.is_some());
+                let key = message.identity.unwrap();
+                guard debts >= [key => pre.state.debts[key]];
+                assert(message.identity.is_some());
+                assert(Some(pre.state.debts[key].value()) == message.debt);
+                assert(pre.state.debts[key].key() == key && pre.state.debts[key].instance_id() == pre.state.debt_registry);
+            }
+        }
+
+        transition! {
             write_message(at: nat, word: u64, view: ThreadView) {
                 require(!pre.state.messages.dom().contains(at));
                 let message = pre.state.snapshot(word, view);
+                require(message.describes_debt(pre.state.cohort_location));
                 add messages (union)= [at => message];
                 update state = CohortRecords { messages: pre.state.messages.insert(at, message), ..pre.state };
             }
@@ -769,7 +883,7 @@ tokenized_state_machine! {
         }
 
         #[inductive(start)]
-        fn start_inductive(post: Self, backing: InstanceId) {}
+        fn start_inductive(post: Self, backing: InstanceId, debt_registry: InstanceId, cohort_location: vstd::cell::CellId) {}
 
         #[inductive(publish)]
         fn publish_inductive(pre: Self, post: Self, publication: RootPublication, tip: CohortTip) {
@@ -887,6 +1001,62 @@ tokenized_state_machine! {
 
 verus! {
 
+pub(in crate::pool::banked_lifo) proof fn commit_predecessor(
+    tracked credit: OpenInvariantCredit, tracked debts: &DebtInvariant,
+    tracked roots: &cohort_roots::Instance, tracked records: &mut cohort_roots::state,
+    tracked draft: DebtDraft, tracked budget: Option<ReferenceUnits>,
+    tracked pin: Option<ReferenceUnits>, install: DebtInstall,
+) -> (tracked receipt: DebtCommitted)
+    requires
+        old(records).instance_id() == roots.id(),
+        debts.constant() == (draft.value().binding.key.registry, old(records).value().debt_registry),
+        old(records).value().root == Some((draft.instance_id(), draft.key())),
+        old(records).value().publication() == Some(draft.value()),
+        old(records).value().used.dom().contains((draft.instance_id(), draft.key())),
+        install.before.loc() == old(records).value().cohort_location,
+        install.after.loc() == old(records).value().cohort_location,
+        install.witnessed(draft.value()),
+        !old(records).value().debts.dom().contains((draft.instance_id(), draft.key())),
+        forall|at: nat| #[trigger] old(records).value().messages.dom().contains(at) ==>
+            old(records).value().messages[at].identity != Some((draft.instance_id(), draft.key())),
+        draft.value().binding.key.refs.1 == draft.instance_id(),
+        pin.is_some() == budget.is_some() && pin.is_some() == (install.previous != FIRST_EPOCH),
+        pin.is_some() ==> {
+            let origin = budget.unwrap();
+            let one = pin.unwrap();
+            let key = origin.publication.value().binding.key;
+            &&& origin.acquired_for(key, install.finished, (install.available + 1) as u64)
+            &&& one.acquired_for(key, install.finished, 1)
+            &&& origin.birth == one.birth
+            &&& key.registry == draft.value().binding.key.registry && key.index == install.previous
+            &&& install.previous_origin == Some(((origin.publication.instance_id(), origin.birth), origin.publication.value()))
+        },
+    ensures
+        final(records).instance_id() == roots.id(),
+        receipt.key() == (draft.instance_id(), draft.key()), receipt.instance_id() == debts.constant().1,
+        receipt.value().installed(), receipt.value().candidate == draft.value(), receipt.value().install == install,
+        receipt.value().view == install.finished,
+        final(records).value() == (CohortRecords {
+            debts: old(records).value().debts.insert(receipt.key(), receipt), ..old(records).value()
+        }),
+    opens_invariants [debts.namespace()]
+{
+    let tracked mut budget = budget;
+    if pin.is_some() {
+        let tracked one = pin.tracked_unwrap();
+        let tracked mut prior = budget.tracked_take();
+        prior.join_for(one, prior.publication.value().binding.key, install.finished, (install.available + 1) as u64, 1);
+        budget = Some(prior);
+    }
+    let tracked receipt;
+    open_atomic_invariant_in_proof!(credit => debts.inner() => stored => {
+        receipt = DebtCustody::deposit(&mut stored, draft, budget, install);
+    });
+    let tracked saved = receipt.clone();
+    roots.remember_debt(receipt, records, receipt);
+    saved
+}
+
 impl cohort_roots::Instance {
     pub(in crate::pool::banked_lifo) proof fn withdraw_members(
         tracked &self, tracked state: &mut cohort_roots::state, encoding: Encoding, pair: (u32, usize),
@@ -925,12 +1095,31 @@ impl cohort_roots::Instance {
         }
     }
 
+    pub(in crate::pool::banked_lifo) proof fn read_debt(
+        tracked &self, tracked state: &cohort_roots::state, tracked message: &cohort_roots::messages,
+    ) -> (tracked debt: Option<DebtCommitted>)
+        requires state.instance_id() == self.id(), message.instance_id() == self.id(),
+        ensures exact_debt(debt, message.value(), state.value().debt_registry),
+    {
+        if message.value().debt.is_some() {
+            let tracked stored = self.observed_debt(message.key(), message.value(), state, message);
+            let tracked receipt = stored.clone();
+            assert(receipt == *stored);
+            assert(Some(receipt.key()) == message.value().identity);
+            assert(Some(receipt.value()) == message.value().debt);
+            assert(receipt.instance_id() == state.value().debt_registry);
+            Some(receipt)
+        } else {
+            None
+        }
+    }
+
     pub(in crate::pool::banked_lifo) proof fn edit_root(
         tracked &self, tracked state: &mut cohort_roots::state, encoding: Encoding,
         registry: InstanceId, previous: (u32, usize), next: (u32, usize), action: CohortAction,
         tracked proposal: Option<RootProposal>, tip: CohortTip, before: ThreadView, after: ThreadView,
         tracked backing: &mut BackingState,
-    ) -> (tracked retired: Option<ReferenceUnits>)
+    ) -> (tracked changed: (Option<ReferenceUnits>, Option<DebtDraft>))
         requires
             old(state).instance_id() == self.id(),
             encoding.wf(), encoding.valid(previous.0, previous.1), encoding.valid(next.0, next.1),
@@ -949,6 +1138,15 @@ impl cohort_roots::Instance {
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
             final(state).value().adoptions == old(state).value().adoptions,
+            final(state).value().debt_registry == old(state).value().debt_registry,
+            final(state).value().cohort_location == old(state).value().cohort_location,
+            final(state).value().debts == old(state).value().debts,
+            proposal.is_some() ==> {
+                let key = candidate_key(proposal.unwrap().0);
+                &&& !final(state).value().debts.dom().contains(key)
+                &&& forall|at: nat| #[trigger] final(state).value().messages.dom().contains(at) ==>
+                    final(state).value().messages[at].identity != Some(key)
+            },
             final(state).value().closure == if next.1 == encoding.empty_id() { None } else { old(state).value().closure },
             final(state).value().current_tip() == if proposal.is_some() { tip }
                 else if next.1 == encoding.empty_id() { (END, None) } else { old(state).value().current_tip() },
@@ -963,9 +1161,11 @@ impl cohort_roots::Instance {
                 &&& final(state).value().root == old(state).value().root
             },
             !encoding.record_id(next.1) ==> final(state).value().publication().is_none(),
-            retired.is_some() == (encoding.record_id(previous.1) && previous.1 != next.1),
-            retired.is_some() ==> {
-                let units = retired.unwrap();
+            changed.1.is_some() == proposal.is_some(),
+            changed.1.is_some() ==> changed.1.unwrap() == proposal.unwrap().2,
+            changed.0.is_some() == (encoding.record_id(previous.1) && previous.1 != next.1),
+            changed.0.is_some() ==> {
+                let units = changed.0.unwrap();
                 let previous_publication = old(state).value().publication().unwrap();
                 let amount = previous.0 as u64 + 1;
                 &&& units.publication.value() == previous_publication
@@ -986,13 +1186,16 @@ impl cohort_roots::Instance {
         }
         let tracked right;
         let tracked budget;
+        let tracked debt;
         if proposal.is_some() {
-            let tracked (candidate, units) = proposal.tracked_unwrap();
+            let tracked (candidate, units, draft) = proposal.tracked_unwrap();
             right = Some(candidate);
             budget = Some(units);
+            debt = Some(draft);
         } else {
             right = None;
             budget = None;
+            debt = None;
         }
         if next.1 == super::super::encoding::FIRST_EPOCH {
             assert(previous.1 == super::super::encoding::FIRST_EPOCH);
@@ -1002,7 +1205,7 @@ impl cohort_roots::Instance {
             let tracked units = budget.tracked_unwrap();
             self.put_budget(units, state, units);
         }
-        retired
+        (retired, debt)
     }
 
 
@@ -1027,6 +1230,15 @@ impl cohort_roots::Instance {
             final(state).value().matches(encoding, registry, next.1),
             final(state).value().messages == old(state).value().messages,
             final(state).value().adoptions == old(state).value().adoptions,
+            final(state).value().debt_registry == old(state).value().debt_registry,
+            final(state).value().cohort_location == old(state).value().cohort_location,
+            final(state).value().debts == old(state).value().debts,
+            proposed.is_some() ==> {
+                let key = candidate_key(proposed.unwrap());
+                &&& !final(state).value().debts.dom().contains(key)
+                &&& forall|at: nat| #[trigger] final(state).value().messages.dom().contains(at) ==>
+                    final(state).value().messages[at].identity != Some(key)
+            },
             final(state).value().closure == if next.1 == encoding.empty_id() { None } else { old(state).value().closure },
             final(state).value().current_tip() == if proposed.is_some() { tip }
                 else if next.1 == encoding.empty_id() { (END, None) } else { old(state).value().current_tip() },
@@ -1051,6 +1263,7 @@ impl cohort_roots::Instance {
                 publication.unique(earlier);
                 assert(false);
             }
+            self.unused_publication(key, state);
             self.publish(publication, tip, state, publication);
         } else if next.1 == encoding.empty_id() {
             self.clear(state);

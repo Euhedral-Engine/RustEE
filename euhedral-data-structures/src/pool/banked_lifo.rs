@@ -107,20 +107,6 @@ impl BankedLifo {
         }
     }
 
-    fn settle_debt(&self, id: usize) {
-        if id == FIRST_EPOCH {
-            return;
-        }
-        let record = &self.records[id];
-        if record.debt() == NO_DEBT as u64 {
-            return;
-        }
-        let debt = record.take_debt() as usize;
-        if debt != NO_DEBT {
-            self.release_record(debt, u64::from(record.birth()) + 1);
-        }
-    }
-
     fn clear(&self, head: &LifoHead, expected: u64, id: usize) {
         self.settle_debt(id);
         let epoch = self.epoch(head, self.record_epoch(id));

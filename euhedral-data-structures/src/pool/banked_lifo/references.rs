@@ -21,6 +21,8 @@ use super::trusted::backings::{BackingInvariant, BackingPred, ChargeRole, RootKe
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_history::{apply_ref_update, initial_ref_region, publish_region};
 #[cfg(verus_keep_ghost)]
+use super::trusted::refs_model::DebtDraft;
+#[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
     RecordLease, RefUnit, ReferenceUnits, RootPublication, ZeroReferenceCount, debt_covered,
     preserve_debt_cover, release_debt_cover, units, units_weight,
@@ -175,7 +177,7 @@ impl ReferenceCount {
         proof_decl! { let tracked created; }
         let cell = verus_exec_expr! {{
             let (atomic, Tracked(point), Tracked(view), Ghost(at)) = PAtomicWeakU64::new_incl(0, Tracked(initial));
-            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _) =
+            let tracked (Tracked(model), Tracked(state), Tracked(zero), _, _, _, _, _) =
                 RefModel::Instance::start(at, view@, debt_source, None, Map::tracked_empty());
             proof {
                 initial_ref_region(point, at, view@);
@@ -192,7 +194,7 @@ impl ReferenceCount {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<ZeroReferenceCount>,
-            Tracked(lease): Tracked<RecordLease>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(RootBudget, RootPublication)>
+            Tracked(lease): Tracked<RecordLease>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(RootBudget, RootPublication, DebtDraft)>
         requires
             self.wf(), zero.ready(self, old(vs)@), 0 < count <= u32::MAX as u64 + 1,
             lease.key() == self.key(), lease.writer_matches(), lease.registered(),
@@ -208,6 +210,9 @@ impl ReferenceCount {
             final(vs)@.contains(old(vs)@),
             published@.1.instance_id() == self.id(),
             published@.1.value() == lease.publication(final(vs)@),
+            published@.2.instance_id() == published@.1.instance_id(),
+            published@.2.key() == published@.1.key(),
+            published@.2.value() == published@.1.value(),
             published@.0.describes(published@.1.value(), published@.1.key(),
                 backing.constant().1, (count - 1) as u32, final(vs)@),
         opens_invariants [self.namespace(), backing.namespace()]
@@ -256,7 +261,7 @@ impl ReferenceCount {
                             root_key = arbitrary();
                         }
                         let tracked registry = lease.registration().clone();
-                        let tracked (Tracked(token), Tracked(publication), Tracked(root)) = self.model.borrow().publish(
+                        let tracked (Tracked(token), Tracked(publication), Tracked(root), Tracked(draft)) = self.model.borrow().publish(
                             previous, event.timestamp, count as nat, event.message_view, lease, &mut state, zero.receipt, lease,
                         );
                         units_weight(RefUnit { birth: event.timestamp, view: event.message_view }, count as nat);
@@ -281,7 +286,7 @@ impl ReferenceCount {
                             budget = RootBudget { available: Some(units), hold: None };
                         }
                         assert(budget.describes(root.value(), root.key(), backing.constant().1, (count - 1) as u32, vs@));
-                        published = (budget, root);
+                        published = (budget, root, draft);
                         contents = (point, state);
                     }
                 });

@@ -2,6 +2,7 @@
 //! Counted epoch charges and reference units backing pending work.
 
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
+use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::invariant::InvariantPredicate;
 use vstd::prelude::*;
@@ -115,6 +116,11 @@ pub closed spec fn record_role(record: ReferenceUnits) -> ChargeRole {
     ChargeRole::Record(record.publication.value().binding.key, record.birth)
 }
 
+pub closed spec fn same_member_units(before: ReferenceUnits, after: ReferenceUnits) -> bool {
+    &&& before.publication == after.publication && before.birth == after.birth
+    &&& before.token.multiset().len() == after.token.multiset().len()
+}
+
 pub tracked struct MemberSupport {
     pub ghost charge: Option<ChargeKey>,
     pub tracked record: Option<ReferenceUnits>,
@@ -162,6 +168,7 @@ pub ghost struct BackingLedger {
     pub members: Map<MemberKey, MemberSupport>,
     pub issues: Map<MemberKey, MemberIssue>,
     pub roots: Map<RootKey, ReferenceUnits>,
+    pub editing: Option<MemberKey>,
 }
 
 impl BackingLedger {
@@ -182,6 +189,43 @@ pub type MemberHandle = backings::handles;
 pub type ChargeTicket = backings::charges;
 pub type RootHold = backings::roots;
 pub type ReleasedBacking = (Option<ReferenceUnits>, Option<ChargeTicket>);
+
+pub tracked struct RecordSupport {
+    pub tracked raw: Option<ReferenceUnits>,
+    pub tracked member: Option<MemberHandle>,
+}
+
+impl RecordSupport {
+    pub open spec fn snapshot(self) -> Option<ReferenceUnits> {
+        if self.raw.is_some() {
+            self.raw
+        } else if self.member.is_some() {
+            self.member.unwrap().value().record()
+        } else {
+            None
+        }
+    }
+
+    pub open spec fn for_registry(self, registry: InstanceId) -> bool {
+        &&& !(self.raw.is_some() && self.member.is_some())
+        &&& self.member.is_some() ==> self.member.unwrap().instance_id() == registry
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_record<'a>(
+        tracked &'a self, tracked state: &'a BackingState,
+    ) -> (tracked units: &'a ReferenceUnits)
+        requires
+            BackingPred::well_formed(*state, state.0.id()),
+            self.for_registry(state.0.id()), self.snapshot().is_some(),
+        ensures Some(*units) == self.snapshot(),
+    {
+        if self.raw.is_some() {
+            self.raw.tracked_borrow()
+        } else {
+            BackingPred::member_record(state, self.member.tracked_borrow())
+        }
+    }
+}
 
 pub open spec fn released_for(released: ReleasedBacking, handle: MemberHandle) -> bool {
     &&& released.0 == handle.value().record()
@@ -252,14 +296,17 @@ tokenized_state_machine! {
         #[invariant]
         pub fn stored(&self) -> bool {
             &&& self.stored_charges == self.state.rights
-            &&& self.stored_members == self.state.members
+            &&& self.stored_members == if self.state.editing.is_some() {
+                self.state.members.remove(self.state.editing.unwrap())
+            } else { self.state.members }
             &&& self.stored_issues == self.state.issues
             &&& self.state.issues.dom() == self.state.members.dom()
             &&& self.stored_roots == self.state.roots
             &&& self.charges == self.state.roles
             &&& self.state.roles.dom() == self.state.rights.dom()
             &&& self.members == self.state.members.dom()
-            &&& self.handles.dom() == self.members
+            &&& self.state.editing.is_some() ==> self.members.contains(self.state.editing.unwrap())
+            &&& self.handles.dom() == self.stored_members.dom()
             &&& self.roots == self.state.roots.dom()
         }
 
@@ -272,7 +319,7 @@ tokenized_state_machine! {
             &&& forall|key: MemberKey| #[trigger] self.state.members.dom().contains(key) ==> {
                 let support = self.state.members[key];
                 &&& support.matches(key)
-                &&& self.handles[key] == support.mode()
+                &&& self.state.editing != Some(key) ==> self.handles[key] == support.mode()
                 &&& self.state.issues[key].instance_id() == key.pending
                 &&& self.state.issues[key].element() == key.member
                 &&& support.charge.is_some() ==> {
@@ -295,7 +342,7 @@ tokenized_state_machine! {
         init! {
             new(budget: InstanceId) {
                 init budget = budget;
-                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty() };
+                init state = BackingLedger { rights: Map::empty(), roles: Map::empty(), members: Map::empty(), issues: Map::empty(), roots: Map::empty(), editing: None };
                 init charges = Map::empty();
                 init members = Set::empty();
                 init handles = Map::empty();
@@ -350,6 +397,7 @@ tokenized_state_machine! {
 
         transition! {
             issue(key: MemberKey, support: MemberSupport, issue: MemberIssue) {
+                require(pre.state.editing.is_none());
                 require !pre.state.members.dom().contains(key) && support.matches(key) && support.direct.is_none();
                 require support.record.is_some() || key.epoch.birth.is_none();
                 require issue.instance_id() == key.pending && issue.element() == key.member;
@@ -370,6 +418,7 @@ tokenized_state_machine! {
 
         transition! {
             remove_member(key: MemberKey, mode: MemberMode) {
+                require(pre.state.editing.is_none());
                 remove members -= set { key };
                 remove handles -= [key => mode];
                 withdraw stored_members -= [key => pre.state.members[key]];
@@ -381,6 +430,7 @@ tokenized_state_machine! {
 
         transition! {
             transfer(key: MemberKey, record: ReferenceUnits, next: MemberSupport) {
+                require(pre.state.editing.is_none());
                 remove handles -= [key => MemberMode::Record(record)];
                 add handles += [key => next.mode()];
                 require next.matches(key) && next.record.is_none();
@@ -391,11 +441,36 @@ tokenized_state_machine! {
             }
         }
 
+        transition! {
+            take_member_record(key: MemberKey, units: ReferenceUnits) {
+                require(pre.state.editing.is_none());
+                remove handles -= [key => MemberMode::Record(units)];
+                withdraw stored_members -= [key => pre.state.members[key]];
+                update state = BackingLedger { editing: Some(key), ..pre.state };
+            }
+        }
+
+        transition! {
+            put_member_record(key: MemberKey, support: MemberSupport) {
+                require(pre.state.editing == Some(key));
+                require(support.matches(key) && support.record.is_some());
+                let previous = pre.state.members[key];
+                let before = previous.record.unwrap();
+                let after = support.record.unwrap();
+                require(previous.record.is_some() && support.charge == previous.charge);
+                require(same_member_units(before, after));
+                add handles += [key => support.mode()];
+                deposit stored_members += [key => support];
+                update state = BackingLedger { members: pre.state.members.insert(key, support), editing: None, ..pre.state };
+            }
+        }
+
         property! {
             current_handle(key: MemberKey, mode: MemberMode) {
                 have handles >= [key => mode];
                 assert(pre.state.members.dom().contains(key));
                 assert(pre.state.members[key].mode() == mode);
+                assert(pre.state.members[key].matches(key));
                 assert(pre.state.members[key].record == mode.record());
             }
         }
@@ -483,7 +558,7 @@ tokenized_state_machine! {
 
         property! {
             guard_member(key: MemberKey, support: MemberSupport) {
-                require pre.state.members.get(key) == Some(support);
+                require pre.state.members.get(key) == Some(support) && pre.state.editing != Some(key);
                 guard stored_members >= [key => support];
                 assert(support.matches(key));
                 assert(support.charge.is_some() ==> pre.state.rights.dom().contains(support.charge.unwrap()));
@@ -508,6 +583,27 @@ tokenized_state_machine! {
 
         #[inductive(new)]
         fn new_inductive(post: Self, budget: InstanceId) {}
+
+        #[inductive(take_member_record)]
+        fn take_member_record_inductive(pre: Self, post: Self, key: MemberKey, units: ReferenceUnits) {
+            assert(post.handles.dom() =~= post.stored_members.dom());
+        }
+
+        #[inductive(put_member_record)]
+        fn put_member_record_inductive(pre: Self, post: Self, key: MemberKey, support: MemberSupport) {
+            assert(pre.state.editing == Some(key));
+            assert(pre.stored_members == pre.state.members.remove(key));
+            assert forall|other: MemberKey| #[trigger] post.state.members.dom().contains(other) <==>
+                post.stored_members.dom().contains(other) by {
+                if other != key {
+                    assert(post.stored_members.dom().contains(other) == pre.stored_members.dom().contains(other));
+                }
+            }
+            assert forall|other: MemberKey| #[trigger] post.stored_members.dom().contains(other) implies
+                post.stored_members[other] == post.state.members[other] by {}
+            assert(post.stored_members =~= post.state.members);
+            assert(post.handles.dom() =~= post.stored_members.dom());
+        }
 
         #[inductive(register)]
         fn register_inductive(pre: Self, post: Self, key: ChargeKey, right: epoch_refs::release_rights) {}
@@ -553,6 +649,7 @@ verus! {
 impl BackingPred {
     pub open spec fn well_formed(state: BackingState, registry: InstanceId) -> bool {
         &&& state.0.id() == registry && state.1.instance_id() == registry
+        &&& state.1.value().editing.is_none()
         &&& forall|member: MemberKey| #[trigger] state.1.value().members.dom().contains(member) ==> {
             let support = state.1.value().members[member];
             support.direct.is_some() ==> support.direct.unwrap().instance_id() == registry
@@ -740,6 +837,72 @@ impl BackingPred {
         state.0.current_handle(key, member.value(), &state.1, member);
         let tracked support = state.0.guard_member(key, state.1.value().members[key], &state.1);
         support.record.tracked_borrow()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn same_record_membership(
+        earlier: ReferenceUnits, later: ReferenceUnits, key: MetadataKey,
+        before: ThreadView, after: ThreadView, amount: u64,
+    )
+        requires earlier.acquired_for(key, before, amount), later.acquired_for(key, after, amount),
+            earlier.publication == later.publication, earlier.birth == later.birth,
+        ensures same_member_units(earlier, later),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn preserve_member(
+        key: MemberKey, prior: MemberSupport, updated: MemberSupport, record: MetadataKey,
+        view: ThreadView, amount: u64,
+    )
+        requires prior.matches(key), prior.record.is_some(), updated.record.is_some(),
+            updated.charge == prior.charge, updated.direct == prior.direct,
+            same_member_units(prior.record.unwrap(), updated.record.unwrap()),
+            updated.record.unwrap().acquired_for(record, view, amount),
+        ensures updated.matches(key),
+    {
+        let units = updated.record.unwrap();
+        assert(units.token.multiset().count(units.token.multiset().choose()) > 0);
+        assert(positive_units(units, record, units.birth));
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn checkout_record(
+        tracked state: &mut BackingState, tracked member: MemberHandle,
+    ) -> (tracked support: MemberSupport)
+        requires Self::well_formed(*old(state), member.instance_id()), member.value().record().is_some(),
+        ensures
+            final(state).0 == old(state).0,
+            final(state).1.instance_id() == member.instance_id(),
+            final(state).1.value() == (BackingLedger { editing: Some(member.key()), ..old(state).1.value() }),
+            support == old(state).1.value().members[member.key()], support.matches(member.key()),
+            support.record == member.value().record(), support.charge.is_some() == member.key().epoch.birth.is_some(),
+            support.direct.is_none(),
+    {
+        let key = member.key();
+        let mode = member.value();
+        state.0.current_handle(key, mode, &state.1, &member);
+        state.0.take_member_record(key, mode.record().unwrap(), &mut state.1, member)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn checkin_record(
+        tracked state: &mut BackingState, key: MemberKey, tracked support: MemberSupport,
+    ) -> (tracked member: MemberHandle)
+        requires
+            old(state).1.instance_id() == old(state).0.id(),
+            old(state).1.value().editing == Some(key),
+            support.matches(key), support.record.is_some(),
+            {
+                let previous = old(state).1.value().members[key];
+                &&& previous.record.is_some() && support.charge == previous.charge
+                &&& same_member_units(previous.record.unwrap(), support.record.unwrap())
+            },
+            forall|other: MemberKey| #[trigger] old(state).1.value().members.dom().contains(other) ==>
+                old(state).1.value().members[other].direct.is_some() ==>
+                    old(state).1.value().members[other].direct.unwrap().instance_id() == old(state).0.id(),
+        ensures
+            final(state).0 == old(state).0,
+            Self::well_formed(*final(state), old(state).0.id()),
+            member.key() == key && member.instance_id() == old(state).0.id(),
+            member.value().record() == support.record,
+    {
+        state.0.put_member_record(key, support, &mut state.1, support)
     }
 
     pub(in crate::pool::banked_lifo) proof fn move_to_direct(

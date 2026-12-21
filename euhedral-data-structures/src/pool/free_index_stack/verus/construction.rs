@@ -38,6 +38,7 @@ pub(in crate::pool) ghost struct StackNamespaces {
     pub(in crate::pool) head: (int, int, int),
     pub(in crate::pool) inline_epoch: (int, int),
     pub(in crate::pool) bitmap: int,
+    pub(in crate::pool) debt: int,
 }
 
 pub(in crate::pool) open spec fn constructor_namespaces(start: int) -> StackNamespaces {
@@ -48,6 +49,7 @@ pub(in crate::pool) open spec fn constructor_namespaces(start: int) -> StackName
         head: (start + 8, start + 9, start + 10),
         inline_epoch: (start + 11, start + 12),
         bitmap: start + 13,
+        debt: start + 14,
     }
 }
 

@@ -96,6 +96,7 @@ impl FreeIndexStack {
         &&& self.slots() <= Self::MAX_CAPACITY
         &&& self.lifo.capacity() == self.slots()
         &&& head.uses(&self.lifo, namespaces.links)
+        &&& self.lifo.debt_namespace() == namespaces.debt
         &&& head.links() == self.link_directory()
         &&& self.in_use.wf(namespaces.bitmap, self.link_directory())
     }
@@ -337,7 +338,7 @@ impl FreeIndexStack {
             let tracked built;
         }
         let lifo = {
-            proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Tracked(view) => Tracked(built) }
+            proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Ghost(ns.debt), Tracked(view) => Tracked(built) }
             BankedLifo::new(capacity, full)
         };
         proof_decl! { let ghost storage_requested = true; }

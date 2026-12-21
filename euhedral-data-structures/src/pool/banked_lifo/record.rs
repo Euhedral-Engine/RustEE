@@ -30,9 +30,11 @@ use super::trusted::IdStart;
 #[cfg(verus_keep_ghost)]
 use super::trusted::MetadataKey;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::BackingInvariant;
+use super::trusted::backings::{BackingInvariant, BackingPred, RecordSupport};
 #[cfg(verus_keep_ghost)]
-use super::trusted::debt_calls::{DebtCheck, DebtResult};
+use super::trusted::debt_calls::{
+    DebtCheck, DebtCommitted, DebtCustody, DebtInvariant, DebtResult,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
@@ -46,7 +48,7 @@ use super::trusted::record_fields::{
     EpochRead, FieldStamp, FieldWriter, FieldWrites, VacantRecord, newest_store,
 };
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::RootPublication;
+use super::trusted::refs_model::{DebtDraft, RootPublication};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{
     RecordLease, RefUnit, ReferenceUnits, ZeroReferenceCount, debt_covered, record_epoch_charge,
@@ -385,7 +387,7 @@ impl Record {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(bit): Tracked<IdLease>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
             Tracked(lifetime): Tracked<EpochLifetime>, Tracked(inline_charge): Tracked<Option<epoch_charges::slots>>, Tracked(backing): Tracked<&BackingInvariant>
-            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication)>
+            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft)>
         requires
             self.wf(), ids.wf(), ids.started(*ready), vacant.fields_ready(self.key(), old(vs)@), vacant.charge.is_none(),
             ids.owns(id, bit), ids.keys().dom().contains(id as nat), ids.keys()[id as nat] == self.key(),
@@ -400,6 +402,9 @@ impl Record {
             published@.2.instance_id() == self.ref_count().id(),
             published@.0.describes(published@.2.value(), published@.2.key(), backing.constant().1, available, final(vs)@),
             published@.2.value().view == final(vs)@,
+            published@.3.instance_id() == published@.2.instance_id(),
+            published@.3.key() == published@.2.key(),
+            published@.3.value() == published@.2.value(),
             published@.2.value().binding.matches(ids, id),
             published@.2.value().binding.key == self.key(),
             published@.2.value().fields == published@.1@.1,
@@ -515,8 +520,8 @@ impl Record {
             birth_write.0.get_timestamp_monotonic(vs@, birth_write.2);
             epoch_write.0.get_timestamp_monotonic(vs@, epoch_write.2);
         }
-        proof_decl! { let tracked (units, right) = units; }
-        proof_with! { |= Tracked((units, Ghost((writes, final_fields)), right)) }
+        proof_decl! { let tracked (units, right, draft) = units; }
+        proof_with! { |= Tracked((units, Ghost((writes, final_fields)), right, draft)) }
         ()
     }
 
@@ -557,15 +562,20 @@ impl Record {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&ReferenceUnits>,
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&RecordSupport>, Tracked(backing): Tracked<&BackingInvariant>,
             Ghost(amount): Ghost<u64> -> outcome: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, Option<DebtCalls::issued>)>
         requires
-            self.wf(), held.acquired(self.ref_count(), old(vs)@, amount),
+            self.wf(), access.snapshot().is_some(), access.for_registry(backing.constant().1),
+            self.ref_count().backing_id() == backing.constant().1,
+            access.snapshot().unwrap().acquired(self.ref_count(), old(vs)@, amount),
+            backing.namespace() != self.namespace() && backing.namespace() != self.ref_count().namespace(),
+            backing.namespace() != self.debt_namespace(),
         ensures
             final(vs)@.contains(old(vs)@), outcome@.0@.0.loc() == self.debt_loc(),
+            outcome@.0@.1.order == Ordering::Relaxed,
             load_relaxed(outcome@.0@.0, old(vs)@, final(vs)@, value, outcome@.0@.1.timestamp, outcome@.0@.1.message_view),
             {
-                let initial = held.publication.value().fields.debt;
+                let initial = access.snapshot().unwrap().publication.value().fields.debt;
                 &&& initial.last <= outcome@.0@.1.timestamp
                 &&& if initial.last == outcome@.0@.1.timestamp {
                     value == initial.point.hist().value(initial.last)
@@ -577,9 +587,11 @@ impl Record {
             outcome@.1.is_some() ==> {
                 let issued = outcome@.1.unwrap();
                 &&& issued.instance_id() == self.debt_source()
-                &&& issued.value() == (DebtCheck { record: self.key(), birth: held.birth, value, event: outcome@.0@.1 })
+                &&& issued.value() == (DebtCheck { record: self.key(), birth: access.snapshot().unwrap().birth, value, event: outcome@.0@.1 })
+                &&& issued.value().event.timestamp == access.snapshot().unwrap().publication.value().fields.debt.last
+                &&& issued.value().event.order == Ordering::Relaxed
             },
-        opens_invariants [self.namespace(), self.ref_count().namespace(), self.debt_namespace()]
+        opens_invariants [backing.namespace(), self.namespace(), self.ref_count().namespace(), self.debt_namespace()]
         no_unwind
     )]
     pub(super) fn debt(&self) -> u64 {
@@ -587,7 +599,9 @@ impl Record {
         let value = verus_exec_expr! {{
             let value;
             let tracked invariant = self.refs.proof_invariant();
-            open_atomic_invariant!(invariant.inner() => reference => {
+            open_atomic_invariant!(backing.inner() => registered => {
+                let tracked held = access.borrow_record(&registered);
+                open_atomic_invariant!(invariant.inner() => reference => {
                 let ghost publication = held.publication.value();
                 let tracked lease = self.refs.live_record(&reference, held, vs@, amount);
                 open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
@@ -623,6 +637,7 @@ impl Record {
                         }
                     });
                 });
+            });
             });
             value
         }};
@@ -679,17 +694,20 @@ impl Record {
 
     #[inline]
     #[verus_spec(value =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&ReferenceUnits>, Ghost(amount): Ghost<u64>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&RecordSupport>, Tracked(backing): Tracked<&BackingInvariant>, Ghost(amount): Ghost<u64>
             -> seen: Ghost<(AtomicPointsTo<u32>, LoadData)>
         requires
-            self.wf(),
-            held.acquired(self.ref_count(), old(vs)@, amount),
+            self.wf(), access.snapshot().is_some(), access.for_registry(backing.constant().1),
+            self.ref_count().backing_id() == backing.constant().1,
+            access.snapshot().unwrap().acquired(self.ref_count(), old(vs)@, amount),
+            backing.namespace() != self.namespace() && backing.namespace() != self.ref_count().namespace(),
         ensures
             final(vs)@.contains(old(vs)@), seen@.0.loc() == self.birth_loc(),
             load_relaxed(seen@.0, old(vs)@, final(vs)@, value, seen@.1.timestamp, seen@.1.message_view),
-            seen@.1.timestamp == held.publication.value().fields.birth.last,
-            value == held.publication.value().fields.birth.point.hist().value(seen@.1.timestamp),
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+            seen@.0 == access.snapshot().unwrap().publication.value().fields.birth.point,
+            seen@.1.timestamp == access.snapshot().unwrap().publication.value().fields.birth.last && seen@.1.order == Ordering::Relaxed,
+            value == access.snapshot().unwrap().publication.value().fields.birth.point.hist().value(seen@.1.timestamp),
+        opens_invariants [backing.namespace(), self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
     pub(super) fn birth(&self) -> u32 {
@@ -697,7 +715,9 @@ impl Record {
         let value = verus_exec_expr! {{
             let value;
             let tracked invariant = self.refs.proof_invariant();
-            open_atomic_invariant!(invariant.inner() => reference => {
+            open_atomic_invariant!(backing.inner() => registered => {
+                let tracked held = access.borrow_record(&registered);
+                open_atomic_invariant!(invariant.inner() => reference => {
                 let ghost publication = held.publication.value();
                 let tracked lease = self.refs.live_record(&reference, held, vs@, amount);
                 open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
@@ -717,6 +737,7 @@ impl Record {
                         seen = (*point, event);
                     }
                 });
+            });
             });
             value
         }};
@@ -782,135 +803,228 @@ impl Record {
 
     #[inline]
     #[verus_spec(previous =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&mut ReferenceUnits>,
-            Ghost(amount): Ghost<u64>, Tracked(attempt): Tracked<DebtCalls::issued>
-            -> exchanged: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, RefModel::exchanges)>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<RecordSupport>, Tracked(backing): Tracked<&BackingInvariant>,
+            Ghost(amount): Ghost<u64>, Tracked(attempt): Tracked<DebtCalls::issued>,
+            Tracked(custody): Tracked<&DebtInvariant>, Tracked(commit): Tracked<&DebtCommitted>
+            -> exchanged: Tracked<(Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, RefModel::exchanges, Option<ReferenceUnits>, RecordSupport)>
         requires
-            self.wf(), old(held).acquired(self.ref_count(), old(vs)@, amount),
+            self.wf(), access.snapshot().is_some(), access.for_registry(backing.constant().1),
+            self.ref_count().backing_id() == backing.constant().1,
+            access.snapshot().unwrap().acquired(self.ref_count(), old(vs)@, amount),
+            backing.namespace() != self.namespace() && backing.namespace() != self.ref_count().namespace(),
+            backing.namespace() != custody.namespace(),
             attempt.instance_id() == self.debt_source(),
-            attempt.value().birth == old(held).birth, attempt.value().record == self.key(),
+            attempt.value().birth == access.snapshot().unwrap().birth, attempt.value().record == self.key(),
             attempt.value().value != NO_DEBT as u64,
+            attempt.value().event.timestamp == access.snapshot().unwrap().publication.value().fields.debt.last,
+            attempt.value().event.order == Ordering::Relaxed,
+            custody.constant().0 == self.key().registry, custody.namespace() != self.namespace(),
+            custody.namespace() != self.ref_count().namespace(),
+            commit.instance_id() == custody.constant().1,
+            commit.key() == (self.ref_count().id(), access.snapshot().unwrap().birth),
+            commit.value().candidate == access.snapshot().unwrap().publication.value(),
+            old(vs)@.contains(commit.value().view),
         ensures
             final(vs)@.contains(old(vs)@), exchanged@.0@.0.loc() == self.debt_loc(), exchanged@.0@.1.loc() == self.debt_loc(),
             exchanged@.0@.0.hist().is_max_timestamp(exchanged@.0@.2.load_timestamp),
             exchanged@.0@.1.hist().is_max_timestamp(exchanged@.0@.2.load_timestamp + 1),
+            exchanged@.0@.2.success_order == Ordering::AcqRel,
+            exchanged@.0@.2.failure_order.is_none(), exchanged@.0@.2.weak.is_none(),
             update_success(exchanged@.0@.0, exchanged@.0@.1, old(vs)@, final(vs)@, previous, NO_DEBT as u64, Ordering::AcqRel, exchanged@.0@.2),
-            final(held).acquired(self.ref_count(), final(vs)@, amount),
-            final(held).publication == old(held).publication,
+            exchanged@.3.snapshot().is_some() && exchanged@.3.for_registry(backing.constant().1),
+            exchanged@.3.snapshot().unwrap().acquired(self.ref_count(), final(vs)@, amount),
+            exchanged@.3.snapshot().unwrap().publication == access.snapshot().unwrap().publication,
+            exchanged@.3.snapshot().unwrap().birth == access.snapshot().unwrap().birth,
+            exchanged@.3.member.is_some() == access.member.is_some(),
+            exchanged@.3.member.is_some() ==> exchanged@.3.member.unwrap().key() == access.member.unwrap().key(),
             exchanged@.1.instance_id() == self.ref_count().id(),
             exchanged@.1.key() == attempt.key(),
-            exchanged@.1.value() == (DebtResult { value: previous, event: exchanged@.0@.2 }),
+            exchanged@.1.value() == (DebtResult { record: self.key(), birth: access.snapshot().unwrap().birth, value: previous, event: exchanged@.0@.2 }),
+            commit.value().installed(),
+            exchanged@.2 == if previous == NO_DEBT as u64 { None } else { commit.value().units },
+            exchanged@.2.is_some() ==> {
+                let units = exchanged@.2.unwrap();
+                let key = units.publication.value().binding.key;
+                &&& key.index as u64 == previous && key.registry == self.key().registry
+                &&& commit.value().install.previous_origin ==
+                    Some(((units.publication.instance_id(), units.birth), units.publication.value()))
+                &&& units.acquired_for(key, final(vs)@, commit.value().amount)
+            },
             previous != NO_DEBT as u64 ==> {
-                let debt = old(held).publication.value().fields.debt;
+                let debt = access.snapshot().unwrap().publication.value().fields.debt;
                 &&& exchanged@.0@.2.load_timestamp == debt.last
                 &&& previous == debt.point.hist().value(debt.last)
+                &&& previous == commit.value().previous as u64
+                &&& exchanged@.2.is_some() == (previous != super::encoding::FIRST_EPOCH as u64)
+                &&& commit.value().amount ==
+                    access.snapshot().unwrap().publication.value().fields.birth.point.hist().value(access.snapshot().unwrap().publication.value().fields.birth.last) + 1
             },
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), custody.namespace(), backing.namespace()]
         no_unwind
     )]
     pub(super) fn take_debt(&self) -> u64 {
-        proof_decl! { let ghost evidence; let tracked paid; }
+        proof_decl! { let ghost evidence; let tracked paid; let tracked predecessor; let tracked restored; }
         let value = verus_exec_expr! {{
             let value;
             let tracked invariant = self.refs.proof_invariant();
             let tracked model = self.refs.proof_model();
-            open_atomic_invariant!(invariant.inner() => reference => {
-                let tracked (counter, mut ledger) = reference;
-                let ghost caller = vs@;
-                let ghost publication = held.publication.value();
-                let ghost original_units = held.token.multiset();
-                let ghost unit = original_units.choose();
+            open_atomic_invariant!(backing.inner() => registered => {
+                let ghost initial = registered;
+                let ghost original = access.snapshot().unwrap();
+                let ghost entered = vs@;
+                let tracked mut held;
+                let tracked shell;
+                let ghost saved;
+                let ghost member;
                 proof {
-                    self.refs.take_state_facts((counter, ledger));
-                    assert(original_units.count(unit) > 0);
-                    model.live_refs(original_units, held.birth, &ledger, &held.token);
-                    model.current_publication(held.birth, publication, &ledger, &held.publication);
-                }
-                let ghost previous_lease = ledger.value().lease.unwrap();
-                let tracked mut attempt = attempt;
-                proof {
-                    let key = attempt.key();
-                    if ledger.value().attempts.dom().contains(key) {
-                        let tracked duplicate = model.used_debt(key, ledger.value().attempts[key], &ledger);
-                        attempt.unique(duplicate);
-                        assert(false);
+                    BackingPred::opened(backing.constant(), &registered);
+                    if access.member.is_some() {
+                        let tracked entry = access.member.tracked_unwrap();
+                        member = Some(entry.key());
+                        let tracked mut support = BackingPred::checkout_record(&mut registered, entry);
+                        saved = Some(support);
+                        held = support.record.tracked_take();
+                        shell = Some(support);
+                    } else {
+                        member = None;
+                        held = access.raw.tracked_unwrap();
+                        shell = None;
+                        saved = None;
                     }
+                    assert(held == original);
+                    assert(held.acquired(self.ref_count(), vs@, amount));
                 }
-                let tracked mut lease = model.begin_debt(attempt, &mut ledger, attempt);
-                proof { assert(lease == previous_lease); }
-                let tracked removed = held.token.remove(unit);
-                open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
-                    let tracked (mut permissions, mut authority) = fields;
-                    let ghost before = permissions.0;
-                    let (word, Ghost(event)) = self.debt.swap(NO_DEBT as u64, Ordering::AcqRel, Tracked(vs), Tracked(&mut permissions.0));
-                    value = word;
+                open_atomic_invariant!(custody.inner() => debts => {
+                    open_atomic_invariant!(invariant.inner() => reference => {
+                    let tracked (counter, mut ledger) = reference;
+                    let ghost caller = vs@;
+                    let ghost publication = held.publication.value();
+                    let ghost original_units = held.token.multiset();
+                    let ghost unit = original_units.choose();
                     proof {
-                        let tracked writer = lease.writer();
-                        authority.agree(writer);
-                        let previous = writer@;
-                        let first = publication.fields.debt;
-                        assert(previous == previous_lease.fields());
-                        assert(previous.same_publication(publication.fields));
-                        assert(before.hist().contains_timestamp(event.load_timestamp));
-                        assert(before.hist().value(event.load_timestamp) == word);
-                        first.forward(publication.view, caller);
-                        first.point.get_timestamp_loc(before, caller);
-                        assert(previous.first_debt <= event.load_timestamp <= previous.debt.last);
-                        if event.load_timestamp < previous.debt.last {
-                            assert(before.hist().contains_timestamp(event.load_timestamp + 1));
+                        DebtCustody::confirm(&debts, commit);
+                        commit.value().facts(commit.key(), self.key().registry);
+                        self.refs.take_state_facts((counter, ledger));
+                        assert(original_units.count(unit) > 0);
+                        model.live_refs(original_units, held.birth, &ledger, &held.token);
+                        model.current_publication(held.birth, publication, &ledger, &held.publication);
+                    }
+                    let ghost previous_lease = ledger.value().lease.unwrap();
+                    let tracked mut attempt = attempt;
+                    proof {
+                        let key = attempt.key();
+                        if ledger.value().attempts.dom().contains(key) {
+                            let tracked duplicate = model.used_debt(key, ledger.value().attempts[key], &ledger);
+                            attempt.unique(duplicate);
                             assert(false);
                         }
-                        assert(event.load_timestamp == previous.debt.last);
-                        if word != NO_DEBT as u64 {
-                            assert(event.load_timestamp == previous.first_debt);
-                            assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));
-                        }
-                        let stamp = FieldStamp { point: permissions.0, last: event.load_timestamp + 1 };
-                        assert(permissions.0.hist().contains_timestamp(stamp.last));
-                        assert forall|at: nat| #[trigger] permissions.0.hist().contains_timestamp(at)
-                            implies at <= stamp.last by {
-                            if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
-                        }
-                        assert forall|at: nat| previous.first_debt <= at <= stamp.last
-                            implies #[trigger] permissions.0.hist().contains_timestamp(at) by {
-                            if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
-                        }
-                        assert forall|at: nat| previous.first_debt < at <= stamp.last
-                            implies #[trigger] permissions.0.hist().value(at) == NO_DEBT as u64 by {
-                            if at != stamp.last { assert(before.hist().value(at) == NO_DEBT as u64); }
-                        }
-                        let updated = FieldState { debt: stamp, ..previous };
-                        lease.update_writer(&mut authority, updated);
-                        evidence = (before, permissions.0, event);
-                        fields = (permissions, authority);
                     }
+                    let tracked mut lease = model.begin_debt(attempt, &mut ledger, attempt);
+                    proof { assert(lease == previous_lease); }
+                    let tracked removed = held.token.remove(unit);
+                    open_atomic_invariant!(self.metadata.borrow().inner() => fields => {
+                        let tracked (mut permissions, mut authority) = fields;
+                        let ghost before = permissions.0;
+                        let (word, Ghost(event)) = self.debt.swap(NO_DEBT as u64, Ordering::AcqRel, Tracked(vs), Tracked(&mut permissions.0));
+                        value = word;
+                        proof {
+                            let tracked writer = lease.writer();
+                            authority.agree(writer);
+                            let previous = writer@;
+                            let first = publication.fields.debt;
+                            assert(previous == previous_lease.fields());
+                            assert(previous.same_publication(publication.fields));
+                            assert(before.hist().contains_timestamp(event.load_timestamp));
+                            assert(before.hist().value(event.load_timestamp) == word);
+                            first.forward(publication.view, caller);
+                            first.point.get_timestamp_loc(before, caller);
+                            assert(previous.first_debt <= event.load_timestamp <= previous.debt.last);
+                            if event.load_timestamp < previous.debt.last {
+                                assert(before.hist().contains_timestamp(event.load_timestamp + 1));
+                                assert(false);
+                            }
+                            assert(event.load_timestamp == previous.debt.last);
+                            if word != NO_DEBT as u64 {
+                                assert(event.load_timestamp == previous.first_debt);
+                                assert(before.hist().get(previous.first_debt) == first.point.hist().get(first.last));
+                                if debts.1.value().paid.dom().contains(commit.key()) {
+                                    let tracked earlier = DebtCustody::payment(&debts, commit);
+                                    model.predecessor_paid(earlier.key(), earlier.value(), &ledger, earlier);
+                                    assert(false);
+                                }
+                            }
+                            let stamp = FieldStamp { point: permissions.0, last: event.load_timestamp + 1 };
+                            assert(permissions.0.hist().contains_timestamp(stamp.last));
+                            assert forall|at: nat| #[trigger] permissions.0.hist().contains_timestamp(at)
+                                implies at <= stamp.last by {
+                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
+                            }
+                            assert forall|at: nat| previous.first_debt <= at <= stamp.last
+                                implies #[trigger] permissions.0.hist().contains_timestamp(at) by {
+                                if at != stamp.last { assert(before.hist().contains_timestamp(at)); }
+                            }
+                            assert forall|at: nat| previous.first_debt < at <= stamp.last
+                                implies #[trigger] permissions.0.hist().value(at) == NO_DEBT as u64 by {
+                                if at != stamp.last { assert(before.hist().value(at) == NO_DEBT as u64); }
+                            }
+                            let updated = FieldState { debt: stamp, ..previous };
+                            lease.update_writer(&mut authority, updated);
+                            evidence = (before, permissions.0, event);
+                            fields = (permissions, authority);
+                        }
+                    });
+                    proof {
+                        let new_unit = RefUnit { birth: held.birth, view: vs@ };
+                        let debt = lease.fields().debt;
+                        assert(lease.binding() == previous_lease.binding());
+                        assert(lease.fields().same_publication(publication.fields));
+                        assert(debt.seen(vs@));
+                        let result = DebtResult { record: self.key(), birth: held.birth, value, event: evidence.2 };
+                        let tracked (Tracked(replacement), Tracked(receipt)) =
+                            model.finish_debt(lease, unit, vs@, result, &mut ledger, removed, lease);
+                        if value != NO_DEBT as u64 {
+                            let tracked units = DebtCustody::withdraw(&mut debts, commit, receipt.clone());
+                            if units.is_some() {
+                                let tracked held = units.tracked_borrow();
+                                let key = held.publication.value().binding.key;
+                                held.forward_for(key, commit.value().view, vs@, commit.value().amount);
+                            }
+                            predecessor = units;
+                        } else {
+                            predecessor = None;
+                        }
+                        paid = receipt;
+                        held.token.insert(replacement);
+                        assert(ledger.value().units.count(new_unit) > 0);
+                        assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
+                        assert forall|item: RefUnit| #[trigger] held.token.multiset().count(item) > 0 implies
+                            item.birth == held.birth && vs@.contains(item.view) by {
+                            if item != new_unit {
+                                assert(original_units.count(item) > 0);
+                            }
+                        }
+                        self.refs.put_state_facts((counter, ledger));
+                        reference = (counter, ledger);
+                    }
+                    });
                 });
                 proof {
-                    let new_unit = RefUnit { birth: held.birth, view: vs@ };
-                    let debt = lease.fields().debt;
-                    assert(lease.binding() == previous_lease.binding());
-                    assert(lease.fields().same_publication(publication.fields));
-                    assert(debt.seen(vs@));
-                    let result = DebtResult { value, event: evidence.2 };
-                    let tracked (Tracked(replacement), Tracked(receipt)) =
-                        model.finish_debt(lease, unit, vs@, result, &mut ledger, removed, lease);
-                    paid = receipt;
-                    held.token.insert(replacement);
-                    assert(ledger.value().units.count(new_unit) > 0);
-                    assert(debt_covered(debt, ledger.value().units, counter.hist().thread_view(ledger.value().region.last)));
-                    assert forall|item: RefUnit| #[trigger] held.token.multiset().count(item) > 0 implies
-                        item.birth == held.birth && vs@.contains(item.view) by {
-                        if item != new_unit {
-                            assert(original_units.count(item) > 0);
-                        }
+                    if member.is_some() {
+                        let key = member.unwrap();
+                        let tracked mut support = shell.tracked_unwrap();
+                        support.record = Some(held);
+                        BackingPred::same_record_membership(original, held, self.key(), entered, vs@, amount);
+                        BackingPred::preserve_member(key, saved.unwrap(), support, self.key(), vs@, amount);
+                        let tracked entry = BackingPred::checkin_record(&mut registered, key, support);
+                        restored = RecordSupport { raw: None, member: Some(entry) };
+                    } else {
+                        restored = RecordSupport { raw: Some(held), member: None };
                     }
-                    self.refs.put_state_facts((counter, ledger));
-                    reference = (counter, ledger);
                 }
             });
             value
         }};
-        proof_with! { |= Tracked((Ghost(evidence), paid)) }
+        proof_with! { |= Tracked((Ghost(evidence), paid, predecessor, restored)) }
         value
     }
 }

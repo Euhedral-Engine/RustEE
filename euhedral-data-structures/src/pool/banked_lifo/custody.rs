@@ -8,28 +8,30 @@ use super::free_ids::{FreeIds, FreeWord, StorageError, words_for};
 use super::link::NextLink;
 #[cfg(verus_keep_ghost)]
 use super::link::{initial_links, keep_initialized_links_in_view};
-use super::record::Record;
+use super::record::{NO_DEBT, Record};
 #[cfg(verus_keep_ghost)]
 use super::tagged::tag;
 #[cfg(verus_keep_ghost)]
 use super::trusted::AvailabilityObservation;
-use super::trusted::BackingInvariant;
 #[cfg(verus_keep_ghost)]
 use super::trusted::active_chain::EpochRegistration;
 #[cfg(verus_keep_ghost)]
-use super::trusted::backings::{BackingPred, MemberHandle, MemberMode};
+use super::trusted::backings::{BackingPred, MemberHandle, MemberMode, RecordSupport};
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{OwnedChain, initial_directory, initial_order, top};
 #[cfg(verus_keep_ghost)]
 use super::trusted::create_open_invariant_credit;
 #[cfg(verus_keep_ghost)]
+use super::trusted::debt_calls::{DebtCommitted, DebtCustody, DebtSettlement};
+#[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::describes_links;
 #[cfg(verus_keep_ghost)]
-use super::trusted::root_records::RootBudget;
+use super::trusted::root_records::{RootBudget, has_predecessor};
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{CohortAvailability, CohortReady, MarkObservation};
+use super::trusted::{BackingInvariant, DebtInvariant};
 #[cfg(verus_keep_ghost)]
 use super::trusted::{LinkDirectory, LinkOwner, owns_write};
 use super::word::{COHORT, END};
@@ -60,7 +62,7 @@ use super::trusted::id_model::{IdLease, IdRelease};
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::{EpochRead, FieldState, FieldWrites, VacantRecord};
 #[cfg(verus_keep_ghost)]
-use super::trusted::refs_model::RootPublication;
+use super::trusted::refs_model::{DebtDraft, RootPublication};
 #[cfg(verus_keep_ghost)]
 use super::trusted::refs_model::{RecordDecrement, ReferenceUnits};
 #[cfg(verus_keep_ghost)]
@@ -83,6 +85,8 @@ pub(in crate::pool) struct BankedLifo {
     pub(super) links: Vec<NextLink>,
     #[allow(dead_code, reason = "only proofs use the epoch backing registry")]
     pub(super) backing: Tracked<BackingInvariant>,
+    #[allow(dead_code, reason = "only proofs use the predecessor debt custody")]
+    pub(super) debt_custody: Tracked<DebtInvariant>,
 }
 
 pub(in crate::pool) struct LifoHead {
@@ -102,6 +106,7 @@ impl LifoHead {
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
         &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.tagged.backing_id() == lifo.backing_id()
+        &&& self.fast.tagged.debt_id() == lifo.debt_id()
         &&& self.initial_epoch.ref_count().owns_backing(lifo.backing@)
         &&& self.initial_epoch.namespace() != lifo.backing_namespace()
         &&& self.fast.uses_links(lifo.links@, link_ns)
@@ -193,6 +198,18 @@ impl LifoHead {
 impl BankedLifo {
     pub(super) closed spec fn backing_id(&self) -> InstanceId {
         self.backing@.constant().1
+    }
+
+    pub(super) closed spec fn debt_id(&self) -> InstanceId {
+        self.debt_custody@.constant().1
+    }
+
+    pub(in crate::pool) closed spec fn owns_debt_registry(&self) -> bool {
+        self.debt_custody@.constant().0 == self.free_records.start_id()
+    }
+
+    pub(in crate::pool) closed spec fn debt_namespace(&self) -> int {
+        self.debt_custody@.namespace()
     }
 
     pub(in crate::pool) closed spec fn backing_namespace(&self) -> int {
@@ -369,7 +386,7 @@ impl BankedLifo {
 
     #[verus_spec(result =>
         with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
         requires
             capacity < u32::MAX,
@@ -382,6 +399,8 @@ impl BankedLifo {
                 &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
                 &&& result.unwrap().capacity() == capacity
+                &&& result.unwrap().debt_namespace() == debt_ns
+                &&& result.unwrap().owns_debt_registry()
                 &&& Self::storage_fits(capacity)
             },
     )]
@@ -398,7 +417,7 @@ impl BankedLifo {
         };
         proof_decl! { let tracked built; }
         let lifo = {
-            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Tracked(initial) => Tracked(built) }
+            proof_with! { Ghost(record_ns), Ghost(epoch_ns), Ghost(link_ns), Ghost(debt_ns), Tracked(initial) => Tracked(built) }
             Self::allocate(capacity, full, records, epochs)
         };
         proof_with! { |= Tracked(built) }
@@ -407,7 +426,7 @@ impl BankedLifo {
 
     #[verus_spec(result =>
         with Ghost(record_ns): Ghost<(int, int, int, int)>, Ghost(epoch_ns): Ghost<(int, int, int)>,
-            Ghost(link_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+            Ghost(link_ns): Ghost<int>, Ghost(debt_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
             -> built: Tracked<(ViewSeen, Option<BankedInitial>)>
         requires
             capacity < u32::MAX, 2 * (capacity as int) + 1 < usize::MAX,
@@ -422,6 +441,8 @@ impl BankedLifo {
                 &&& result.unwrap().prepared(initial, built@.0@, record_ns, epoch_ns, link_ns, capacity, full)
                 &&& result.unwrap().head_input(initial.owners(), built@.0@, link_ns, full)
                 &&& result.unwrap().capacity() == capacity
+                &&& result.unwrap().debt_namespace() == debt_ns
+                &&& result.unwrap().owns_debt_registry()
             },
     )]
     fn allocate(
@@ -476,6 +497,7 @@ impl BankedLifo {
             };
         }
         let links = linked.unwrap();
+        proof_decl! { let tracked debts = DebtCustody::initialize(free_records.start_id(), debt_ns); }
         let lifo = verus_exec_expr! { Self {
             encoding,
             free_records,
@@ -484,6 +506,7 @@ impl BankedLifo {
             epochs,
             links,
             backing: Tracked(backing),
+            debt_custody: Tracked(debts),
         } };
         proof_decl! {
             let tracked built = BankedInitial {
@@ -547,7 +570,7 @@ impl BankedLifo {
         }
         let fast = {
             proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
-            Ghost(inline), Ghost(self.backing_id()), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
+            Ghost(inline), Ghost(self.backing_id()), Ghost(self.debt_id()), Tracked(pending), Tracked(chain), Tracked(ready_view) => Tracked(fast_ready) }
             FastHead::new(slot)
         };
         proof! {
@@ -868,7 +891,7 @@ impl BankedLifo {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacant): Tracked<VacantRecord>,
             Tracked(ready): Tracked<&IdStart::ready>, Tracked(bit): Tracked<IdLease>,
             Tracked(origin): Tracked<&EpochLifetime>
-            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication)>
+            -> published: Tracked<(RootBudget, Ghost<(FieldWrites, FieldState)>, RootPublication, DebtDraft)>
         requires
             self.record_at(id), vacant.ready_at(self.records@[id as int].key(), old(vs)@),
             self.free_records.started(*ready), self.free_records.owns(id, bit),
@@ -880,6 +903,9 @@ impl BankedLifo {
             published@.2.value().binding.key == self.records@[id as int].key(),
             published@.2.value().binding.matches(&self.free_records, id),
             published@.2.value().view == final(vs)@,
+            published@.3.instance_id() == published@.2.instance_id(),
+            published@.3.key() == published@.2.key(),
+            published@.3.value() == published@.2.value(),
             published@.0.describes(published@.2.value(), published@.2.key(), self.backing_id(), available, final(vs)@),
             published@.2.value().epoch == origin.identity(),
             published@.2.value().epoch_reset == origin.reset(),
@@ -929,6 +955,180 @@ impl BankedLifo {
             writes.debt.0.get_timestamp_monotonic(retained, entered);
         }
         proof_with! { |= Tracked(published) }
+        ()
+    }
+
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<RecordSupport>,
+            Ghost(amount): Ghost<u64>, Tracked(commit): Tracked<Option<&DebtCommitted>>,
+            Tracked(records): Tracked<&IdStart::ready>, Tracked(epochs): Tracked<&IdStart::ready>
+            -> result: Tracked<(RecordSupport, Ghost<DebtSettlement>)>
+        requires
+            held.snapshot().is_some() == (id != FIRST_EPOCH),
+            self.owns_debt_registry(), held.for_registry(self.backing_id()),
+            self.free_records.started(*records), self.free_epochs.started(*epochs),
+            held.snapshot().is_some() ==> {
+                let units = held.snapshot().unwrap();
+                &&& self.record_at(id)
+                &&& {
+                let cell = self.records@[id as int];
+                &&& units.acquired(cell.ref_count(), old(vs)@, amount)
+                &&& self.backing_namespace() != cell.namespace()
+                &&& self.backing_namespace() != cell.debt_namespace()
+                &&& self.backing_namespace() != self.debt_namespace()
+                &&& self.debt_namespace() != cell.namespace()
+                &&& self.debt_namespace() != cell.ref_count().namespace()
+                &&& commit.is_some() == has_predecessor(units.publication.value())
+                &&& commit.is_some() ==> {
+                    let receipt = commit.unwrap();
+                    &&& receipt.instance_id() == self.debt_id()
+                    &&& receipt.key() == (cell.ref_count().id(), units.birth)
+                    &&& receipt.value().candidate == units.publication.value()
+                    &&& old(vs)@.contains(receipt.value().view)
+                    &&& receipt.value().units.is_some() ==> {
+                        let previous = receipt.value().units.unwrap().publication.value();
+                        &&& self.record_at(previous.binding.key.index)
+                        &&& previous.backed_by(self.backing_id())
+                        &&& self.records@[previous.binding.key.index as int].key() == previous.binding.key
+                        &&& self.epoch_at(previous.epoch.index(), previous.epoch)
+                    }
+                }
+                }
+            },
+        ensures
+            final(vs)@.contains(old(vs)@),
+            result@.0.snapshot().is_some() == held.snapshot().is_some(),
+            result@.0.for_registry(self.backing_id()),
+            result@.0.member.is_some() == held.member.is_some(),
+            result@.0.member.is_some() ==> result@.0.member.unwrap().key() == held.member.unwrap().key(),
+            result@.0.snapshot().is_some() ==> {
+                let units = result@.0.snapshot().unwrap();
+                &&& units.acquired(self.records@[id as int].ref_count(), final(vs)@, amount)
+                &&& units.publication == held.snapshot().unwrap().publication && units.birth == held.snapshot().unwrap().birth
+            },
+            result@.1@.subject == if held.snapshot().is_some() {
+                let units = held.snapshot().unwrap();
+                Some(((units.publication.instance_id(), units.birth), units.publication.value()))
+            } else { None },
+            result@.1@.checked.is_some() == (id != FIRST_EPOCH),
+            result@.1@.exchanged.is_some() ==
+                (result@.1@.checked.is_some() && result@.1@.checked.unwrap().2 != NO_DEBT as u64),
+            result@.1@.checked.is_some() ==> {
+                let (point, event, value, sampled) = result@.1@.checked.unwrap();
+                let initial = held.snapshot().unwrap().publication.value().fields.debt;
+                &&& initial.last <= event.timestamp
+                &&& if initial.last == event.timestamp { value == initial.point.hist().value(initial.last) }
+                    else { value == NO_DEBT as u64 }
+                &&& point.loc() == self.records@[id as int].debt_loc() && event.order == Ordering::Relaxed
+                &&& load_relaxed(point, old(vs)@, sampled, value, event.timestamp, event.message_view)
+                &&& final(vs)@.contains(sampled)
+                &&& if result@.1@.exchanged.is_some() {
+                    let (before, after, paid, exchanged) = result@.1@.exchanged.unwrap();
+                    let proof = commit.unwrap().value();
+                    &&& paid.birth == held.snapshot().unwrap().birth && paid.record == proof.candidate.binding.key
+                    &&& paid.record == self.records@[id as int].key()
+                    &&& before.loc() == point.loc() && after.loc() == point.loc()
+                    &&& paid.event.success_order == Ordering::AcqRel
+                    &&& paid.event.failure_order.is_none() && paid.event.weak.is_none()
+                    &&& before.hist().is_max_timestamp(paid.event.load_timestamp)
+                    &&& after.hist().is_max_timestamp(paid.event.load_timestamp + 1)
+                    &&& update_success(before, after, sampled, exchanged, paid.value, NO_DEBT as u64,
+                        Ordering::AcqRel, paid.event)
+                    &&& final(vs)@.contains(exchanged)
+                    &&& paid.value != NO_DEBT as u64 ==> paid.value == proof.previous as u64
+                    &&& result@.1@.decremented.is_some() ==
+                        (paid.value != NO_DEBT as u64 && paid.value != FIRST_EPOCH as u64)
+                    &&& result@.1@.decremented.is_some() ==> {
+                        let (entered, decrement) = result@.1@.decremented.unwrap();
+                        let predecessor = self.records@[paid.value as int].ref_count();
+                        &&& entered.contains(exchanged)
+                        &&& final(vs)@.contains(decrement.view)
+                        &&& decrement.witnessed(predecessor, proof.amount, entered)
+                    }
+                } else { result@.1@.decremented.is_none() }
+            },
+            id == FIRST_EPOCH ==> result@.1@.decremented.is_none(),
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the original record lifetime on the unit result"
+    )]
+    pub(super) fn settle_debt(&self, id: usize) {
+        if id == FIRST_EPOCH {
+            return {
+                proof_decl! { let ghost receipt = DebtSettlement { subject: None, checked: None, exchanged: None, decremented: None }; }
+                proof_with! { |= Tracked((held, Ghost(receipt))) }
+                ()
+            };
+        }
+        let record = &self.records[id];
+        proof_decl! {
+            let tracked original = held;
+            let ghost units = original.snapshot().unwrap();
+            let ghost subject = Some(((units.publication.instance_id(), units.birth), units.publication.value()));
+            let tracked checked;
+        }
+        let before = {
+            proof_with! { Tracked(&mut *vs), Tracked(&original), Tracked(self.backing.borrow()), Ghost(amount) => Tracked(checked) }
+            record.debt()
+        };
+        proof_decl! { let ghost check = Some((checked.0@.0, checked.0@.1, before, vs@)); }
+        if before == NO_DEBT as u64 {
+            return {
+                proof_decl! { let ghost receipt = DebtSettlement { subject, checked: check, exchanged: None, decremented: None }; }
+                proof_with! { |= Tracked((original, Ghost(receipt))) }
+                ()
+            };
+        }
+        proof_decl! {
+            let tracked receipt = commit.tracked_unwrap();
+            let tracked attempt = checked.1.tracked_unwrap();
+            let tracked paid;
+        }
+        let debt = {
+            proof_with! { Tracked(&mut *vs), Tracked(original), Tracked(self.backing.borrow()), Ghost(amount), Tracked(attempt),
+            Tracked(self.debt_custody.borrow()), Tracked(receipt) => Tracked(paid) }
+            record.take_debt()
+        } as usize;
+        proof_decl! {
+            let ghost exchanged_view = vs@;
+            let ghost exchange = Some((paid.0@.0, paid.0@.1, paid.1.value(), exchanged_view));
+            let ghost mut decremented = None;
+        }
+        if debt != NO_DEBT {
+            proof_decl! { let ghost birth_read; }
+            let birth = {
+                proof_with! { Tracked(&mut *vs), Tracked(&paid.3), Tracked(self.backing.borrow()), Ghost(amount) => Ghost(birth_read) }
+                record.birth()
+            };
+            proof_decl! {
+                if paid.2.is_some() {
+                    let tracked predecessor = paid.2.tracked_borrow();
+                    let ghost key = predecessor.publication.value().binding.key;
+                    let ghost cell = self.records@[debt as int];
+                    assert(cell.key() == key);
+                    assert(paid.2.is_some() == (debt != FIRST_EPOCH));
+                    assert(receipt.value().amount == birth + 1);
+                    predecessor.forward_for(key, exchanged_view, vs@, receipt.value().amount);
+                    self.project_record_at(debt);
+                    assert(predecessor.acquired(cell.ref_count(), vs@, receipt.value().amount));
+                }
+            }
+            proof_decl! { let ghost entered = vs@; let ghost released; }
+            proof_with! { Tracked(&mut *vs), Tracked(paid.2), Tracked(records), Tracked(epochs) => Ghost(released) }
+            self.release_record(debt, birth as u64 + 1);
+            proof! {
+                if released.0.is_some() {
+                    decremented = Some((entered, released.0.unwrap()));
+                }
+            }
+        }
+        proof_decl! {
+            let tracked updated = paid.3;
+            let ghost receipt = DebtSettlement { subject, checked: check, exchanged: exchange, decremented };
+        }
+        proof_with! { |= Tracked((updated, Ghost(receipt))) }
         ()
     }
 
