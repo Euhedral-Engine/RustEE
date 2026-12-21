@@ -41,6 +41,7 @@ proven = [
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/epoch.rs",
     "src/pool/banked_lifo/epoch/cursor.rs",
+    "src/pool/banked_lifo/epoch/proof.rs",
     "src/pool/banked_lifo/epoch/proof/verus/access.rs",
     "src/pool/banked_lifo/epoch/proof/verus/fields.rs",
     "src/pool/banked_lifo/epoch/proof/verus/mod.rs",

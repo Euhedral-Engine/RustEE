@@ -3,9 +3,7 @@
 
 mod cursor;
 #[cfg(verus_keep_ghost)]
-mod proof {
-    mod verus;
-}
+mod proof;
 mod suffix;
 
 use core::sync::atomic::Ordering;
