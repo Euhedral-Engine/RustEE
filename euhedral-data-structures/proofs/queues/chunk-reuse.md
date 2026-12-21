@@ -76,10 +76,11 @@ the ring has yet to supply those tracked rights and views.
 Exclusive teardown consumes both idle rights and takes the exact head and
 tail snapshot while preserving the physical ring. Its wrapping distance is
 the exact number of live entries. Each disposal step consumes the matching
-active cell's lease and recovers the original pointer. These steps require a view covering
-the last operations of both sides. The source-audited native destructor
-walks that interval in wrapping order. Its loop has yet to thread the
-tracked snapshot and leases through the disposal calls. Existing native
-tests exercise the zero limit, rounded capacity, FIFO order, and cleanup.
-The Loom model exercises concurrent custody transfer and publication
-visibility.
+active cell's lease and recovers the original pointer. These steps require
+a view covering the last operations of both sides. The checked native
+traversal walks the interval in wrapping order and exhausts the detached
+lease map. The source-audited destructor dispatches to that traversal.
+Its caller must supply both idle rights and their covering view. Existing
+native tests exercise the zero limit, rounded capacity, FIFO order, and
+cleanup. The Loom model exercises concurrent custody transfer and
+publication visibility.

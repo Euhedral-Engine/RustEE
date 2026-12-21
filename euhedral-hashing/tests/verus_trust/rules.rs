@@ -235,9 +235,10 @@ pub(super) fn proven_problems(
                 .enumerate()
                 .all(|(k, want)| text(at + 1 + k) == *want);
             if !lint_only
-                && !at
-                    .checked_sub(2)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(2).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || chunk_teardown_loop_start(path, tokens, start).is_some()
+                })
             {
                 add(
                     at,
@@ -250,9 +251,10 @@ pub(super) fn proven_problems(
         } else if name == "verus_keep_ghost" {
             let keep_ghost = before(at, 1) == "(" && before(at, 2) == "cfg";
             if !keep_ghost
-                && !at
-                    .checked_sub(4)
-                    .is_some_and(|start| allows_waiter_loop(path, tokens, start))
+                && !at.checked_sub(4).is_some_and(|start| {
+                    allows_waiter_loop(path, tokens, start)
+                        || chunk_teardown_loop_start(path, tokens, start).is_some()
+                })
             {
                 add(
                     at,
@@ -771,13 +773,7 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             (
                 "impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {",
                 "fn drop(&mut self) {
-                    let ring = &mut *self.ring;
-                    let (head, tail) = ring.prepare_teardown(self.ring_mask);
-                    let mut at = head;
-                    while at != tail {
-                        ring.destroy_entry(cell_index(at, self.ring_mask));
-                        at = at.wrapping_add(1);
-                    }
+                    self.ring.destroy(self.ring_mask);
                 } }",
             ),
         ],
@@ -895,6 +891,10 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                     continue;
                 }
             }
+            if let Some(loop_start) = chunk_teardown_loop_start(path, tokens, at) {
+                at = loop_start;
+                continue;
+            }
             native.push(tokens[at].clone());
             at += 1;
         }
@@ -933,9 +933,19 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
                      (head, tail)",
                 ),
                 (
+                    "destroy",
+                    "let (head, tail) = { self.prepare_teardown(mask) };
+                     let mut at = head;
+                     while at != tail {
+                         let index = cell_index(at, mask);
+                         { self.destroy_entry(index); }
+                         at = at.wrapping_add(1);
+                     } ()",
+                ),
+                (
                     "destroy_entry",
                     "let raw = { self.cells[index].read_detached() };
-                     drop_value(unsafe { Cell::recover(raw) });",
+                     drop_value(unsafe { Cell::recover(raw) }); ()",
                 ),
             ],
             "chunk reuse ring",
@@ -1244,6 +1254,45 @@ fn allows_waiter_loop(path: &str, tokens: &[Token], start: usize) -> bool {
         return false;
     }
     implementation_item(tokens, start, &["impl", "Waiters", "{"])
+}
+
+/// The invariant attribute leaves the Rust teardown loop active in every build.
+fn chunk_teardown_loop_start(path: &str, tokens: &[Token], start: usize) -> Option<usize> {
+    const PREFIX: &[&str] = &[
+        "#",
+        "[",
+        "cfg_attr",
+        "(",
+        "verus_keep_ghost",
+        ",",
+        "verus_spec",
+        "(",
+        "invariant",
+    ];
+    const MEASURE: &[&str] = &["decreases", "snapshot", ".", "end", "(", ")", "-", "ticket"];
+    const LOOP: &[&str] = &[")", ")", "]", "while", "at", "!", "=", "tail", "{"];
+    let matches = |at, expected: &[&str]| {
+        tokens.get(at..at + expected.len()).is_some_and(|part| {
+            part.iter()
+                .map(|token| token.text.as_str())
+                .eq(expected.iter().copied())
+        })
+    };
+    if path != "euhedral-data-structures/src/queues/chunk/ring.rs" || !matches(start, PREFIX) {
+        return None;
+    }
+    let spec_end = close_of(tokens, start + PREFIX.len() - 2);
+    let measure_start = spec_end.checked_sub(MEASURE.len())?;
+    if measure_start < start + PREFIX.len()
+        || !matches(measure_start, MEASURE)
+        || !matches(spec_end, LOOP)
+    {
+        return None;
+    }
+    method_body(tokens, "destroy")?
+        .iter()
+        .any(|token| std::ptr::eq(token, &tokens[start]))
+        .then_some(spec_end + 3)
 }
 
 /// The callback contract names the final state of its mutable argument.

@@ -51,6 +51,11 @@ check requires a single TLS advance and passes that step to the verified
 mixer and receipt. The scoped source checks run alongside Verus's view and
 result proofs.
 
+The chunk reuse teardown uses a Verus-only statement attribute for the
+invariant and decreasing count on its bounded loop. The source check binds
+that attribute to the teardown loop and checks the shared Rust traversal,
+including recovery of each cell before the cursor advances.
+
 A crate with labelled files depends (in `[dependencies]`) only on path crates with labelled files or on Verus's own
 crates, each non-path one at an exact `=` version (rules "crate dependency", "loose version"); the workspace root has no
 `[patch]` or `[replace]` for any of them (rule "patch").

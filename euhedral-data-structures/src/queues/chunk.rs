@@ -23,7 +23,7 @@ use std::ptr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering};
 
-use reuse::{cell_index, observed_count, ring_length};
+use reuse::{observed_count, ring_length};
 use ring::Ring;
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
@@ -378,13 +378,7 @@ impl<T, S: SlotStorage<T>> ChunkPool<T, S> {
 
 impl<T, S: SlotStorage<T>> Drop for ChunkPool<T, S> {
     fn drop(&mut self) {
-        let ring = &mut *self.ring;
-        let (head, tail) = ring.prepare_teardown(self.ring_mask);
-        let mut at = head;
-        while at != tail {
-            ring.destroy_entry(cell_index(at, self.ring_mask));
-            at = at.wrapping_add(1);
-        }
+        self.ring.destroy(self.ring_mask);
     }
 }
 

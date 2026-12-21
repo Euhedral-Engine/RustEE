@@ -873,9 +873,33 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
         ),
         (
             "chunk.rs",
-            "ring.destroy_entry(cell_index(at, self.ring_mask))",
-            "ring.destroy_entry(cell_index(tail, self.ring_mask))",
+            "self.ring.destroy(self.ring_mask);",
+            "",
             "Drop for ChunkPool",
+        ),
+        (
+            "chunk/ring.rs",
+            "let index = cell_index(at, mask);",
+            "let index = cell_index(tail, mask);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.destroy_entry(index);",
+            "",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "self.destroy_entry(index);",
+            "#[cfg(verus_keep_ghost)] self.destroy_entry(index);",
+            "chunk reuse ring: destroy must execute",
+        ),
+        (
+            "chunk/ring.rs",
+            "at = at.wrapping_add(1);",
+            "at = at.wrapping_sub(1);",
+            "chunk reuse ring: destroy must execute",
         ),
         (
             "chunk/ring.rs",
@@ -931,6 +955,30 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
         let problems = cleanup_effect_problems(&actual.path, &tokens(&mutant));
         assert_eq!(problems.len(), 1, "{file}: {problems:?}");
         assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+}
+
+#[test]
+fn teardown_only_gates_the_decreasing_loop_specification() {
+    let path = "euhedral-data-structures/src/queues/chunk/ring.rs";
+    let ring = "impl<T> Ring<T> { fn destroy() {
+        #[cfg_attr(verus_keep_ghost, verus_spec(invariant at <= tail, decreases snapshot.end() - ticket))]
+        while at != tail {}
+    } }";
+    let check = |source: &str| proven_problems(path, &tokens(source), false, true, None);
+    assert!(check(ring).is_empty());
+    for changed in [
+        ring.replace("fn destroy", "fn push"),
+        ring.replace("while at != tail", "if at != tail"),
+        ring.replace("cfg_attr(verus_keep_ghost,", "cfg_attr(any(),"),
+        ring.replace("ticket))]", "ticket), inline)]"),
+        ring.replace("snapshot.end() - ticket", "ticket"),
+    ] {
+        assert!(
+            check(&changed)
+                .iter()
+                .any(|(_, problem)| problem.contains("build switch"))
+        );
     }
 }
 

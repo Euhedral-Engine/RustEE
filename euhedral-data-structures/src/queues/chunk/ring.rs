@@ -213,6 +213,104 @@ impl<T> Ring<T> {
         proof_with! { |= Ghost(Some((ticket, removed))) }
         Some(chunk)
     }
+    #[inline]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof returns the exhausted lease map"
+    )]
+    #[verus_spec(
+        with Tracked(invariant): Tracked<RingInvariant<T>>,
+            Tracked(taker): Tracked<SideRight>, Tracked(returner): Tracked<SideRight>,
+            Tracked(view): Tracked<&mut ViewSeen>
+            -> disposed: Tracked<Window<T>>
+        requires
+            old(self).matches(invariant.constant(), invariant.constant().max, mask),
+            taker.id() == invariant.constant().head_owner,
+            returner.id() == invariant.constant().tail_owner,
+            !taker@.pending, !returner@.pending,
+            old(view)@.contains(taker@.view),
+            old(view)@.contains(returner@.view),
+        ensures
+            *final(self) == *old(self), final(view)@.contains(old(view)@), disposed@.leased.is_empty(),
+        opens_invariants any
+    )]
+    pub(super) fn destroy(&mut self, mask: usize) {
+        proof_decl! { let ghost key = invariant.constant(); let tracked detached; }
+        let (head, tail) = {
+            proof_with! { Tracked(invariant), Tracked(taker), Tracked(returner), Tracked(&mut *view) => Tracked(detached) }
+            self.prepare_teardown(mask)
+        };
+        proof_decl! {
+            let tracked mut detached = detached;
+            let ghost snapshot = detached;
+            let ghost initial = view@;
+            let ghost mut ticket = snapshot.first();
+        }
+        let mut at = head;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                self.matches(key, key.max, mask),
+                snapshot.valid(key),
+                snapshot.first() == snapshot.head.tip(),
+                snapshot.end() == snapshot.tail.tip(),
+                snapshot.first() <= ticket <= snapshot.end(),
+                at == counter(ticket),
+                tail == counter(snapshot.end()),
+                view@.contains(initial),
+                initial.contains(snapshot.returner@.view),
+                detached.cells == snapshot.cells,
+                forall|t: int| #[trigger] detached.leased.contains_key(t) <==> ticket <= t < snapshot.end(),
+                forall|t: int| #[trigger] detached.leased.contains_key(t) ==> detached.leased[t] == snapshot.leased[t],
+            decreases snapshot.end() - ticket
+        ))]
+        while at != tail {
+            let index = cell_index(at, mask);
+            verus_exec_expr! { proof {
+                snapshot.live_cell(key, ticket);
+                assert(detached.leased.contains_key(ticket));
+                assert(detached.leased[ticket] == snapshot.leased[ticket]);
+                self.matched_cell(key, key.max, mask, ticket);
+                assert(index == key.index(ticket));
+                snapshot.allocated_cell(key, index);
+                let physical = detached.cell(index);
+                let lease = snapshot.lease(ticket);
+                assert(view@.contains(physical.last@.1));
+                assert(view@.contains(lease.stored_at()));
+                physical.point.get_timestamp_monotonic(view@, lease.stored_at());
+            } }
+            proof_decl! {
+                let ghost entry = snapshot.leased[ticket];
+                let ghost original_cell = snapshot.cell(index);
+                let tracked (sealed, write) = detached.leased.tracked_remove(ticket);
+                let tracked physical = detached.cells.tracked_borrow(index);
+                let ghost recovered;
+            }
+            verus_exec_expr! { proof {
+                assert((sealed, write) == entry);
+                assert(physical.0 == original_cell.point);
+                assert(original_cell.owns(snapshot.lease(ticket)));
+                assert(write@.1 == snapshot.lease(ticket).stamp());
+                assert(physical.0.hist().is_max_timestamp(write@.1));
+            } }
+            {
+                proof_with! { Tracked(&physical.0), Tracked(&mut *view), Tracked(sealed), Ghost(write@.1) => Ghost(recovered) }
+                self.destroy_entry(index);
+            }
+            verus_exec_expr! { proof {
+                assert(recovered == snapshot.lease(ticket).lease.pointer());
+                wrapping_successor(ticket);
+                ticket = ticket + 1;
+            } }
+            at = at.wrapping_add(1);
+        }
+        verus_exec_expr! { proof {
+            wrapping_distance(ticket, snapshot.end());
+            assert(ticket == snapshot.end());
+        } }
+        proof_with! { |= Tracked(detached) }
+        ()
+    }
+
     #[verus_spec(result =>
         with Tracked(invariant): Tracked<RingInvariant<T>>,
             Tracked(head_owner): Tracked<SideRight>, Tracked(tail_owner): Tracked<SideRight>,
@@ -277,10 +375,14 @@ impl<T> Ring<T> {
     }
 
     #[inline(always)]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof records the recovered pointer"
+    )]
     #[verus_spec(
         with Tracked(point): Tracked<&AtomicPointsTo<*mut T>>,
             Tracked(view): Tracked<&mut ViewSeen>, Tracked(sealed): Tracked<ViewAt<BoxLease<T>>>,
-            Ghost(stamp): Ghost<nat>
+            Ghost(stamp): Ghost<nat> -> recovered: Ghost<*mut T>
         requires
             index < self.cells@.len(),
             self.cells@[index as int].loc() == point.loc(),
@@ -290,7 +392,7 @@ impl<T> Ring<T> {
             old(view)@.contains(sealed.thread_view()),
             old(view)@.contains(sealed.value().initialized_at()),
             sealed.value().pointer().addr() != 0,
-        ensures final(view)@.contains(old(view)@),
+        ensures recovered@ == sealed.value().pointer(), final(view)@.contains(old(view)@),
         opens_invariants any
     )]
     pub(super) fn destroy_entry(&self, index: usize) {
@@ -304,5 +406,7 @@ impl<T> Ring<T> {
             proof_with! { Tracked(held), Tracked(*view) }
             Cell::recover(raw)
         });
+        proof_with! { |= Ghost(raw) }
+        ()
     }
 }
