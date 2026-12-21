@@ -60,6 +60,7 @@ fn check(root_manifest: &str, manifests: &[(String, String)], sources: &[Source]
             .collect();
         match found {
             Label::Proven => lines.extend(proven_problems(
+                &source.path,
                 tokens,
                 is_ghost_only(&source.path, &ghost),
                 !source.path.starts_with(VSTD_EXEMPT),
@@ -229,6 +230,40 @@ fn proven_file(body: &str) -> Vec<String> {
 
 fn names(problems: &[String], rule: &str) -> bool {
     problems.iter().any(|p| p.contains(rule))
+}
+
+#[test]
+fn only_the_credit_reservation_loop_may_omit_its_decreases_clause() {
+    let check_retry = |path: &str, body: &str| {
+        check(
+            "",
+            &[("euhedral-data-structures".to_owned(), MANIFEST.to_owned())],
+            &[Source {
+                path: path.to_owned(),
+                member: "euhedral-data-structures".to_owned(),
+                text: format!("{PROVEN}{body}"),
+            }],
+        )
+        .problems
+    };
+    let path = "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs";
+    let retry =
+        "#[verifier::exec_allows_no_decreases_clause] pub(super) fn reserve_with_progress() {}";
+    let credits = format!("impl Credits {{ {retry} }}");
+    assert!(check_retry(path, &credits).is_empty());
+    assert!(names(
+        &check_retry("euhedral-data-structures/src/other.rs", &credits),
+        "unchecked code"
+    ));
+    for wrong in [
+        retry.to_owned(),
+        credits.replace("Credits", "Other"),
+        credits.replace("reserve_with_progress", "return_credit"),
+        credits.replace("#[", "#!["),
+        format!("impl Credits {{ pub fn outer() {{ {retry} }} }}"),
+    ] {
+        assert!(names(&check_retry(path, &wrong), "unchecked code"));
+    }
 }
 
 #[test]

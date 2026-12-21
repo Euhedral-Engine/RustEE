@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::atomics::CachePadded;
 
 use super::{EMPTY_INDEX, pack_tagged, unpack_tagged};
+use available_slots::AvailableSlots;
+
+mod available_slots;
 
 const EMPTY_HEAD: u64 = pack_tagged(0, EMPTY_INDEX);
 
@@ -64,8 +67,7 @@ impl Error for SizeClassPoolCapacityError {}
 /// Thread safe (`Send + Sync`).
 pub struct SizeClassPool<const CLASSES: usize> {
     heads: [CachePadded<AtomicU64>; CLASSES],
-    free_nodes: CachePadded<AtomicU64>,
-    next_fresh: AtomicU32,
+    available: AvailableSlots,
     nodes: Box<[Node]>,
 }
 
@@ -100,8 +102,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
         }
         Ok(Self {
             heads: array::from_fn(|_| CachePadded::new(AtomicU64::new(EMPTY_HEAD))),
-            free_nodes: CachePadded::new(AtomicU64::new(EMPTY_HEAD)),
-            next_fresh: AtomicU32::new(0),
+            available: AvailableSlots::new(max_entries as u32),
             nodes: (0..max_entries)
                 .map(|_| Node {
                     value: AtomicU64::new(0),
@@ -114,15 +115,21 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     /// Pushes `value` onto `class` in LIFO order.
     ///
     /// Returns `Err(value)` untouched if `class >= CLASSES` or the pool is at
-    /// [`max_entries`](Self::max_entries).
+    /// [`max_entries`](Self::max_entries). Capacity includes slots reserved by in-flight pushes.
     #[inline]
     pub fn push(&self, class: usize, value: u64) -> Result<(), u64> {
         if class >= CLASSES {
             return Err(value);
         }
-        let Some(idx) = self.alloc_node() else {
+        let Some(idx) = self.available.acquire() else {
             return Err(value);
         };
+        self.publish(class, idx, value);
+        Ok(())
+    }
+
+    #[inline]
+    fn publish(&self, class: usize, idx: u32, value: u64) {
         let node = self.node(idx);
         node.value.store(value, Ordering::Relaxed);
         let head_atomic = &self.heads[class];
@@ -137,7 +144,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(()),
+                Ok(_) => return,
                 Err(actual) => cur = actual,
             }
         }
@@ -169,7 +176,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
                 Ok(_) => {
                     // Read `value` strictly after winning CAS so no concurrent push can reuse `idx`.
                     let value = node.value.load(Ordering::Relaxed);
-                    self.recycle_node(idx);
+                    self.available.release(idx);
                     return Some(value);
                 }
                 Err(actual) => cur = actual,
@@ -213,7 +220,7 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
             let node = self.node(idx);
             let value = node.value.load(Ordering::Relaxed);
             guard.next = node.next.load(Ordering::Relaxed);
-            self.recycle_node(idx);
+            self.available.release(idx);
             f(value);
         }
     }
@@ -234,64 +241,6 @@ impl<const CLASSES: usize> SizeClassPool<CLASSES> {
     fn node(&self, idx: u32) -> &Node {
         &self.nodes[idx as usize]
     }
-
-    #[inline]
-    fn alloc_node(&self) -> Option<u32> {
-        let mut cur = self.free_nodes.load(Ordering::Acquire);
-        loop {
-            let (tag, idx) = unpack_tagged(cur);
-            if idx == EMPTY_INDEX {
-                break;
-            }
-            let next = self.node(idx).next.load(Ordering::Relaxed);
-            let new_head = pack_tagged(tag.wrapping_add(1), next);
-            match self.free_nodes.compare_exchange_weak(
-                cur,
-                new_head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(idx),
-                Err(actual) => cur = actual,
-            }
-        }
-
-        let mut fresh = self.next_fresh.load(Ordering::Relaxed);
-        loop {
-            if fresh as usize >= self.nodes.len() {
-                return None;
-            }
-            match self.next_fresh.compare_exchange_weak(
-                fresh,
-                fresh + 1,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(fresh),
-                Err(actual) => fresh = actual,
-            }
-        }
-    }
-
-    #[inline]
-    fn recycle_node(&self, idx: u32) {
-        let node = self.node(idx);
-        let mut cur = self.free_nodes.load(Ordering::Acquire);
-        loop {
-            let (tag, old_head) = unpack_tagged(cur);
-            node.next.store(old_head, Ordering::Relaxed);
-            let new_head = pack_tagged(tag.wrapping_add(1), idx);
-            match self.free_nodes.compare_exchange_weak(
-                cur,
-                new_head,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
 }
 
 struct DrainGuard<'a, const CLASSES: usize> {
@@ -304,7 +253,7 @@ impl<const CLASSES: usize> Drop for DrainGuard<'_, CLASSES> {
         let mut idx = self.next;
         while idx != EMPTY_INDEX {
             let next = self.pool.node(idx).next.load(Ordering::Relaxed);
-            self.pool.recycle_node(idx);
+            self.pool.available.release(idx);
             idx = next;
         }
     }
@@ -324,3 +273,7 @@ impl<const CLASSES: usize> fmt::Debug for SizeClassPool<CLASSES> {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/pool/size_class_pool.rs"]
+mod tests;

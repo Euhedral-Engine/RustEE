@@ -16,6 +16,33 @@ cargo verus verify --locked --release -p euhedral-weak-memory -p euhedral-data-s
 cargo test -p euhedral-hashing --test verus_trust
 ```
 
+## Size-class pool admission
+
+The pool charges one capacity credit before a push selects a physical slot. A
+reserved slot can remain unpublished while other operations proceed. Pop and
+drain publish a returned slot before crediting it back. The
+[accounting model](src/pool/size_class_pool/available_slots/credits/model.rs) establishes
+that available credits, unclaimed reservations, pending credits, and held slots
+sum to capacity. Its ownership tokens rule out duplicate claims and returns in
+the model.
+
+Verus checks the release-build [credit operations](src/pool/size_class_pool/available_slots/credits.rs)
+against that model and the weak-memory atomic history. A successful strong CAS
+uses the current credit count. A zero-to-zero CAS confirms a full result, and
+returning a credit requires a pending-credit token. The retry proof checks the
+state of every CAS attempt. Progress follows from the observed count change on
+a failed strong CAS. The
+[bitmap bit operations](src/pool/size_class_pool/available_slots/bits.rs) prove
+that a tail word starts with exactly its configured slots and that taking its
+lowest set bit preserves the other bits.
+
+The [bitmap traversal and handoff](src/pool/size_class_pool/available_slots.rs)
+remain subject to review and runtime tests. A successful bitmap CAS acquires the
+slot's release publication through the word's RMW chain. A read-only sweep that
+misses falls back to RMW samples so a stable free bit can be located. The
+class-head push, pop and drain, including rollover and callback unwinding, have
+separate proof obligations.
+
 ## ClosableCount
 
 `ClosableCount` starts open at zero. **Every call to `enter()` adds one, even when it returns

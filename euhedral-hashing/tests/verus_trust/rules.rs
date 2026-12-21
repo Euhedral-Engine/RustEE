@@ -126,6 +126,7 @@ const FN_HEAD: &[&str] = &[
 /// folder or is mounted under `#[cfg(verus_keep_ghost)]`), so all of it is held to the Verus-only rule. `listed_vstd`:
 /// the file is outside the exempt folder, so it names only the `vstd` paths on `ALLOWED_VSTD`.
 pub(super) fn proven_problems(
+    path: &str,
     tokens: &[Token],
     ghost_only: bool,
     listed_vstd: bool,
@@ -146,7 +147,11 @@ pub(super) fn proven_problems(
             } else {
                 ""
             };
-            if !ALLOWED_VERIFIER.contains(&attribute) {
+            let cas_retry = attribute == "exec_allows_no_decreases_clause"
+                && at
+                    .checked_sub(2)
+                    .is_some_and(|start| allows_atomic_cas_retry(path, tokens, start));
+            if !ALLOWED_VERIFIER.contains(&attribute) && !cas_retry {
                 add(
                     at,
                     "unchecked code",
@@ -240,6 +245,67 @@ pub(super) fn proven_problems(
         problems.push((tokens[at].line, format!("Verus-only code: {what}")));
     }
     problems
+}
+
+/// The strong credit CAS may retry when another operation changes the count.
+fn allows_atomic_cas_retry(path: &str, tokens: &[Token], start: usize) -> bool {
+    const ATTRIBUTE: &[&str] = &[
+        "#",
+        "[",
+        "verifier",
+        "::",
+        "exec_allows_no_decreases_clause",
+        "]",
+    ];
+    let Some(head) = tokens.get(start..start + ATTRIBUTE.len()) else {
+        return false;
+    };
+    if !head
+        .iter()
+        .map(|token| token.text.as_str())
+        .eq(ATTRIBUTE.iter().copied())
+    {
+        return false;
+    }
+    let tail = &tokens[start + ATTRIBUTE.len()..];
+    let is_declared = |prefix: &[&str]| {
+        tail.iter()
+            .take(prefix.len())
+            .map(|token| token.text.as_str())
+            .eq(prefix.iter().copied())
+    };
+    let name = |after: usize| tail.get(after).map(|token| token.text.as_str());
+    match path {
+        "euhedral-data-structures/src/pool/size_class_pool/available_slots/credits.rs" => {
+            is_declared(&["pub", "(", "super", ")", "fn"])
+                && name(5) == Some("reserve_with_progress")
+                && implementation_item(tokens, start, &["impl", "Credits", "{"])
+        }
+        _ => false,
+    }
+}
+
+/// Whether an item is declared directly inside the named implementation.
+fn implementation_item(tokens: &[Token], start: usize, header: &[&str]) -> bool {
+    let Some(owner) = tokens[..start].windows(header.len()).rposition(|window| {
+        window
+            .iter()
+            .map(|token| token.text.as_str())
+            .eq(header.iter().copied())
+    }) else {
+        return false;
+    };
+    let body = owner + header.len();
+    close_of(tokens, body - 1) > start
+        && tokens[body..start]
+            .iter()
+            .map(|t| match t.text.as_str() {
+                "{" => 1,
+                "}" => -1,
+                _ => 0,
+            })
+            .sum::<i32>()
+            == 0
 }
 
 /// The path that starts at the `vstd` token at `at`: its names joined by `::`, up to and including the first token
