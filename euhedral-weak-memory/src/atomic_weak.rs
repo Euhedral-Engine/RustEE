@@ -182,7 +182,8 @@ mod weak_atomic_types {
     #[verifier::accept_recursive_types(T)]
     pub tracked struct AtomicPointsTo<T> {
         no_copy: NoCopy,
-        unused: T,
+        // The history exposes T only to specifications. The token owns no value or pointee.
+        unused: Ghost<T>,
     }
 
     #[cfg(verus_keep_ghost)]

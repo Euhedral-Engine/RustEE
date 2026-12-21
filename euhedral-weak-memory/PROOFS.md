@@ -64,12 +64,16 @@ value, is a load under the failure ordering. It follows the AT-READ-SN or
 AT-READ-SN-ACQ rule (Dang, Figure 10.3).
 
 The [pointer bridge](src/atomic_weak/pointer.rs) applies the same history rules
-to native pointer loads, release stores, weak compare-and-exchange, and swaps.
+to native pointer loads, relaxed and release stores, weak compare-and-exchange,
+and swaps.
 The history records the full pointer read and the full pointer written. Rust's
 compare-and-exchange compares addresses. A success establishes address equality
 with the expected pointer, while the returned pointer has the provenance of
 the actual read. The operation supplies neither pointee ownership nor evidence
 that equal addresses belong to the same allocation.
+The history authority represents its value type through a proof-only marker.
+It can be shared with a native invariant even if that type is a raw pointer.
+Sharing the authority transfers no access to the pointee.
 
 **Target assumption.** The model relies on RC11's requirement that program order and
 reads-from together are acyclic (Dang, Definition 2.14). On AArch64, rustc and LLVM

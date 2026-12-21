@@ -13,13 +13,14 @@ use super::full_fence::{Event, LocalOrder};
 use super::full_fence::{EventKind, records};
 use super::{AtomicPointsTo, LoadData, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
-use super::{load_acquire, load_relaxed, store_release, update_fail, update_success};
+use super::{load_acquire, load_relaxed, store_relaxed, store_release, update_fail, update_success};
 use crate::thread_view::ViewSeen;
 
 verus! {
 
 #[verifier::external_body]
 #[verifier::accept_recursive_types(T)]
+#[repr(transparent)]
 pub struct PAtomicWeakPtr<T> {
     atomic: AtomicPtr<T>,
 }
@@ -67,23 +68,33 @@ impl<T> PAtomicWeakPtr<T> {
     #[inline(always)]
     #[verifier::external_body]
     #[verifier::atomic]
-    pub fn store_release(
+    pub fn store(
         &self,
         value: *mut T,
+        order: Ordering,
         Tracked(view): Tracked<&mut ViewSeen>,
         Tracked(point): Tracked<&mut AtomicPointsTo<*mut T>>,
     ) -> (write: Ghost<StoreData>)
-        requires self.loc() == old(point).loc(),
+        requires
+            self.loc() == old(point).loc(),
+            order == Ordering::Release || order == Ordering::Relaxed,
         ensures
-            write@.order == Ordering::Release,
-            store_release(
-                *old(point), *final(point), old(view)@, final(view)@,
-                value, write@.timestamp, write@.message_view,
-            ),
+            write@.order == order,
+            if order == Ordering::Relaxed {
+                store_relaxed(
+                    *old(point), *final(point), old(view)@, final(view)@,
+                    value, write@.timestamp, write@.message_view,
+                )
+            } else {
+                store_release(
+                    *old(point), *final(point), old(view)@, final(view)@,
+                    value, write@.timestamp, write@.message_view,
+                )
+            },
         opens_invariants none
         no_unwind
     {
-        self.atomic.store(value, Ordering::Release);
+        self.atomic.store(value, order);
         Ghost::assume_new()
     }
 
