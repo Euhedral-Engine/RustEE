@@ -996,6 +996,101 @@ fn chunk_reuse_audit_checks_each_native_dispatch_path() {
 }
 
 #[test]
+fn chunk_rotation_uses_the_published_successor_before_recycling() {
+    let (_, _, sources) = read_workspace();
+    for (file, original, replacement, diagnostic) in [
+        (
+            "core.rs",
+            "old.next.stage(next);",
+            "old.next.stage(std::ptr::null_mut());",
+            "chunk successor dispatch: link",
+        ),
+        (
+            "core.rs",
+            "chunk.next.clear();",
+            "",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "core.rs",
+            "self.consumer.head.publish_boundary(head);",
+            "",
+            "chunk successor dispatch: sc_advance_chunk",
+        ),
+        (
+            "chunk.rs",
+            "self.state.store(LINK, Ordering::Release)",
+            "self.state.store(LINK, Ordering::Relaxed)",
+            "chunk LINK handoff: link",
+        ),
+        (
+            "chunk.rs",
+            "compact_slot_state(self.ptr.load(Ordering::Acquire).addr())",
+            "compact_slot_state(self.ptr.load(Ordering::Relaxed).addr())",
+            "chunk LINK handoff: state",
+        ),
+        (
+            "chunk/successor/native.rs",
+            "self.atomic.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            "self.atomic.load(Ordering::Relaxed, Tracked(view), Tracked(point))",
+            "chunk successor follow",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/{file}");
+        let source = sources.iter().find(|source| source.path == path).unwrap();
+        assert!(cleanup_effect_problems(&path, &tokens(&source.text)).is_empty());
+        assert_eq!(source.text.matches(original).count(), 1);
+        let mutant = source.text.replacen(original, replacement, 1);
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+        assert!(problems[0].1.contains(diagnostic), "{file}: {problems:?}");
+    }
+}
+
+#[test]
+fn sealed_link_evidence_uses_release_and_acquire_for_both_tags() {
+    let path = "euhedral-data-structures/src/queues/chunk/successor/native.rs";
+    let (_, _, sources) = read_workspace();
+    let source = &sources
+        .iter()
+        .find(|source| source.path == path)
+        .unwrap()
+        .text;
+    let check = |body: &str| cleanup_effect_problems(path, &tokens(body));
+    assert!(check(source).is_empty());
+    let read = "tag.load(Ordering::Acquire";
+    let reads: Vec<_> = source.match_indices(read).collect();
+    assert_eq!(reads.len(), 2);
+    for ((start, _), method) in reads
+        .into_iter()
+        .zip(["observe_byte_link", "observe_pointer_link"])
+    {
+        let mut mutant = source.clone();
+        mutant.replace_range(start..start + read.len(), "tag.load(Ordering::Relaxed");
+        let problems = check(&mutant);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(method), "{problems:?}");
+    }
+    for (original, replacement, method) in [
+        (
+            "tag.store(LINK, Ordering::Release",
+            "tag.store(LINK, Ordering::Relaxed",
+            "publish_byte_link",
+        ),
+        (
+            "tag.store(marker, Ordering::Release",
+            "tag.store(marker, Ordering::Relaxed",
+            "publish_pointer_link",
+        ),
+    ] {
+        assert_eq!(source.matches(original).count(), 1);
+        let problems = check(&source.replacen(original, replacement, 1));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(method), "{problems:?}");
+    }
+}
+
+#[test]
 fn teardown_only_gates_the_decreasing_loop_specification() {
     let path = "euhedral-data-structures/src/queues/chunk/ring.rs";
     let ring = "impl<T> Ring<T> { fn destroy() {

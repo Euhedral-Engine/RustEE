@@ -4,9 +4,7 @@ use std::thread;
 
 fn marked(len: usize, mark: usize) -> Box<Chunk<u32>> {
     let chunk = Chunk::<u32>::new(len);
-    chunk
-        .next
-        .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Relaxed);
+    chunk.next.clear();
     // The slot count stands for the mark.
     assert_eq!(chunk.slots.len(), len);
     let _ = mark;

@@ -12,6 +12,7 @@ use loom_access::{Cell, Cursor};
 
 mod reuse;
 mod ring;
+mod successor;
 
 use crate::atomics::CachePadded;
 use crate::cleanup::run_quietly;
@@ -27,6 +28,7 @@ use super::sp_access::ChunkEntry;
 
 use reuse::ring_length;
 use ring::Ring;
+use successor::ChunkNext;
 
 pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
 use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
@@ -39,6 +41,8 @@ const _: () = assert!(align_of::<Cursor>() == align_of::<AtomicUsize>());
 const _: () = assert!(size_of::<Cell<()>>() == size_of::<AtomicPtr<()>>());
 #[cfg(not(loom))]
 const _: () = assert!(align_of::<Cell<()>>() == align_of::<AtomicPtr<()>>());
+const _: () = assert!(size_of::<ChunkNext<()>>() == size_of::<AtomicPtr<()>>());
+const _: () = assert!(align_of::<ChunkNext<()>>() == align_of::<AtomicPtr<()>>());
 
 /// Sentinel pointer stored in a [`PointerSlot`] to mark a `LINK` transition to `Chunk::next`.
 ///
@@ -280,7 +284,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
     pub(crate) slots: Box<[S]>,
     /// The chunk that continues this one; set before the `LINK` slot is published.
-    pub(crate) next: AtomicPtr<Chunk<T, S>>,
+    pub(super) next: ChunkNext<Chunk<T, S>>,
     /// False while a single-producer successor awaits consumer entry.
     pub(crate) consumer_entered: ChunkEntry,
     _marker: PhantomData<T>,
@@ -294,7 +298,7 @@ impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
         Box::new(Self {
             slots: (0..len).map(|_| S::new_empty()).collect(),
-            next: AtomicPtr::new(ptr::null_mut()),
+            next: ChunkNext::new(),
             consumer_entered: ChunkEntry::new(entered),
             _marker: PhantomData,
         })
