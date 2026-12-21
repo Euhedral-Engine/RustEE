@@ -24,8 +24,8 @@ of the chunk before it can renew credit from the global head.
 
 ## Native ordering obligations
 
-The [queue core](../../src/queues/core.rs) resets a successor's marker
-before publishing its link. The consumer acquires the link, publishes its
+The [queue core](../../src/queues/core.rs) starts a fresh successor's marker
+false and resets it on reuse before publishing the link. The consumer acquires the link, publishes its
 head at the boundary, and releases the marker. The producer's acquire
 establishes the entry head store as a lower bound on subsequent head
 reads. After any successful renewal, read-read coherence on the head
@@ -35,7 +35,8 @@ owns the active chunk updates the cached entry state, and it clears
 that evidence when linking a successor. The initial chunk starts at the
 consumer's initial head. A bounded queue keeps that chunk for its whole
 lifetime and uses its initial entry to refresh credit. A successful
-refresh or a link grants positive room for the next offer.
+refresh or a link grants positive room for the next offer or fill.
+A fill uses the granted epoch to bound the batch from its current tail.
 
 Manual review checks these native atomic operations, pointer lifetime,
 payload publication, and ring capacity. The proof takes those facts as

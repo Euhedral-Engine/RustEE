@@ -260,10 +260,14 @@ pub(crate) struct Chunk<T, S: SlotStorage<T> = TaggedSlot<T>> {
 
 impl<T, S: SlotStorage<T>> Chunk<T, S> {
     pub(crate) fn new(len: usize) -> Box<Self> {
+        Self::with_consumer_entry(len, true)
+    }
+
+    pub(crate) fn with_consumer_entry(len: usize, entered: bool) -> Box<Self> {
         Box::new(Self {
             slots: (0..len).map(|_| S::new_empty()).collect(),
             next: AtomicPtr::new(ptr::null_mut()),
-            consumer_entered: AtomicBool::new(true),
+            consumer_entered: AtomicBool::new(entered),
             _marker: PhantomData,
         })
     }
