@@ -18,6 +18,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtCheckout o
 euhedral-data-structures/src/pool/banked_lifo/verus/debt_calls.rs DebtResult objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochLease objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPhase objective
+euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochPublication objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochZero objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochAccess objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_word.rs EpochRegion objective

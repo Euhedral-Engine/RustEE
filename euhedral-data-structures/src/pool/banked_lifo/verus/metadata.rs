@@ -5,12 +5,13 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::cell::CellId;
 use vstd::prelude::*;
 use vstd::resource::Loc;
+use vstd::resource::ghost_var::GhostVarAuth;
 use vstd::tokens::InstanceId;
 
 use super::super::free_ids::FreeIds;
 use super::IdStart;
 use super::epoch_refs::EpochZero;
-use super::epoch_word::EpochWriter;
+use super::epoch_word::{EpochReset, EpochWriter};
 use super::id_model::IdLease;
 use super::record_fields::VacantRecord;
 
@@ -75,7 +76,7 @@ impl VacantEpoch {
         &&& key.is_epoch
         &&& self.zero.acquired(key.refs, view)
         &&& self.writer.id() == key.writer
-        &&& self.writer@.seen(view)
+        &&& self.writer@.seen(view) && self.writer@.initialized() && self.writer@.live()
     }
 
     pub(in crate::pool::banked_lifo) proof fn forward(&self, key: MetadataKey, prior: ThreadView, later: ThreadView)
@@ -119,22 +120,24 @@ pub tracked struct EpochSlot {
 }
 
 impl EpochSlot {
-    pub(in crate::pool::banked_lifo) closed spec fn binding(self) -> MetadataBinding {
+    pub closed spec fn binding(self) -> MetadataBinding {
         MetadataBinding { key: self.key, instance: self.bit.instance_id(), bit: self.bit.bit() }
     }
 
-    pub(in crate::pool::banked_lifo) open spec fn key(self) -> MetadataKey { self.binding().key }
+    pub open spec fn key(self) -> MetadataKey { self.binding().key }
 
     pub(in crate::pool::banked_lifo) closed spec fn ready(self, view: ThreadView) -> bool {
         &&& self.key.is_epoch
         &&& self.writer.id() == self.key.writer
-        &&& self.writer@.seen(view)
+        &&& self.writer@.seen(view) && self.writer@.initialized()
         &&& self.binding().registered_by(self.registry)
     }
 
+    pub closed spec fn reset(self) -> EpochReset { self.writer@ }
+
     pub(in crate::pool::banked_lifo) proof fn writer(tracked &self, view: ThreadView) -> (tracked writer: &EpochWriter)
         requires self.ready(view),
-        ensures writer.id() == self.key().writer, writer@.seen(view),
+        ensures writer.id() == self.key().writer, writer@.seen(view), writer@ == self.reset(),
     {
         &self.writer
     }
@@ -146,14 +149,31 @@ impl EpochSlot {
         self.writer@.forward(prior, later);
     }
 
+    pub(in crate::pool::banked_lifo) proof fn publish_reset(
+        tracked &mut self, tracked authority: &mut GhostVarAuth<EpochReset>, prior: ThreadView, later: ThreadView,
+    )
+        requires
+            old(self).ready(prior), old(self).reset().fresh(), later.contains(prior),
+            old(authority).id() == old(self).key().writer,
+        ensures
+            final(self).ready(later), final(self).binding() == old(self).binding(),
+            final(self).reset() == old(self).reset().published(),
+            final(self).reset().initialized(), final(self).reset().seen(later),
+            final(authority).id() == old(authority).id(), final(authority)@ == final(self).reset(),
+    {
+        self.forward(prior, later);
+        let active = self.reset().published();
+        authority.update(&mut self.writer, active);
+    }
+
     pub(in crate::pool::banked_lifo) proof fn claim(
         ids: &FreeIds, id: usize, tracked bit: IdLease, tracked writer: EpochWriter,
         tracked ready: IdStart::ready, key: MetadataKey, view: ThreadView,
     ) -> (tracked slot: Self)
         requires
             ids.wf(), ids.started(ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
-            ids.keys()[id as nat] == key, key.is_epoch, writer.id() == key.writer, writer@.seen(view),
-        ensures slot.key() == key, slot.ready(view), slot.binding().matches(ids, id),
+            ids.keys()[id as nat] == key, key.is_epoch, writer.id() == key.writer, writer@.seen(view), writer@.initialized(),
+        ensures slot.key() == key, slot.ready(view), slot.binding().matches(ids, id), slot.reset() == writer@,
     {
         ids.registered_key(id);
         ids.registered_word(id, ready);
@@ -165,7 +185,7 @@ impl EpochSlot {
         tracked zero: EpochZero, view: ThreadView,
     ) -> (tracked returned: (IdLease, MetadataVacancy))
         requires
-            self.ready(view), zero.acquired(self.key().refs, view),
+            self.ready(view), self.reset().live(), zero.acquired(self.key().refs, view),
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures ids.owns(id, returned.0), returned.1.ready_at(self.key(), view),

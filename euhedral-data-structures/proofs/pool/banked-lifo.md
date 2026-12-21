@@ -104,9 +104,12 @@ actual record IDs and outstanding slot reservations.
 The [epoch cursor and suffix](../../src/pool/banked_lifo/epoch.rs) keep
 separate atomic histories with dense timestamps after each reset.
 Reset needs the exclusive field writer and the last count's zero
-receipt. The next count publication takes that writer into shared
-custody and the last decrement returns it. The inline first epoch
-instead keeps a permanent writer. An operation on a counted epoch
+receipt. Each reset store records its own fresh `INIT` stamp. The
+count publication checks that both stamps are still the latest field
+messages, records them in the new incarnation's receipt, and takes
+the writer into shared custody. The last decrement returns the
+writer. The inline first epoch starts with verified `INIT` messages
+and keeps its permanent writer. An operation on a counted epoch
 borrows the writer through a pin for its current incarnation. Actual
 RMWs extend the corresponding dense history and their receipts
 identify the word used by a successful CAS. A failed CAS may see

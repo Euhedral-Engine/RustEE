@@ -44,33 +44,59 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-type Key = (CellId, CellId, Loc);
+pub(super) type FieldKey = (CellId, CellId, Loc);
 type Points = (AtomicPointsTo<u64>, AtomicPointsTo<u32>);
-type Fields = (Points, GhostVarAuth<EpochReset>);
-type Inv = ObjectiveInvariant<Key, Fields, FieldsPred>;
+pub(super) type Fields = (Points, GhostVarAuth<EpochReset>);
+pub(super) type FieldInvariant = ObjectiveInvariant<FieldKey, Fields, FieldsPred>;
 
 pub(super) struct Epoch {
     pub(super) refs: EpochCount,
     cursor: PAtomicWeakU64,
     suffix: PAtomicWeakU32,
     #[allow(dead_code, reason = "only proofs open the reset and field history invariant")]
-    fields: Tracked<Inv>,
+    fields: Tracked<FieldInvariant>,
     #[allow(dead_code, reason = "only proofs borrow the first epoch's permanent writer")]
     permanent: Tracked<Option<EpochWriter>>,
 }
 
-struct FieldsPred;
+pub(super) struct FieldsPred;
 
-impl InvariantPredicate<Key, Fields> for FieldsPred {
-    closed spec fn inv(key: Key, fields: Fields) -> bool {
+impl InvariantPredicate<FieldKey, Fields> for FieldsPred {
+    closed spec fn inv(key: FieldKey, fields: Fields) -> bool {
         let ((cursor, suffix), writer) = fields;
         let reset = writer@;
         &&& cursor.loc() == key.0 && suffix.loc() == key.1 && writer.id() == key.2
+        &&& reset.initialized()
+        &&& reset.cursor_fresh ==> reset.cursor.last == epoch_last(cursor)
+        &&& reset.suffix_fresh ==> reset.suffix.last == epoch_last(suffix)
         &&& reset.cursor.point.loc() == key.0 && reset.suffix.point.loc() == key.1
         &&& (EpochRegion { first: reset.cursor.last, last: epoch_last(cursor) }).covers(cursor.hist())
         &&& (EpochRegion { first: reset.suffix.last, last: epoch_last(suffix) }).covers(suffix.hist())
         &&& cursor.hist().get(reset.cursor.last) == reset.cursor.point.hist().get(reset.cursor.last)
         &&& suffix.hist().get(reset.suffix.last) == reset.suffix.point.hist().get(reset.suffix.last)
+    }
+}
+
+impl FieldsPred {
+    pub(super) proof fn publish_reset(
+        key: FieldKey, tracked fields: &mut Fields, tracked slot: &mut EpochSlot,
+        reset: EpochReset, prior: ThreadView, later: ThreadView,
+    )
+        requires
+            Self::inv(key, *old(fields)), key.2 == old(slot).key().writer,
+            old(slot).ready(prior), old(slot).reset() == reset, reset.fresh(),
+            later.contains(prior),
+        ensures
+            Self::inv(key, *final(fields)), final(slot).ready(later),
+            final(slot).binding() == old(slot).binding(),
+            final(slot).reset() == reset.published(),
+            final(slot).reset().initialized(), final(slot).reset().seen(later),
+            reset.cursor.last == epoch_last(final(fields).0.0),
+            reset.suffix.last == epoch_last(final(fields).0.1),
+    {
+        let tracked writer = slot.writer(prior);
+        fields.1.agree(writer);
+        slot.publish_reset(&mut fields.1, prior, later);
     }
 }
 
@@ -93,18 +119,21 @@ impl Epoch {
     pub(super) closed spec fn permanent(&self) -> bool { self.permanent@.is_some() }
 
     pub(super) closed spec fn initial_seen(&self, view: ThreadView) -> bool {
-        self.permanent@.is_some() && self.permanent@.unwrap()@.seen(view)
+        &&& self.permanent@.is_some()
+        &&& self.permanent@.unwrap()@.seen(view)
+        &&& self.permanent@.unwrap()@.initialized()
+        &&& self.permanent@.unwrap()@.live()
     }
 
     pub(super) open spec fn vacant(&self, zero: EpochZero, writer: EpochWriter, view: ThreadView) -> bool {
         &&& !self.permanent()
         &&& zero.acquired(self.key().refs, view)
-        &&& writer.id() == self.key().writer && writer@.seen(view)
+        &&& writer.id() == self.key().writer && writer@.seen(view) && writer@.initialized()
     }
     pub(super) open spec fn can_access(&self, access: EpochAccess, view: ThreadView) -> bool {
         match access {
             EpochAccess::Permanent => self.initial_seen(view),
-            EpochAccess::Counted(lease) => !self.permanent() && lease.acquired(self.key().refs, view),
+            EpochAccess::Counted(lease) => !self.permanent() && lease.acquired(self.key(), view),
         }
     }
 
@@ -116,7 +145,7 @@ impl Epoch {
         tracked &'a self, tracked count: &'a CountState, tracked access: &EpochAccess, view: ThreadView,
     ) -> (tracked writer: &'a EpochWriter)
         requires self.wf(), self.can_access(*access, view), EpochPred::inv(self.ref_count().key(), *count),
-        ensures writer.id() == self.key().writer, writer@.seen(view),
+        ensures writer.id() == self.key().writer, writer@.seen(view), writer@.live(),
     {
         match access {
             EpochAccess::Permanent => self.permanent.borrow().tracked_borrow(),
@@ -182,6 +211,8 @@ impl Epoch {
             let ghost reset = EpochReset {
                 cursor: FieldStamp { point: cursor_point, last: cursor_at },
                 suffix: FieldStamp { point: suffix_point, last: suffix_at },
+                cursor_fresh: false,
+                suffix_fresh: false,
             };
             proof {
                 start_epoch_word(cursor_point, cursor_at, value, cursor_view);
@@ -190,7 +221,7 @@ impl Epoch {
                 cursor_point.get_timestamp_monotonic(view@, cursor_view);
                 zero.point.get_timestamp_monotonic(view@, counted_view);
             }
-            let tracked fields = Inv::new(
+            let tracked fields = FieldInvariant::new(
                 (cursor.loc(), suffix.loc(), writer.id()),
                 ((cursor_point, suffix_point), authority),
                 ns,
@@ -323,14 +354,17 @@ impl Epoch {
             Tracked(charge): Tracked<epoch_charges::slots>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>
             -> published: Tracked<EpochLease>
         requires
-            self.wf(), self.vacant(vacancy.zero, vacancy.writer, old(vs)@),
+            self.wf(), self.vacant(vacancy.zero, vacancy.writer, old(vs)@), vacancy.ready_at(self.key(), old(vs)@),
             ids.wf(), ids.started(*ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().is_epoch, self.ref_count().accepts(charge),
         ensures
             final(vs)@.contains(old(vs)@),
-            published@.acquired(self.key().refs, final(vs)@),
+            published@.acquired(self.key(), final(vs)@),
             published@.pin.element().0 == charge.element(),
             published@.written() == final(vs)@,
+            published@.origin.value().reset.initialized(),
+            published@.origin.value().reset.cursor.last > vacancy.writer@.cursor.last,
+            published@.origin.value().reset.suffix.last > vacancy.writer@.suffix.last,
         opens_invariants [self.namespace(), self.ref_count().namespace()]
         no_unwind
     )]
@@ -342,13 +376,15 @@ impl Epoch {
         proof_decl! {
             let tracked VacantEpoch { zero, mut writer } = vacancy;
             let tracked counts;
+            let ghost reset;
         }
-        proof_with! { Tracked(&mut *vs), Tracked(&zero), Tracked(&mut writer) }
+        proof_with! { Tracked(&mut *vs), Tracked(&zero), Tracked(&mut writer) => Ghost(reset) }
         self.reset();
         proof_decl! {
             let tracked slot = EpochSlot::claim(ids, id, bit, writer, ready.clone(), self.key(), vs@);
         }
-        proof_with! { Tracked(vs), Tracked(zero), Tracked(charge), Tracked(slot) => Tracked(counts) }
+        proof_with! { Tracked(vs), Tracked(zero), Tracked(charge), Tracked(slot),
+        Tracked(self.fields.borrow()), Ghost(reset) => Tracked(counts) }
         self.refs.publish();
         proof_decl! { let tracked (published, _) = counts; }
         proof_with! { |= Tracked(published) }
@@ -361,7 +397,7 @@ impl Epoch {
             Tracked(slot): Tracked<EpochSlot>, Tracked(ready): Tracked<&IdStart::ready>
             -> released: Ghost<IdRelease>
         requires
-            self.wf(), !self.permanent(), slot.key() == self.key(), slot.ready(old(vs)@),
+            self.wf(), !self.permanent(), slot.key() == self.key(), slot.ready(old(vs)@), slot.reset().live(),
             zero.acquired(self.key().refs, old(vs)@),
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
@@ -386,20 +422,25 @@ impl Epoch {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<&EpochZero>,
-            Tracked(writer): Tracked<&mut EpochWriter>
-        requires self.wf(), self.vacant(*zero, *old(writer), old(vs)@),
+            Tracked(writer): Tracked<&mut EpochWriter> -> reset: Ghost<EpochReset>
+        requires self.wf(), self.vacant(*zero, *old(writer), old(vs)@), old(writer)@.live(),
         ensures
             final(vs)@.contains(old(vs)@), self.vacant(*zero, *final(writer), final(vs)@),
             final(writer)@.cursor.point.hist().value(final(writer)@.cursor.last) == INIT as u64,
             final(writer)@.suffix.point.hist().value(final(writer)@.suffix.last) == INIT,
             final(writer)@.cursor.last > old(writer)@.cursor.last,
             final(writer)@.suffix.last > old(writer)@.suffix.last,
+            final(writer)@.fresh(), final(writer)@ == reset@,
         opens_invariants [self.namespace()]
         no_unwind
     )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the fresh reset to the unit result"
+    )]
     pub(super) fn reset(&self) {
         let initial_cursor = INIT as u64;
-        proof_decl! { let ghost incoming = vs@; }
+        proof_decl! { let ghost incoming = vs@; let ghost reset; }
         verus_exec_expr! {{
             open_atomic_invariant!(self.fields.borrow().inner() => state => {
                 let tracked ((mut cursor, other), mut authority) = state;
@@ -412,7 +453,8 @@ impl Epoch {
                     let region = EpochRegion { first: previous.cursor.last, last: epoch_last(before) };
                     previous.cursor.point.get_timestamp_loc(before, entered);
                     let next = reset_epoch_word(before, cursor, region, initial_cursor, step.timestamp, entered, step.message_view);
-                    let reset = EpochReset { cursor: FieldStamp { point: cursor, last: next.first }, ..previous };
+                    let reset = EpochReset { cursor: FieldStamp { point: cursor, last: next.first },
+                        cursor_fresh: true, ..previous };
                     previous.forward(entered, vs@);
                     authority.update(writer, reset);
                     assert(writer@.cursor.point.hist().value(writer@.cursor.last) == INIT as u64);
@@ -431,7 +473,8 @@ impl Epoch {
                     let region = EpochRegion { first: previous.suffix.last, last: epoch_last(before) };
                     previous.suffix.point.get_timestamp_loc(before, entered);
                     let next = reset_epoch_word(before, suffix, region, INIT, step.timestamp, entered, step.message_view);
-                    let reset = EpochReset { suffix: FieldStamp { point: suffix, last: next.first }, ..previous };
+                    reset = EpochReset { suffix: FieldStamp { point: suffix, last: next.first },
+                        suffix_fresh: true, ..previous };
                     previous.forward(entered, vs@);
                     authority.update(writer, reset);
                     assert(writer@.cursor == initialized_cursor);
@@ -442,6 +485,8 @@ impl Epoch {
                 zero.point.get_timestamp_monotonic(vs@, incoming);
             }
         }};
+        proof_with! { |= Ghost(reset) }
+        ()
     }
 
     #[inline]

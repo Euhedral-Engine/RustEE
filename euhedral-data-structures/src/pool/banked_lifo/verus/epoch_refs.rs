@@ -9,7 +9,8 @@ use vstd::prelude::*;
 use vstd::set_lib::range_set_properties;
 use vstd::tokens::InstanceId;
 
-use super::metadata::EpochSlot;
+use super::epoch_word::EpochReset;
+use super::metadata::{EpochSlot, MetadataKey};
 use super::refs_history::RefRegion;
 
 use super::epoch_charges::epoch_charges;
@@ -34,6 +35,18 @@ pub ghost struct EpochPhase {
     pub slot: Option<EpochSlot>,
 }
 
+pub ghost struct EpochPublication {
+    pub key: MetadataKey,
+    pub reset: EpochReset,
+    pub view: ThreadView,
+}
+
+impl EpochPublication {
+    pub open spec fn associates(self, slot: EpochSlot) -> bool {
+        self.key == slot.key() && self.reset == slot.reset()
+    }
+}
+
 pub(in crate::pool::banked_lifo) tracked struct EpochLease {
     pub tracked pin: epoch_refs::live,
     pub tracked origin: epoch_refs::publications,
@@ -41,20 +54,23 @@ pub(in crate::pool::banked_lifo) tracked struct EpochLease {
 }
 
 impl EpochLease {
-    pub(in crate::pool::banked_lifo) open spec fn written(self) -> ThreadView { self.origin.value() }
+    pub(in crate::pool::banked_lifo) open spec fn written(self) -> ThreadView { self.origin.value().view }
 
     pub(in crate::pool::banked_lifo) open spec fn acquired(
-        self, key: (CellId, InstanceId), view: ThreadView,
+        self, key: MetadataKey, view: ThreadView,
     ) -> bool {
         let generation = self.pin.element().1;
-        &&& self.pin.instance_id() == key.1
-        &&& self.origin.instance_id() == key.1 && self.origin.key() == generation
-        &&& self.point.loc() == key.0
+        &&& self.origin.value().key == key
+        &&& self.pin.instance_id() == key.refs.1
+        &&& self.origin.instance_id() == key.refs.1 && self.origin.key() == generation
+        &&& self.point.loc() == key.refs.0
         &&& self.point.get_timestamp(view).is_some()
         &&& self.point.get_timestamp(view).unwrap() >= generation
         &&& self.point.hist().contains_timestamp(generation)
         &&& self.point.hist().thread_view(generation) == self.written()
         &&& view.contains(self.written())
+        &&& self.origin.value().reset.initialized() && self.origin.value().reset.live()
+        &&& self.origin.value().reset.seen(self.written())
     }
 }
 
@@ -76,7 +92,7 @@ impl EpochZero {
         &&& self.retired.is_some() ==> {
             let origin = self.retired.unwrap();
             &&& origin.instance_id() == key.1 && origin.key() < self.zero.value().0
-            &&& view.contains(origin.value())
+            &&& view.contains(origin.value().view)
         }
     }
 
@@ -137,7 +153,7 @@ tokenized_state_machine! {
             #[sharding(storage_option)]
             pub held_slot: Option<EpochSlot>,
             #[sharding(persistent_map)]
-            pub publications: Map<nat, ThreadView>,
+            pub publications: Map<nat, EpochPublication>,
         }
 
         #[invariant]
@@ -159,7 +175,9 @@ tokenized_state_machine! {
             &&& !self.state.charges.is_empty() ==> {
                 let birth = self.state.region.first;
                 &&& self.publications.dom().contains(birth)
-                &&& self.publications[birth] == self.state.publication
+                &&& self.state.slot.is_some()
+                &&& self.publications[birth].associates(self.state.slot.unwrap())
+                &&& self.publications[birth].view == self.state.publication
             }
         }
 
@@ -195,7 +213,7 @@ tokenized_state_machine! {
                 remove zero -= Some(prior);
                 add live += set { (id, birth) };
                 deposit assigned += [id => charge];
-                add publications (union)= [birth => view];
+                add publications (union)= [birth => EpochPublication { key: slot.key(), reset: slot.reset(), view }];
                 deposit held_slot += Some(slot);
                 update state = EpochPhase {
                     region: RefRegion { first: birth, last: birth },
@@ -252,14 +270,14 @@ tokenized_state_machine! {
         }
 
         property! {
-            current(pin: (int, nat), view: ThreadView) {
+            current(pin: (int, nat), origin: EpochPublication) {
                 have live >= set { pin };
-                have publications >= [pin.1 => view];
+                have publications >= [pin.1 => origin];
                 assert(pin.1 == pre.state.region.first);
                 assert(pre.state.charges.contains(pin.0));
-                assert(pre.state.publication == view) by {
+                assert(pre.state.publication == origin.view && origin.associates(pre.state.slot.unwrap())) by {
                     assert(pre.publications.dom().contains(pin.1));
-                    assert(pre.publications[pin.1] == view);
+                    assert(pre.publications[pin.1] == origin);
                 };
             }
         }

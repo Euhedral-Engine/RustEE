@@ -8,6 +8,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use vstd::prelude::*;
 use vstd::resource::ghost_var::GhostVar;
 
+use super::super::word::INIT;
 use super::epoch_refs::EpochLease;
 use super::record_fields::FieldStamp;
 
@@ -18,9 +19,26 @@ broadcast use group_view_history;
 pub ghost struct EpochReset {
     pub cursor: FieldStamp<u64>,
     pub suffix: FieldStamp<u32>,
+    pub cursor_fresh: bool,
+    pub suffix_fresh: bool,
 }
 
 impl EpochReset {
+    pub open spec fn initialized(self) -> bool {
+        &&& self.cursor.point.hist().get(self.cursor.last).is_some()
+        &&& self.cursor.point.hist().value(self.cursor.last) == INIT as u64
+        &&& self.suffix.point.hist().get(self.suffix.last).is_some()
+        &&& self.suffix.point.hist().value(self.suffix.last) == INIT
+    }
+
+    pub open spec fn live(self) -> bool { !self.cursor_fresh && !self.suffix_fresh }
+
+    pub open spec fn fresh(self) -> bool { self.cursor_fresh && self.suffix_fresh }
+
+    pub open spec fn published(self) -> Self {
+        Self { cursor_fresh: false, suffix_fresh: false, ..self }
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn seen(self, view: ThreadView) -> bool {
         self.cursor.seen(view) && self.suffix.seen(view)
     }

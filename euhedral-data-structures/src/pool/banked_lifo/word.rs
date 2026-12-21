@@ -8,11 +8,11 @@ verus! {
 pub const MAX_READERS: u64 = 0x7fff_ffff_ffff_ffff;
 pub(super) const CLOSED: u64 = MAX_READERS + 1;
 
-pub(in crate::pool) const END: u32 = u32::MAX;
+pub const END: u32 = u32::MAX;
 
 pub(super) const COHORT: u32 = u32::MAX;
 
-pub(super) const INIT: u32 = END - 1;
+pub const INIT: u32 = END - 1;
 
 pub(super) const FROZEN: u32 = u32::MAX - 1;
 pub(super) const UNINITIALIZED: u64 = u64::MAX;
