@@ -60,7 +60,7 @@ pub(in crate::pool::size_class_pool::available_slots) mod Availability {
 }
 
 #[cfg(verus_keep_ghost)]
-#[path = "../../verus/values.rs"]
+#[path = "verus/values.rs"]
 pub(in crate::pool::size_class_pool) mod values;
 #[cfg(verus_keep_ghost)]
 pub(super) use values::{ValueOwner, value_storage as ValueStorage};
