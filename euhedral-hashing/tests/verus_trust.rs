@@ -345,6 +345,17 @@ fn only_approved_pool_retry_loops_may_omit_their_decreases_clauses() {
     ] {
         assert!(names(&check_retry(banks_path, &wrong), "build switch"));
     }
+    let link_path = "euhedral-data-structures/src/pool/banked_lifo/link.rs";
+    let link = "impl NextLink { fn allocate() { #[cfg_attr(verus_keep_ghost, verus_spec(invariant index <= capacity, decreases capacity - index))] while index < capacity {} } }";
+    assert!(check_retry(link_path, link).is_empty());
+    assert!(names(
+        &check_retry(link_path, &link.replace("while index < capacity", "loop")),
+        "build switch"
+    ));
+    assert!(names(
+        &check_retry(link_path, &link.replace("fn allocate", "fn store")),
+        "build switch"
+    ));
     assert!(names(&check_retry(bitmap_path, bank), "unchecked code"));
     for wrong in [
         bank.replace("FastHead", "BankedLifo"),

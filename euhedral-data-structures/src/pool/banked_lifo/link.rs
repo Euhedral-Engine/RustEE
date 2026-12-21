@@ -14,12 +14,10 @@ use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use super::trusted::link_model::{LinkOwner, LinkWrite, SeenLink};
 use super::trusted::{LinkLog, LinkWrites};
+use super::word::END;
 
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
-
-#[cfg(verus_keep_ghost)]
-use super::word::END;
 
 verus! {
 
@@ -36,6 +34,46 @@ spec fn written_values(point: AtomicPointsTo<u32>, writes: Map<nat, u32>) -> boo
 
 pub(super) open spec fn valid_successor(slot: u32, capacity: u32) -> bool {
     slot == END || slot < capacity
+}
+
+pub(super) open spec fn initial_successor(index: nat, capacity: u32, full: bool) -> u32 {
+    if full && index + 1 < capacity { (index + 1) as u32 } else { END }
+}
+
+pub(super) open spec fn initial_links(
+    links: Seq<NextLink>, owners: Map<nat, LinkOwner>, view: ThreadView, capacity: u32, full: bool, ns: int,
+) -> bool {
+    &&& links.len() <= capacity
+    &&& forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> idx < links.len()
+    &&& forall|idx: nat| idx < links.len() ==> {
+        let link = #[trigger] links[idx as int];
+        &&& link.wf()
+        &&& link.namespace() == ns
+        &&& link.capacity() == capacity
+        &&& link.current_write_seen(owners[idx], view)
+        &&& owners[idx].write.value().successor == initial_successor(idx, capacity, full)
+    }
+}
+
+proof fn keep_initialized_links_in_view(
+    links: Seq<NextLink>, owners: Map<nat, LinkOwner>, before: ThreadView, after: ThreadView,
+    capacity: u32, full: bool, ns: int,
+)
+    requires initial_links(links, owners, before, capacity, full, ns), after.contains(before),
+    ensures initial_links(links, owners, after, capacity, full, ns),
+{
+    assert forall|idx: nat| idx < links.len() implies {
+        let link = #[trigger] links[idx as int];
+        &&& link.wf()
+        &&& link.namespace() == ns
+        &&& link.capacity() == capacity
+        &&& link.current_write_seen(owners[idx], after)
+        &&& owners[idx].write.value().successor == initial_successor(idx, capacity, full)
+    } by {
+        let link = links[idx as int];
+        assert(link.current_write_seen(owners[idx], before));
+        owners[idx].point.get_timestamp_monotonic(after, before);
+    }
 }
 
 struct LinkPred;
@@ -93,20 +131,104 @@ impl NextLink {
 
 #[verus_verify]
 impl NextLink {
+    #[allow(
+        clippy::question_mark,
+        reason = "a reservation error returns the original proof view"
+    )]
+    #[verus_spec(result =>
+        with Tracked(initial): Tracked<ViewSeen>, Ghost(ns): Ghost<int>
+            -> assembled: Tracked<(Map<nat, LinkOwner>, ViewSeen)>
+        ensures match result {
+            Some(links) => links@.len() == capacity
+                && initial_links(links@, assembled@.0, assembled@.1@, capacity, full, ns)
+                && assembled@.1@.contains(initial@),
+            None => assembled@.0.dom().is_empty() && assembled@.1 == initial,
+        },
+    )]
+    pub(super) fn allocate(capacity: u32, full: bool) -> Option<Vec<Self>> {
+        let mut links = Vec::new();
+        if links.try_reserve_exact(capacity as usize).is_err() {
+            proof_decl! { let tracked assembled = (Map::tracked_empty(), initial); }
+            return {
+                proof_with! { |= Tracked(assembled) }
+                None
+            };
+        }
+        let mut index = 0u32;
+        proof_decl! {
+            let tracked mut owners = Map::tracked_empty();
+            let tracked mut view = initial;
+            let ghost initial_view = initial@;
+        }
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                initial_view == initial@,
+                view@.contains(initial_view),
+                index <= capacity,
+                links@.len() == index,
+                initial_links(links@, owners, view@, capacity, full, ns),
+            decreases capacity - index,
+        ))]
+        while index < capacity {
+            let next = if full && index + 1 < capacity {
+                index + 1
+            } else {
+                END
+            };
+            proof_decl! {
+                let ghost prior_links = links@;
+                let ghost prior_owners = owners;
+                let ghost prior_view = view@;
+                let tracked initialized;
+            }
+            let link = {
+                proof_with! { Tracked(view), Ghost(capacity), Ghost(ns) => Tracked(initialized) }
+                Self::new(next)
+            };
+            links.push(link);
+            proof! {
+                let tracked (owner, installed) = initialized;
+                keep_initialized_links_in_view(prior_links, prior_owners, prior_view, installed@, capacity, full, ns);
+                owners.tracked_insert(index as nat, owner);
+                view = installed;
+                assert forall|idx: nat| #[trigger] owners.dom().contains(idx) <==> idx < links@.len() by {
+                    assert(prior_owners.dom().contains(idx) <==> idx < index);
+                }
+                assert forall|idx: nat| idx < links@.len() implies {
+                    let link = #[trigger] links@[idx as int];
+                    &&& link.wf()
+                    &&& link.namespace() == ns
+                    &&& link.capacity() == capacity
+                    &&& link.current_write_seen(owners[idx], view@)
+                    &&& owners[idx].write.value().successor == initial_successor(idx, capacity, full)
+                } by {
+                    if idx < index {
+                        assert(links@[idx as int] == prior_links[idx as int]);
+                    }
+                }
+            }
+            index += 1;
+        }
+        proof_decl! { let tracked assembled = (owners, view); }
+        proof_with! { |= Tracked(assembled) }
+        Some(links)
+    }
+
     #[inline]
     #[verus_spec(link =>
-        with Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<int>
+        with Tracked(initial): Tracked<ViewSeen>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<int>
             -> initialized: Tracked<(LinkOwner, ViewSeen)>
         requires valid_successor(next, capacity),
         ensures
             link.wf(), link.capacity() == capacity, link.namespace() == ns,
             link.current_write_seen(initialized@.0, initialized@.1@),
             initialized@.0.write.value().successor == next,
+            initialized@.1@.contains(initial@),
     )]
     pub(super) fn new(next: u32) -> Self {
         proof_decl! { let tracked initialized; }
         let link = verus_exec_expr! {{
-            let (atomic, Tracked(point), Tracked(view), Ghost(time)) = PAtomicWeakU32::new(next);
+            let (atomic, Tracked(point), Tracked(view), Ghost(time)) = PAtomicWeakU32::new_incl(next, Tracked(initial));
             proof {
                 assert forall|at: nat| #[trigger] point.hist().contains_timestamp(at) implies
                     valid_successor(point.hist().value(at), capacity) by {

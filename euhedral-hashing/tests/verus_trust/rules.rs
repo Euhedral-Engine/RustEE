@@ -229,7 +229,7 @@ pub(super) fn proven_problems(
                 && !at.checked_sub(2).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
                         || allows_guarded_retry_attribute(path, tokens, start)
-                        || allows_guarded_loop_invariant(path, tokens, start)
+                        || allows_pool_loop_invariant(path, tokens, start)
                 })
             {
                 add(
@@ -246,7 +246,7 @@ pub(super) fn proven_problems(
                 && !at.checked_sub(4).is_some_and(|start| {
                     allows_waiter_loop(path, tokens, start)
                         || allows_guarded_retry_attribute(path, tokens, start)
-                        || allows_guarded_loop_invariant(path, tokens, start)
+                        || allows_pool_loop_invariant(path, tokens, start)
                 })
             {
                 add(
@@ -937,10 +937,12 @@ fn allows_guarded_retry_attribute(path: &str, tokens: &[Token], start: usize) ->
 }
 
 /// These attributes attach invariants to the checked loops without changing their Rust bodies.
-fn allows_guarded_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
-    if path != "euhedral-data-structures/src/pool/banked_lifo/banks.rs" {
-        return false;
-    }
+fn allows_pool_loop_invariant(path: &str, tokens: &[Token], start: usize) -> bool {
+    let methods = match path {
+        "euhedral-data-structures/src/pool/banked_lifo/banks.rs" => GUARDED_RETRIES,
+        "euhedral-data-structures/src/pool/banked_lifo/link.rs" => &["allocate"],
+        _ => return false,
+    };
     let prefix = [
         "#",
         "[",
@@ -958,7 +960,7 @@ fn allows_guarded_loop_invariant(path: &str, tokens: &[Token], start: usize) -> 
     if !head.iter().map(|token| token.text.as_str()).eq(prefix) {
         return false;
     }
-    if !GUARDED_RETRIES.iter().any(|method| {
+    if !methods.iter().any(|method| {
         method_body(tokens, method)
             .is_some_and(|body| body.iter().any(|token| std::ptr::eq(token, &tokens[start])))
     }) {
@@ -971,8 +973,12 @@ fn allows_guarded_loop_invariant(path: &str, tokens: &[Token], start: usize) -> 
         .take(7)
         .map(|token| token.text.as_str())
         .collect();
-    suffix.starts_with(&[")", ")", "]", "loop", "{"])
-        || suffix.starts_with(&[")", ")", "]", "attempt", ":", "loop", "{"])
+    if methods == ["allocate"] {
+        suffix.starts_with(&[")", ")", "]", "while", "index", "<", "capacity"])
+    } else {
+        suffix.starts_with(&[")", ")", "]", "loop", "{"])
+            || suffix.starts_with(&[")", ")", "]", "attempt", ":", "loop", "{"])
+    }
 }
 
 /// A public wake has one checked acquisition and one consuming transition.

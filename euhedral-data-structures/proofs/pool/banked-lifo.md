@@ -106,8 +106,11 @@ receipts identify writes in that link's history. A writer must carry
 the current write and a view that covers it. With the slot's write
 authority, a reader whose view covers that write can prove its loaded
 successor matches the write. The tagged head still needs to carry the
-top slot's write authority from publication to removal. Construction
-and release need to supply the corresponding slot ownership.
+top slot's write authority from publication to removal. The link constructor collects one write authority for each allocated
+slot and a view containing every initialization write. The initial
+links are either a complete ascending chain or empty successors. The
+public constructors and release paths still need to transfer these
+authorities to their stack or to the private allocator.
 
 Verus checks the admission loops on return. A failed strong admission
 CAS observes a changed gate word. A frozen or saturated path attempts

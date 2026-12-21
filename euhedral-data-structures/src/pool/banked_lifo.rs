@@ -117,7 +117,7 @@ impl BankedLifo {
     }
 
     pub(super) fn new(capacity: u32, full: bool) -> Result<Self, StorageError> {
-        let (size, record_count, epoch_count) = Self::checked_lengths(capacity)?;
+        let (_, record_count, epoch_count) = Self::checked_lengths(capacity)?;
         Ok(Self {
             encoding: Encoding::new(capacity),
             free_records: FreeIds::new(record_count)?,
@@ -134,14 +134,7 @@ impl BankedLifo {
                 cursor: AtomicU64::new(cursor(INIT, 0)),
                 suffix: AtomicU32::new(INIT),
             })?,
-            links: allocate(size, |index| {
-                let next = if full && index + 1 < size {
-                    index as u32 + 1
-                } else {
-                    END
-                };
-                NextLink::new(next)
-            })?,
+            links: NextLink::allocate(capacity, full).ok_or(StorageError)?,
         })
     }
 
