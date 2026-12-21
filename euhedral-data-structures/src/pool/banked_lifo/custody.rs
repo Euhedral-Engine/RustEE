@@ -83,6 +83,7 @@ impl LifoHead {
         &&& lifo.links@.len() == lifo.capacity() < END
         &&& self.fast.wf()
         &&& self.fast.tagged.record_registry() == lifo.free_records.start_id()
+        &&& self.fast.tagged.registered_records() == lifo.free_records.keys()
         &&& self.fast.uses_links(lifo.links@, link_ns)
         &&& self.fast.tagged.directory() == lifo.link_directory()
     }
@@ -434,7 +435,7 @@ impl BankedLifo {
             let tracked fast_ready;
         }
         let fast = {
-            proof_with! { Ghost(self.free_records.start_id()), Ghost(capacity), Ghost(head_ns), Ghost(directory),
+            proof_with! { Ghost((self.free_records.start_id(), self.free_records.keys())), Ghost(capacity), Ghost(head_ns), Ghost(directory),
             Tracked(chain), Tracked(initial) => Tracked(fast_ready) }
             FastHead::new(slot)
         };

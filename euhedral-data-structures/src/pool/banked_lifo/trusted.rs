@@ -3,6 +3,9 @@
 
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+pub(super) use vstd::invariant::create_open_invariant_credit;
+
 use super::gate::BankReader;
 
 verus! {

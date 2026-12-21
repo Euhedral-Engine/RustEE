@@ -91,6 +91,11 @@ A counted root holds its available count plus one
 structural reference. Admission transfers one reference, drain transfers
 the remaining availability, and removing the root transfers its full
 budget. A failed comparison hands back the proposal's own budget.
+Dependent comparisons borrow the caller's positive references and the
+root's references through the same registered count invariant. A winning
+comparison therefore identifies the exact protected birth, including
+after a numeric record ID recurs. Blind admission and drain transfer
+the references of the root selected by their own CAS.
 The operation proofs still need to connect these references to the
 epoch's admitted prefix, predecessor debt, and detached chains.
 

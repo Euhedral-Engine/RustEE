@@ -1,6 +1,8 @@
 // verus: proven
 //! Transfers of the active bank's permit at the tagged head.
 
+#[cfg(verus_keep_ghost)]
+use super::trusted::metadata::MetadataKey;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::tokens::InstanceId;
@@ -72,7 +74,7 @@ impl FastHead {
 #[verus_verify]
 impl FastHead {
     #[verus_spec(head =>
-        with Ghost(registry): Ghost<InstanceId>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
+        with Ghost(registry): Ghost<(InstanceId, Map<nat, MetadataKey>)>, Ghost(capacity): Ghost<u32>, Ghost(ns): Ghost<(int, int, int)>,
             Ghost(directory): Ghost<LinkDirectory>, Tracked(chain): Tracked<OwnedChain>, Tracked(initial_view): Tracked<ViewSeen>
             -> initialized: Tracked<ViewSeen>
         requires
@@ -81,7 +83,7 @@ impl FastHead {
             chain.valid(directory, initial_view@),
             top(chain.order) == slot,
         ensures
-            head.wf(), head.tagged.record_registry() == registry,
+            head.wf(), head.tagged.record_registry() == registry.0, head.tagged.registered_records() == registry.1,
             head.capacity() == capacity,
             head.namespaces() === seq![ns.0, ns.1, ns.2],
             head.tagged.directory() == directory,

@@ -9,7 +9,9 @@ use vstd::prelude::*;
 use vstd::tokens::InstanceId;
 
 use super::super::encoding::Encoding;
+use super::super::references::ReferenceCount;
 use super::super::word::UNINITIALIZED;
+use super::metadata::MetadataKey;
 use super::refs_model::{RecordPublication, ReferenceUnits, RootPublication, root_publication};
 
 euhedral_weak_memory::objective_tokens!(cohort_roots {
@@ -67,6 +69,10 @@ pub(in crate::pool::banked_lifo) ghost enum CohortAction {
 }
 
 impl CohortAction {
+    pub(in crate::pool::banked_lifo) open spec fn dependent(self, encoding: Encoding, id: usize) -> bool {
+        encoding.record_id(id) && (self == Self::Push || self == Self::Remove || self == Self::Clear)
+    }
+
     pub(in crate::pool::banked_lifo) open spec fn allows(
         self, encoding: Encoding, previous: (u32, usize), next: (u32, usize),
     ) -> bool {
@@ -80,6 +86,23 @@ impl CohortAction {
             Self::Clear => previous.0 == 0 && previous.1 != encoding.empty_id()
                 && next == (0, encoding.empty_id()),
         }
+    }
+}
+
+pub(in crate::pool::banked_lifo) tracked struct RootDependency<'a> {
+    pub tracked count: &'a ReferenceCount,
+    pub tracked units: &'a ReferenceUnits,
+    pub ghost amount: u64,
+}
+
+impl RootDependency<'_> {
+    pub(in crate::pool::banked_lifo) open spec fn acquired(
+        self, registry: InstanceId, id: usize, view: ThreadView,
+    ) -> bool {
+        &&& self.count.wf()
+        &&& self.count.key().registry == registry
+        &&& self.count.key().index == id
+        &&& self.units.acquired(self.count, view, self.amount)
     }
 }
 
@@ -104,6 +127,14 @@ pub(in crate::pool::banked_lifo) open spec fn belongs_to(candidate: RootPublicat
     &&& key.refs.1 == candidate.instance_id()
 }
 
+pub(in crate::pool::banked_lifo) open spec fn registered_publication(
+    publication: RecordPublication, keys: Map<nat, MetadataKey>,
+) -> bool {
+    let key = publication.binding.key;
+    let index = key.index as nat;
+    keys.dom().contains(index) && keys[index] == key
+}
+
 impl CohortRecords {
     pub(in crate::pool::banked_lifo) open spec fn new_record(
         encoding: Encoding, previous: usize, next: (u32, usize), registry: InstanceId,
@@ -116,6 +147,10 @@ impl CohortRecords {
             &&& publication.fields.birth.point.hist().value(publication.fields.birth.last) == next.0
             &&& view.contains(publication.view)
         }
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn registered(self, keys: Map<nat, MetadataKey>) -> bool {
+        self.publication().is_some() ==> registered_publication(self.publication().unwrap(), keys)
     }
 
     pub(in crate::pool::banked_lifo) open spec fn proposed_root(
