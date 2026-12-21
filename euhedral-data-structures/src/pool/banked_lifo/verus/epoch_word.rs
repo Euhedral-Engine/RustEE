@@ -18,12 +18,15 @@ use vstd::tokens::InstanceId;
 use super::super::epoch::Epoch;
 use super::super::link::NextLink;
 use super::super::word::{END, INIT};
+use super::backings::{
+    BackingPred, BackingState, MemberHandle, MemberId, ReleasedBacking, released_for,
+};
 use super::chain::{LinkDirectory, OwnedChain, owns_write, top};
 use super::epoch_refs::{EpochIdentity, EpochLease};
 use super::link_model::{ChainWalk, LinkOwner, SeenLink, describes_links, matches_publication};
 use super::pending::{
-    DrainEntitlement, PendingBinding, PendingBindingData, PendingEpoch, PendingPop, PendingSeal,
-    PendingSuffix,
+    BackedDrain, DrainEntitlement, PendingBinding, PendingBindingData, PendingEpoch, PendingPop,
+    PendingSeal, PendingSuffix,
 };
 use super::record_fields::FieldStamp;
 
@@ -73,8 +76,7 @@ tokenized_state_machine! {
         transition! {
             reset(generation: nat) {
                 require(pre.current.generation < generation);
-                // Rotation must preserve any state still holding link custody.
-                require(pre.current.present == pre.current.active.is_some());
+                require(!pre.current.present);
                 update current = EpochPresence { generation, present: false, active: None };
             }
         }
@@ -153,7 +155,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-pub(in crate::pool::banked_lifo) type EpochFieldKey = (CellId, CellId, Loc, super::metadata::MetadataKey, InstanceId);
+pub(in crate::pool::banked_lifo) type EpochFieldKey = (CellId, CellId, Loc, super::metadata::MetadataKey, InstanceId, InstanceId, bool);
 type Points = (AtomicPointsTo<u64>, AtomicPointsTo<u32>);
 type Presence = (epoch_presence::Instance, (epoch_presence::current, Option<epoch_presence::published>));
 pub(in crate::pool::banked_lifo) type EpochFields = (Points, (GhostVarAuth<EpochReset>, Presence));
@@ -980,6 +982,7 @@ impl EpochSegments {
         ensures
             result.valid(after, suffix, reset),
             result.binding == binding, result.links == EpochLinks::unsplit(chain),
+            result.pending.same_membership(pending),
             result.published == event.load_timestamp + 1, result.seal.is_none(),
     {
         reveal(EpochSegments::valid);
@@ -998,14 +1001,81 @@ impl EpochSegments {
         Self { binding, links, pending, notices, published: at, seal: None }
     }
 
+    #[verifier::rlimit(12)]
+    pub(in crate::pool::banked_lifo) proof fn apply_cursor_mask(
+        tracked self, tracked user: &CursorUser, registry: InstanceId,
+        reset: EpochReset, before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>,
+        suffix: AtomicPointsTo<u32>, word: u64, mask: u64, order: Ordering, event: UpdateData,
+    ) -> (tracked result: Self)
+        requires
+            self.valid(before, suffix, reset), self.pending.covered(registry),
+            user.permits(self.binding.identity, Some(self.binding.pending),
+                Some((self.binding.directory, self.binding.limit)), mask, order),
+            epoch_last(before) == event.load_timestamp,
+            epoch_last(after) == event.load_timestamp + 1,
+            before.hist().contains_timestamp(event.load_timestamp),
+            word == before.hist().value(event.load_timestamp),
+            store_insert_history(before, after, word | mask, event.load_timestamp + 1, event.store_message_view),
+            event.load_message_view == before.hist().thread_view(event.load_timestamp),
+            event.store_message_view.contains(event.load_message_view),
+        ensures
+            result.valid(after, suffix, reset), result.pending.covered(registry),
+            result.binding == self.binding, result.published == self.published,
+            result.published <= event.load_timestamp + 1,
+            event.store_message_view.contains(result.binding.origin),
+            ((word | mask) as u32) < result.binding.limit,
+    {
+        self.facts(before, suffix, reset);
+        self.read_cursor(before, suffix, reset, event.load_timestamp);
+        let old = self;
+        let tracked EpochSegments { links, mut pending, mut notices, .. } = self;
+        let previously_sealed = old.seal.is_some();
+        let seal = mask != 0 && !previously_sealed;
+        links.front_bound(old.binding);
+        match *user {
+            CursorUser::Pop(pop) => pending.observe_pop(pop),
+            CursorUser::Drain(drain) => {
+                pending.observe_drain(drain);
+                assert(old.binding.cut == drain.cut());
+                if seal {
+                    notices.seal = Some(pending.seal(event.load_timestamp + 1, links.front()));
+                }
+            },
+        }
+        assert(pending.same_membership(old.pending));
+        let cut = old.binding.cut;
+        assert(pending.pending() > 0 || cut > 0);
+        if links.whole.is_some() {
+            let chain = links.whole.unwrap();
+            assert(chain.order.len() > 0);
+            assert(chain.order.contains(links.front()));
+            assert(old.binding.directory.dom().contains(links.front() as nat));
+        } else if links.pending(cut) == 0 {
+            assert(links.front() == links.installed().unwrap().slot);
+        }
+        assert(links.front() < old.binding.limit);
+        assert((word | mask) as u32 == word as u32) by (bit_vector)
+            requires mask == 0 || mask == (cut as u64) << 32,;
+        assert(((word | mask) >> 32) as u32 == if seal || previously_sealed { cut } else { 0 }) by (bit_vector)
+            requires
+                (word >> 32) as u32 == if previously_sealed { cut } else { 0 },
+                mask == 0 || mask == (cut as u64) << 32,
+                seal == (mask != 0 && !previously_sealed),
+            ;
+        Self::advance_cursor(old, reset, before, after, suffix, word | mask, event, seal, links, pending, notices)
+    }
+
     pub(in crate::pool::banked_lifo) proof fn complete_pop(
         tracked self, tracked observed: &CursorObservation, tracked pop: PendingPop,
+        tracked backing: &mut BackingState, registry: InstanceId, tracked handle: MemberHandle,
         tracked successor: SeenLink, tracked installed: Option<&PendingSuffix>,
         read_view: ThreadView, view: ThreadView, reset: EpochReset,
         before: AtomicPointsTo<u64>, after: AtomicPointsTo<u64>, suffix: AtomicPointsTo<u32>,
         event: UpdateData, next: u64,
-    ) -> (tracked result: (Self, LinkOwner))
+    ) -> (tracked result: (Self, LinkOwner, ReleasedBacking))
         requires
+            self.pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
+            handle.instance_id() == registry, handle.key() == self.pending.support_key(MemberId::Pop(pop.id())),
             self.valid(before, suffix, reset), self.pending.owns_pop(pop),
             observed.binding.instance_id() == self.binding.pending,
             observed.word == before.hist().value(event.load_timestamp),
@@ -1025,26 +1095,31 @@ impl EpochSegments {
             event.store_message_view.contains(event.load_message_view),
             store_insert_history(before, after, next, event.load_timestamp + 1, event.store_message_view),
         ensures
+            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            result.0.pending.covered(registry), released_for(result.2, handle),
             result.0.valid(after, suffix, reset), result.0.binding == self.binding,
             owns_write(observed.binding.value().directory, observed.word as u32 as nat, result.1, view),
     {
         self.facts(before, suffix, reset);
         let prior = self;
-        let tracked (rest, pending, notices, owner) =
-            self.take_cursor_link(observed, pop, successor, installed, read_view, view);
+        let tracked (rest, pending, notices, owner, released) =
+            self.take_cursor_link(observed, pop, backing, registry, handle, successor, installed, read_view, view);
         let tracked result = Self::advance_cursor(
             prior, reset, before, after, suffix, next, event, false, rest, pending, notices,
         );
-        (result, owner)
+        (result, owner, released)
     }
 
     #[verifier::rlimit(10)]
     proof fn take_cursor_link(
         tracked self, tracked observed: &CursorObservation, tracked pop: PendingPop,
+        tracked backing: &mut BackingState, registry: InstanceId, tracked handle: MemberHandle,
         tracked successor: SeenLink, tracked installed: Option<&PendingSuffix>,
         read_view: ThreadView, view: ThreadView,
-    ) -> (tracked result: (EpochLinks, PendingEpoch, EpochNotices, LinkOwner))
+    ) -> (tracked result: (EpochLinks, PendingEpoch, EpochNotices, LinkOwner, ReleasedBacking))
         requires
+            self.pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
+            handle.instance_id() == registry, handle.key() == self.pending.support_key(MemberId::Pop(pop.id())),
             self.links.valid(self.binding), self.binding.bounded(),
             Self::accounts_for(self.binding, self.links, self.pending),
             self.notices.valid(self.binding, self.pending, self.seal, self.links.installed()),
@@ -1062,6 +1137,8 @@ impl EpochSegments {
             successor.point.get_timestamp(read_view).is_some() ==>
                 successor.point.get_timestamp(read_view).unwrap() <= successor.load.timestamp,
         ensures
+            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            result.1.covered(registry), released_for(result.4, handle),
             result.0.valid(self.binding), result.0.installed() == self.links.installed(),
             self.links.pending(self.binding.cut) > 0,
             result.0.front() == successor.receipt.element().1,
@@ -1086,9 +1163,11 @@ impl EpochSegments {
         owner.point.get_timestamp_monotonic(read_view, prior.binding.origin);
         successor.point.get_timestamp_loc(owner.point, read_view);
         let tracked (rest, owned) = links.pop(prior.binding, &successor, read_view, view);
-        pending.remove_pop(pop);
+        let tracked member = pending.withdraw_support(registry, MemberId::Pop(pop.id()));
+        let tracked (issue, released) = BackingPred::complete(backing, member, handle);
+        pending.remove_pop(pop, issue);
         rest.front_bound(prior.binding);
-        (rest, pending, notices, owned)
+        (rest, pending, notices, owned, released)
     }
 
     pub(in crate::pool::banked_lifo) proof fn advance_cursor(
@@ -1172,6 +1251,7 @@ impl EpochSegments {
             store_insert_history(before, after, next, event.load_timestamp + 1, event.store_message_view),
         ensures
             result.valid(cursor, after, reset), result.binding == self.binding,
+            result.pending.same_membership(self.pending),
             result.links.installed().is_some(), result.links.installed().unwrap().slot == next,
             result.links.installed().unwrap().timestamp == event.load_timestamp + 1,
     {
@@ -1257,13 +1337,23 @@ impl EpochSegments {
 
     #[verifier::rlimit(12)]
     pub(in crate::pool::banked_lifo) proof fn checkout_suffix(
-        tracked self, tracked drain: Option<DrainEntitlement>, view: ThreadView,
+        tracked self, tracked drain: Option<BackedDrain>, view: ThreadView,
+        tracked backing: &mut BackingState, registry: InstanceId,
         cursor: AtomicPointsTo<u64>, suffix: AtomicPointsTo<u32>, reset: EpochReset,
-    ) -> (tracked out: (Self, Option<PendingSuffix>, Option<OwnedChain>, Option<DrainEntitlement>))
+    ) -> (tracked out: (Self, Option<PendingSuffix>, Option<OwnedChain>, Option<BackedDrain>, Option<ReleasedBacking>))
         requires
+            self.pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
             self.valid(cursor, suffix, reset), view.contains(self.binding.origin),
-            drain.is_some() ==> self.pending.owns_drain(drain.unwrap()),
+            drain.is_some() ==> {
+                let (ticket, handle) = drain.unwrap();
+                &&& self.pending.owns_drain(ticket)
+                &&& handle.instance_id() == registry
+                &&& handle.key() == self.pending.support_key(MemberId::Drain)
+            },
         ensures
+            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            out.0.pending.covered(registry), out.4.is_some() == out.2.is_some(),
+            out.4.is_some() ==> released_for(out.4.unwrap(), drain.unwrap().1),
             out.0.valid(cursor, suffix, reset), out.0.binding == self.binding,
             out.0.links.installed() == self.links.installed(),
             out.1.is_some() == self.links.installed().is_some(),
@@ -1276,37 +1366,43 @@ impl EpochSegments {
             out.2.is_some() ==> {
                 let chain = out.2.unwrap();
                 &&& chain.valid(self.binding.directory, view)
-                &&& chain.order.len() == drain.unwrap().cut()
+                &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& top(chain.order) == out.1.unwrap().value().1
             },
             out.3 == if out.1.is_none() { drain } else { None },
     {
         self.facts(cursor, suffix, reset);
         if self.notices.suffix.is_none() {
-            return (self, None, None, drain);
+            return (self, None, None, drain, None);
         }
         let tracked witness = self.notices.suffix.tracked_borrow().clone();
         if !drain.is_some() {
-            return (self, Some(witness), None, None);
+            return (self, Some(witness), None, None, None);
         }
-        let tracked ticket = drain.tracked_unwrap();
+        let tracked (ticket, handle) = drain.tracked_unwrap();
         let old = self;
         let tracked EpochSegments { binding, links, pending, notices, published, seal } = self;
-        let tracked (remaining, pending, chain) = Self::take_suffix_chain(binding, links, pending, ticket, view);
+        let tracked (remaining, pending, chain, released) =
+            Self::take_suffix_chain(binding, links, pending, ticket, view, backing, registry, handle);
         let tracked rest = Self { binding, links: remaining, pending, notices, published, seal };
         rest.preserve_custody_change(old, cursor, suffix, reset);
-        (rest, Some(witness), Some(chain), None)
+        (rest, Some(witness), Some(chain), None, Some(released))
     }
 
     #[verifier::rlimit(10)]
     proof fn take_suffix_chain(
         binding: EpochBinding, tracked links: EpochLinks, tracked mut pending: PendingEpoch,
         tracked ticket: DrainEntitlement, view: ThreadView,
-    ) -> (tracked result: (EpochLinks, PendingEpoch, OwnedChain))
+        tracked backing: &mut BackingState, registry: InstanceId, tracked handle: MemberHandle,
+    ) -> (tracked result: (EpochLinks, PendingEpoch, OwnedChain, ReleasedBacking))
         requires
+            pending.covered(registry), BackingPred::well_formed(*old(backing), registry),
+            handle.instance_id() == registry, handle.key() == pending.support_key(MemberId::Drain),
             links.valid(binding), Self::accounts_for(binding, links, pending), pending.owns_drain(ticket),
             links.installed().is_some(), pending.installed().is_some(), view.contains(binding.origin),
         ensures
+            BackingPred::well_formed(*final(backing), registry), final(backing).0 == old(backing).0,
+            result.1.covered(registry), released_for(result.3, handle),
             result.0.valid(binding), Self::accounts_for(binding, result.0, result.1),
             result.0.front() == links.front(), result.0.pending(binding.cut) == links.pending(binding.cut),
             result.0.installed() == links.installed(),
@@ -1318,10 +1414,12 @@ impl EpochSegments {
         pending.observe_drain(&ticket);
         assert(links.suffix_custody().is_some());
         assert(ticket.cut() == binding.cut);
-        pending.take_suffix(ticket);
+        let tracked member = pending.withdraw_support(registry, MemberId::Drain);
+        let tracked (issue, released) = BackingPred::complete(backing, member, handle);
+        pending.take_suffix(ticket, issue);
         let tracked (remaining, chain) = links.take_suffix(binding);
         chain.preserve_view(binding.directory, binding.origin, view);
-        (remaining, pending, chain)
+        (remaining, pending, chain, released)
     }
 
     pub closed spec fn empty_for_retirement(self) -> bool {

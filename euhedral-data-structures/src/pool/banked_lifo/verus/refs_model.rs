@@ -20,6 +20,7 @@ use super::super::free_ids::FreeIds;
 use super::super::record::NO_DEBT;
 use super::super::references::ReferenceCount;
 use super::IdStart;
+use super::backings::ChargeTicket;
 use super::debt_calls::{DebtCheckout, DebtResult, debt_calls};
 use super::epoch_charges::epoch_charges;
 use super::epoch_refs::{EpochIdentity, EpochLifetime};
@@ -180,6 +181,34 @@ impl RecordLease {
         ensures lifetime.seen(view), lifetime == self.epoch().unwrap(), lifetime.identity() == self.epoch_identity(),
     {
         self.epoch.tracked_borrow()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn replace_epoch_permit(
+        tracked &mut self, tracked new: Option<ChargeTicket>, view: ThreadView,
+    ) -> (tracked previous: Option<ChargeTicket>)
+        requires
+            old(self).owns_epoch(view), old(self).epoch_identity().birth.is_some(),
+            new.is_some() ==> old(self).epoch().unwrap().pin().unwrap().matching_permit(new.unwrap()),
+        ensures
+            final(self).owns_epoch(view),
+            final(self).epoch_identity() == old(self).epoch_identity(),
+            final(self).epoch_charge() == old(self).epoch_charge(),
+            final(self).epoch().unwrap().reset() == old(self).epoch().unwrap().reset(),
+            final(self).epoch().unwrap().backing() == old(self).epoch().unwrap().backing(),
+            final(self).epoch().unwrap().pin().unwrap().charge_key()
+                == old(self).epoch().unwrap().pin().unwrap().charge_key(),
+            final(self).epoch().unwrap().pin().unwrap().permit == new,
+            previous == old(self).epoch().unwrap().pin().unwrap().permit,
+            previous.is_some() ==> final(self).epoch().unwrap().pin().unwrap().matching_permit(previous.unwrap()),
+            final(self).binding() == old(self).binding(),
+            final(self).writer_matches() == old(self).writer_matches(),
+            final(self).registered() == old(self).registered(),
+            final(self).fields() == old(self).fields(), final(self).inline_charge() == old(self).inline_charge(),
+    {
+        let tracked mut epoch = self.epoch.tracked_take();
+        let tracked previous = epoch.replace_permit(new, view);
+        self.epoch = Some(epoch);
+        previous
     }
 
     pub(in crate::pool::banked_lifo) proof fn take_epoch(

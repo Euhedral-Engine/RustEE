@@ -15,10 +15,16 @@ use vstd::tokens::InstanceId;
 #[cfg(verus_keep_ghost)]
 use super::epoch::{FieldInvariant, FieldsPred};
 use super::references::ReferenceCount;
+#[cfg(verus_keep_ghost)]
+use super::trusted::{EpochFieldKey as FieldKey, EpochFields as Fields};
 use super::trusted::{EpochRefs, MetadataKey};
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::LinkDirectory;
+#[cfg(verus_keep_ghost)]
+use super::trusted::backings::{
+    BackingInvariant, BackingPred, BackingState, ChargeKey, MemberHandle, MemberMode,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
@@ -45,7 +51,7 @@ verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
 
-type Key = (MetadataKey, InstanceId, int);
+type Key = (MetadataKey, InstanceId, int, InstanceId);
 pub(super) type State = (AtomicPointsTo<u64>, EpochRefs::state);
 pub(super) type Inv = ObjectiveInvariant<Key, State, EpochPred>;
 
@@ -93,6 +99,10 @@ impl EpochCount {
 
     pub(super) closed spec fn namespace(&self) -> int { self.state@.namespace() }
 
+    pub(super) open spec fn owns_backing(&self, backing: BackingInvariant) -> bool {
+        backing.constant() == (self.key().1, self.key().3) && backing.namespace() != self.namespace()
+    }
+
     pub(super) proof fn proof_invariant(tracked &self) -> (tracked inv: &Inv)
         ensures inv.constant() == self.key(), inv.namespace() == self.namespace(),
     {
@@ -115,6 +125,40 @@ impl EpochCount {
         slot.writer(view)
     }
 
+    pub(super) proof fn vacant_state(tracked &self, tracked count: &State, tracked zero: &EpochZero)
+        requires
+            self.wf(), EpochPred::inv(self.key(), *count),
+            zero.zero.instance_id() == self.key().0.refs.1,
+        ensures count.1.instance_id() == self.key().0.refs.1, count.1.value().charges.is_empty(),
+    {
+        self.model.borrow().current_zero(zero.zero.value(), &count.1, &zero.zero);
+    }
+
+    pub(super) proof fn prove_retirable(
+        tracked &self, tracked ledger: &EpochRefs::state, tracked backing: &BackingState,
+        key: FieldKey, tracked fields: &Fields,
+    )
+        requires
+            self.wf(), ledger.instance_id() == self.key().0.refs.1, ledger.value().charges.is_empty(),
+            BackingPred::inv((self.key().1, self.key().3), *backing),
+            FieldsPred::inv(key, *fields), key.3 == self.key().0, key.5 == self.key().3, !key.6,
+        ensures FieldsPred::retirable(*fields),
+    {
+        BackingPred::opened((self.key().1, self.key().3), backing);
+        BackingPred::vacant_epoch(backing, self.model.borrow(), ledger, self.key().0);
+        FieldsPred::project_retirement(key, *fields);
+        if FieldsPred::active(*fields).is_some() && !FieldsPred::retirable(*fields) {
+            let tracked pending = FieldsPred::retiring_pending(key, fields);
+            pending.require_support();
+            let id = pending.support_ids().choose();
+            assert(pending.support_ids().contains(id));
+            let tracked member = pending.support(key.5, id);
+            backing.0.current_member(member.element(), &backing.1, member);
+            assert(backing.1.value().members.dom().contains(member.element()));
+            assert(false);
+        }
+    }
+
     pub(super) open spec fn accepts(&self, charge: epoch_charges::slots) -> bool {
         self.key().0.accepts_charge(charge)
     }
@@ -132,20 +176,24 @@ impl EpochCount {
     }
 
     proof fn finish_retain(
-        tracked &self, tracked state: State, before: AtomicPointsTo<u64>,
+        tracked &self, tracked state: State, before: AtomicPointsTo<u64>, tracked backing: &mut BackingState,
         tracked held: &EpochLease, tracked incoming: epoch_charges::slots,
         word: u64, caller: ThreadView, current: ThreadView, update: UpdateData,
     ) -> (tracked result: (State, RetainedEpoch))
         requires
             self.wf(), EpochPred::inv(self.key(), (before, state.1)),
+            BackingPred::inv((self.key().1, self.key().3), *old(backing)),
             held.acquired(self.key().0, caller), self.accepts(incoming),
             update_success(before, state.0, caller, current, word,
                 wrapping_add(word, 1), Ordering::AcqRel, update),
         ensures
             EpochPred::inv(self.key(), result.0),
+            BackingPred::inv((self.key().1, self.key().3), *final(backing)),
+            result.1.0.idle(), result.1.0.backing == self.key().3,
             result.1.0.acquired(self.key().0, current),
             result.1.0.pin.element() == (incoming.element(), held.pin.element().1),
             result.1.0.written() == held.written(), result.1.0.origin == held.origin,
+            result.1.0.registry == held.registry,
             self.retained_by(result.1.1@, caller, current),
             result.1.1@ == (word, before, state.0, update),
     {
@@ -175,7 +223,15 @@ impl EpochCount {
         assert(next == word + 1) by (bit_vector) requires next == (word + 1) as u64, word < u64::MAX,;
         let region = apply_ref_update(before, point, prior.region, word, next, update);
         let tracked (Tracked(pin), Tracked(release_right)) = self.model.borrow().retain(id, region, charge, &mut ledger, charge);
-        let tracked lease = EpochLease { pin, release_right, origin: held.origin.clone(), registry: held.registry.clone(), point };
+        BackingPred::opened((self.key().1, self.key().3), backing);
+        let ghost key = ChargeKey {
+            epoch: EpochIdentity { key: self.key().0, birth: Some(pin.element().1) },
+            pending: held.origin.value().reset.pending.unwrap(),
+            number: id,
+        };
+        let tracked permit = BackingPred::register(backing, key, release_right);
+        let tracked lease = EpochLease { pin, permit: Some(permit), backing: self.key().3,
+            origin: held.origin.clone(), registry: held.registry.clone(), point };
         lease.preserve_registration(held);
         ((point, ledger), (lease, Ghost((word, before, point, update))))
     }
@@ -187,11 +243,11 @@ impl EpochCount {
 impl EpochCount {
     #[inline]
     #[verus_spec(count =>
-        with Ghost(ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(limit): Ghost<int>,
+        with Ghost(ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>,
             Ghost(writer): Ghost<Loc>, Ghost(registry): Ghost<InstanceId>, Ghost(index): Ghost<usize>, Tracked(initial): Tracked<ViewSeen> -> created: Tracked<(EpochZero, ViewSeen)>
         requires 0 <= limit <= u64::MAX,
         ensures
-            count.wf(), count.namespace() == ns, count.key().1 == budget, count.key().2 == limit, count.key().0.writer == writer,
+            count.wf(), count.namespace() == ns, count.key().1 == budget, count.key().2 == limit, count.key().3 == backing, count.key().0.writer == writer,
             count.key().0.registry == registry, count.key().0.index == index, count.key().0.is_epoch, count.key().0.budget == (budget, limit),
             created@.0.acquired(count.key().0.refs, created@.1@), created@.1@.contains(initial@),
     )]
@@ -205,7 +261,7 @@ impl EpochCount {
                 created = (EpochZero { zero: zero.tracked_unwrap(), retired: None, point }, view);
             }
             let ghost key = MetadataKey { refs: (atomic.loc(), model.id()), writer, registry, index, is_epoch: true, budget: (budget, limit) };
-            let tracked state = Inv::new((key, budget, limit), (point, ledger), ns);
+            let tracked state = Inv::new((key, budget, limit, backing), (point, ledger), ns);
             Self { atomic, model: Tracked(model), state: Tracked(state) }
         }};
         proof_with! { |= Tracked(created) }
@@ -216,17 +272,18 @@ impl EpochCount {
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<EpochZero>,
             Tracked(charge): Tracked<epoch_charges::slots>, Tracked(slot): Tracked<EpochSlot>,
-            Tracked(fields): Tracked<&FieldInvariant>, Ghost(reset): Ghost<EpochReset>, Ghost(domain): Ghost<(LinkDirectory, u32)>
+            Tracked(fields): Tracked<&FieldInvariant>, Tracked(backing): Tracked<&BackingInvariant>, Ghost(reset): Ghost<EpochReset>, Ghost(domain): Ghost<(LinkDirectory, u32)>
             -> acquired: Tracked<(EpochLease, PendingEpoch, Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, StoreData)>)>
         requires self.wf(), zero.acquired(self.key().0.refs, old(vs)@), self.accepts(charge),
             slot.key() == self.key().0, slot.ready(old(vs)@),
             slot.reset() == reset, reset.fresh(),
+            self.owns_backing(*backing), backing.namespace() != fields.namespace(),
             fields.constant().2 == self.key().0.writer, fields.namespace() != self.namespace(),
         ensures
             final(vs)@.contains(old(vs)@),
             acquired@.0.acquired(self.key().0, final(vs)@), acquired@.0.pin.element().0 == charge.element(),
-            acquired@.0.written() == final(vs)@,
-            acquired@.1.wf(), acquired@.1.domain() == domain,
+            acquired@.0.written() == final(vs)@, acquired@.0.idle(), acquired@.0.backing == self.key().3,
+            acquired@.1.wf(), acquired@.1.domain() == domain, acquired@.1.covered(self.key().3),
             acquired@.1.pending() == 0, acquired@.1.cut().is_none(), acquired@.1.suffix().is_none(),
             acquired@.1.binding().is_none(), acquired@.1.sealed().is_none(), acquired@.1.installed().is_none(),
             {
@@ -238,7 +295,7 @@ impl EpochCount {
                 &&& acquired@.0.pin.element().1 == event.timestamp
                 &&& store_release(prior, after, old(vs)@, final(vs)@, 1, event.timestamp, event.message_view)
             },
-        opens_invariants [self.namespace(), fields.namespace()]
+        opens_invariants [self.namespace(), fields.namespace(), backing.namespace()]
         no_unwind
     )]
     #[allow(
@@ -248,33 +305,38 @@ impl EpochCount {
     pub(super) fn publish(&self) {
         proof_decl! { let tracked acquired; }
         verus_exec_expr! {{
-            open_atomic_invariant!(self.state.borrow().inner() => state => {
-                open_atomic_invariant!(fields.inner() => metadata => {
-                    let tracked mut slot = slot;
-                    let tracked (mut point, mut ledger) = state;
-                    let ghost old = point;
-                    let ghost caller = vs@;
-                    let Ghost(event) = self.atomic.store(1, Ordering::Release, Tracked(vs), Tracked(&mut point));
-                    proof {
-                        let prior = zero.zero.value();
-                        let id = charge.element();
-                        self.model.borrow().current_zero(prior, &ledger, &zero.zero);
-                        zero.point.get_timestamp_loc(old, caller);
-                        publish_region(old, point, ledger.value().region, 1, event.timestamp, caller, event.message_view);
-                        let tracked pending = PendingEpoch::start(
-                            EpochIdentity { key: self.key().0, birth: Some(event.timestamp) }, domain);
-                        FieldsPred::publish_reset(fields.constant(), &mut metadata, &mut slot,
-                            reset, caller, event.message_view, pending.instance(), event.timestamp, domain);
-                        let tracked registry = slot.registered(vs@);
-                        let tracked (Tracked(pin), Tracked(release_right), Tracked(origin)) = self.model.borrow().publish(
-                            id, event.timestamp, event.message_view, prior, charge, slot,
-                            &mut ledger, zero.zero, charge, slot,
-                        );
-                        let tracked lease = EpochLease { pin, release_right, origin, registry, point };
-                        lease.establish_registration();
-                        acquired = (lease, pending, Ghost((old, point, event)));
-                        state = (point, ledger);
-                    }
+            open_atomic_invariant!(backing.inner() => registered => {
+                open_atomic_invariant!(self.state.borrow().inner() => state => {
+                    open_atomic_invariant!(fields.inner() => metadata => {
+                        let tracked mut slot = slot;
+                        let tracked (mut point, mut ledger) = state;
+                        let ghost old = point;
+                        let ghost caller = vs@;
+                        let Ghost(event) = self.atomic.store(1, Ordering::Release, Tracked(vs), Tracked(&mut point));
+                        proof {
+                            let prior = zero.zero.value();
+                            let id = charge.element();
+                            self.model.borrow().current_zero(prior, &ledger, &zero.zero);
+                            zero.point.get_timestamp_loc(old, caller);
+                            publish_region(old, point, ledger.value().region, 1, event.timestamp, caller, event.message_view);
+                            let tracked pending = PendingEpoch::start(
+                                EpochIdentity { key: self.key().0, birth: Some(event.timestamp) }, domain);
+                            FieldsPred::publish_reset(fields.constant(), &mut metadata, &mut slot,
+                                reset, caller, event.message_view, pending.instance(), event.timestamp, domain);
+                            let tracked registry = slot.registered(vs@);
+                            let tracked (Tracked(pin), Tracked(release_right), Tracked(origin)) = self.model.borrow().publish(
+                                id, event.timestamp, event.message_view, prior, charge, slot,
+                                &mut ledger, zero.zero, charge, slot,
+                            );
+                            BackingPred::opened(backing.constant(), &registered);
+                            let ghost key = ChargeKey { epoch: pending.epoch(), pending: pending.instance(), number: id };
+                            let tracked permit = BackingPred::register(&mut registered, key, release_right);
+                            let tracked lease = EpochLease { pin, permit: Some(permit), backing: backing.constant().1, origin, registry, point };
+                            lease.establish_registration();
+                            acquired = (lease, pending, Ghost((old, point, event)));
+                            state = (point, ledger);
+                        }
+                    });
                 });
             });
         }};
@@ -285,15 +347,17 @@ impl EpochCount {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&EpochLease>,
-            Tracked(incoming): Tracked<epoch_charges::slots> -> acquired: Tracked<RetainedEpoch>
-        requires self.wf(), held.acquired(self.key().0, old(vs)@), self.accepts(incoming),
+            Tracked(incoming): Tracked<epoch_charges::slots>, Tracked(backing): Tracked<&BackingInvariant> -> acquired: Tracked<RetainedEpoch>
+        requires self.wf(), held.acquired(self.key().0, old(vs)@), self.accepts(incoming), self.owns_backing(*backing),
         ensures
             final(vs)@.contains(old(vs)@),
             acquired@.0.acquired(self.key().0, final(vs)@),
             acquired@.0.pin.element() == (incoming.element(), held.pin.element().1),
+            acquired@.0.idle(), acquired@.0.backing == self.key().3,
             acquired@.0.written() == held.written(), acquired@.0.origin == held.origin,
+            acquired@.0.registry == held.registry,
             self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(), backing.namespace()]
         no_unwind
     )]
     #[allow(
@@ -303,62 +367,17 @@ impl EpochCount {
     pub(super) fn retain(&self) {
         proof_decl! { let tracked acquired; }
         verus_exec_expr! {{
-            open_atomic_invariant!(self.state.borrow().inner() => state => {
-                let tracked (mut point, ledger) = state;
-                let ghost before = point;
-                let ghost caller = vs@;
-                let (_word, Ghost(update)) = self.atomic.fetch_add_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
-                proof {
-                    let tracked (advanced, retained) =
-                        self.finish_retain((point, ledger), before, held, incoming, _word, caller, vs@, update);
-                    state = advanced;
-                    acquired = retained;
-                }
-            });
-        }};
-        proof_with! { |= Tracked(acquired) }
-        ()
-    }
-
-    #[inline]
-    #[verus_spec(
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<&ReferenceUnits>,
-            Ghost(amount): Ghost<u64>, Tracked(incoming): Tracked<epoch_charges::slots>
-            -> acquired: Tracked<(EpochLifetime, Ghost<RetainEvent>)>
-        requires
-            _refs.wf(), self.wf(), held.acquired(_refs, old(vs)@, amount),
-            held.publication.value().epoch.birth.is_some(), self.key().0 == held.publication.value().epoch.key,
-            _refs.namespace() != self.namespace(), self.accepts(incoming),
-        ensures
-            final(vs)@.contains(old(vs)@), acquired@.0.seen(final(vs)@),
-            acquired@.0.identity() == held.publication.value().epoch,
-            acquired@.0.reset() == held.publication.value().epoch_reset,
-            acquired@.0.charge() == Some(incoming.element()),
-            self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
-        opens_invariants [_refs.namespace(), self.namespace()]
-        no_unwind
-    )]
-    #[allow(
-        clippy::unused_unit,
-        reason = "the proof attaches the retained pin to the unit return"
-    )]
-    pub(super) fn retain_from_record(&self, _refs: &ReferenceCount) {
-        proof_decl! { let tracked acquired; }
-        verus_exec_expr! {{
-            let tracked live = _refs.proof_invariant();
-            open_atomic_invariant!(live.inner() => reference => {
-                let tracked record = _refs.live_record(&reference, held, vs@, amount);
-                let tracked lifetime = record.borrow_epoch(vs@);
-                let tracked pin = lifetime.borrow_pin(vs@);
+            open_atomic_invariant!(backing.inner() => registered => {
                 open_atomic_invariant!(self.state.borrow().inner() => state => {
                     let tracked (mut point, ledger) = state;
                     let ghost before = point;
                     let ghost caller = vs@;
                     let (_word, Ghost(update)) = self.atomic.fetch_add_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
                     proof {
-                        let tracked result = self.finish_retain((point, ledger), before, pin, incoming, _word, caller, vs@, update);
-                        state = result.0;
-                        acquired = (EpochLifetime::counted(result.1.0, self.key().0, vs@), result.1.1);
+                        let tracked (advanced, retained) =
+                            self.finish_retain((point, ledger), before, &mut registered, held, incoming, _word, caller, vs@, update);
+                        state = advanced;
+                        acquired = retained;
                     }
                 });
             });
@@ -368,11 +387,78 @@ impl EpochCount {
     }
 
     #[inline]
+    #[verus_spec(
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(member): Tracked<MemberHandle>,
+            Tracked(incoming): Tracked<epoch_charges::slots>, Tracked(backing): Tracked<&BackingInvariant>
+            -> acquired: Tracked<(EpochLifetime, Ghost<RetainEvent>, ReferenceUnits, MemberHandle)>
+        requires
+            _refs.wf(), self.wf(), member.value().record().is_some(),
+            member.value().record().unwrap().acquired(_refs, old(vs)@, 1),
+            member.key().epoch.birth.is_some(), member.key().epoch.key == self.key().0,
+            _refs.namespace() != self.namespace(), self.accepts(incoming),
+            self.owns_backing(*backing), backing.namespace() != _refs.namespace(),
+            member.instance_id() == backing.constant().1,
+        ensures
+            final(vs)@.contains(old(vs)@), acquired@.0.seen(final(vs)@),
+            acquired@.0.identity() == member.key().epoch,
+            acquired@.0.reset() == acquired@.2.publication.value().epoch_reset,
+            acquired@.0.charge() == Some(incoming.element()),
+            acquired@.0.backing() == Some(self.key().3),
+            acquired@.0.pin().unwrap().permit.is_none(),
+            acquired@.2 == member.value().record().unwrap(), acquired@.2.acquired(_refs, final(vs)@, 1),
+            acquired@.3.key() == member.key(), acquired@.3.instance_id() == member.instance_id(),
+            acquired@.3.value() == MemberMode::Direct(Some(acquired@.0.pin().unwrap().charge_key())),
+            self.retained_by(acquired@.1@, old(vs)@, final(vs)@),
+        opens_invariants [_refs.namespace(), self.namespace(), backing.namespace()]
+        no_unwind
+    )]
+    #[allow(
+        clippy::unused_unit,
+        reason = "the proof attaches the retained pin to the unit return"
+    )]
+    pub(super) fn retain_from_record(&self, _refs: &ReferenceCount) {
+        proof_decl! { let tracked acquired; }
+        verus_exec_expr! {{
+            open_atomic_invariant!(backing.inner() => registered => {
+                let tracked live = _refs.proof_invariant();
+                open_atomic_invariant!(live.inner() => reference => {
+                    proof { BackingPred::opened(backing.constant(), &registered); }
+                    let tracked held = BackingPred::member_record(&registered, &member);
+                    let tracked record = _refs.live_record(&reference, held, vs@, 1);
+                    let tracked lifetime = record.borrow_epoch(vs@);
+                    let tracked pin = lifetime.borrow_pin(vs@);
+                    open_atomic_invariant!(self.state.borrow().inner() => state => {
+                        let tracked (mut point, ledger) = state;
+                        let ghost before = point;
+                        let ghost caller = vs@;
+                        let (_word, Ghost(update)) = self.atomic.fetch_add_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
+                        proof {
+                            let tracked result = self.finish_retain((point, ledger), before, &mut registered, pin, incoming, _word, caller, vs@, update);
+                            state = result.0;
+                            let tracked mut retained = EpochLifetime::counted(result.1.0, self.key().0, vs@);
+                            let tracked permit = retained.replace_permit(None, vs@);
+                            let tracked (unit, promoted) = BackingPred::move_to_direct(&mut registered, member, permit);
+                            unit.forward(_refs, caller, vs@, 1);
+                            acquired = (retained, result.1.1, unit, promoted);
+                        }
+                    });
+                });
+            });
+        }};
+        proof_with! { |= Tracked(acquired) }
+        ()
+    }
+
+    #[inline]
     #[verus_spec(before =>
-        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<EpochLease>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(held): Tracked<EpochLease>, Tracked(backing): Tracked<&BackingInvariant>, Tracked(fields): Tracked<&FieldInvariant>
             -> retired: Tracked<(epoch_charges::slots, Option<(EpochZero, EpochSlot)>,
                 Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
-        requires self.wf(), held.acquired(self.key().0, old(vs)@),
+        requires self.wf(), held.acquired(self.key().0, old(vs)@), held.idle(),
+            self.owns_backing(*backing), held.backing == self.key().3,
+            fields.constant().2 == self.key().0.writer && fields.constant().3 == self.key().0,
+            fields.constant().5 == self.key().3 && !fields.constant().6,
+            fields.namespace() != self.namespace() && fields.namespace() != backing.namespace(),
         ensures
             final(vs)@.contains(old(vs)@), before > 0,
             retired@.0.element() == held.pin.element().0, self.accepts(retired@.0),
@@ -393,50 +479,59 @@ impl EpochCount {
                 &&& update_success(prior, after, old(vs)@, final(vs)@,
                     before, (before - 1) as u64, Ordering::AcqRel, event)
             },
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(), backing.namespace(), fields.namespace()]
         no_unwind
     )]
     pub(super) fn release(&self) -> u64 {
         proof_decl! { let tracked retired; }
         let value = verus_exec_expr! {{
             let value;
-            open_atomic_invariant!(self.state.borrow().inner() => state => {
-                let tracked (mut point, mut ledger) = state;
-                let ghost before = point;
-                let ghost caller = vs@;
-                let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
-                value = word;
-                proof {
-                    let prior = ledger.value();
-                    let pin = held.pin.element();
-                    self.model.borrow().current(pin, held.origin.value(), &ledger, &held.pin, &held.origin);
-                    held.point.get_timestamp_loc(before, caller);
-                    assert(before.hist().contains_timestamp(event.load_timestamp));
-                    assert(before.hist().value(event.load_timestamp) == word);
-                    assert(word != 0);
-                    assert(event.load_timestamp == prior.region.last) by {
-                        if event.load_timestamp < prior.region.last {
-                            assert(before.hist().contains_timestamp(event.load_timestamp + 1));
+            open_atomic_invariant!(backing.inner() => registered => {
+                open_atomic_invariant!(self.state.borrow().inner() => state => {
+                    open_atomic_invariant!(fields.inner() => metadata => {
+                        let tracked (mut point, mut ledger) = state;
+                        let ghost before = point;
+                        let ghost caller = vs@;
+                        let (word, Ghost(event)) = self.atomic.fetch_sub_wrapping(1, Ordering::AcqRel, Tracked(vs), Tracked(&mut point));
+                        value = word;
+                        proof {
+                            let prior = ledger.value();
+                            let pin = held.pin.element();
+                            self.model.borrow().current(pin, held.origin.value(), &ledger, &held.pin, &held.origin);
+                            held.point.get_timestamp_loc(before, caller);
+                            assert(before.hist().contains_timestamp(event.load_timestamp));
+                            assert(before.hist().value(event.load_timestamp) == word);
+                            assert(word != 0);
+                            assert(event.load_timestamp == prior.region.last) by {
+                                if event.load_timestamp < prior.region.last {
+                                    assert(before.hist().contains_timestamp(event.load_timestamp + 1));
+                                }
+                            }
+                            assert(word == prior.charges.len());
+                            let next = wrapping_sub(word, 1);
+                            assert(next == word - 1) by (bit_vector) requires word > 0, next == (word - 1) as u64,;
+                            let region = apply_ref_update(before, point, prior.region, word, next, event);
+                            BackingPred::opened(backing.constant(), &registered);
+                            let tracked right = BackingPred::release(&mut registered, held.permit.tracked_unwrap());
+                            if word == 1 {
+                                let current = prior.slot.unwrap();
+                                let tracked (Tracked(zero), Tracked(charge), Tracked(slot)) =
+                                    self.model.borrow().release_last(pin.0, region, event.store_message_view, &mut ledger, held.pin, right);
+                                assert(slot == current);
+                                slot.forward(prior.publication, vs@);
+                                let tracked writer = slot.writer(vs@);
+                                FieldsPred::agree_retiring_writer(fields.constant(), &metadata, writer);
+                                self.prove_retirable(&ledger, &registered, fields.constant(), &metadata);
+                                retired = (charge, Some((EpochZero { zero, retired: Some(held.origin), point }, slot)),
+                                    Ghost((before, point, event)));
+                            } else {
+                                let tracked charge = self.model.borrow().release_some(pin.0, region, &mut ledger, held.pin, right);
+                                retired = (charge, None, Ghost((before, point, event)));
+                            }
+                            state = (point, ledger);
                         }
-                    }
-                    assert(word == prior.charges.len());
-                    let next = wrapping_sub(word, 1);
-                    assert(next == word - 1) by (bit_vector) requires word > 0, next == (word - 1) as u64,;
-                    let region = apply_ref_update(before, point, prior.region, word, next, event);
-                    if word == 1 {
-                        let current = prior.slot.unwrap();
-                        let tracked (Tracked(zero), Tracked(charge), Tracked(slot)) =
-                            self.model.borrow().release_last(pin.0, region, event.store_message_view, &mut ledger, held.pin, held.release_right);
-                        assert(slot == current);
-                        slot.forward(prior.publication, vs@);
-                        retired = (charge, Some((EpochZero { zero, retired: Some(held.origin), point }, slot)),
-                            Ghost((before, point, event)));
-                    } else {
-                        let tracked charge = self.model.borrow().release_some(pin.0, region, &mut ledger, held.pin, held.release_right);
-                        retired = (charge, None, Ghost((before, point, event)));
-                    }
-                    state = (point, ledger);
-                }
+                    });
+                });
             });
             value
         }};

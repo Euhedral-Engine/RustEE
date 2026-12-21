@@ -40,6 +40,10 @@ pub(super) use super::trusted::epoch_word::{CursorObservation, CursorUser};
 #[cfg(verus_keep_ghost)]
 use super::link::NextLink;
 #[cfg(verus_keep_ghost)]
+use super::trusted::backings::{
+    BackingInvariant, BackingPred, BackingState, MemberId, MemberKey, ReleasedBacking, released_for,
+};
+#[cfg(verus_keep_ghost)]
 use super::trusted::chain::{LinkDirectory, OwnedChain, owns_write, top};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_refs::{EpochIdentity, EpochLease, EpochPublication, EpochZero};
@@ -52,7 +56,7 @@ use super::trusted::epoch_word::{
 use super::trusted::link_model::{LinkOwner, SeenLink, describes_links};
 #[cfg(verus_keep_ghost)]
 use super::trusted::pending::{
-    DrainEntitlement, PendingBinding, PendingEpoch, PendingPop, PendingSeal, PendingSuffix,
+    BackedDrain, BackedPop, PendingBinding, PendingEpoch, PendingSeal, PendingSuffix,
 };
 #[cfg(verus_keep_ghost)]
 use super::trusted::record_fields::FieldStamp;
@@ -107,6 +111,8 @@ impl InvariantPredicate<FieldKey, Fields> for FieldsPred {
             },
             Some(state) => {
                 &&& state.valid(cursor, suffix, reset)
+                &&& state.pending.covered(key.5)
+                &&& reset.birth.is_some() == !key.6
                 &&& reset.live()
                 &&& state.binding.identity == (EpochIdentity { key: key.3, birth: reset.birth })
             },
@@ -157,6 +163,29 @@ impl FieldsPred {
                 state.prove_drained(cursor, suffix, reset);
             }
         }
+    }
+
+    pub(super) proof fn retiring_pending<'a>(key: FieldKey, tracked fields: &'a Fields)
+        -> (tracked pending: &'a PendingEpoch)
+        requires Self::inv(key, *fields), Self::active(*fields).is_some(),
+        ensures
+            pending == Self::active(*fields).unwrap().pending,
+            pending.epoch() == (EpochIdentity { key: key.3, birth: Self::writer(*fields).birth }),
+            pending.wf(), pending.covered(key.5), pending.epoch().birth.is_some() == !key.6,
+    {
+        let tracked (events, (ledger, _)) = &fields.1.1;
+        let tracked state = events.borrow_state(ledger.value().active.unwrap(), ledger);
+        Self::project_retirement(key, *fields);
+        &state.pending
+    }
+
+    pub(super) proof fn agree_retiring_writer(
+        key: FieldKey, tracked fields: &Fields, tracked writer: &EpochWriter,
+    )
+        requires Self::inv(key, *fields), key.2 == writer.id(),
+        ensures Self::writer(*fields) == writer@,
+    {
+        fields.1.0.agree(writer);
     }
 
     pub(super) proof fn present(key: FieldKey, tracked fields: &Fields, tracked at: &epoch_presence::published)
@@ -268,6 +297,7 @@ impl FieldsPred {
             binding.bounded(), chain.valid(binding.directory, binding.origin), binding.cut <= chain.order.len(),
             EpochSegments::accounts_for(binding, EpochLinks::unsplit(chain), pending),
             pending.binding().is_none(), pending.sealed().is_none(), pending.installed().is_none(),
+            pending.covered(key.5), binding.identity.birth.is_some() == !key.6,
             next as u32 == top(chain.order), (next >> 32) as u32 == 0,
             event.store_message_view.contains(binding.origin),
         ensures Self::inv(key, *final(fields)),
@@ -295,10 +325,11 @@ impl FieldsPred {
     #[verifier::rlimit(8)]
     proof fn sample_suffix_effect(
         key: FieldKey, tracked fields: &mut Fields, prior: AtomicPointsTo<u32>, word: u32, event: UpdateData,
-        tracked observed: &CursorObservation, tracked drain: Option<DrainEntitlement>,
+        tracked registered: &mut BackingState, tracked observed: &CursorObservation, tracked drain: Option<BackedDrain>,
         tracked invalid: Option<SuffixWalk>, links: Seq<NextLink>, read_view: ThreadView, view: ThreadView,
-    ) -> (tracked output: (Option<PendingSuffix>, Option<OwnedChain>, Option<DrainEntitlement>))
+    ) -> (tracked output: (Option<PendingSuffix>, Option<OwnedChain>, Option<BackedDrain>, Option<ReleasedBacking>))
         requires
+            BackingPred::well_formed(*old(registered), key.5),
             Self::inv(key, ((old(fields).0.0, prior), old(fields).1)),
             Self::active(*old(fields)).is_some(),
             event.load_timestamp == epoch_last(prior),
@@ -316,9 +347,11 @@ impl FieldsPred {
             read_view.contains(observed.binding.value().origin), view.contains(read_view),
             describes_links(observed.binding.value().directory, links), observed.binding.value().limit == links.len(),
             drain.is_some() ==> {
-                let ticket = drain.unwrap();
+                let (ticket, handle) = drain.unwrap();
                 &&& ticket.epoch() == (EpochIdentity { key: key.3, birth: old(fields).1.0@.birth })
                 &&& ticket.instance() == observed.binding.instance_id()
+                &&& handle.instance_id() == key.5
+                &&& handle.key() == (MemberKey { epoch: ticket.epoch(), pending: ticket.instance(), member: MemberId::Drain })
                 &&& Some(ticket.domain()) == old(fields).1.0@.domain
             },
             invalid.is_some() ==> {
@@ -327,6 +360,9 @@ impl FieldsPred {
                 &&& walk.slot() >= links.len()
             },
         ensures
+            BackingPred::well_formed(*final(registered), key.5), final(registered).0 == old(registered).0,
+            output.3.is_some() == output.1.is_some(),
+            output.3.is_some() ==> released_for(output.3.unwrap(), drain.unwrap().1),
             Self::inv(key, *final(fields)),
             invalid.is_some() ==> word != INIT,
             output.0.is_some() == (word != INIT),
@@ -340,7 +376,7 @@ impl FieldsPred {
             output.1.is_some() ==> {
                 let chain = output.1.unwrap();
                 &&& top(chain.order) == word
-                &&& chain.order.len() == drain.unwrap().cut()
+                &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.valid(observed.binding.value().directory, view)
             },
             output.2 == if word == INIT { drain } else { None },
@@ -360,9 +396,10 @@ impl FieldsPred {
         let tracked state = EpochSegments::advance_suffix(
             old, links, pending, notices, reset, cursor, prior, after, word, event,
         );
-        let tracked (state, witness, owner, entitlement) = state.checkout_suffix(drain, view, cursor, after, reset);
+        let tracked (state, witness, owner, entitlement, released) =
+            state.checkout_suffix(drain, view, registered, key.5, cursor, after, reset);
         events.put(state, ledger, state);
-        (witness, owner, entitlement)
+        (witness, owner, entitlement, released)
     }
 
     #[verifier::rlimit(7)]
@@ -448,18 +485,25 @@ impl FieldsPred {
     #[verifier::rlimit(8)]
     proof fn checkout_suffix(
         key: FieldKey, tracked fields: &mut Fields, tracked observed: &CursorObservation,
-        tracked drain: Option<DrainEntitlement>, slot: u32, view: ThreadView,
-    ) -> (tracked output: (PendingSuffix, Option<OwnedChain>))
+        tracked registered: &mut BackingState,
+        tracked drain: Option<BackedDrain>, slot: u32, view: ThreadView,
+    ) -> (tracked output: (PendingSuffix, Option<OwnedChain>, Option<ReleasedBacking>))
         requires
+            BackingPred::well_formed(*old(registered), key.5),
             Self::inv(key, *old(fields)), Self::suffix_known(*old(fields), *observed, slot),
             view.contains(observed.binding.value().origin),
             drain.is_some() ==> {
-                let ticket = drain.unwrap();
+                let (ticket, handle) = drain.unwrap();
                 &&& ticket.epoch() == (EpochIdentity { key: key.3, birth: old(fields).1.0@.birth })
                 &&& ticket.instance() == observed.binding.instance_id()
+                &&& handle.instance_id() == key.5
+                &&& handle.key() == (MemberKey { epoch: ticket.epoch(), pending: ticket.instance(), member: MemberId::Drain })
                 &&& Some(ticket.domain()) == old(fields).1.0@.domain
             },
         ensures
+            BackingPred::well_formed(*final(registered), key.5), final(registered).0 == old(registered).0,
+            output.2.is_some() == output.1.is_some(),
+            output.2.is_some() ==> released_for(output.2.unwrap(), drain.unwrap().1),
             Self::inv(key, *final(fields)),
             output.0.value().1 == slot,
             output.0.value().0 == Self::active(*old(fields)).unwrap().links.installed().unwrap().timestamp,
@@ -468,7 +512,7 @@ impl FieldsPred {
             output.1.is_some() ==> {
                 let chain = output.1.unwrap();
                 &&& top(chain.order) == slot
-                &&& chain.order.len() == drain.unwrap().cut()
+                &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.valid(observed.binding.value().directory, view)
             },
     {
@@ -477,9 +521,10 @@ impl FieldsPred {
         let tracked (events, (ledger, _)) = &mut fields.1.1;
         let tracked state = events.take(ledger.value().active.unwrap(), ledger);
         state.facts(cursor, suffix, reset);
-        let tracked (state, witness, owners, _) = state.checkout_suffix(drain, view, cursor, suffix, reset);
+        let tracked (state, witness, owners, _, released) =
+            state.checkout_suffix(drain, view, registered, key.5, cursor, suffix, reset);
         events.put(state, ledger, state);
-        (witness.tracked_unwrap(), owners)
+        (witness.tracked_unwrap(), owners, released)
     }
 
     pub(super) proof fn publish_reset(
@@ -511,7 +556,8 @@ impl Epoch {
         &&& self.refs.wf() && self.key().is_epoch
         &&& self.ref_count().namespace() != self.namespace()
         &&& key.0 == self.cursor.loc() && key.1 == self.suffix.loc()
-        &&& key.2 == self.key().writer && key.3 == self.key()
+        &&& key.2 == self.key().writer && key.3 == self.key() && key.5 == self.ref_count().key().3
+        &&& key.6 == self.permanent()
         &&& self.permanent@.is_some() ==> self.permanent@.unwrap().id() == key.2
     }
 
@@ -576,6 +622,7 @@ impl Epoch {
             fields.constant().0 == self.cursor_loc(), fields.constant().1 == self.suffix_loc(),
             fields.constant().2 == self.key().writer, fields.constant().3 == self.key(),
             fields.constant().4 == self.presence_id(),
+            fields.constant().5 == self.ref_count().key().3, fields.constant().6 == self.permanent(),
     {
         self.fields.borrow()
     }
@@ -640,14 +687,14 @@ impl Epoch {
 }
 
 pub(super) closed spec fn directory(
-    epochs: Seq<Epoch>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, budget: InstanceId, limit: int,
+    epochs: Seq<Epoch>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int, budget: InstanceId, limit: int, backing: InstanceId,
 ) -> bool {
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < epochs.len()
     &&& forall|id: nat| #[trigger] keys.dom().contains(id) ==> {
         let epoch = epochs[id as int];
         &&& epoch.wf() && !epoch.permanent()
         &&& epoch.namespace() == ns && epoch.ref_count().namespace() == refs_ns
-        &&& epoch.ref_count().key().1 == budget && epoch.ref_count().key().2 == limit
+        &&& epoch.ref_count().key().1 == budget && epoch.ref_count().key().2 == limit && epoch.ref_count().key().3 == backing
         &&& keys[id] == epoch.key()
     }
 }
@@ -669,13 +716,13 @@ impl Epoch {
     #[inline]
     #[verus_spec(epoch =>
         with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>,
-            Ghost(limit): Ghost<int>, Ghost(permanent): Ghost<bool>, Ghost(registry): Ghost<InstanceId>,
+            Ghost(limit): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Ghost(permanent): Ghost<bool>, Ghost(registry): Ghost<InstanceId>,
             Ghost(index): Ghost<usize>, Ghost(domain): Ghost<(LinkDirectory, u32)>, Tracked(initial): Tracked<ViewSeen>
             -> created: Tracked<(Option<VacantEpoch>, ViewSeen, Option<PendingEpoch>)>
         requires ns != refs_ns, 0 <= limit <= u64::MAX,
         ensures
             epoch.wf(), epoch.namespace() == ns, epoch.ref_count().namespace() == refs_ns,
-            epoch.ref_count().key().1 == budget, epoch.ref_count().key().2 == limit, epoch.permanent() == permanent,
+            epoch.ref_count().key().1 == budget, epoch.ref_count().key().2 == limit, epoch.ref_count().key().3 == backing, epoch.permanent() == permanent,
             epoch.key().registry == registry, epoch.key().index == index, epoch.key().is_epoch,
             created@.1@.contains(initial@),
             created@.0.is_some() == !permanent, created@.2.is_some() == permanent,
@@ -685,6 +732,7 @@ impl Epoch {
                 &&& pending.wf() && pending.epoch() == (EpochIdentity { key: epoch.key(), birth: None })
                 &&& pending.instance() == epoch.access_pending_id(EpochAccess::Permanent).unwrap()
                 &&& pending.domain() == domain && epoch.access_domain(EpochAccess::Permanent) == Some(domain)
+                &&& pending.covered(backing)
                 &&& pending.pending() == 0 && pending.cut().is_none() && pending.suffix().is_none()
                 &&& pending.binding().is_none() && pending.sealed().is_none() && pending.installed().is_none()
             } else {
@@ -700,7 +748,7 @@ impl Epoch {
             let tracked (mut authority, mut writer) = GhostVarAuth::<EpochReset>::new(arbitrary());
         }
         let refs = {
-            proof_with! { Ghost(refs_ns), Ghost(budget), Ghost(limit), Ghost(writer.id()), Ghost(registry), Ghost(index), Tracked(initial) => Tracked(counted) }
+            proof_with! { Ghost(refs_ns), Ghost(budget), Ghost(limit), Ghost(backing), Ghost(writer.id()), Ghost(registry), Ghost(index), Tracked(initial) => Tracked(counted) }
             EpochCount::new()
         };
         let epoch = verus_exec_expr! {{
@@ -736,7 +784,7 @@ impl Epoch {
             let tracked (Tracked(events), Tracked(live), _) = epoch_presence::Instance::initialize(cursor_at, Map::tracked_empty());
             let tracked tracked_presence = (events, (live, None));
             let tracked fields = FieldInvariant::new(
-                (cursor.loc(), suffix.loc(), writer.id(), refs.key().0, events.id()),
+                (cursor.loc(), suffix.loc(), writer.id(), refs.key().0, events.id(), backing, permanent),
                 ((cursor_point, suffix_point), (authority, tracked_presence)),
                 ns,
             );
@@ -757,7 +805,7 @@ impl Epoch {
     }
 
     #[verus_spec(result =>
-        with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(bitmap_ns): Ghost<int>, Tracked(initial): Tracked<ViewSeen>
+        with Ghost(ns): Ghost<int>, Ghost(refs_ns): Ghost<int>, Ghost(budget): Ghost<InstanceId>, Ghost(bitmap_ns): Ghost<int>, Ghost(backing): Ghost<InstanceId>, Tracked(initial): Tracked<ViewSeen>
             -> installed: Tracked<(ViewSeen, Option<IdStart::unstarted>)>
         requires ns != refs_ns,
         ensures
@@ -767,7 +815,7 @@ impl Epoch {
                 let (epochs, ids) = result.unwrap();
                 &&& epochs@.len() == count
                 &&& ids.wf() && ids.capacity() == count && ids.namespace() == bitmap_ns
-                &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int)
+                &&& directory(epochs@, ids.keys(), ns, refs_ns, budget, count as int, backing)
                 &&& installed@.1.unwrap().instance_id() == ids.start_id()
             },
     )]
@@ -789,7 +837,7 @@ impl Epoch {
         let mut index = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
-                index <= count, epochs@.len() == index, directory(epochs@, keys, ns, refs_ns, budget, count as int),
+                index <= count, epochs@.len() == index, directory(epochs@, keys, ns, refs_ns, budget, count as int, backing),
                 ns != refs_ns,
                 super::free_ids::pending_zeroes(keys, zeroes, 0, count, view@),
                 view@.contains(initial@),
@@ -799,7 +847,7 @@ impl Epoch {
         while index < count {
             proof_decl! { let ghost old_epochs = epochs@; let tracked created; }
             let epoch = {
-                proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(budget), Ghost(count as int), Ghost(false), Ghost(startup.id()), Ghost(index), Ghost(arbitrary::<(LinkDirectory, u32)>()), Tracked(view) => Tracked(created) }
+                proof_with! { Ghost(ns), Ghost(refs_ns), Ghost(budget), Ghost(count as int), Ghost(backing), Ghost(false), Ghost(startup.id()), Ghost(index), Ghost(arbitrary::<(LinkDirectory, u32)>()), Tracked(view) => Tracked(created) }
                 Self::new()
             };
             proof_decl! { let ghost key = epoch.key(); }
@@ -820,7 +868,7 @@ impl Epoch {
                     &&& epoch.wf() && !epoch.permanent()
                     &&& epoch.namespace() == ns
                     &&& epoch.ref_count().namespace() == refs_ns
-                    &&& epoch.ref_count().key().1 == budget && epoch.ref_count().key().2 == count as int
+                    &&& epoch.ref_count().key().1 == budget && epoch.ref_count().key().2 == count as int && epoch.ref_count().key().3 == backing
                     &&& keys[id] == epoch.key()
                 } by {
                     if id != index {
@@ -866,26 +914,27 @@ impl Epoch {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacancy): Tracked<VacantEpoch>,
             Tracked(bit): Tracked<IdLease>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(charge): Tracked<epoch_charges::slots>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
-            Ghost(domain): Ghost<(LinkDirectory, u32)> -> published: Tracked<(EpochLease, PendingEpoch)>
+            Ghost(domain): Ghost<(LinkDirectory, u32)>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(EpochLease, PendingEpoch)>
         requires
-            self.wf(), self.vacant(vacancy.zero, vacancy.writer, old(vs)@), vacancy.ready_at(self.key(), old(vs)@),
+            self.wf(), self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(), self.vacant(vacancy.zero, vacancy.writer, old(vs)@), vacancy.ready_at(self.key(), old(vs)@),
             ids.wf(), ids.started(*ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().is_epoch, self.ref_count().accepts(charge),
         ensures
             final(vs)@.contains(old(vs)@),
-            published@.0.acquired(self.key(), final(vs)@),
+            published@.0.acquired(self.key(), final(vs)@), published@.0.idle(),
+            published@.0.backing == self.ref_count().key().3,
             published@.0.pin.element().0 == charge.element(),
             published@.0.written() == final(vs)@,
             published@.0.origin.value().reset.initialized(),
             published@.0.origin.value().reset.cursor.last > vacancy.writer@.cursor.last,
             published@.0.origin.value().reset.suffix.last > vacancy.writer@.suffix.last,
-            published@.1.wf(), published@.1.domain() == domain,
+            published@.1.wf(), published@.1.domain() == domain, published@.1.covered(self.ref_count().key().3),
             published@.1.epoch() == (EpochIdentity { key: self.key(), birth: Some(published@.0.pin.element().1) }),
             published@.0.origin.value().reset.pending == Some(published@.1.instance()),
             published@.0.origin.value().reset.domain == Some(domain),
             published@.1.pending() == 0 && published@.1.cut().is_none() && published@.1.suffix().is_none(),
             published@.1.binding().is_none(), published@.1.sealed().is_none(), published@.1.installed().is_none(),
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
     #[allow(
@@ -898,13 +947,13 @@ impl Epoch {
             let tracked counts;
             let ghost reset;
         }
-        proof_with! { Tracked(&mut *vs), Tracked(&zero), Tracked(&mut writer) => Ghost(reset) }
+        proof_with! { Tracked(&mut *vs), Tracked(&zero), Tracked(&mut writer), Tracked(backing) => Ghost(reset) }
         self.reset();
         proof_decl! {
             let tracked slot = EpochSlot::claim(ids, id, bit, writer, ready.clone(), self.key(), vs@);
         }
         proof_with! { Tracked(vs), Tracked(zero), Tracked(charge), Tracked(slot),
-        Tracked(self.fields.borrow()), Ghost(reset), Ghost(domain) => Tracked(counts) }
+        Tracked(self.fields.borrow()), Tracked(backing), Ghost(reset), Ghost(domain) => Tracked(counts) }
         self.refs.publish();
         proof_decl! { let tracked (pin, pending, _) = counts; }
         proof_with! { |= Tracked((pin, pending)) }
@@ -914,9 +963,11 @@ impl Epoch {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(lease): Tracked<EpochLease>,
-            Tracked(ready): Tracked<&IdStart::ready> -> retired: Tracked<EpochRetirement>
+            Tracked(ready): Tracked<&IdStart::ready>, Tracked(backing): Tracked<&BackingInvariant> -> retired: Tracked<EpochRetirement>
         requires
-            self.wf(), !self.permanent(), lease.acquired(self.key(), old(vs)@),
+            self.wf(), !self.permanent(), lease.acquired(self.key(), old(vs)@), lease.idle(),
+            self.ref_count().owns_backing(*backing), lease.backing == self.ref_count().key().3,
+            backing.namespace() != self.namespace(),
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures
@@ -938,7 +989,7 @@ impl Epoch {
             let ghost mut returned = None;
         }
         let before = {
-            proof_with! { Tracked(&mut *vs), Tracked(lease) => Tracked(dropped) }
+            proof_with! { Tracked(&mut *vs), Tracked(lease), Tracked(backing), Tracked(self.fields.borrow()) => Tracked(dropped) }
             self.refs.release()
         };
         debug_assert!(before > 0);
@@ -969,6 +1020,7 @@ impl Epoch {
         requires
             self.wf(), !self.permanent(), slot.key() == self.key(), slot.ready(old(vs)@), slot.reset().live(),
             zero.acquired(self.key().refs, old(vs)@),
+            zero.retired.is_some(), zero.retired.unwrap().value().associates(slot),
             ids.wf(), ids.started(*ready), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == self.key(), self.key().index == id, self.key().registry == ids.start_id(),
         ensures final(vs)@.contains(old(vs)@), ids.released(id, released@, old(vs)@, final(vs)@),
@@ -992,8 +1044,9 @@ impl Epoch {
     #[inline]
     #[verus_spec(
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(zero): Tracked<&EpochZero>,
-            Tracked(writer): Tracked<&mut EpochWriter> -> reset: Ghost<EpochReset>
+            Tracked(writer): Tracked<&mut EpochWriter>, Tracked(backing): Tracked<&BackingInvariant> -> reset: Ghost<EpochReset>
         requires self.wf(), self.vacant(*zero, *old(writer), old(vs)@), old(writer)@.live(),
+            self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(),
         ensures
             final(vs)@.contains(old(vs)@), self.vacant(*zero, *final(writer), final(vs)@),
             final(writer)@.cursor.point.hist().value(final(writer)@.cursor.last) == INIT as u64,
@@ -1001,7 +1054,7 @@ impl Epoch {
             final(writer)@.cursor.last > old(writer)@.cursor.last,
             final(writer)@.suffix.last > old(writer)@.suffix.last,
             final(writer)@.fresh(), final(writer)@ == reset@,
-        opens_invariants [self.namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
     #[allow(
@@ -1012,31 +1065,40 @@ impl Epoch {
         let initial_cursor = INIT as u64;
         proof_decl! { let ghost incoming = vs@; let ghost reset; }
         verus_exec_expr! {{
-            open_atomic_invariant!(self.fields.borrow().inner() => state => {
-                let ghost departing = state;
-                let tracked ((mut cursor, other), (mut authority, (events, (mut live, _)))) = state;
-                let ghost entered = vs@;
-                let ghost before = cursor;
-                let Ghost(step) = self.cursor.store(initial_cursor, Ordering::Relaxed, Tracked(vs), Tracked(&mut cursor));
-                proof {
-                    authority.agree(writer);
-                    let previous = writer@;
-                    let region = EpochRegion { first: previous.cursor.last, last: epoch_last(before) };
-                    previous.cursor.point.get_timestamp_loc(before, entered);
-                    let next = reset_epoch_word(before, cursor, region, initial_cursor, step.timestamp, entered, step.message_view);
-                    let reset = EpochReset { cursor: FieldStamp { point: cursor, last: next.first },
-                        cursor_fresh: true, pending: None, birth: None, domain: None, ..previous };
-                    previous.forward(entered, vs@);
-                    authority.update(writer, reset);
-                    assert(writer@.cursor.point.hist().value(writer@.cursor.last) == INIT as u64);
-                    if FieldsPred::retirable(departing) && live.value().active.is_some() {
-                        FieldsPred::project_retirement(self.fields@.constant(), departing);
-                        let tracked _empty = events.retire_empty(next.first, live.value().active.unwrap(), &mut live);
-                    } else {
-                        events.reset(next.first, &mut live);
-                    }
-                    state = ((cursor, other), (authority, (events, (live, None))));
-                }
+            let tracked count_inv = self.refs.proof_invariant();
+            open_atomic_invariant!(backing.inner() => registered => {
+                open_atomic_invariant!(count_inv.inner() => count => {
+                    open_atomic_invariant!(self.fields.borrow().inner() => state => {
+                        proof {
+                            self.refs.vacant_state(&count, zero);
+                            self.refs.prove_retirable(&count.1, &registered, self.fields@.constant(), &state);
+                        }
+                        let ghost departing = state;
+                        let tracked ((mut cursor, other), (mut authority, (events, (mut live, _)))) = state;
+                        let ghost entered = vs@;
+                        let ghost before = cursor;
+                        let Ghost(step) = self.cursor.store(initial_cursor, Ordering::Relaxed, Tracked(vs), Tracked(&mut cursor));
+                        proof {
+                            authority.agree(writer);
+                            let previous = writer@;
+                            let region = EpochRegion { first: previous.cursor.last, last: epoch_last(before) };
+                            previous.cursor.point.get_timestamp_loc(before, entered);
+                            let next = reset_epoch_word(before, cursor, region, initial_cursor, step.timestamp, entered, step.message_view);
+                            let reset = EpochReset { cursor: FieldStamp { point: cursor, last: next.first },
+                                cursor_fresh: true, pending: None, birth: None, domain: None, ..previous };
+                            previous.forward(entered, vs@);
+                            authority.update(writer, reset);
+                            assert(writer@.cursor.point.hist().value(writer@.cursor.last) == INIT as u64);
+                            if live.value().active.is_some() {
+                                FieldsPred::project_retirement(self.fields@.constant(), departing);
+                                let tracked _empty = events.retire_empty(next.first, live.value().active.unwrap(), &mut live);
+                            } else {
+                                events.reset(next.first, &mut live);
+                            }
+                            state = ((cursor, other), (authority, (events, (live, None))));
+                        }
+                    });
+                });
             });
             let ghost initialized_cursor = writer@.cursor;
             open_atomic_invariant!(self.fields.borrow().inner() => state => {
@@ -1114,35 +1176,12 @@ impl Epoch {
                         advance_epoch_word(before, words.0, region, word | mask, event);
                         assert(ledger.value().active.is_some());
                         let tracked state = events.take(ledger.value().active.unwrap(), &mut ledger);
-                        let old = state;
-                        old.facts(before, words.1, reset);
-                        old.read_cursor(before, words.1, reset, event.load_timestamp);
-                        let tracked EpochSegments { links, mut pending, mut notices, .. } = state;
-                        let ghost seal = mask != 0 && old.seal.is_none();
-                        assert(word == before.hist().value(event.load_timestamp));
-                        links.front_bound(old.binding);
-                        match *user {
-                            CursorUser::Pop(pop) => pending.observe_pop(pop),
-                            CursorUser::Drain(drain) => {
-                                pending.observe_drain(drain);
-                                assert(old.binding.cut == drain.cut());
-                                if seal {
-                                    notices.seal = Some(pending.seal(at, links.front()));
-                                }
-                            },
-                        }
-                        let previously_sealed = old.seal.is_some();
-                        let cut = old.binding.cut;
-                        assert((word | mask) as u32 == word as u32) by (bit_vector)
-                            requires mask == 0 || mask == (cut as u64) << 32,;
-                        assert(((word | mask) >> 32) as u32 == if seal || previously_sealed { cut } else { 0 }) by (bit_vector)
-                            requires
-                                (word >> 32) as u32 == if previously_sealed { cut } else { 0 },
-                                mask == 0 || mask == (cut as u64) << 32,
-                                seal == (mask != 0 && !previously_sealed),
-                            ;
-                        let tracked state = EpochSegments::advance_cursor(
-                            old, reset, before, words.0, words.1, word | mask, event, seal, links, pending, notices,
+                        state.facts(before, words.1, reset);
+                        assert(state.binding.identity == self.access_identity(*access));
+                        assert(Some(state.binding.pending) == self.access_pending_id(*access));
+                        assert(Some((state.binding.directory, state.binding.limit)) == self.access_domain(*access));
+                        let tracked state = state.apply_cursor_mask(
+                            user, field_inv.constant().5, reset, before, words.0, words.1, word, mask, order, event,
                         );
                         events.put(state, &mut ledger, state);
                         fields = (words, (authority, (events, (ledger, present))));
@@ -1160,16 +1199,19 @@ impl Epoch {
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&EpochAccess>,
-            Tracked(pop): Tracked<PendingPop>, Tracked(observed): Tracked<&CursorObservation>,
+            Tracked(pop): Tracked<BackedPop>, Tracked(observed): Tracked<&CursorObservation>,
             Tracked(successor): Tracked<SeenLink>, Ghost(read_view): Ghost<ThreadView>,
-            Tracked(installed): Tracked<Option<&PendingSuffix>>
-            -> effect: Tracked<(Option<PendingPop>, Option<LinkOwner>, Option<CursorObservation>,
-                Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>)>
+            Tracked(installed): Tracked<Option<&PendingSuffix>>, Tracked(backing): Tracked<&BackingInvariant>
+            -> effect: Tracked<(Option<BackedPop>, Option<LinkOwner>, Option<CursorObservation>,
+                Ghost<(AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData)>, Option<ReleasedBacking>)>
         requires
+            self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(),
             self.wf(), self.can_access(*access, old(vs)@), self.cursor_published(*access, old(vs)@),
             observed.ready(self, *access, read_view), observed.word == expected, old(vs)@.contains(read_view),
-            pop.epoch() == self.access_identity(*access), Some(pop.instance()) == self.access_pending_id(*access),
-            Some(pop.domain()) == self.access_domain(*access),
+            pop.0.epoch() == self.access_identity(*access), Some(pop.0.instance()) == self.access_pending_id(*access),
+            Some(pop.0.domain()) == self.access_domain(*access),
+            pop.1.instance_id() == backing.constant().1,
+            pop.1.key() == (MemberKey { epoch: pop.0.epoch(), pending: pop.0.instance(), member: MemberId::Pop(pop.0.id()) }),
             installed.is_some() == ((expected >> 32) as u32 > 0),
             installed.is_some() ==> installed.unwrap().instance_id() == observed.binding.instance_id(),
             observed.binding.value().directory.dom().contains(expected as u32 as nat),
@@ -1193,74 +1235,78 @@ impl Epoch {
                         &&& before.hist().is_max_timestamp(event.load_timestamp)
                         &&& after.hist().is_max_timestamp(event.load_timestamp + 1)
                         &&& update_success(before, after, old(vs)@, final(vs)@, expected, next, Ordering::AcqRel, event)
-                        &&& effect@.0.is_none() && effect@.1.is_some() && effect@.2.is_none()
+                        &&& effect@.0.is_none() && effect@.1.is_some() && effect@.2.is_none() && effect@.4.is_some()
+                        &&& released_for(effect@.4.unwrap(), pop.1)
                         &&& owns_write(observed.binding.value().directory, expected as u32 as nat,
                             effect@.1.unwrap(), final(vs)@)
                     },
                     Err(actual) => {
                         &&& actual != expected && before == after
                         &&& update_fail(before, after, old(vs)@, final(vs)@, actual, Ordering::Acquire, event)
-                        &&& effect@.0 == Some(pop) && effect@.1.is_none() && effect@.2.is_some()
+                        &&& effect@.0 == Some(pop) && effect@.1.is_none() && effect@.2.is_some() && effect@.4.is_none()
                         &&& effect@.2.unwrap().ready(self, *access, final(vs)@)
                         &&& effect@.2.unwrap().word == actual
                         &&& effect@.2.unwrap().binding.value() == observed.binding.value()
                     },
                 }
             },
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
     pub(super) fn compare_cursor(&self, expected: u64, next: u64) -> Result<u64, u64> {
         proof_decl! { let tracked effect; }
         let value = verus_exec_expr! {{
             let value;
-            let tracked count = self.refs.proof_invariant();
-            open_atomic_invariant!(count.inner() => refs => {
-                let ghost caller = vs@;
-                let tracked writer = self.live_writer(&refs, access, caller);
-                let tracked field_inv = self.fields_invariant();
-                open_atomic_invariant!(field_inv.inner() => fields => {
-                    proof {
-                        fields.1.0.agree(writer);
-                        FieldsPred::present(field_inv.constant(), &fields, &observed.present);
-                    }
-                    let tracked (mut words, (authority, (events, (mut ledger, present)))) = fields;
-                    let ghost before = words.0;
-                    let (result, Ghost(event)) = self.cursor.compare_exchange(
-                        expected, next, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut words.0),
-                    );
-                    value = result;
-                    proof {
-                        let reset = writer@;
-                        let old = ledger.value().active.unwrap();
-                        old.facts(before, words.1, reset);
-                        let region = EpochRegion { first: reset.cursor.last, last: epoch_last(before) };
-                        reset.cursor.point.get_timestamp_loc(before, caller);
-                        self.keep_cursor_publication(*access, caller, vs@);
-                        assert(before.hist().contains_timestamp(event.load_timestamp));
-                        assert(old.published <= event.load_timestamp);
-                        old.read_cursor(before, words.1, reset, event.load_timestamp);
-                        if result.is_ok() {
-                            advance_epoch_word(before, words.0, region, next, event);
-                            let tracked state = events.take(ledger.value().active.unwrap(), &mut ledger);
-                            let tracked (state, owned) = state.complete_pop(
-                                observed, pop, successor, installed, read_view, vs@, reset,
-                                before, words.0, words.1, event, next,
-                            );
-                            events.put(state, &mut ledger, state);
-                            fields = (words, (authority, (events, (ledger, present))));
-                            effect = (None, Some(owned), None, Ghost((before, words.0, event)));
-                        } else {
-                            let tracked state = events.borrow_state(ledger.value().active.unwrap(), &ledger);
-                            state.pending.observe_pop(&pop);
-                            state.pending.agree_binding(&observed.binding);
-                            fields = (words, (authority, (events, (ledger, present))));
-                            let tracked read = FieldsPred::observe_cursor(
-                                field_inv.constant(), &fields, self, access, event.load_timestamp, vs@,
-                            );
-                            effect = (Some(pop), None, Some(read), Ghost((before, words.0, event)));
+            open_atomic_invariant!(backing.inner() => registered => {
+                let tracked count = self.refs.proof_invariant();
+                open_atomic_invariant!(count.inner() => refs => {
+                    let ghost caller = vs@;
+                    let tracked writer = self.live_writer(&refs, access, caller);
+                    let tracked field_inv = self.fields_invariant();
+                    open_atomic_invariant!(field_inv.inner() => fields => {
+                        proof {
+                            fields.1.0.agree(writer);
+                            FieldsPred::present(field_inv.constant(), &fields, &observed.present);
                         }
-                    }
+                        let tracked (mut words, (authority, (events, (mut ledger, present)))) = fields;
+                        let ghost before = words.0;
+                        let (result, Ghost(event)) = self.cursor.compare_exchange(
+                            expected, next, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut words.0),
+                        );
+                        value = result;
+                        proof {
+                            let reset = writer@;
+                            let old = ledger.value().active.unwrap();
+                            old.facts(before, words.1, reset);
+                            let region = EpochRegion { first: reset.cursor.last, last: epoch_last(before) };
+                            reset.cursor.point.get_timestamp_loc(before, caller);
+                            self.keep_cursor_publication(*access, caller, vs@);
+                            assert(before.hist().contains_timestamp(event.load_timestamp));
+                            assert(old.published <= event.load_timestamp);
+                            old.read_cursor(before, words.1, reset, event.load_timestamp);
+                            if result.is_ok() {
+                                advance_epoch_word(before, words.0, region, next, event);
+                                let tracked state = events.take(ledger.value().active.unwrap(), &mut ledger);
+                                BackingPred::opened(backing.constant(), &registered);
+                                let tracked (state, owned, released) = state.complete_pop(
+                                    observed, pop.0, &mut registered, backing.constant().1, pop.1, successor, installed, read_view, vs@, reset,
+                                    before, words.0, words.1, event, next,
+                                );
+                                events.put(state, &mut ledger, state);
+                                fields = (words, (authority, (events, (ledger, present))));
+                                effect = (None, Some(owned), None, Ghost((before, words.0, event)), Some(released));
+                            } else {
+                                let tracked state = events.borrow_state(ledger.value().active.unwrap(), &ledger);
+                                state.pending.observe_pop(&pop.0);
+                                state.pending.agree_binding(&observed.binding);
+                                fields = (words, (authority, (events, (ledger, present))));
+                                let tracked read = FieldsPred::observe_cursor(
+                                    field_inv.constant(), &fields, self, access, event.load_timestamp, vs@,
+                                );
+                                effect = (Some(pop), None, Some(read), Ghost((before, words.0, event)), None);
+                            }
+                        }
+                    });
                 });
             });
             value
@@ -1272,21 +1318,24 @@ impl Epoch {
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&EpochAccess>,
-            Tracked(observed): Tracked<&CursorObservation>, Tracked(drain): Tracked<Option<DrainEntitlement>>,
+            Tracked(observed): Tracked<&CursorObservation>, Tracked(drain): Tracked<Option<BackedDrain>>,
             Tracked(invalid): Tracked<Option<SuffixWalk>>, Ghost(links): Ghost<Seq<NextLink>>,
-            Ghost(read_view): Ghost<ThreadView>
-            -> output: Tracked<(Option<PendingSuffix>, Option<OwnedChain>, Option<DrainEntitlement>,
-                Ghost<(AtomicPointsTo<u32>, AtomicPointsTo<u32>, UpdateData)>)>
+            Ghost(read_view): Ghost<ThreadView>, Tracked(backing): Tracked<&BackingInvariant>
+            -> output: Tracked<(Option<PendingSuffix>, Option<OwnedChain>, Option<BackedDrain>,
+                Ghost<(AtomicPointsTo<u32>, AtomicPointsTo<u32>, UpdateData)>, Option<ReleasedBacking>)>
         requires
+            self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(),
             self.wf(), self.can_access(*access, old(vs)@),
             observed.ready(self, *access, read_view), old(vs)@.contains(read_view),
             (observed.word >> 32) as u32 > 0,
             order == Ordering::Acquire || order == Ordering::AcqRel,
             describes_links(observed.binding.value().directory, links), observed.binding.value().limit == links.len(),
             drain.is_some() ==> {
-                let ticket = drain.unwrap();
+                let (ticket, handle) = drain.unwrap();
                 &&& ticket.epoch() == self.access_identity(*access)
                 &&& ticket.instance() == observed.binding.instance_id()
+                &&& handle.instance_id() == backing.constant().1
+                &&& handle.key() == (MemberKey { epoch: ticket.epoch(), pending: ticket.instance(), member: MemberId::Drain })
                 &&& Some(ticket.domain()) == self.access_domain(*access)
             },
             invalid.is_some() ==> {
@@ -1313,49 +1362,54 @@ impl Epoch {
                 &&& notice.instance_id() == observed.binding.instance_id()
             },
             output@.1.is_some() == (result != INIT && drain.is_some()),
+            output@.4.is_some() == output@.1.is_some(),
+            output@.4.is_some() ==> released_for(output@.4.unwrap(), drain.unwrap().1),
             output@.1.is_some() ==> {
                 let chain = output@.1.unwrap();
                 &&& top(chain.order) == result
-                &&& chain.order.len() == drain.unwrap().cut()
+                &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)
             },
             output@.2 == if result == INIT { drain } else { None },
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
     pub(super) fn sample_suffix(&self, order: Ordering) -> u32 {
         proof_decl! { let tracked output; }
         let value = verus_exec_expr! {{
             let value;
-            let tracked count = self.refs.proof_invariant();
-            open_atomic_invariant!(count.inner() => refs => {
-                let ghost caller = vs@;
-                let tracked writer = self.live_writer(&refs, access, caller);
-                let tracked field_inv = self.fields_invariant();
-                open_atomic_invariant!(field_inv.inner() => fields => {
-                    proof {
-                        fields.1.0.agree(writer);
-                        FieldsPred::present(field_inv.constant(), &fields, &observed.present);
-                    }
-                    let ghost prior = fields.0.1;
-                    let (word, Ghost(event)) =
-                        self.suffix.fetch_or(0, order, Tracked(vs), Tracked(&mut fields.0.1));
-                    value = word;
-                    proof {
-                        let reset = writer@;
-                        let first = reset.suffix;
-                        let region = EpochRegion { first: first.last, last: epoch_last(prior) };
-                        first.point.get_timestamp_loc(prior, caller);
-                        assert(prior.hist().contains_timestamp(event.load_timestamp));
-                        assert(word | 0 == word) by (bit_vector);
-                        advance_epoch_word(prior, fields.0.1, region, word, event);
-                        let after = fields.0.1;
-                        let tracked (witness, chain, entitlement) = FieldsPred::sample_suffix_effect(
-                            field_inv.constant(), &mut fields, prior, word, event, observed, drain, invalid,
-                            links, read_view, vs@,
-                        );
-                        output = (witness, chain, entitlement, Ghost((prior, after, event)));
-                    }
+            open_atomic_invariant!(backing.inner() => registered => {
+                let tracked count = self.refs.proof_invariant();
+                open_atomic_invariant!(count.inner() => refs => {
+                    let ghost caller = vs@;
+                    let tracked writer = self.live_writer(&refs, access, caller);
+                    let tracked field_inv = self.fields_invariant();
+                    open_atomic_invariant!(field_inv.inner() => fields => {
+                        proof {
+                            fields.1.0.agree(writer);
+                            FieldsPred::present(field_inv.constant(), &fields, &observed.present);
+                        }
+                        let ghost prior = fields.0.1;
+                        let (word, Ghost(event)) =
+                            self.suffix.fetch_or(0, order, Tracked(vs), Tracked(&mut fields.0.1));
+                        value = word;
+                        proof {
+                            let reset = writer@;
+                            let first = reset.suffix;
+                            let region = EpochRegion { first: first.last, last: epoch_last(prior) };
+                            first.point.get_timestamp_loc(prior, caller);
+                            assert(prior.hist().contains_timestamp(event.load_timestamp));
+                            assert(word | 0 == word) by (bit_vector);
+                            advance_epoch_word(prior, fields.0.1, region, word, event);
+                            let after = fields.0.1;
+                            BackingPred::opened(backing.constant(), &registered);
+                            let tracked (witness, chain, entitlement, released) = FieldsPred::sample_suffix_effect(
+                                field_inv.constant(), &mut fields, prior, word, event, &mut registered, observed, drain, invalid,
+                                links, read_view, vs@,
+                            );
+                            output = (witness, chain, entitlement, Ghost((prior, after, event)), released);
+                        }
+                    });
                 });
             });
             value
@@ -1367,18 +1421,21 @@ impl Epoch {
     #[inline]
     #[verus_spec(result =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(access): Tracked<&EpochAccess>,
-            Tracked(observed): Tracked<&CursorObservation>, Tracked(drain): Tracked<Option<DrainEntitlement>>,
-            Tracked(walk): Tracked<SuffixWalk>, Ghost(links): Ghost<Seq<NextLink>>, Ghost(read_view): Ghost<ThreadView>
-            -> output: Tracked<(PendingSuffix, Option<OwnedChain>, Ghost<(AtomicPointsTo<u32>, AtomicPointsTo<u32>, UpdateData)>)>
+            Tracked(observed): Tracked<&CursorObservation>, Tracked(drain): Tracked<Option<BackedDrain>>,
+            Tracked(walk): Tracked<SuffixWalk>, Ghost(links): Ghost<Seq<NextLink>>, Ghost(read_view): Ghost<ThreadView>, Tracked(backing): Tracked<&BackingInvariant>
+            -> output: Tracked<(PendingSuffix, Option<OwnedChain>, Ghost<(AtomicPointsTo<u32>, AtomicPointsTo<u32>, UpdateData)>, Option<ReleasedBacking>)>
         requires
+            self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(),
             self.wf(), self.can_access(*access, old(vs)@),
             observed.ready(self, *access, read_view), old(vs)@.contains(read_view),
             (observed.word >> 32) as u32 > 0,
             describes_links(observed.binding.value().directory, links), observed.binding.value().limit == links.len(),
             drain.is_some() ==> {
-                let ticket = drain.unwrap();
+                let (ticket, handle) = drain.unwrap();
                 &&& ticket.epoch() == self.access_identity(*access)
                 &&& ticket.instance() == observed.binding.instance_id()
+                &&& handle.instance_id() == backing.constant().1
+                &&& handle.key() == (MemberKey { epoch: ticket.epoch(), pending: ticket.instance(), member: MemberId::Drain })
                 &&& Some(ticket.domain()) == self.access_domain(*access)
             },
             expected == INIT, walk.slot() == next,
@@ -1408,60 +1465,65 @@ impl Epoch {
             },
             output@.0.instance_id() == observed.binding.instance_id(),
             output@.1.is_some() == drain.is_some(),
+            output@.3.is_some() == output@.1.is_some(),
+            output@.3.is_some() ==> released_for(output@.3.unwrap(), drain.unwrap().1),
             output@.1.is_some() ==> {
                 let chain = output@.1.unwrap();
                 &&& top(chain.order) == output@.0.value().1
-                &&& chain.order.len() == drain.unwrap().cut()
+                &&& chain.order.len() == drain.unwrap().0.cut()
                 &&& chain.valid(observed.binding.value().directory, final(vs)@)
             },
-        opens_invariants [self.namespace(), self.ref_count().namespace()]
+        opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
     pub(super) fn compare_suffix(&self, expected: u32, next: u32) -> Result<u32, u32> {
         proof_decl! { let tracked output; }
         let value = verus_exec_expr! {{
             let value;
-            let tracked count = self.refs.proof_invariant();
-            open_atomic_invariant!(count.inner() => refs => {
-                let ghost caller = vs@;
-                let tracked writer = self.live_writer(&refs, access, caller);
-                let tracked field_inv = self.fields_invariant();
-                open_atomic_invariant!(field_inv.inner() => fields => {
-                    proof {
-                        fields.1.0.agree(writer);
-                        FieldsPred::present(field_inv.constant(), &fields, &observed.present);
-                    }
-                    let ghost before = fields.0.1;
-                    let (result, Ghost(event)) = self.suffix.compare_exchange(
-                        expected, next, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut fields.0.1),
-                    );
-                    value = result;
-                    proof {
-                        let after = fields.0.1;
-                        let reset = writer@;
-                        let first = reset.suffix;
-                        let region = EpochRegion { first: first.last, last: epoch_last(before) };
-                        first.point.get_timestamp_loc(before, caller);
-                        assert(before.hist().contains_timestamp(event.load_timestamp));
-                        let known = if result.is_ok() {
-                            advance_epoch_word(before, fields.0.1, region, next, event);
-                            FieldsPred::publish_suffix(
-                                field_inv.constant(), &mut fields, before, next, event,
-                                observed, walk, links, read_view,
-                            );
-                            next
-                        } else {
-                            let actual = result.unwrap_err();
-                            FieldsPred::observe_suffix(
-                                field_inv.constant(), &fields, observed, event.load_timestamp, actual,
-                            );
-                            actual
-                        };
-                        let tracked (witness, chain) = FieldsPred::checkout_suffix(
-                            field_inv.constant(), &mut fields, observed, drain, known, vs@,
+            open_atomic_invariant!(backing.inner() => registered => {
+                let tracked count = self.refs.proof_invariant();
+                open_atomic_invariant!(count.inner() => refs => {
+                    let ghost caller = vs@;
+                    let tracked writer = self.live_writer(&refs, access, caller);
+                    let tracked field_inv = self.fields_invariant();
+                    open_atomic_invariant!(field_inv.inner() => fields => {
+                        proof {
+                            fields.1.0.agree(writer);
+                            FieldsPred::present(field_inv.constant(), &fields, &observed.present);
+                        }
+                        let ghost before = fields.0.1;
+                        let (result, Ghost(event)) = self.suffix.compare_exchange(
+                            expected, next, Ordering::AcqRel, Ordering::Acquire, Tracked(vs), Tracked(&mut fields.0.1),
                         );
-                        output = (witness, chain, Ghost((before, after, event)));
-                    }
+                        value = result;
+                        proof {
+                            let after = fields.0.1;
+                            let reset = writer@;
+                            let first = reset.suffix;
+                            let region = EpochRegion { first: first.last, last: epoch_last(before) };
+                            first.point.get_timestamp_loc(before, caller);
+                            assert(before.hist().contains_timestamp(event.load_timestamp));
+                            let known = if result.is_ok() {
+                                advance_epoch_word(before, fields.0.1, region, next, event);
+                                FieldsPred::publish_suffix(
+                                    field_inv.constant(), &mut fields, before, next, event,
+                                    observed, walk, links, read_view,
+                                );
+                                next
+                            } else {
+                                let actual = result.unwrap_err();
+                                FieldsPred::observe_suffix(
+                                    field_inv.constant(), &fields, observed, event.load_timestamp, actual,
+                                );
+                                actual
+                            };
+                            BackingPred::opened(backing.constant(), &registered);
+                            let tracked (witness, chain, released) = FieldsPred::checkout_suffix(
+                                field_inv.constant(), &mut fields, observed, &mut registered, drain, known, vs@,
+                            );
+                            output = (witness, chain, Ghost((before, after, event)), released);
+                        }
+                    });
                 });
             });
             value

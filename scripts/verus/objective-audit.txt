@@ -28,6 +28,7 @@ euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs ChargeKey object
 euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs ChargeRole objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs MemberId objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs MemberKey objective
+euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs MemberMode objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs MemberSupport objective
 euhedral-data-structures/src/pool/banked_lifo/verus/backings.rs RootKey objective
 euhedral-data-structures/src/pool/banked_lifo/verus/epoch_refs.rs EpochIdentity objective
