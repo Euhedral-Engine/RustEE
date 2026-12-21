@@ -340,10 +340,15 @@ impl Record {
             }
             index += 1;
         }
-        proof_decl! { let tracked installed; }
+        proof_decl! {
+            let ghost after_refs = if refs_ns > ns { refs_ns } else { ns };
+            let ghost after_debt = if debt_ns > after_refs { debt_ns } else { after_refs };
+            let ghost inventory_ns = 1 + if bitmap_ns > after_debt { bitmap_ns } else { after_debt };
+            let tracked installed;
+        }
         let ids = {
             proof_with! { Ghost(bitmap_ns), Tracked(view), Ghost(keys), Tracked(zeroes),
-            Tracked(startup), Tracked(permit) => Tracked(installed) }
+            Tracked(startup), Tracked(permit), Ghost(inventory_ns) => Tracked(installed) }
             FreeIds::new(count)
         };
         if ids.is_err() {
@@ -521,7 +526,8 @@ impl Record {
         }
         proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(MetadataVacancy::Record(vacant))) => Ghost(released) }
         ids.release(id);
-        proof_with! { |= Ghost(released) }
+        proof_decl! { let ghost physical = released.0; }
+        proof_with! { |= Ghost(physical) }
         ()
     }
 
