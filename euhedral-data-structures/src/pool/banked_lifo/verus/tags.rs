@@ -8,6 +8,7 @@ use euhedral_weak_memory::thread_view::ThreadView;
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::prelude::*;
 
+use super::super::gate::HeadIdentity;
 use super::super::tagged::tag;
 use super::super::word::FROZEN;
 use super::gate_model::ReaderLease;
@@ -16,7 +17,7 @@ verus! {
 
 broadcast use group_view_history;
 
-pub(in crate::pool::banked_lifo) type Generations = (Option<nat>, Option<nat>);
+pub(in crate::pool::banked_lifo) type Generations = ((Option<nat>, Option<nat>), (Option<nat>, Option<nat>));
 
 pub ghost struct HeadMark {
     pub word: u64,
@@ -36,17 +37,24 @@ pub(in crate::pool::banked_lifo) open spec fn active_key(mark: HeadMark) -> Stam
     (tag(mark.word) & 1, mark.generation.unwrap(), tag(mark.word))
 }
 
-pub(in crate::pool::banked_lifo) open spec fn recent_generation(published: Generations, bank: u32) -> Option<nat> {
+pub(in crate::pool::banked_lifo) open spec fn bank_generations(
+    published: Generations, bank: u32,
+) -> (Option<nat>, Option<nat>) {
     if bank == 0 { published.0 } else { published.1 }
+}
+
+pub(in crate::pool::banked_lifo) open spec fn recent_generation(published: Generations, bank: u32) -> Option<nat> {
+    bank_generations(published, bank).0
 }
 
 pub(in crate::pool::banked_lifo) open spec fn bounded_stamp(
     stamp: Stamp, current: HeadMark, published: Generations,
 ) -> bool {
-    let latest = recent_generation(published, stamp.0);
+    let (latest, previous) = bank_generations(published, stamp.0);
     let key = active_key(current);
     &&& stamp.0 < 2
     &&& latest.is_some() && stamp.1 <= latest.unwrap()
+    &&& stamp.1 < latest.unwrap() ==> previous.is_some() && stamp.1 <= previous.unwrap()
     &&& current.generation.is_some() && stamp.0 == key.0 && stamp.1 == key.1 ==> stamp.2 <= key.2
 }
 
@@ -116,7 +124,7 @@ pub(in crate::pool::banked_lifo) proof fn initialize(
     actual: AtomicHistory<u64>, at: nat, word: u64, view: ThreadView,
 )
     requires actual.is_singleton(at, (word, view)), tag(word) == 0,
-    ensures valid(initial(word, at), actual, at, (Some(0), None)),
+    ensures valid(initial(word, at), actual, at, ((Some(0), None), (None, None))),
 {
     let log = initial(word, at);
     let mark = log.marks[at];
@@ -157,6 +165,7 @@ pub(in crate::pool::banked_lifo) proof fn new_stamp(
             } else {
                 &&& recent_generation(old_known, next.0).is_some() ==>
                     recent_generation(old_known, next.0).unwrap() < next.1
+                &&& bank_generations(new_known, next.0).1 == recent_generation(old_known, next.0)
                 &&& next.0 == 0 ==> new_known.1 == old_known.1
                 &&& next.0 == 1 ==> new_known.0 == old_known.0
             }
@@ -386,6 +395,12 @@ verus! {
 
 pub(in crate::pool::banked_lifo) type MarkObservation = stamp_log::observations;
 
+pub(in crate::pool::banked_lifo) tracked struct ReadGuard<'a> {
+    pub tracked lease: &'a ReaderLease,
+    pub tracked retired: &'a Option<FrozenObservation>,
+    pub ghost bank: u32,
+}
+
 pub(in crate::pool::banked_lifo) tracked struct DependentRead<'a> {
     pub tracked lease: &'a ReaderLease,
     pub tracked observation: MarkObservation,
@@ -403,6 +418,13 @@ impl FrozenObservation {
 
     pub(in crate::pool::banked_lifo) open spec fn mark(self) -> HeadMark {
         self.stamp.element().1
+    }
+
+    pub(in crate::pool::banked_lifo) open spec fn matches_head(self, identity: HeadIdentity) -> bool {
+        &&& self.point.loc() == identity.0
+        &&& self.stamp.instance_id() == identity.1
+        &&& self.mark().retirement.is_some()
+        &&& self.mark().retirement.unwrap().0 == identity.2
     }
 
     pub(in crate::pool::banked_lifo) open spec fn seen(self, view: ThreadView) -> bool {

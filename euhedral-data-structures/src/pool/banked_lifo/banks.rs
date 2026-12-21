@@ -43,7 +43,7 @@ impl BankedLifo {
                     Ok(reader) => {
                         // An increment in a reused bank acquires the freeze and all prior exits.
                         // The first load chose a bank; this load chooses the head we may dereference.
-                        let fresh = head.fast.tagged.load();
+                        let fresh = head.fast.load_for_reader(&reader);
                         let fresh_tag = (fresh >> 32) as u32;
                         if fresh_tag < FROZEN && fresh_tag & 1 == bank {
                             return Some((fresh, reader));

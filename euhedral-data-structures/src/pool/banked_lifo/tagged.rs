@@ -15,13 +15,13 @@ use vstd::tokens::InstanceId;
 use crate::pool::trusted::history::{advance, contiguous, last_is_unique, last_of};
 
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::thread_view::ViewSeen;
+use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::publish_bank;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{
-    self, DependentRead, FrozenObservation, Generations, HeadMark, MarkObservation,
+    self, DependentRead, FrozenObservation, Generations, HeadMark, MarkObservation, ReadGuard,
 };
 use super::trusted::{Activation, GateModel, Published, StampLog};
 use super::word::cursor;
@@ -33,7 +33,8 @@ verus! {
 type BankIds = (InstanceId, InstanceId);
 type Key = (CellId, nat, u32, BankIds, InstanceId);
 type BankModels = (GateModel::Instance, GateModel::Instance);
-type Recent = (Option<Published>, Option<Published>);
+type BankHistory = (Option<Published>, Option<Published>);
+type Recent = (BankHistory, BankHistory);
 type Design = (Option<Activation>, Recent);
 type Contents = (AtomicPointsTo<u64>, (Design, StampLog::ledger));
 type Inv = ObjectiveInvariant<Key, Contents, TagPred>;
@@ -48,11 +49,47 @@ pub(super) struct TaggedHead {
     stamp_log: Tracked<StampLog::Instance>,
 }
 
+spec fn published_generation(published: Option<Published>) -> Option<nat> {
+    if published.is_some() { Some(published.unwrap().element()) } else { None }
+}
+
 spec fn generations(recent: Recent) -> Generations {
     (
-        if recent.0.is_some() { Some(recent.0.unwrap().element()) } else { None },
-        if recent.1.is_some() { Some(recent.1.unwrap().element()) } else { None },
+        (published_generation(recent.0.0), published_generation(recent.0.1)),
+        (published_generation(recent.1.0), published_generation(recent.1.1)),
     )
+}
+
+spec fn known_bank(history: BankHistory, id: InstanceId) -> bool {
+    &&& history.0.is_some() ==> history.0.unwrap().instance_id() == id
+    &&& history.1.is_some() ==> history.0.is_some() && history.1.unwrap().instance_id() == id
+        && history.1.unwrap().element() < history.0.unwrap().element()
+}
+
+#[cfg(verus_keep_ghost)]
+pub(super) tracked struct HeadInit {
+    tracked point: AtomicPointsTo<u64>,
+    tracked log: StampLog::Instance,
+    tracked ledger: StampLog::ledger,
+    ghost time: nat,
+    ghost word: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+impl HeadInit {
+    pub(super) closed spec fn matches(self, atomic: PAtomicWeakU64, capacity: u32) -> bool {
+        &&& self.point.loc() == atomic.loc()
+        &&& self.ledger.instance_id() == self.log.id()
+        &&& self.point.hist().dom() == set![self.time]
+        &&& self.point.hist().value(self.time) == self.word
+        &&& in_range(self.word, capacity)
+        &&& tag(self.word) == 0
+        &&& tags::valid(self.ledger.value(), self.point.hist(), self.time, ((Some(0), None), (None, None)))
+    }
+
+    pub(super) closed spec fn identity(self) -> InstanceId {
+        self.log.id()
+    }
 }
 
 struct TagPred;
@@ -66,11 +103,11 @@ impl InvariantPredicate<Key, Contents> for TagPred {
         &&& contiguous(history, key.1, last)
         &&& ledger.instance_id() == key.4
         &&& tags::valid(ledger.value(), history, last, generations(recent))
-        &&& recent.0.is_some() ==> recent.0.unwrap().instance_id() == key.3.0
-        &&& recent.1.is_some() ==> recent.1.unwrap().instance_id() == key.3.1
+        &&& known_bank(recent.0, key.3.0)
+        &&& known_bank(recent.1, key.3.1)
         &&& tag(history.value(last)) < FROZEN ==> {
             let current = history.value(last);
-            let published = if tag(current) & 1 == 0 { recent.0 } else { recent.1 };
+            let published = if tag(current) & 1 == 0 { recent.0.0 } else { recent.1.0 };
             &&& permit.is_some()
             &&& permit.unwrap().instance_id() == bank_of(key.3, current)
             &&& published.is_some()
@@ -156,7 +193,73 @@ impl TaggedHead {
         &&& dependency.lease.instance_id() == bank_of(self.banks(), expected)
         &&& dependency.observation.instance_id() == self.history_id()
         &&& dependency.observation.element().1.word == expected
-        &&& dependency.observation.element().1.generation == Some(dependency.lease.element())
+        &&& dependency.observation.element().1.generation == Some(dependency.lease.element().0)
+    }
+
+    pub(super) open spec fn valid_guard(&self, guard: ReadGuard<'_>, before: ThreadView) -> bool {
+        let retirement = *guard.retired;
+        &&& guard.bank < 2
+        &&& guard.lease.instance_id() == if guard.bank == 0 { self.banks().0 } else { self.banks().1 }
+        &&& retirement.is_some() == guard.lease.element().1.is_some()
+        &&& retirement.is_some() ==> {
+            let seal = retirement.unwrap();
+            &&& seal.matches_head((self.loc(), self.history_id(), guard.bank))
+            &&& Some(seal.mark().retirement.unwrap().1) == guard.lease.element().1
+            &&& seal.seen(before)
+        }
+    }
+
+    proof fn guarded_generation(
+        tracked &self,
+        tracked guard: &ReadGuard<'_>,
+        tracked recent: &Recent,
+        tracked ledger: &StampLog::ledger,
+        point: AtomicPointsTo<u64>,
+        before: ThreadView,
+        after: ThreadView,
+        at: nat,
+        last: nat,
+    )
+        requires
+            self.wf(),
+            self.valid_guard(*guard, before),
+            point.loc() == self.loc(),
+            tags::valid(ledger.value(), point.hist(), last, generations(*recent)),
+            ledger.instance_id() == self.history_id(),
+            known_bank(recent.0, self.banks().0),
+            known_bank(recent.1, self.banks().1),
+            point.hist().contains_timestamp(at),
+            load_timestamp_in_view(point, before, after, at),
+            ledger.value().marks[at].generation.is_some(),
+            tags::active_key(ledger.value().marks[at]).0 == guard.bank,
+        ensures
+            ledger.value().marks[at].generation == Some(guard.lease.element().0),
+    {
+        let bank = guard.bank;
+        let mark = ledger.value().marks[at];
+        let key = tags::active_key(mark);
+        let held = guard.lease.element();
+        let tracked model = if bank == 0 { &self.models.borrow().0 } else { &self.models.borrow().1 };
+        let tracked publications = if bank == 0 { &recent.0 } else { &recent.1 };
+        let tracked latest = publications.0.tracked_borrow();
+        let known = generations(*recent);
+        assert(ledger.value().marks.dom().contains(at));
+        assert(ledger.value().issued.dom().contains(key));
+        assert(tags::bounded_stamp(key, ledger.value().marks[last], known));
+        model.reader_publication(held, latest.element(), guard.lease, latest);
+        if key.1 < held.0 {
+            if latest.element() == held.0 {
+                let tracked previous = publications.1.tracked_borrow();
+                assert(key.1 <= previous.element() < held.0);
+                model.reader_publication(held, previous.element(), guard.lease, previous);
+            }
+            assert(held.1.is_some() && key.1 <= held.1.unwrap());
+            let tracked sealed = guard.retired.tracked_borrow();
+            point.get_timestamp_loc(sealed.point, before);
+            assert(sealed.time() <= at);
+            self.stamp_log.borrow().observed(sealed.time(), sealed.mark(), ledger, &sealed.stamp);
+            assert(tags::after_retirement(sealed.mark(), mark));
+        }
     }
 
     proof fn matches_dependent_read(
@@ -196,11 +299,37 @@ broadcast use group_view_history;
 
 #[verus_verify]
 impl TaggedHead {
+    #[verus_spec(atomic =>
+        with Ghost(capacity): Ghost<u32> -> init: Tracked<HeadInit>
+        requires slot < capacity || slot == END,
+        ensures init@.matches(atomic, capacity),
+    )]
+    pub(super) fn start(slot: u32) -> PAtomicWeakU64 {
+        proof_decl! { let tracked init; }
+        let atomic = verus_exec_expr! {{
+            let word = cursor(slot, 0);
+            let (atomic, Tracked(pt), Tracked(view), Ghost(time)) = PAtomicWeakU64::new(word);
+            proof {
+                assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
+                    <==> at == time by {}
+                assert(pt.hist().dom() =~= set![time]);
+                assert(pt.hist().get(time) == Some((word, view@)));
+                tags::initialize(pt.hist(), time, word, view@);
+            }
+            let tracked (Tracked(log), Tracked(ledger), _) =
+                StampLog::Instance::new(tags::initial(word, time));
+            proof { init = HeadInit { point: pt, log, ledger, time, word }; }
+            atomic
+        }};
+        proof_with! { |= Tracked(init) }
+        atomic
+    }
+
     #[verus_spec(head =>
-        with Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>,
+        with Ghost(ns): Ghost<int>, Ghost(capacity): Ghost<u32>, Tracked(init): Tracked<HeadInit>,
             Tracked(models): Tracked<BankModels>, Tracked(activation): Tracked<Activation>
         requires
-            slot < capacity || slot == END,
+            init.matches(atomic, capacity),
             activation.instance_id() == models.0.id(),
             activation.value() == (0nat, false),
         ensures
@@ -208,32 +337,29 @@ impl TaggedHead {
             head.capacity() == capacity,
             head.namespace() == ns,
             head.banks() == (models.0.id(), models.1.id()),
+            head.history_id() == init.identity(),
+            head.loc() == atomic.loc(),
     )]
-    pub(super) fn new(slot: u32) -> Self {
+    pub(super) fn finish(atomic: PAtomicWeakU64) -> Self {
         verus_exec_expr! {{
-            let word = cursor(slot, 0);
-            let (atomic, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU64::new(word);
+            let tracked HeadInit { point: pt, log: stamp_log, ledger, time, word } = init;
             let ghost banks = (models.0.id(), models.1.id());
             proof {
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
-                    <==> timestamp <= at <= timestamp by {}
-                assert(pt.hist().get(timestamp) == Some((word, view@)));
-                last_is_unique(pt, timestamp, timestamp);
+                    <==> time <= at <= time by {}
+                last_is_unique(pt, time, time);
                 let initial_tag = tag(word);
                 assert(initial_tag & 1 == 0) by (bit_vector) requires initial_tag == 0,;
                 assert(bank_of(banks, word) == banks.0);
-                tags::initialize(pt.hist(), timestamp, word, view@);
                 assert forall|at: nat| #[trigger] pt.hist().contains_timestamp(at)
                     implies in_range(pt.hist().value(at), capacity) by {
-                    assert(at == timestamp);
+                    assert(at == time);
                 }
             }
             let tracked (Tracked(active), Tracked(published)) = models.0.publish(0, activation);
-            let tracked (Tracked(stamp_log), Tracked(ledger), _) =
-                StampLog::Instance::new(tags::initial(word, timestamp));
             let tracked invariant = Inv::new(
-                (atomic.loc(), timestamp, capacity, banks, stamp_log.id()),
-                (pt, ((Some(active), (Some(published), None)), ledger)),
+                (atomic.loc(), time, capacity, banks, stamp_log.id()),
+                (pt, ((Some(active), ((Some(published), None), (None, None))), ledger)),
                 ns,
             );
             Self {
@@ -247,9 +373,9 @@ impl TaggedHead {
 
     #[inline]
     #[verus_spec(word =>
-        with Tracked(vs): Tracked<&mut ViewSeen>
+        with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(guard): Tracked<Option<ReadGuard<'_>>>
             -> receipt: Tracked<(Ghost<(AtomicPointsTo<u64>, LoadData)>, MarkObservation)>
-        requires self.wf(),
+        requires self.wf(), guard.is_some() ==> self.valid_guard(guard.unwrap(), old(vs)@),
         ensures ({
             let observation = receipt@.0;
             let mark = receipt@.1.element().1;
@@ -261,6 +387,8 @@ impl TaggedHead {
             &&& mark.word == word
             &&& mark.revision <= observation@.1.timestamp
             &&& mark.generation.is_some() == (tag(word) < FROZEN)
+            &&& guard.is_some() && tag(word) < FROZEN && tag(word) & 1 == guard.unwrap().bank
+                ==> mark.generation == Some(guard.unwrap().lease.element().0)
         }),
         opens_invariants [self.namespace()]
         no_unwind
@@ -274,7 +402,8 @@ impl TaggedHead {
         let word = verus_exec_expr! {{
             let result;
             open_atomic_invariant!(self.invariant.borrow().inner() => contents => {
-                let tracked (pt, (_, ledger)) = &contents;
+                let tracked (pt, ((_, recent), ledger)) = &contents;
+                let ghost before = vs@;
                 let (word, Ghost(event)) = self.atomic.load(
                     Ordering::Acquire, Tracked(vs), Tracked(pt),
                 );
@@ -284,6 +413,12 @@ impl TaggedHead {
                     sample = event;
                     let mark = ledger.value().marks[event.timestamp];
                     stamp = self.stamp_log.borrow().observe(event.timestamp, mark, ledger);
+                    if let Some(guard) = &guard {
+                        if mark.generation.is_some() && tags::active_key(mark).0 == guard.bank {
+                            let last = last_of(*pt, self.invariant@.constant().1);
+                            self.guarded_generation(guard, recent, ledger, *pt, before, vs@, event.timestamp, last);
+                        }
+                    }
                 }
             });
             result
@@ -435,16 +570,16 @@ impl TaggedHead {
                             assert(new_tag & 1 == new_tag) by (bit_vector) requires new_tag < 2,;
                             if new_tag == 0 {
                                 let tracked (active, published) = publish_bank(
-                                    &self.models.borrow().0, recent.0, activation,
+                                    &self.models.borrow().0, &recent.0.0, activation,
                                 );
                                 permit = Some(active);
-                                recent.0 = Some(published);
+                                recent.0 = (Some(published), recent.0.0);
                             } else {
                                 let tracked (active, published) = publish_bank(
-                                    &self.models.borrow().1, recent.1, activation,
+                                    &self.models.borrow().1, &recent.1.0, activation,
                                 );
                                 permit = Some(active);
-                                recent.1 = Some(published);
+                                recent.1 = (Some(published), recent.1.0);
                             }
                             returned = None;
                         } else {

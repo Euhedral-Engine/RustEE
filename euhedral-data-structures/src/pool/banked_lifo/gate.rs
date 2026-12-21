@@ -22,7 +22,7 @@ use euhedral_weak_memory::thread_view::{ThreadView, ViewSeen};
 
 use super::CLOSED;
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::FrozenObservation;
+use super::trusted::tags::{FrozenObservation, ReadGuard};
 #[cfg(verus_keep_ghost)]
 use super::trusted::wrapping_sub;
 use super::trusted::{Admission, GateModel, MarkObservation};
@@ -31,7 +31,8 @@ use super::word::MAX_READERS;
 
 verus! {
 
-type Key = (CellId, InstanceId, nat);
+pub(super) type HeadIdentity = (CellId, InstanceId, u32);
+type Key = (CellId, InstanceId, nat, HeadIdentity);
 type Contents = (AtomicPointsTo<u64>, (GateModel::state, Option<MarkObservation>));
 type Inv = ObjectiveInvariant<Key, Contents, GatePred>;
 
@@ -53,8 +54,16 @@ pub(super) struct BankReader<'a> {
 impl BankReader<'_> {
     pub closed spec fn wf(&self) -> bool {
         &&& self.gate.wf()
+        &&& self.bank == self.head_identity().2
         &&& self.admission@.is_some()
         &&& self.admission@.unwrap().lease.instance_id() == self.gate.id()
+        &&& self.prior_retirement().is_some() == self.retired().is_some()
+        &&& self.retired().is_some() ==> {
+            let seal = self.retired().unwrap();
+            &&& seal.matches_head(self.head_identity())
+            &&& seal.mark().retirement.is_some()
+            &&& Some(seal.mark().retirement.unwrap().1) == self.prior_retirement()
+        }
     }
 
     pub closed spec fn namespace(&self) -> int {
@@ -65,21 +74,52 @@ impl BankReader<'_> {
         self.bank
     }
 
+    pub(super) closed spec fn head_identity(&self) -> HeadIdentity {
+        self.gate.head_identity()
+    }
+
     pub closed spec fn identity(&self) -> InstanceId {
         self.gate.id()
     }
 
     pub(super) closed spec fn generation(&self) -> nat {
-        self.admission@.unwrap().lease.element()
+        self.admission@.unwrap().lease.element().0
     }
 
     pub(super) proof fn lease(tracked &self) -> (tracked token: &ReaderLease)
         requires self.wf(),
         ensures
             token.instance_id() == self.identity(),
-            token.element() == self.generation(),
+            token.element().0 == self.generation(),
+            token.element().1 == self.prior_retirement(),
     {
         &self.admission.borrow().tracked_borrow().lease
+    }
+
+    pub(super) proof fn read_guard(tracked &self) -> (tracked guard: ReadGuard<'_>)
+        requires self.wf(),
+        ensures
+            guard.lease.instance_id() == self.identity(),
+            guard.lease.element() == (self.generation(), self.prior_retirement()),
+            *guard.retired == self.retired(),
+            guard.bank == self.bank_id(),
+            guard.bank == self.head_identity().2,
+            guard.retired.is_some() == guard.lease.element().1.is_some(),
+            guard.retired.is_some() ==> {
+                let seal = guard.retired.unwrap();
+                &&& seal.matches_head(self.head_identity())
+                &&& Some(seal.mark().retirement.unwrap().1) == guard.lease.element().1
+            },
+    {
+        ReadGuard {
+            lease: self.lease(),
+            retired: &self.admission.borrow().tracked_borrow().retired,
+            bank: self.bank,
+        }
+    }
+
+    pub(super) closed spec fn prior_retirement(&self) -> Option<nat> {
+        self.admission@.unwrap().lease.element().1
     }
 
     pub(super) closed spec fn retired(&self) -> Option<FrozenObservation> {
@@ -107,6 +147,7 @@ impl InvariantPredicate<Key, Contents> for GatePred {
         &&& retired.is_some() ==> {
             let seal = FrozenObservation { stamp: retired.unwrap(), point: state.value().sealed_point.unwrap() };
             &&& state.value().sealed_point.is_some()
+            &&& seal.matches_head(key.3)
             &&& seal.mark().retirement.is_some()
             &&& Some(seal.mark().retirement.unwrap().1) == state.value().retired
             &&& floor.is_some()
@@ -127,6 +168,10 @@ impl BankGate {
         self.invariant@.namespace()
     }
 
+    pub(super) closed spec fn head_identity(&self) -> HeadIdentity {
+        self.invariant@.constant().3
+    }
+
     pub closed spec fn id(&self) -> InstanceId {
         self.instance@.id()
     }
@@ -144,9 +189,9 @@ impl BankGate {
 #[verus_verify]
 impl BankGate {
     #[verus_spec(gate =>
-        with Ghost(ns): Ghost<int> -> activation: Tracked<Option<Activation>>
+        with Ghost(ns): Ghost<int>, Ghost(head): Ghost<HeadIdentity> -> activation: Tracked<Option<Activation>>
         ensures
-            gate.wf(), gate.namespace() == ns,
+            gate.wf(), gate.namespace() == ns, gate.head_identity() == head,
             activation@.is_some() == !closed,
             activation@.is_some() ==> activation@.unwrap().instance_id() == gate.id()
                 && activation@.unwrap().value() == (0nat, false),
@@ -159,7 +204,7 @@ impl BankGate {
             let (atomic, Tracked(pt), Tracked(view), Ghost(timestamp)) = PAtomicWeakU64::new(value);
             let tracked (Tracked(instance), Tracked(state), _, Tracked(ticket), _) =
                 GateModel::Instance::initialize(closed);
-            let ghost key: Key = (atomic.loc(), instance.id(), timestamp);
+            let ghost key: Key = (atomic.loc(), instance.id(), timestamp, head);
             proof {
                 assert forall|t: nat| #[trigger] pt.hist().contains_timestamp(t)
                     <==> timestamp <= t <= timestamp by {}
@@ -197,12 +242,13 @@ impl BankGate {
     #[inline]
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>
-        requires self.wf(), expected < MAX_READERS,
+        requires self.wf(), expected < MAX_READERS, bank == self.head_identity().2,
         ensures
             final(vs)@.contains(old(vs)@),
             out.is_ok() ==> out->Ok_0.wf()
                 && out->Ok_0.bank_id() == bank
                 && out->Ok_0.identity() == self.id()
+                && out->Ok_0.head_identity() == self.head_identity()
                 && out->Ok_0.namespace() == self.namespace(),
             out.is_ok() && out->Ok_0.floor().is_some() ==> final(vs)@.contains(out->Ok_0.floor().unwrap()),
             out.is_ok() && out->Ok_0.retired().is_some() ==> out->Ok_0.retired().unwrap().seen(final(vs)@),
@@ -233,7 +279,9 @@ impl BankGate {
                             ThreadView::contains_trans(vs@, step.store_message_view, view);
                         }
                         assert(!state.value().closed);
-                        let tracked token = self.instance.borrow().enter(state.value().generation, &mut state);
+                        self.instance.borrow().open_retirement(&state);
+                        let admission = (state.value().generation, state.value().previous_retirement);
+                        let tracked token = self.instance.borrow().enter(admission, &mut state);
                         let tracked retired_head = match &retired {
                             Some(stamp) => Some(FrozenObservation {
                                 stamp: stamp.clone(),
@@ -329,7 +377,8 @@ impl BankGate {
             self.wf(),
             activation.instance_id() == self.id(),
             seal.is_some() == activation.value().1,
-            seal.is_some() ==> seal.unwrap().mark().retirement.is_some()
+            seal.is_some() ==> seal.unwrap().matches_head(self.head_identity())
+                && seal.unwrap().mark().retirement.is_some()
                 && seal.unwrap().mark().retirement.unwrap().1 == activation.value().0
                 && seal.unwrap().seen(old(vs)@),
         ensures final(vs)@.contains(old(vs)@),
@@ -407,8 +456,8 @@ impl BankGate {
                     1, Ordering::AcqRel, Tracked(vs), Tracked(&mut pt),
                 );
                 proof {
-                    let generation = lease.element();
-                    self.instance.borrow().live_reader(generation, &state, &lease);
+                    let admission = lease.element();
+                    self.instance.borrow().live_reader(admission, &state, &lease);
                     self.instance.borrow().state_count_in_range(&state);
                     assert(state.value().count > 0);
                     let reduced = wrapping_sub(_prior_word, 1);
@@ -417,7 +466,7 @@ impl BankGate {
                     assert(_prior_word > 0);
                     assert(reduced == _prior_word - 1);
                     carries_floor(step, state.value().floor);
-                    self.instance.borrow().leave(generation, &mut state, lease);
+                    self.instance.borrow().leave(admission, &mut state, lease);
                     content = (pt, (state, retired));
                 }
             });

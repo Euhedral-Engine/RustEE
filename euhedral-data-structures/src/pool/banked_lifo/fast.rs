@@ -6,14 +6,14 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
-use super::gate::BankGate;
+use super::gate::{BankGate, BankReader};
 use super::tagged::TaggedHead;
 #[cfg(verus_keep_ghost)]
 use super::tagged::{bank_of, in_range, tag, valid_step};
 #[cfg(verus_keep_ghost)]
 use super::trusted::gate_model::Activation;
 #[cfg(verus_keep_ghost)]
-use super::trusted::tags::DependentRead;
+use super::trusted::tags::{DependentRead, MarkObservation};
 #[cfg(verus_keep_ghost)]
 use super::word::END;
 use super::word::{COHORT, FROZEN, advance_tag, cursor};
@@ -33,6 +33,8 @@ impl FastHead {
         &&& self.banks[0].wf()
         &&& self.banks[1].wf()
         &&& self.tagged.banks() == (self.banks[0].id(), self.banks[1].id())
+        &&& forall|bank: int| 0 <= bank < 2 ==>
+            (#[trigger] self.banks[bank].head_identity()) == (self.tagged.loc(), self.tagged.history_id(), bank as u32)
     }
 
     pub(super) closed spec fn capacity(&self) -> u32 {
@@ -57,16 +59,22 @@ impl FastHead {
             head.namespaces() === seq![ns.0, ns.1, ns.2],
     )]
     pub(super) fn new(slot: u32) -> Self {
+        proof_decl! { let tracked head_init; }
+        let atomic = {
+            proof_with! { Ghost(capacity) => Tracked(head_init) }
+            TaggedHead::start(slot)
+        };
         proof_decl! {
+            let ghost identity = (atomic.loc(), head_init.identity());
             let tracked initial;
             let tracked unused;
         }
         let zero = {
-            proof_with! { Ghost(ns.1) => Tracked(initial) }
+            proof_with! { Ghost(ns.1), Ghost((identity.0, identity.1, 0u32)) => Tracked(initial) }
             BankGate::new(false)
         };
         let one = {
-            proof_with! { Ghost(ns.2) => Tracked(unused) }
+            proof_with! { Ghost(ns.2), Ghost((identity.0, identity.1, 1u32)) => Tracked(unused) }
             BankGate::new(true)
         };
         proof_decl! {
@@ -74,13 +82,53 @@ impl FastHead {
             let tracked models = (zero.model(), one.model());
         }
         let tagged = {
-            proof_with! { Ghost(ns.0), Ghost(capacity), Tracked(models), Tracked(activation) }
-            TaggedHead::new(slot)
+            proof_with! { Ghost(ns.0), Ghost(capacity), Tracked(head_init), Tracked(models), Tracked(activation) }
+            TaggedHead::finish(atomic)
         };
         Self {
             tagged,
             banks: [zero, one],
         }
+    }
+
+    #[inline]
+    #[verus_spec(word =>
+        with Tracked(vs): Tracked<&mut ViewSeen> -> stamp: Tracked<MarkObservation>
+        requires
+            self.wf(),
+            _reader.wf(),
+            _reader.bank_id() < 2,
+            _reader.identity() == self.banks[_reader.bank_id() as int].id(),
+            _reader.head_identity() == self.banks[_reader.bank_id() as int].head_identity(),
+            _reader.retired().is_some() ==> _reader.retired().unwrap().seen(old(vs)@),
+        ensures
+            final(vs)@.contains(old(vs)@),
+            in_range(word, self.capacity()),
+            stamp@.instance_id() == self.tagged.history_id(),
+            stamp@.element().1.word == word,
+            tag(word) < FROZEN && tag(word) & 1 == _reader.bank_id() ==>
+                stamp@.element().1.generation == Some(_reader.generation()),
+        opens_invariants [self.tagged.namespace()]
+        no_unwind
+    )]
+    pub(super) fn load_for_reader(&self, _reader: &BankReader<'_>) -> u64 {
+        proof_decl! {
+            let tracked guard = _reader.read_guard();
+            let tracked receipt;
+        }
+        proof! {
+            let bank = _reader.bank_id() as int;
+            assert(self.banks[bank].head_identity() == (self.tagged.loc(), self.tagged.history_id(), guard.bank));
+            assert(guard.lease.instance_id() == if guard.bank == 0 { self.tagged.banks().0 } else { self.tagged.banks().1 });
+            assert(self.tagged.valid_guard(guard, vs@));
+        }
+        let word = {
+            proof_with! { Tracked(vs), Tracked(Some(guard)) => Tracked(receipt) }
+            self.tagged.load()
+        };
+        proof_decl! { let tracked stamp = receipt.1; }
+        proof_with! { |= Tracked(stamp) }
+        word
     }
 
     #[verus_spec(

@@ -83,11 +83,16 @@ sample repeats that identity. Each active bank, generation and stamp
 identifies one mutation, and an Acquire load issues a persistent receipt
 for the message it read. A successful dependent CAS replaces the same mutation if its
 load receipt and the reader lease identify the same incarnation.
-The terminal CAS supplies a persistent retirement witness, and
-reopening and reader admission acquire the view containing the freeze.
-The guarded successor read still needs a proof that its refreshed head
-uses the admitted incarnation and that the successor is owned and
-observed through that publication. The checked [size-class bitmap](size-class-pool.md)
+The terminal CAS supplies a persistent retirement witness for its tagged
+head and bank. Reopening and reader admission acquire the view containing
+the freeze. A reader's lease remembers the bank's preceding retirement,
+even if its own generation closes while it still holds the lease. The
+fresh Acquire load reuses that view. A matching bank observation has the
+admitted generation because the physical history rules out earlier
+publications at or after their retirement, and the live lease rules out
+later generations. The production pop uses this load after admission.
+The full pop still needs to transfer its observation to the dependent CAS
+and show that it reads the published successor. The checked [size-class bitmap](size-class-pool.md)
 supplies slot ownership and release views independently. The fallback
 protocol and pool contracts still need executable proofs of snapshot and
 epoch accounting, per-class linearization, acquired views of values and

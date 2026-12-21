@@ -20,6 +20,7 @@ pub ghost struct GateState {
     pub generation: nat,
     pub floor: Option<ThreadView>,
     pub retired: Option<nat>,
+    pub previous_retirement: Option<nat>,
     pub sealed_point: Option<AtomicPointsTo<u64>>,
     pub count: nat,
 }
@@ -52,7 +53,7 @@ gate_model {
         #[sharding(variable)]
         pub state: GateState,
         #[sharding(multiset)]
-        pub readers: Multiset<nat>,
+        pub readers: Multiset<(nat, Option<nat>)>,
         #[sharding(option)]
         pub activation: Option<(nat, bool)>,
         #[sharding(persistent_set)]
@@ -71,8 +72,8 @@ gate_model {
 
     #[invariant]
     pub fn only_current_readers(&self) -> bool {
-        forall|generation: nat| #[trigger] self.readers.count(generation) > 0
-            ==> generation == self.state.generation
+        forall|admission: (nat, Option<nat>)| #[trigger] self.readers.count(admission) > 0
+            ==> admission == (self.state.generation, self.state.previous_retirement)
     }
 
     #[invariant]
@@ -100,13 +101,18 @@ gate_model {
         &&& self.state.retired.is_some() && !self.state.closed ==>
             self.state.retired.unwrap() < self.state.generation
         &&& forall|p: nat| #[trigger] self.published.contains(p)
-            && (p < self.state.generation || self.state.closed) ==>
-                self.state.retired.is_some() && p <= self.state.retired.unwrap()
+            && p < self.state.generation ==>
+                self.state.previous_retirement.is_some() && p <= self.state.previous_retirement.unwrap()
+        &&& self.state.previous_retirement.is_some() ==> self.state.retired.is_some()
+            && self.state.previous_retirement.unwrap() <= self.state.retired.unwrap()
+        &&& !self.state.closed ==> self.state.previous_retirement == self.state.retired
+        &&& self.state.closed && self.published.contains(self.state.generation) ==>
+            self.state.retired == Some(self.state.generation)
     }
 
     init! {
         initialize(closed: bool) {
-            init state = GateState { closed, generation: 0, count: 0, floor: None, retired: None, sealed_point: None };
+            init state = GateState { closed, generation: 0, count: 0, floor: None, retired: None, previous_retirement: None, sealed_point: None };
             init readers = Multiset::empty();
             init activation = if closed { None } else { Some((0nat, false)) };
             init published = Set::empty();
@@ -114,18 +120,18 @@ gate_model {
     }
 
     transition! {
-        enter(generation: nat) {
+        enter(admission: (nat, Option<nat>)) {
             require(!pre.state.closed && pre.state.count < MAX_READERS);
-            require(generation == pre.state.generation);
-            add readers += { generation };
+            require(admission == (pre.state.generation, pre.state.previous_retirement));
+            add readers += { admission };
             update state = GateState { count: pre.state.count + 1, ..pre.state };
         }
     }
 
     transition! {
-        leave(generation: nat) {
-            remove readers -= { generation };
-            assert(pre.state.count > 0 && pre.state.generation == generation);
+        leave(admission: (nat, Option<nat>)) {
+            remove readers -= { admission };
+            assert(pre.state.count > 0 && pre.state.generation == admission.0);
             update state = GateState { count: (pre.state.count - 1) as nat, ..pre.state };
         }
     }
@@ -155,6 +161,7 @@ gate_model {
                 count: 0,
                 floor: pre.state.floor,
                 retired: pre.state.retired,
+                previous_retirement: pre.state.retired,
                 sealed_point: pre.state.sealed_point,
             };
         }
@@ -183,9 +190,28 @@ gate_model {
     }
 
     property! {
-        live_reader(generation: nat) {
-            have readers >= { generation };
-            assert(pre.state.count > 0 && pre.state.generation == generation);
+        live_reader(admission: (nat, Option<nat>)) {
+            have readers >= { admission };
+            assert(pre.state.count > 0 && pre.state.generation == admission.0);
+        }
+
+    }
+
+    property! {
+        open_retirement() {
+            require(!pre.state.closed);
+            assert(pre.state.previous_retirement == pre.state.retired);
+        }
+
+    }
+
+    property! {
+        reader_publication(admission: (nat, Option<nat>), generation: nat) {
+            have readers >= { admission };
+            have published >= set { generation };
+            assert(generation <= admission.0);
+            assert(generation < admission.0 ==>
+                admission.1.is_some() && generation <= admission.1.unwrap());
         }
     }
 
@@ -197,10 +223,10 @@ gate_model {
     }
 
     property! {
-        reader_incarnation(reader: nat, generation: nat) {
-            have readers >= { reader };
+        reader_incarnation(admission: (nat, Option<nat>), generation: nat) {
+            have readers >= { admission };
             have activation >= Some((generation, true));
-            assert(reader == generation);
+            assert(admission.0 == generation);
         }
     }
 
@@ -210,14 +236,14 @@ gate_model {
     }
 
     #[inductive(enter)]
-    fn enter_inductive(pre: Self, post: Self, generation: nat) {
+    fn enter_inductive(pre: Self, post: Self, admission: (nat, Option<nat>)) {
         broadcast use group_multiset_axioms;
     }
 
     #[inductive(leave)]
-    fn leave_inductive(pre: Self, post: Self, generation: nat) {
+    fn leave_inductive(pre: Self, post: Self, admission: (nat, Option<nat>)) {
         broadcast use group_multiset_axioms;
-        assert(pre.readers =~= post.readers.insert(generation));
+        assert(pre.readers =~= post.readers.insert(admission));
     }
 
     #[inductive(close)]
@@ -229,6 +255,16 @@ gate_model {
     #[inductive(reopen)]
     fn reopen_inductive(pre: Self, post: Self, generation: nat) {
         lemma_multiset_empty_len(pre.readers);
+        assert forall|p: nat| #[trigger] post.published.contains(p) && p < post.state.generation
+            implies post.state.previous_retirement.is_some()
+                && p <= post.state.previous_retirement.unwrap() by {
+            if p == pre.state.generation {
+                assert(pre.state.retired == Some(p));
+            } else {
+                assert(pre.state.previous_retirement.is_some());
+                assert(pre.state.previous_retirement.unwrap() <= pre.state.retired.unwrap());
+            }
+        }
         broadcast use group_multiset_axioms;
     }
 }}
@@ -259,7 +295,7 @@ pub(in crate::pool::banked_lifo) tracked struct Admission {
 
 pub(in crate::pool::banked_lifo) proof fn publish_bank(
     tracked model: &gate_model::Instance,
-    tracked prior: Option<Published>,
+    tracked prior: &Option<Published>,
     tracked opening: Activation,
 ) -> (tracked result: (Activation, Published))
     requires
@@ -274,7 +310,7 @@ pub(in crate::pool::banked_lifo) proof fn publish_bank(
         prior.is_some() ==> prior.unwrap().element() < result.1.element(),
 {
     let generation = opening.value().0;
-    if let Some(previous) = &prior {
+    if let Some(previous) = prior {
         model.after_published(previous.element(), generation, &opening, previous);
     }
     let tracked (Tracked(active), Tracked(published)) = model.publish(generation, opening);
