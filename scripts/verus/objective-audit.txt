@@ -54,9 +54,10 @@ euhedral-data-structures/src/queues/sp_access/verus/mod.rs HeadRight objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs ProducerPositions objective
 euhedral-data-structures/src/queues/sp_access/verus/mod.rs ProducerTickets objective
 euhedral-data-structures/src/queues/verus/chunk_access.rs CellLease objective
-euhedral-data-structures/src/queues/verus/chunk_access.rs LinkHandoff objective
-euhedral-data-structures/src/queues/verus/chunk_access.rs StagedSuccessor objective
-euhedral-data-structures/src/queues/verus/chunk_access.rs SuccessorRead objective
+euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkHandoff objective
+euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs LinkPublication objective
+euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs StagedSuccessor objective
+euhedral-data-structures/src/queues/chunk/successor/verus/mod.rs SuccessorRead objective
 euhedral-data-structures/src/queues/verus/chunk_access.rs SuccessorWrite objective
 euhedral-data-structures/src/queues/verus/chunk_history.rs CursorHistory objective
 euhedral-data-structures/src/queues/verus/chunk_history.rs CursorObservation objective

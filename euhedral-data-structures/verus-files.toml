@@ -47,6 +47,8 @@ proven = [
     "src/queues/chunk/reuse.rs",
     "src/queues/chunk/ring.rs",
     "src/queues/chunk/successor.rs",
+    "src/queues/chunk/successor/native.rs",
+    "src/queues/chunk/successor/verus/mod.rs",
     "src/queues/consumer_claim.rs",
     "src/queues/core_config.rs",
     "src/queues/partition_traversal.rs",

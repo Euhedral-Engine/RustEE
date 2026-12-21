@@ -58,15 +58,16 @@ handoffs. The [consumer's checked head steps](concurrent-consumers.md#single-con
 preserve a nondecreasing logical head when the consumer supplies the
 head right and the view of its latest write.
 
-The [successor pointer](../../src/queues/chunk/successor.rs) stages the
-original Box lease with a Relaxed store. The follow step requires an
-Acquire observation of the same slot's LINK Release, with a view that
-covers that exact store. It acquires the successor and returns the same
-lease and activation. The null reset follows that read and uses a
-Relaxed store. The native rotation dispatch is source-audited. The Core
-caller still supplies the slot receipts, the actual chunk-to-marker
-association, and the authority to recycle the predecessor with empty
-slots. Destruction walks the native pointer chain.
+The [successor pointer](../../src/queues/chunk/successor/native.rs) seals the
+original Box lease after a Relaxed store. Checked LINK operations issue
+handoff evidence from an Acquire of the exact same-slot Release. They
+model the byte tag `2` and the pointer sentinel at address `1`. Following
+the successor transfers the original lease and activation and yields
+the right to reset the predecessor's pointer to null with Relaxed.
+The native rotation and slot operations are source-audited. Core still
+has to supply the slot authority, the actual chunk-to-marker association,
+and the authority to recycle the predecessor with empty slots.
+Destruction walks the native pointer chain.
 
 At renewal, the caller establishes that the latest logical head is
 at or below the producer's exhausted tail. That bound applies at

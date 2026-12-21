@@ -1063,8 +1063,24 @@ pub(super) fn cleanup_effect_problems(path: &str, tokens: &[Token]) -> Vec<(usiz
             "chunk reuse observation must acquire its cursor once".to_owned(),
         ));
     }
-    if file == "queues/chunk/successor.rs" {
+    if file == "queues/chunk/successor/native.rs" {
         for (method, effect) in [
+            (
+                "publish_byte_link",
+                "tag.store(LINK, Ordering::Release, Tracked(view), Tracked(point))",
+            ),
+            (
+                "publish_pointer_link",
+                "tag.store(marker, Ordering::Release, Tracked(view), Tracked(point))",
+            ),
+            (
+                "observe_byte_link",
+                "tag.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            ),
+            (
+                "observe_pointer_link",
+                "tag.load(Ordering::Acquire, Tracked(view), Tracked(point))",
+            ),
             ("new", "PAtomicWeakPtr::new(ptr::null_mut())"),
             (
                 "stage",
