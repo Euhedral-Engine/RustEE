@@ -324,10 +324,6 @@ impl BankedLifo {
             return first;
         }
     }
-
-    pub(super) fn successor(&self, slot: u32) -> u32 {
-        self.links[slot as usize].load()
-    }
 }
 
 #[cfg(test)]

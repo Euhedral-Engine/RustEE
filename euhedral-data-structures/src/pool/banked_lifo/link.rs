@@ -260,6 +260,7 @@ impl NextLink {
             seen@.point.loc() == self.loc(),
             seen@.receipt.instance_id() == self.history_id(),
             seen@.receipt.element().1 == next,
+            seen@.load.order == Ordering::Relaxed,
             seen@.witnessed(),
             load_relaxed(seen@.point, old(vs)@, final(vs)@, next, seen@.load.timestamp, seen@.load.message_view),
         opens_invariants [self.namespace()]

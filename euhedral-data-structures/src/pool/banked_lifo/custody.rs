@@ -26,7 +26,7 @@ use super::trusted::debt_calls::{DebtCommitted, DebtCustody, DebtSettlement};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::EpochAccess;
 #[cfg(verus_keep_ghost)]
-use super::trusted::link_model::describes_links;
+use super::trusted::link_model::{describes_links, matches_publication};
 #[cfg(verus_keep_ghost)]
 use super::trusted::root_records::{RootBudget, has_predecessor};
 #[cfg(verus_keep_ghost)]
@@ -257,6 +257,19 @@ impl BankedLifo {
     pub(in crate::pool) closed spec fn link_directory(&self) -> LinkDirectory {
         initial_directory(self.links@, Set::<nat>::range(0, self.links@.len()))
     }
+
+    pub(in crate::pool) closed spec fn successor_input(&self, slot: u32, owner: LinkOwner, view: ThreadView) -> bool {
+        &&& slot < self.links@.len()
+        &&& self.links@[slot as int].wf()
+        &&& owns_write(self.link_directory(), slot as nat, owner, view)
+    }
+
+    pub(in crate::pool) proof fn owns_successor(
+        &self, head: &LifoHead, slot: u32, owner: LinkOwner, view: ThreadView, link_ns: int,
+    )
+        requires head.uses(self, link_ns), slot < self.capacity(), owns_write(head.links(), slot as nat, owner, view),
+        ensures self.successor_input(slot, owner, view),
+    {}
 
     pub(in crate::pool) closed spec fn head_input(
         &self, owners: Map<nat, LinkOwner>, view: ThreadView, link_ns: int, full: bool,
@@ -733,6 +746,37 @@ impl BankedLifo {
     }
 
     #[inline]
+    #[verus_spec(next =>
+        with Tracked(view): Tracked<&mut ViewSeen>, Tracked(owner): Tracked<&LinkOwner>
+            -> read: Ghost<(AtomicPointsTo<u32>, LoadData)>
+        requires self.successor_input(slot, *owner, old(view)@),
+        ensures
+            final(view)@.contains(old(view)@), next == owner.write.value().successor,
+            read@.0.loc() == owner.point.loc(), read@.1.timestamp == owner.write.value().at,
+            read@.1.order == Ordering::Relaxed,
+            load_relaxed(read@.0, old(view)@, final(view)@, next, read@.1.timestamp, read@.1.message_view),
+        no_unwind
+    )]
+    pub(in crate::pool) fn successor(&self, slot: u32) -> u32 {
+        let link = &self.links[slot as usize];
+        proof_decl! {
+            let tracked seen;
+            let ghost before = view@;
+            assert(self.link_directory()[slot as nat] == (link.loc(), link.history_id()));
+        }
+        let next = {
+            proof_with! { Tracked(view) => Tracked(seen) }
+            link.load()
+        };
+        proof_decl! {
+            owner.point.get_timestamp_loc(seen.point, before);
+            matches_publication(owner, &seen, before);
+            let ghost read = (seen.point, seen.load);
+        }
+        proof_with! { |= Ghost(read) }
+        next
+    }
+
     #[verus_spec(id =>
         with Tracked(view): Tracked<&mut ViewSeen>, Tracked(held): Tracked<Option<&ReferenceUnits>>, Ghost(amount): Ghost<u64>
             -> received: Ghost<Option<(AtomicPointsTo<u64>, LoadData)>>
