@@ -197,11 +197,13 @@ impl FreeIndexStack {
             proof_with! { Ghost(namespace), Tracked(view) => Tracked(publication) }
             Self::allocate(capacity, full)
         };
+        let reject = verus_exec_expr! {
+            |_: StorageError| -> (error: FreeIndexStackCapacityError)
+                ensures error == rejected,
+            { rejected }
+        };
         proof_with! { |= Tracked(publication) }
-        match stack {
-            Ok(stack) => Ok(stack),
-            Err(_) => Err(rejected),
-        }
+        stack.map_err(reject)
     }
 
     #[verus_spec(result =>
@@ -241,16 +243,14 @@ impl FreeIndexStack {
             proof_with! { Ghost(ns.records), Ghost(ns.epochs), Ghost(ns.links), Tracked(view) => Tracked(built) }
             BankedLifo::new(capacity, full)
         };
-        let lifo = match lifo {
-            Ok(lifo) => lifo,
-            Err(error) => {
-                return {
-                    proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>); }
-                    proof_with! { |= Tracked(failed) }
-                    Err(error)
-                };
-            }
-        };
+        if lifo.is_err() {
+            return {
+                proof_decl! { let tracked failed = (built.0, None::<FreeIndexStackInitial>); }
+                proof_with! { |= Tracked(failed) }
+                Err(StorageError)
+            };
+        }
+        let lifo = lifo.unwrap();
         proof_decl! {
             let tracked (lifo_view, startup) = built;
             let tracked startup = startup.tracked_unwrap();
@@ -279,15 +279,13 @@ impl FreeIndexStack {
             proof_with! { Ghost(ns.bitmap), Ghost(directory), Tracked(headed.0), Tracked(headed.1) => Tracked(initialized) }
             Bitmap::allocate(capacity, len, words, full)
         };
-        let in_use = match in_use {
-            Ok(in_use) => in_use,
-            Err(error) => {
-                return {
-                    proof_with! { |= Tracked((initialized, None)) }
-                    Err(error)
-                };
-            }
-        };
+        if in_use.is_err() {
+            return {
+                proof_with! { |= Tracked((initialized, None)) }
+                Err(StorageError)
+            };
+        }
+        let in_use = in_use.unwrap();
         proof_decl! {
             let tracked startup = FreeIndexStackInitial { lifo: ready, owners: original, allocated, headed: head_view };
             let tracked publication = (initialized, Some(startup));
