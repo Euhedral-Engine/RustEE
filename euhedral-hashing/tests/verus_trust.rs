@@ -534,6 +534,17 @@ fn only_approved_atomics_retry_methods_may_verify_without_a_loop_bound() {
     ));
     assert!(names(&check_retry(path, &double_word), "unchecked code"));
 
+    let stack = "euhedral-data-structures/src/sync/take_all/checked.rs";
+    let push = "#[verifier::exec_allows_no_decreases_clause] pub(super) unsafe fn push() {}";
+    let seal = "#[verifier::exec_allows_no_decreases_clause] pub(super) fn seal() {}";
+    assert!(!names(&check_retry(stack, push), "unchecked code"));
+    assert!(!names(&check_retry(stack, seal), "unchecked code"));
+    assert!(names(
+        &check_retry(stack, &seal.replace("seal", "clear")),
+        "unchecked code",
+    ));
+    assert!(names(&check_retry(path, push), "unchecked code"));
+
     for invalid in [
         retry.to_owned(),
         word.replace("AtomicLong", "Other"),

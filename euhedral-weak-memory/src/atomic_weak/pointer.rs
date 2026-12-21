@@ -13,7 +13,9 @@ use super::full_fence::{Event, LocalOrder};
 use super::full_fence::{EventKind, records};
 use super::{AtomicPointsTo, LoadData, StoreData, UpdateData};
 #[cfg(verus_keep_ghost)]
-use super::{load_acquire, load_relaxed, store_relaxed, store_release, update_fail, update_success};
+use super::{
+    load_acquire, load_relaxed, store_relaxed, store_release, update_fail, update_success,
+};
 use crate::thread_view::ViewSeen;
 
 verus! {
@@ -36,6 +38,8 @@ impl<T> PAtomicWeakPtr<T> {
             atomic.loc() == point@.loc(),
             point@.hist().is_singleton(initial@, (value, view@@)),
             point@.get_timestamp(view@@) == Some(initial@),
+        opens_invariants none
+        no_unwind
     {
         (Self { atomic: AtomicPtr::new(value) }, Tracked::assume_new(), Tracked::assume_new(), Ghost::assume_new())
     }
