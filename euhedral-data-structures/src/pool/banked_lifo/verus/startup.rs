@@ -8,6 +8,11 @@ use super::super::link::initial_links;
 use super::super::trusted::epoch_charges::epoch_charges;
 use super::super::trusted::{IdStart, LinkOwner};
 use super::super::{epoch, record};
+use super::epoch_refs::{EpochIdentity, EpochLease, EpochStartPublication};
+use super::id_model::IdLease;
+use super::inventory::{SweepResult, WordObservation, bitmap_inventory};
+use super::metadata::VacantEpoch;
+use super::pending::PendingEpoch;
 use euhedral_weak_memory::thread_view::ThreadView;
 
 verus! {
@@ -38,21 +43,105 @@ impl BankedInitial {
     pub(in crate::pool) closed spec fn owners(self) -> Map<nat, LinkOwner> { self.owners }
 }
 
+impl BankedReady {
+    pub(in crate::pool::banked_lifo) closed spec fn record_registration(self) -> (IdStart::ready, (int, int, int)) {
+        (self.records, self.record_ns)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_records(tracked &self) -> (tracked records: &IdStart::ready)
+        ensures *records == self.record_registration().0,
+    {
+        &self.records
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn epoch_registration(self) -> (IdStart::ready, (int, int)) {
+        (self.epochs, self.epoch_ns)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn borrow_epochs(tracked &self) -> (tracked epochs: &IdStart::ready)
+        ensures *epochs == self.epoch_registration().0,
+    {
+        &self.epochs
+    }
+
+    pub(in crate::pool) closed spec fn available_epoch_charges(self) -> Set<int> {
+        self.charges.set()
+    }
+}
+
 impl BankedLifo {
+    pub(in crate::pool) closed spec fn epoch_storage_started(&self, ready: BankedReady) -> bool {
+        &&& self.free_epochs.wf() && self.free_epochs.capacity() == self.epochs@.len()
+        &&& self.free_epochs.started(ready.epoch_registration().0)
+        &&& self.backing_budget() == ready.charges.instance_id()
+        &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
+            self.backing_budget(), self.epochs@.len() as int, self.backing_id())
+        &&& self.backing_namespace() != ready.epoch_ns.0
+        &&& self.backing_namespace() != ready.epoch_ns.1
+    }
+
     pub(in crate::pool) closed spec fn storage_ready(&self, ready: BankedReady) -> bool {
-        &&& self.free_records.started(ready.records)
+        &&& self.free_records.wf() && self.free_records.capacity() == self.records@.len()
+        &&& self.free_records.started(ready.record_registration().0)
         &&& self.debt_custody@.constant().0 == self.free_records.start_id()
-        &&& self.free_epochs.started(ready.epochs)
+        &&& self.epoch_storage_started(ready)
         &&& ready.charges.set() == Set::<int>::range(self.records@.len() as int, self.epochs@.len() as int)
         &&& record::directory(self.records@, self.free_records.keys(), ready.record_ns.0, ready.record_ns.1, ready.record_ns.2,
             (ready.charges.instance_id(), self.epochs@.len() as int), self.backing_id())
-        &&& epoch::directory(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0, ready.epoch_ns.1,
-            ready.charges.instance_id(), self.epochs@.len() as int, self.backing_id())
-        &&& self.backing_budget() == ready.charges.instance_id()
-        &&& self.backing_namespace() != ready.epoch_ns.0
-        &&& self.backing_namespace() != ready.epoch_ns.1
         &&& self.backing_namespace() != ready.record_ns.1
     }
+
+    pub(in crate::pool::banked_lifo) proof fn record_allocation_range(&self, ready: BankedReady)
+        requires self.storage_ready(ready),
+        ensures self.free_records.wf(), self.free_records.started(ready.record_registration().0),
+            self.free_records.capacity() == self.records@.len(),
+    {}
+
+    pub(in crate::pool::banked_lifo) proof fn take_epoch_charge(
+        &self, tracked ready: &mut BankedReady, index: int,
+    ) -> (tracked charge: epoch_charges::slots)
+        requires
+            self.epoch_storage_started(*old(ready)), old(ready).available_epoch_charges().contains(index),
+            self.records@.len() <= index < self.epochs@.len(),
+        ensures
+            self.epoch_storage_started(*final(ready)),
+            final(ready).record_registration() == old(ready).record_registration(),
+            final(ready).epoch_registration() == old(ready).epoch_registration(),
+            final(ready).available_epoch_charges() == old(ready).available_epoch_charges().remove(index),
+            charge.instance_id() == self.backing_budget(), charge.element() == index,
+    {
+        ready.charges.remove(index)
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn epoch_allocation_entry(
+        &self, ready: BankedReady, id: usize,
+    )
+        requires self.epoch_storage_started(ready), id < self.epochs@.len(),
+        ensures
+            self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
+            self.free_epochs.keys().dom().contains(id as nat),
+            self.free_epochs.keys()[id as nat] == self.epochs@[id as int].key(),
+            self.epochs@[id as int].wf(), !self.epochs@[id as int].permanent(),
+            self.epochs@[id as int].key().index == id,
+            self.epochs@[id as int].key().is_epoch,
+            self.epochs@[id as int].key().budget == (self.backing_budget(), self.epochs@.len() as int),
+            self.epochs@[id as int].key().registry == self.free_epochs.start_id(),
+            self.epochs@[id as int].ref_count().key().1 == self.backing_budget(),
+            self.epochs@[id as int].ref_count().key().2 == self.epochs@.len(),
+            self.epochs@[id as int].ref_count().key().3 == self.backing_id(),
+            self.epochs@[id as int].namespace() != self.backing_namespace(),
+            self.epochs@[id as int].ref_count().namespace() != self.backing_namespace(),
+    {
+        epoch::directory_entry(self.epochs@, self.free_epochs.keys(), ready.epoch_ns.0,
+            ready.epoch_ns.1, self.backing_budget(), self.epochs@.len() as int, self.backing_id(), id);
+        self.free_epochs.registered_key(id);
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn epoch_allocation_range(&self, ready: BankedReady)
+        requires self.epoch_storage_started(ready),
+        ensures self.free_epochs.wf(), self.free_epochs.started(ready.epoch_registration().0),
+            self.free_epochs.capacity() == self.epochs@.len(),
+    {}
 
     pub(in crate::pool) proof fn split_initial(
         tracked &self, tracked initial: BankedInitial, view: ThreadView,
@@ -63,7 +152,9 @@ impl BankedLifo {
         ensures
             result.0 == initial.owners(), self.head_input(result.0, view, link_ns, full),
             !full ==> self.initial_loose_links(result.0, view, false),
-            self.storage_ready(result.1), self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
+            self.storage_ready(result.1), self.epoch_storage_started(result.1),
+            result.1.available_epoch_charges() == Set::<int>::range(2 * capacity as int, 3 * capacity as int),
+            self.backing_namespace() == backing_namespace(record_ns, epoch_ns),
     {
         self.confirm_head_input(initial.owners(), view, link_ns, full);
         let tracked records = self.free_records.start(initial.record_start);
@@ -117,6 +208,68 @@ impl BankedLifo {
         &&& initial.record_start.instance_id() == self.free_records.start_id()
         &&& initial.epoch_start.instance_id() == self.free_epochs.start_id()
         &&& initial.charges.set() == Set::<int>::range(record_count, epoch_count)
+    }
+}
+
+pub(in crate::pool::banked_lifo) tracked struct StartedEpoch {
+    pub tracked lease: EpochLease,
+    pub tracked pending: PendingEpoch,
+    pub tracked revision: bitmap_inventory::samples,
+    pub ghost bit: IdLease,
+    pub ghost vacancy: VacantEpoch,
+    pub ghost claimed: ThreadView,
+    pub ghost publication: EpochStartPublication,
+}
+
+pub(in crate::pool::banked_lifo) tracked struct EpochAllocation {
+    pub tracked started: Option<StartedEpoch>,
+    pub tracked charge: Option<epoch_charges::slots>,
+    pub tracked inspected: Map<nat, WordObservation>,
+    pub ghost sweep: Option<SweepResult>,
+}
+
+impl BankedLifo {
+    pub(in crate::pool::banked_lifo) open spec fn witnessed_epoch_start(
+        &self, ready: BankedReady, id: usize, started: StartedEpoch, charge: epoch_charges::slots,
+        invoked: ThreadView, returned: ThreadView,
+    ) -> bool {
+        let key = self.epochs@[id as int].key();
+        let revision = started.revision.value();
+        let lease = started.lease;
+        let pending = started.pending;
+        let domain = (self.link_directory(), self.capacity());
+        &&& id < self.epochs@.len()
+        &&& self.free_epochs.owns(id, started.bit)
+        &&& started.claimed.contains(invoked) && started.claimed.contains(started.bit.release_view)
+        &&& self.free_epochs.keys().dom().contains(id as nat)
+        &&& self.free_epochs.keys()[id as nat] == key
+        &&& started.vacancy.ready_at(key, started.claimed)
+        &&& started.revision.instance_id() == self.free_epochs.inventory_id()
+        &&& revision.valid() && started.revision.key() == revision.revision
+        &&& revision.occupied.contains(id as nat) && revision.change.is_some()
+        &&& revision.change.unwrap().index() == id
+        &&& revision.change.unwrap().before.loc() == self.free_epochs.word_at(id).unwrap().0
+        &&& !revision.change.unwrap().available
+        &&& revision.change.unwrap().acquired(started.bit, invoked, started.claimed)
+        &&& lease.acquired(key, returned) && lease.idle() && lease.backing == self.backing_id()
+        &&& lease.pin.element().0 == charge.element() && lease.written() == returned
+        &&& lease.origin.value().binding.is_some()
+        &&& lease.origin.value().binding.unwrap().matches(&self.free_epochs, id)
+        &&& lease.origin.value().binding.unwrap().registered_by(ready.epoch_registration().0)
+        &&& lease.origin.value().binding.unwrap().instance == started.bit.instance_id()
+        &&& lease.origin.value().binding.unwrap().bit == started.bit.bit()
+        &&& lease.origin.value().reset.cursor.last > started.vacancy.writer@.cursor.last
+        &&& lease.origin.value().reset.suffix.last > started.vacancy.writer@.suffix.last
+        &&& started.publication.witnessed(key, started.vacancy.zero.zero.value(), started.claimed, returned)
+        &&& lease.point == started.publication.after
+        &&& lease.pin.element().1 == started.publication.event.timestamp
+        &&& pending.wf() && pending.covered(self.backing_id())
+        &&& pending.epoch() == (EpochIdentity { key, birth: Some(started.publication.event.timestamp) })
+        &&& pending.domain() == domain
+        &&& lease.origin.value().reset.pending == Some(pending.instance())
+        &&& lease.origin.value().reset.domain == Some(domain)
+        &&& pending.pending() == 0 && pending.cut().is_none() && pending.suffix().is_none()
+        &&& pending.binding().is_none() && pending.sealed().is_none() && pending.installed().is_none()
     }
 }
 

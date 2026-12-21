@@ -21,6 +21,7 @@ mod custody;
 pub(super) use custody::{BankedLifo, LifoHead};
 mod encoding;
 mod epoch;
+mod epoch_allocate;
 mod epoch_count;
 mod fast;
 mod free_ids;
@@ -72,9 +73,7 @@ impl BankedLifo {
     fn new_epoch(&self) -> usize {
         // The caller already owns an unpublished record reservation.
         loop {
-            if let Some(id) = self.free_epochs.take_below(self.epochs.len()) {
-                let epoch = &self.epochs[id];
-                epoch.start();
+            if let Some(id) = self.try_allocate_epoch() {
                 return id;
             }
         }

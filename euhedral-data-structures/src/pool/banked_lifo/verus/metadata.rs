@@ -101,26 +101,60 @@ impl VacantEpoch {
     }
 }
 
-pub tracked enum MetadataVacancy {
-    Record(tracked VacantRecord),
-    Epoch(tracked VacantEpoch),
+pub tracked struct MetadataVacancy {
+    tracked record: Option<VacantRecord>,
+    tracked epoch: Option<VacantEpoch>,
 }
 
 impl MetadataVacancy {
-    pub(in crate::pool::banked_lifo) open spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
-        match self {
-            Self::Record(record) => record.ready_at(key, view),
-            Self::Epoch(epoch) => epoch.ready_at(key, view),
+    pub(in crate::pool::banked_lifo) proof fn for_record(tracked record: VacantRecord)
+        -> (tracked vacancy: Self)
+        ensures forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == record.ready_at(key, view),
+    {
+        Self { record: Some(record), epoch: None }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn for_epoch(tracked epoch: VacantEpoch)
+        -> (tracked vacancy: Self)
+        ensures forall|key: MetadataKey, view: ThreadView| #[trigger] vacancy.ready_at(key, view) == epoch.ready_at(key, view),
+    {
+        Self { record: None, epoch: Some(epoch) }
+    }
+
+    pub(in crate::pool::banked_lifo) closed spec fn ready_at(self, key: MetadataKey, view: ThreadView) -> bool {
+        if key.is_epoch {
+            self.record.is_none() && self.epoch.is_some() && self.epoch.unwrap().ready_at(key, view)
+        } else {
+            self.epoch.is_none() && self.record.is_some() && self.record.unwrap().ready_at(key, view)
         }
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn take_record(
+        tracked self, key: MetadataKey, view: ThreadView,
+    ) -> (tracked vacancy: VacantRecord)
+        requires !key.is_epoch, self.ready_at(key, view),
+        ensures vacancy.ready_at(key, view),
+    {
+        self.record.tracked_unwrap()
+    }
+
+    pub(in crate::pool::banked_lifo) proof fn take_epoch(
+        tracked self, key: MetadataKey, view: ThreadView,
+    ) -> (tracked vacancy: VacantEpoch)
+        requires key.is_epoch, self.ready_at(key, view),
+        ensures vacancy.ready_at(key, view),
+    {
+        self.epoch.tracked_unwrap()
     }
 
     pub(in crate::pool::banked_lifo) proof fn forward(&self, key: MetadataKey, prior: ThreadView, later: ThreadView)
         requires self.ready_at(key, prior), later.contains(prior),
         ensures self.ready_at(key, later),
     {
-        match self {
-            Self::Record(record) => record.forward(key, prior, later),
-            Self::Epoch(epoch) => epoch.forward(key, prior, later),
+        if key.is_epoch {
+            self.epoch.unwrap().forward(key, prior, later);
+        } else {
+            self.record.unwrap().forward(key, prior, later);
         }
     }
 }
@@ -196,7 +230,10 @@ impl EpochSlot {
         requires
             ids.wf(), ids.started(ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
             ids.keys()[id as nat] == key, key.is_epoch, writer.id() == key.writer, writer@.seen(view), writer@.initialized(),
-        ensures slot.key() == key, slot.ready(view), slot.binding().matches(ids, id), slot.reset() == writer@,
+        ensures
+            slot.key() == key, slot.ready(view), slot.binding().matches(ids, id), slot.reset() == writer@,
+            slot.binding().instance == bit.instance_id(), slot.binding().bit == bit.bit(),
+            slot.binding().registered_by(ready),
     {
         ids.registered_key(id);
         ids.registered_word(id, ready);
@@ -214,7 +251,7 @@ impl EpochSlot {
         ensures ids.owns(id, returned.0), returned.1.ready_at(self.key(), view),
     {
         self.binding().matches_directory(ids, id, &self.registry, ready);
-        (self.bit, MetadataVacancy::Epoch(VacantEpoch { zero, writer: self.writer }))
+        (self.bit, MetadataVacancy::for_epoch(VacantEpoch { zero, writer: self.writer }))
     }
 }
 

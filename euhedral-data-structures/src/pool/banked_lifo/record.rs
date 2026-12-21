@@ -324,7 +324,7 @@ impl Record {
                 let ghost previous_view = view@;
                 let tracked (zero, updated) = created;
                 keys = keys.insert(index as nat, key);
-                zeroes.tracked_insert(index as nat, MetadataVacancy::Record(zero));
+                zeroes.tracked_insert(index as nat, MetadataVacancy::for_record(zero));
                 view = updated;
                 assert forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < records@.len() by {
                     if id != index { assert(previous_keys.dom().contains(id) == (id < old_records.len())); }
@@ -553,7 +553,10 @@ impl Record {
             let tracked (bit, vacant) = lease.for_return(ids, id, vs@, zero, retired);
             let tracked released;
         }
-        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(MetadataVacancy::Record(vacant))) => Tracked(released) }
+        proof_decl! {
+            let tracked vacancy = MetadataVacancy::for_record(vacant);
+        }
+        proof_with! { Tracked(vs), Tracked(bit), Tracked(Some(vacancy)) => Tracked(released) }
         ids.release(id);
         proof_decl! { let ghost physical = released.0@; }
         proof_with! { |= Ghost(physical) }

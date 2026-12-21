@@ -46,7 +46,9 @@ use super::trusted::backings::{
 #[cfg(verus_keep_ghost)]
 use super::trusted::chain::{LinkDirectory, OwnedChain, owns_write, top};
 #[cfg(verus_keep_ghost)]
-use super::trusted::epoch_refs::{EpochIdentity, EpochLease, EpochPublication, EpochZero};
+use super::trusted::epoch_refs::{
+    EpochIdentity, EpochLease, EpochPublication, EpochStartPublication, EpochZero,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{
     EpochAccess, EpochAdoption, EpochBinding, EpochLinks, EpochRegion, EpochSegments, SuffixWalk,
@@ -778,6 +780,23 @@ pub(super) closed spec fn directory(
     }
 }
 
+pub(super) proof fn directory_entry(
+    epochs: Seq<Epoch>, keys: Map<nat, MetadataKey>, ns: int, refs_ns: int,
+    budget: InstanceId, limit: int, backing: InstanceId, id: usize,
+)
+    requires directory(epochs, keys, ns, refs_ns, budget, limit, backing), id < epochs.len(),
+    ensures
+        keys.dom().contains(id as nat), keys[id as nat] == epochs[id as int].key(),
+        epochs[id as int].wf(), !epochs[id as int].permanent(), epochs[id as int].key().is_epoch,
+        epochs[id as int].namespace() == ns, epochs[id as int].ref_count().namespace() == refs_ns,
+        epochs[id as int].ref_count().key().1 == budget, epochs[id as int].ref_count().key().2 == limit,
+        epochs[id as int].ref_count().key().3 == backing,
+        epochs[id as int].key().budget == (budget, limit),
+{
+    assert(keys.dom().contains(id as nat));
+    epochs[id as int].ref_count().expose_budget();
+}
+
 } // verus!
 
 #[verus_verify]
@@ -952,7 +971,7 @@ impl Epoch {
                 let ghost previous_view = view@;
                 let tracked (zero, updated, _) = created;
                 keys = keys.insert(index as nat, key);
-                zeroes.tracked_insert(index as nat, MetadataVacancy::Epoch(zero.tracked_unwrap()));
+                zeroes.tracked_insert(index as nat, MetadataVacancy::for_epoch(zero.tracked_unwrap()));
                 view = updated;
                 assert forall|id: nat| #[trigger] keys.dom().contains(id) <==> id < epochs@.len() by {
                     if id != index { assert(previous_keys.dom().contains(id) == (id < old_epochs.len())); }
@@ -1012,7 +1031,8 @@ impl Epoch {
         with Tracked(vs): Tracked<&mut ViewSeen>, Tracked(vacancy): Tracked<VacantEpoch>,
             Tracked(bit): Tracked<IdLease>, Tracked(ready): Tracked<&IdStart::ready>,
             Tracked(charge): Tracked<epoch_charges::slots>, Ghost(ids): Ghost<&FreeIds>, Ghost(id): Ghost<usize>,
-            Ghost(domain): Ghost<(LinkDirectory, u32)>, Tracked(backing): Tracked<&BackingInvariant> -> published: Tracked<(EpochLease, PendingEpoch)>
+            Ghost(domain): Ghost<(LinkDirectory, u32)>, Tracked(backing): Tracked<&BackingInvariant>
+            -> published: Tracked<(EpochLease, PendingEpoch, Ghost<EpochStartPublication>)>
         requires
             self.wf(), self.ref_count().owns_backing(*backing), backing.namespace() != self.namespace(), self.vacant(vacancy.zero, vacancy.writer, old(vs)@), vacancy.ready_at(self.key(), old(vs)@),
             ids.wf(), ids.started(*ready), ids.owns(id, bit), ids.keys().dom().contains(id as nat),
@@ -1032,6 +1052,14 @@ impl Epoch {
             published@.0.origin.value().reset.domain == Some(domain),
             published@.1.pending() == 0 && published@.1.cut().is_none() && published@.1.suffix().is_none(),
             published@.1.binding().is_none(), published@.1.sealed().is_none(), published@.1.installed().is_none(),
+            published@.0.origin.value().binding.is_some(),
+            published@.0.origin.value().binding.unwrap().matches(ids, id),
+            published@.0.origin.value().binding.unwrap().registered_by(*ready),
+            published@.0.origin.value().binding.unwrap().instance == bit.instance_id(),
+            published@.0.origin.value().binding.unwrap().bit == bit.bit(),
+            published@.2@.witnessed(self.key(), vacancy.zero.zero.value(), old(vs)@, final(vs)@),
+            published@.0.point == published@.2@.after,
+            published@.0.pin.element().1 == published@.2@.event.timestamp,
         opens_invariants [self.namespace(), self.ref_count().namespace(), backing.namespace()]
         no_unwind
     )]
@@ -1049,12 +1077,17 @@ impl Epoch {
         self.reset();
         proof_decl! {
             let tracked slot = EpochSlot::claim(ids, id, bit, writer, ready.clone(), self.key(), vs@);
+            let ghost entered = vs@;
         }
         proof_with! { Tracked(vs), Tracked(zero), Tracked(charge), Tracked(slot),
         Tracked(self.fields.borrow()), Tracked(backing), Ghost(reset), Ghost(domain) => Tracked(counts) }
         self.refs.publish();
-        proof_decl! { let tracked (pin, pending, _) = counts; }
-        proof_with! { |= Tracked((pin, pending)) }
+        proof_decl! {
+            let tracked (pin, pending, write) = counts;
+            let ghost (before, after, event) = write@;
+            let ghost publication = EpochStartPublication { entered, before, after, event };
+        }
+        proof_with! { |= Tracked((pin, pending, Ghost(publication))) }
         ()
     }
 

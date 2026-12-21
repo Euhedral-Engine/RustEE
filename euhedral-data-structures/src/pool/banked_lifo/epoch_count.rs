@@ -159,6 +159,11 @@ impl EpochCount {
         }
     }
 
+    pub(super) proof fn expose_budget(&self)
+        requires self.wf(),
+        ensures self.key().0.budget == (self.key().1, self.key().2),
+    {}
+
     pub(super) open spec fn accepts(&self, charge: epoch_charges::slots) -> bool {
         self.key().0.accepts_charge(charge)
     }
@@ -288,6 +293,7 @@ impl EpochCount {
             final(vs)@.contains(old(vs)@),
             acquired@.0.acquired(self.key().0, final(vs)@), acquired@.0.pin.element().0 == charge.element(),
             acquired@.0.written() == final(vs)@, acquired@.0.idle(), acquired@.0.backing == self.key().3,
+            acquired@.0.origin.value().binding == Some(slot.binding()),
             acquired@.1.wf(), acquired@.1.domain() == domain, acquired@.1.covered(self.key().3),
             acquired@.1.pending() == 0, acquired@.1.cut().is_none(), acquired@.1.suffix().is_none(),
             acquired@.1.binding().is_none(), acquired@.1.sealed().is_none(), acquired@.1.installed().is_none(),
@@ -296,7 +302,12 @@ impl EpochCount {
                 &&& acquired@.1.epoch() == (EpochIdentity { key: self.key().0, birth: Some(event.timestamp) })
                 &&& acquired@.0.origin.value().reset == reset.published(acquired@.1.instance(), Some(event.timestamp), domain)
                 &&& prior.loc() == self.key().0.refs.0 && after.loc() == self.key().0.refs.0
+                &&& prior.hist().is_max_timestamp(zero.zero.value().0)
+                &&& prior.hist().value(zero.zero.value().0) == 0
+                &&& prior.hist().thread_view(zero.zero.value().0) == zero.zero.value().1
+                &&& zero.zero.value().0 < event.timestamp
                 &&& after.hist().is_max_timestamp(event.timestamp)
+                &&& after.hist().value(event.timestamp) == 1
                 &&& event.order == Ordering::Release && acquired@.0.point == after
                 &&& acquired@.0.pin.element().1 == event.timestamp
                 &&& store_release(prior, after, old(vs)@, final(vs)@, 1, event.timestamp, event.message_view)
@@ -323,6 +334,8 @@ impl EpochCount {
                             let prior = zero.zero.value();
                             let id = charge.element();
                             self.model.borrow().current_zero(prior, &ledger, &zero.zero);
+                            assert(ledger.value().region.first == ledger.value().region.last);
+                            assert(old.hist().is_max_timestamp(prior.0));
                             zero.point.get_timestamp_loc(old, caller);
                             publish_region(old, point, ledger.value().region, 1, event.timestamp, caller, event.message_view);
                             let tracked pending = PendingEpoch::start(
