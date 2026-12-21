@@ -333,6 +333,113 @@ fn another_producer_can_claim_the_room_opened_by_an_epoch_renewal() {
 }
 
 #[test]
+fn a_resize_keeps_its_first_slot_when_epoch_renewal_races_its_install() {
+    for refresh_first in [false, true] {
+        let core = Core::<u64>::new(4, 0, false, false);
+        // SAFETY: the test sequences the producer calls and owns the sole consumer role.
+        unsafe {
+            for item in [0, 1, 2] {
+                assert_eq!(core.mp_offer(item), Ok(()));
+            }
+            let resize_tail = core.tail.mp_observe();
+            let resize_epoch = core.producer.epoch.mp_observe();
+            let old = core.producer.tail_chunk.load(Ordering::Relaxed);
+            let resize_head = core.consumer.head.mp_observe();
+            assert_eq!((resize_tail, resize_epoch, resize_head), (6, 6, 0));
+            assert_eq!(resize_tail.wrapping_sub(resize_head), core.config.window());
+
+            assert_eq!(drain_all_sc(&core), [0, 1, 2]);
+            let renew_tail = core.tail.mp_observe();
+            let renew_epoch = core.producer.epoch.mp_observe();
+            let renew_head = core.consumer.head.mp_observe();
+            assert_eq!((renew_tail, renew_epoch, renew_head), (6, 6, 6));
+            assert_eq!(core.tail.mp_freeze(resize_tail), Ok(6));
+            assert_eq!(core.tail.mp_observe(), 7);
+
+            let next;
+            if refresh_first {
+                let (limit, refresh) = core.producer.epoch.mp_renew_epoch(
+                    renew_epoch,
+                    renew_head,
+                    core.config.window(),
+                );
+                assert_eq!((limit, refresh), (12, Ok(6)));
+                assert_eq!(core.producer.epoch.mp_observe(), 12);
+                assert_eq!(core.tail.mp_claim::<true>(renew_tail, INCREMENT), Err(7));
+                next = core.mp_resize(old, resize_tail);
+            } else {
+                next = core.mp_resize(old, resize_tail);
+                let (limit, refresh) = core.producer.epoch.mp_renew_epoch(
+                    renew_epoch,
+                    renew_head,
+                    core.config.window(),
+                );
+                assert_eq!((limit, refresh), (12, Err(12)));
+            }
+            assert_eq!(
+                (core.tail.mp_observe(), core.producer.epoch.mp_observe()),
+                (8, 12)
+            );
+            core.slot_at(&*next, resize_tail).publish(3);
+            assert_eq!(drain_all_sc(&core), [3]);
+        }
+    }
+}
+
+#[test]
+fn a_stale_resize_attempt_uses_the_published_head_before_retrying() {
+    let core = Core::<u64>::new(4, 0, false, false);
+    let stale_tail = core.tail.mp_observe();
+    set_empty_tickets(&core, -18);
+
+    // SAFETY: the test sequences the producer calls and owns the sole consumer role.
+    unsafe {
+        for item in [6, 7, 8] {
+            assert_eq!(core.mp_offer(item), Ok(()));
+        }
+        assert_eq!(drain_all_sc(&core), [6, 7, 8]);
+        for item in [0, 1, 2] {
+            assert_eq!(core.mp_offer(item), Ok(()));
+        }
+        let tail = core.tail.mp_observe();
+        let old = core.producer.tail_chunk.load(Ordering::Relaxed);
+        let head = core.consumer.head.mp_observe();
+        let window = core.config.window();
+        assert_eq!((tail, head, window), (-6, -12, 6));
+        assert_eq!(core.producer.epoch.mp_observe(), tail);
+        assert_eq!(core.tail.mp_freeze(tail), Ok(tail));
+
+        let next = core.allocate_chunk::<true>();
+        core.producer.tail_chunk.store(next, Ordering::Relaxed);
+        core.producer.epoch.mp_install_epoch(tail, window);
+
+        let sampled_epoch = core.producer.epoch.mp_observe();
+        assert_eq!(sampled_epoch, stale_tail);
+        let sampled_head = core.consumer.head.mp_observe();
+        assert_eq!(sampled_head, head);
+        assert!(stale_tail.wrapping_sub(sampled_head) as u64 >= window as u64);
+        assert_eq!(core.tail.mp_freeze(stale_tail), Err(-5));
+
+        core.link(old, next, tail);
+        core.tail.mp_finish_resize();
+        let Reservation::Reserved {
+            chunk,
+            tail: following,
+            count,
+        } = core.mp_reserve::<false>(4 * INCREMENT)
+        else {
+            panic!("expected the remaining successor slots");
+        };
+        assert_eq!((chunk, following, count), (next, -4, 2 * INCREMENT));
+        core.slot_at(&*chunk, following).publish(4);
+        core.slot_at(&*chunk, following.wrapping_add(INCREMENT))
+            .publish(5);
+        core.slot_at(&*next, tail).publish(3);
+        assert_eq!(drain_all_sc(&core), [0, 1, 2, 3, 4, 5]);
+    }
+}
+
+#[test]
 fn a_producer_with_a_retired_chunk_sample_must_retry_its_reservation() {
     let core = Core::<u64>::new(4, 1, false, false);
     // SAFETY: the test sequences the producer calls and owns the sole consumer role.

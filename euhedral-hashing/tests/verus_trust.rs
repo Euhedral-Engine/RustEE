@@ -1195,6 +1195,38 @@ fn sealed_link_evidence_uses_release_and_acquire_for_both_tags() {
 }
 
 #[test]
+fn a_producer_can_acquire_the_head_view_from_a_resize_epoch() {
+    let (_, _, sources) = read_workspace();
+    for (file, access, weakened, operation) in [
+        (
+            "resize.rs",
+            "atomic.store(epoch, Ordering::Release",
+            "atomic.store(epoch, Ordering::Relaxed",
+            "mp_install_epoch",
+        ),
+        (
+            "multi_producer.rs",
+            "atomic.load(Ordering::Acquire",
+            "atomic.load(Ordering::Relaxed",
+            "mp_observe",
+        ),
+    ] {
+        let path = format!("euhedral-data-structures/src/queues/sp_access/native/{file}");
+        let source = &sources
+            .iter()
+            .find(|source| source.path == path)
+            .unwrap()
+            .text;
+        assert!(cleanup_effect_problems(&path, &tokens(source)).is_empty());
+        assert_eq!(source.matches(access).count(), 1);
+        let mutant = source.replacen(access, weakened, 1);
+        let problems = cleanup_effect_problems(&path, &tokens(&mutant));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].1.contains(operation), "{problems:?}");
+    }
+}
+
+#[test]
 fn teardown_only_gates_the_decreasing_loop_specification() {
     let path = "euhedral-data-structures/src/queues/chunk/ring.rs";
     let ring = "impl<T> Ring<T> { fn destroy() {

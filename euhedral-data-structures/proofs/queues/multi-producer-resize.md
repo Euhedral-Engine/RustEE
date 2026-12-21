@@ -19,21 +19,30 @@ cross the signed boundary in ordinary reservation and resize.
 At a billion item positions per second, a full tail cycle takes about 292 years.
 It is physically implausible for the OS to preempt a producer that long between reading the current tail and attempting its CAS.
 
-The checked [ticket receipt](../../src/queues/sp_access/verus/mod.rs)
+The checked [ticket receipt](../../src/queues/sp_access/verus/history.rs)
 identifies the physical atomic word and the exact write stamp. The
 [arithmetic lemma](../../src/queues/verus/ticket_period.rs) proves that equal
-ticket bits denote the same even logical position when the positions
-differ by less than a full cycle. The contracts for epoch renewal, tail
-reservation, and tail freeze require `same_ticket` for the word they update.
+ticket bits denote the same logical position when the positions differ by
+less than a full cycle. Both histories start at the constructor's actual
+writes. Ordinary reservations, freezes, and reopening advance the encoded
+tail strictly. The freeze contributes one counter unit, and reopening
+contributes the second. A matching tail CAS within the bound therefore
+reads exactly the stamp the producer sampled.
 
-The queue-level proof still needs to establish three properties.
+The epoch history is nondecreasing, with each write recorded at its actual
+stamp. A renewal and a resize install can grant the same logical epoch.
+The epoch CAS returns the actual read event and the successful write event.
+A matching read within the bound denotes the sampled logical epoch, even
+if its write stamp differs.
 
-- **Coherence across words.** Relate the actual tail, epoch, and head
-  receipts so the observed epoch and head justify credit at the sampled tail.
-- **Logical ticket progress.** Tie the observed and candidate write stamps
-  to logical positions and establish that every later eligible matching write
-  advances the logical position. With those facts, the arithmetic result
-  gives `same_ticket`.
+The queue-level proof still needs to establish these properties.
+
+- **Coherence across words.** The observed epoch and head must justify credit
+  at the sampled tail. A delayed renewal that can insert into a timestamp gap
+  must fit below later grants. A resize installs credit at or above prior epoch
+  positions and must see the preceding install. CAS writes are consecutive
+  after that install, so the next install follows the whole suffix, including
+  renewals outside the resizer's view.
 - **Chunk and slot custody.** Tie the sampled generation and reserved
   positions to the live chunk and its slots.
 
@@ -71,13 +80,16 @@ with that unready slot and the consumer keeps its chunk live.
 The [native queue core](../../src/queues/core.rs) freezes an exhausted
 tail with a strong AcqRel compare-and-exchange that sets its low bit.
 The checked access returns the exact read and write event on success.
-Failure returns the value and event of a Relaxed read and grants no
-resize claim.
+Success establishes that the sampled epoch and tail have the same
+logical position. Failure returns the value and event of a Relaxed
+read, preserves both prior samples, and grants no resize claim.
 
 The resizer installs the producer's new chunk pointer, stores the new
-epoch with Relaxed ordering, and publishes the old chunk's LINK. A
-sealed resize claim ties the epoch store to the physical queue words,
-the sampled tail ticket and write stamp, and the configured window.
+epoch with Release ordering, and publishes the old chunk's LINK. An
+Acquire that reads this epoch write receives the resizer's view of the
+head even if the tail is still frozen. A sealed resize claim ties the
+epoch store to the physical queue words, the sampled tail ticket and
+write stamp, and the configured window.
 It records the LINK Release for the successor at that boundary. The
 Release fetch-add that reopens the tail publishes a view covering both
 the epoch store and the LINK Release. This update reads the frozen
@@ -90,7 +102,9 @@ staged successor cell. The caller supplies the view
 covering the freeze through publication and establishes that the
 frozen write remains current when it stores the epoch and reopens the
 tail. It supplies LINK custody and the relation between the native
-producer chunk pointer and the published successor.
+producer chunk pointer and the published successor. The epoch Release
+carries the head floor the resizer has acquired. The caller establishes
+that the floor is sufficient for the logical credit calculation.
 
 A producer that acquires the reopened tail receives its publication
 view. A successful ordinary reservation carries that view forward to

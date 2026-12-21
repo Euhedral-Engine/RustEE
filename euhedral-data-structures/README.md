@@ -42,9 +42,8 @@ An unbounded queue (`Queue::new(chunk_size)`) grows as needed; `with_pool` reuse
 Multi-producer reservation and resize proofs require the counter to advance less than one full cycle
 from each tail or epoch write actually observed to a compare-and-exchange that depends on it. The bound
 applies per observation regardless of elapsed time, throughput, or total queue lifetime. The queue-level
-proof still needs to establish coherence across the tail, epoch, and head observations, logical ticket
-progress, and custody of chunks and slots. Safe-API behavior across a full cycle in that interval remains
-unresolved.
+proof still needs to establish coherence across the tail, epoch, and head observations and custody of
+chunks and slots. Safe-API behavior across a full cycle in that interval remains unresolved.
 [Multi-producer proof scope](proofs/queues/multi-producer-resize.md#counter-cycle-scope)
 
 A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a closure, `drain_while`

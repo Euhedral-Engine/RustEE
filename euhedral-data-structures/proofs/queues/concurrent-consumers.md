@@ -23,7 +23,7 @@ queue obligations.
 
 ## Single-consumer head
 
-The [native head accesses](../../src/queues/sp_access/native.rs) start
+The [native head accesses](../../src/queues/sp_access/native/consumer.rs) start
 poll, peek, drain, and transfer with a Relaxed read of the latest head
 when the sole consumer's view covers that write. A cursor ties the write to
 the physical head and tracks the completed slot count across signed

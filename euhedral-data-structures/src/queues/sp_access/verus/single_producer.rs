@@ -1,0 +1,111 @@
+// verus: proven
+//! Single-producer credit and paired queue-word authority.
+
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, StoreData, group_view_history};
+use euhedral_weak_memory::thread_view::ThreadView;
+use vstd::cell::CellId;
+use vstd::prelude::*;
+
+use super::HeadFloor;
+use crate::queues::verus::sp_credit::{represents, sees_latest};
+
+verus! {
+
+broadcast use group_view_history;
+
+/// The producer's current logical credit and its physical write stamps.
+pub(in crate::queues) ghost struct ProducerPositions {
+    pub head: CellId,
+    pub window: i64,
+    pub bounded: bool,
+    pub first: (CellId, nat),
+    pub current: Option<(CellId, nat)>,
+    pub pending: Option<(CellId, nat)>,
+    pub tail_stamp: nat,
+    pub epoch_stamp: nat,
+    pub tail: int,
+    pub epoch: int,
+}
+
+/// The sole producer's paired tail and epoch histories.
+pub(in crate::queues) tracked struct ProducerTickets {
+    pub(in crate::queues::sp_access) tail: AtomicPointsTo<i64>,
+    pub(in crate::queues::sp_access) epoch: AtomicPointsTo<i64>,
+    pub(in crate::queues::sp_access) ghost positions: ProducerPositions,
+}
+
+impl ProducerTickets {
+    pub(in crate::queues) closed spec fn tail_word(self) -> AtomicPointsTo<i64> {
+        self.tail
+    }
+
+    pub(in crate::queues) closed spec fn epoch_word(self) -> AtomicPointsTo<i64> {
+        self.epoch
+    }
+
+    pub(in crate::queues) closed spec fn positions(self) -> ProducerPositions {
+        self.positions
+    }
+
+    pub(in crate::queues) open spec fn valid(self) -> bool {
+        let p = self.positions();
+        &&& 0 < p.window
+        &&& p.window % 2 == 0
+        &&& p.bounded ==> p.current.is_none() && p.pending.is_none()
+        &&& p.pending.is_some() ==> p.tail == p.epoch
+        &&& p.tail % 2 == 0
+        &&& p.epoch % 2 == 0
+        &&& 0 <= p.epoch - p.tail <= p.window
+        &&& self.tail_word().hist().is_max_timestamp(p.tail_stamp)
+        &&& self.epoch_word().hist().is_max_timestamp(p.epoch_stamp)
+        &&& represents(self.tail_word().hist().value(p.tail_stamp), p.tail)
+        &&& represents(self.epoch_word().hist().value(p.epoch_stamp), p.epoch)
+    }
+
+    pub(in crate::queues) open spec fn active(self) -> (CellId, nat) {
+        match self.positions().current {
+            Some(activation) => activation,
+            None => self.positions().first,
+        }
+    }
+
+    pub(in crate::queues) open spec fn ready_to_stage(self, start: int) -> bool {
+        let p = self.positions();
+        &&& self.valid()
+        &&& !p.bounded
+        &&& p.pending.is_none()
+        &&& p.tail == p.epoch == start
+    }
+
+    pub(in crate::queues) open spec fn staged(self, prior: Self, activation: (CellId, nat)) -> bool {
+        &&& self.valid()
+        &&& self.tail_word() == prior.tail_word()
+        &&& self.epoch_word() == prior.epoch_word()
+        &&& self.positions() == (ProducerPositions { pending: Some(activation), ..prior.positions() })
+    }
+
+    pub(in crate::queues) open spec fn visible(self, seen: ThreadView) -> bool {
+        &&& sees_latest(self.tail_word(), seen, self.positions().tail_stamp)
+        &&& sees_latest(self.epoch_word(), seen, self.positions().epoch_stamp)
+    }
+}
+
+pub(in crate::queues) ghost struct CreditRenewal {
+    pub sampled: i64,
+    pub read: LoadData,
+    pub floor: HeadFloor,
+    pub epoch_write: Option<StoreData>,
+}
+
+pub(in crate::queues::sp_access) broadcast proof fn ticket_fields(value: ProducerTickets)
+    ensures
+        #![trigger value.tail_word()]
+        #![trigger value.epoch_word()]
+        #![trigger value.positions()]
+        value.tail_word() == value.tail,
+        value.epoch_word() == value.epoch,
+        value.positions() == value.positions,
+{
+}
+
+} // verus!

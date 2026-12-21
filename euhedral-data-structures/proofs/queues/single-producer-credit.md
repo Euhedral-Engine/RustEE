@@ -6,7 +6,7 @@ seen the consumer enter the chunk.
 
 ## Verified guarantees
 
-- The [native marker accesses](../../src/queues/sp_access/native.rs) bind the
+- The [native marker accesses](../../src/queues/sp_access/native/entry.rs) bind the
   initial marker to the queue's head. Fresh and reused successors
   register one pending activation at the exhausted tail. The link
   grant makes that activation current, and the producer's cache can
