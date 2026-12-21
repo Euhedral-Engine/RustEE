@@ -269,6 +269,7 @@ impl<T> ClaimFlag<T> {
             _,
             _,
             _,
+            _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
         let tracked inv = FlagInvariant::<T>::new(
             (atomic.loc(), instance.id(), payload_id, predicate, registry, release,

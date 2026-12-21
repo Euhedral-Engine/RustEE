@@ -58,6 +58,13 @@ pub ghost struct ReleaseData {
     pub acquired: (nat, ThreadView),
 }
 
+pub ghost struct ClaimSample {
+    pub released: ReleaseData,
+    pub tip: nat,
+    pub held: bool,
+    pub history: AtomicHistory<bool>,
+}
+
 pub open spec fn release_still_in_history(history: AtomicHistory<bool>, release: ReleaseData) -> bool {
     &&& history.get(release.stamp) == Some((false, release.view))
     &&& history.get(release.acquired.0) == Some((true, release.acquired.1))
@@ -102,6 +109,9 @@ tokenized_state_machine!(ClaimOwnership {
 
         #[sharding(option)]
         pub guard: Option<(nat, ThreadView)>,
+
+        #[sharding(persistent_set)]
+        pub samples: Set<ClaimSample>,
     }
 
     init! {
@@ -111,6 +121,7 @@ tokenized_state_machine!(ClaimOwnership {
             init failed_reads = Set::empty();
             init released_messages = Set::empty();
             init guard = None;
+            init samples = Set::empty();
         }
     }
 
@@ -136,6 +147,15 @@ tokenized_state_machine!(ClaimOwnership {
                 data.stamp, false, data.view, pre.current.3.insert(data.stamp, false, data.view), Some(data),
             );
             add released_messages (union)= set { data };
+        }
+    }
+
+    transition! {
+        sample_after_release(released: ReleaseData) {
+            have released_messages >= set { released };
+            add samples (union)= set { ClaimSample {
+                released, tip: pre.current.0, held: pre.current.1, history: pre.current.3,
+            } };
         }
     }
 
@@ -241,11 +261,14 @@ tokenized_state_machine!(ClaimOwnership {
         }
     }
 
+    #[inductive(sample_after_release)]
+    fn sample_after_release_inductive(pre: Self, post: Self, released: ReleaseData) {}
+
     #[inductive(observe_failure)]
     fn observe_failure_inductive(pre: Self, post: Self, source: nat) {}
 });
 
-objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messages });
+objective_tokens!(ClaimOwnership { current, guard, failed_reads, released_messages, samples });
 
 pub struct FlagPredicate;
 

@@ -24,6 +24,7 @@ use vstd::tokens::InstanceId;
 verus! {
 
 type ClaimAttempt<'a, T> = (Option<ClaimGuard<'a, T>>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<FailedRead>>);
+type StandaloneRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>);
 type FencedRelease = (Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>, Tracked<ReleasedMessage>, Tracked<Option<RecordedSite>>);
 
 impl<T> ClaimCell<T> {
@@ -479,13 +480,12 @@ impl<T> ClaimGuard<'_, T> {
 
     #[inline]
     pub(in crate::sync) fn release_seq_cst_event(self, order: &mut LocalOrder)
-        -> ((unlock, fence, thread, view): (
-            Ghost<Event>, Ghost<Event>, Tracked<IsThread>, Tracked<ViewSeen>,
-        ))
+        -> ((unlock, fence, thread, view, message): StandaloneRelease)
         requires self.active(), self.cell().valid(*self.payload_value()),
             self.cell().valid_release(*self.payload_value(), Some(ReleaseOwner::standalone())),
             self.custody_matches(),
         ensures
+            self.cell().witnesses_release(message@, unlock@),
             unlock@.occurred(),
             fence@.occurred(),
             unlock@.execution() == fence@.execution(),
@@ -507,8 +507,8 @@ impl<T> ClaimGuard<'_, T> {
         no_unwind
     {
         let view = self.use_view();
-        let (unlock, fence, thread, view, _, _) = self.release_seq_cst_with_view(order, view, Ghost(ReleaseOwner::standalone()), Tracked(None));
-        (unlock, fence, thread, view)
+        let (unlock, fence, thread, view, message, _) = self.release_seq_cst_with_view(order, view, Ghost(ReleaseOwner::standalone()), Tracked(None));
+        (unlock, fence, thread, view, message)
     }
 
     #[inline]

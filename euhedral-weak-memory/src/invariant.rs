@@ -50,6 +50,14 @@ impl<K, V: Objective, Pred: InvariantPredicate<K, V>> ObjectiveInvariant<K, V, P
     {
         &self.inv
     }
+
+    /// Destroys the invariant and returns its objective contents under exclusive ownership.
+    pub proof fn into_inner(tracked self) -> (tracked value: V)
+        ensures Pred::inv(self.constant(), value),
+        opens_invariants [self.namespace()]
+    {
+        self.inv.into_inner()
+    }
 }
 
 /// A cell for one thread (it is not `Sync`) whose value, with the ghost state kept beside it, always satisfies a

@@ -74,6 +74,9 @@ that equal addresses belong to the same allocation.
 The history authority represents its value type through a proof-only marker.
 It can be shared with a native invariant even if that type is a raw pointer.
 Sharing the authority transfers no access to the pointee.
+Exclusive teardown reads through the real `AtomicPtr::get_mut`, consumes that
+cell's history authority, and returns its last pointer and observed message
+view. Rust's exclusive handoff orders the earlier accesses before that read.
 
 **Target assumption.** The model relies on RC11's requirement that program order and
 reads-from together are acyclic (Dang, Definition 2.14). On AArch64, rustc and LLVM

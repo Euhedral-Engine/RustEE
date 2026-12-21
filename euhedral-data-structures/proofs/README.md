@@ -36,6 +36,7 @@ which functions Verus verified.
 
 - [ClaimCell](sync/claim-cell.md)
 - [CompletionHook](sync/completion-hook.md)
+- [Mailbox](sync/mailbox.md)
 - [Owned state](sync/owned.md)
 - [Lifecycle locks](sync/lifecycle-locks.md)
 - [TakeAllStack](sync/take-all.md)
