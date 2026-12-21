@@ -25,12 +25,15 @@ mod flag;
 mod guard;
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
+pub(super) use self::flag_erased::FailedRead;
+#[cfg(all(not(loom), not(verus_keep_ghost)))]
 use self::flag_erased::{ClaimToken, FlagInvariant, Instance};
 
 #[cfg(all(not(loom), not(verus_keep_ghost)))]
 mod flag_erased {
     pub(super) type Instance = ();
     pub(super) type ClaimToken = ();
+    pub(in crate::sync) type FailedRead = ();
     pub(super) type FlagInvariant<T> = std::marker::PhantomData<T>;
 }
 
@@ -38,6 +41,8 @@ mod flag_erased {
 type Instance = ownership::ClaimOwnership::Instance;
 #[cfg(verus_keep_ghost)]
 type ClaimToken = ownership::ClaimOwnership::guard;
+#[cfg(verus_keep_ghost)]
+pub(super) type FailedRead = ownership::ClaimOwnership::failed_reads;
 #[cfg(verus_keep_ghost)]
 type FlagInvariant<T> = euhedral_weak_memory::invariant::ObjectiveInvariant<
     (
@@ -229,7 +234,7 @@ impl<T> ClaimCell<T> {
     #[cfg(not(loom))]
     #[inline]
     pub(super) fn try_claim_ordered(&self, order: &mut LocalOrder) -> Option<ClaimGuard<'_, T>> {
-        let (guard, _, _) = self.try_claim_event(order, Tracked::assume_new());
+        let (guard, _, _, _) = self.try_claim_event(order, Tracked::assume_new());
         guard
     }
 

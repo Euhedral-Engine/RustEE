@@ -6,20 +6,25 @@ after firing, or returns it untouched. The slot is accessed under a
 callback is invoked.
 
 The firing thread invokes a stored callback when it claims the slot.
-A registration that holds the slot during a concurrent fire can invoke the
-stored callback while rechecking after release. The registration can be
-refusing its own callback at that point. The deterministic race test holds
+Any overlapping registration that wins its retry can invoke the stored
+callback, including a registration that is refusing its own callback.
+The firing call can return before that invocation. The deterministic race test holds
 that registration's claim while a different thread calls `fire`.
 
-The verified slot operations preserve the identity of the refused callback
-and of the callback they take. Invocation consumes that callback once, after
-the guard releases the slot. The monotone fired-flag history establishes
+The native registration paths pass the acquired view through the slot
+access and release. The verified slot operations preserve the identity of
+the refused callback and of the callback they take. Invocation consumes
+the taken callback once after release. A callback panic propagates on the
+invoking thread. The refusal and delivery contracts describe normal returns. The monotone fired-flag history establishes
 that reading false identifies the initialization write. A swapping fire
 that reads false is the unique first publication and writes at the next
 timestamp. These rules are checked against the native Boolean swap and load.
 
-For a failed firing claim, the full-fence implication requires its actual
-claim source to be older than the unlock on the rechecking thread. Under
+A failed claim supplies a persistent witness to the true write it read.
+Opening that claim's invariant at a later cut recovers membership of the
+write in the same history. For a failed firing claim, the full-fence
+implication requires that source to be older than the unlock on the
+rechecking thread. Under
 those premises the recheck sees the first fire or a later modification. At
 a free cut whose latest claim write is that unlock, an SC failure after
 its fence cannot read any earlier claim. A successful retry instead adds

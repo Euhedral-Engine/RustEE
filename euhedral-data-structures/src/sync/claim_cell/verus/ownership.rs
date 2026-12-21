@@ -24,7 +24,10 @@ tokenized_state_machine!(ClaimOwnership {
         pub atomic: AtomicPointsTo<bool>,
 
         #[sharding(variable)]
-        pub current: (nat, bool, ThreadView),
+        pub current: (nat, bool, ThreadView, AtomicHistory<bool>),
+
+        #[sharding(persistent_set)]
+        pub failed_reads: Set<nat>,
 
         #[sharding(option)]
         pub guard: Option<(nat, ThreadView)>,
@@ -33,7 +36,8 @@ tokenized_state_machine!(ClaimOwnership {
     init! {
         start(initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {
             init atomic = atomic;
-            init current = (initial, false, message);
+            init current = (initial, false, message, atomic.hist());
+            init failed_reads = Set::empty();
             init guard = None;
         }
     }
@@ -41,25 +45,46 @@ tokenized_state_machine!(ClaimOwnership {
     transition! {
         claim(source: nat, message: ThreadView) {
             require pre.current.0 == source && !pre.current.1;
-            update current = (source + 1, true, message);
+            update current = (source + 1, true, message, pre.current.3.insert(source + 1, true, message));
             add guard += Some((source + 1, message));
         }
     }
 
     transition! {
         release(claim: (nat, ThreadView), released: nat, message: ThreadView) {
-            require pre.current == (claim.0, true, claim.1);
+            require pre.current.0 == claim.0 && pre.current.1 && pre.current.2 == claim.1;
             require claim.0 < released;
             remove guard -= Some(claim);
-            update current = (released, false, message);
+            require !pre.current.3.contains_timestamp(released);
+            update current = (released, false, message, pre.current.3.insert(released, false, message));
         }
     }
 
     property! {
         guard_is_current(claim: (nat, ThreadView)) {
             have guard >= Some(claim);
-            assert pre.current == (claim.0, true, claim.1);
+            assert pre.current.0 == claim.0 && pre.current.1 && pre.current.2 == claim.1;
         }
+    }
+
+    transition! {
+        observe_failure(source: nat) {
+            require pre.current.3.get_value(source) == Some(true);
+            add failed_reads (union)= set { source };
+        }
+    }
+
+    property! {
+        failure_is_in_history(source: nat) {
+            have failed_reads >= set { source };
+            assert pre.current.3.get_value(source) == Some(true);
+        }
+    }
+
+    #[invariant]
+    pub fn failed_reads_stay_true(&self) -> bool {
+        forall|source: nat| #[trigger] self.failed_reads.contains(source)
+            ==> self.current.3.get_value(source) == Some(true)
     }
 
     #[invariant]
@@ -71,13 +96,25 @@ tokenized_state_machine!(ClaimOwnership {
     fn start_inductive(post: Self, initial: nat, message: ThreadView, atomic: AtomicPointsTo<bool>) {}
 
     #[inductive(claim)]
-    fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {}
+    fn claim_inductive(pre: Self, post: Self, source: nat, message: ThreadView) {
+        broadcast use group_view_history;
+    }
 
     #[inductive(release)]
-    fn release_inductive(pre: Self, post: Self, claim: (nat, ThreadView), released: nat, message: ThreadView) {}
+    fn release_inductive(pre: Self, post: Self, claim: (nat, ThreadView), released: nat, message: ThreadView) {
+        broadcast use group_view_history;
+        assert forall|source: nat| #[trigger] post.failed_reads.contains(source)
+            implies post.current.3.get_value(source) == Some(true) by {
+            assert(pre.current.3.get(source).is_some());
+            assert(pre.current.3.contains_timestamp(source));
+        }
+    }
+
+    #[inductive(observe_failure)]
+    fn observe_failure_inductive(pre: Self, post: Self, source: nat) {}
 });
 
-objective_tokens!(ClaimOwnership { current, guard });
+objective_tokens!(ClaimOwnership { current, guard, failed_reads });
 
 pub struct FlagPredicate;
 
@@ -91,6 +128,7 @@ impl<T> InvariantPredicate<
     ) -> bool {
         &&& key.0 == state.0.loc()
         &&& key.1 == state.1.0.instance_id()
+        &&& state.1.0.value().3 == state.0.hist()
         &&& claim_history(state.0.hist(), (state.1.0.value().0, state.1.0.value().1))
         &&& state.0.hist().get_thread_view(state.1.0.value().0) == Some(state.1.0.value().2)
         &&& ordered_messages(state.0.hist())

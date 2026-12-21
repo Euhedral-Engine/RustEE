@@ -2,17 +2,23 @@
 //! Binds the claim token to the Rust guard and consumes it through the native release.
 
 use super::flag::ClaimFlag;
-use super::{ClaimCell, ClaimGuard, ClaimPayload, IsThread};
+use super::{ClaimCell, ClaimGuard, ClaimPayload, FailedRead, IsThread};
 use core::marker::PhantomData;
+#[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::AtomicHistory;
 use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder, fence_sc};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::full_fence::{EventKind, execution, sequenced_before};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::prelude::*;
 
 verus! {
+
+type ClaimAttempt<'a, T> = (Option<ClaimGuard<'a, T>>, Ghost<Event>, Tracked<IsThread>, Tracked<Option<FailedRead>>);
 
 impl<T> ClaimCell<T> {
     pub closed spec fn wf(&self) -> bool {
@@ -25,6 +31,27 @@ impl<T> ClaimCell<T> {
 
     pub(in crate::sync) closed spec fn location(&self) -> vstd::cell::CellId {
         self.claimed.loc()
+    }
+
+    pub(in crate::sync) closed spec fn witnesses_failure(&self, witness: FailedRead, attempt: Event) -> bool {
+        self.claimed.witnesses_failure(witness, attempt)
+    }
+
+    pub(in crate::sync) proof fn read_failed_source(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked witness: &FailedRead,
+        attempt: Event,
+    ) -> ((history, current): (AtomicHistory<bool>, (nat, bool)))
+        requires
+            self.wf(),
+            self.witnesses_failure(*witness, attempt),
+        ensures
+            history.get_value(witness.element()) == Some(true),
+            super::ownership::claim_history(history, current),
+        opens_invariants [self.namespace()]
+    {
+        self.claimed.read_failed_source(credit, witness, attempt)
     }
 
     pub(in crate::sync) closed spec fn timestamp(&self, view: ThreadView) -> Option<nat> {
@@ -61,7 +88,7 @@ impl<T> ClaimCell<T> {
         &'a self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((guard, attempt, thread): (Option<ClaimGuard<'a, T>>, Ghost<Event>, Tracked<IsThread>))
+    ) -> ((guard, attempt, thread, failed): ClaimAttempt<'a, T>)
         requires self.wf(),
         ensures
             guard.is_some() ==> {
@@ -69,10 +96,15 @@ impl<T> ClaimCell<T> {
                 &&& guard.unwrap().active()
                 &&& guard.unwrap().ready(final(view)@)
                 &&& guard.unwrap().claim_view().contains(final(view)@)
+                &&& attempt@.kind() == (EventKind::Write {
+                    location: self.location(), timestamp: guard.unwrap().claim_timestamp(), seq_cst: true,
+                })
                 &&& self.timestamp(old(view)@).is_some()
                     ==> self.timestamp(old(view)@).unwrap() < guard.unwrap().claim_timestamp()
             },
             final(view)@.contains(old(view)@),
+            guard.is_none() == failed@.is_some(),
+            failed@.is_some() ==> self.witnesses_failure(failed@.unwrap(), attempt@),
             guard.is_none() ==> match attempt@.kind() {
                 EventKind::FailedCas { location, .. } => location == self.location(),
                 _ => false,
@@ -86,11 +118,11 @@ impl<T> ClaimCell<T> {
         opens_invariants [self.namespace()]
         no_unwind
     {
-        let (claimed, token, attempt, thread) = self.claimed.claim(order, Tracked(view));
+        let (claimed, token, attempt, thread, failed) = self.claimed.claim(order, Tracked(view));
         if claimed {
-            (Some(ClaimGuard { cell: self, marker: PhantomData, token }), attempt, thread)
+            (Some(ClaimGuard { cell: self, marker: PhantomData, token }), attempt, thread, failed)
         } else {
-            (None, attempt, thread)
+            (None, attempt, thread, failed)
         }
     }
 }
@@ -105,6 +137,10 @@ impl<T> ClaimGuard<'_, T> {
         &&& self.token@.is_some()
         &&& self.cell.claimed.owns(self.token@.unwrap().0)
         &&& self.token@.unwrap().1.id() == self.cell.value.id()
+    }
+
+    pub(in crate::sync) closed spec fn payload_value(&self) -> &T {
+        self.token@.unwrap().1.value()
     }
 
     pub(in crate::sync) closed spec fn claim_timestamp(&self) -> nat {
@@ -147,8 +183,28 @@ impl<T> ClaimGuard<'_, T> {
         no_unwind
     {
         let view = self.use_view();
+        self.borrow_payload_mut_with_view(view)
+    }
+
+    #[inline]
+    pub(in crate::sync) fn borrow_payload_mut_with_view(
+        &mut self,
+        Tracked(view): Tracked<ViewSeen>,
+    ) -> (value: &mut T)
+        requires old(self).active(), old(self).ready(view@),
+        ensures
+            final(self).active(),
+            final(self).ready(view@),
+            final(self).cell() == old(self).cell(),
+            final(self).claim_timestamp() == old(self).claim_timestamp(),
+            final(self).claim_view() == old(self).claim_view(),
+            *value == *old(self).payload_value(),
+            *final(value) == *final(self).payload_value(),
+        opens_invariants none
+        no_unwind
+    {
         let tracked held = self.token.borrow_mut().tracked_borrow_mut();
-        self.cell.value.borrow_mut(Tracked(held), view)
+        self.cell.value.borrow_mut(Tracked(held), Tracked(view))
     }
 
     #[inline]
@@ -208,6 +264,21 @@ impl<T> ClaimGuard<'_, T> {
     {
         let tracked (held, payload) = self.token.borrow_mut().tracked_take();
         self.cell.claimed.release(order, Tracked(view), Tracked(held), Tracked(payload))
+    }
+
+    #[inline]
+    pub(in crate::sync) fn release_with_view(
+        mut self,
+        order: &mut LocalOrder,
+        Tracked(view): Tracked<ViewSeen>,
+    )
+        requires self.active(), self.ready(view@),
+        opens_invariants [self.cell().namespace()]
+        no_unwind
+    {
+        let tracked mut view = view;
+        self.release_inner_with_view(order, Tracked(&mut view));
+        self.finish_release();
     }
 
     #[inline]

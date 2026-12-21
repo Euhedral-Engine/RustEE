@@ -135,8 +135,7 @@ fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire(
     let mut order = HookOrder::begin();
     assert!(!hook.load_fired(&mut order));
     let slot = hook
-        .slot
-        .try_claim()
+        .claim_slot(&mut order)
         .expect("the second registration claims the slot");
     thread::scope(|scope| {
         assert!(scope.spawn(|| hook.fire()).join().unwrap());
@@ -157,4 +156,23 @@ fn an_occupied_slot_registrant_runs_the_stored_callback_after_a_concurrent_fire(
     assert_eq!(refused_runs.load(StdOrdering::SeqCst), 0);
     refused();
     assert_eq!(refused_runs.load(StdOrdering::SeqCst), 1);
+}
+
+#[test]
+fn a_callback_panic_propagates_after_releasing_the_slot() {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+
+    let hook = CompletionHook::new();
+    assert!(
+        hook.register(Box::new(|| resume_unwind(Box::new("stored callback"))))
+            .is_ok()
+    );
+    let panic =
+        catch_unwind(AssertUnwindSafe(|| hook.fire())).expect_err("callback panic propagates");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"stored callback"));
+    assert!(
+        !hook.slot.is_claimed(),
+        "invocation must happen after release"
+    );
+    assert!(!hook.fire(), "the firing transition already happened");
 }

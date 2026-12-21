@@ -7,8 +7,6 @@ use super::ownership::{
     ClaimOwnership, append_message, claim_history, initialized, released_claim, successful_claim,
 };
 use core::sync::atomic::Ordering;
-#[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::AtomicPointsTo;
 use euhedral_weak_memory::atomic_weak::PAtomicWeakBool;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::full_fence::EventKind;
@@ -16,16 +14,22 @@ use euhedral_weak_memory::atomic_weak::full_fence::{Event, LocalOrder};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::atomic_weak::group_view_history;
 #[cfg(verus_keep_ghost)]
+use euhedral_weak_memory::atomic_weak::{AtomicHistory, AtomicPointsTo};
+#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::invariant::ObjectiveInvariant;
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ThreadView;
 use euhedral_weak_memory::thread_view::ViewSeen;
 #[cfg(verus_keep_ghost)]
 use vstd::cell::CellId;
+#[cfg(verus_keep_ghost)]
+use vstd::invariant::OpenInvariantCredit;
 use vstd::open_atomic_invariant;
+#[cfg(verus_keep_ghost)]
+use vstd::open_atomic_invariant_in_proof;
 use vstd::prelude::*;
 
-use super::{ClaimToken, FlagInvariant, Instance, PayloadPointsTo};
+use super::{ClaimToken, FailedRead, FlagInvariant, Instance, PayloadPointsTo};
 #[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::ViewAt;
 
@@ -36,6 +40,7 @@ type ClaimResult<T> = (
     Tracked<Option<(ClaimToken, PayloadPointsTo<T>)>>,
     Ghost<Event>,
     Tracked<IsThread>,
+    Tracked<Option<FailedRead>>,
 );
 
 #[verifier::reject_recursive_types(T)]
@@ -68,6 +73,37 @@ impl<T> ClaimFlag<T> {
 
     pub closed spec fn owns(&self, token: ClaimToken) -> bool {
         token.instance_id() == self.instance@.id()
+    }
+
+    pub closed spec fn witnesses_failure(&self, witness: FailedRead, attempt: Event) -> bool {
+        &&& witness.instance_id() == self.instance@.id()
+        &&& attempt.occurred()
+        &&& attempt.execution() == euhedral_weak_memory::atomic_weak::full_fence::execution()
+        &&& attempt.kind() == (EventKind::FailedCas { location: self.loc(), source: witness.element() })
+    }
+
+    pub(super) proof fn read_failed_source(
+        tracked &self,
+        tracked credit: OpenInvariantCredit,
+        tracked witness: &FailedRead,
+        attempt: Event,
+    ) -> ((history, current): (AtomicHistory<bool>, (nat, bool)))
+        requires
+            self.wf(),
+            self.witnesses_failure(*witness, attempt),
+        ensures
+            history.get_value(witness.element()) == Some(true),
+            super::ownership::claim_history(history, current),
+        opens_invariants [self.namespace()]
+    {
+        let mut snapshot = arbitrary();
+        open_atomic_invariant_in_proof!(credit => self.inv.borrow().inner() => state => {
+            let tracked (points_to, (current, payload)) = state;
+            self.instance.borrow().failure_is_in_history(witness.element(), &current, witness);
+            snapshot = (points_to.hist(), (current.value().0, current.value().1));
+            state = (points_to, (current, payload));
+        });
+        snapshot
     }
 
     pub closed spec fn timestamp(&self, view: ThreadView) -> Option<nat> {
@@ -106,6 +142,7 @@ impl<T> ClaimFlag<T> {
             Tracked(instance),
             Tracked(current),
             _,
+            _,
         ) = ClaimOwnership::Instance::start(initial, view@, points_to);
         let tracked inv = FlagInvariant::<T>::new(
             (atomic.loc(), instance.id(), payload_id), (points_to, (current, Some(frozen))), namespace,
@@ -133,12 +170,14 @@ impl<T> ClaimFlag<T> {
         &self,
         order: &mut LocalOrder,
         Tracked(view): Tracked<&mut ViewSeen>,
-    ) -> ((claimed, token, attempt, thread): ClaimResult<T>)
+    ) -> ((claimed, token, attempt, thread, failed): ClaimResult<T>)
         requires
             self.wf(),
         ensures
             final(view)@.contains(old(view)@),
             claimed == token@.is_some(),
+            !claimed == failed@.is_some(),
+            failed@.is_some() ==> self.witnesses_failure(failed@.unwrap(), attempt@),
             claimed ==> {
                 &&& self.owns(token@.unwrap().0)
                 &&& token@.unwrap().1.id() == self.payload()
@@ -170,6 +209,7 @@ impl<T> ClaimFlag<T> {
         broadcast use group_view_history;
         let claimed;
         let tracked mut token = None;
+        let tracked mut failed = None;
         let attempt;
         let thread;
         open_atomic_invariant!(self.inv.borrow().inner() => state => {
@@ -196,6 +236,10 @@ impl<T> ClaimFlag<T> {
                     claimed = true;
                 },
                 Err(_) => {
+                    proof {
+                        let tracked observed = self.instance.borrow().observe_failure(update.load_timestamp, &current);
+                        failed = Some(observed);
+                    }
                     claimed = false;
                 },
             }
@@ -203,7 +247,7 @@ impl<T> ClaimFlag<T> {
             attempt = observed;
             thread = witness;
         });
-        (claimed, Tracked(token), attempt, thread)
+        (claimed, Tracked(token), attempt, thread, Tracked(failed))
     }
 
     #[inline]

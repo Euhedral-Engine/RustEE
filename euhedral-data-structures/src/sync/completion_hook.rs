@@ -6,12 +6,16 @@ use super::loom::Ordering;
 #[cfg(not(loom))]
 use euhedral_weak_memory::atomic_weak::full_fence::LocalOrder;
 #[cfg(not(loom))]
+use euhedral_weak_memory::thread_view::ViewSeen;
+#[cfg(not(loom))]
 use vstd::prelude::*;
 #[cfg(not(loom))]
 use vstd::thread::IsThread;
 
 #[cfg(not(loom))]
 mod fired;
+#[cfg(not(loom))]
+mod registration;
 mod slot;
 
 #[cfg(verus_keep_ghost)]
@@ -56,13 +60,15 @@ pub type Callback = Box<dyn FnOnce() + Send>;
 /// its finishing point; whoever wants to hear of it calls [`register`](Self::register).
 ///
 /// - The firing thread runs a stored callback when it claims the slot.
-/// - A registering thread that holds the slot during a concurrent fire may run the stored callback,
-///   including when its own callback is refused.
+/// - An overlapping registering thread can win the retry and run the stored callback, including
+///   when its own callback is refused.
 /// - One registered after runs at once, on the registering thread.
 /// - A registration is refused, and the callback handed back unrun, while another callback is registered or
 ///   while another registration is in progress. There is no replacing.
 ///
-/// The callback runs after the hook has let go of it, so it may register again; it must not wait.
+/// The callback runs after the hook releases the slot, so it may register again. It must not wait.
+/// A callback panic propagates on the thread that invokes it. Delivery and refusal guarantees
+/// describe calls that return normally.
 pub struct CompletionHook {
     #[cfg(loom)]
     fired: AtomicBool,
@@ -92,44 +98,88 @@ impl CompletionHook {
     /// when one is already registered or another registration is in progress.
     pub fn register(&self, callback: Callback) -> Result<(), Callback> {
         let mut order = HookOrder::begin();
-        if self.load_fired(&mut order) {
-            slot::invoke_once(callback);
-            return Ok(());
+        #[cfg(not(loom))]
+        {
+            use registration::Registration;
+            let (decision, view) = registration::begin(&self.fired, &self.slot, &mut order);
+            match decision {
+                Registration::Run => slot::deliver(Ok(()), Some(callback)).0,
+                Registration::Refused => Err(callback),
+                Registration::Held(slot) => {
+                    self.register_with_view(slot, callback, &mut order, view)
+                }
+            }
         }
-        let Some(slot) = self.claim_slot(&mut order) else {
-            // The claim is held by a firing, or by another registration.
+        #[cfg(loom)]
+        {
             if self.load_fired(&mut order) {
                 slot::invoke_once(callback);
                 return Ok(());
             }
-            return Err(callback);
-        };
-        self.register_claimed(slot, callback, &mut order)
+            let Some(slot) = self.claim_slot(&mut order) else {
+                if self.load_fired(&mut order) {
+                    slot::invoke_once(callback);
+                    return Ok(());
+                }
+                return Err(callback);
+            };
+            self.register_claimed(slot, callback, &mut order)
+        }
     }
 
+    #[cfg(not(loom))]
+    #[inline]
+    fn register_with_view(
+        &self,
+        slot: ClaimGuard<'_, Option<Callback>>,
+        callback: Callback,
+        order: &mut HookOrder,
+        view: Tracked<ViewSeen>,
+    ) -> Result<(), Callback> {
+        let (result, callback) =
+            registration::finish(&self.fired, &self.slot, slot, callback, order, view);
+        slot::deliver(result, callback).0
+    }
+
+    #[cfg(any(loom, test))]
     #[inline]
     fn register_claimed(
         &self,
-        mut slot: ClaimGuard<'_, Option<Callback>>,
+        slot: ClaimGuard<'_, Option<Callback>>,
         callback: Callback,
         order: &mut HookOrder,
     ) -> Result<(), Callback> {
-        let result = slot::register(&mut *slot, callback);
-        self.recheck_after_releasing(slot, order);
-        result
+        #[cfg(not(loom))]
+        {
+            self.register_with_view(slot, callback, order, Tracked::assume_new())
+        }
+        #[cfg(loom)]
+        {
+            let mut slot = slot;
+            let result = slot::register(&mut *slot, callback);
+            slot.release_seq_cst();
+            if self.load_fired(order) {
+                self.run_stored(order);
+            }
+            result
+        }
     }
 
-    /// Fires the hook and runs the registered callback. Returns whether this call fired it; a later call
-    /// does nothing.
+    /// Marks the hook fired and tries to take the stored callback. An overlapping registration can
+    /// run the stored callback after this call returns. Returns whether this call marked the hook fired.
     pub fn fire(&self) -> bool {
         let mut order = HookOrder::begin();
         #[cfg(not(loom))]
         {
-            let (already, guard, _, _) = self.fired.publish_and_claim(&self.slot, &mut order);
+            let (already, guard, _, _, _, view) =
+                self.fired.publish_and_claim(&self.slot, &mut order);
             if already {
                 return false;
             }
-            Self::run_claimed(guard);
+            if let Some(guard) = guard {
+                let callback = registration::take_and_release(guard, &mut order, view);
+                slot::deliver((), callback);
+            }
         }
         #[cfg(loom)]
         {
@@ -141,6 +191,7 @@ impl CompletionHook {
         true
     }
 
+    #[cfg(any(loom, test))]
     #[inline]
     fn load_fired(&self, _order: &mut HookOrder) -> bool {
         #[cfg(not(loom))]
@@ -151,6 +202,7 @@ impl CompletionHook {
         self.fired.load(Ordering::SeqCst)
     }
 
+    #[cfg(any(loom, test))]
     #[inline]
     fn claim_slot(&self, _order: &mut HookOrder) -> Option<ClaimGuard<'_, Option<Callback>>> {
         #[cfg(not(loom))]
@@ -161,32 +213,12 @@ impl CompletionHook {
         self.slot.try_claim()
     }
 
-    // When fire cannot claim the slot, the registering holder rechecks after releasing it.
-    #[inline]
-    fn recheck_after_releasing(
-        &self,
-        slot: ClaimGuard<'_, Option<Callback>>,
-        order: &mut HookOrder,
-    ) {
-        #[cfg(not(loom))]
-        {
-            let (_, claimed, _, _, _, _) = self.fired.recheck_and_retry(&self.slot, slot, order);
-            Self::run_claimed(claimed);
-        }
-        #[cfg(loom)]
-        {
-            slot.release_seq_cst();
-            if self.load_fired(order) {
-                self.run_stored(order);
-            }
-        }
-    }
-
     #[cfg(loom)]
     fn run_stored(&self, order: &mut HookOrder) {
         Self::run_claimed(self.claim_slot(order));
     }
 
+    #[cfg(loom)]
     fn run_claimed(slot: Option<ClaimGuard<'_, Option<Callback>>>) {
         let Some(mut slot) = slot else {
             return;
