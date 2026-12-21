@@ -20,7 +20,9 @@ use super::trusted::{EpochRefs, MetadataKey};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_charges::epoch_charges;
 #[cfg(verus_keep_ghost)]
-use super::trusted::epoch_refs::{EpochLease, EpochLifetime, EpochZero, room, valid_charges};
+use super::trusted::epoch_refs::{
+    EpochLease, EpochLifetime, EpochZero, RetainEvent, RetainedEpoch, room, valid_charges,
+};
 #[cfg(verus_keep_ghost)]
 use super::trusted::epoch_word::{EpochReset, EpochWriter};
 #[cfg(verus_keep_ghost)]
@@ -111,11 +113,6 @@ impl EpochCount {
         self.key().0.accepts_charge(charge)
     }
 }
-
-#[cfg(verus_keep_ghost)]
-pub(super) type RetainEvent = (u64, AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData);
-#[cfg(verus_keep_ghost)]
-pub(super) type RetainedEpoch = (EpochLease, Ghost<RetainEvent>);
 
 impl EpochCount {
     pub(super) open spec fn retained_by(&self, event: RetainEvent, before_view: ThreadView, after_view: ThreadView) -> bool {

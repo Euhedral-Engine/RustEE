@@ -1,7 +1,7 @@
 // verus: proven
 //! Charges and acquisition receipts for reusable epoch counts.
 
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, group_view_history};
+use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, UpdateData, group_view_history};
 use euhedral_weak_memory::thread_view::{ThreadView, group_thread_view_axioms};
 use verus_state_machines_macros::tokenized_state_machine;
 use vstd::cell::CellId;
@@ -28,6 +28,9 @@ euhedral_weak_memory::objective_tokens!(epoch_refs {
 verus! {
 
 broadcast use {group_view_history, group_thread_view_axioms};
+
+pub(in crate::pool::banked_lifo) type RetainEvent = (u64, AtomicPointsTo<u64>, AtomicPointsTo<u64>, UpdateData);
+pub(in crate::pool::banked_lifo) type RetainedEpoch = (EpochLease, Ghost<RetainEvent>);
 
 pub ghost struct EpochPhase {
     pub region: RefRegion,
