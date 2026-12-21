@@ -725,6 +725,8 @@ impl QueueWord {
         value
     }
 
+    /// The epoch CAS relies on the exact observed epoch write under `same_ticket`.
+    /// The caller relates the observed tail and head writes to the logical credit calculation.
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(epoch): Tracked<&mut AtomicPointsTo<i64>>, Tracked(view): Tracked<&mut ViewSeen>,
@@ -803,6 +805,8 @@ impl QueueWord {
         (next, result)
     }
 
+    /// The reservation is conditional on `same_ticket` for the observed tail write.
+    /// The epoch receipt must grant room for that same logical tail position.
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,
@@ -897,6 +901,8 @@ impl QueueWord {
         result
     }
 
+    /// The freeze is conditional on `same_ticket` for the sampled tail write.
+    /// The caller ties both sample stamps to the same exhausted logical position.
     #[inline(always)]
     #[verus_spec(result =>
         with Tracked(tail): Tracked<&mut AtomicPointsTo<i64>>, Tracked(epoch): Tracked<&AtomicPointsTo<i64>>,

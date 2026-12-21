@@ -1,5 +1,38 @@
 # Multi-producer reservation and resize
 
+## Counter-cycle scope
+
+The proof is conditional. For each tail and epoch observation used by a
+dependent compare-and-exchange, the corresponding counter must advance
+strictly less than one full cycle from the write the observation actually
+read to that compare-and-exchange. A successful epoch renewal can supply its
+exact new write to a later reservation.
+
+Tail and epoch use signed 64-bit counters that advance by two per item
+position. The tail's low bit marks resize. Starting from zero, the sign
+changes after `2^62` item positions, and the same counter bits recur after
+`2^63` positions (`2^64` counter units). The bound counts counter advances
+for each observation independently of elapsed time, throughput, or total
+queue lifetime. The [native wrap tests](../../tests/unit/queues/core.rs)
+cross the signed boundary in ordinary reservation and resize.
+
+The checked [ticket receipt](../../src/queues/sp_access/verus/mod.rs)
+identifies the physical atomic word and the exact write stamp. The
+[arithmetic lemma](../../src/queues/verus/ticket_period.rs) proves that equal
+ticket bits denote the same even logical position when the positions
+differ by less than a full cycle. A caller can use that result to prove
+`same_ticket` once it has tied the observed and candidate write stamps to
+the logical history and established that every later eligible matching
+write advances the logical position. The contracts for epoch renewal,
+tail reservation, and tail freeze require `same_ticket` for the word
+they update. The caller still supplies the logical relationship between
+the tail, epoch, and head receipts.
+
+The condition has no runtime enforcement. A stale expected value can
+match a different write after the bits recur, and safe-API behavior in
+that case remains unresolved. The arithmetic also leaves chunk identity
+and slot custody as separate proof obligations.
+
 ## Ordinary reservation
 
 The producer acquires the tail and epoch before attempting a reservation.
@@ -44,10 +77,8 @@ write, clears the flag, and reserves the first slot of the successor.
 The installed epoch and reopened tail preserve their logical positions
 across signed wrap.
 
-The caller ties the sampled ticket to its actual generation, relating
-the epoch sample, predecessor's LINK slot, and staged successor cell.
-The checked freeze requires that a matching write at or after the
-sampled tail stamp is that same write. The caller supplies the view
+The caller ties the sampled generation to the predecessor's LINK slot and
+staged successor cell. The caller supplies the view
 covering the freeze through publication and establishes that the
 frozen write remains current when it stores the epoch and reopens the
 tail. It supplies LINK custody and the relation between the native
@@ -55,7 +86,4 @@ producer chunk pointer and the published successor.
 
 A producer that acquires the reopened tail receives its publication
 view. A successful ordinary reservation carries that view forward to
-later readers. The proof takes the relation between logical positions
-across the head and epoch history, generation identity at the CAS, and
-chunk and slot custody as premises. The queue-level proof through full
-ticket recurrence remains open.
+later readers.

@@ -31,6 +31,16 @@
 
 The constructors ending in `_with_handles` or `_and_handles` issue the initial producer and consumer with the queue.
 
+### Multi-producer proof scope
+
+The multi-producer proof requires less than one full counter cycle between each tail or epoch write actually
+observed and a dependent compare-and-exchange. Signed counters use two counter units per item position, leaving
+the tail's low bit available for resize. Starting from zero, the sign changes after `2^62` item positions and the same bits
+recur after `2^63`. The proof condition applies to each observation independently of elapsed time, throughput,
+or total queue lifetime. Ordinary signed wrap remains covered by native tests. The runtime has no condition
+that rejects a stale sample after a full cycle, and safe-API behavior in that case remains unresolved.
+[Multi-producer proof scope](../../../../euhedral-data-structures/proofs/queues/multi-producer-resize.md#counter-cycle-scope)
+
 ### Six-Block 128-Byte Padded `Core` Layout
 
 [`queues/core.rs`](../../../../euhedral-data-structures/src/queues/core.rs) lays out `#[repr(C)] struct Core<T, S>` in six dedicated `CachePadded` (128-byte) blocks matching upstream `BaseConcurrentQueue`'s inheritance padding:

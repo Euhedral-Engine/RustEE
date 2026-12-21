@@ -23,7 +23,7 @@ Padded atomics, queues, sync cells and plain collections for RustEE.
 
 ### Role handles
 
-A queue hands out **role handles**, so the whole public API is safe:
+A queue hands out **role handles** through safe Rust methods:
 
 - A **`Single`** role has at most one live handle at a time. Its handle uses `&mut self` to produce or consume items.
   `try_producer` and `try_consumer` return `None` while that role is held. Dropping its handle makes it available again.
@@ -38,6 +38,12 @@ So `MpscQueue<T>` gives a cloneable `Producer<T, Multi>` and one `Consumer<T, Si
 ### Chunked queues
 
 An unbounded queue (`Queue::new(chunk_size)`) grows as needed; `with_pool` reuses retired chunks. A bounded queue (`Queue::bounded(capacity)`) holds exactly `capacity` elements, and `offer` hands the element back when it is full. A consumer that sees an element sees everything its producer wrote before offering it.
+
+Multi-producer reservation and resize proofs cover the interval from each tail or epoch write actually observed
+to a compare-and-exchange that depends on it, provided the counter advances less than one full cycle in that
+interval. This applies per observation regardless of elapsed time, throughput, or total queue lifetime.
+Safe-API behavior across a full cycle in that interval remains unresolved.
+[Multi-producer proof scope](proofs/queues/multi-producer-resize.md#counter-cycle-scope)
 
 A consumer can `poll` one element, `peek` at it, `drain` up to a limit into a closure, `drain_while`
 up to the first element a `stop` predicate matches (leaving it queued), or `drain_to` another

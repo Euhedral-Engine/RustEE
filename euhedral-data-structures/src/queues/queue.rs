@@ -94,6 +94,11 @@ pub type PointerMpmcQueue<T> = Queue<T, Multi, Multi, PointerSlot<T>>;
 /// When its last handle drops, cleanup contains individual item destructor panics and continues
 /// across the remaining items and chunks.
 ///
+/// Multi-producer reservation and resize proofs require less than one full counter cycle between each
+/// tail or epoch write actually observed and a dependent compare-and-exchange. A full cycle spans
+/// `2^63` item positions. The condition applies per observation regardless of elapsed time, throughput,
+/// or total queue lifetime. Safe-API behavior across a full cycle in this interval remains unresolved.
+///
 /// The queue's tail, head, epoch, configuration and consumer lock each live alone in a 128-byte block,
 /// in the order and with the isolation upstream gets from its `TailPad`/`MidPad` chain; see
 /// the private `Core` in `queues/core.rs` for the layout.
