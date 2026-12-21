@@ -1,8 +1,8 @@
 // verus: proven
 //! A stop publication has a successor exchange at the final claim release.
 
-use super::checked::Failure;
 use super::head::Head;
+use super::protocol::Failure;
 use super::types::{ClaimSnapshot, ExchangeStep, Observation};
 use crate::sync::ClaimCell;
 use crate::sync::claim_cell::ReleasedMessage;

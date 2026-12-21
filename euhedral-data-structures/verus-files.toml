@@ -65,6 +65,7 @@ proven = [
     "src/sync/lifecycle/locks.rs",
     "src/sync/mailbox/checked.rs",
     "src/sync/mailbox/head.rs",
+    "src/sync/mailbox/protocol.rs",
     "src/sync/mailbox/verus/handoff.rs",
     "src/sync/mailbox/verus/history.rs",
     "src/sync/mailbox/verus/state.rs",
@@ -108,7 +109,7 @@ proven = [
 "src/sync/completion_hook.rs" = "9349c1b4d0bff3a140bfd713c147d252ab066dfe9b1fc5dfd16dcdb5b3f227f9"
 "src/sync/lifecycle.rs" = "27a2ea2210d60a56b5056df6ab57c1eb5def345fe25d882d83e310816aa89faa"
 "src/sync/lifecycle/verus/specifications.rs" = "0e58a112bd631fdaacf2c5f24bb158ee3138beca2837b545530df708ad8cbf7d"
-"src/sync/mailbox.rs" = "fac2e03b335f53c3cfd67b211b246e96adbc6c624b917afef50ca931a3d96730"
+"src/sync/mailbox.rs" = "1bc799e0795177601cb9dbd9b24d1b0a9d35f8436e742fad4761e2a9e4294ceb"
 "src/sync/mailbox/boxes.rs" = "ba10130320dbd620b8a1b80d121b44cd73e615de4020da7ed0a1974585ab720b"
 "src/sync/owned/trusted.rs" = "98ce3bd560e55dd67cce4bdb31e7f169562389e346c4770cb5436aa37e8921ef"
 "src/sync/take_all.rs" = "9bdfc09d7e0ffc05788bc9d9feb296469ab1ded41a9374dbc6973fe91beac544"

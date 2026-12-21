@@ -15,6 +15,8 @@ mod head;
 #[cfg(verus_keep_ghost)]
 #[path = "mailbox/verus/history.rs"]
 mod history;
+#[cfg(not(loom))]
+mod protocol;
 #[cfg(verus_keep_ghost)]
 #[path = "mailbox/verus/state.rs"]
 mod state;
@@ -22,12 +24,12 @@ mod state;
 mod types {
     #[cfg(verus_keep_ghost)]
     pub(super) type ClaimSnapshot = crate::sync::claim_cell::ownership::ClaimOwnership::samples;
-    #[cfg(not(verus_keep_ghost))]
+    #[cfg(all(not(loom), not(verus_keep_ghost)))]
     pub(super) type ClaimSnapshot = ();
 
     #[cfg(verus_keep_ghost)]
     pub(super) type ExchangeStep = super::history::MailboxHistory::exchanges;
-    #[cfg(not(verus_keep_ghost))]
+    #[cfg(all(not(loom), not(verus_keep_ghost)))]
     pub(super) type ExchangeStep = ();
 
     #[cfg(verus_keep_ghost)]
