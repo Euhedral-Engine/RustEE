@@ -1,5 +1,5 @@
 use super::{
-    AcqRel, Acquire, BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, Relaxed, Release,
+    AcqRel, Acquire, BankedLifo, CLOSED, COHORT, FIRST_EPOCH, FROZEN, LAST_STAMP, LifoHead,
     UNINITIALIZED, cursor,
 };
 
@@ -7,20 +7,20 @@ use super::{
 fn a_paused_guarded_bank_allows_other_bank_then_cohort_progress() {
     let lifo = BankedLifo::new(4, true).unwrap();
     let head = lifo.head(true);
-    head.tagged.store(cursor(0, LAST_STAMP << 1), Relaxed);
+    stage(&head, cursor(0, LAST_STAMP << 1));
     let (stale, paused_first) = lifo.guarded_head(&head).unwrap();
     let stale_next = lifo.successor(0);
     assert_eq!(lifo.pop(&head), Some(0));
     lifo.push(&head, 0);
-    assert_eq!((head.tagged.load(Acquire) >> 32) as u32 & 1, 1);
+    assert_eq!((head.tagged.load() >> 32) as u32 & 1, 1);
     assert_ne!(head.banks[0].load(), CLOSED);
     assert_eq!(BankedLifo::current(&head), UNINITIALIZED);
 
-    head.tagged.store(cursor(0, (LAST_STAMP << 1) | 1), Relaxed);
+    stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
     let (_, paused_second) = lifo.guarded_head(&head).unwrap();
     assert_eq!(lifo.pop(&head), Some(0));
     lifo.push(&head, 0);
-    assert_eq!((head.tagged.load(Acquire) >> 32) as u32, COHORT);
+    assert_eq!((head.tagged.load() >> 32) as u32, COHORT);
     assert!(!BankedLifo::replace_guarded(
         &head,
         &paused_first,
@@ -40,9 +40,8 @@ fn quiescent_banks_reuse_across_multiple_stamp_ranges() {
     let lifo = BankedLifo::new(2, true).unwrap();
     let head = lifo.head(true);
     for _ in 0..6 {
-        let bank = (head.tagged.load(Acquire) >> 32) as u32 & 1;
-        head.tagged
-            .store(cursor(0, (LAST_STAMP << 1) | bank), Relaxed);
+        let bank = (head.tagged.load() >> 32) as u32 & 1;
+        stage(&head, cursor(0, (LAST_STAMP << 1) | bank));
         let slot = lifo.pop(&head).unwrap();
         assert_eq!(slot, 0);
         lifo.push(&head, slot);
@@ -57,19 +56,19 @@ fn quiescent_banks_reuse_across_multiple_stamp_ranges() {
 fn a_paused_freezer_leaves_the_other_bank_and_then_the_cohort_available() {
     let lifo = BankedLifo::new(4, true).unwrap();
     let head = lifo.head(true);
-    head.tagged.store(cursor(1, FROZEN), Relaxed);
+    stage(&head, cursor(1, FROZEN));
 
     lifo.push(&head, 0);
-    assert_eq!((head.tagged.load(Acquire) >> 32) as u32 & 1, 1);
+    assert_eq!((head.tagged.load() >> 32) as u32 & 1, 1);
     assert_eq!(head.banks[0].load(), 0);
-    head.tagged.store(cursor(0, (LAST_STAMP << 1) | 1), Relaxed);
+    stage(&head, cursor(0, (LAST_STAMP << 1) | 1));
     let (_, paused) = lifo.guarded_head(&head).unwrap();
     assert_eq!(lifo.detach(&head), 0);
     assert!(lifo.is_empty(&head));
     for slot in (0..4).rev() {
         lifo.push(&head, slot);
     }
-    assert_eq!((head.tagged.load(Acquire) >> 32) as u32, COHORT);
+    assert_eq!((head.tagged.load() >> 32) as u32, COHORT);
     head.banks[0].close();
     drop(paused);
 
@@ -104,8 +103,8 @@ fn the_head_encoding_preserves_the_largest_logical_capacity() {
 fn released_drain_slots_can_be_reused_while_admitted_pops_keep_the_prefix() {
     let lifo = BankedLifo::new(4, true).unwrap();
     let head = lifo.head(true);
-    head.tagged.store(cursor(0, COHORT), Release);
-    lifo.prepare_cohort(&head, head.tagged.load(Acquire));
+    stage(&head, cursor(0, COHORT));
+    lifo.prepare_cohort(&head, head.tagged.load());
     for available in [4, 3] {
         assert!(BankedLifo::replace(
             &head,
@@ -133,7 +132,7 @@ fn released_drain_slots_can_be_reused_while_admitted_pops_keep_the_prefix() {
 fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
     let lifo = BankedLifo::new(3, false).unwrap();
     let head = lifo.head(false);
-    head.tagged.store(cursor(super::END, COHORT), Release);
+    stage(&head, cursor(super::END, COHORT));
     assert_eq!(lifo.pop(&head), None);
     lifo.push(&head, 0);
     let expected = BankedLifo::current(&head);
@@ -169,4 +168,8 @@ fn canceling_a_proposal_leaves_the_predecessor_owned_by_the_stack() {
     for epoch in &lifo.epochs {
         assert_eq!(epoch.refs.load(Acquire), 0);
     }
+}
+
+fn stage(head: &LifoHead, word: u64) {
+    assert!(head.tagged.replace(head.tagged.sample(), word).is_ok());
 }

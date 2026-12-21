@@ -67,9 +67,13 @@ checks decoding, state bounds, and the reserved sentinel at full logical
 capacity. The 64-bit row layout has a monotone bounded lookup when the
 count and snapshot ID exceed the widths of the ordinary packed layout.
 
-The tagged-head calls still need a proof that activation and terminal
-CAS transfer the gate receipt and that a guarded successor read uses the
-validated incarnation. The checked [size-class bitmap](size-class-pool.md)
+The [physical tagged head](../../src/pool/banked_lifo/tagged.rs) checks
+the actual Acquire observations and strong acquire-release CAS. It
+bounds the index of every recorded head word, distinguishes a historical
+observation from a latest RMW, and identifies the most recent word a
+successful CAS replaced. Activation and the terminal CAS still need a
+proof that they transfer the gate receipt and that a guarded successor
+read uses the validated incarnation. The checked [size-class bitmap](size-class-pool.md)
 supplies slot ownership and release views independently. The fallback
 protocol and pool contracts still need executable proofs of snapshot and
 epoch accounting, per-class linearization, acquired views of values and

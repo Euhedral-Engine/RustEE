@@ -4,17 +4,18 @@ use std::alloc::Layout;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
-use super::EMPTY_INDEX as END;
-
 use encoding::{Encoding, FIRST_EPOCH};
 use free_ids::FreeIds;
 use gate::BankGate;
+use tagged::TaggedHead;
+pub(super) use word::END;
 use word::{CLOSED, FROZEN, cursor};
 
 mod banks;
 mod encoding;
 mod free_ids;
 mod gate;
+mod tagged;
 mod trusted;
 mod wide;
 mod word;
@@ -40,7 +41,7 @@ pub(super) fn allocate<T>(
 }
 
 pub(super) struct LifoHead {
-    tagged: AtomicU64,
+    tagged: TaggedHead,
     cohort: AtomicU64,
     initial_epoch: Epoch,
     banks: [BankGate; 2],
@@ -49,7 +50,7 @@ pub(super) struct LifoHead {
 impl LifoHead {
     fn new(slot: u32) -> Self {
         Self {
-            tagged: AtomicU64::new(cursor(slot, 0)),
+            tagged: TaggedHead::new(slot),
             cohort: AtomicU64::new(UNINITIALIZED),
             banks: [BankGate::new(false), BankGate::new(true)],
             initial_epoch: Epoch {
@@ -181,7 +182,7 @@ impl BankedLifo {
 
     fn record_slot(&self, head: &LifoHead, id: usize) -> u32 {
         if id == FIRST_EPOCH {
-            head.tagged.load(Acquire) as u32
+            head.tagged.load() as u32
         } else {
             self.records[id].slot.load(Relaxed)
         }
@@ -210,7 +211,7 @@ impl BankedLifo {
     }
 
     pub(super) fn is_empty(&self, head: &LifoHead) -> bool {
-        let tagged = head.tagged.fetch_or(0, Acquire);
+        let tagged = head.tagged.sample();
         if (tagged >> 32) as u32 != COHORT {
             return tagged as u32 == END;
         }
@@ -381,7 +382,7 @@ impl BankedLifo {
         while let Some((expected, reader)) = self.guarded_head(head) {
             let slot = expected as u32;
             if slot == END {
-                if head.tagged.fetch_or(0, Acquire) == expected {
+                if head.tagged.sample() == expected {
                     return None;
                 }
                 continue;
@@ -529,7 +530,7 @@ impl BankedLifo {
         while let Some(expected) = self.blind_head(head) {
             let slot = expected as u32;
             if slot == END {
-                if head.tagged.fetch_or(0, Acquire) == expected {
+                if head.tagged.sample() == expected {
                     return END;
                 }
                 continue;

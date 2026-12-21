@@ -37,6 +37,7 @@ proven = [
     "src/collections/verus/u32_slot_map.rs",
     "src/pool/banked_lifo/encoding.rs",
     "src/pool/banked_lifo/gate.rs",
+    "src/pool/banked_lifo/tagged.rs",
     "src/pool/banked_lifo/verus/encoding.rs",
     "src/pool/banked_lifo/verus/gate.rs",
     "src/pool/banked_lifo/verus/wide.rs",

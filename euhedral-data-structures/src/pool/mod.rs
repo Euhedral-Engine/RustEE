@@ -26,7 +26,7 @@ pub use pooled::Pooled;
 pub use recycler::PoolRecycler;
 pub use size_class_pool::{SizeClassPool, SizeClassPoolCapacityError};
 
-const EMPTY_INDEX: u32 = u32::MAX;
+use banked_lifo::END as EMPTY_INDEX;
 
 use std::error::Error;
 use std::fmt;
