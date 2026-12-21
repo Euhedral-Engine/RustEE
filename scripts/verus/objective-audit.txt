@@ -11,6 +11,10 @@ euhedral-data-structures/src/collections/vec_support.rs WholeVecDrain objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Admission objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs GateState objective
 euhedral-data-structures/src/pool/banked_lifo/verus/gate.rs Reopened objective
+euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkOwner objective
+euhedral-data-structures/src/pool/banked_lifo/verus/link.rs LinkWrite objective
+euhedral-data-structures/src/pool/banked_lifo/verus/link.rs SeenLink objective
+euhedral-data-structures/src/pool/banked_lifo/verus/link.rs TaggedPop objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs PushAdmission objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots.rs SlotReturn objective
 euhedral-data-structures/src/pool/size_class_pool/available_slots/credits/physical_word.rs CurrentWord objective

@@ -101,9 +101,13 @@ message. Each message holds a valid slot index or the end sentinel. The
 links retain their atomic layout. The tagged pop loop carries its head
 observation across the physical link load into the guarded CAS. Its
 success receipt gives the installed successor and the mutation it
-replaced. The proof still needs to show that this successor came from
-the write made by the matching top slot's publisher, and to carry the
-constructor's link ownership into that proof.
+replaced. A link has one write authority, and its persistent read
+receipts identify writes in that link's history. A writer must carry
+the current write and a view that covers it. With the slot's write
+authority, a reader whose view covers that write can prove its loaded
+successor matches the write. The tagged head still needs to carry the
+top slot's write authority from publication to removal. Construction
+and release need to supply the corresponding slot ownership.
 
 Verus checks the admission loops on return. A failed strong admission
 CAS observes a changed gate word. A frozen or saturated path attempts

@@ -43,6 +43,7 @@ proven = [
     "src/pool/banked_lifo/tagged.rs",
     "src/pool/banked_lifo/verus/encoding.rs",
     "src/pool/banked_lifo/verus/gate.rs",
+    "src/pool/banked_lifo/verus/link.rs",
     "src/pool/banked_lifo/verus/tags.rs",
     "src/pool/banked_lifo/verus/wide.rs",
     "src/pool/banked_lifo/wide.rs",
@@ -100,7 +101,7 @@ proven = [
 "src/collections/verus/std_specs.rs" = "5c49bcb7ea9115ed7e9e74716548f2d80ff4be9971e23911a360ce82cf33e404"
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
 "src/lib.rs" = "cb768ba6b89b16bec2ebc6b6e19fc5430d31a6ec0ff2a1cdba32126966a91c2f"
-"src/pool/banked_lifo/trusted.rs" = "22cd660150b0d130a855ecac0039b845fea5fead3f032f4bf94f139e4d621a35"
+"src/pool/banked_lifo/trusted.rs" = "ff8d4820d4cca2c317ef25096f388a30fb653f7eea32ce30fa3f2dbe515e9081"
 "src/pool/queue_boundary.rs" = "04b31a5d4e623948f5a30aaf49a1da55f2d3946f09e5f217e6cc93f1a9d235f5"
 "src/pool/recycler/native.rs" = "5c7d9ba9c1b3b377056d12855cf5d4f7eb7dd1162786e1769427503394a4d654"
 "src/pool/return_drop/native.rs" = "4c87068d9baf4f6d95d5bc6895ea7f4139553ba7f7fedbde85980702ccf9c9fa"

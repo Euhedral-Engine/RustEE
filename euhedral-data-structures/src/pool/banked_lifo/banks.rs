@@ -4,8 +4,6 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use euhedral_weak_memory::atomic_weak::{AtomicPointsTo, LoadData, load_reads_from_history};
-#[cfg(verus_keep_ghost)]
 use euhedral_weak_memory::thread_view::{ViewSeen, group_thread_view_axioms};
 
 use super::fast::FastHead;
@@ -15,6 +13,8 @@ use super::link::NextLink;
 use super::link::valid_successor;
 #[cfg(verus_keep_ghost)]
 use super::tagged::{bank_of, in_range, tag};
+#[cfg(verus_keep_ghost)]
+use super::trusted::link_model::TaggedPop;
 #[cfg(verus_keep_ghost)]
 use super::trusted::tags::{DependentRead, MarkObservation};
 use super::word::{CLOSED, COHORT, END, FROZEN, MAX_READERS};
@@ -153,7 +153,7 @@ impl FastHead {
 
     #[verus_spec(out =>
         with Tracked(vs): Tracked<&mut ViewSeen>, Ghost(links_ns): Ghost<int>
-            -> replaced: Ghost<Option<(u32, nat, u32, (AtomicPointsTo<u32>, LoadData))>>
+            -> replaced: Tracked<Option<TaggedPop>>
         requires
             self.wf(),
             links@.len() == self.capacity(),
@@ -169,13 +169,11 @@ impl FastHead {
                 Ok(Some(slot)) => {
                     &&& replaced@.is_some()
                     &&& slot < self.capacity()
-                    &&& replaced@.unwrap().0 == slot
-                    &&& valid_successor(replaced@.unwrap().2, self.capacity())
-                    &&& replaced@.unwrap().3.0.loc() == links@[slot as int].loc()
-                    &&& {
-                        let (point, load) = replaced@.unwrap().3;
-                        load_reads_from_history(point.hist(), replaced@.unwrap().2, load.timestamp, load.message_view)
-                    }
+                    &&& replaced@.unwrap().slot == slot
+                    &&& valid_successor(replaced@.unwrap().seen.receipt.element().1, self.capacity())
+                    &&& replaced@.unwrap().seen.point.loc() == links@[slot as int].loc()
+                    &&& replaced@.unwrap().seen.receipt.instance_id() == links@[slot as int].history_id()
+                    &&& replaced@.unwrap().seen.witnessed()
                 },
                 Ok(None) => replaced@.is_none(),
                 Err(cohort) =>
@@ -210,7 +208,7 @@ impl FastHead {
                 Ok(current) => current,
                 Err(cohort) => {
                     return {
-                        proof_with! { |= Ghost(None) }
+                        proof_with! { |= Tracked(None) }
                         Err(cohort)
                     };
                 }
@@ -238,16 +236,16 @@ impl FastHead {
                 reader.release();
                 if confirmed == word {
                     return {
-                        proof_with! { |= Ghost(None) }
+                        proof_with! { |= Tracked(None) }
                         Ok(None)
                     };
                 }
                 continue;
             }
             let link = &links[slot as usize];
-            proof_decl! { let ghost observed; }
+            proof_decl! { let tracked observed; }
             let next = {
-                proof_with! { Tracked(&mut *vs) => Ghost(observed) }
+                proof_with! { Tracked(&mut *vs) => Tracked(observed) }
                 link.load()
             };
             proof_decl! {
@@ -261,9 +259,11 @@ impl FastHead {
             proof_with! { Tracked(&mut *vs) }
             reader.release();
             if changed {
-                proof_decl! { let ghost replaced = Some((slot, revision.unwrap(), next, observed)); }
+                proof_decl! {
+                    let tracked replaced = Some(TaggedPop { slot, revision: revision.unwrap(), seen: observed });
+                }
                 return {
-                    proof_with! { |= Ghost(replaced) }
+                    proof_with! { |= Tracked(replaced) }
                     Ok(Some(slot))
                 };
             }

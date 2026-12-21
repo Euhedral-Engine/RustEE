@@ -32,6 +32,15 @@ mod encoding_model;
 #[path = "verus/gate.rs"]
 pub(super) mod gate_model;
 #[cfg(verus_keep_ghost)]
+#[path = "verus/link.rs"]
+pub(super) mod link_model;
+#[cfg(verus_keep_ghost)]
+pub(super) use link_model::link_log::{Instance as LinkLog, writes as LinkWrites};
+#[cfg(not(verus_keep_ghost))]
+pub(super) type LinkLog = ();
+#[cfg(not(verus_keep_ghost))]
+pub(super) type LinkWrites = ();
+#[cfg(verus_keep_ghost)]
 #[path = "verus/tags.rs"]
 pub(super) mod tags;
 #[cfg(verus_keep_ghost)]
