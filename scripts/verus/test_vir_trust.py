@@ -269,9 +269,6 @@ class VirTrust(unittest.TestCase):
             vir_trust.check({"c": log}, other),
             ["c/src/m.rs: `impl&%5::value` is `external_body`, which a proven file may not hold"],
         )
-        self.assertEqual(vir_trust.module_of("c", "src/m.rs"), "c::m")
-        self.assertEqual(vir_trust.module_of("c", "src/a/mod.rs"), "c::a")
-        self.assertEqual(vir_trust.module_of("c", "src/lib.rs"), "c")
 
     def test_a_file_mounted_by_a_path_attribute_has_the_module_that_mounts_it(self):
         texts = {
@@ -282,6 +279,95 @@ class VirTrust(unittest.TestCase):
         modules = vir_trust.modules_of("c", texts)
         self.assertEqual(modules["src/t/verus/proofs.rs"], "c::t::proofs")
         self.assertEqual(modules["src/t.rs"], "c::t")
+
+    def test_mounted_modules_keep_their_declared_paths_through_descendants_and_remounts(self):
+        texts = {
+            "src/lib.rs": "mod t;",
+            "src/t.rs": '#[path = "nested/alias/mod.rs"] mod alias;',
+            "src/nested/alias/mod.rs": "mod child;",
+            "src/nested/alias/child.rs": 'mod grand; #[path = "../next/branch.rs"] mod remounted;',
+            "src/nested/alias/child/grand/mod.rs": "mod deep;",
+            "src/nested/alias/child/grand/deep.rs": "",
+            "src/nested/next/branch.rs": "mod leaf;",
+            "src/nested/next/leaf.rs": "",
+        }
+        expected = {
+            "src/lib.rs": "c",
+            "src/t.rs": "c::t",
+            "src/nested/alias/mod.rs": "c::t::alias",
+            "src/nested/alias/child.rs": "c::t::alias::child",
+            "src/nested/alias/child/grand/mod.rs": "c::t::alias::child::grand",
+            "src/nested/alias/child/grand/deep.rs": "c::t::alias::child::grand::deep",
+            "src/nested/next/branch.rs": "c::t::alias::child::remounted",
+            "src/nested/next/leaf.rs": "c::t::alias::child::remounted::leaf",
+        }
+        self.assertEqual(vir_trust.modules_of("c", texts), expected)
+        self.assertEqual(vir_trust.modules_of("c", dict(reversed(tuple(texts.items())))), expected)
+
+    def test_only_module_declarations_map_source_files(self):
+        texts = {
+            "src/lib.rs": """
+                /* /* nested */ mod comment; */
+                const TEXT: &str = r##"#[path = "string.rs"] mod string;"##;
+                macro_rules! dormant { () => { mod macro_body; }; }
+                pub(crate) mod inner {
+                    #[allow(dead_code)]
+                    #[path = r#"elsewhere.rs"#]
+                    pub(super) mod child;
+                    mod ordinary;
+                }
+            """,
+            "src/comment.rs": "",
+            "src/string.rs": "",
+            "src/macro_body.rs": "",
+            "src/inner/elsewhere.rs": "",
+            "src/inner/ordinary.rs": "",
+        }
+        self.assertEqual(vir_trust.modules_of("c", texts), {
+            "src/lib.rs": "c",
+            "src/inner/elsewhere.rs": "c::inner::child",
+            "src/inner/ordinary.rs": "c::inner::ordinary",
+        })
+
+    def test_ambiguous_source_ownership_fails_closed(self):
+        for declaration, files in (
+            ("mod x;", ("src/x.rs", "src/x/mod.rs")),
+            ('mod x; #[path = "other.rs"] mod x;', ("src/x.rs", "src/other.rs")),
+            ('mod x; #[path = "x.rs"] mod y;', ("src/x.rs",)),
+            ('mod x {} #[path = "other.rs"] mod x;', ("src/other.rs",)),
+        ):
+            with self.subTest(declaration=declaration, files=files):
+                texts = {"src/lib.rs": declaration} | dict.fromkeys(files, "")
+                with self.assertRaisesRegex(ValueError, "ambiguous module"):
+                    vir_trust.modules_of("c", texts)
+
+    def test_unchecked_macro_output_belongs_to_its_mounted_child(self):
+        path = "src/nested/alias/child.rs"
+        texts = {
+            "src/lib.rs": "mod t;",
+            "src/t.rs": '#[path = "nested/alias/mod.rs"] mod alias;',
+            "src/nested/alias/mod.rs": "mod child;",
+            path: "unchecked_macro!();",
+        }
+        modules = vir_trust.modules_of("c", texts)
+        files = {"c": [vir_trust.ProvenFile("c/" + path, modules[path], texts[path])]}
+        log = function("c::t%t::other", "c::t%t")
+        generated = "c::t%t::t%alias::t%child"
+        log += function(generated + "::generated_body", generated, external_body=True)
+        log += "(external_fn (Fun :path " + generated + "::generated_unverified))"
+        self.assertEqual(
+            vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}),
+            [
+                "c/src/nested/alias/child.rs: `generated_body` is `external_body`, which a proven file may not hold",
+                "c/src/nested/alias/child.rs: `generated_unverified` is `external_fn`, which a proven file may not hold",
+            ],
+        )
+        log = function("c::t%unrelated::other", "c::t%unrelated")
+        log += "(external_fn (Fun :path " + generated + "::generated_unverified))"
+        self.assertEqual(
+            vir_trust.check({"c": log}, files, sourced={"c": set(modules.values())}),
+            ["c/src/nested/alias/child.rs: `generated_unverified` is `external_fn`, which a proven file may not hold"],
+        )
 
     def test_an_unverified_function_in_a_proven_file_fails_but_the_objective_check_passes(self):
         log = function("c::t%m::f", "c::t%m") + "(external_fn (Fun :path c::t%m::impl&%1::drop))\n"

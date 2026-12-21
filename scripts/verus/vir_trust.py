@@ -25,10 +25,14 @@ Usage: vir_trust.py <log dir>   (the directory that holds one directory per crat
 """
 
 import pathlib
-import posixpath
 import re
 import sys
 import tomllib
+
+
+# Scripts also run under python -I, which omits their directory from sys.path.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from source_modules import modules_of  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FILE_LIST = "verus-files.toml"
@@ -138,7 +142,6 @@ UNIT = ["Typ", "Datatype", ["Dt", "Tuple", "0"], [], []]
 
 MACHINE = re.compile(r"tokenized_state_machine!\s*[({]\s*(\w+)")
 FN = re.compile(r"\bfn\s+\w")
-MOUNT = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;')
 
 
 def parse(text):
@@ -362,10 +365,11 @@ def within(path, module):
     return path[len(module) + 2 :] if path.startswith(module + "::") else last(path)
 
 
-def crate_uses(items, crate, by_item=None):
+def crate_uses(items, crate, by_item=None, audited_modules=()):
     """(module, pattern) -> count for the crate's own items, and how many of its functions the log holds. `by_item`, a
     dict, gets (module, pattern) -> {item name: count} for every pattern but `objective_impl` (the VIR names an
-    `Objective` impl only by its number in the module)."""
+    `Objective` impl only by its number in the module). Explicitly audited modules count external functions even
+    without any verified function in or above them."""
     views = view_constructors(items)
     counts = {}
     functions = 0
@@ -378,7 +382,7 @@ def crate_uses(items, crate, by_item=None):
             names[item] = names.get(item, 0) + count
 
     own = crate + "::"
-    verified = set()
+    scoped = set(audited_modules)
     external = []
     for item in items:
         if isinstance(item, list) and len(item) >= 2 and item[0] == "external_fn":
@@ -402,7 +406,7 @@ def crate_uses(items, crate, by_item=None):
             functions += 1
             module = field(function, ":owning_module")
             if isinstance(module, str):
-                verified.add(module_name(module))
+                scoped.add(module_name(module))
             if field(field(function, ":attrs") or [], ":is_external_body") == "true":
                 add(module, "external_body", item=within(path, module))
             if field(function, ":proxy") not in (None, "None"):
@@ -422,7 +426,7 @@ def crate_uses(items, crate, by_item=None):
     for path in external:
         module = re.sub(r"::impl&%\d+$", "", module_name(path).rsplit("::", 1)[0])
         parts = module.split("::")
-        if any("::".join(parts[:end]) in verified for end in range(1, len(parts) + 1)):
+        if any("::".join(parts[:end]) in scoped for end in range(1, len(parts) + 1)):
             add(module, "external_fn", item=within(path, module))
     return counts, functions
 
@@ -452,27 +456,6 @@ class ProvenFile:
         self.defines_fn = FN.search(code) is not None
 
 
-def module_of(crate, relative):
-    """The module path of the file at `relative` (from the crate's directory): `src/a/b.rs` and `src/a/b/mod.rs` are
-    `crate::a::b`, `src/lib.rs` is `crate`."""
-    parts = relative.removeprefix("src/").removesuffix(".rs").split("/")
-    if parts[-1] in ("lib", "main", "mod"):
-        parts.pop()
-    return "::".join([crate] + parts)
-
-
-def modules_of(crate, texts):
-    """relative path -> module for the files `texts` (relative path from the crate's directory -> text): from the path,
-    or for a file a `#[path = ".."] mod name;` mounts, the module that declaration names."""
-    modules = {relative: module_of(crate, relative) for relative in texts}
-    for relative, text in texts.items():
-        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
-        for target, name in MOUNT.findall(code):
-            mounted = posixpath.normpath(posixpath.join(posixpath.dirname(relative), target))
-            modules[mounted] = f"{modules[relative]}::{name}"
-    return modules
-
-
 def read_proven(root):
     """crate -> [ProvenFile] from each member's file list, and crate -> the modules of all its `src/` files."""
     workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
@@ -488,6 +471,8 @@ def read_proven(root):
         modules = modules_of(crate, texts)
         sourced[crate] = set(modules.values())
         for relative in tomllib.loads(listed.read_text()).get("proven", []):
+            if relative not in modules:
+                raise ValueError(f"{member}/{relative}: proven, but no source module declares this file")
             found.setdefault(crate, []).append(ProvenFile(f"{member}/{relative}", modules[relative], texts[relative]))
     return found, sourced
 
@@ -541,12 +526,13 @@ def check(logs, proven, crates=(), sourced=None):
             continue
         items = parse(text)
         by_item = {}
-        crate_uses(items, crate, by_item)
+        crate_files = proven.get(crate, [])
+        crate_uses(items, crate, by_item, audited_modules=(file.module for file in crate_files))
         functions, files = function_paths(items, crate)
         if not functions:
             problems.append(f"{crate}: the VIR log holds none of the crate's functions")
             continue
-        for file in proven.get(crate, []):
+        for file in crate_files:
             if file.defines_fn and file.path not in files:
                 problems.append(f"{file.path}: proven, but Verus checked none of its functions")
             elif file.defines_fn and not any(path.startswith(file.module + "::") for path in functions):
@@ -555,7 +541,7 @@ def check(logs, proven, crates=(), sourced=None):
                     "code cannot be held to it"
                 )
         for (module, pattern), names in sorted(by_item.items()):
-            file, machine = owner(proven.get(crate, []), module, (sourced or {}).get(crate, ()))
+            file, machine = owner(crate_files, module, (sourced or {}).get(crate, ()))
             if pattern not in UNCHECKED or file is None or machine:
                 continue
             for item in sorted(names):
@@ -568,7 +554,11 @@ def main(argv):
     if len(argv) != 1:
         raise SystemExit(__doc__)
     directory = pathlib.Path(argv[0])
-    proven, sourced = read_proven(ROOT)
+    try:
+        proven, sourced = read_proven(ROOT)
+    except ValueError as error:
+        print(f"FAIL {error}")
+        return 1
     crates = verified_members(ROOT)
     logged = {path.name for path in directory.iterdir() if path.is_dir()} if directory.is_dir() else set()
     logs = {}
