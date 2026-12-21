@@ -111,14 +111,14 @@ class Affected(unittest.TestCase):
         self.assertIn("ds", crates)
         self.assertTrue(everything)
 
-    def test_changes_to_either_verus_probe_suite_select_the_proof_job(self):
+    def test_changes_to_verus_proofs_or_weak_memory_probes_select_the_proof_job(self):
         graph = A.Graph(
             {"weak-memory": "euhedral-weak-memory", "data-structures": "euhedral-data-structures"},
             {"weak-memory": set(), "data-structures": {"weak-memory"}},
         )
         for path in (
             "euhedral-weak-memory/probes/cases/invariant/open_through_inner_PASS.rs",
-            "euhedral-data-structures/probes/cases/pool/close_refuses_original_PASS.rs",
+            "euhedral-data-structures/src/pool/verus/composition.rs",
             "scripts/verus/probes.py",
         ):
             affected, _, _ = A.affected(graph, [path])

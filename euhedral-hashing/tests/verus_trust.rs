@@ -696,28 +696,9 @@ fn the_atomic_effect_audit_requires_the_recorded_primitive_sites() {
 #[test]
 fn an_object_pool_owner_closes_its_gate_once_on_drop() {
     let path = "euhedral-data-structures/src/pool/mod.rs";
-    let owner = "impl<T> Drop for ReturnOwner<T> { fn drop(&mut self) { self.close(); } }
-        impl<T> Drop for CheckoutBuffer<T> { fn drop(&mut self) { self.discard(); } }
-        impl<T> Drop for Pooled<T> { fn drop(&mut self) { self.return_on_drop(); } }
-        impl<T> Pooled<T> {
-            #[inline] pub fn new(value: Box<T>, recycler: PoolRecycler<Box<T>>, reset: fn(&mut T)) -> Self {
-                Self::with_reset(value, recycler, Reset(reset))
-            }
-        }
-        impl<T> SinglePool<Box<T>> {
-            #[inline] pub fn take_pooled(&mut self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
-            #[inline] pub fn get_or_create_pooled(&mut self, init: impl FnOnce() -> T, reset: fn(&mut T),) -> Pooled<T> {
-                self.get_or_create_with_reset(init, Reset(reset))
-            }
-        }
-        impl<T> SharedPool<Box<T>> {
-            #[inline] pub fn take_pooled(&self, reset: fn(&mut T)) -> Option<Pooled<T>> { self.take_with_reset(Reset(reset)) }
-            #[inline] pub fn get_or_create_pooled(&self, init: impl FnOnce() -> T, reset: fn(&mut T)) -> Pooled<T> {
-                self.get_or_create_with_reset(init, Reset(reset))
-            }
-        }";
+    let owner = fs::read_to_string(workspace().join(path)).unwrap();
     let check = |body: &str| pool_effect_problems(path, &tokens(body));
-    assert!(check(owner).is_empty());
+    assert!(check(&owner).is_empty());
     for changed in [
         owner.replace("self.close();", ""),
         owner.replace("self.close();", "self.close(); self.close();"),
@@ -735,15 +716,84 @@ fn an_object_pool_owner_closes_its_gate_once_on_drop() {
 }
 
 #[test]
+fn object_pool_checkout_audit_checks_factory_and_poll_dispatch() {
+    let path = "euhedral-data-structures/src/pool/object.rs";
+    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let crlf = source.replace("\r\n", "\n").replace('\n', "\r\n");
+    for checkout in [&source, &crlf] {
+        check_object_pool_checkout_dispatch(path, checkout);
+    }
+}
+
+fn check_object_pool_checkout_dispatch(path: &str, checkout: &str) {
+    let source = checkout.replace("\r\n", "\n");
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(&source).is_empty());
+    let lazy = "let value = match item {
+            Some(item) => item,
+            None => init(),
+        };";
+    let eager =
+        "let created = init(); let value = match item { Some(item) => item, None => created, };";
+    assert_eq!(source.matches(lazy).count(), 2);
+    let shared = source
+        .find("#[verus_verify]\nimpl<T> SharedPool<T> {")
+        .unwrap();
+    for (offset, pool) in [(0, "SinglePool<T>"), (shared, "SharedPool<T>")] {
+        let mutant = format!(
+            "{}{}",
+            &source[..offset],
+            source[offset..].replacen(lazy, eager, 1)
+        );
+        let failures = check(&mutant);
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].1.contains(pool) && failures[0].1.contains("get_or_create"));
+    }
+    let poll = "verus_exec_expr!(poll(&self.consumer, &self.access, Tracked(read)))";
+    assert_eq!(source.matches(poll).count(), 1);
+    let failures = check(&source.replace(poll, "(None, Ghost(None), Tracked(None))"));
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].1.contains("SharedPool<T>") && failures[0].1.contains("take"));
+}
+
+#[test]
+fn object_pool_recycler_audit_checks_upgrade_and_admission() {
+    let path = "euhedral-data-structures/src/pool/recycler.rs";
+    let source = fs::read_to_string(workspace().join(path)).unwrap();
+    let check = |body: &str| pool_effect_problems(path, &tokens(body));
+    assert!(check(&source).is_empty());
+    for (original, replacement, method) in [
+        ("match upgrade(&self.producer)", "match None", "try_recycle"),
+        (
+            "producer.gate.accepts_return()",
+            "false",
+            "try_recycle_with_producer",
+        ),
+    ] {
+        assert_eq!(source.matches(original).count(), 1);
+        let failures = check(&source.replace(original, replacement));
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].1.contains(method));
+    }
+}
+
+#[test]
 fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
     let path = "euhedral-data-structures/src/pool/return_drop.rs";
-    let cleanup = "fn recycle_outcome(result: Result<(), T>) -> bool { finish_return(result, false) }
+    let cleanup =
+        "fn recycle_outcome(result: Result<(), T>) -> bool { finish_return(result, false).0 }
     fn finish_return(result: Result<(), T>, automatic: bool) -> bool {
         match result {
-            Ok(()) => true,
+            Ok(()) => (true, Ghost(ReturnDisposition::Accepted)),
             Err(rejected) => {
-                if automatic || unwinding() { drop_quietly(rejected); } else { drop_value(rejected); }
-                false
+                if automatic || unwinding() {
+                    let Ghost(dropped) = drop_and_record(rejected);
+                    (false, Ghost(ReturnDisposition::DiscardedQuietly(dropped)))
+                } else {
+                    let ghost item = rejected;
+                    drop_value(rejected);
+                    (false, Ghost(ReturnDisposition::Discarded(item)))
+                }
             }
         }
     }";
@@ -755,7 +805,7 @@ fn object_pool_return_audit_requires_the_automatic_cleanup_policy() {
             "finish_return(result, false)",
             "finish_return(result, true)",
         ),
-        cleanup.replace("drop_quietly(rejected);", "drop_value(rejected);"),
+        cleanup.replace("drop_and_record(rejected);", "drop_value(rejected);"),
     ] {
         assert_eq!(check(&changed).len(), 1);
     }

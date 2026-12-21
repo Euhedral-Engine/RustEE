@@ -14,12 +14,48 @@ mod native;
 
 verus! {
 
+/// The result of disposing of one panic payload.
+#[allow(dead_code, reason = "panic disposal receipts are used only by proofs")]
+pub ghost struct PanicDisposal {
+    input: PanicPayload,
+    secondary: Option<PanicPayload>,
+}
+
+impl PanicDisposal {
+    pub closed spec fn input(self) -> PanicPayload { self.input }
+
+    pub closed spec fn forgotten(self) -> Option<PanicPayload> { self.secondary }
+}
+
+#[allow(dead_code, reason = "disposal receipts are used only by proofs")]
+pub ghost struct QuietDrop<T> {
+    pub value: T,
+    pub caught: Option<PanicPayload>,
+    pub disposal: Option<PanicDisposal>,
+}
+
+impl<T> QuietDrop<T> {
+    pub open spec fn valid(self) -> bool {
+        &&& self.caught.is_some() == self.disposal.is_some()
+        &&& self.disposal matches Some(disposal) ==> self.caught == Some(disposal.input())
+    }
+}
+
 #[cold]
-pub(crate) fn drop_quietly<T>(value: T)
+pub(crate) fn drop_and_record<T>(value: T) -> (receipt: Ghost<QuietDrop<T>>)
+    ensures
+        receipt@.value == value,
+        receipt@.valid(),
     no_unwind
 {
-    if let Err(payload) = catch_drop(value) {
-        discard_panic(payload);
+    let ghost original = value;
+    match catch_drop(value) {
+        Ok(()) => Ghost(QuietDrop { value: original, caught: None, disposal: None }),
+        Err(payload) => {
+            let ghost caught = payload;
+            let Ghost(disposal) = discard_panic_and_record(payload);
+            Ghost(QuietDrop { value: original, caught: Some(caught), disposal: Some(disposal) })
+        }
     }
 }
 
@@ -27,8 +63,21 @@ pub(crate) fn drop_quietly<T>(value: T)
 pub(crate) fn discard_panic(payload: PanicPayload)
     no_unwind
 {
+    let _forgotten = discard_panic_and_record(payload);
+}
+
+#[cold]
+pub(crate) fn discard_panic_and_record(payload: PanicPayload) -> (receipt: Ghost<PanicDisposal>)
+    ensures receipt@.input() == payload,
+    no_unwind
+{
+    let ghost input = payload;
     if let Err(secondary) = catch_drop(payload) {
+        let ghost forgotten = secondary;
         forget_secondary(secondary);
+        Ghost(PanicDisposal { input, secondary: Some(forgotten) })
+    } else {
+        Ghost(PanicDisposal { input, secondary: None })
     }
 }
 

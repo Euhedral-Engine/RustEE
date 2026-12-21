@@ -61,7 +61,9 @@ proven = [
     "src/pool/size_class_pool/available_slots/credits/verus/history.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/model.rs",
     "src/pool/size_class_pool/available_slots/credits/verus/reads.rs",
+    "src/pool/verus/composition.rs",
     "src/pool/verus/history.rs",
+    "src/pool/verus/mod.rs",
     "src/queues/partition_traversal.rs",
     "src/queues/partitioned/accessors.rs",
     "src/queues/partitioned/drains.rs",
@@ -75,6 +77,7 @@ proven = [
     "src/queues/queue/consumer_claims.rs",
     "src/queues/queue_utils.rs",
     "src/queues/verus/mod.rs",
+    "src/queues/verus/ownership.rs",
     "src/queues/verus/queue_utils.rs",
     "src/sync/lifecycle/locks.rs",
     "src/sync/owned.rs",
@@ -92,7 +95,7 @@ proven = [
 "src/atomics/thread_random/state.rs" = "6269805c59d311ca1fbbc5605737e3ed03d549b3710dbd4dbfa41333243a4576"
 "src/atomics/verus/float_primitives.rs" = "c0c28a7c8cc5302ad2b6864c27113213a4e869dfa7c3731ff1ca8c68a37293ac"
 "src/atomics/verus/padding.rs" = "089639aba13b59531c3baa72c0f68bb8eeb7bf69f8a7bb4bb4f9160ab105b9d7"
-"src/cleanup/native.rs" = "695d4e2f0379fb36ad4d7bb477a9b9b662e5398a935861d92572bdefd909cc0b"
+"src/cleanup/native.rs" = "c2c73e26bc5f83497a76c9583d89d3a6d8b97cc515fbb5174ecfb843cb7b5c5b"
 "src/collections/intrusive_list/trusted.rs" = "cfb4d5cb44954f3f2b280698ef8e0a3cacf82b0fe8a8412125e21eafbfeb7926"
 "src/collections/mod.rs" = "1f30f4eb6883b5545fd88814a8ac2435ea66022e5a52515795ff116b38351b7c"
 "src/collections/u32_slot_map_support.rs" = "782cf44fff3890ac6d75e0012402182b33aa69f8c2386c43c3085230d2a01fb0"
@@ -102,13 +105,13 @@ proven = [
 "src/collections/verus/u32_slot_map_support.rs" = "f57199b813533e35a551f4f0b996763c8407ab987347168a0981b4d4a1f4115d"
 "src/lib.rs" = "cb768ba6b89b16bec2ebc6b6e19fc5430d31a6ec0ff2a1cdba32126966a91c2f"
 "src/pool/banked_lifo/trusted.rs" = "ff8d4820d4cca2c317ef25096f388a30fb653f7eea32ce30fa3f2dbe515e9081"
-"src/pool/queue_boundary.rs" = "04b31a5d4e623948f5a30aaf49a1da55f2d3946f09e5f217e6cc93f1a9d235f5"
-"src/pool/recycler/native.rs" = "5c7d9ba9c1b3b377056d12855cf5d4f7eb7dd1162786e1769427503394a4d654"
-"src/pool/return_drop/native.rs" = "4c87068d9baf4f6d95d5bc6895ea7f4139553ba7f7fedbde85980702ccf9c9fa"
+"src/pool/queue_boundary.rs" = "3ce76a69618bfc0c79a5b8f24b57a31fa8a23ff6472b906dbf2dfb78aac3a81d"
+"src/pool/recycler/native.rs" = "1af736b763b2fe22cb5a5c79edbb73bed609147eefa7f4553dee1f97af82b98d"
+"src/pool/return_drop/native.rs" = "81e19cc2416152ce83a751fae2485bb4643f149252e553fe80446c75470b63ba"
 "src/pool/size_class_pool/available_slots/credits/trusted.rs" = "5c69a4bcdfb0609e550b88428c15a1ac1f465a997a55923ea696c200427de872"
 "src/pool/trusted.rs" = "fd8b29c3104053768b1626675957d924683cca59708894552f97fcdc2b199c73"
-"src/queues/mod.rs" = "5f4c295be06626ef46fdcc27827e5a01ef0e19ff945131af919eb14bb767b104"
-"src/queues/partitioned/trusted.rs" = "054dfc16539d580267b0b450a56f02e24119bcda40c9e476ba1d7793b1715b11"
+"src/queues/mod.rs" = "1e01157b3ac1d1daf97b9ec5fc4623d05cbbe5afb88a0a81ff3d520dcb04d301"
+"src/queues/partitioned/trusted.rs" = "5cba46228546eb5de87f1bd057b310dd44d5c8a473fabb88df52896fb1602bc1"
 "src/queues/plain_queue/std_glue.rs" = "1cd745af1c12473f302c933cfd294c238913f3520595cdeeb2885ad9699f044a"
 "src/queues/queue/consumer_claims/trusted.rs" = "6ed476353b113013bae807f56c3e0b99e2478a82c122d2ce3db6a836216b39da"
 "src/sync/lifecycle.rs" = "27a2ea2210d60a56b5056df6ab57c1eb5def345fe25d882d83e310816aa89faa"

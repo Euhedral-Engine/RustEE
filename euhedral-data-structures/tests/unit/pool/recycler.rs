@@ -17,7 +17,7 @@ fn a_dropped_owner_refuses_new_returns_while_an_admitted_return_finishes() {
         assert_eq!(*refused, 7);
         assert_eq!(std::ptr::from_ref(refused.as_ref()), address);
 
-        assert_eq!(offer(&admitted.producer, Box::new(11)).0, Ok(()));
+        assert_eq!(admitted.producer.offer(Box::new(11)), Ok(()));
     }
 
     let single = SinglePool::with_capacity(1).unwrap();
@@ -57,7 +57,7 @@ fn the_last_producer_refuses_with_the_original_item_after_owner_drop() {
                 dropped: stored,
                 panics,
             });
-            assert!(offer(&admitted.producer, item).0.is_ok());
+            assert!(admitted.producer.offer(item).is_ok());
         }
         drop(admitted);
         assert_eq!(Arc::strong_count(&refusing), 1);

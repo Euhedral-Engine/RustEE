@@ -204,12 +204,24 @@ impl ReturnGate {
                             assert(old_history.get(update.load_timestamp) == Some((true, update.load_message_view)));
                             assert(old_history.value(update.load_timestamp));
                             assert(was_closed);
+                            assert(perm.hist() == old_history);
+                            assert(history_through(perm.hist(), first, last, authority@));
+                            assert(exists|end: nat| #[trigger] history_through(perm.hist(), first, end, authority@));
                             state = (perm, authority);
                         }
                         accepted = false;
                     }
                 }
-                proof { receipt = (update, self.location(), was_closed); }
+                proof {
+                    let ghost key = self.invariant@.constant();
+                    assert(state.0.loc() == key.0);
+                    assert(state.1.id() == key.1);
+                    let ghost end = if accepted { last + 1 } else { last };
+                    assert(history_through(state.0.hist(), first, end, state.1@));
+                    assert(exists|ts: nat| #[trigger] history_through(state.0.hist(), first, ts, state.1@));
+                    assert(GateInvariant::inv(key, state));
+                    receipt = (update, self.location(), was_closed);
+                }
             });
             (accepted, Ghost(receipt))
         }};

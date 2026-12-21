@@ -14,7 +14,7 @@ use crate::collections::vec_support::allocated_capacity;
 verus! {
 
 #[verifier::external_body]
-pub(crate) struct PanicPayload(pub(crate) Box<dyn Any + Send>);
+pub struct PanicPayload(pub(crate) Box<dyn Any + Send>);
 
 #[verifier::external_body]
 #[verifier::reject_recursive_types(T)]

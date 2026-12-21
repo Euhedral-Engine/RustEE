@@ -41,7 +41,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # Each suite: its crate and the `cargo verus` arguments it runs with.
 SUITES = [
     (ROOT / "euhedral-weak-memory" / "probes", ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"]),
-    (ROOT / "euhedral-data-structures" / "probes", ["focus", "--locked", "--release", "--features", "verus", "--", "--no-cheating"]),
 ]
 
 
