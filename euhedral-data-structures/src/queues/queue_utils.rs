@@ -24,6 +24,34 @@ pub(crate) const INCREMENT: i64 = 1 << SHIFT;
 /// Set in the tail while one producer is installing a new chunk.
 pub(crate) const RESIZING: i64 = INCREMENT >> 1;
 
+/// An unpublished slot.
+pub(crate) const EMPTY: u8 = 0;
+/// A slot that owns a published value.
+pub(crate) const FULL: u8 = 1;
+/// A slot that hands the consumer off to the next chunk.
+pub(crate) const LINK: u8 = 2;
+pub(super) const LINK_ADDRESS: usize = 1;
+
+#[inline(always)]
+pub(super) fn compact_slot_state(address: usize) -> (state: u8)
+    ensures
+        (state == EMPTY) <==> address == 0,
+        (state == LINK) <==> address == LINK_ADDRESS,
+        (state == FULL) <==> address != 0 && address != LINK_ADDRESS,
+        address != 0 && address & 1 == 0 ==> state == FULL,
+{
+    if address == 0 {
+        EMPTY
+    } else if address == LINK_ADDRESS {
+        proof {
+            assert(address & 1 != 0) by (bit_vector) requires address == 1;
+        }
+        LINK
+    } else {
+        FULL
+    }
+}
+
 /// The high 64 bits of the unsigned 128-bit product, used to map a random seed onto `0..n`.
 #[inline]
 pub fn unsigned_multiply_high(a: u64, b: u64) -> (high: u64)

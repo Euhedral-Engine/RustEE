@@ -9,18 +9,14 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
-/// Nothing published. A consumer that sees this stops.
-pub(crate) const EMPTY: u8 = 0;
-/// `value` is initialized and owned by whoever consumes the slot.
-pub(crate) const FULL: u8 = 1;
-/// Upstream's sentinel: the chunk ends here and `Chunk::next` continues at the same index.
-pub(crate) const LINK: u8 = 2;
+pub(crate) use super::queue_utils::{EMPTY, FULL, LINK};
+use super::queue_utils::{LINK_ADDRESS, compact_slot_state};
 
 /// Sentinel pointer stored in a [`PointerSlot`] to mark a `LINK` transition to `Chunk::next`.
 ///
 /// Uses strict provenance (`without_provenance_mut(1)`); any valid [`CompactPointer`] is non-null
 /// and at least 2-byte aligned, so it can never collide with `null_mut()` (`EMPTY`) or `LINK_PTR`.
-const LINK_PTR: *mut u8 = ptr::without_provenance_mut(1);
+const LINK_PTR: *mut u8 = ptr::without_provenance_mut(LINK_ADDRESS);
 
 /// A pointer-sized owned type that can be stored directly inside a single-word (8-byte on 64-bit)
 /// [`PointerSlot`].
@@ -198,14 +194,7 @@ impl<T: CompactPointer> SlotStorage<T> for PointerSlot<T> {
 
     #[inline]
     fn state(&self) -> u8 {
-        let raw = self.ptr.load(Ordering::Acquire);
-        if raw.is_null() {
-            EMPTY
-        } else if raw == LINK_PTR {
-            LINK
-        } else {
-            FULL
-        }
+        compact_slot_state(self.ptr.load(Ordering::Acquire).addr())
     }
 
     #[inline]

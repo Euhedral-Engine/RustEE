@@ -13,6 +13,10 @@ prefix before discarding any items and releases precisely the acquired
 claims on refusal or unwind. The [partition adapter](../../src/queues/queue/consumer_claims/trusted.rs)
 still ties those rights to the native queue and invokes its discard.
 
+[Compact slot classification](../../src/queues/queue_utils.rs) checks the
+encoding used by native slot reads. Address zero is empty,
+address one is a link, and every non-null aligned payload address is full.
+
 The claim proof covers the flag and its release right. Slot ownership,
 publication, FIFO order, links, and chunk reclamation remain concurrent
 queue obligations.
